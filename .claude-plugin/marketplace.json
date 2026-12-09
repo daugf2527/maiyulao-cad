@@ -11,7 +11,7 @@
       "name": "maiyulao-cad",
       "source": "./",
       "description": "Pure-Rust Scene-IR binary DWG/DXF CAD inspection, query, closed-loop takeoff, VLM-safe cropping, engineering QA audit, revision diff, and Slippy/Deep-Zoom map tiling via 15-tool native MCP + agent skill.",
-      "version": "8.0.1",
+      "version": "8.0.2",
       "author": {
         "name": "Maiyulao CAD Contributors",
         "url": "https://github.com/daugf2527/maiyulao-cad"

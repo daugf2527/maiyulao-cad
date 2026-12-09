@@ -11,8 +11,9 @@ import json
 import subprocess
 from pathlib import Path
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
@@ -114,7 +115,7 @@ def test_fix2_structured_json_error_envelope(tmp_path: Path):
     assert err["hint"]
     assert res.stderr.strip()
 
-    # INVALID_BBOX
+    # INVALID_BBOX (CLI usage error -> exit code 2)
     dxf = tmp_path / "ok.dxf"
     _make_dense_dxf(dxf, n_texts=2, n_lines=4)
     res_bb = subprocess.run(
@@ -122,7 +123,7 @@ def test_fix2_structured_json_error_envelope(tmp_path: Path):
         capture_output=True,
         text=True,
     )
-    assert res_bb.returncode == 1
+    assert res_bb.returncode == 2
     err_bb = json.loads(res_bb.stdout)
     assert err_bb["ok"] is False
     assert err_bb["error_code"] == "INVALID_BBOX"

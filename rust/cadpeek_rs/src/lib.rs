@@ -37,19 +37,22 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(target_os = "linux")]
+/// Unified MINSERT row/column expansion cap across all extraction, Scene-IR & render pipelines.
+pub const MAX_MINSERT_GRID: usize = 200;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
 pub fn maybe_trim_heap(entities: usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if entities > 50_000 {
         unsafe {
             malloc_trim(0);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     let _ = entities;
 }
 
@@ -157,10 +160,10 @@ pub(crate) fn resolve_table_cell_text(
     parts.join(" ").replace('\n', " ").trim().to_string()
 }
 
-fn is_cjk_engineering_font(font_name: &str) -> bool {
+fn is_cjk_engineering_font(font_name: &str, raw: &str) -> bool {
     let f = font_name.trim().to_ascii_lowercase();
     if f.is_empty() {
-        return false;
+        return raw.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
     }
     let stem = f
         .rsplit(['/', '\\'])
@@ -169,7 +172,16 @@ fn is_cjk_engineering_font(font_name: &str) -> bool {
         .trim_end_matches(".shx");
     matches!(
         stem,
-        "tssdeng" | "tssdchn" | "sjqy" | "hztxt" | "gbenor" | "gbcbig" | "chineset" | "hzdx" | "ht"
+        "tssdeng"
+            | "tssdchn"
+            | "sjqy"
+            | "hztxt"
+            | "gbenor"
+            | "gbcbig"
+            | "chineset"
+            | "hzdx"
+            | "ht"
+            | "romans_c"
     ) || stem.contains("tssd")
         || stem.contains("sjqy")
         || stem.contains("hztxt")
@@ -192,7 +204,7 @@ pub fn decode_cad_text_with_font_rs(raw: &str, font_name: &str) -> String {
         .replace("%%134", "Φ(R)");
     // Raw SHX single-byte rebar codes (tssdeng/sjqy: 0x82=130..0x86=134)
     // Only translate for Chinese engineering SHX / legacy CJK styles so Latin/English styles stay intact.
-    if is_cjk_engineering_font(font_name) {
+    if is_cjk_engineering_font(font_name, raw) {
         s = s
             .replace('\u{0082}', "Φ(Ⅰ)")
             .replace('\u{0083}', "Φ(Ⅱ)")
@@ -3039,17 +3051,14 @@ pub fn inspect_doc_rs(
                                 colspan,
                                 text: txt.clone(),
                             });
-                            if rowspan > 1 {
-                                for rr in (r0 + 1)..(r0 + rowspan).min(n_rows_usize) {
-                                    if grid_2d[rr][c0].is_empty() {
-                                        grid_2d[rr][c0] = txt.clone();
-                                    }
-                                }
-                            }
-                            if colspan > 1 && rowspan == 1 {
-                                for cc in (c0 + 1)..(c0 + colspan).min(n_cols_usize) {
-                                    if grid_2d[r0][cc].is_empty() {
-                                        grid_2d[r0][cc] = txt.clone();
+                            if rowspan > 1 || colspan > 1 {
+                                let r_end = (r0 + rowspan).min(n_rows_usize);
+                                let c_end = (c0 + colspan).min(n_cols_usize);
+                                for row_cells in grid_2d.iter_mut().take(r_end).skip(r0) {
+                                    for cell in row_cells.iter_mut().take(c_end).skip(c0) {
+                                        if cell.is_empty() {
+                                            *cell = txt.clone();
+                                        }
                                     }
                                 }
                             }
@@ -6248,7 +6257,10 @@ fn stats_file(
 #[cfg(feature = "python")]
 #[pyfunction]
 fn clear_cache() {
+    clear_cad_doc_cache();
     render::clear_rust_doc_cache();
+    render::clear_font_caches();
+    pdf_export::clear_krilla_font_cache();
     scene_ir::clear_scene_cache();
 }
 
@@ -6716,7 +6728,8 @@ fn compute_health_json(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None))]
+#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None, layout="auto", auto_rotate=true))]
+#[allow(clippy::too_many_arguments)]
 fn annotate_review_dxf_json(
     py: Python<'_>,
     input_path: String,
@@ -6724,6 +6737,8 @@ fn annotate_review_dxf_json(
     notes_json: &str,
     include_audit_anomalies: bool,
     layer_name: Option<String>,
+    layout: &str,
+    auto_rotate: bool,
 ) -> PyResult<String> {
     let trimmed = notes_json.trim();
     let notes: Vec<health_annotate::ReviewAnnotation> = if trimmed.is_empty() {
@@ -6732,14 +6747,17 @@ fn annotate_review_dxf_json(
         serde_json::from_str(trimmed)
             .map_err(|e| PyValueError::new_err(format!("Invalid notes_json: {e}")))?
     };
+    let layout_owned = layout.to_string();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            health_annotate::annotate_review_dxf_rs(
+            health_annotate::annotate_review_dxf_with_opts(
                 &input_path,
                 &out_dxf_path,
                 &notes,
                 include_audit_anomalies,
                 layer_name.as_deref(),
+                &layout_owned,
+                auto_rotate,
             )
         }));
         match res {
@@ -6753,7 +6771,7 @@ fn annotate_review_dxf_json(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -6765,6 +6783,7 @@ fn query_file(
     block_name: Option<String>,
     include_points: bool,
     limit: usize,
+    auto_rotate: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -6779,9 +6798,10 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::query_scene_entities_rs(
+            scene_ir::query_scene_entities_rs_opts(
                 &path,
                 &layout_owned,
+                auto_rotate,
                 bb,
                 &layer_vec,
                 &type_vec,
@@ -6801,7 +6821,8 @@ fn query_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", block_filter=None, bbox=None, layer_filter=None, limit=500))]
+#[pyo3(signature = (path, layout="auto", block_filter=None, bbox=None, layer_filter=None, limit=500, auto_rotate=true))]
+#[allow(clippy::too_many_arguments)]
 fn block_instances_file(
     py: Python<'_>,
     path: String,
@@ -6810,6 +6831,7 @@ fn block_instances_file(
     bbox: Option<(f64, f64, f64, f64)>,
     layer_filter: Option<String>,
     limit: usize,
+    auto_rotate: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -6822,9 +6844,10 @@ fn block_instances_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::list_block_instances_rs(
+            scene_ir::list_block_instances_rs_opts(
                 &path,
                 &layout_owned,
+                auto_rotate,
                 block_filter.as_deref(),
                 bb,
                 layer_filter.as_deref(),
@@ -6844,7 +6867,7 @@ fn block_instances_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200))]
+#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true))]
 #[allow(clippy::too_many_arguments)]
 fn loops_file(
     py: Python<'_>,
@@ -6855,6 +6878,7 @@ fn loops_file(
     min_area: f64,
     include_vertices: bool,
     limit: usize,
+    auto_rotate: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -6868,9 +6892,10 @@ fn loops_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs(
+            scene_ir::extract_closed_loops_rs_opts(
                 &path,
                 &layout_owned,
+                auto_rotate,
                 &layer_vec,
                 bb,
                 min_area,

@@ -7,8 +7,26 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
+# Keep at latest published release with BUILTIN_SHA256 until v8.0.2 release artifacts are published
 FALLBACK_VERSION="v8.0.1"
 PROXY="${GH_PROXY:-}"
+SKIP_VERIFY="${MAIYULAO_SKIP_VERIFY:-0}"
+
+for arg in "$@"; do
+  case "$arg" in
+    --skip-verify)
+      SKIP_VERIFY="1"
+      ;;
+    -h|--help)
+      echo "Usage: install.sh [--skip-verify]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
 
 resolve_version() {
   if [ -n "${MAIYULAO_CAD_VERSION:-}" ] && [ "${MAIYULAO_CAD_VERSION}" != "latest" ]; then
@@ -51,6 +69,99 @@ download_with_fallback() {
   return 1
 }
 
+# Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
+lookup_builtin_sha256() {
+  ver="$1"
+  asset_name="$2"
+  case "${ver}:${asset_name}" in
+    v8.0.1:maiyulao-cad-v8.0.1-android-aarch64.tar.gz)
+      printf '%s' "c97da098f27fe98e71d82b106eaa107f5d8eb4478d2e418a979b1748899c283e"
+      ;;
+    v8.0.1:maiyulao-cad-v8.0.1-darwin-arm64.tar.gz)
+      printf '%s' "af93c4e7bbb8bfc3ecdc14f6d45c45e448d09a2150c26a66adf37cb9a3ba404f"
+      ;;
+    v8.0.1:maiyulao-cad-v8.0.1-darwin-x86_64.tar.gz)
+      printf '%s' "6ec185090d6236bfeb23edd782ad46b9b78b5a3c0099aec7367d800e736fd548"
+      ;;
+    v8.0.1:maiyulao-cad-v8.0.1-linux-aarch64.tar.gz)
+      printf '%s' "8f44a38acdcab036e414e0da042d695bfadde670a1293912a87338649959bc4a"
+      ;;
+    v8.0.1:maiyulao-cad-v8.0.1-linux-x86_64.tar.gz)
+      printf '%s' "324f88e6779ef6cf91d92f87cece763317077dc2eba55054042ab344e99d0de9"
+      ;;
+    v8.0.1:maiyulao-cad-v8.0.1-windows-x86_64.zip)
+      printf '%s' "37df9225236d2b7cf35c8563908822b1a999a0c6491f10defe1598df1f1fbbe2"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+parse_sha256sums() {
+  sums_file="$1"
+  asset_name="$2"
+  tr -d '\r' < "$sums_file" | awk -v f="${asset_name}" '{name=$2; sub(/^\*/, "", name); if (name == f) {print $1; exit}}' | tr '[:upper:]' '[:lower:]'
+}
+
+is_valid_sha256() {
+  val="$1"
+  [ "${#val}" -eq 64 ] || return 1
+  case "$val" in
+    *[!0-9a-f]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+resolve_expected_sha256() {
+  ver="$1"
+  asset_name="$2"
+  sums_url="$3"
+  sums_file="$4"
+
+  if builtin_hash="$(lookup_builtin_sha256 "$ver" "$asset_name" 2>/dev/null || true)" && [ -n "$builtin_hash" ]; then
+    echo "   Using built-in official SHA256 checksum for ${asset_name}." >&2
+    printf '%s' "$builtin_hash"
+    return 0
+  fi
+
+  echo "   Fetching official SHA256SUMS.txt..." >&2
+  if curl -fsSL --proto '=https' --connect-timeout 8 --max-time 20 "$sums_url" -o "$sums_file"; then
+    :
+  elif [ -n "$PROXY" ]; then
+    proxy_clean="${PROXY%/}"
+    case "$proxy_clean" in
+      https://*) ;;
+      *)
+        echo "❌ Refusing non-HTTPS GH_PROXY (${proxy_clean}) for SHA256SUMS.txt verification." >&2
+        return 1
+        ;;
+    esac
+    proxy_sums_url="${proxy_clean}/${sums_url}"
+    echo "   Direct fetch failed; using user-specified GH_PROXY for SHA256SUMS.txt: ${proxy_sums_url}" >&2
+    if ! curl -fsSL --proto '=https' --connect-timeout 8 --max-time 20 "$proxy_sums_url" -o "$sums_file"; then
+      echo "❌ Failed to download SHA256SUMS.txt via direct GitHub and user-specified GH_PROXY." >&2
+      echo "   Refusing to install without verification (pass --skip-verify or MAIYULAO_SKIP_VERIFY=1 to override)." >&2
+      return 1
+    fi
+  else
+    echo "❌ Failed to download official SHA256SUMS.txt from ${sums_url}." >&2
+    echo "   Refusing to install without verification (set GH_PROXY if behind a trusted proxy, or pass --skip-verify / MAIYULAO_SKIP_VERIFY=1 to override)." >&2
+    return 1
+  fi
+
+  expected_hash="$(parse_sha256sums "$sums_file" "$asset_name")"
+  if [ -z "$expected_hash" ]; then
+    echo "❌ No SHA256 entry found for ${asset_name} in SHA256SUMS.txt." >&2
+    return 1
+  fi
+  if ! is_valid_sha256 "$expected_hash"; then
+    echo "❌ Invalid SHA256 format for ${asset_name}: ${expected_hash}" >&2
+    return 1
+  fi
+  printf '%s' "$expected_hash"
+}
+
 VERSION="$(resolve_version)"
 OS="$(uname -s)"
 OS_O="$(uname -o 2>/dev/null || true)"
@@ -62,9 +173,22 @@ if [ "$OS_O" = "Android" ] || [ -n "${TERMUX_VERSION:-}" ] || [ -d "/system/font
 fi
 
 if [ "$IS_ANDROID" = "1" ]; then
-  OS_TAG="android"
-  ARCH_TAG="aarch64"
   DEFAULT_DIR="${PREFIX:-$HOME/.local}/bin"
+  case "$ARCH" in
+    aarch64|arm64)
+      OS_TAG="android"
+      ARCH_TAG="aarch64"
+      ;;
+    x86_64|amd64)
+      echo "⚠️  Detected Android/Waydroid environment on ${ARCH}; using linux-x86_64 binary instead of android-aarch64." >&2
+      OS_TAG="linux"
+      ARCH_TAG="x86_64"
+      ;;
+    *)
+      echo "Unsupported Android architecture: $ARCH (only aarch64/arm64 and x86_64 fallback are supported)" >&2
+      exit 1
+      ;;
+  esac
 else
   DEFAULT_DIR="$HOME/.local/bin"
   case "$OS" in
@@ -97,22 +221,25 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "🐟 Installing 卖鱼佬看图王 (maiyulao-cad ${VERSION}) for ${OS_TAG}-${ARCH_TAG}..."
 download_with_fallback "${BASE}/${ASSET}" "${TMP_DIR}/${ASSET}"
 
-if download_with_fallback "${BASE}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-  expected="$(grep " ${ASSET}\$" "${TMP_DIR}/SHA256SUMS.txt" | awk '{print $1}' | head -n 1 || true)"
-  if [ -n "$expected" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      actual="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      actual="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
-    else
-      actual=""
-    fi
-    if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
-      echo "❌ SHA256 mismatch for ${ASSET}: expected ${expected}, got ${actual}" >&2
-      exit 1
-    fi
-    [ -n "$actual" ] && echo "   SHA256 verified: ${actual}"
+if [ "$SKIP_VERIFY" = "1" ]; then
+  echo "⚠️  WARNING: Skipping SHA256 verification (--skip-verify / MAIYULAO_SKIP_VERIFY=1). Proceeding without integrity check!" >&2
+else
+  expected="$(resolve_expected_sha256 "${VERSION}" "${ASSET}" "${BASE}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual="$(openssl dgst -sha256 "${TMP_DIR}/${ASSET}" | awk '{print $NF}' | tr '[:upper:]' '[:lower:]')"
+  else
+    echo "❌ Cannot verify ${ASSET}: neither sha256sum, shasum, nor openssl is installed." >&2
+    exit 1
   fi
+  if [ "$actual" != "$expected" ]; then
+    echo "❌ SHA256 mismatch for ${ASSET}: expected ${expected}, got ${actual}" >&2
+    exit 1
+  fi
+  echo "   SHA256 verified: ${actual}"
 fi
 
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"

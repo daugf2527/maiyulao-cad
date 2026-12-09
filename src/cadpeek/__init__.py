@@ -6,7 +6,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "8.0.1"
+__version__ = "8.0.2"
 __all__ = [
     "__version__",
     "inspect_cad",

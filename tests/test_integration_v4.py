@@ -4,14 +4,31 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-import ezdxf
-from ezdxf.entities.acad_table import AcadTable
-from PIL import Image
+
+def _cli_subproc_env(cache_dir: Path) -> dict[str, str]:
+    env = {"CADPEEK_CACHE_DIR": str(cache_dir), "PATH": "/usr/bin:/bin"}
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    py_path = os.environ.get("PYTHONPATH", "").strip()
+    if py_path:
+        parts = [p for p in py_path.split(os.pathsep) if p]
+        if src_dir not in parts:
+            parts.insert(0, src_dir)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    else:
+        env["PYTHONPATH"] = src_dir
+    return env
+
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+from ezdxf.entities.acad_table import AcadTable
+pytest.importorskip("PIL")
+from PIL import Image
 
 
 def _make_acad_table_dxf(path: Path) -> None:
@@ -91,6 +108,8 @@ def test_public_exports_and_version():
 
 
 def test_inspect_and_search_cache_hit_skips_ezdxf_readfile(tmp_path: Path, monkeypatch):
+    pytest.importorskip("shapely")
+    pytest.importorskip("pymupdf")
     from cadpeek import inspect_cad, search_cad
 
     dxf_path = tmp_path / "cached_sample.dxf"
@@ -207,7 +226,7 @@ def test_cli_smoke_v4(tmp_path: Path):
     doc.saveas(dxf_path)
 
     cdir = tmp_path / "cli_cache"
-    env = {"CADPEEK_CACHE_DIR": str(cdir), "PATH": "/usr/bin:/bin"}
+    env = _cli_subproc_env(cdir)
 
     help_res = subprocess.run(
         [sys.executable, "-m", "cadpeek.cli", "--help"],
@@ -252,7 +271,7 @@ def test_cli_warm_cache_fast_path_under_500ms_and_zero_heavy_imports(tmp_path: P
     doc.saveas(dxf_path)
 
     cdir = tmp_path / "fast_cache"
-    env = {"CADPEEK_CACHE_DIR": str(cdir), "PATH": "/usr/bin:/bin"}
+    env = _cli_subproc_env(cdir)
 
     # Cold populate cache
     cold_res = subprocess.run(
@@ -325,6 +344,8 @@ def test_export_frames_auto_falls_back_to_richest_paperspace(tmp_path: Path):
     assert len(res_ps["frames"]) == 2
 
     # Legacy ezdxf auto-fallback chooses richest PaperSpace when Model has <= 1 frame
+    pytest.importorskip("shapely")
+    pytest.importorskip("pymupdf")
     res_ez = export_frames(dxf_path, layout="auto", engine="ezdxf", cache_dir=tmp_path / "cache_ez")
     assert res_ez["layout"] == "SheetSet"
     assert len(res_ez["frames"]) == 2
@@ -347,7 +368,7 @@ def test_cli_negative_bbox_space_separated_and_search_emits_equals(tmp_path: Pat
     assert "--bbox -" not in res["crop_cmd"]
     assert all("--bbox=" in h["crop_cmd"] for h in res["text_hits"])
 
-    env = {"CADPEEK_CACHE_DIR": str(cdir), "PATH": "/usr/bin:/bin"}
+    env = _cli_subproc_env(cdir)
     srch_cli = subprocess.run(
         [sys.executable, "-m", "cadpeek.cli", "search", str(dxf_path), "负坐标"],
         capture_output=True, text=True, check=True, env=env,
@@ -419,6 +440,8 @@ def test_query_overview_handles_bbox_and_crop_cad_lod_downgrade_over_15k(tmp_pat
     assert txt_out.dxf.handle not in ov_handles
 
     # Spy on crop_cad when query_handles_in_bbox returns > 15,000 handles
+    pytest.importorskip("shapely")
+    pytest.importorskip("pymupdf")
     huge_handles = {f"H{i}" for i in range(15005)}
     recorded: list[dict[str, object]] = []
     overview_calls: list[dict[str, object]] = []

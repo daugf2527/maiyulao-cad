@@ -7,8 +7,11 @@ import csv
 import math
 from pathlib import Path
 
-import ezdxf
-import pymupdf
+import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+pymupdf = pytest.importorskip("pymupdf")
+pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek.core import extract_content

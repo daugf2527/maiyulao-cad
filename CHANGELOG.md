@@ -2,6 +2,22 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [8.0.2] - 2026-12-09
+
+### Release & Installer Closed-Loop Fixes
+- **Version Bump to `8.0.2`**: Updated `rust/cadpeek_rs/Cargo.toml`, `pyproject.toml`, `package.json`, `src/cadpeek/__init__.py`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` (`Formula/maiyulao-cad.rb` intentionally stays on published `v8.0.1` hashes until `v8.0.2` release artifacts are generated).
+- **`install.sh` & `install.ps1` `GH_PROXY` + SHA-256 Closed-Loop**:
+  - Embedded `BUILTIN_SHA256` lookup tables covering all 6 published `v8.0.1` release binaries so mirror downloads still verify against pinned official hashes.
+  - Prioritized checksum resolution: (1) built-in `BUILTIN_SHA256` entry, (2) direct official GitHub `SHA256SUMS.txt` with short timeout (`8s` connect / `20s` max), (3) explicit user-trusted `GH_PROXY` fallback for `SHA256SUMS.txt` with clear notice (never falling back to unconfigured public mirrors for checksums; remains Fail-Closed otherwise).
+- **`npm/scripts/postinstall.js` Verification Hardening**:
+  - Preserved real published `BUILTIN_SHA256["8.0.1"]` checksums (without mislabeling them as `8.0.2`).
+  - Checks `BUILTIN_SHA256` first, then direct official `SHA256SUMS.txt` (`20s` timeout), then user-specified `GH_PROXY` only when direct fetch fails and `GH_PROXY` is explicitly configured; remains Fail-Closed when no trusted checksum can be resolved.
+
+### QA Remediation & Security Hardening
+- **Coordinate & Viewport Geometry (`BUG-01`–`BUG-04`)**: Fixed CLI/MCP `--norm` top-left Y-axis inversion with `[0, 1]` bounds validation, unified `$UCSXDIR` `auto_rotate` across Scene-IR & `annotate`, added PaperSpace viewport scale/clipping & viewport space isolation in `loops`, and fixed Scene-IR `normal.z=-1` `ELLIPSE` WCS center.
+- **Security & Resource Caps (`SEC-01`–`SEC-03`)**: Added `XrefSandboxPolicy` (`CADPEEK_XREF_SANDBOX`) and server upload/CTB validation, escaped `</script>` and HTML title in tile `index.html`, and capped MCP `Content-Length` (32 MB), CTB zlib decompression (16 MB), and CFB stream allocations (16 MB).
+- **Architecture & Stability (`ARCH-01`, `BUG-05`–`BUG-09`)**: Unified Scene-IR onto `CORE_DOC_CACHE` and `FONT_CACHE`, preserved `_rust_core` results when optional `ezdxf`/ODA are absent, replaced `.round()` bucket snapping with R*-tree + Union-Find clustering, fixed `ACAD_TABLE` 2D merged cell fills, CSV UTF-8-SIG BOM, and killable server timeout workers.
+
 ## [8.0.1] — Memory & Allocator Optimization (-64% Peak RSS)
 
 - **CLI `mimalloc` Global Allocator**: Enabled `mimalloc` (`default-features = false`) on Linux/macOS/Windows standalone CLI binaries (Android keeps native Bionic Scudo; PyO3 `cdylib` stays on system allocator for ABI safety), reported in `maiyulao-cad doctor --json` (`"allocator": "mimalloc"`).

@@ -3,12 +3,12 @@
 //! Pure-Rust, zero-new-dependency engineering hygiene evaluator and non-destructive
 //! DXF revision-cloud annotator powered by `acadrust` (`DxfWriter` / `DxfReader`).
 
-use crate::fidelity_ext::{extract_proxy_fallback, resolve_xref_path};
+use crate::fidelity_ext::{extract_proxy_fallback, resolve_external_image_path};
 use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
 use crate::shx_font::find_missing_shx_fonts;
 use crate::topology::{audit_doc, AuditOutcome};
 use crate::{
-    build_layer_states, decode_cad_text_rs, entity_is_visible, inspect_impl,
+    build_layer_states, decode_cad_text_rs, detect_ucs_deg, entity_is_visible, inspect_impl,
     resolve_active_layout, InspectOutput,
 };
 use acadrust::entities::ExtendedEntityData;
@@ -327,7 +327,7 @@ fn resolve_external_asset_exists(raw_path: &str, host_path: &Path) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if resolve_xref_path(trimmed, host_path).is_some() {
+    if resolve_external_image_path(trimmed, host_path).is_some() {
         return true;
     }
     let normalized = trimmed.replace('\\', "/");
@@ -794,12 +794,40 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
 
 /// Non-destructively clone `input_path`, draw AI revision-cloud callouts on a dedicated layer,
 /// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
+///
+/// Convenience wrapper using `layout = "auto"` and `auto_rotate = true`.
 pub fn annotate_review_dxf_rs(
     input_path: &str,
     out_dxf_path: &str,
     notes: &[ReviewAnnotation],
     include_audit_anomalies: bool,
     layer_name: Option<&str>,
+) -> Result<AnnotateReviewOutcome, String> {
+    annotate_review_dxf_with_opts(
+        input_path,
+        out_dxf_path,
+        notes,
+        include_audit_anomalies,
+        layer_name,
+        "auto",
+        true,
+    )
+}
+
+/// Non-destructively clone `input_path`, draw AI revision-cloud callouts on a dedicated layer,
+/// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
+///
+/// When `auto_rotate` is `true` and the active ModelSpace has a non-zero `$UCSXDIR` angle
+/// (`ucs_deg`), incoming `notes` coordinates (typically obtained from `inspect`/`search`/`query`)
+/// are inverse-rotated by `+ucs_deg` back into raw document WCS before writing to DXF.
+pub fn annotate_review_dxf_with_opts(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    include_audit_anomalies: bool,
+    layer_name: Option<&str>,
+    layout: &str,
+    auto_rotate: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
     if out_dxf_path.trim().is_empty() {
         return Err("Output DXF path must not be empty".to_string());
@@ -820,8 +848,24 @@ pub fn annotate_review_dxf_rs(
         doc.version = DxfVersion::AC1027;
     }
 
-    let layer_states = build_layer_states(&doc);
-    let (raw_layout, _br_h, _ents, _) = resolve_active_layout(&doc, "auto", &layer_states)?;
+    let layout_arg = if layout.trim().is_empty() {
+        "auto"
+    } else {
+        layout.trim()
+    };
+    let (raw_layout, ucs_deg) = {
+        let layer_states = build_layer_states(&doc);
+        let (rl, _br_h, ents, _) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
+        let deg = if auto_rotate {
+            detect_ucs_deg(&doc, &rl, &ents, &layer_states)
+        } else {
+            0.0
+        };
+        (rl, deg)
+    };
+    let do_inv_rot = ucs_deg.abs() > 1.0;
+    let inv_rad = ucs_deg.to_radians();
+    let (inv_cos, inv_sin) = (inv_rad.cos(), inv_rad.sin());
 
     let target_layer = layer_name
         .map(|s| s.trim())
@@ -846,15 +890,25 @@ pub fn annotate_review_dxf_rs(
 
     let mut placements: Vec<CalloutPlacement> = notes
         .iter()
-        .map(|n| CalloutPlacement {
-            cloud_x: n.x,
-            cloud_y: n.y,
-            text_x: n.x,
-            text_y: n.y,
-            message: n.message.clone(),
-            radius: n.radius,
-            severity: n.severity.clone(),
-            has_exact_coord: true,
+        .map(|n| {
+            let (wx, wy) = if do_inv_rot {
+                (
+                    n.x * inv_cos - n.y * inv_sin,
+                    n.x * inv_sin + n.y * inv_cos,
+                )
+            } else {
+                (n.x, n.y)
+            };
+            CalloutPlacement {
+                cloud_x: wx,
+                cloud_y: wy,
+                text_x: wx,
+                text_y: wy,
+                message: n.message.clone(),
+                radius: n.radius,
+                severity: n.severity.clone(),
+                has_exact_coord: true,
+            }
         })
         .collect();
 

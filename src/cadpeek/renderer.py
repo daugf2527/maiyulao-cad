@@ -113,6 +113,9 @@ def wcag_darken_rgb(
     return out
 
 
+_MAX_CTB_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+
+
 def _decompress_ctb_text(raw: bytes) -> str | None:
     """Extract plot style text from zlib-compressed or plain-text AutoCAD CTB bytes."""
     if not raw:
@@ -128,13 +131,16 @@ def _decompress_ctb_text(raw: bytes) -> str | None:
             candidate_offsets.append(pos)
 
     for offset in candidate_offsets:
+        dobj = zlib.decompressobj()
         try:
-            data = zlib.decompress(raw[offset:]).rstrip(b"\x00")
-            text = data.decode("utf-8", errors="replace")
-            if "plot_style" in text or "aci_table" in text:
-                return text
+            data = dobj.decompress(raw[offset:], _MAX_CTB_DECOMPRESSED_BYTES + 1)
         except zlib.error:
             continue
+        if len(data) > _MAX_CTB_DECOMPRESSED_BYTES or dobj.unconsumed_tail:
+            raise ValueError("CTB decompressed stream exceeds 16 MB safety limit")
+        text = data.rstrip(b"\x00").decode("utf-8", errors="replace")
+        if "plot_style" in text or "aci_table" in text:
+            return text
 
     if b"plot_style" in raw or b"aci_table" in raw:
         return raw.decode("utf-8", errors="replace")

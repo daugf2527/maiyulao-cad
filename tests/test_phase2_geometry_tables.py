@@ -6,7 +6,9 @@ from __future__ import annotations
 import math
 import time
 
-import ezdxf
+import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 from ezdxf.math import Matrix44
 
 from cadpeek.geometry import (
@@ -130,6 +132,7 @@ def test_compute_smart_bbox_spline_and_120_mirrored_inserts():
 
 
 def test_detect_frames_all_three_patterns():
+    pytest.importorskip("shapely")
     doc = ezdxf.new()
     msp = doc.modelspace()
     texts: list[dict] = []
@@ -185,6 +188,7 @@ def test_detect_frames_all_three_patterns():
 
 
 def test_analyze_circles_and_rings_1200_circles():
+    pytest.importorskip("shapely")
     doc = ezdxf.new()
     msp = doc.modelspace()
 
@@ -232,6 +236,7 @@ def test_analyze_circles_and_rings_1200_circles():
 
 
 def test_extract_grid_tables_merged_header_and_chinese_cells():
+    pytest.importorskip("shapely")
     doc = ezdxf.new()
     msp = doc.modelspace()
 
@@ -284,7 +289,7 @@ def test_extract_grid_tables_merged_header_and_chinese_cells():
 
 
 def test_dimension_bbox_ucs_rotation_and_pdf_fallback():
-    import pymupdf
+    pymupdf = pytest.importorskip("pymupdf")
 
     doc = ezdxf.new()
     msp = doc.modelspace()
@@ -333,6 +338,7 @@ def test_dimension_bbox_ucs_rotation_and_pdf_fallback():
 
 
 def test_extract_grid_tables_ignores_outer_sheet_border_and_dense_contours():
+    pytest.importorskip("shapely")
     doc = ezdxf.new()
     msp = doc.modelspace()
 

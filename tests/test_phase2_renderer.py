@@ -7,10 +7,12 @@ import time
 import zlib
 from pathlib import Path
 
-import ezdxf
-import pymupdf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+pymupdf = pytest.importorskip("pymupdf")
 from ezdxf.addons import acadctb
+pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek.renderer import (

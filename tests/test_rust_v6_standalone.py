@@ -21,9 +21,10 @@ import subprocess
 import zlib
 from pathlib import Path
 
-import ezdxf
-import pymupdf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+pymupdf = pytest.importorskip("pymupdf")
 
 from cadpeek import _rust_core
 

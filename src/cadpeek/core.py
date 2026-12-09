@@ -79,6 +79,36 @@ def _legacy_ezdxf_available() -> bool:
         return False
 
 
+def _require_legacy_deps(*pkgs: str) -> None:
+    """Raise a clear RuntimeError if optional `[legacy]` Python dependencies are missing."""
+    import importlib.util
+
+    missing: list[str] = []
+    for pkg in pkgs:
+        try:
+            if importlib.util.find_spec(pkg) is None:
+                missing.append(pkg)
+        except Exception:
+            missing.append(pkg)
+    if missing:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package(s): {', '.join(missing)}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        )
+
+
+class _InvalidRegexError(re.error, ValueError):
+    """Regex syntax error compatible with both `re.error` and `ValueError` callers."""
+
+
+def _compile_search_pattern(pattern: str, regex: bool = True) -> tuple[str, re.Pattern[str]]:
+    eff_pattern = pattern if regex else re.escape(pattern)
+    try:
+        return eff_pattern, re.compile(eff_pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise _InvalidRegexError(f"Invalid regex pattern: {exc.msg}", exc.pattern, exc.pos) from exc
+
+
 def _merge_font_dirs(font_dirs: list[Path] | list[str] | None) -> list[Path] | None:
     if font_dirs is None:
         return None
@@ -216,12 +246,22 @@ def prepare_doc_and_layout(
     cache_slot: str = "raw",
 ) -> PreparedDoc:
     """Legacy ezdxf path: probe DWG, convert/cache DXF, decode text/fonts, embed XREFs, resolve layout/UCS."""
-    from ezdxf.math import Matrix44
+    _require_legacy_deps("ezdxf")
+    try:
+        from ezdxf.math import Matrix44
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package: {exc.name or 'ezdxf'}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        ) from exc
 
     from .geometry import get_layer_states
     from .xrefs import embed_local_xrefs, find_companion_assets, probe_dwg_header
 
     src_p = _validate_src_file(src)
+    xref_sandbox = os.environ.get("CADPEEK_XREF_SANDBOX", "").strip()
+    xref_sandbox_lower = xref_sandbox.lower()
+    eff_embed_xrefs = bool(embed_xrefs) and xref_sandbox_lower != "disabled"
     with trace_stage("doc.prepare", file=src_p.name, cache_slot=cache_slot) as tf:
         probe = probe_dwg_header(src_p)
         tf["dwg_ver"] = probe.get("version_code") or src_p.suffix.lower()
@@ -230,7 +270,7 @@ def prepare_doc_and_layout(
         eff_fonts = _merge_font_dirs(font_dirs)
 
         limit = _mem_cache_limit()
-        cache_key = _doc_cache_key(sig, dxf_path, eff_fonts, embed_xrefs, cache_slot) if limit > 0 else None
+        cache_key = _doc_cache_key(sig, dxf_path, eff_fonts, eff_embed_xrefs, cache_slot) if limit > 0 else None
         cached_entry = None
         if cache_key is not None:
             with _DOC_MEM_LOCK:
@@ -242,15 +282,26 @@ def prepare_doc_and_layout(
         if cached_entry is not None:
             doc, assets, embedded_xrefs, meta = cached_entry
         else:
-            doc = load_decoded_doc(dxf_path, font_dirs=eff_fonts)
+            try:
+                doc = load_decoded_doc(dxf_path, font_dirs=eff_fonts)
+            except ImportError as exc:
+                raise RuntimeError(
+                    f"Legacy CAD fallback requires missing optional package: {exc.name or 'ezdxf'}. "
+                    "Install optional extras: pip install maiyulao-cad[legacy]"
+                ) from exc
             assets = find_companion_assets(src_p, doc)
             embedded_xrefs = []
-            if embed_xrefs:
+            if eff_embed_xrefs:
                 t_xr = time.perf_counter()
                 sdir = src_p.parent
+                if xref_sandbox_lower.startswith("strict:"):
+                    strict_dir = Path(xref_sandbox[7:]).expanduser().resolve()
+                    search_dirs = [strict_dir] if strict_dir.is_dir() else []
+                else:
+                    search_dirs = [sdir, sdir / "xref", sdir / "XREF", sdir / "images"]
                 embedded_xrefs = embed_local_xrefs(
                     doc,
-                    [sdir, sdir / "xref", sdir / "XREF", sdir / "images"],
+                    search_dirs,
                     convert_dwg_fn=lambda p: ensure_dxf(p, cache_dir=cache_dir)[0],
                 )
                 if embedded_xrefs:
@@ -530,7 +581,7 @@ def inspect_cad(
     cdir.mkdir(parents=True, exist_ok=True)
     with trace_stage("inspect.pipeline", file=src_p.name, theme=theme, no_preview=no_preview) as tf:
         sig, ctb_map = file_sha256(src_p), _load_ctb_map(ctb)
-        from .rust_bridge import get_engine_mode, try_rust_inspect, try_rust_render
+        from .rust_bridge import _legacy_fallback_available, get_engine_mode, try_rust_inspect, try_rust_render
 
         if use_cache:
             cached, db_path = SpatialIndexCache.try_load_cached_inspect(cdir, sig, layout, auto_rotate, y_tol)
@@ -554,6 +605,7 @@ def inspect_cad(
                     )
                     if rust_rendered is None:
                         fallback_eng = "mpl" if engine == "mpl" else "pymupdf"
+                        _require_legacy_deps("ezdxf", *(() if fallback_eng == "mpl" else ("pymupdf",)))
                         render_slot = f"render:{theme}:{ctb or ''}"
                         prep = prepare_doc_and_layout(
                             src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot=render_slot
@@ -596,7 +648,7 @@ def inspect_cad(
                     )
                     if rust_rendered is None:
                         rust_render_ok = False
-                if rust_render_ok or not _legacy_ezdxf_available():
+                if rust_render_ok or not _legacy_fallback_available(src_p):
                     payload["preview_jpg"] = str(preview_path) if (preview_path and preview_path.is_file()) else None
                     t_sq = time.perf_counter()
                     cache_payload = {**payload, "_cache_opts": {"auto_rotate": bool(auto_rotate), "y_tol": float(y_tol)}}
@@ -614,6 +666,7 @@ def inspect_cad(
                     prune_cache(cdir, get_cache_max_bytes())
                     return payload
 
+        _require_legacy_deps("ezdxf", "shapely")
         from .geometry import analyze_geometry_and_colors, detect_frames
 
         prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
@@ -698,9 +751,11 @@ def inspect_cad(
 def search_cad(
     file: str | Path, pattern: str, *, layout: str = "auto", auto_rotate: bool = True,
     context: float = 60.0, pad: float | None = None, cache_dir: Path | None = None,
+    regex: bool = True,
 ) -> dict[str, Any]:
-    """Query indexed SQLite texts, vertical labels, dimensions & tables via regex without re-parsing."""
-    with trace_stage("search.sqlite", file=Path(file).name, pattern=pattern) as tf:
+    """Query indexed SQLite texts, vertical labels, dimensions & tables via regex or literal substring."""
+    eff_pattern, pat = _compile_search_pattern(pattern, regex=regex)
+    with trace_stage("search.sqlite", file=Path(file).name, pattern=pattern, regex=regex) as tf:
         cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
         eff_pad = float(pad if pad is not None else context)
         info = inspect_cad(file, layout=layout, auto_rotate=auto_rotate, no_preview=True, cache_dir=cdir)
@@ -709,8 +764,7 @@ def search_cad(
         mk_cmd = lambda x0, y0, x1, y1: f'cadpeek crop "{src_str}"{ly_opt} --bbox={x0:.1f},{y0:.1f},{x1:.1f},{y1:.1f}'
 
         text_hits = [{**h, "type": h.get("etype", "TEXT"), "crop_cmd": mk_cmd(h["x"] - eff_pad, h["y"] - eff_pad, h["x"] + eff_pad, h["y"] + eff_pad)}
-                     for h in SpatialIndexCache.search_texts(Path(info["cache_sqlite"]), pattern)]
-        pat = re.compile(pattern, re.IGNORECASE)
+                     for h in SpatialIndexCache.search_texts(Path(info["cache_sqlite"]), eff_pattern)]
         vertical_hits = [v for v in info.get("vertical_labels", []) if pat.search(v.get("text", ""))]
         dim_hits = [d for d in info.get("dimensions", []) if pat.search(d.get("shown", ""))]
         table_hits = [tb for tb in info.get("tables", []) if any(pat.search(r) for r in tb.get("rows", []))]
@@ -803,6 +857,7 @@ def crop_cad(
         })
 
         fallback_eng = "mpl" if engine == "mpl" else "pymupdf"
+        _require_legacy_deps("ezdxf", *(() if fallback_eng == "mpl" else ("pymupdf",)))
         render_slot = f"render:{theme}:{ctb or ''}"
         prep = prepare_doc_and_layout(file, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot=render_slot)
         vis_count = int(info.get("geometry", {}).get("visible_entities") or 0)
@@ -849,8 +904,15 @@ def export_pdf(
     if rust_pdf is not None:
         return out_p
 
-    import pymupdf
-    from ezdxf.math import Matrix44
+    _require_legacy_deps("ezdxf", "pymupdf")
+    try:
+        import pymupdf
+        from ezdxf.math import Matrix44
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package: {exc.name or 'ezdxf/pymupdf'}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        ) from exc
 
     from .geometry import compute_smart_bbox, entity_visible
     from .renderer import (
@@ -925,7 +987,14 @@ def export_frames(
     if rust_frames is not None:
         return rust_frames
 
-    import pymupdf
+    _require_legacy_deps("ezdxf", "shapely", "pymupdf")
+    try:
+        import pymupdf
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package: {exc.name or 'pymupdf'}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        ) from exc
 
     from .geometry import detect_frames, entity_visible
     from .renderer import (
@@ -1061,24 +1130,31 @@ def audit_drawing(
     if rust_audit is not None:
         return rust_audit
 
-    from .audit import audit_cad
+    _require_legacy_deps("ezdxf", "shapely", "networkx")
+    try:
+        from .audit import audit_cad
 
-    cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
-    prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
-    content = extract_content(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
-    res = audit_cad(
-        prep.doc,
-        prep.layout,
-        prep.layer_states,
-        content["texts"],
-        content["dims"],
-        content["tables"],
-        rot_mat=prep.rot_mat,
-        tol_ratio=tol_ratio,
-        search_radius=search_radius,
-        gap_tol=gap_tol,
-        layer_filter=layer_filter,
-    )
+        cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
+        prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
+        content = extract_content(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
+        res = audit_cad(
+            prep.doc,
+            prep.layout,
+            prep.layer_states,
+            content["texts"],
+            content["dims"],
+            content["tables"],
+            rot_mat=prep.rot_mat,
+            tol_ratio=tol_ratio,
+            search_radius=search_radius,
+            gap_tol=gap_tol,
+            layer_filter=layer_filter,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package: {exc.name or 'ezdxf/shapely/networkx'}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        ) from exc
     return {
         "source": str(prep.src),
         "layout": decode_cad_text(prep.layout.name),
@@ -1136,25 +1212,32 @@ def stats_drawing(
             rust_stats["csv_files"] = csv_files
             return rust_stats
 
-    from .geometry import analyze_geometry_and_colors
-    from .stats import compute_drawing_stats
+    _require_legacy_deps("ezdxf", "shapely")
+    try:
+        from .geometry import analyze_geometry_and_colors
+        from .stats import compute_drawing_stats
 
-    cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
-    prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
-    content = extract_content(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
-    geom = analyze_geometry_and_colors(
-        prep.doc, prep.layout, prep.layer_states, content["texts"], rot_mat=prep.rot_mat
-    )
-    stats = compute_drawing_stats(
-        prep.doc,
-        prep.layout,
-        prep.layer_states,
-        content,
-        geom=geom,
-        rot_mat=prep.rot_mat,
-        layer_filter=layer_filter,
-        region_bbox=norm_region,
-    )
+        cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
+        prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
+        content = extract_content(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
+        geom = analyze_geometry_and_colors(
+            prep.doc, prep.layout, prep.layer_states, content["texts"], rot_mat=prep.rot_mat
+        )
+        stats = compute_drawing_stats(
+            prep.doc,
+            prep.layout,
+            prep.layer_states,
+            content,
+            geom=geom,
+            rot_mat=prep.rot_mat,
+            layer_filter=layer_filter,
+            region_bbox=norm_region,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package: {exc.name or 'ezdxf/shapely'}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        ) from exc
     csv_files = (
         export_stats_csv(stats, Path(csv_dir).expanduser().resolve(), prefix=csv_prefix)
         if csv_dir is not None
@@ -1190,9 +1273,14 @@ def diff_drawings(
     src_old = _validate_src_file(file_old)
     src_new = _validate_src_file(file_new)
 
-    from .rust_bridge import try_rust_diff
+    from .rust_bridge import _legacy_fallback_available, try_rust_diff
 
-    need_legacy_only = bool(out_dxf is not None or ignore_layers) and engine == "auto" and _legacy_ezdxf_available()
+    need_legacy_only = (
+        bool(out_dxf is not None or ignore_layers)
+        and engine == "auto"
+        and _legacy_fallback_available(src_old)
+        and _legacy_fallback_available(src_new)
+    )
     if not need_legacy_only:
         rust_diff = try_rust_diff(
             src_old,
@@ -1207,8 +1295,15 @@ def diff_drawings(
         if rust_diff is not None:
             return rust_diff
 
-    from .diff import diff_cad_docs, render_redline_pdf_and_jpg
-    from .geometry import analyze_geometry_and_colors
+    _require_legacy_deps("ezdxf", "shapely")
+    try:
+        from .diff import diff_cad_docs, render_redline_pdf_and_jpg
+        from .geometry import analyze_geometry_and_colors
+    except ImportError as exc:
+        raise RuntimeError(
+            f"Legacy CAD fallback requires missing optional package: {exc.name or 'ezdxf/shapely'}. "
+            "Install optional extras: pip install maiyulao-cad[legacy]"
+        ) from exc
 
     with trace_stage("diff.pipeline", old=src_old.name, new=src_new.name) as tf:
         cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
@@ -1292,6 +1387,7 @@ def query_entities(
     file: str | Path,
     *,
     layout: str = "auto",
+    auto_rotate: bool = True,
     bbox: tuple[float, float, float, float] | list[float] | None = None,
     norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
     layers: list[str] | None = None,
@@ -1303,12 +1399,15 @@ def query_entities(
 ) -> dict[str, Any]:
     """Query normalized CAD entities with RTree spatial & layer/type/block filters."""
     src_p = _validate_src_file(file)
-    resolved_bbox = _resolve_world_bbox_arg(src_p, bbox, norm_bbox, layout=layout, cache_dir=cache_dir)
+    resolved_bbox = _resolve_world_bbox_arg(
+        src_p, bbox, norm_bbox, layout=layout, auto_rotate=auto_rotate, cache_dir=cache_dir
+    )
     from .rust_bridge import try_rust_query
 
     return try_rust_query(
         src_p,
         layout=layout,
+        auto_rotate=auto_rotate,
         bbox=resolved_bbox,
         layers=layers,
         etypes=etypes,
@@ -1322,6 +1421,7 @@ def list_block_instances(
     file: str | Path,
     *,
     layout: str = "auto",
+    auto_rotate: bool = True,
     block_filter: str | None = None,
     bbox: tuple[float, float, float, float] | list[float] | None = None,
     norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
@@ -1331,12 +1431,15 @@ def list_block_instances(
 ) -> dict[str, Any]:
     """List expanded block & MINSERT instances with ATTRIBs and RTree spatial filter."""
     src_p = _validate_src_file(file)
-    resolved_bbox = _resolve_world_bbox_arg(src_p, bbox, norm_bbox, layout=layout, cache_dir=cache_dir)
+    resolved_bbox = _resolve_world_bbox_arg(
+        src_p, bbox, norm_bbox, layout=layout, auto_rotate=auto_rotate, cache_dir=cache_dir
+    )
     from .rust_bridge import try_rust_block_instances
 
     return try_rust_block_instances(
         src_p,
         layout=layout,
+        auto_rotate=auto_rotate,
         block_filter=block_filter,
         bbox=resolved_bbox,
         layer_filter=layer_filter,
@@ -1348,6 +1451,7 @@ def extract_loops(
     file: str | Path,
     *,
     layout: str = "auto",
+    auto_rotate: bool = True,
     layers: list[str] | None = None,
     bbox: tuple[float, float, float, float] | list[float] | None = None,
     norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
@@ -1358,12 +1462,15 @@ def extract_loops(
 ) -> dict[str, Any]:
     """Extract closed polygon loops, net union areas, and contained texts."""
     src_p = _validate_src_file(file)
-    resolved_bbox = _resolve_world_bbox_arg(src_p, bbox, norm_bbox, layout=layout, cache_dir=cache_dir)
+    resolved_bbox = _resolve_world_bbox_arg(
+        src_p, bbox, norm_bbox, layout=layout, auto_rotate=auto_rotate, cache_dir=cache_dir
+    )
     from .rust_bridge import try_rust_loops
 
     return try_rust_loops(
         src_p,
         layout=layout,
+        auto_rotate=auto_rotate,
         layers=layers,
         bbox=resolved_bbox,
         min_area=min_area,
@@ -1425,13 +1532,23 @@ def annotate_drawing(
     notes: list[dict[str, Any]] | None = None,
     include_audit: bool = False,
     layer: str | None = None,
+    layout: str = "auto",
+    auto_rotate: bool = True,
 ) -> dict[str, Any]:
     """Write non-destructive UTF-8 DXF review callouts onto a dedicated layer."""
     src_p = _validate_src_file(file)
     out_p = Path(out).expanduser().resolve()
     from .rust_bridge import try_rust_annotate
 
-    return try_rust_annotate(src_p, out_p, notes=notes, include_audit=include_audit, layer=layer)
+    return try_rust_annotate(
+        src_p,
+        out_p,
+        notes=notes,
+        include_audit=include_audit,
+        layer=layer,
+        layout=layout,
+        auto_rotate=auto_rotate,
+    )
 
 
 def doctor() -> dict[str, Any]:

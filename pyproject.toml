@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "maiyulao-cad"
-version = "8.0.1"
+version = "8.0.2"
 description = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust Scene-IR CAD (.dwg/.dxf) viewer, vector PDF/SVG exporter, closed-loop & engineering audit CLI/SDK/MCP."
 readme = "README.md"
 requires-python = ">=3.10"

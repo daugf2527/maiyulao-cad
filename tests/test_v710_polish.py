@@ -7,8 +7,9 @@ import os
 import subprocess
 from pathlib import Path
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"

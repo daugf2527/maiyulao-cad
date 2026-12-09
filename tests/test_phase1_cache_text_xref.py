@@ -10,9 +10,10 @@ import threading
 import time
 from pathlib import Path
 
-import ezdxf
-from ezdxf import xref as ez_xref
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+from ezdxf import xref as ez_xref
 
 
 def _make_valid_single_byte_shx() -> bytes:

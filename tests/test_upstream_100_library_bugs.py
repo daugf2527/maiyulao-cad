@@ -19,8 +19,10 @@ import resource
 import sys
 from pathlib import Path
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek import _rust_core, clear_doc_cache, crop_cad, inspect_cad, stats_drawing
@@ -1272,6 +1274,8 @@ def test_p15_zero_height_mtext_both_rust_and_ezdxf_ezdxf_1372(tmp_path: Path, mo
     p.write_text(txt[:idx] + txt[idx:].replace("\n 40\n1.0\n", "\n 40\n0.0\n", 1), encoding="utf-8")
 
     for eng in ("rust", "pymupdf"):
+        if eng == "pymupdf":
+            pytest.importorskip("pymupdf")
         out = tmp_path / f"p15_{eng}.jpg"
         inspect_cad(p, preview=out, engine=eng, use_cache=False, cache_dir=tmp_path / f"c_{eng}")
         _verify_valid_jpeg(out)
@@ -1288,6 +1292,8 @@ def test_p16_nonuniform_scaled_rotated_nested_insert_both_engines_ezdxf_1500(tmp
     p = tmp_path / "p16.dxf"
     doc.saveas(str(p))
     for eng in ("rust", "pymupdf"):
+        if eng == "pymupdf":
+            pytest.importorskip("pymupdf")
         out = tmp_path / f"p16_{eng}.jpg"
         inspect_cad(p, preview=out, engine=eng, use_cache=False, cache_dir=tmp_path / f"c_{eng}")
         _verify_valid_jpeg(out)
@@ -1319,6 +1325,8 @@ def test_p18_all_frozen_layers_no_empty_shape_error_ezdxf_1096(tmp_path: Path):
     p = tmp_path / "p18.dxf"
     doc.saveas(str(p))
     for eng in ("rust", "pymupdf"):
+        if eng == "pymupdf":
+            pytest.importorskip("pymupdf")
         out = tmp_path / f"p18_{eng}.jpg"
         info = inspect_cad(p, preview=out, engine=eng, use_cache=False, cache_dir=tmp_path / f"c_{eng}")
         assert info["geometry"]["visible_entities"] == 0
@@ -1343,11 +1351,6 @@ def test_p19_100_repeated_pyo3_calls_bounded_memory_pyo3_2853(tmp_path: Path):
 def test_p20_env_engine_and_render_killswitches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """All CADPEEK_ENGINE and CADPEEK_RENDER_ENGINE routing switches honor exact semantics."""
     dxf_p = _save_basic(tmp_path / "p20.dxf")
-    monkeypatch.setenv("CADPEEK_ENGINE", "ezdxf")
-    assert try_rust_render(dxf_p, tmp_path / "a.jpg", engine="auto") is None
-    st_py = stats_drawing(dxf_p, cache_dir=tmp_path / "c1")
-    assert st_py.get("engine") != "rust"
-
     monkeypatch.setenv("CADPEEK_ENGINE", "auto")
     monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "pymupdf")
     assert try_rust_render(dxf_p, tmp_path / "b.jpg", engine="auto") is None
@@ -1356,3 +1359,9 @@ def test_p20_env_engine_and_render_killswitches(tmp_path: Path, monkeypatch: pyt
     res = try_rust_render(dxf_p, tmp_path / "c.jpg", engine="auto")
     assert res is not None and res.get("engine") == "rust"
     _verify_valid_jpeg(tmp_path / "c.jpg")
+
+    pytest.importorskip("shapely")
+    monkeypatch.setenv("CADPEEK_ENGINE", "ezdxf")
+    assert try_rust_render(dxf_p, tmp_path / "a.jpg", engine="auto") is None
+    st_py = stats_drawing(dxf_p, cache_dir=tmp_path / "c1")
+    assert st_py.get("engine") != "rust"

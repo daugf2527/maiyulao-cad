@@ -9,13 +9,13 @@ use crate::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_rs, search_catalog_rs,
     split_frames_export_rs, split_frames_export_with_shx_rs,
 };
-use crate::health_annotate::{annotate_review_dxf_rs, compute_health_rs, ReviewAnnotation};
+use crate::health_annotate::{annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation};
 use crate::pdf_export::export_pdf_impl;
 use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_options,
 };
 use crate::scene_ir::{
-    extract_closed_loops_rs, list_block_instances_rs, query_scene_entities_rs,
+    extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
 };
 use crate::svg_labels::{export_labels_json_rs, export_svg_rs};
 use crate::tiles::generate_tiles_with_shx_rs;
@@ -35,6 +35,8 @@ const DEFAULT_INSPECT_MAX_TEXTS: usize = 150;
 const DEFAULT_TEXT_ROWS_BYTE_BUDGET: usize = 24_000;
 const DEFAULT_SEARCH_LIMIT: usize = 100;
 const DEFAULT_AUDIT_MAX_ANOMALIES: usize = 150;
+pub const MAX_MCP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MCP_HEADER_LINES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireFraming {
@@ -70,17 +72,26 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Read the next JSON-RPC 2.0 message from `reader`, auto-detecting either
-/// `Content-Length: N\r\n\r\n` framing or newline-delimited JSON lines.
-pub fn read_next_mcp_message<R: BufRead>(
+#[derive(Debug, Clone)]
+struct McpFrameError {
+    message: String,
+    framing: WireFraming,
+    code: i64,
+    recoverable: bool,
+}
+
+fn read_next_mcp_message_ex<R: BufRead>(
     reader: &mut R,
-) -> Result<Option<(String, WireFraming)>, String> {
+) -> Result<Option<(String, WireFraming)>, McpFrameError> {
     let mut first_line = String::new();
     loop {
         first_line.clear();
-        let n = reader
-            .read_line(&mut first_line)
-            .map_err(|e| format!("MCP stdin read failed: {e}"))?;
+        let n = reader.read_line(&mut first_line).map_err(|e| McpFrameError {
+            message: format!("MCP stdin read failed: {e}"),
+            framing: WireFraming::Newline,
+            code: -32700,
+            recoverable: false,
+        })?;
         if n == 0 {
             return Ok(None);
         }
@@ -89,44 +100,137 @@ pub fn read_next_mcp_message<R: BufRead>(
             continue;
         }
         if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if trimmed.len() > MAX_MCP_MESSAGE_BYTES {
+                return Err(McpFrameError {
+                    message: format!(
+                        "Invalid Request: message length {} exceeds maximum allowed {} bytes",
+                        trimmed.len(),
+                        MAX_MCP_MESSAGE_BYTES
+                    ),
+                    framing: WireFraming::Newline,
+                    code: -32600,
+                    recoverable: true,
+                });
+            }
             return Ok(Some((trimmed.to_string(), WireFraming::Newline)));
         }
         // Check for LSP/MCP Content-Length header framing
-        let mut content_length: Option<usize> = parse_content_length_header(trimmed);
+        let mut saw_cl_header = false;
+        let mut content_length: Option<Result<usize, String>> =
+            parse_content_length_header_checked(trimmed, &mut saw_cl_header);
         let mut header_line = String::new();
+        let mut header_count = 1usize;
         loop {
             header_line.clear();
-            let hn = reader
-                .read_line(&mut header_line)
-                .map_err(|e| format!("MCP header read failed: {e}"))?;
+            let hn = reader.read_line(&mut header_line).map_err(|e| McpFrameError {
+                message: format!("MCP header read failed: {e}"),
+                framing: if saw_cl_header || trimmed.contains(':') {
+                    WireFraming::ContentLength
+                } else {
+                    WireFraming::Newline
+                },
+                code: -32700,
+                recoverable: false,
+            })?;
             if hn == 0 {
-                return Err("Unexpected EOF while reading MCP headers".to_string());
+                return Err(McpFrameError {
+                    message: "Unexpected EOF while reading MCP headers".to_string(),
+                    framing: if saw_cl_header || trimmed.contains(':') {
+                        WireFraming::ContentLength
+                    } else {
+                        WireFraming::Newline
+                    },
+                    code: -32700,
+                    recoverable: false,
+                });
             }
             let htrim = header_line.trim();
             if htrim.is_empty() {
                 break;
             }
+            header_count += 1;
+            if header_count > MAX_MCP_HEADER_LINES {
+                return Err(McpFrameError {
+                    message: format!(
+                        "Invalid Request: MCP header count exceeds maximum {MAX_MCP_HEADER_LINES}"
+                    ),
+                    framing: WireFraming::ContentLength,
+                    code: -32600,
+                    recoverable: false,
+                });
+            }
             if content_length.is_none() {
-                content_length = parse_content_length_header(htrim);
+                content_length = parse_content_length_header_checked(htrim, &mut saw_cl_header);
             }
         }
-        let len = content_length.ok_or_else(|| {
-            format!("Invalid MCP framing: expected JSON or Content-Length header, got '{trimmed}'")
-        })?;
+        let len = match content_length {
+            None => {
+                return Err(McpFrameError {
+                    message: format!(
+                        "Invalid MCP framing: expected JSON or Content-Length header, got '{trimmed}'"
+                    ),
+                    framing: WireFraming::Newline,
+                    code: -32700,
+                    recoverable: false,
+                });
+            }
+            Some(Err(e)) => {
+                return Err(McpFrameError {
+                    message: format!("Invalid Request: {e}"),
+                    framing: WireFraming::ContentLength,
+                    code: -32600,
+                    recoverable: false,
+                });
+            }
+            Some(Ok(len)) => len,
+        };
+        if len > MAX_MCP_MESSAGE_BYTES {
+            return Err(McpFrameError {
+                message: format!(
+                    "Invalid Request: Content-Length {len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                ),
+                framing: WireFraming::ContentLength,
+                code: -32600,
+                recoverable: false,
+            });
+        }
         let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| format!("MCP body read_exact({len}) failed: {e}"))?;
-        let body = String::from_utf8(buf)
-            .map_err(|e| format!("MCP body is not valid UTF-8: {e}"))?;
+        reader.read_exact(&mut buf).map_err(|e| McpFrameError {
+            message: format!("MCP body read_exact({len}) failed: {e}"),
+            framing: WireFraming::ContentLength,
+            code: -32700,
+            recoverable: false,
+        })?;
+        let body = String::from_utf8(buf).map_err(|e| McpFrameError {
+            message: format!("MCP body is not valid UTF-8: {e}"),
+            framing: WireFraming::ContentLength,
+            code: -32700,
+            recoverable: false,
+        })?;
         return Ok(Some((body, WireFraming::ContentLength)));
     }
 }
 
-fn parse_content_length_header(line: &str) -> Option<usize> {
+/// Read the next JSON-RPC 2.0 message from `reader`, auto-detecting either
+/// `Content-Length: N\r\n\r\n` framing or newline-delimited JSON lines.
+pub fn read_next_mcp_message<R: BufRead>(
+    reader: &mut R,
+) -> Result<Option<(String, WireFraming)>, String> {
+    read_next_mcp_message_ex(reader).map_err(|e| e.message)
+}
+
+fn parse_content_length_header_checked(
+    line: &str,
+    saw_cl_header: &mut bool,
+) -> Option<Result<usize, String>> {
     let (name, val) = line.split_once(':')?;
     if name.trim().eq_ignore_ascii_case("content-length") {
-        val.trim().parse::<usize>().ok()
+        *saw_cl_header = true;
+        let raw = val.trim();
+        Some(
+            raw.parse::<usize>()
+                .map_err(|_| format!("invalid Content-Length value '{raw}'")),
+        )
     } else {
         None
     }
@@ -162,29 +266,37 @@ pub fn write_mcp_response<W: Write>(
         .map_err(|e| format!("MCP stdout flush failed: {e}"))
 }
 
+pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    loop {
+        match read_next_mcp_message_ex(reader) {
+            Ok(None) => break,
+            Ok(Some((msg, framing))) => {
+                if let Some(resp) = handle_mcp_message(&msg) {
+                    write_mcp_response(writer, &resp, framing)?;
+                }
+            }
+            Err(e) => {
+                let err = jsonrpc_error(Value::Null, e.code, &e.message);
+                write_mcp_response(writer, &err, e.framing)?;
+                if !e.recoverable {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF.
 pub fn run_mcp_stdio_server() -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-
-    loop {
-        match read_next_mcp_message(&mut reader) {
-            Ok(None) => break,
-            Ok(Some((msg, framing))) => {
-                if let Some(resp) = handle_mcp_message(&msg) {
-                    write_mcp_response(&mut writer, &resp, framing)?;
-                }
-            }
-            Err(e) => {
-                let err = jsonrpc_error(Value::Null, -32700, &e);
-                write_mcp_response(&mut writer, &err, WireFraming::Newline)?;
-                break;
-            }
-        }
-    }
-    Ok(())
+    run_mcp_stdio_with_rw(&mut reader, &mut writer)
 }
 
 /// Process a single JSON-RPC 2.0 message and return an optional JSON response string.
@@ -509,6 +621,21 @@ fn resolve_bbox_or_norm_cached(
     }
     if let Some(n_val) = args.get("norm").filter(|v| !v.is_null()) {
         let (u0, v0, u1, v1) = parse_bbox_value(n_val)?;
+        if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
+            || !(0.0..=1.0).contains(&u0)
+            || !(0.0..=1.0).contains(&v0)
+            || !(0.0..=1.0).contains(&u1)
+            || !(0.0..=1.0).contains(&v1)
+        {
+            return Err(format!(
+                "InvalidBBox: --norm expects normalized [0.0..1.0] fractions, got ({u0}, {v0}, {u1}, {v1})"
+            ));
+        }
+        if u0 == u1 || v0 == v1 {
+            return Err(format!(
+                "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
+            ));
+        }
         let cached = load_cad_doc_cached(file)?;
         let (xmin, ymin, xmax, ymax) =
             compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
@@ -516,9 +643,9 @@ fn resolve_bbox_or_norm_cached(
         let h = (ymax - ymin).abs();
         return Ok(Some((
             xmin + w * u0.min(u1),
-            ymin + h * v0.min(v1),
+            ymax - h * v0.max(v1),
             xmin + w * u0.max(u1),
-            ymin + h * v0.max(v1),
+            ymax - h * v0.min(v1),
         )));
     }
     Ok(None)
@@ -690,6 +817,7 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
 fn tool_cad_query(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
     let bbox = opt_bbox4(args, "bbox")?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
     let layers = opt_string_list(args, "layers");
     let types = opt_string_list(args, "types");
@@ -697,9 +825,10 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
     let include_points = opt_bool(args, "include_points", false);
     let limit = opt_usize(args, "limit", 200);
 
-    let res = query_scene_entities_rs(
+    let res = query_scene_entities_rs_opts(
         file,
         layout,
+        !no_rotate,
         bbox,
         &layers,
         &types,
@@ -731,7 +860,15 @@ fn tool_cad_stats(args: &Value) -> Result<Value, String> {
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let res = list_block_instances_rs(file, layout, block_filter, bb, layer, limit)?;
+        let res = list_block_instances_rs_opts(
+            file,
+            layout,
+            !no_rotate,
+            block_filter,
+            bb,
+            layer,
+            limit,
+        )?;
         return serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
@@ -740,7 +877,7 @@ fn tool_cad_stats(args: &Value) -> Result<Value, String> {
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
         fs::create_dir_all(d).map_err(|e| format!("Failed creating csv_dir: {e}"))?;
-        let mut b_csv = String::from("block,count,dynamic_count,layers\n");
+        let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
         for b in &res.by_block {
             b_csv.push_str(&format!(
                 "{},{},{},{}\n",
@@ -753,7 +890,7 @@ fn tool_cad_stats(args: &Value) -> Result<Value, String> {
         fs::write(d.join("blocks.csv"), b_csv)
             .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
 
-        let mut l_csv = String::from("layer,entity_count,total_length,closed_area\n");
+        let mut l_csv = String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
         for l in &res.by_layer {
             l_csv.push_str(&format!(
                 "{},{},{:.3},{:.3}\n",
@@ -778,15 +915,17 @@ fn tool_cad_stats(args: &Value) -> Result<Value, String> {
 fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
     let layers = opt_string_list(args, "layers");
     let bbox = opt_bbox4(args, "bbox")?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
     let min_area = opt_f64(args, "min_area", 0.0);
     let include_vertices = opt_bool(args, "include_vertices", true);
     let limit = opt_usize(args, "limit", 200);
 
-    let res = extract_closed_loops_rs(
+    let res = extract_closed_loops_rs_opts(
         file,
         layout,
+        !no_rotate,
         &layers,
         bbox,
         min_area,
@@ -1158,6 +1297,8 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
 fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
     let layer = opt_str(args, "layer");
 
@@ -1180,7 +1321,15 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
 
-    let res = annotate_review_dxf_rs(file, out, &all_notes, include_audit, layer)?;
+    let res = annotate_review_dxf_with_opts(
+        file,
+        out,
+        &all_notes,
+        include_audit,
+        layer,
+        layout,
+        !no_rotate,
+    )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing annotate result: {e}"))
 }
 
@@ -1230,6 +1379,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name (default: auto)" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
                     "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
                     "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT)" },
@@ -1267,6 +1417,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
                     "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
                     "min_area": { "type": "number", "default": 0.0, "description": "Minimum polygon area in CAD squared units" },
@@ -1401,7 +1552,9 @@ fn mcp_tool_definitions() -> Value {
                     },
                     "notes_json": { "type": "string", "description": "Optional JSON file path or JSON string containing annotations" },
                     "include_audit": { "type": "boolean", "default": false, "description": "Automatically include overridden dimension anomalies from audit" },
-                    "layer": { "type": "string", "default": "AI_REVIEW_NOTES", "description": "Target DXF layer for review callouts" }
+                    "layer": { "type": "string", "default": "AI_REVIEW_NOTES", "description": "Target DXF layer for review callouts" },
+                    "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" }
                 },
                 "required": ["file", "out"]
             }
@@ -1759,6 +1912,70 @@ mod tests {
         assert_eq!(ann_resp["result"]["isError"], false);
         assert!(ann_path.exists());
 
+        // 6. cad_stats csv_dir emits UTF-8-SIG BOM
+        let csv_out = tmp.join("stats_csv");
+        let st_req = json!({
+            "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+            "params": {
+                "name": "cad_stats",
+                "arguments": {
+                    "file": dxf_str,
+                    "csv_dir": csv_out.to_string_lossy()
+                }
+            }
+        });
+        let st_raw = handle_mcp_message(&st_req.to_string()).unwrap_or_default();
+        let st_resp: Value = serde_json::from_str(&st_raw).unwrap_or(Value::Null);
+        assert_eq!(st_resp["result"]["isError"], false);
+        assert!(fs::read_to_string(csv_out.join("blocks.csv"))
+            .unwrap_or_default()
+            .starts_with('\u{feff}'));
+        assert!(fs::read_to_string(csv_out.join("layers.csv"))
+            .unwrap_or_default()
+            .starts_with('\u{feff}'));
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mcp_oversized_content_length_returns_32600_with_content_length_framing() {
+        let oversized = MAX_MCP_MESSAGE_BYTES + 1;
+        let payload = format!("Content-Length: {oversized}\r\n\r\n");
+        let mut cursor = Cursor::new(payload.as_bytes());
+        let mut out = Vec::new();
+        assert!(run_mcp_stdio_with_rw(&mut cursor, &mut out).is_ok());
+        let resp_str = String::from_utf8(out).unwrap_or_default();
+        assert!(resp_str.starts_with("Content-Length: "));
+        let body = resp_str.split("\r\n\r\n").nth(1).unwrap_or("");
+        let val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        assert_eq!(val["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn test_mcp_norm_validation_and_schema_no_rotate_fields() {
+        let raw_tools = handle_mcp_message(r#"{"jsonrpc":"2.0","id":30,"method":"tools/list"}"#)
+            .unwrap_or_default();
+        let val: Value = serde_json::from_str(&raw_tools).unwrap_or(Value::Null);
+        let tools = val["result"]["tools"].as_array().cloned().unwrap_or_default();
+        for name in ["cad_query", "cad_loops", "cad_annotate"] {
+            let t = tools.iter().find(|item| item["name"] == name);
+            assert!(t.is_some());
+            if let Some(tool) = t {
+                assert!(tool["inputSchema"]["properties"]["no_rotate"].is_object());
+                if name == "cad_annotate" {
+                    assert!(tool["inputSchema"]["properties"]["layout"].is_object());
+                }
+            }
+        }
+
+        let bad_norm_args = json!({ "file": "dummy.dwg", "norm": "0.0,0.0,1.5,1.0" });
+        let err = resolve_bbox_or_norm_cached(&bad_norm_args, "dummy.dwg", "auto", true).err();
+        assert!(err
+            .as_deref()
+            .is_some_and(|m| m.contains("--norm expects normalized [0.0..1.0] fractions")));
+        assert_eq!(
+            classify_mcp_error(err.as_deref().unwrap_or("")),
+            "INVALID_BBOX"
+        );
     }
 }

@@ -11,9 +11,11 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 from ezdxf.xclip import XClip
+pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek import (
@@ -340,8 +342,9 @@ def test_h10_h19_cli_pure_json_negative_bbox_and_bad_files_rust(tmp_path: Path):
 # H20 + H21: Bulge arc / ellipse stats parity + mixed C-extension coexistence
 # ---------------------------------------------------------------------------
 def test_h20_h21_stats_bulge_parity_and_mixed_cext_stability(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    import numpy as np
-    import pymupdf
+    np = pytest.importorskip("numpy")
+    pymupdf = pytest.importorskip("pymupdf")
+    pytest.importorskip("shapely")
     from shapely.geometry import Polygon
 
     doc = ezdxf.new("R2010")

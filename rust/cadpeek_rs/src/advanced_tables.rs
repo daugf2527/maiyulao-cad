@@ -21,6 +21,7 @@ const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 const CFB_DIFAT_SECTOR: u32 = 0xFFFF_FFFC;
 const MAX_ZIP_UNCOMPRESSED: usize = 64 * 1024 * 1024;
+const MAX_CFB_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XLSX_ROWS: usize = 5000;
 const MAX_XLSX_COLS: usize = 200;
 
@@ -1167,11 +1168,15 @@ fn decompress_zip_entry(payload: &[u8], method: u16) -> Option<Vec<u8>> {
 fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
     let mut strings = Vec::new();
     let mut pos = 0usize;
-    while let Some(si_rel) = xml[pos..].find("<si") {
-        let si_start = pos + si_rel;
+    while let Some(si_start) = find_xml_open_tag(xml, "si", pos) {
         let Some(tag_end) = xml[si_start..].find('>') else {
             break;
         };
+        if tag_end > 0 && xml.as_bytes()[si_start + tag_end - 1] == b'/' {
+            strings.push(String::new());
+            pos = si_start + tag_end + 1;
+            continue;
+        }
         let body_start = si_start + tag_end + 1;
         let Some(si_close_rel) = xml[body_start..].find("</si>") else {
             break;
@@ -1186,15 +1191,7 @@ fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
 fn extract_xml_t_runs(fragment: &str) -> String {
     let mut out = String::new();
     let mut pos = 0usize;
-    while let Some(t_rel) = fragment[pos..].find("<t") {
-        let t_start = pos + t_rel;
-        let Some(after_t) = fragment.as_bytes().get(t_start + 2) else {
-            break;
-        };
-        if *after_t != b'>' && !after_t.is_ascii_whitespace() {
-            pos = t_start + 2;
-            continue;
-        }
+    while let Some(t_start) = find_xml_open_tag(fragment, "t", pos) {
         let Some(gt_rel) = fragment[t_start..].find('>') else {
             break;
         };
@@ -1256,15 +1253,7 @@ fn parse_worksheet_xml_bounded(
     let mut seq_row = 0usize;
     let mut pos = 0usize;
 
-    while let Some(row_rel) = xml[pos..].find("<row") {
-        let row_start = pos + row_rel;
-        let Some(after) = xml.as_bytes().get(row_start + 4) else {
-            break;
-        };
-        if *after != b'>' && !after.is_ascii_whitespace() {
-            pos = row_start + 4;
-            continue;
-        }
+    while let Some(row_start) = find_xml_open_tag(xml, "row", pos) {
         let Some(gt_rel) = xml[row_start..].find('>') else {
             break;
         };
@@ -1288,15 +1277,7 @@ fn parse_worksheet_xml_bounded(
 
         let mut c_pos = 0usize;
         let mut seq_col = 0usize;
-        while let Some(c_rel) = row_body[c_pos..].find("<c") {
-            let c_start = c_pos + c_rel;
-            let Some(c_after) = row_body.as_bytes().get(c_start + 2) else {
-                break;
-            };
-            if *c_after != b'>' && !c_after.is_ascii_whitespace() {
-                c_pos = c_start + 2;
-                continue;
-            }
+        while let Some(c_start) = find_xml_open_tag(row_body, "c", c_pos) {
             let Some(c_gt_rel) = row_body[c_start..].find('>') else {
                 break;
             };
@@ -1367,22 +1348,81 @@ fn parse_cell_ref(r: &str) -> Option<(usize, usize)> {
     Some((row.saturating_sub(1), col - 1))
 }
 
-fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=");
-    let pos = attrs.find(&needle)?;
-    let rest = &attrs[pos + needle.len()..];
-    let quote = rest.as_bytes().first().copied()?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
+fn find_xml_open_tag(xml: &str, tag: &str, mut pos: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    while let Some(rel) = xml[pos..].find('<') {
+        let lt = pos + rel;
+        let after_lt = lt + 1;
+        if let Some(tag_end) = after_lt.checked_add(tag_bytes.len()) {
+            if bytes.get(after_lt..tag_end) == Some(tag_bytes) {
+                match bytes.get(tag_end).copied() {
+                    Some(b) if b == b'>' || b == b'/' || b.is_ascii_whitespace() => {
+                        return Some(lt);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        pos = after_lt;
     }
-    let inner = &rest[1..];
-    let end = inner.find(quote as char)?;
-    Some(&inner[..end])
+    None
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(&quote) = bytes.get(i) {
+                if quote == b'"' || quote == b'\'' {
+                    i += 1;
+                    let val_start = i;
+                    if let Some(end_rel) = attrs[val_start..].find(quote as char) {
+                        let val = &attrs[val_start..val_start + end_rel];
+                        i = val_start + end_rel + 1;
+                        if attr_name == name {
+                            return Some(val);
+                        }
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+    }
+    None
 }
 
 fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let start = xml.find(&open)?;
+    let start = find_xml_open_tag(xml, tag, 0)?;
     let gt = xml[start..].find('>')?;
     if gt > 0 && xml.as_bytes()[start + gt - 1] == b'/' {
         return Some(String::new());
@@ -1543,19 +1583,23 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     }
 
     let read_fat_chain = |start: u32, max_bytes: Option<usize>| -> Vec<u8> {
-        let mut out = Vec::new();
+        let hard_limit = max_bytes
+            .unwrap_or(MAX_CFB_STREAM_BYTES)
+            .min(MAX_CFB_STREAM_BYTES);
+        let cap = hard_limit
+            .min(data.len().saturating_mul(4))
+            .min(MAX_CFB_STREAM_BYTES);
+        let mut out = Vec::with_capacity(cap);
         let mut cur = start;
         let mut steps = 0usize;
-        while cur < CFB_DIFAT_SECTOR && steps <= fat.len() {
+        while cur < CFB_DIFAT_SECTOR && steps <= fat.len() && out.len() < hard_limit {
             let Some(sec_bytes) = read_sector(cur) else {
                 break;
             };
-            out.extend_from_slice(sec_bytes);
-            if let Some(limit) = max_bytes {
-                if out.len() >= limit {
-                    out.truncate(limit);
-                    break;
-                }
+            let take = sec_bytes.len().min(hard_limit - out.len());
+            out.extend_from_slice(&sec_bytes[..take]);
+            if out.len() >= hard_limit {
+                break;
             }
             cur = fat.get(cur as usize).copied().unwrap_or(CFB_END_OF_CHAIN);
             steps += 1;
@@ -1601,12 +1645,20 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mini_stream = entries
         .iter()
         .find(|e| e.kind == 5)
-        .map(|root| read_fat_chain(root.start_sector, Some(root.size as usize)))
+        .map(|root| {
+            let root_cap = usize::try_from(root.size)
+                .unwrap_or(MAX_CFB_STREAM_BYTES)
+                .min(MAX_CFB_STREAM_BYTES);
+            read_fat_chain(root.start_sector, Some(root_cap))
+        })
         .unwrap_or_default();
 
     let mut mini_fat = Vec::new();
     if num_minifat > 0 && first_minifat < CFB_DIFAT_SECTOR {
-        let mf_bytes = read_fat_chain(first_minifat, Some(num_minifat.saturating_mul(sector_size)));
+        let mf_limit = num_minifat
+            .saturating_mul(sector_size)
+            .min(MAX_CFB_STREAM_BYTES);
+        let mf_bytes = read_fat_chain(first_minifat, Some(mf_limit));
         for chunk in mf_bytes.chunks_exact(4) {
             if let Ok(arr) = chunk.try_into() {
                 mini_fat.push(u32::from_le_bytes(arr));
@@ -1615,15 +1667,25 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     }
 
     let mut streams = Vec::new();
+    let mut total_output_bytes = 0usize;
     for e in entries {
-        if e.kind != 2 || e.size == 0 || e.size as usize > MAX_ZIP_UNCOMPRESSED {
+        if e.kind != 2 || e.size == 0 || e.size > MAX_CFB_STREAM_BYTES as u64 {
             continue;
         }
+        let remaining_budget = MAX_CFB_STREAM_BYTES.saturating_sub(total_output_bytes);
+        if remaining_budget == 0 {
+            break;
+        }
+        let target_size = (e.size as usize).min(remaining_budget);
         let bytes = if e.size < mini_cutoff && !mini_stream.is_empty() && !mini_fat.is_empty() {
-            let mut out = Vec::with_capacity(e.size as usize);
+            let cap = (e.size as usize)
+                .min(data.len().saturating_mul(4))
+                .min(MAX_CFB_STREAM_BYTES)
+                .min(remaining_budget);
+            let mut out = Vec::with_capacity(cap);
             let mut cur = e.start_sector;
             let mut steps = 0usize;
-            while cur < CFB_DIFAT_SECTOR && steps <= mini_fat.len() && out.len() < e.size as usize {
+            while cur < CFB_DIFAT_SECTOR && steps <= mini_fat.len() && out.len() < target_size {
                 let Some(off) = (cur as usize).checked_mul(mini_sector_size) else {
                     break;
                 };
@@ -1633,15 +1695,16 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
                 let Some(slice) = mini_stream.get(off..end) else {
                     break;
                 };
-                out.extend_from_slice(slice);
+                let take = slice.len().min(target_size - out.len());
+                out.extend_from_slice(&slice[..take]);
                 cur = mini_fat.get(cur as usize).copied().unwrap_or(CFB_END_OF_CHAIN);
                 steps += 1;
             }
-            out.truncate(e.size as usize);
             out
         } else {
-            read_fat_chain(e.start_sector, Some(e.size as usize))
+            read_fat_chain(e.start_sector, Some(target_size))
         };
+        total_output_bytes = total_output_bytes.saturating_add(bytes.len());
         streams.push((e.name, bytes));
     }
     Some(streams)
@@ -2478,5 +2541,19 @@ mod tests {
         bad_fname.resize(30, 0);
         bad_fname[26..28].copy_from_slice(&500u16.to_le_bytes());
         assert!(read_zip_via_local_headers(&bad_fname).is_empty());
+    }
+
+    #[test]
+    fn test_xml_attr_and_tag_boundaries_ignore_prefixes() {
+        assert_eq!(extract_xml_attr(r#"xr="Z99" r="B2" customt="x" t="s""#, "r"), Some("B2"));
+        assert_eq!(extract_xml_attr(r#"xr="Z99" customt="x" t="s""#, "t"), Some("s"));
+        assert_eq!(extract_xml_attr(r#"xr="Z99" note="r='A1'" r="C3""#, "r"), Some("C3"));
+        assert_eq!(extract_xml_attr(r#"xr="Z99""#, "r"), None);
+
+        assert_eq!(
+            extract_xml_tag_text("<val>999</val><vt>ignore</vt><v>42</v>", "v").as_deref(),
+            Some("42")
+        );
+        assert_eq!(extract_xml_tag_text("<val>999</val>", "v"), None);
     }
 }

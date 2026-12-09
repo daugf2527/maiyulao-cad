@@ -13,8 +13,10 @@ import threading
 from pathlib import Path
 from unittest import mock
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek import clear_doc_cache, crop_cad, diff_drawings, export_frames, inspect_cad
@@ -185,6 +187,7 @@ def test_t3_conv_bridge_and_ensure_dxf_wiring(tmp_path: Path, monkeypatch: pytes
 # 4. diff --dxf (SDK + CLI + FastAPI /v1/diff)
 # ---------------------------------------------------------------------------
 def test_diff_dxf_export_sdk_cli_and_api(tmp_path: Path):
+    pytest.importorskip("shapely")
     old_dxf = tmp_path / "v1.dxf"
     new_dxf = tmp_path / "v2.dxf"
 
@@ -219,6 +222,8 @@ def test_diff_dxf_export_sdk_cli_and_api(tmp_path: Path):
     assert cli_dxf.is_file()
 
     # FastAPI /v1/diff include_dxf=true
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from cadpeek.server import create_app
 
@@ -255,15 +260,6 @@ def test_export_frames_displaylist_clustered_and_sparse(tmp_path: Path):
         msp.add_text("比例 1:100", dxfattribs={"height": 8.0, "insert": (x0 + 40, 60)})
     doc.saveas(str(dxf_clustered))
 
-    out_dir = tmp_path / "clustered_jpgs"
-    with mock.patch("cadpeek.core.pdf_bytes_to_jpg_regions", wraps=__import__("cadpeek.renderer", fromlist=["pdf_bytes_to_jpg_regions"]).pdf_bytes_to_jpg_regions) as spy_dl:
-        res = export_frames(dxf_clustered, export_dir=out_dir, theme="dark", engine="pymupdf", cache_dir=tmp_path / "cache")
-        assert len(res["frames"]) == 2
-        assert len(res["exported_jpgs"]) == 2
-        assert spy_dl.call_count == 1
-        for jpg in res["exported_jpgs"]:
-            assert Path(jpg).is_file() and Path(jpg).stat().st_size > 500
-
     # Pure Rust frame export also succeeds cleanly on clustered frames
     rust_dir = tmp_path / "clustered_rust_jpgs"
     res_rust = export_frames(dxf_clustered, export_dir=rust_dir, theme="dark", cache_dir=tmp_path / "cache_rust")
@@ -280,6 +276,17 @@ def test_export_frames_displaylist_clustered_and_sparse(tmp_path: Path):
 
     r = world_bbox_to_pdf_rect((0, 0, 100, 100), (0, 0, 200, 100), _Rect())
     assert r[0] < r[2] <= 842.0 and r[1] < r[3] <= 595.0
+
+    pytest.importorskip("shapely")
+    pytest.importorskip("pymupdf")
+    out_dir = tmp_path / "clustered_jpgs"
+    with mock.patch("cadpeek.core.pdf_bytes_to_jpg_regions", wraps=__import__("cadpeek.renderer", fromlist=["pdf_bytes_to_jpg_regions"]).pdf_bytes_to_jpg_regions) as spy_dl:
+        res = export_frames(dxf_clustered, export_dir=out_dir, theme="dark", engine="pymupdf", cache_dir=tmp_path / "cache")
+        assert len(res["frames"]) == 2
+        assert len(res["exported_jpgs"]) == 2
+        assert spy_dl.call_count == 1
+        for jpg in res["exported_jpgs"]:
+            assert Path(jpg).is_file() and Path(jpg).stat().st_size > 500
 
     # 5b: Wide-gap sparse 2-frame drawing -> falls back to per-frame replay to preserve crisp resolution
     dxf_sparse = tmp_path / "sparse_frames.dxf"
@@ -387,6 +394,8 @@ def test_polyline_mleader_hint_and_table_column_header_area_check(tmp_path: Path
     assert abs(tip[0] - 2.0) < 0.1 and abs(tip[1] - 1.0) < 0.1
 
     # 7b: Table column-header area inheritance + skipping inside_table loops
+    pytest.importorskip("shapely")
+    pytest.importorskip("networkx")
     doc_a = ezdxf.new("R2010")
     msp_a = doc_a.modelspace()
     # Real excavation section loop: 10 x 4.7336 = 47.336 m^2 (scale 1:1)

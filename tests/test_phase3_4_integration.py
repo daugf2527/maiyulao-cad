@@ -11,13 +11,17 @@ import subprocess
 import sys
 from pathlib import Path
 
-import anyio
-import ezdxf
+import pytest
+
+anyio = pytest.importorskip("anyio")
+ezdxf = pytest.importorskip("ezdxf")
 from ezdxf.math import Vec2
 from ezdxf.render import mleader
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+pytest.importorskip("mcp")
 from fastapi.testclient import TestClient
-import pymupdf
-import pytest
+pymupdf = pytest.importorskip("pymupdf")
 
 
 def _build_audit_dxf(path: Path) -> Path:

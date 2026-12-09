@@ -19,8 +19,8 @@ use crate::hatch_table::{
 use crate::render::{
     append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
     effective_text_rot, elems_to_dash_vec, is_renderable_ps_viewport, load_cached_doc,
-    load_font_bytes, name_fallback_dash_px, transparency_to_alpha_u8,
-    viewport_model_to_paper_mat, Mat2D, PaletteLut, ThemeMode,
+    name_fallback_dash_px, transparency_to_alpha_u8, viewport_model_to_paper_mat, Mat2D,
+    PaletteLut, ThemeMode,
 };
 use crate::shx_font::ShxFontRegistry;
 use crate::{
@@ -40,7 +40,7 @@ use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::entities::AttributeEntity;
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
-use fontdue::{Font, FontSettings, Metrics};
+use fontdue::{Font, Metrics};
 use jpeg_encoder::{ColorType, Encoder};
 use rayon::prelude::*;
 use regex::Regex;
@@ -52,7 +52,7 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::{
     Color as SkColor, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Stroke,
@@ -64,41 +64,9 @@ const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
 const MAX_MERCATOR_LAT: f64 = 85.0511287798066;
 const MAX_TILES_HARD_CAP: usize = 4096;
 
-static TILE_FONT_CACHE: OnceLock<Mutex<HashMap<String, Arc<Font>>>> = OnceLock::new();
-
+/// Reuse the unified `render::FONT_CACHE` instead of holding a duplicate ~20 MB CJK font cache.
 fn load_tile_font(font_path: Option<&str>) -> Option<Arc<Font>> {
-    let key = font_path.unwrap_or("__default__").to_string();
-    let cache = TILE_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some(f) = g.get(&key) {
-            return Some(Arc::clone(f));
-        }
-    }
-    let (bytes, idx) = load_font_bytes(font_path)?;
-    let font = Font::from_bytes(
-        bytes.as_slice(),
-        FontSettings {
-            collection_index: idx,
-            scale: 40.0,
-            ..FontSettings::default()
-        },
-    )
-    .or_else(|_| {
-        Font::from_bytes(
-            bytes.as_slice(),
-            FontSettings {
-                collection_index: 0,
-                scale: 40.0,
-                ..FontSettings::default()
-            },
-        )
-    })
-    .ok()?;
-    let arc = Arc::new(font);
-    if let Ok(mut g) = cache.lock() {
-        g.insert(key, Arc::clone(&arc));
-    }
-    Some(arc)
+    crate::render::load_font(font_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -307,9 +275,11 @@ fn scan_dxf_geodata_reader<R: BufRead>(reader: R) -> Option<RawGeoFields> {
             "40" => fields.scale_factor = vtrim.parse().unwrap_or(fields.scale_factor),
             "301" => fields.definition.push_str(val),
             "303" => {
-                if version != 1 || val.contains('<') || fields.definition.contains('<') {
-                    fields.definition.push_str(val);
-                } else if fields.definition.is_empty() {
+                if version != 1
+                    || val.contains('<')
+                    || fields.definition.contains('<')
+                    || fields.definition.is_empty()
+                {
                     fields.definition.push_str(val);
                 }
             }
@@ -1221,8 +1191,8 @@ fn expand_insert_to_items<'a>(
         return;
     };
     let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let cols = ins.column_count.max(1).min(16) as usize;
-    let rows = ins.row_count.max(1).min(16) as usize;
+    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
     let cr = ins.rotation.cos();
     let sr = ins.rotation.sin();
     let eff_sx = mir * ins.x_scale();
@@ -2783,8 +2753,8 @@ impl<'a, 'b> TileCtx<'a, 'b> {
                     }
                 }
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let cols = ins.column_count.max(1).min(100) as usize;
-                let rows = ins.row_count.max(1).min(100) as usize;
+                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
                 let cr = ins.rotation.cos();
                 let sr = ins.rotation.sin();
                 let eff_sx = mir * ins.x_scale();
@@ -2873,9 +2843,33 @@ pub struct TilePyramidOutcome {
     pub elapsed_ms: u64,
 }
 
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_script_json(s: &str) -> String {
+    s.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 fn build_leaflet_html(outcome: &TilePyramidOutcome) -> String {
-    let meta_json = serde_json::to_string(outcome).unwrap_or_else(|_| "{}".to_string());
-    let title = format!("CAD Tile Pyramid ({}) — maiyulao-cad", outcome.mode);
+    let meta_json_raw = serde_json::to_string(outcome).unwrap_or_else(|_| "{}".to_string());
+    let meta_json = escape_script_json(&meta_json_raw);
+    let title = escape_html_text(&format!("CAD Tile Pyramid ({}) — maiyulao-cad", outcome.mode));
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">

@@ -2,7 +2,9 @@
 """Smoke tests verifying zero-coupling config, decoding, OCS bbox fix, FastPyMuPdfBackend & SDK."""
 
 from pathlib import Path
-import ezdxf
+import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 
 from cadpeek import decode_cad_text, doctor, inspect_cad, export_pdf, search_cad
 

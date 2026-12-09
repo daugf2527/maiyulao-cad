@@ -366,6 +366,7 @@ def create_mcp_server() -> Any:
     def cad_query(
         file: str,
         layout: str = "auto",
+        auto_rotate: bool = True,
         bbox: list[float] | str | None = None,
         norm_bbox: list[float] | str | None = None,
         layers: list[str] | None = None,
@@ -378,6 +379,7 @@ def create_mcp_server() -> Any:
         res = query_entities(
             file,
             layout=layout,
+            auto_rotate=auto_rotate,
             bbox=_coerce_box4(bbox, "bbox"),
             norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
             layers=layers,
@@ -392,6 +394,7 @@ def create_mcp_server() -> Any:
     def cad_block_instances(
         file: str,
         layout: str = "auto",
+        auto_rotate: bool = True,
         block_filter: str | None = None,
         bbox: list[float] | str | None = None,
         norm_bbox: list[float] | str | None = None,
@@ -402,6 +405,7 @@ def create_mcp_server() -> Any:
         res = list_block_instances(
             file,
             layout=layout,
+            auto_rotate=auto_rotate,
             block_filter=block_filter,
             bbox=_coerce_box4(bbox, "bbox"),
             norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
@@ -414,6 +418,7 @@ def create_mcp_server() -> Any:
     def cad_loops(
         file: str,
         layout: str = "auto",
+        auto_rotate: bool = True,
         layers: list[str] | None = None,
         bbox: list[float] | str | None = None,
         norm_bbox: list[float] | str | None = None,
@@ -425,6 +430,7 @@ def create_mcp_server() -> Any:
         res = extract_loops(
             file,
             layout=layout,
+            auto_rotate=auto_rotate,
             layers=layers,
             bbox=_coerce_box4(bbox, "bbox"),
             norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
@@ -450,9 +456,19 @@ def create_mcp_server() -> Any:
         notes: list[dict[str, Any]] | None = None,
         include_audit: bool = False,
         layer: str | None = None,
+        layout: str = "auto",
+        auto_rotate: bool = True,
     ) -> str:
         """Write non-destructive UTF-8 DXF review callouts onto a dedicated layer."""
-        res = annotate_drawing(file, out, notes=notes, include_audit=include_audit, layer=layer)
+        res = annotate_drawing(
+            file,
+            out,
+            notes=notes,
+            include_audit=include_audit,
+            layer=layer,
+            layout=layout,
+            auto_rotate=auto_rotate,
+        )
         return json.dumps(res, ensure_ascii=False)
 
     @mcp.tool()

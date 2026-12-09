@@ -49,6 +49,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
@@ -86,6 +88,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -148,6 +152,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -168,6 +174,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
@@ -200,8 +208,12 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: [build-wheels, build-sdist, publish-github-release]
+    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     environment: pypi
+    permissions:
+      id-token: write
+      contents: read
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -210,46 +222,60 @@ jobs:
           merge-multiple: true
       - name: Publish via Trusted Publishing (OIDC) or PYPI_API_TOKEN
         uses: pypa/gh-action-pypi-publish@release/v1
-        continue-on-error: true
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
 
   publish-npm:
     name: Publish to npm
     needs: [publish-github-release]
+    if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-      - name: Publish to npm if NPM_TOKEN is configured
+      - name: Verify NPM_TOKEN is configured
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish."
-            exit 0
+            echo "::error::NPM_TOKEN secret is not configured; cannot publish to npm."
+            exit 1
           fi
-          MAIYULAO_CAD_SKIP_DOWNLOAD=1 npm publish --access public
+      - name: Publish to npm
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          MAIYULAO_CAD_SKIP_DOWNLOAD: "1"
+        run: npm publish --access public
 
   publish-crates:
     name: Publish to crates.io
     needs: [publish-github-release]
+    if: ${{ vars.ENABLE_CRATES_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Publish to crates.io if CARGO_REGISTRY_TOKEN is configured
+      - name: Verify CARGO_REGISTRY_TOKEN is configured
         shell: bash
-        working-directory: rust/cadpeek_rs
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
-            exit 0
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not configured; cannot publish to crates.io."
+            exit 1
           fi
-          cargo publish --allow-dirty
+      - name: Publish to crates.io
+        shell: bash
+        working-directory: rust/cadpeek_rs
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --allow-dirty

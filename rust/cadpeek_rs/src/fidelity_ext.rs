@@ -102,24 +102,125 @@ fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve an XREF path stored in a DWG/DXF `BlockRecord` against `parent_path`.
+/// Security policy governing External Reference (XREF) filesystem resolution.
 ///
-/// Search order:
-/// 1. Exact path (after normalizing `\` to `/`)
-/// 2. Relative to `parent_path`'s directory
-/// 3. Basename inside `parent_path`'s directory (exact, then case-insensitive)
-/// 4. Sibling `xref/`, `XREF/`, or `底图/` subfolders (exact, then case-insensitive)
-pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
+/// Configured globally via `CADPEEK_XREF_SANDBOX`:
+/// - `"disabled"` / `"off"` / `"0"` / `"none"`: zero disk probing (default for untrusted HTTP uploads)
+/// - `"strict:<dir>"`: canonicalized path must remain strictly inside `<dir>` and have a CAD extension
+/// - `"strict"`: canonicalized path must remain strictly inside the parent drawing's directory
+/// - unset or `"allow"`: local CLI resolution (still restricted to CAD drawing extensions `.dwg`/`.dxf`/`.dwt`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XrefSandboxPolicy {
+    Disabled,
+    StrictDir(PathBuf),
+    AllowLocal,
+}
+
+fn is_allowed_xref_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| {
+            ext.eq_ignore_ascii_case("dwg")
+                || ext.eq_ignore_ascii_case("dxf")
+                || ext.eq_ignore_ascii_case("dwt")
+        })
+        .unwrap_or(false)
+}
+
+fn is_allowed_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("bmp")
+                || ext.eq_ignore_ascii_case("tif")
+                || ext.eq_ignore_ascii_case("tiff")
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("webp")
+        })
+        .unwrap_or(false)
+}
+
+/// Read the active XREF sandbox policy from `CADPEEK_XREF_SANDBOX`.
+pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
+    let raw = match std::env::var("CADPEEK_XREF_SANDBOX") {
+        Ok(v) => v,
+        Err(_) => return XrefSandboxPolicy::AllowLocal,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("allow") {
+        return XrefSandboxPolicy::AllowLocal;
+    }
+    if trimmed.eq_ignore_ascii_case("disabled")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return XrefSandboxPolicy::Disabled;
+    }
+    if trimmed.eq_ignore_ascii_case("strict") {
+        return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("strict:")
+        .or_else(|| trimmed.strip_prefix("STRICT:"))
+    {
+        let dir = rest.trim();
+        if !dir.is_empty() {
+            return XrefSandboxPolicy::StrictDir(PathBuf::from(dir));
+        }
+        return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path));
+    }
+    // Fail-closed on unrecognized policy values.
+    XrefSandboxPolicy::Disabled
+}
+
+fn validate_candidate_with_ext(
+    candidate: &Path,
+    policy: &XrefSandboxPolicy,
+    ext_ok: fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if !candidate.is_file() || !ext_ok(candidate) {
+        return None;
+    }
+    match policy {
+        XrefSandboxPolicy::Disabled => None,
+        XrefSandboxPolicy::AllowLocal => Some(canonicalize_best_effort(candidate)),
+        XrefSandboxPolicy::StrictDir(root) => {
+            let canon_root = fs::canonicalize(root).ok()?;
+            let canon_cand = fs::canonicalize(candidate).ok()?;
+            if canon_cand.starts_with(&canon_root) {
+                Some(canon_cand)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn resolve_external_path_inner(
+    raw_path: &str,
+    parent_path: &Path,
+    policy: &XrefSandboxPolicy,
+    ext_ok: fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if matches!(policy, XrefSandboxPolicy::Disabled) {
+        return None;
+    }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return None;
     }
     let normalized = trimmed.replace('\\', "/");
 
-    // (1) Exact path if it exists directly on this host.
-    let direct = Path::new(&normalized);
-    if direct.is_file() {
-        return Some(canonicalize_best_effort(direct));
+    // (1) Exact path only in AllowLocal mode (never probe arbitrary host paths in StrictDir).
+    if matches!(policy, XrefSandboxPolicy::AllowLocal) {
+        let direct = Path::new(&normalized);
+        if let Some(valid) = validate_candidate_with_ext(direct, policy, ext_ok) {
+            return Some(valid);
+        }
     }
 
     let parent_dir = parent_search_dir(parent_path);
@@ -127,8 +228,8 @@ pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> 
     // (2) Relative to parent_path.parent().
     if !normalized.starts_with('/') && !is_windows_absolute(&normalized) {
         let rel = parent_dir.join(&normalized);
-        if rel.is_file() {
-            return Some(canonicalize_best_effort(&rel));
+        if let Some(valid) = validate_candidate_with_ext(&rel, policy, ext_ok) {
+            return Some(valid);
         }
     }
 
@@ -136,17 +237,24 @@ pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> 
     let basename = normalized
         .rsplit('/')
         .find(|seg| !seg.is_empty())?;
+    if basename == "." || basename == ".." {
+        return None;
+    }
 
     // (3) Basename in parent directory (with case-insensitive fallback).
     if let Some(found) = find_file_in_dir(&parent_dir, basename) {
-        return Some(canonicalize_best_effort(&found));
+        if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
+            return Some(valid);
+        }
     }
 
     // (4) Sibling xref/ / XREF/ / 底图/ subfolders.
     for sub in ["xref", "XREF", "底图"] {
         let sub_dir = parent_dir.join(sub);
         if let Some(found) = find_file_in_dir(&sub_dir, basename) {
-            return Some(canonicalize_best_effort(&found));
+            if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
+                return Some(valid);
+            }
         }
     }
     if let Ok(entries) = fs::read_dir(&parent_dir) {
@@ -158,7 +266,9 @@ pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> 
             if let Some(name) = entry.file_name().to_str() {
                 if name.eq_ignore_ascii_case("xref") || name == "底图" {
                     if let Some(found) = find_file_in_dir(&path, basename) {
-                        return Some(canonicalize_best_effort(&found));
+                        if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
+                            return Some(valid);
+                        }
                     }
                 }
             }
@@ -166,6 +276,30 @@ pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> 
     }
 
     None
+}
+
+/// Resolve an XREF path stored in a DWG/DXF `BlockRecord` against `parent_path`
+/// under an explicit [`XrefSandboxPolicy`].
+pub fn resolve_xref_path_with_policy(
+    raw_path: &str,
+    parent_path: &Path,
+    policy: &XrefSandboxPolicy,
+) -> Option<PathBuf> {
+    resolve_external_path_inner(raw_path, parent_path, policy, is_allowed_xref_extension)
+}
+
+/// Resolve an XREF path stored in a DWG/DXF `BlockRecord` against `parent_path`,
+/// honoring `CADPEEK_XREF_SANDBOX`.
+pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
+    let policy = current_xref_sandbox_policy(parent_path);
+    resolve_xref_path_with_policy(raw_path, parent_path, &policy)
+}
+
+/// Resolve an attached raster `IMAGE` path against `parent_path`, honoring `CADPEEK_XREF_SANDBOX`
+/// and restricting allowed extensions to raster image formats (rejecting system files like `/etc/passwd`).
+pub fn resolve_external_image_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
+    let policy = current_xref_sandbox_policy(parent_path);
+    resolve_external_path_inner(raw_path, parent_path, &policy, is_allowed_image_extension)
 }
 
 /// Report resolved vs missing XREFs for all external-reference block records in `doc`.
@@ -190,8 +324,8 @@ pub fn collect_xref_status_rs(doc: &CadDocument, parent_path: &Path) -> Vec<Xref
 
 /// Recursively resolve and load external references (XREFs) from `doc`.
 ///
-/// Guards against circular XREF graphs via a canonicalized ancestor `HashSet<PathBuf>`
-/// and caps recursion at `max_depth` (caller default: `DEFAULT_XREF_MAX_DEPTH = 4`).
+/// Guards against circular XREF graphs via a canonicalized ancestor `HashSet<PathBuf>`,
+/// honors `CADPEEK_XREF_SANDBOX`, and caps recursion at `max_depth` (`DEFAULT_XREF_MAX_DEPTH = 4`).
 pub fn resolve_xrefs_rs(
     doc: &CadDocument,
     parent_path: &Path,
@@ -200,17 +334,30 @@ pub fn resolve_xrefs_rs(
     if max_depth == 0 {
         return Vec::new();
     }
+    let policy = current_xref_sandbox_policy(parent_path);
+    if matches!(policy, XrefSandboxPolicy::Disabled) {
+        return Vec::new();
+    }
     let mut active_stack = HashSet::new();
     if !parent_path.as_os_str().is_empty() {
         active_stack.insert(canonicalize_best_effort(parent_path));
     }
     let mut cache: HashMap<PathBuf, CachedXrefDoc> = HashMap::new();
-    resolve_xrefs_inner(doc, parent_path, 0, max_depth, &mut active_stack, &mut cache)
+    resolve_xrefs_inner(
+        doc,
+        parent_path,
+        &policy,
+        0,
+        max_depth,
+        &mut active_stack,
+        &mut cache,
+    )
 }
 
 fn resolve_xrefs_inner(
     doc: &CadDocument,
     parent_path: &Path,
+    policy: &XrefSandboxPolicy,
     depth: usize,
     max_depth: usize,
     active_stack: &mut HashSet<PathBuf>,
@@ -225,7 +372,8 @@ fn resolve_xrefs_inner(
         if br.xref_path.trim().is_empty() {
             continue;
         }
-        let Some(resolved_path) = resolve_xref_path(&br.xref_path, parent_path) else {
+        let Some(resolved_path) = resolve_xref_path_with_policy(&br.xref_path, parent_path, policy)
+        else {
             continue;
         };
         let canon = canonicalize_best_effort(&resolved_path);
@@ -252,6 +400,7 @@ fn resolve_xrefs_inner(
         let children = resolve_xrefs_inner(
             &cached.doc,
             &canon,
+            policy,
             depth + 1,
             max_depth,
             active_stack,

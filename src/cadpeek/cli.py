@@ -42,6 +42,10 @@ def _fast_cached_inspect(
     return cached
 
 
+class _InvalidRegexError(re.error, ValueError):
+    """Regex syntax error compatible with both `re.error` and `ValueError`."""
+
+
 def _fast_search_cached(
     file: str | Path,
     pattern: str,
@@ -49,8 +53,15 @@ def _fast_search_cached(
     layout: str = "auto",
     auto_rotate: bool = True,
     pad: float = 80.0,
+    regex: bool = True,
 ) -> dict[str, Any] | None:
-    """Zero-heavy-import fast path executing regex search against .v4.sqlite."""
+    """Zero-heavy-import fast path executing regex or literal search against .v4.sqlite."""
+    eff_pattern = pattern if regex else re.escape(pattern)
+    try:
+        pat = re.compile(eff_pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise _InvalidRegexError(f"Invalid regex pattern: {exc.msg}", exc.pattern, exc.pos) from exc
+
     from .cache_store import SpatialIndexCache
 
     info = _fast_cached_inspect(file, layout=layout, auto_rotate=auto_rotate)
@@ -68,9 +79,8 @@ def _fast_search_cached(
             "type": h.get("etype", "TEXT"),
             "crop_cmd": mk_cmd(h["x"] - eff_pad, h["y"] - eff_pad, h["x"] + eff_pad, h["y"] + eff_pad),
         }
-        for h in SpatialIndexCache.search_texts(Path(info["cache_sqlite"]), pattern)
+        for h in SpatialIndexCache.search_texts(Path(info["cache_sqlite"]), eff_pattern)
     ]
-    pat = re.compile(pattern, re.IGNORECASE)
     vertical_hits = [v for v in info.get("vertical_labels", []) if pat.search(v.get("text", ""))]
     dim_hits = [d for d in info.get("dimensions", []) if pat.search(d.get("shown", ""))]
     table_hits = [tb for tb in info.get("tables", []) if any(pat.search(r) for r in tb.get("rows", []))]
@@ -232,12 +242,14 @@ def cmd_inspect(args):
 
 
 def cmd_search(args):
+    regex = bool(getattr(args, "regex", True))
     res = _fast_search_cached(
         args.file,
         args.pattern,
         layout=args.layout,
         auto_rotate=not args.no_auto_rotate,
         pad=args.pad,
+        regex=regex,
     )
     if res is None:
         from .core import search_cad
@@ -248,6 +260,7 @@ def cmd_search(args):
             layout=args.layout,
             auto_rotate=not args.no_auto_rotate,
             pad=args.pad,
+            regex=regex,
         )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -416,6 +429,7 @@ def cmd_stats(args):
         res = list_block_instances(
             args.file,
             layout=args.layout,
+            auto_rotate=not args.no_auto_rotate,
             block_filter=getattr(args, "block", None),
             bbox=region_bbox,
             layer_filter=args.layer_filter,
@@ -524,6 +538,7 @@ def cmd_query(args):
     res = query_entities(
         args.file,
         layout=args.layout,
+        auto_rotate=not args.no_auto_rotate,
         bbox=bbox,
         norm_bbox=norm_bbox,
         layers=args.layers,
@@ -543,6 +558,7 @@ def cmd_loops(args):
     res = extract_loops(
         args.file,
         layout=args.layout,
+        auto_rotate=not args.no_auto_rotate,
         layers=args.layers,
         bbox=bbox,
         norm_bbox=norm_bbox,
@@ -602,6 +618,8 @@ def cmd_annotate(args):
         notes=notes,
         include_audit=args.include_audit,
         layer=args.layer,
+        layout=getattr(args, "layout", "auto"),
+        auto_rotate=not getattr(args, "no_auto_rotate", False),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
@@ -640,13 +658,13 @@ def cmd_serve(args):
         raise RuntimeError(
             "HTTP server mode requires uvicorn/fastapi. Install with: pip install 'maiyulao-cad[server]'"
         ) from exc
-    os.environ["CADPEEK_WORKERS"] = str(args.workers)
+    os.environ["CADPEEK_WORKERS"] = str(max(1, args.workers))
     uvicorn.run(
         "cadpeek.server:create_app",
         factory=True,
         host=args.host,
         port=args.port,
-        workers=args.workers,
+        workers=1,
     )
 
 
@@ -702,6 +720,19 @@ def main(argv: list[str] | None = None):
     add_common(p_s)
     p_s.add_argument("pattern", help="Regex or substring to match")
     p_s.add_argument("--pad", type=float, default=80.0, help="Suggested crop padding in CAD units")
+    p_s.add_argument(
+        "--regex",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Treat pattern as regular expression (use --no-regex or --literal for exact substring)",
+    )
+    p_s.add_argument(
+        "-F",
+        "--literal",
+        action="store_false",
+        dest="regex",
+        help="Treat pattern as literal case-insensitive substring",
+    )
     p_s.add_argument("--json", action="store_true")
     p_s.set_defaults(func=cmd_search)
 
@@ -823,7 +854,7 @@ def main(argv: list[str] | None = None):
     p_hl.set_defaults(func=cmd_health)
 
     p_an = sub.add_parser("annotate", help="Write non-destructive UTF-8 DXF review callouts onto a dedicated layer")
-    p_an.add_argument("file", help="Input .dwg or .dxf path")
+    add_common(p_an)
     p_an.add_argument("-o", "--out", required=True, help="Output annotated .dxf path")
     p_an.add_argument("--note", action="append", dest="notes", default=None, help="x,y,message (repeatable)")
     p_an.add_argument("--notes-json", default=None, help="JSON array of {x,y,message} annotations")

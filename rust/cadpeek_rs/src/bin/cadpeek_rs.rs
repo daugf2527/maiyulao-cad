@@ -15,12 +15,14 @@ use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_rs, search_catalog_rs,
     split_frames_export_rs, split_frames_export_with_shx_rs,
 };
-use _rust_core::health_annotate::{annotate_review_dxf_rs, compute_health_rs, ReviewAnnotation};
+use _rust_core::health_annotate::{
+    annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation,
+};
 use _rust_core::mcp_stdio::run_mcp_stdio_server;
 use _rust_core::pdf_export::export_pdf_impl;
 use _rust_core::render::{load_font_bytes, render_file_ex, render_file_with_options, RenderOutcome};
 use _rust_core::scene_ir::{
-    extract_closed_loops_rs, list_block_instances_rs, query_scene_entities_rs,
+    extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
 };
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_rs};
 use _rust_core::tiles::generate_tiles_with_shx_rs;
@@ -205,6 +207,9 @@ AI AGENT NOTES:
         /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
         /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
@@ -241,6 +246,9 @@ AI AGENT NOTES:
         /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
         /// Comma-separated layer filter (e.g. A-WALL,A-AREA)
         #[arg(long)]
         layer: Vec<String>,
@@ -706,6 +714,12 @@ AI AGENT NOTES:
         /// Target DXF layer for AI review clouds, leaders, and callouts
         #[arg(long, default_value = "AI_REVIEW_NOTES")]
         layer: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
         /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
@@ -727,6 +741,25 @@ fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
     Ok((x0, y0, x1, y1))
 }
 
+fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), String> {
+    if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
+        || !(0.0..=1.0).contains(&u0)
+        || !(0.0..=1.0).contains(&v0)
+        || !(0.0..=1.0).contains(&u1)
+        || !(0.0..=1.0).contains(&v1)
+    {
+        return Err(format!(
+            "InvalidBBox: --norm expects normalized [0.0..1.0] fractions, got ({u0}, {v0}, {u1}, {v1})"
+        ));
+    }
+    if u0 == u1 || v0 == v1 {
+        return Err(format!(
+            "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_bbox_or_norm(
     file: &str,
     layout: &str,
@@ -738,15 +771,16 @@ fn resolve_bbox_or_norm(
         Ok(Some(parse_bbox4(b)?))
     } else if let Some(n) = norm {
         let (u0, v0, u1, v1) = parse_bbox4(n)?;
+        validate_norm4(u0, v0, u1, v1)?;
         let ins = inspect_impl(file, layout, auto_rotate)?;
         let bb = ins
             .bbox
             .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
         Ok(Some((
             bb.xmin + bb.width * u0.min(u1),
-            bb.ymin + bb.height * v0.min(v1),
+            bb.ymax - bb.height * v0.max(v1),
             bb.xmin + bb.width * u0.max(u1),
-            bb.ymin + bb.height * v0.max(v1),
+            bb.ymax - bb.height * v0.min(v1),
         )))
     } else {
         Ok(None)
@@ -950,6 +984,7 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
             "Verify the input file or directory path exists and is readable.",
         )
     } else if msg.contains("InvalidBBox")
+        || msg.contains("--norm expects")
         || msg.contains("Expected 4 comma-separated numbers")
         || msg.contains("Invalid float:")
         || msg.contains("BBox coordinates must be finite")
@@ -1035,7 +1070,32 @@ fn build_doctor_json() -> Value {
 }
 
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                e.exit();
+            }
+            if std::env::args().any(|a| a == "--json") {
+                let msg = e.to_string();
+                let envelope = json!({
+                    "ok": false,
+                    "error_code": "INVALID_ARGS",
+                    "message": msg.trim(),
+                    "hint": "Run `maiyulao-cad --help` for usage.",
+                });
+                match serde_json::to_string_pretty(&envelope) {
+                    Ok(s) => println!("{s}"),
+                    Err(_) => println!(
+                        "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
+                    ),
+                }
+                std::process::exit(2);
+            }
+            e.exit();
+        }
+    };
     match cli.command {
         Commands::Doctor { json } => {
             let obj = build_doctor_json();
@@ -1181,6 +1241,7 @@ fn run() -> Result<(), String> {
         Commands::Query {
             file,
             layout,
+            no_rotate,
             bbox,
             layer,
             entity_type,
@@ -1198,9 +1259,10 @@ fn run() -> Result<(), String> {
             };
             let layers = parse_csv_list(&layer);
             let etypes = parse_csv_list(&entity_type);
-            let res = query_scene_entities_rs(
+            let res = query_scene_entities_rs_opts(
                 &file,
                 &layout,
+                !no_rotate,
                 bb,
                 &layers,
                 &etypes,
@@ -1233,6 +1295,7 @@ fn run() -> Result<(), String> {
         Commands::Loops {
             file,
             layout,
+            no_rotate,
             layer,
             bbox,
             min_area,
@@ -1248,9 +1311,10 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let layers = parse_csv_list(&layer);
-            let res = extract_closed_loops_rs(
+            let res = extract_closed_loops_rs_opts(
                 &file,
                 &layout,
+                !no_rotate,
                 &layers,
                 bb,
                 min_area,
@@ -1574,9 +1638,10 @@ fn run() -> Result<(), String> {
             };
             if instances {
                 let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let res = list_block_instances_rs(
+                let res = list_block_instances_rs_opts(
                     &file,
                     &layout,
+                    !no_rotate,
                     block.as_deref(),
                     bb_arr,
                     layer.as_deref(),
@@ -1610,7 +1675,7 @@ fn run() -> Result<(), String> {
                 if let Some(ref dir) = csv_dir {
                     let d = Path::new(dir);
                     fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
-                    let mut b_csv = String::from("block,count,dynamic_count,layers\n");
+                    let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
                     for b in &res.by_block {
                         b_csv.push_str(&format!(
                             "{},{},{},{}\n",
@@ -1623,7 +1688,8 @@ fn run() -> Result<(), String> {
                     fs::write(d.join("blocks.csv"), b_csv)
                         .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
 
-                    let mut l_csv = String::from("layer,entity_count,total_length,closed_area\n");
+                    let mut l_csv =
+                        String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
                     for l in &res.by_layer {
                         l_csv.push_str(&format!(
                             "{},{},{:.3},{:.3}\n",
@@ -1942,6 +2008,8 @@ fn run() -> Result<(), String> {
             notes_json,
             include_audit,
             layer,
+            layout,
+            no_rotate,
             json,
         } => {
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
@@ -1951,12 +2019,14 @@ fn run() -> Result<(), String> {
             for raw_note in &note {
                 all_notes.push(parse_review_note_arg(raw_note)?);
             }
-            let res = annotate_review_dxf_rs(
+            let res = annotate_review_dxf_with_opts(
                 &file,
                 &out,
                 &all_notes,
                 include_audit,
                 Some(&layer),
+                &layout,
+                !no_rotate,
             )?;
             if json {
                 print_json_pretty(&res)?;
@@ -1979,8 +2049,8 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            let (error_code, hint) = classify_error(&e);
             if want_json {
-                let (error_code, hint) = classify_error(&e);
                 let envelope = json!({
                     "ok": false,
                     "error_code": error_code,
@@ -1995,7 +2065,11 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {e}");
             }
-            ExitCode::from(1)
+            if error_code == "INVALID_BBOX" {
+                ExitCode::from(2)
+            } else {
+                ExitCode::from(1)
+            }
         }
     }
 }
@@ -2289,5 +2363,57 @@ mod tests {
         let doc_schema = schema::build_command_schema("doctor").unwrap();
         let keys = doc_schema["json_output_keys"].as_array().unwrap();
         assert!(keys.iter().any(|k| k == "allocator"));
+    }
+
+    #[test]
+    fn test_validate_norm4_and_cli_no_rotate_flags() {
+        assert!(validate_norm4(0.0, 0.0, 1.0, 1.0).is_ok());
+        assert!(validate_norm4(0.25, 0.75, 0.5, 0.25).is_ok());
+
+        let err_range = validate_norm4(-0.1, 0.0, 1.0, 1.0).err();
+        assert!(err_range
+            .as_deref()
+            .is_some_and(|m| m.contains("--norm expects normalized [0.0..1.0] fractions")));
+        assert_eq!(
+            classify_error(err_range.as_deref().unwrap_or("")).0,
+            "INVALID_BBOX"
+        );
+        assert!(validate_norm4(0.0, 0.0, 1.1, 1.0).is_err());
+        assert!(validate_norm4(f64::NAN, 0.0, 1.0, 1.0).is_err());
+        assert!(validate_norm4(0.5, 0.0, 0.5, 1.0).is_err());
+        assert!(validate_norm4(0.0, 0.3, 1.0, 0.3).is_err());
+
+        let q = Cli::try_parse_from(["maiyulao-cad", "query", "a.dwg", "--no-rotate"]);
+        assert!(matches!(
+            q,
+            Ok(Cli {
+                command: Commands::Query { no_rotate: true, .. }
+            })
+        ));
+
+        let lp = Cli::try_parse_from(["maiyulao-cad", "loops", "a.dwg", "--no-rotate"]);
+        assert!(matches!(
+            lp,
+            Ok(Cli {
+                command: Commands::Loops { no_rotate: true, .. }
+            })
+        ));
+
+        let ann = Cli::try_parse_from([
+            "maiyulao-cad",
+            "annotate",
+            "a.dwg",
+            "-o",
+            "out.dxf",
+            "--layout",
+            "Layout1",
+            "--no-rotate",
+        ]);
+        assert!(matches!(
+            ann,
+            Ok(Cli {
+                command: Commands::Annotate { layout, no_rotate: true, .. }
+            }) if layout == "Layout1"
+        ));
     }
 }

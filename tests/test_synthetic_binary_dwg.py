@@ -15,8 +15,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek import (
@@ -223,6 +225,8 @@ def test_synthetic_binary_dwg_audit_positive_and_negative(tmp_path: Path):
 # 3. Synthetic binary DWG diff (v1.dwg vs v2.dwg) + redline DXF/PDF/JPG + self-diff zero noise
 # ---------------------------------------------------------------------------
 def test_synthetic_binary_dwg_diff_and_self_diff(tmp_path: Path):
+    pytest.importorskip("shapely")
+    pytest.importorskip("pymupdf")
     def _build(revised: bool) -> Path:
         doc = ezdxf.new("R2010")
         msp = doc.modelspace()

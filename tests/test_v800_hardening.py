@@ -12,8 +12,9 @@ import time
 from pathlib import Path
 from unittest import mock
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 
 
 def test_decode_cad_text_rejects_surrogates_and_double_backslash_m5():
@@ -59,6 +60,7 @@ def test_entity_aci_preserves_byblock_zero_and_inherits_parent():
 
 
 def test_extract_content_linear_time_dedup_5000_texts():
+    pytest.importorskip("shapely")
     from cadpeek.core import extract_content
     from cadpeek.geometry import get_layer_states
 

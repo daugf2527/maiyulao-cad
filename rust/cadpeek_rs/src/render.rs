@@ -82,6 +82,19 @@ pub fn clear_rust_doc_cache() {
     crate::clear_cad_doc_cache();
 }
 
+pub fn clear_font_caches() {
+    if let Some(m) = FONT_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = SHX_REGISTRY_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
 pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
     let key_path = path.to_string_lossy();
     let (cached, hit) = crate::load_cad_doc_cached_with_hit(&key_path)?;
@@ -89,63 +102,38 @@ pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool
 }
 
 pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
-    let candidates: Vec<String> = if let Some(p) = font_path {
-        vec![
-            p.to_string(),
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-            "/usr/share/fonts/truetype/arphic/uming.ttc".to_string(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
-        ]
-    } else {
-        vec![
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc".to_string(),
-            "/usr/share/fonts/truetype/arphic/uming.ttc".to_string(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
-        ]
-    };
-
+    let key = font_path.unwrap_or("__default__").to_string();
     let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    for cand in candidates {
-        if let Ok(g) = cache.lock() {
-            if let Some(f) = g.get(&cand) {
-                return Some(Arc::clone(f));
-            }
+    if let Ok(g) = cache.lock() {
+        if let Some(f) = g.get(&key) {
+            return Some(Arc::clone(f));
         }
-        let p = Path::new(&cand);
-        if !p.is_file() {
-            continue;
-        }
-        let Ok(bytes) = fs::read(p) else { continue };
-        // In NotoSansCJK-Regular.ttc, collection_index 2 is Simplified Chinese (SC), fallback to 0
-        let idx = if cand.contains("NotoSansCJK") { 2 } else { 0 };
-        let font_res = Font::from_bytes(
+    }
+    let (bytes, idx) = load_font_bytes(font_path)?;
+    let font = Font::from_bytes(
+        bytes.as_slice(),
+        FontSettings {
+            collection_index: idx,
+            scale: 40.0,
+            ..FontSettings::default()
+        },
+    )
+    .or_else(|_| {
+        Font::from_bytes(
             bytes.as_slice(),
             FontSettings {
-                collection_index: idx,
+                collection_index: 0,
                 scale: 40.0,
                 ..FontSettings::default()
             },
         )
-        .or_else(|_| {
-            Font::from_bytes(
-                bytes.as_slice(),
-                FontSettings {
-                    collection_index: 0,
-                    scale: 40.0,
-                    ..FontSettings::default()
-                },
-            )
-        });
-        if let Ok(font) = font_res {
-            let arc = Arc::new(font);
-            if let Ok(mut g) = cache.lock() {
-                g.insert(cand, Arc::clone(&arc));
-            }
-            return Some(arc);
-        }
+    })
+    .ok()?;
+    let arc = Arc::new(font);
+    if let Ok(mut g) = cache.lock() {
+        g.insert(key, Arc::clone(&arc));
     }
-    None
+    Some(arc)
 }
 
 // ---------------------------------------------------------------------------
@@ -2612,8 +2600,8 @@ impl<'a> RenderCtx<'a> {
 
                 if !skip_by_xclip {
                     let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                    let cols = ins.column_count.max(1).min(100) as usize;
-                    let rows = ins.row_count.max(1).min(100) as usize;
+                    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
                     let cr = ins.rotation.cos();
                     let sr = ins.rotation.sin();
                     let eff_sx = mir * ins.x_scale();
@@ -2899,8 +2887,8 @@ fn collect_xref_insert_boxes(
     };
     let br_opt = parent_doc.block_records.get(&ins.block_name);
     let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let cols = ins.column_count.max(1).min(100) as usize;
-    let rows = ins.row_count.max(1).min(100) as usize;
+    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
     let cr = ins.rotation.cos();
     let sr = ins.rotation.sin();
     let eff_sx = mir * ins.x_scale();

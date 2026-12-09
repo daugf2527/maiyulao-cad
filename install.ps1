@@ -3,10 +3,26 @@
 #   irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 # Pin version:
 #   $env:MAIYULAO_CAD_VERSION="v8.0.0"; irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
+param(
+    [switch]$SkipVerify
+)
 $ErrorActionPreference = "Stop"
 
 $Repo = "daugf2527/maiyulao-cad"
+# Keep at latest published release with BUILTIN_SHA256 until v8.0.2 release artifacts are published
 $FallbackVersion = "v8.0.1"
+
+# Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
+$BuiltinSha256 = @{
+    "v8.0.1" = @{
+        "maiyulao-cad-v8.0.1-android-aarch64.tar.gz" = "c97da098f27fe98e71d82b106eaa107f5d8eb4478d2e418a979b1748899c283e"
+        "maiyulao-cad-v8.0.1-darwin-arm64.tar.gz"    = "af93c4e7bbb8bfc3ecdc14f6d45c45e448d09a2150c26a66adf37cb9a3ba404f"
+        "maiyulao-cad-v8.0.1-darwin-x86_64.tar.gz"   = "6ec185090d6236bfeb23edd782ad46b9b78b5a3c0099aec7367d800e736fd548"
+        "maiyulao-cad-v8.0.1-linux-aarch64.tar.gz"   = "8f44a38acdcab036e414e0da042d695bfadde670a1293912a87338649959bc4a"
+        "maiyulao-cad-v8.0.1-linux-x86_64.tar.gz"    = "324f88e6779ef6cf91d92f87cece763317077dc2eba55054042ab344e99d0de9"
+        "maiyulao-cad-v8.0.1-windows-x86_64.zip"     = "37df9225236d2b7cf35c8563908822b1a999a0c6491f10defe1598df1f1fbbe2"
+    }
+}
 
 function Resolve-LatestVersion {
     if ($env:MAIYULAO_CAD_VERSION -and $env:MAIYULAO_CAD_VERSION -ne "latest") {
@@ -64,20 +80,58 @@ try {
     Write-Host "Installing maiyulao-cad $Version (windows-x86_64)..."
     Download-WithFallback -RawUrl "$Base/$Asset" -OutFile $ZipPath | Out-Null
 
-    try {
-        Download-WithFallback -RawUrl "$Base/SHA256SUMS.txt" -OutFile $SumsPath | Out-Null
-        $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match [regex]::Escape($Asset) } | Select-Object -First 1
-        if ($ExpectedLine) {
-            $ExpectedHash = ($ExpectedLine.Trim() -split '\s+')[0].ToLowerInvariant()
-            $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($ActualHash -ne $ExpectedHash) {
-                throw "SHA256 mismatch for ${Asset}: expected $ExpectedHash, got $ActualHash"
+    $ShouldSkipVerify = $SkipVerify -or ($env:MAIYULAO_SKIP_VERIFY -eq "1")
+    if ($ShouldSkipVerify) {
+        Write-Warning "WARNING: Skipping SHA256 verification (-SkipVerify / MAIYULAO_SKIP_VERIFY=1). Proceeding without integrity check!"
+    } else {
+        $ExpectedHash = $null
+        if ($BuiltinSha256.ContainsKey($Version) -and $BuiltinSha256[$Version].ContainsKey($Asset)) {
+            $ExpectedHash = $BuiltinSha256[$Version][$Asset]
+            Write-Host "Using built-in official SHA256 checksum for $Asset."
+        } else {
+            Write-Host "Fetching official SHA256SUMS.txt..."
+            try {
+                Invoke-WebRequest -Uri "$Base/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing -TimeoutSec 20
+            } catch {
+                $DirectErr = $_
+                if ($env:GH_PROXY) {
+                    $ProxyBase = $env:GH_PROXY.TrimEnd('/')
+                    if ($ProxyBase -notmatch '^https://') {
+                        throw "Refusing non-HTTPS GH_PROXY ($ProxyBase) for SHA256SUMS.txt verification."
+                    }
+                    $ProxySumsUrl = "$ProxyBase/$Base/SHA256SUMS.txt"
+                    Write-Warning "Direct fetch of official SHA256SUMS.txt failed ($($DirectErr.Exception.Message)). Using user-specified GH_PROXY for SHA256SUMS.txt: $ProxySumsUrl"
+                    try {
+                        Invoke-WebRequest -Uri $ProxySumsUrl -OutFile $SumsPath -UseBasicParsing -TimeoutSec 20
+                    } catch {
+                        throw "Failed to fetch SHA256SUMS.txt via direct GitHub ($($DirectErr.Exception.Message)) and user-specified GH_PROXY ($($_.Exception.Message)). Refusing to install without verification (pass -SkipVerify or set MAIYULAO_SKIP_VERIFY=1 to override)."
+                    }
+                } else {
+                    throw "Failed to fetch official SHA256SUMS.txt from $Base/SHA256SUMS.txt ($($DirectErr.Exception.Message)). Refusing to install without verification (set GH_PROXY if behind a trusted proxy, or pass -SkipVerify / set MAIYULAO_SKIP_VERIFY=1 to override)."
+                }
             }
-            Write-Host "SHA256 verified: $ActualHash"
+            foreach ($Line in (Get-Content $SumsPath)) {
+                $Parts = $Line.Trim() -split '\s+'
+                if ($Parts.Count -ge 2) {
+                    $FileName = $Parts[1].TrimStart('*')
+                    if ($FileName -eq $Asset) {
+                        $ExpectedHash = $Parts[0].ToLowerInvariant()
+                        break
+                    }
+                }
+            }
+            if (-not $ExpectedHash) {
+                throw "No SHA256 entry found for $Asset in SHA256SUMS.txt. Refusing to install."
+            }
+            if ($ExpectedHash -notmatch '^[0-9a-f]{64}$') {
+                throw "Invalid SHA256 format for ${Asset}: $ExpectedHash. Refusing to install."
+            }
         }
-    } catch {
-        if ($_.Exception.Message -like "SHA256 mismatch*") { throw }
-        Write-Warning "Skipped SHA256 verification: $($_.Exception.Message)"
+        $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA256 mismatch for ${Asset}: expected $ExpectedHash, got $ActualHash"
+        }
+        Write-Host "SHA256 verified: $ActualHash"
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null

@@ -58,13 +58,13 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "query",
                 "summary": "Spatial RTree query for normalized CAD entities by bbox, layer, entity type & block name",
-                "key_flags": ["--bbox", "--layer", "--type", "--block", "--include-points", "--limit", "--json"],
+                "key_flags": ["--layout", "--no-rotate", "--bbox", "--layer", "--type", "--block", "--include-points", "--limit", "--json"],
                 "output_kind": "json"
             },
             {
                 "name": "loops",
                 "summary": "Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text labels",
-                "key_flags": ["--layer", "--bbox", "--min-area", "--no-vertices", "--limit", "--json"],
+                "key_flags": ["--layout", "--no-rotate", "--layer", "--bbox", "--min-area", "--no-vertices", "--limit", "--json"],
                 "output_kind": "json"
             },
             {
@@ -148,7 +148,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "annotate",
                 "summary": "Non-destructively draw AI review revision clouds & callouts on a dedicated DXF layer",
-                "key_flags": ["-o/--out", "--note", "--notes-json", "--include-audit", "--layer", "--json"],
+                "key_flags": ["-o/--out", "--layout", "--no-rotate", "--note", "--notes-json", "--include-audit", "--layer", "--json"],
                 "output_kind": "dxf+json"
             }
         ],
@@ -238,6 +238,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
             "flags": [
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
+                flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox: xmin,ymin,xmax,ymax"),
                 flag("--layer", None, "csv", None, None, false, "Comma-separated layer filter (e.g. A-WALL,A-DOOR)"),
                 flag("--type", None, "csv", None, None, false, "Comma-separated entity type filter (e.g. LINE,ARC,INSERT)"),
@@ -258,6 +259,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
             "flags": [
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
+                flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--layer", None, "csv", None, None, false, "Comma-separated layer filter (e.g. A-WALL,A-AREA)"),
                 flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox: xmin,ymin,xmax,ymax"),
                 flag("--min-area", None, "number", Some(json!(0.0)), None, false, "Minimum polygon area in CAD squared units"),
@@ -504,6 +506,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--notes-json", None, "path", None, None, false, "Optional JSON file containing [{x,y,message,radius?,severity?}]"),
                 flag("--include-audit", None, "bool", Some(json!(false)), None, false, "Automatically include overridden dimension anomalies from audit"),
                 flag("--layer", None, "string", Some(json!("AI_REVIEW_NOTES")), None, false, "Target DXF layer for AI review annotations"),
+                flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name ('auto', 'Model', or PaperSpace name)"),
+                flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization (write notes directly in raw WCS)"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON metadata")
             ],
             "json_output_keys": ["ok", "input_path", "out_dxf_path", "layer", "annotations_added", "audit_anomalies_added"],
@@ -524,4 +528,30 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
     obj.insert("tool".into(), json!("maiyulao-cad"));
     obj.insert("version".into(), json!(CORE_VERSION));
     Ok(Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flag_names(cmd: &str) -> Vec<String> {
+        let s = build_command_schema(cmd).unwrap();
+        s["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["name"].as_str().map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn test_schema_includes_no_rotate_and_layout_flags() {
+        let q = flag_names("query");
+        assert!(q.contains(&"--no-rotate".to_string()), "query schema missing --no-rotate: {q:?}");
+        let l = flag_names("loops");
+        assert!(l.contains(&"--no-rotate".to_string()), "loops schema missing --no-rotate: {l:?}");
+        let a = flag_names("annotate");
+        assert!(a.contains(&"--layout".to_string()), "annotate schema missing --layout: {a:?}");
+        assert!(a.contains(&"--no-rotate".to_string()), "annotate schema missing --no-rotate: {a:?}");
+    }
 }

@@ -14,11 +14,12 @@
 //!   - [`extract_closed_loops_rs`]
 
 use acadrust::entities::{
-    AttachmentPoint, AttributeEntity, BoundaryEdge, Dimension, Entity, EntityCommon, Insert,
-    LwPolyline, MText, Polyline2D, Spline, Text, Viewport,
+    AttachmentPoint, AttributeEntity, BoundaryEdge, Dimension, Entity, EntityCommon,
+    HorizontalAlignment, Insert, LwPolyline, MText, Polyline2D, Spline, Text, VerticalAlignment,
+    Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+use acadrust::{CadDocument, Color, EntityType, Handle};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::FloatOverlay;
@@ -29,12 +30,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAX_BLOCK_DEPTH: usize = 10;
-pub const MAX_MINSERT_DIM: u16 = 200;
+pub const MAX_MINSERT_DIM: u16 = crate::MAX_MINSERT_GRID as u16;
 const SCENE_CACHE_CAPACITY: usize = 8;
 const DEFAULT_SCENE_CACHE_MB: usize = 128;
 const SCENE_TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
@@ -764,123 +764,11 @@ pub fn resolve_drawing_units(doc: &CadDocument) -> DrawingUnits {
 // 5. Font-Aware Text Decoding, <> Substitution & Missing SHX Telemetry
 // ===========================================================================
 
-fn is_cjk_char(c: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&c)
-        || ('\u{3400}'..='\u{4DBF}').contains(&c)
-        || ('\u{F900}'..='\u{FAFF}').contains(&c)
-}
-
-fn is_rebar_shx_font(font_name: &str, raw: &str) -> bool {
-    let base = font_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(font_name)
-        .trim()
-        .to_ascii_lowercase();
-    let stem = base.strip_suffix(".shx").unwrap_or(&base);
-    if matches!(
-        stem,
-        "tssdeng" | "tssdeng2" | "sjqy" | "hztxt" | "hztxt1" | "gbenor" | "romans_c" | "tssdchn"
-    ) {
-        return true;
-    }
-    // Empty legacy GBK CAD style ONLY when CJK context is present
-    base.is_empty() && raw.chars().any(is_cjk_char)
-}
-
 /// Decode AutoCAD escapes (`%%c/d/p`, `%%130..134`, `\M+5XXXX`, `\U+XXXX`) with font-aware rebar byte decoding.
 ///
-/// Raw single-byte rebar codes `0x82..=0x86` are ONLY mapped to `Φ(Ⅰ)..Φ(R)` when `font_name`
-/// matches known Chinese rebar/civil SHX fonts (`tssdeng`, `sjqy`, `hztxt`, `gbenor`, `romans_c`,
-/// `tssdchn`, or empty legacy GBK CAD style in CJK context) — strictly NOT on standard Latin/TTF fonts.
+/// Delegates directly to `crate::decode_cad_text_with_font_rs` (single source of truth across all pipelines).
 pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let mut s = raw
-        .replace("%%130", "Φ(Ⅰ)")
-        .replace("%%131", "Φ(Ⅱ)")
-        .replace("%%132", "Φ(Ⅲ)")
-        .replace("%%133", "Φ(Ⅳ)")
-        .replace("%%134", "Φ(R)")
-        .replace("%%c", "Ø")
-        .replace("%%C", "Ø")
-        .replace("%%d", "°")
-        .replace("%%D", "°")
-        .replace("%%p", "±")
-        .replace("%%P", "±")
-        .replace("%%176", "°")
-        .replace("%%177", "±")
-        .replace("%%178", "²")
-        .replace("%%179", "³")
-        .replace("%%216", "Ø")
-        .replace("%%248", "ø")
-        .replace("%%%", "%")
-        .replace("%%u", "")
-        .replace("%%U", "")
-        .replace("%%o", "")
-        .replace("%%O", "");
-
-    if is_rebar_shx_font(font_name, raw) {
-        s = s
-            .replace('\u{0082}', "Φ(Ⅰ)")
-            .replace('\u{0083}', "Φ(Ⅱ)")
-            .replace('\u{0084}', "Φ(Ⅲ)")
-            .replace('\u{0085}', "Φ(Ⅳ)")
-            .replace('\u{0086}', "Φ(R)");
-    }
-
-    if s.contains("\\M+5") || s.contains("\\m+5") {
-        let chars: Vec<char> = s.chars().collect();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < chars.len() {
-            if i + 7 < chars.len()
-                && chars[i] == '\\'
-                && (chars[i + 1] == 'M' || chars[i + 1] == 'm')
-                && chars[i + 2] == '+'
-                && chars[i + 3] == '5'
-            {
-                let hex: String = chars[i + 4..i + 8].iter().collect();
-                if let Ok(val) = u16::from_str_radix(&hex, 16) {
-                    let bytes = [(val >> 8) as u8, (val & 0xFF) as u8];
-                    let (decoded, _) = encoding_rs::GB18030.decode_without_bom_handling(&bytes);
-                    out.push_str(&decoded);
-                    i += 8;
-                    continue;
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        s = out;
-    }
-
-    if s.contains("\\U+") || s.contains("\\u+") {
-        let chars: Vec<char> = s.chars().collect();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < chars.len() {
-            if i + 6 < chars.len()
-                && chars[i] == '\\'
-                && (chars[i + 1] == 'U' || chars[i + 1] == 'u')
-                && chars[i + 2] == '+'
-            {
-                let hex: String = chars[i + 3..i + 7].iter().collect();
-                if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                    if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
-                        i += 7;
-                        continue;
-                    }
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        s = out;
-    }
-    s
+    crate::decode_cad_text_with_font_rs(raw, font_name)
 }
 
 fn map_unicode_superscript(s: &str) -> Option<String> {
@@ -1277,6 +1165,7 @@ pub struct ClosedLoopsResult {
 pub struct NormalizedScene {
     pub path: String,
     pub active_layout: String,
+    pub ucs_deg: f64,
     pub units: DrawingUnits,
     pub layers: LayerTable,
     pub missing_shx_fonts: Vec<String>,
@@ -1285,13 +1174,26 @@ pub struct NormalizedScene {
     pub entity_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     pub block_rtree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     pub text_rtree: RTree<GeomWithData<[f64; 2], usize>>,
+    /// Linear scale factor `paper_units / model_units` for each `space` (default `1.0`).
+    /// For a 1:100 PaperSpace viewport, `space_scales["Layout1:VP2"] = 0.01`, so real-world
+    /// length is `paper_len / scale` and real-world area is `paper_area / (scale * scale)`.
+    pub space_scales: HashMap<String, f64>,
     pub truncated: bool,
-    cached_all_loops: OnceLock<(Vec<ClosedLoopRow>, f64)>,
+    cached_all_loops: OnceLock<(Vec<ClosedLoopRow>, f64, bool)>,
 }
 
 impl NormalizedScene {
-    /// Get or compute full-layout closed loops and net union area (cached via `OnceLock`).
-    pub fn closed_loops_all(&self) -> &(Vec<ClosedLoopRow>, f64) {
+    #[inline]
+    pub fn space_scale(&self, space: &str) -> f64 {
+        self.space_scales
+            .get(space)
+            .copied()
+            .filter(|s| s.is_finite() && *s > 1e-12)
+            .unwrap_or(1.0)
+    }
+
+    /// Get or compute full-layout closed loops, net union area, and truncation flag (cached via `OnceLock`).
+    pub fn closed_loops_all(&self) -> &(Vec<ClosedLoopRow>, f64, bool) {
         self.cached_all_loops
             .get_or_init(|| compute_closed_loops_for_entities(self, &[], None))
     }
@@ -1302,7 +1204,7 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
     let loops_len = scene
         .cached_all_loops
         .get()
-        .map_or(0, |(loops, _)| loops.len());
+        .map_or(0, |(loops, _, _)| loops.len());
     scene
         .entities
         .len()
@@ -1314,6 +1216,8 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
 struct CachedSceneSlot {
     path: String,
     layout: String,
+    auto_rotate: bool,
+    xref_policy_tag: String,
     size: u64,
     mtime_ns: u128,
     fingerprint: u64,
@@ -1343,13 +1247,18 @@ impl SceneLruCache {
         path: &Path,
         key_path: &str,
         layout: &str,
+        auto_rotate: bool,
+        xref_policy_tag: &str,
         size: u64,
         mtime_ns: u128,
     ) -> Option<Arc<NormalizedScene>> {
-        let idx = self
-            .slots
-            .iter()
-            .position(|s| s.path == key_path && s.layout == layout && s.size == size)?;
+        let idx = self.slots.iter().position(|s| {
+            s.path == key_path
+                && s.layout == layout
+                && s.auto_rotate == auto_rotate
+                && s.xref_policy_tag == xref_policy_tag
+                && s.size == size
+        })?;
         let matches = if self.slots[idx].mtime_ns == mtime_ns {
             true
         } else {
@@ -1377,11 +1286,12 @@ impl SceneLruCache {
         budget_bytes: usize,
     ) -> Vec<CachedSceneSlot> {
         let mut evicted = Vec::new();
-        if let Some(pos) = self
-            .slots
-            .iter()
-            .position(|s| s.path == slot.path && s.layout == slot.layout)
-        {
+        if let Some(pos) = self.slots.iter().position(|s| {
+            s.path == slot.path
+                && s.layout == slot.layout
+                && s.auto_rotate == slot.auto_rotate
+                && s.xref_policy_tag == slot.xref_policy_tag
+        }) {
             if let Some(old) = self.slots.remove(pos) {
                 evicted.push(old);
             }
@@ -1443,42 +1353,13 @@ fn fast_file_fingerprint(path: &Path, size: u64) -> u64 {
     h
 }
 
-fn load_doc_from_disk(path: &Path) -> Result<CadDocument, String> {
-    if !path.exists() {
-        return Err(format!("FileNotFound: {}", path.display()));
-    }
-    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if size == 0 {
-        return Err(format!("EmptyFile: {}", path.display()));
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<CadDocument, String> {
-        if ext == "dwg" {
-            let mut r = DwgReader::from_file(path).map_err(|e| format!("{e}"))?;
-            let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
-            Ok(out.document)
-        } else if ext == "dxf" {
-            let r = DxfReader::from_file(path).map_err(|e| format!("{e}"))?;
-            let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
-            Ok(out.document)
-        } else {
-            Err(format!("Unsupported extension: .{ext}"))
-        }
-    }));
-
-    match res {
-        Err(_) => Err("acadrust panicked while reading CAD file".to_string()),
-        Ok(r) => r,
-    }
-}
-
-/// Load (or hit the 8-slot [`SCENE_CACHE`]) and return an `Arc<NormalizedScene>`.
-pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<NormalizedScene>, String> {
+/// Load (or hit the byte-budgeted [`SCENE_CACHE`]) and return an `Arc<NormalizedScene>`,
+/// reusing `CORE_DOC_CACHE` to avoid double-reading CAD files from disk.
+pub fn load_or_build_scene_with_rotate(
+    path_str: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Result<Arc<NormalizedScene>, String> {
     let path = Path::new(path_str);
     let meta = fs::metadata(path).map_err(|_| format!("FileNotFound: {}", path.display()))?;
     let size = meta.len();
@@ -1494,23 +1375,39 @@ pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<Normalize
     } else {
         layout.to_string()
     };
+    let xref_policy_tag = std::env::var("CADPEEK_XREF_SANDBOX").unwrap_or_default();
 
     let budget_bytes =
         crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
     let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
     if budget_bytes > 0 {
         if let Ok(mut g) = cache.lock() {
-            if let Some(hit) = g.get_matching(path, &key_path, &layout_key, size, mtime_ns) {
+            if let Some(hit) = g.get_matching(
+                path,
+                &key_path,
+                &layout_key,
+                auto_rotate,
+                &xref_policy_tag,
+                size,
+                mtime_ns,
+            ) {
                 return Ok(hit);
             }
         }
     }
 
     let fp = fast_file_fingerprint(path, size);
-    let doc = load_doc_from_disk(path)?;
-    let mut scene = build_normalized_scene(&doc, &layout_key, &default_shx_dirs())?;
+    // Reuse CORE_DOC_CACHE instead of double-reading the CAD file from disk (ARCH-01).
+    let (cached_doc, _hit) = crate::load_cad_doc_cached_with_hit(path_str)?;
+    let mut scene = build_normalized_scene_with_opts(
+        &cached_doc.doc,
+        Some(path),
+        &layout_key,
+        auto_rotate,
+        &default_shx_dirs(),
+    )?;
     let entity_count = scene.entities.len();
-    drop(doc);
+    drop(cached_doc);
     crate::maybe_trim_heap(entity_count);
     scene.path = key_path.clone();
     let est_bytes = estimate_scene_bytes(&scene);
@@ -1527,6 +1424,8 @@ pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<Normalize
             CachedSceneSlot {
                 path: key_path,
                 layout: layout_key,
+                auto_rotate,
+                xref_policy_tag,
                 size,
                 mtime_ns,
                 fingerprint: fp,
@@ -1546,6 +1445,11 @@ pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<Normalize
         crate::maybe_trim_heap(60_000);
     }
     Ok(arc_scene)
+}
+
+/// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
+pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<NormalizedScene>, String> {
+    load_or_build_scene_with_rotate(path_str, layout, true)
 }
 
 // ===========================================================================
@@ -1598,117 +1502,6 @@ fn dxftype_name(e: &EntityType) -> &'static str {
         EntityType::Unknown(_) => "UNKNOWN",
         _ => "OTHER",
     }
-}
-
-fn collect_layouts(doc: &CadDocument) -> Vec<(String, Handle)> {
-    let mut layouts: Vec<(i16, String, Handle)> = Vec::new();
-    for obj in doc.objects.values() {
-        if let ObjectType::Layout(ly) = obj {
-            layouts.push((ly.tab_order, ly.name.clone(), ly.block_record));
-        }
-    }
-    layouts.sort_by_key(|(ord, _, _)| *ord);
-    if layouts.is_empty() {
-        if let Some(br) = doc.block_records.get("*Model_Space") {
-            layouts.push((0, "Model".to_string(), br.handle));
-        }
-    }
-    layouts.into_iter().map(|(_, n, h)| (n, h)).collect()
-}
-
-fn layout_entities<'a>(doc: &'a CadDocument, block_handle: Handle) -> Vec<&'a EntityType> {
-    if let Some(br) = doc.block_records.iter().find(|b| b.handle == block_handle) {
-        if !br.entity_handles.is_empty() {
-            return br
-                .entity_handles
-                .iter()
-                .filter_map(|h| doc.get_entity(*h))
-                .collect();
-        }
-    }
-    doc.entities()
-        .filter(|e| e.common().owner_handle == block_handle)
-        .collect()
-}
-
-fn resolve_active_layout<'a>(
-    doc: &'a CadDocument,
-    layout_arg: &str,
-    layers: &LayerTable,
-) -> Result<(String, Handle, Vec<&'a EntityType>), String> {
-    let all_layouts = collect_layouts(doc);
-    let mut cached: Vec<(String, Handle, Vec<&'a EntityType>, usize, usize)> =
-        Vec::with_capacity(all_layouts.len());
-
-    for (raw_name, br_h) in all_layouts {
-        let ents = layout_entities(doc, br_h);
-        let mut vis = 0usize;
-        let mut ann = 0usize;
-        for e in &ents {
-            let c = e.common();
-            if !c.invisible && layers.is_visible(&c.layer, None) {
-                vis += 1;
-                if matches!(
-                    e,
-                    EntityType::Text(_)
-                        | EntityType::MText(_)
-                        | EntityType::Dimension(_)
-                        | EntityType::Table(_)
-                        | EntityType::Insert(_)
-                        | EntityType::MultiLeader(_)
-                ) {
-                    ann += 1;
-                }
-            }
-        }
-        cached.push((raw_name, br_h, ents, vis, ann));
-    }
-
-    if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
-        if let Some(idx) = cached.iter().position(|(raw_name, _, _, _, _)| {
-            raw_name.eq_ignore_ascii_case(layout_arg)
-                || decode_cad_text_for_font(raw_name, "").eq_ignore_ascii_case(layout_arg)
-        }) {
-            let (raw_name, br_h, ents, _, _) = cached.swap_remove(idx);
-            return Ok((raw_name, br_h, ents));
-        }
-        let avail: Vec<String> = cached.into_iter().map(|(n, _, _, _, _)| n).collect();
-        return Err(format!(
-            "Layout '{layout_arg}' not found. Available: {avail:?}"
-        ));
-    }
-
-    let model_idx = cached
-        .iter()
-        .position(|(n, _, _, _, _)| n.eq_ignore_ascii_case("Model"));
-    if let Some(mi) = model_idx {
-        if cached[mi].4 == 0 {
-            if let Some((best_i, _)) = cached
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i != mi)
-                .max_by_key(|(_, (_, _, ents, _, _))| ents.len())
-            {
-                if cached[best_i].3 > cached[mi].3.saturating_mul(2).max(10) {
-                    let (n, h, ents, _, _) = cached.swap_remove(best_i);
-                    return Ok((n, h, ents));
-                }
-            }
-        }
-        let (n, h, ents, _, _) = cached.swap_remove(mi);
-        return Ok((n, h, ents));
-    }
-
-    if let Some((best_i, _)) = cached
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, (_, _, _, vis, _))| *vis)
-    {
-        let (n, h, ents, _, _) = cached.swap_remove(best_i);
-        return Ok((n, h, ents));
-    }
-
-    Err("No layouts or Model space found in CAD document".to_string())
 }
 
 fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
@@ -1844,6 +1637,7 @@ struct BuildCtx<'a> {
     layers: &'a LayerTable,
     xclip: &'a XClipIndex,
     style_fonts: &'a HashMap<String, String>,
+    xrefs: &'a HashMap<String, &'a crate::fidelity_ext::ResolvedXref>,
     entities: Vec<SceneEntity>,
     block_instances: Vec<BlockInstanceRow>,
     truncated: bool,
@@ -2202,14 +1996,14 @@ impl<'a> BuildCtx<'a> {
                 let steps = ((sweep / (PI / 24.0)).ceil() as usize).clamp(12, 64);
                 let limit_s = if closed { steps } else { steps + 1 };
                 let mut pts = Vec::with_capacity(limit_s);
+                let sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
                 for s in 0..limit_s {
                     let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
                     let lx = a_len * t.cos();
-                    let ly = b_len * t.sin();
+                    let ly = sign * b_len * t.sin();
                     let ox = el.center.x + lx * cr - ly * sr;
                     let oy = el.center.y + lx * sr + ly * cr;
-                    let (ux, uy) = ocs_xy(el.normal.z, ox, oy);
-                    let (wx, wy) = mat.apply(ux, uy);
+                    let (wx, wy) = mat.apply(ox, oy);
                     pts.push([wx, wy]);
                 }
                 let bbox = bbox_from_points(&pts)?;
@@ -2893,7 +2687,10 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let pt = if att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6 {
+        let use_align = (att.horizontal_alignment != HorizontalAlignment::Left
+            || att.vertical_alignment != VerticalAlignment::Baseline)
+            && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+        let pt = if use_align {
             att.alignment_point
         } else {
             att.insertion_point
@@ -2999,6 +2796,7 @@ impl<'a> BuildCtx<'a> {
         }
         let br = self.doc.block_records.get(&ins.block_name)?;
         let base_pt = (br.base_point.x, br.base_point.y);
+        let matched_xref = self.xrefs.get(&ins.block_name.to_ascii_lowercase()).copied();
 
         let raw_rows = ins.row_count.max(1);
         let raw_cols = ins.column_count.max(1);
@@ -3050,25 +2848,101 @@ impl<'a> BuildCtx<'a> {
                 let (wx, wy) = sub_mat.apply(base_pt.0, base_pt.1);
                 let mut inst_bb: Option<[f64; 4]> = None;
 
-                for &eh in &br.entity_handles {
-                    let Some(child) = self.doc.get_entity(eh) else {
-                        continue;
+                if let Some(xref) = matched_xref {
+                    // Expand external reference (XREF) ModelSpace entities using its own tables.
+                    let xref_layers = build_normalized_layer_table(&xref.doc);
+                    let xref_xclip = build_xclip_index(&xref.doc);
+                    let xref_style_fonts = build_style_font_map(&xref.doc);
+                    let child_xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = xref
+                        .children
+                        .iter()
+                        .map(|ch| (ch.block_name.to_ascii_lowercase(), ch))
+                        .collect();
+                    let mut xctx = BuildCtx {
+                        doc: &xref.doc,
+                        layers: &xref_layers,
+                        xclip: &xref_xclip,
+                        style_fonts: &xref_style_fonts,
+                        xrefs: &child_xref_map,
+                        entities: Vec::new(),
+                        block_instances: Vec::new(),
+                        truncated: false,
                     };
-                    if let Some(cbb) = self.visit_entity(
-                        child,
-                        sub_mat,
-                        Some(eff_layer),
-                        space,
-                        &next_path,
-                        vp_frozen,
-                        &next_clips,
-                        depth + 1,
-                        stack,
-                    ) {
-                        inst_bb = Some(match inst_bb {
-                            Some(cur) => union_box(cur, cbb),
-                            None => cbb,
-                        });
+                    if let Some(xms) = xref.doc.block_records.get("*Model_Space") {
+                        let insbase = xref.doc.header.model_space_insertion_base;
+                        let x_mat = if insbase.x.abs() > 1e-12 || insbase.y.abs() > 1e-12 {
+                            sub_mat.mul(&SceneMat2D {
+                                a: 1.0,
+                                b: 0.0,
+                                c: 0.0,
+                                d: 1.0,
+                                tx: -insbase.x,
+                                ty: -insbase.y,
+                            })
+                        } else {
+                            sub_mat
+                        };
+                        let mut xstack = stack.clone();
+                        for &xeh in &xms.entity_handles {
+                            if let Some(xe) = xref.doc.get_entity(xeh) {
+                                xctx.visit_entity(
+                                    xe,
+                                    x_mat,
+                                    Some(eff_layer),
+                                    space,
+                                    &next_path,
+                                    vp_frozen,
+                                    &[],
+                                    depth + 1,
+                                    &mut xstack,
+                                );
+                            }
+                        }
+                    }
+                    if xctx.truncated {
+                        self.truncated = true;
+                    }
+                    for ent in xctx.entities {
+                        let ebb = ent.bbox;
+                        if next_clips.is_empty()
+                            || (ent.points.len() == 1
+                                && self.point_passes_clips(
+                                    &next_clips,
+                                    ent.points[0][0],
+                                    ent.points[0][1],
+                                ))
+                            || (ent.points.len() != 1
+                                && self.passes_clips(&next_clips, self.xclip, ebb))
+                        {
+                            inst_bb = Some(match inst_bb {
+                                Some(cur) => union_box(cur, ebb),
+                                None => ebb,
+                            });
+                            self.entities.push(ent);
+                        }
+                    }
+                    self.block_instances.extend(xctx.block_instances);
+                } else {
+                    for &eh in &br.entity_handles {
+                        let Some(child) = self.doc.get_entity(eh) else {
+                            continue;
+                        };
+                        if let Some(cbb) = self.visit_entity(
+                            child,
+                            sub_mat,
+                            Some(eff_layer),
+                            space,
+                            &next_path,
+                            vp_frozen,
+                            &next_clips,
+                            depth + 1,
+                            stack,
+                        ) {
+                            inst_bb = Some(match inst_bb {
+                                Some(cur) => union_box(cur, cbb),
+                                None => cbb,
+                            });
+                        }
                     }
                 }
 
@@ -3134,10 +3008,155 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
-/// Build a [`NormalizedScene`] directly from an in-memory `CadDocument`.
-pub fn build_normalized_scene(
+fn clip_segment_to_rect(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    rect: [f64; 4],
+) -> Option<([f64; 2], [f64; 2])> {
+    // Liang-Barsky parametric segment clip against [xmin, ymin, xmax, ymax]
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, p0[0] - rect[0]),
+        (dx, rect[2] - p0[0]),
+        (-dy, p0[1] - rect[1]),
+        (dy, rect[3] - p0[1]),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-15 {
+            if q < -1e-12 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t1 < t0 {
+        return None;
+    }
+    Some((
+        [p0[0] + t0 * dx, p0[1] + t0 * dy],
+        [p0[0] + t1 * dx, p0[1] + t1 * dy],
+    ))
+}
+
+fn clip_polygon_to_rect(poly: &[[f64; 2]], rect: [f64; 4]) -> Vec<[f64; 2]> {
+    // Sutherland-Hodgman polygon clipping against [xmin, ymin, xmax, ymax]
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let mut out: Vec<[f64; 2]> = poly.to_vec();
+    for edge in 0..4 {
+        if out.is_empty() {
+            break;
+        }
+        let input = out;
+        out = Vec::with_capacity(input.len() + 2);
+        let inside = |p: [f64; 2]| -> bool {
+            match edge {
+                0 => p[0] >= rect[0],
+                1 => p[0] <= rect[2],
+                2 => p[1] >= rect[1],
+                _ => p[1] <= rect[3],
+            }
+        };
+        let intersect = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            match edge {
+                0 => {
+                    let t = if dx.abs() > 1e-15 { (rect[0] - a[0]) / dx } else { 0.0 };
+                    [rect[0], a[1] + t * dy]
+                }
+                1 => {
+                    let t = if dx.abs() > 1e-15 { (rect[2] - a[0]) / dx } else { 0.0 };
+                    [rect[2], a[1] + t * dy]
+                }
+                2 => {
+                    let t = if dy.abs() > 1e-15 { (rect[1] - a[1]) / dy } else { 0.0 };
+                    [a[0] + t * dx, rect[1]]
+                }
+                _ => {
+                    let t = if dy.abs() > 1e-15 { (rect[3] - a[1]) / dy } else { 0.0 };
+                    [a[0] + t * dx, rect[3]]
+                }
+            }
+        };
+        let n = input.len();
+        for i in 0..n {
+            let s = input[i];
+            let e = input[(i + 1) % n];
+            let s_in = inside(s);
+            let e_in = inside(e);
+            if e_in {
+                if !s_in {
+                    out.push(intersect(s, e));
+                }
+                out.push(e);
+            } else if s_in {
+                out.push(intersect(s, e));
+            }
+        }
+    }
+    out
+}
+
+fn clip_open_polyline_to_rect(pts: &[[f64; 2]], rect: [f64; 4]) -> Vec<Vec<[f64; 2]>> {
+    if pts.len() < 2 {
+        return Vec::new();
+    }
+    let mut chains: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur: Vec<[f64; 2]> = Vec::new();
+    for w in pts.windows(2) {
+        if let Some((c0, c1)) = clip_segment_to_rect(w[0], w[1], rect) {
+            if let Some(&last) = cur.last() {
+                if (last[0] - c0[0]).hypot(last[1] - c0[1]) > 1e-6 {
+                    if cur.len() >= 2 {
+                        chains.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                    cur.push(c0);
+                }
+            } else {
+                cur.push(c0);
+            }
+            cur.push(c1);
+        } else if cur.len() >= 2 {
+            chains.push(std::mem::take(&mut cur));
+        } else {
+            cur.clear();
+        }
+    }
+    if cur.len() >= 2 {
+        chains.push(cur);
+    }
+    chains
+}
+
+/// Build a [`NormalizedScene`] directly from an in-memory `CadDocument` with full options.
+pub fn build_normalized_scene_with_opts(
     doc: &CadDocument,
+    parent_path: Option<&Path>,
     layout_arg: &str,
+    auto_rotate: bool,
     shx_dirs: &[PathBuf],
 ) -> Result<NormalizedScene, String> {
     let layers = build_normalized_layer_table(doc);
@@ -3145,19 +3164,58 @@ pub fn build_normalized_scene(
     let units = resolve_drawing_units(doc);
     let missing_shx_fonts = collect_missing_shx_fonts(doc, shx_dirs);
     let style_fonts = build_style_font_map(doc);
-    let (raw_layout, _br_h, ents) = resolve_active_layout(doc, layout_arg, &layers)?;
+    // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
+    // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
+    let canonical_layer_states = crate::build_layer_states(doc);
+    let (raw_layout, _br_h, ents, _summaries) =
+        crate::resolve_active_layout(doc, layout_arg, &canonical_layer_states)?;
+
+    let is_model = raw_layout.eq_ignore_ascii_case("Model");
+    let ucs_deg = if auto_rotate && is_model {
+        crate::detect_ucs_deg(doc, &raw_layout, &ents, &canonical_layer_states)
+    } else {
+        0.0
+    };
+    let base_mat = if ucs_deg.abs() > 1.0 {
+        let rad = -ucs_deg.to_radians();
+        let (cr, sr) = (rad.cos(), rad.sin());
+        SceneMat2D {
+            a: cr,
+            b: -sr,
+            c: sr,
+            d: cr,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    } else {
+        SceneMat2D::identity()
+    };
+
+    let resolved_xrefs: Vec<crate::fidelity_ext::ResolvedXref> = match parent_path {
+        Some(p) if !p.as_os_str().is_empty() => crate::fidelity_ext::resolve_xrefs_rs(
+            doc,
+            p,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+        ),
+        _ => Vec::new(),
+    };
+    let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
+        .iter()
+        .map(|xr| (xr.block_name.to_ascii_lowercase(), xr))
+        .collect();
 
     let mut ctx = BuildCtx {
         doc,
         layers: &layers,
         xclip: &xclip,
         style_fonts: &style_fonts,
+        xrefs: &xref_map,
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),
         truncated: false,
     };
 
-    let is_model = raw_layout.eq_ignore_ascii_case("Model");
+    let mut space_scales: HashMap<String, f64> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
 
     for &e in &ents {
@@ -3166,7 +3224,13 @@ pub fn build_normalized_scene(
                 if is_renderable_ps_viewport(vp) {
                     let vp_frozen = build_vp_frozen_set(doc, vp);
                     let vp_mat = viewport_model_to_paper_mat(vp);
+                    let vp_scale = if vp.view_height.abs() > 1e-9 {
+                        (vp.height / vp.view_height).abs()
+                    } else {
+                        1.0
+                    };
                     let vp_space = format!("{raw_layout}:VP{}", vp.id);
+                    space_scales.insert(vp_space.clone(), vp_scale);
                     if let Some(ms_br) = doc.block_records.get("*Model_Space") {
                         let vp_box = [
                             vp.center.x - 0.5 * vp.width,
@@ -3190,13 +3254,71 @@ pub fn build_normalized_scene(
                                 );
                             }
                         }
-                        // Prune viewport entities completely outside viewport paper rect
-                        let mut i = before_len;
-                        while i < ctx.entities.len() {
-                            if !boxes_intersect(ctx.entities[i].bbox, vp_box) {
-                                ctx.entities.swap_remove(i);
+                        // Geometrically clip viewport entities against vp_box (Sutherland-Hodgman / Liang-Barsky)
+                        // and restore real-world model units on `length` (/ vp_scale) and `area` (/ vp_scale^2)
+                        // so `query` and `loops` report identical physical quantities.
+                        let inv_vp_scale = if vp_scale.is_finite() && vp_scale > 1e-12 {
+                            1.0 / vp_scale
+                        } else {
+                            1.0
+                        };
+                        let inv_vp_scale2 = inv_vp_scale * inv_vp_scale;
+                        let rescale_vp_entity = |ent: &mut SceneEntity| {
+                            if ent.etype != "DIMENSION" {
+                                ent.length *= inv_vp_scale;
+                            }
+                            ent.area *= inv_vp_scale2;
+                        };
+                        let raw_vp_ents: Vec<SceneEntity> = ctx.entities.drain(before_len..).collect();
+                        for mut ent in raw_vp_ents {
+                            if !boxes_intersect(ent.bbox, vp_box) {
+                                continue;
+                            }
+                            let fully_inside = ent.bbox[0] >= vp_box[0]
+                                && ent.bbox[1] >= vp_box[1]
+                                && ent.bbox[2] <= vp_box[2]
+                                && ent.bbox[3] <= vp_box[3];
+                            if fully_inside {
+                                rescale_vp_entity(&mut ent);
+                                ctx.entities.push(ent);
+                                continue;
+                            }
+                            if ent.points.len() == 1 {
+                                let p = ent.points[0];
+                                if p[0] >= vp_box[0]
+                                    && p[0] <= vp_box[2]
+                                    && p[1] >= vp_box[1]
+                                    && p[1] <= vp_box[3]
+                                {
+                                    rescale_vp_entity(&mut ent);
+                                    ctx.entities.push(ent);
+                                }
+                            } else if ent.closed && ent.points.len() >= 3 {
+                                let clipped = clip_polygon_to_rect(&ent.points, vp_box);
+                                if clipped.len() >= 3 {
+                                    if let Some(bb) = bbox_from_points(&clipped) {
+                                        ent.length = polyline_perimeter(&clipped, true) * inv_vp_scale;
+                                        ent.area = contour_signed_area(&clipped).abs() * inv_vp_scale2;
+                                        ent.bbox = bb;
+                                        ent.points = clipped;
+                                        ctx.entities.push(ent);
+                                    }
+                                }
+                            } else if ent.points.len() >= 2 {
+                                let chains = clip_open_polyline_to_rect(&ent.points, vp_box);
+                                for chain in chains {
+                                    if let Some(bb) = bbox_from_points(&chain) {
+                                        let mut sub = ent.clone();
+                                        sub.length = polyline_perimeter(&chain, false) * inv_vp_scale;
+                                        sub.area = 0.0;
+                                        sub.bbox = bb;
+                                        sub.points = chain;
+                                        ctx.entities.push(sub);
+                                    }
+                                }
                             } else {
-                                i += 1;
+                                rescale_vp_entity(&mut ent);
+                                ctx.entities.push(ent);
                             }
                         }
                     }
@@ -3206,7 +3328,7 @@ pub fn build_normalized_scene(
         }
         ctx.visit_entity(
             e,
-            SceneMat2D::identity(),
+            base_mat,
             None,
             &raw_layout,
             &[],
@@ -3263,6 +3385,7 @@ pub fn build_normalized_scene(
     Ok(NormalizedScene {
         path: String::new(),
         active_layout: decode_cad_text_for_font(&raw_layout, ""),
+        ucs_deg,
         units,
         layers,
         missing_shx_fonts,
@@ -3271,9 +3394,19 @@ pub fn build_normalized_scene(
         entity_rtree,
         block_rtree,
         text_rtree,
+        space_scales,
         truncated,
         cached_all_loops: OnceLock::new(),
     })
+}
+
+/// Build a [`NormalizedScene`] directly from an in-memory `CadDocument` (`auto_rotate = true`).
+pub fn build_normalized_scene(
+    doc: &CadDocument,
+    layout_arg: &str,
+    shx_dirs: &[PathBuf],
+) -> Result<NormalizedScene, String> {
+    build_normalized_scene_with_opts(doc, None, layout_arg, true, shx_dirs)
 }
 
 // ===========================================================================
@@ -3505,7 +3638,32 @@ pub fn query_scene_entities_in_scene(
     }
 }
 
-/// Public API 1: Query normalized entities with RTree spatial filter, layer/etype/block filters, and explicit limit telemetry.
+/// Public API 1 (explicit `auto_rotate`): Query normalized entities with RTree spatial filter.
+#[allow(clippy::too_many_arguments)]
+pub fn query_scene_entities_rs_opts(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    etypes: &[String],
+    block_name: Option<&str>,
+    include_points: bool,
+    limit: usize,
+) -> Result<QueryResult, String> {
+    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
+    Ok(query_scene_entities_in_scene(
+        &scene,
+        bbox,
+        layers,
+        etypes,
+        block_name,
+        include_points,
+        limit,
+    ))
+}
+
+/// Public API 1: Query normalized entities with RTree spatial filter (`auto_rotate = true`).
 #[allow(clippy::too_many_arguments)]
 pub fn query_scene_entities_rs(
     path: &str,
@@ -3517,16 +3675,17 @@ pub fn query_scene_entities_rs(
     include_points: bool,
     limit: usize,
 ) -> Result<QueryResult, String> {
-    let scene = load_or_build_scene(path, layout)?;
-    Ok(query_scene_entities_in_scene(
-        &scene,
+    query_scene_entities_rs_opts(
+        path,
+        layout,
+        true,
         bbox,
         layers,
         etypes,
         block_name,
         include_points,
         limit,
-    ))
+    )
 }
 
 /// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) in an already-built scene.
@@ -3589,7 +3748,28 @@ pub fn list_block_instances_in_scene(
     }
 }
 
-/// Public API 2: List expanded block instances (including MINSERT & ATTRIBs) with RTree spatial filter.
+/// Public API 2 (explicit `auto_rotate`): List expanded block instances (including MINSERT & ATTRIBs).
+#[allow(clippy::too_many_arguments)]
+pub fn list_block_instances_rs_opts(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    limit: usize,
+) -> Result<BlockInstancesResult, String> {
+    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
+    Ok(list_block_instances_in_scene(
+        &scene,
+        block_filter,
+        bbox,
+        layer_filter,
+        limit,
+    ))
+}
+
+/// Public API 2: List expanded block instances (`auto_rotate = true`).
 pub fn list_block_instances_rs(
     path: &str,
     layout: &str,
@@ -3598,14 +3778,7 @@ pub fn list_block_instances_rs(
     layer_filter: Option<&str>,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    let scene = load_or_build_scene(path, layout)?;
-    Ok(list_block_instances_in_scene(
-        &scene,
-        block_filter,
-        bbox,
-        layer_filter,
-        limit,
-    ))
+    list_block_instances_rs_opts(path, layout, true, block_filter, bbox, layer_filter, limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -3618,17 +3791,33 @@ struct OpenSeg {
     layer: String,
 }
 
-fn node_open_segments(segments: &[OpenSeg], snap_tol: f64) -> Vec<OpenSeg> {
+fn node_open_segments(segments: &[OpenSeg], snap_tol: f64) -> (Vec<OpenSeg>, bool) {
     let n = segments.len();
-    if n < 2 || n > 30_000 {
-        return segments
-            .iter()
-            .map(|s| OpenSeg {
-                a: s.a,
-                b: s.b,
-                layer: s.layer.clone(),
-            })
-            .collect();
+    if n < 2 {
+        return (
+            segments
+                .iter()
+                .map(|s| OpenSeg {
+                    a: s.a,
+                    b: s.b,
+                    layer: s.layer.clone(),
+                })
+                .collect(),
+            false,
+        );
+    }
+    if n > 30_000 {
+        return (
+            segments
+                .iter()
+                .map(|s| OpenSeg {
+                    a: s.a,
+                    b: s.b,
+                    layer: s.layer.clone(),
+                })
+                .collect(),
+            true,
+        );
     }
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
         .iter()
@@ -3754,45 +3943,136 @@ fn node_open_segments(segments: &[OpenSeg], snap_tol: f64) -> Vec<OpenSeg> {
             }
         }
     }
-    out
+    (out, false)
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            let p = self.parent[x];
+            self.parent[x] = self.parent[p];
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra;
+            } else {
+                self.parent[ra] = rb;
+            }
+        }
+    }
+}
+
+/// Quantize positive magnitude on a log scale so huge municipal areas (e.g. `1e25 mm²`)
+/// never saturate `i64::MAX` in loop deduplication.
+#[inline]
+fn quantize_log_metric(v: f64) -> i64 {
+    let clamped = v.abs().max(1e-12);
+    (clamped.ln() * 10_000.0).round() as i64
+}
+
+/// Quantize centroid coordinate safely without `i64` saturation on extreme coordinates.
+#[inline]
+fn quantize_coord_safe(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    if v.abs() <= 1e12 {
+        (v * 100.0).round() as i64
+    } else {
+        let sign = if v < 0.0 { -1 } else { 1 };
+        sign * (100_000_000_000_000_i64 + quantize_log_metric(v))
+    }
 }
 
 fn extract_cycles_from_open_segments(
     segments: &[OpenSeg],
     snap_tol: f64,
-) -> Vec<(Vec<[f64; 2]>, String)> {
+) -> (Vec<(Vec<[f64; 2]>, String)>, bool) {
     if segments.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let noded = node_open_segments(segments, snap_tol);
-    let inv_tol = 1.0 / snap_tol.max(1e-6);
-    let mut node_map: HashMap<(i64, i64), usize> = HashMap::with_capacity(noded.len());
-    let mut nodes: Vec<[f64; 2]> = Vec::with_capacity(noded.len());
-    let mut adj: Vec<Vec<(usize, f64)>> = Vec::new();
-    let mut edge_layers: HashMap<(usize, usize), String> = HashMap::with_capacity(noded.len());
-    let mut edge_pairs: Vec<(usize, usize)> = Vec::with_capacity(noded.len());
+    let (noded, noding_truncated) = node_open_segments(segments, snap_tol);
+    let tol = snap_tol.max(1e-6);
 
-    for seg in &noded {
-        let ka = (
-            (seg.a.0 * inv_tol).round() as i64,
-            (seg.a.1 * inv_tol).round() as i64,
-        );
-        let u = *node_map.entry(ka).or_insert_with(|| {
-            let id = nodes.len();
-            nodes.push([seg.a.0, seg.a.1]);
-            adj.push(Vec::new());
+    // R*-tree + Union-Find Euclidean endpoint clustering (eliminates .round() grid-boundary tearing)
+    let m = noded.len();
+    let total_pts = m * 2;
+    let mut raw_pts: Vec<[f64; 2]> = Vec::with_capacity(total_pts);
+    let mut rtree_items: Vec<GeomWithData<[f64; 2], usize>> = Vec::with_capacity(total_pts);
+    for (i, seg) in noded.iter().enumerate() {
+        let pa = [seg.a.0, seg.a.1];
+        let pb = [seg.b.0, seg.b.1];
+        raw_pts.push(pa);
+        rtree_items.push(GeomWithData::new(pa, i * 2));
+        raw_pts.push(pb);
+        rtree_items.push(GeomWithData::new(pb, i * 2 + 1));
+    }
+    let pt_tree = RTree::bulk_load(rtree_items);
+    let mut uf = UnionFind::new(total_pts);
+    let tol2 = tol * tol;
+    for (i, &p) in raw_pts.iter().enumerate() {
+        let env = AABB::from_corners([p[0] - tol, p[1] - tol], [p[0] + tol, p[1] + tol]);
+        for cand in pt_tree.locate_in_envelope_intersecting(env) {
+            let j = cand.data;
+            if j <= i {
+                continue;
+            }
+            let q = raw_pts[j];
+            let dx = q[0] - p[0];
+            let dy = q[1] - p[1];
+            if dx * dx + dy * dy <= tol2 {
+                uf.union(i, j);
+            }
+        }
+    }
+
+    let mut root_to_node: HashMap<usize, usize> = HashMap::with_capacity(m);
+    let mut node_sums: Vec<(f64, f64, usize)> = Vec::with_capacity(m);
+    let mut pt_node_id: Vec<usize> = vec![0; total_pts];
+    for i in 0..total_pts {
+        let root = uf.find(i);
+        let nid = *root_to_node.entry(root).or_insert_with(|| {
+            let id = node_sums.len();
+            node_sums.push((0.0, 0.0, 0));
             id
         });
-        let kb = (
-            (seg.b.0 * inv_tol).round() as i64,
-            (seg.b.1 * inv_tol).round() as i64,
-        );
-        let v = *node_map.entry(kb).or_insert_with(|| {
-            let id = nodes.len();
-            nodes.push([seg.b.0, seg.b.1]);
-            adj.push(Vec::new());
-            id
-        });
+        node_sums[nid].0 += raw_pts[i][0];
+        node_sums[nid].1 += raw_pts[i][1];
+        node_sums[nid].2 += 1;
+        pt_node_id[i] = nid;
+    }
+
+    let nodes: Vec<[f64; 2]> = node_sums
+        .into_iter()
+        .map(|(sx, sy, cnt)| {
+            let inv = 1.0 / (cnt.max(1) as f64);
+            [sx * inv, sy * inv]
+        })
+        .collect();
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nodes.len()];
+    let mut edge_layers: HashMap<(usize, usize), String> = HashMap::with_capacity(m);
+    let mut edge_pairs: Vec<(usize, usize)> = Vec::with_capacity(m);
+
+    for (i, seg) in noded.iter().enumerate() {
+        let u = pt_node_id[i * 2];
+        let v = pt_node_id[i * 2 + 1];
         if u == v {
             continue;
         }
@@ -3818,8 +4098,10 @@ fn extract_cycles_from_open_segments(
         nbrs.sort_by(|a, b| a.1.total_cmp(&b.1));
     }
 
+    const MAX_CYCLE_STEPS: usize = 4096;
     let mut visited_half: HashSet<(usize, usize)> = HashSet::with_capacity(adj.len() * 4);
     let mut cycles: Vec<(Vec<[f64; 2]>, String)> = Vec::new();
+    let mut step_truncated = false;
 
     for u in 0..nodes.len() {
         if adj[u].len() < 2 {
@@ -3834,8 +4116,10 @@ fn extract_cycles_from_open_segments(
             let mut poly: Vec<[f64; 2]> = Vec::new();
             let mut cycle_layer: Option<String> = None;
             let mut closed = false;
-            for _step in 0..512 {
+            let mut hit_cap = true;
+            for _step in 0..MAX_CYCLE_STEPS {
                 if !visited_half.insert((cur_u, cur_v)) {
+                    hit_cap = false;
                     break;
                 }
                 poly.push(nodes[cur_u]);
@@ -3853,9 +4137,11 @@ fn extract_cycles_from_open_segments(
                 }
                 let nbrs = &adj[cur_v];
                 if nbrs.len() < 2 {
+                    hit_cap = false;
                     break;
                 }
                 let Some(pos) = nbrs.iter().position(|&(w, _)| w == cur_u) else {
+                    hit_cap = false;
                     break;
                 };
                 let next_pos = if pos == 0 { nbrs.len() - 1 } else { pos - 1 };
@@ -3864,25 +4150,36 @@ fn extract_cycles_from_open_segments(
                 cur_v = next_w;
                 if cur_u == u && cur_v == v {
                     closed = true;
+                    hit_cap = false;
                     break;
                 }
+            }
+            if hit_cap && !closed {
+                step_truncated = true;
             }
             if closed && poly.len() >= 3 && contour_signed_area(&poly) > 1e-4 {
                 cycles.push((poly, cycle_layer.unwrap_or_else(|| "MIXED".to_string())));
             }
         }
     }
-    cycles
+    (cycles, noding_truncated || step_truncated)
 }
 
 fn compute_closed_loops_for_entities(
     scene: &NormalizedScene,
     layers: &[String],
     bbox_filter: Option<[f64; 4]>,
-) -> (Vec<ClosedLoopRow>, f64) {
+) -> (Vec<ClosedLoopRow>, f64, bool) {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let mut closed_contours: Vec<(Vec<[f64; 2]>, String, &'static str)> = Vec::new();
-    let mut open_segments: Vec<OpenSeg> = Vec::new();
+
+    // Group geometry by `space` so PaperSpace viewports never stitch with PaperSpace title blocks
+    // AND each viewport compensates for its linear scale factor (`vp_scale` / `vp_scale²`).
+    #[derive(Default)]
+    struct SpaceBucket {
+        closed_contours: Vec<(Vec<[f64; 2]>, String, &'static str)>,
+        open_segments: Vec<OpenSeg>,
+    }
+    let mut by_space: HashMap<String, SpaceBucket> = HashMap::new();
 
     let candidate_indices: Vec<usize> = if let Some(b) = bbox_filter {
         let nb = normalize_bbox(b);
@@ -3914,14 +4211,19 @@ fn compute_closed_loops_for_entities(
                         "CIRCLE" => "circle",
                         _ => "ellipse",
                     };
-                    closed_contours.push((ent.points.clone(), ent.layer.clone(), src));
+                    by_space
+                        .entry(ent.space.clone())
+                        .or_default()
+                        .closed_contours
+                        .push((ent.points.clone(), ent.layer.clone(), src));
                 }
             }
             "LINE" | "ARC" | "LWPOLYLINE" | "POLYLINE" | "ELLIPSE" if !ent.closed => {
                 if ent.points.len() >= 2 {
+                    let bucket = by_space.entry(ent.space.clone()).or_default();
                     for w in ent.points.windows(2) {
                         if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-6 {
-                            open_segments.push(OpenSeg {
+                            bucket.open_segments.push(OpenSeg {
                                 a: (w[0][0], w[0][1]),
                                 b: (w[1][0], w[1][1]),
                                 layer: ent.layer.clone(),
@@ -3934,112 +4236,134 @@ fn compute_closed_loops_for_entities(
         }
     }
 
-    let snap_tol = match scene.units.to_mm {
+    let base_snap_tol = match scene.units.to_mm {
         Some(mm) if mm > 0.0 => (1e-2 / mm).clamp(1e-5, 1e-2),
         _ => 1e-3,
     };
-    let stitched = extract_cycles_from_open_segments(&open_segments, snap_tol);
-
-    let mut all_overlay_inputs: Vec<Vec<[f64; 2]>> =
-        Vec::with_capacity(closed_contours.len() + stitched.len());
-    let mut raw_loops: Vec<(Vec<[f64; 2]>, String, &'static str)> =
-        Vec::with_capacity(closed_contours.len() + stitched.len());
-
-    for (pts, ly, src) in closed_contours {
-        // Canonicalize/split self-intersecting closed polylines via i_overlay
-        let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj(&[pts]);
-        let shapes = ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
-        for shape in shapes {
-            if let Some(outer) = shape.into_iter().next() {
-                if outer.len() >= 3 {
-                    all_overlay_inputs.push(outer.clone());
-                    raw_loops.push((outer, ly.clone(), src));
-                }
-            }
-        }
-    }
-    for (pts, ly) in stitched {
-        if pts.len() >= 3 {
-            all_overlay_inputs.push(pts.clone());
-            raw_loops.push((pts, ly, "stitched_segments"));
-        }
-    }
-
-    // Exact net union area via i_overlay (NonZero avoids turning nested rooms into holes)
-    let mut total_net_area = 0.0_f64;
-    if !all_overlay_inputs.is_empty() {
-        let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&all_overlay_inputs);
-        let shapes = overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
-        for shape in shapes {
-            if shape.is_empty() {
-                continue;
-            }
-            let mut net = contour_signed_area(&shape[0]).abs();
-            for hole in &shape[1..] {
-                net -= contour_signed_area(hole).abs();
-            }
-            if net > 1e-6 {
-                total_net_area += net;
-            }
-        }
-    }
 
     let m2_factor = scene.units.to_meters.map(|m| m * m);
-    let mut seen_keys: HashSet<(i64, i64, i64, i64)> = HashSet::with_capacity(raw_loops.len());
-    let mut rows: Vec<ClosedLoopRow> = Vec::with_capacity(raw_loops.len());
+    let mut seen_keys: HashSet<(i64, i64, i64, i64)> = HashSet::new();
+    let mut rows: Vec<ClosedLoopRow> = Vec::new();
+    let mut total_net_area = 0.0_f64;
+    let mut any_truncated = false;
 
-    for (pts, ly, src) in raw_loops {
-        let area = contour_signed_area(&pts).abs();
-        if area <= 1e-6 {
-            continue;
-        }
-        let Some(bb) = bbox_from_points(&pts) else {
+    let mut space_names: Vec<String> = by_space.keys().cloned().collect();
+    space_names.sort();
+
+    for space_name in space_names {
+        let Some(bucket) = by_space.remove(&space_name) else {
             continue;
         };
-        let perimeter = polyline_perimeter(&pts, true);
-        let centroid = polygon_centroid(&pts);
-        let dedup_key = (
-            (centroid[0] * 1000.0).round() as i64,
-            (centroid[1] * 1000.0).round() as i64,
-            (area * 1000.0).round() as i64,
-            (perimeter * 1000.0).round() as i64,
-        );
-        if !seen_keys.insert(dedup_key) {
-            continue;
+        let scale = scene.space_scale(&space_name);
+        let inv_scale = 1.0 / scale;
+        let inv_scale2 = inv_scale * inv_scale;
+        let snap_tol_space = (base_snap_tol * scale).clamp(1e-7, 1e-1);
+
+        let (stitched, st_trunc) =
+            extract_cycles_from_open_segments(&bucket.open_segments, snap_tol_space);
+        if st_trunc {
+            any_truncated = true;
         }
 
-        // Exact spatial point-in-polygon containment using text_rtree
-        let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
-        let mut text_hits: Vec<usize> = scene
-            .text_rtree
-            .locate_in_envelope_intersecting(env)
-            .filter_map(|cand| {
-                let p = *cand.geom();
-                if point_in_polygon(p[0], p[1], &pts) {
-                    Some(cand.data)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        text_hits.sort_unstable();
-        let contained_texts: Vec<String> = text_hits
-            .into_iter()
-            .filter_map(|ti| scene.entities[ti].text.clone())
-            .collect();
+        let mut all_overlay_inputs: Vec<Vec<[f64; 2]>> =
+            Vec::with_capacity(bucket.closed_contours.len() + stitched.len());
+        let mut raw_loops: Vec<(Vec<[f64; 2]>, String, &'static str)> =
+            Vec::with_capacity(bucket.closed_contours.len() + stitched.len());
 
-        rows.push(ClosedLoopRow {
-            id: 0,
-            layer: ly,
-            area,
-            area_m2: m2_factor.map(|f| area * f),
-            perimeter,
-            bbox: bb,
-            centroid,
-            vertices: pts,
-            contained_texts,
-            source: src.to_string(),
-        });
+        for (pts, ly, src) in bucket.closed_contours {
+            // Canonicalize/split self-intersecting closed polylines via i_overlay
+            let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj(&[pts]);
+            let shapes = ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
+            for shape in shapes {
+                if let Some(outer) = shape.into_iter().next() {
+                    if outer.len() >= 3 {
+                        all_overlay_inputs.push(outer.clone());
+                        raw_loops.push((outer, ly.clone(), src));
+                    }
+                }
+            }
+        }
+        for (pts, ly) in stitched {
+            if pts.len() >= 3 {
+                all_overlay_inputs.push(pts.clone());
+                raw_loops.push((pts, ly, "stitched_segments"));
+            }
+        }
+
+        // Exact net union area via i_overlay (NonZero avoids turning nested rooms into holes),
+        // compensated for PaperSpace viewport linear scale squared (`inv_scale2`).
+        if !all_overlay_inputs.is_empty() {
+            let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&all_overlay_inputs);
+            let shapes = overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
+            for shape in shapes {
+                if shape.is_empty() {
+                    continue;
+                }
+                let mut net = contour_signed_area(&shape[0]).abs();
+                for hole in &shape[1..] {
+                    net -= contour_signed_area(hole).abs();
+                }
+                let world_net = net * inv_scale2;
+                if world_net > 1e-6 {
+                    total_net_area += world_net;
+                }
+            }
+        }
+
+        for (pts, ly, src) in raw_loops {
+            let paper_area = contour_signed_area(&pts).abs();
+            let area = paper_area * inv_scale2;
+            if area <= 1e-6 {
+                continue;
+            }
+            let Some(bb) = bbox_from_points(&pts) else {
+                continue;
+            };
+            let perimeter = polyline_perimeter(&pts, true) * inv_scale;
+            let centroid = polygon_centroid(&pts);
+            let dedup_key = (
+                quantize_coord_safe(centroid[0]),
+                quantize_coord_safe(centroid[1]),
+                quantize_log_metric(area),
+                quantize_log_metric(perimeter),
+            );
+            if !seen_keys.insert(dedup_key) {
+                continue;
+            }
+
+            // Exact spatial point-in-polygon containment using text_rtree
+            let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
+            let mut text_hits: Vec<usize> = scene
+                .text_rtree
+                .locate_in_envelope_intersecting(env)
+                .filter_map(|cand| {
+                    let p = *cand.geom();
+                    if point_in_polygon(p[0], p[1], &pts) {
+                        Some(cand.data)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            text_hits.sort_unstable();
+            let contained_texts: Vec<String> = text_hits
+                .into_iter()
+                .filter_map(|ti| scene.entities[ti].text.clone())
+                .collect();
+
+            rows.push(ClosedLoopRow {
+                id: 0,
+                layer: ly,
+                area,
+                area_m2: m2_factor.map(|f| area * f),
+                perimeter,
+                bbox: bb,
+                centroid,
+                vertices: pts,
+                contained_texts,
+                source: src.to_string(),
+            });
+        }
     }
 
     rows.sort_by(|a, b| {
@@ -4052,7 +4376,7 @@ fn compute_closed_loops_for_entities(
         row.id = i + 1;
     }
 
-    (rows, total_net_area)
+    (rows, total_net_area, any_truncated)
 }
 
 /// Extract closed loops from an already-built `NormalizedScene`.
@@ -4065,13 +4389,14 @@ pub fn extract_closed_loops_in_scene(
     limit: usize,
 ) -> ClosedLoopsResult {
     let computed;
-    let (all_rows, total_net_area): (&Vec<ClosedLoopRow>, f64) = if layers.is_empty() && bbox.is_none() {
-        let cached = scene.closed_loops_all();
-        (&cached.0, cached.1)
-    } else {
-        computed = compute_closed_loops_for_entities(scene, layers, bbox);
-        (&computed.0, computed.1)
-    };
+    let (all_rows, total_net_area, loops_truncated): (&Vec<ClosedLoopRow>, f64, bool) =
+        if layers.is_empty() && bbox.is_none() {
+            let cached = scene.closed_loops_all();
+            (&cached.0, cached.1, cached.2)
+        } else {
+            computed = compute_closed_loops_for_entities(scene, layers, bbox);
+            (&computed.0, computed.1, computed.2)
+        };
 
     let norm_bbox = bbox.map(normalize_bbox);
     let filtered: Vec<&ClosedLoopRow> = all_rows
@@ -4108,15 +4433,37 @@ pub fn extract_closed_loops_in_scene(
         units: scene.units.clone(),
         total,
         returned,
-        truncated: returned < total || scene.truncated,
+        truncated: returned < total || scene.truncated || loops_truncated,
         total_net_area,
         total_net_area_m2,
         loops,
     }
 }
 
-/// Public API 3: Extract closed polygon loops (`i_overlay` + noded open segments) with exact
-/// point-in-polygon `contained_texts` and `$INSUNITS`-derived `area_m2`.
+/// Public API 3 (explicit `auto_rotate`): Extract closed polygon loops (`i_overlay` + noded open segments).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_closed_loops_rs_opts(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    min_area: f64,
+    include_vertices: bool,
+    limit: usize,
+) -> Result<ClosedLoopsResult, String> {
+    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
+    Ok(extract_closed_loops_in_scene(
+        &scene,
+        layers,
+        bbox,
+        min_area,
+        include_vertices,
+        limit,
+    ))
+}
+
+/// Public API 3: Extract closed polygon loops (`auto_rotate = true`).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_closed_loops_rs(
     path: &str,
@@ -4127,15 +4474,16 @@ pub fn extract_closed_loops_rs(
     include_vertices: bool,
     limit: usize,
 ) -> Result<ClosedLoopsResult, String> {
-    let scene = load_or_build_scene(path, layout)?;
-    Ok(extract_closed_loops_in_scene(
-        &scene,
+    extract_closed_loops_rs_opts(
+        path,
+        layout,
+        true,
         layers,
         bbox,
         min_area,
         include_vertices,
         limit,
-    ))
+    )
 }
 
 // ===========================================================================
@@ -4700,6 +5048,8 @@ mod tests {
             CachedSceneSlot {
                 path: name.to_string(),
                 layout: "Model".to_string(),
+                auto_rotate: true,
+                xref_policy_tag: String::new(),
                 size: 100,
                 mtime_ns: 1,
                 fingerprint: 1,

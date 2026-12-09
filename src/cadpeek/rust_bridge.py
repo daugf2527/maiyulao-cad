@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -197,16 +199,51 @@ def _normalize_vertical_label(v: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _probe_safe_for_rust(probe: dict[str, Any], force_rust: bool) -> bool:
+def _legacy_fallback_available(path: str | Path) -> bool:
+    """Return True if optional legacy Python/ezdxf (and ODA for .dwg) fallback is available."""
+    try:
+        if importlib.util.find_spec("ezdxf") is None:
+            return False
+    except Exception:
+        return False
+    if Path(path).suffix.lower() == ".dwg":
+        from .config import find_oda_binary
+
+        return find_oda_binary() is not None
+    return True
+
+
+def _probe_is_unsafe(probe: dict[str, Any]) -> bool:
+    return (
+        bool(probe.get("tianzheng_suspected"))
+        or int(probe.get("unknown_entities") or 0) > 0
+        or int(probe.get("skipped_records") or 0) > 0
+    )
+
+
+def _probe_safe_for_rust(
+    probe: dict[str, Any],
+    force_rust: bool,
+    path: str | Path | None = None,
+) -> bool:
     if force_rust:
         return True
-    if probe.get("tianzheng_suspected"):
-        return False
-    if int(probe.get("unknown_entities") or 0) > 0:
-        return False
-    if int(probe.get("skipped_records") or 0) > 0:
-        return False
-    return True
+    if not _probe_is_unsafe(probe):
+        return True
+    if path is not None and not _legacy_fallback_available(path):
+        return True
+    return False
+
+
+def _optional_kwargs(fn: Any, **kwargs: Any) -> dict[str, Any]:
+    """Pass supported keyword arguments only if accepted by the loaded extension wheel."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (ValueError, TypeError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in params}
 
 
 def _should_use_rust(engine: str = "auto", *, render: bool = False) -> tuple[Any, bool] | None:
@@ -281,10 +318,18 @@ def try_rust_render(
                 raise
             return None
 
-        if data.get("recommend_fallback") and not force:
-            tf["fallback_reason"] = str(data.get("fallback_reason") or "recommend_fallback")
-            out_p.unlink(missing_ok=True)
-            return None
+        probe = data.get("probe") or {}
+        probe_unsafe = _probe_is_unsafe(probe)
+        rec_fb = bool(data.get("recommend_fallback"))
+        if (rec_fb or probe_unsafe) and not force:
+            if _legacy_fallback_available(src_p):
+                tf["fallback_reason"] = str(data.get("fallback_reason") or "recommend_fallback")
+                out_p.unlink(missing_ok=True)
+                return None
+            data["needs_oda_fallback"] = True
+            data.setdefault("oda_fallback_reason", data.get("fallback_reason") or "legacy_fallback_unavailable")
+        elif rec_fb or probe_unsafe:
+            data["needs_oda_fallback"] = True
 
         if not (out_p.is_file() and out_p.stat().st_size > 0):
             tf["fallback_reason"] = "empty_output"
@@ -339,7 +384,8 @@ def try_rust_stats(
             return None
 
         probe = data.get("probe") or {}
-        if not _probe_safe_for_rust(probe, force):
+        probe_unsafe = _probe_is_unsafe(probe)
+        if not _probe_safe_for_rust(probe, force, path=src_p):
             tf["fallback_reason"] = (
                 f"probe(tz={probe.get('tianzheng_suspected')},unk={probe.get('unknown_entities')},"
                 f"skip={probe.get('skipped_records')})"
@@ -356,7 +402,7 @@ def try_rust_stats(
             "layers": len(by_layer),
             "used_rust": True,
         })
-        return {
+        res_stats: dict[str, Any] = {
             "source": str(src_p),
             "layout": data.get("active_layout", "Model"),
             "ucs_rotation_straightened_deg": float(data.get("ucs_deg") or 0.0),
@@ -384,6 +430,9 @@ def try_rust_stats(
                 "region_bbox": list(region_bbox) if region_bbox is not None else None,
             },
         }
+        if probe_unsafe or data.get("needs_oda_fallback"):
+            res_stats["needs_oda_fallback"] = True
+        return res_stats
 
 
 def try_rust_inspect(
@@ -422,7 +471,8 @@ def try_rust_inspect(
                 raise ValueError(f"Rust inspect_file returned non-dict payload: {type(data).__name__}")
 
             probe = data.get("probe") or {}
-            if not _probe_safe_for_rust(probe, force_rust):
+            probe_unsafe = _probe_is_unsafe(probe)
+            if not _probe_safe_for_rust(probe, force_rust, path=src_p):
                 tf["fallback_reason"] = (
                     f"probe(tz={probe.get('tianzheng_suspected')},unk={probe.get('unknown_entities')},"
                     f"skip={probe.get('skipped_records')})"
@@ -574,8 +624,13 @@ def try_rust_inspect(
                 "geometry": geom,
                 "frames_detected": frames_detected,
                 "warnings": warnings,
-                "needs_oda_fallback": bool(data.get("needs_oda_fallback", False)),
-                "oda_fallback_reason": data.get("oda_fallback_reason"),
+                "needs_oda_fallback": bool(data.get("needs_oda_fallback", False) or probe_unsafe),
+                "oda_fallback_reason": data.get("oda_fallback_reason") or (
+                    f"probe(tz={probe.get('tianzheng_suspected')},unk={probe.get('unknown_entities')},"
+                    f"skip={probe.get('skipped_records')})"
+                    if probe_unsafe
+                    else None
+                ),
                 "rich_other_layouts": rich_ps,
                 "acad_tables": native_tables,
                 "native_tables": native_tables,
@@ -668,6 +723,16 @@ def try_rust_pdf(
                 raise
             return None
 
+        probe = data.get("probe") or {}
+        probe_unsafe = _probe_is_unsafe(probe)
+        rec_fb = bool(data.get("recommend_fallback"))
+        if (rec_fb or probe_unsafe) and not force and _legacy_fallback_available(src_p):
+            tf["fallback_reason"] = str(data.get("fallback_reason") or "recommend_fallback")
+            out_p.unlink(missing_ok=True)
+            return None
+        if rec_fb or probe_unsafe or data.get("needs_oda_fallback"):
+            data["needs_oda_fallback"] = True
+
         if not (out_p.is_file() and out_p.stat().st_size > 0):
             return None
         tf["total_pages"] = data.get("total_pages")
@@ -720,6 +785,11 @@ def try_rust_frames(
                     False,
                 )
                 sdata = json.loads(raw)
+                probe = sdata.get("probe") or {}
+                probe_unsafe = _probe_is_unsafe(probe)
+                if not _probe_safe_for_rust(probe, force, path=src_p):
+                    tf["fallback_reason"] = "probe_unsafe"
+                    return None
                 items = sdata.get("items") or []
                 frames = [
                     normalize_frame({**(it.get("frame") or {}), "jpg_path": it.get("jpg_path")}, idx)
@@ -731,6 +801,7 @@ def try_rust_frames(
                 exported_pdf = sdata.get("combined_pdf_path")
                 truncated = bool(sdata.get("frames_truncated", False))
                 total_det = int(sdata.get("total_frames_detected", len(frames)))
+                needs_oda_fb = bool(sdata.get("needs_oda_fallback") or probe_unsafe)
             else:
                 raw = mod.frames_file(
                     str(src_p),
@@ -743,6 +814,11 @@ def try_rust_frames(
                     int(max_kb),
                 )
                 fdata = json.loads(raw)
+                probe = fdata.get("probe") or {}
+                probe_unsafe = _probe_is_unsafe(probe)
+                if not _probe_safe_for_rust(probe, force, path=src_p):
+                    tf["fallback_reason"] = "probe_unsafe"
+                    return None
                 frames = [
                     normalize_frame(f, idx)
                     for idx, f in enumerate(fdata.get("frames") or [], 1)
@@ -753,6 +829,7 @@ def try_rust_frames(
                 exported_pdf = fdata.get("pdf_path")
                 truncated = bool(fdata.get("frames_truncated", False))
                 total_det = int(fdata.get("total_frames_detected", len(frames)))
+                needs_oda_fb = bool(fdata.get("needs_oda_fallback") or probe_unsafe)
         except (FileNotFoundError, ValueError):
             raise
         except Exception as exc:
@@ -762,7 +839,7 @@ def try_rust_frames(
             return None
 
         tf.update({"layout": active_ly, "frames": len(frames), "used_rust": True})
-        return {
+        res_frames: dict[str, Any] = {
             "source": str(src_p),
             "layout": active_ly,
             "ucs_rotation_straightened_deg": ucs_deg,
@@ -773,6 +850,9 @@ def try_rust_frames(
             "frames_truncated": truncated,
             "total_frames_detected": total_det,
         }
+        if needs_oda_fb:
+            res_frames["needs_oda_fallback"] = True
+        return res_frames
 
 
 def try_rust_audit(
@@ -802,6 +882,15 @@ def try_rust_audit(
             tf["fallback_reason"] = str(exc)[:120]
             if force:
                 raise
+            return None
+
+        probe = data.get("probe") or {}
+        probe_unsafe = _probe_is_unsafe(probe)
+        if not _probe_safe_for_rust(probe, force, path=src_p):
+            tf["fallback_reason"] = (
+                f"probe(tz={probe.get('tianzheng_suspected')},unk={probe.get('unknown_entities')},"
+                f"skip={probe.get('skipped_records')})"
+            )
             return None
 
         inferred_scale = float(data.get("inferred_scale") or 1.0)
@@ -885,7 +974,7 @@ def try_rust_audit(
             "loops": int(data.get("closed_loops_count") or 0),
             "used_rust": True,
         })
-        return {
+        res_audit: dict[str, Any] = {
             "source": str(src_p),
             "layout": active_ly,
             "ucs_rotation_straightened_deg": float(data.get("ucs_deg") or 0.0),
@@ -923,6 +1012,9 @@ def try_rust_audit(
             "insunits": data.get("insunits"),
             "insunits_name": insunits_name,
         }
+        if probe_unsafe or data.get("needs_oda_fallback"):
+            res_audit["needs_oda_fallback"] = True
+        return res_audit
 
 
 def _cluster_rust_changes(changes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -993,6 +1085,12 @@ def try_rust_diff(
                 raise
             return None
 
+        probe = data.get("probe") or {}
+        probe_unsafe = _probe_is_unsafe(probe)
+        if probe_unsafe and not force and _legacy_fallback_available(src_old) and _legacy_fallback_available(src_new):
+            tf["fallback_reason"] = "probe_unsafe"
+            return None
+
         changes = data.get("changes") or []
         ly = data.get("layout", "Model")
         counts = {
@@ -1038,7 +1136,7 @@ def try_rust_diff(
                 logger.debug("rust.diff table_diffs failed", exc_info=True)
 
         tf.update({**counts, "used_rust": True})
-        return {
+        res_diff: dict[str, Any] = {
             "source_old": str(src_old),
             "source_new": str(src_new),
             "layout_old": ly,
@@ -1056,6 +1154,9 @@ def try_rust_diff(
             "revclouds_truncated": bool(data.get("revclouds_truncated", False)),
             "total_changes": int(data.get("total_changes", len(changes))),
         }
+        if probe_unsafe or data.get("needs_oda_fallback"):
+            res_diff["needs_oda_fallback"] = True
+        return res_diff
 
 
 def _require_rust_fn(fn_name: str, alt_name: str | None = None) -> Any:
@@ -1072,6 +1173,7 @@ def try_rust_query(
     src_p: Path,
     *,
     layout: str = "auto",
+    auto_rotate: bool = True,
     bbox: tuple[float, float, float, float] | None = None,
     layers: list[str] | None = None,
     etypes: list[str] | None = None,
@@ -1081,6 +1183,7 @@ def try_rust_query(
 ) -> dict[str, Any]:
     """Query normalized scene entities with RTree spatial & attribute filters."""
     fn = _require_rust_fn("query_file")
+    opt = _optional_kwargs(fn, auto_rotate=bool(auto_rotate))
     raw = fn(
         str(src_p),
         layout,
@@ -1090,6 +1193,7 @@ def try_rust_query(
         block_name,
         bool(include_points),
         int(limit),
+        **opt,
     )
     return json.loads(raw)
 
@@ -1098,6 +1202,7 @@ def try_rust_block_instances(
     src_p: Path,
     *,
     layout: str = "auto",
+    auto_rotate: bool = True,
     block_filter: str | None = None,
     bbox: tuple[float, float, float, float] | None = None,
     layer_filter: str | None = None,
@@ -1105,6 +1210,7 @@ def try_rust_block_instances(
 ) -> dict[str, Any]:
     """List expanded block & MINSERT instances with ATTRIBs and spatial filter."""
     fn = _require_rust_fn("block_instances_file")
+    opt = _optional_kwargs(fn, auto_rotate=bool(auto_rotate))
     raw = fn(
         str(src_p),
         layout,
@@ -1112,6 +1218,7 @@ def try_rust_block_instances(
         _bbox4(bbox),
         layer_filter,
         int(limit),
+        **opt,
     )
     return json.loads(raw)
 
@@ -1120,6 +1227,7 @@ def try_rust_loops(
     src_p: Path,
     *,
     layout: str = "auto",
+    auto_rotate: bool = True,
     layers: list[str] | None = None,
     bbox: tuple[float, float, float, float] | None = None,
     min_area: float = 0.0,
@@ -1128,6 +1236,7 @@ def try_rust_loops(
 ) -> dict[str, Any]:
     """Extract closed polygon loops, net union areas, and contained texts."""
     fn = _require_rust_fn("loops_file")
+    opt = _optional_kwargs(fn, auto_rotate=bool(auto_rotate))
     raw = fn(
         str(src_p),
         layout,
@@ -1136,6 +1245,7 @@ def try_rust_loops(
         float(min_area),
         bool(include_vertices),
         int(limit),
+        **opt,
     )
     return json.loads(raw)
 
@@ -1185,9 +1295,12 @@ def try_rust_annotate(
     notes: list[dict[str, Any]] | None = None,
     include_audit: bool = False,
     layer: str | None = None,
+    layout: str = "auto",
+    auto_rotate: bool = True,
 ) -> dict[str, Any]:
     """Write non-destructive UTF-8 DXF review annotations onto a dedicated layer."""
     fn = _require_rust_fn("annotate_file", "annotate_review_dxf_json")
     notes_json = json.dumps(list(notes or []), ensure_ascii=False)
-    raw = fn(str(src_p), str(out_p), notes_json, bool(include_audit), layer)
+    opt = _optional_kwargs(fn, layout=layout, auto_rotate=bool(auto_rotate))
+    raw = fn(str(src_p), str(out_p), notes_json, bool(include_audit), layer, **opt)
     return json.loads(raw)

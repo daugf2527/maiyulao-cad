@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import math
 
-import ezdxf
+import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 from ezdxf.math import Matrix44, Vec2
 from ezdxf.render import mleader
-import pytest
 
 from cadpeek.core import extract_content
 from cadpeek.geometry import get_layer_states
@@ -127,6 +128,8 @@ def test_audit_dimensions_nested_insert_and_medium_non_override():
 
 
 def test_build_semantic_graph_binds_leader_and_multileader_to_targets():
+    pytest.importorskip("shapely")
+    pytest.importorskip("networkx")
     doc, msp = _new_doc()
     doc.layers.add("EQUIP")
 
@@ -175,6 +178,8 @@ def test_build_semantic_graph_binds_leader_and_multileader_to_targets():
 
 
 def test_build_semantic_graph_respects_search_radius_and_rotation():
+    pytest.importorskip("shapely")
+    pytest.importorskip("networkx")
     doc, msp = _new_doc()
     c = msp.add_circle((100, 0), radius=5.0)
     msp.add_leader([(100, 30), (120, 50)])
@@ -195,6 +200,8 @@ def test_build_semantic_graph_respects_search_radius_and_rotation():
 
 
 def test_extract_closed_loops_stitching_gaps_border_reject_and_cross_check():
+    pytest.importorskip("shapely")
+    pytest.importorskip("networkx")
     doc2, msp2 = _new_doc()
     doc2.layers.add("WALL")
     doc2.layers.add("BORDER")
@@ -239,6 +246,8 @@ def test_extract_closed_loops_stitching_gaps_border_reject_and_cross_check():
 
 
 def test_audit_cad_unified_runner():
+    pytest.importorskip("shapely")
+    pytest.importorskip("networkx")
     doc, msp = _new_doc()
     d = msp.add_linear_dim(base=(0, 10), p1=(0, 0), p2=(100, 0), text="250")
     d.render()
@@ -261,6 +270,8 @@ def test_audit_cad_unified_runner():
 
 
 def test_extract_closed_loops_mm_unit_scale_layer_filter_and_max_segments():
+    pytest.importorskip("shapely")
+    pytest.importorskip("networkx")
     doc, msp = _new_doc()
     doc.layers.add("A-WALL")
     doc.layers.add("FURN")

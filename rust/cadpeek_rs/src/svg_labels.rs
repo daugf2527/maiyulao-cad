@@ -314,8 +314,8 @@ fn collect_xref_insert_boxes(
     };
     let br_opt = parent_doc.block_records.get(&ins.block_name);
     let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let cols = ins.column_count.max(1).min(100) as usize;
-    let rows = ins.row_count.max(1).min(100) as usize;
+    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
     let cr = ins.rotation.cos();
     let sr = ins.rotation.sin();
     let eff_sx = mir * ins.x_scale();
@@ -1450,8 +1450,8 @@ impl<'a> LabelCollectCtx<'a> {
                     self.clip_rect_px = Some(next_clip);
                 }
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let cols = ins.column_count.max(1).min(100) as usize;
-                let rows = ins.row_count.max(1).min(100) as usize;
+                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
                 let cr = ins.rotation.cos();
                 let sr = ins.rotation.sin();
                 let eff_sx = mir * ins.x_scale();
@@ -3193,8 +3193,8 @@ impl<'a> SvgCtx<'a> {
                     self.active_clip_id = Some(cid);
                 }
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let cols = ins.column_count.max(1).min(100) as usize;
-                let rows = ins.row_count.max(1).min(100) as usize;
+                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
                 let cr = ins.rotation.cos();
                 let sr = ins.rotation.sin();
                 let eff_sx = mir * ins.x_scale();

@@ -7,8 +7,9 @@ import math
 from pathlib import Path
 from unittest import mock
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 
 from cadpeek import (
     doctor,
@@ -60,6 +61,7 @@ def test_rust_core_loaded_and_reported_by_doctor():
 
 
 def test_rust_vs_ezdxf_exact_parity_on_binary_dwg_with_zero_oda(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("shapely")
     dxf_p = _build_ground_truth_dxf(tmp_path / "parity.dxf")
     bin_dwg = compile_dxf_to_binary_dwg(dxf_p, tmp_path / "parity.dwg", oda_version="ACAD2018")
 
@@ -108,6 +110,7 @@ def test_rust_core_auto_fallback_on_corrupted_dwg(tmp_path: Path, monkeypatch: p
 
 
 def test_rust_renderer_zero_oda_light_dark_crop_and_grid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("PIL")
     from PIL import Image
     from cadpeek import clear_doc_cache, crop_cad
 
@@ -175,6 +178,7 @@ def test_rust_renderer_safe_auto_fallback_on_paperspace_viewport_and_killswitch(
 
 
 def test_rust_renderer_dashed_center_phantom_bylayer_linetypes(tmp_path: Path):
+    pytest.importorskip("PIL")
     from PIL import Image
     from cadpeek import _rust_core
 

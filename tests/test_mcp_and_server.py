@@ -7,8 +7,13 @@ import base64
 import json
 from pathlib import Path
 
-import anyio
-import ezdxf
+import pytest
+
+anyio = pytest.importorskip("anyio")
+ezdxf = pytest.importorskip("ezdxf")
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+pytest.importorskip("mcp")
 from fastapi.testclient import TestClient
 
 

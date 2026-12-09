@@ -12,8 +12,9 @@ import threading
 from pathlib import Path
 from unittest import mock
 
-import ezdxf
 import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
 
 from cadpeek import (
     audit_drawing,
@@ -202,7 +203,14 @@ def test_search_encoding_and_layer_filtering_positive_negative(tmp_path: Path):
     assert "°" in decode_cad_text("90%%d")
     assert "中文" in decode_cad_text(r"{\fSimSun|b1;\H1.5x;\U+4E2D\U+6587}")
 
+    # Stats layer_filter: MAIN only vs non-existent layer
+    st_main = stats_drawing(dxf_p, layer_filter="MAIN", cache_dir=cdir)
+    assert [ly["layer"] for ly in st_main["by_layer"]] == ["MAIN"]
+    st_none = stats_drawing(dxf_p, layer_filter="DOES_NOT_EXIST", cache_dir=cdir)
+    assert st_none["by_layer"] == []
+
     # Diff ignore_layers: change ONLY on NOTES layer -> ignored when ignore_layers={"NOTES"}, caught otherwise
+    pytest.importorskip("shapely")
     dxf_v2 = tmp_path / "search_test_v2.dxf"
     doc2 = ezdxf.readfile(str(dxf_p))
     doc2.modelspace().add_line((10, 10), (90, 90), dxfattribs={"layer": "NOTES"})
@@ -213,12 +221,6 @@ def test_search_encoding_and_layer_filtering_positive_negative(tmp_path: Path):
 
     diff_caught = diff_drawings(dxf_p, dxf_v2, ignore_layers=None, cache_dir=cdir)
     assert diff_caught["counts"]["added"] == 1
-
-    # Stats layer_filter: MAIN only vs non-existent layer
-    st_main = stats_drawing(dxf_p, layer_filter="MAIN", cache_dir=cdir)
-    assert [ly["layer"] for ly in st_main["by_layer"]] == ["MAIN"]
-    st_none = stats_drawing(dxf_p, layer_filter="DOES_NOT_EXIST", cache_dir=cdir)
-    assert st_none["by_layer"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +288,8 @@ def test_cli_and_fastapi_negative_resilience(tmp_path: Path):
     assert proc.returncode != 0
 
     # FastAPI negative + resilience check
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
     from cadpeek.server import create_app
 

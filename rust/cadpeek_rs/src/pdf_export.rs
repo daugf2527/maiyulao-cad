@@ -49,6 +49,14 @@ use std::sync::{Mutex, OnceLock};
 
 static KRILLA_FONT_CACHE: OnceLock<Mutex<HashMap<String, KrillaFont>>> = OnceLock::new();
 
+pub fn clear_krilla_font_cache() {
+    if let Some(m) = KRILLA_FONT_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
 pub(crate) fn load_krilla_font(custom_path: Option<&str>) -> Option<KrillaFont> {
     let key = custom_path.unwrap_or("__default__").to_string();
     let cache = KRILLA_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1658,8 +1666,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 };
 
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let rows = ins.row_count.max(1).min(200) as usize;
-                let cols = ins.column_count.max(1).min(200) as usize;
+                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
                 let cr = ins.rotation.cos();
                 let sr = ins.rotation.sin();
                 let eff_sx = mir * ins.x_scale();

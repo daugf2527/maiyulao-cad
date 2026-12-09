@@ -19,9 +19,11 @@ pub struct CtbStyle {
 
 pub type CtbMap = HashMap<u16, CtbStyle>;
 
-fn decompress_ctb_text(raw: &[u8]) -> Option<String> {
+const MAX_CTB_UNCOMPRESSED: usize = 16 * 1024 * 1024;
+
+fn decompress_ctb_text(raw: &[u8]) -> Result<String, String> {
     if raw.is_empty() {
-        return None;
+        return Err("Empty CTB input".to_string());
     }
     let mut offsets: Vec<usize> = Vec::new();
     if raw.len() > 60 {
@@ -35,23 +37,29 @@ fn decompress_ctb_text(raw: &[u8]) -> Option<String> {
         }
     }
     for off in offsets {
-        let mut dec = ZlibDecoder::new(&raw[off..]);
+        let mut dec = ZlibDecoder::new(&raw[off..]).take(MAX_CTB_UNCOMPRESSED as u64 + 1);
         let mut buf = Vec::new();
         if dec.read_to_end(&mut buf).is_ok() {
+            if buf.len() > MAX_CTB_UNCOMPRESSED {
+                return Err("CTB decompressed stream exceeds 16 MB safety limit".to_string());
+            }
             while buf.last() == Some(&0) {
                 buf.pop();
             }
             let txt = String::from_utf8_lossy(&buf).into_owned();
             if txt.contains("plot_style") || txt.contains("aci_table") {
-                return Some(txt);
+                return Ok(txt);
             }
         }
     }
+    if raw.len() > MAX_CTB_UNCOMPRESSED {
+        return Err("CTB decompressed stream exceeds 16 MB safety limit".to_string());
+    }
     let plain = String::from_utf8_lossy(raw).into_owned();
     if plain.contains("plot_style") || plain.contains("aci_table") {
-        Some(plain)
+        Ok(plain)
     } else {
-        None
+        Err("Unrecognized CTB format".to_string())
     }
 }
 
@@ -77,7 +85,7 @@ pub fn parse_ctb_file(path: &Path) -> CtbMap {
     let Ok(raw) = fs::read(path) else {
         return HashMap::new();
     };
-    let Some(text) = decompress_ctb_text(&raw) else {
+    let Ok(text) = decompress_ctb_text(&raw) else {
         return HashMap::new();
     };
 
@@ -204,4 +212,29 @@ pub fn parse_ctb_file(path: &Path) -> CtbMap {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn test_ctb_zlib_bomb_rejected_above_16mb() {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..17 {
+            let _ = enc.write_all(&chunk);
+        }
+        if let Ok(compressed) = enc.finish() {
+            let mut raw = vec![0u8; 60];
+            raw.extend_from_slice(&compressed);
+            assert_eq!(
+                decompress_ctb_text(&raw).err().as_deref(),
+                Some("CTB decompressed stream exceeds 16 MB safety limit")
+            );
+        }
+    }
 }
