@@ -11,10 +11,13 @@ use crate::hatch_table::{
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
-    compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg, entity_bbox_rotated,
-    entity_is_visible, expand_insert_boxes_for_smart_bbox, is_finite_box, load_cad_doc, ocs_xy,
-    parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs, resolve_style_wf_h,
-    resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState, ProbeInfo,
+    compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs, detect_ucs_deg,
+    entity_bbox_rotated_indexed, entity_is_visible, expand_insert_boxes_for_smart_bbox,
+    format_dim_override_text, is_finite_box, ocs_xy, parse_mtext_leading_hw,
+    resolve_active_layout, resolve_insert_xclip_wcs, resolve_insert_xclip_wcs_indexed,
+    resolve_style_wf_h,
+    resolve_table_cell_text, rot_xy, strip_mtext_formatting, text_anchor_ocs, LayerState,
+    ProbeInfo, XClipMap,
 };
 use acadrust::entities::attribute_definition::{HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign};
 use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
@@ -27,8 +30,7 @@ use jpeg_encoder::{ColorType, Encoder};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
@@ -76,91 +78,14 @@ pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (S
     m
 }
 
-struct CachedDoc {
-    path: String,
-    size: u64,
-    mtime_ns: u128,
-    fingerprint: u64,
-    doc: Arc<CadDocument>,
-    probe: ProbeInfo,
-}
-
-static DOC_CACHE: OnceLock<Mutex<Option<CachedDoc>>> = OnceLock::new();
-
-fn fast_file_fingerprint(path: &Path, size: u64) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325 ^ size;
-    let Ok(mut f) = File::open(path) else {
-        return h;
-    };
-    let mut buf = [0u8; 16384];
-    let offsets: [u64; 3] = if size <= 49152 {
-        [0, size / 2, size.saturating_sub(16384)]
-    } else {
-        [0, size / 2, size - 16384]
-    };
-    for &off in &offsets {
-        if f.seek(SeekFrom::Start(off)).is_ok() {
-            if let Ok(n) = f.read(&mut buf) {
-                for &b in &buf[..n] {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-            }
-        }
-    }
-    h
-}
-
 pub fn clear_rust_doc_cache() {
-    if let Some(m) = DOC_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            *g = None;
-        }
-    }
+    crate::clear_cad_doc_cache();
 }
 
 pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
-    let meta = fs::metadata(path).map_err(|_| format!("FileNotFound: {}", path.display()))?;
-    let size = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let key_path = path.to_string_lossy().into_owned();
-
-    let cell = DOC_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = cell.lock() {
-        if let Some(ref mut c) = *g {
-            if c.path == key_path && c.size == size {
-                if c.mtime_ns == mtime_ns {
-                    return Ok((Arc::clone(&c.doc), c.probe.clone(), true));
-                }
-                // Immune to os.utime() mtime touch when file content is unchanged
-                let fp = fast_file_fingerprint(path, size);
-                if fp == c.fingerprint {
-                    c.mtime_ns = mtime_ns;
-                    return Ok((Arc::clone(&c.doc), c.probe.clone(), true));
-                }
-            }
-        }
-    }
-
-    let fp = fast_file_fingerprint(path, size);
-    let (doc, probe) = load_cad_doc(path)?;
-    let arc_doc = Arc::new(doc);
-    if let Ok(mut g) = cell.lock() {
-        *g = Some(CachedDoc {
-            path: key_path,
-            size,
-            mtime_ns,
-            fingerprint: fp,
-            doc: Arc::clone(&arc_doc),
-            probe: probe.clone(),
-        });
-    }
-    Ok((arc_doc, probe, false))
+    let key_path = path.to_string_lossy();
+    let (cached, hit) = crate::load_cad_doc_cached_with_hit(&key_path)?;
+    Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
 }
 
 pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
@@ -514,7 +439,11 @@ impl PaletteLut {
         match color {
             Color::ByBlock => parent_rgb,
             Color::ByLayer | Color::None => {
-                let aci = layer_states.get(layer).map(|ls| ls.aci).unwrap_or(7).min(255) as usize;
+                let aci = layer_states
+                    .get(&layer.to_ascii_lowercase())
+                    .map(|ls| ls.aci)
+                    .unwrap_or(7)
+                    .min(255) as usize;
                 self.aci_rgb[aci]
             }
             Color::Index(idx) => self.aci_rgb[idx as usize],
@@ -538,7 +467,11 @@ impl PaletteLut {
         match color {
             Color::ByBlock => parent_rgb,
             Color::ByLayer | Color::None => {
-                let aci = layer_states.get(layer).map(|ls| ls.aci).unwrap_or(7).min(255) as usize;
+                let aci = layer_states
+                    .get(&layer.to_ascii_lowercase())
+                    .map(|ls| ls.aci)
+                    .unwrap_or(7)
+                    .min(255) as usize;
                 self.aci_fill_rgb[aci]
             }
             Color::Index(idx) => self.aci_fill_rgb[idx as usize],
@@ -555,10 +488,28 @@ impl PaletteLut {
     pub(crate) fn lw_mul(&self, color: Color, layer: &str, layer_states: &HashMap<String, LayerState>) -> f32 {
         let aci = match color {
             Color::Index(idx) => idx as usize,
-            Color::ByLayer | Color::None => layer_states.get(layer).map(|ls| ls.aci).unwrap_or(7).min(255) as usize,
+            Color::ByLayer | Color::None => layer_states
+                .get(&layer.to_ascii_lowercase())
+                .map(|ls| ls.aci)
+                .unwrap_or(7)
+                .min(255) as usize,
             _ => 7,
         };
         self.aci_lw_mul[aci]
+    }
+}
+
+/// Transform a local CAD text rotation angle by entity OCS mirror (`normal.z < -0.999`)
+/// and parent `Mat2D` rotation/reflection.
+#[inline]
+pub(crate) fn effective_text_rot(local_rot: f64, entity_normal_z: f64, mat: &Mat2D) -> f64 {
+    let ocs_rot = if entity_normal_z < -0.999 { -local_rot } else { local_rot };
+    let vx = mat.a * ocs_rot.cos() + mat.b * ocs_rot.sin();
+    let vy = mat.c * ocs_rot.cos() + mat.d * ocs_rot.sin();
+    if vx.abs() + vy.abs() < 1e-12 {
+        ocs_rot
+    } else {
+        vy.atan2(vx)
     }
 }
 
@@ -785,6 +736,7 @@ struct RenderCtx<'a> {
     text_style_fonts: HashMap<String, (String, String)>,
     shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
     xref_map: HashMap<String, &'a crate::fidelity_ext::ResolvedXref>,
+    xclip_map: XClipMap,
     linetypes: HashMap<String, Vec<f64>>,
     lt_by_handle: HashMap<Handle, String>,
     global_lt_scale: f64,
@@ -804,6 +756,7 @@ struct RenderCtx<'a> {
     halo_rgb: (u8, u8, u8),
     drawn: usize,
     text_drawn: usize,
+    viewport_rendered: bool,
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
 }
@@ -993,7 +946,14 @@ fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
 }
 
 impl<'a> RenderCtx<'a> {
-    fn resolve_entity_linetype_name(&self, e: &EntityType, parent_lt: &str) -> String {
+    fn style_font_name(&self, style: &str) -> &str {
+        self.text_style_fonts
+            .get(&style.to_ascii_lowercase())
+            .map(|(p, b)| if !p.is_empty() { p.as_str() } else { b.as_str() })
+            .unwrap_or("")
+    }
+
+    fn resolve_entity_linetype_name(&self, e: &EntityType, eff_layer: &str, parent_lt: &str) -> String {
         let c = e.common();
         let raw = if !c.linetype.is_empty() {
             c.linetype.to_ascii_lowercase()
@@ -1008,7 +968,7 @@ impl<'a> RenderCtx<'a> {
         if raw.is_empty() || raw == "bylayer" {
             return self
                 .layer_states
-                .get(&c.layer)
+                .get(&eff_layer.to_ascii_lowercase())
                 .map(|ls| ls.linetype.to_ascii_lowercase())
                 .unwrap_or_else(|| "continuous".to_string());
         }
@@ -1378,8 +1338,10 @@ impl<'a> RenderCtx<'a> {
         let cos_r = eff_rot.cos() as f32;
         let sin_r = eff_rot.sin() as f32;
 
-        let font = Arc::clone(self.font.as_ref().unwrap());
-        let chars: Vec<char> = text.chars().take(120).take_while(|&c| c != '\r' && c != '\n').collect();
+        let Some(font) = self.font.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let chars: Vec<char> = text.chars().take(512).take_while(|&c| c != '\r' && c != '\n').collect();
         if chars.is_empty() {
             return;
         }
@@ -1447,6 +1409,8 @@ impl<'a> RenderCtx<'a> {
         let use_halo = self.label_occ.is_some();
         let halo_rgb = self.halo_rgb;
         let mut drawn_any = false;
+        let clip_mask = self.clip_mask.take();
+        let clip_data = clip_mask.as_ref().map(|m| m.data());
         let data = self.pixmap.data_mut();
         let stride = (w as usize) * 4;
 
@@ -1521,8 +1485,17 @@ impl<'a> RenderCtx<'a> {
                         let ix = sx.round() as i32;
                         let iy = sy.round() as i32;
                         if ix >= 0 && ix < w && iy >= 0 && iy < h {
+                            let p_idx = (iy as usize) * (w as usize) + (ix as usize);
+                            let eff_cov = if let Some(cd) = clip_data {
+                                ((cov as u32 * cd[p_idx] as u32) / 255) as u32
+                            } else {
+                                cov as u32
+                            };
+                            if eff_cov < 12 {
+                                continue;
+                            }
                             let idx = (iy as usize) * stride + (ix as usize) * 4;
-                            let a = cov as u32;
+                            let a = eff_cov;
                             let inv = 255 - a;
                             let dr = data[idx] as u32;
                             let dg = data[idx + 1] as u32;
@@ -1538,6 +1511,7 @@ impl<'a> RenderCtx<'a> {
             }
             pen_x += metrics.advance_width * wf;
         }
+        self.clip_mask = clip_mask;
         if underlined && total_w > 1.5 {
             let ux0 = -total_w * align_x;
             let ux1 = ux0 + total_w;
@@ -1637,6 +1611,7 @@ impl<'a> RenderCtx<'a> {
                     }
                     if any {
                         self.text_drawn += 1;
+                        self.drawn += 1;
                     }
                     return;
                 }
@@ -1662,6 +1637,7 @@ impl<'a> RenderCtx<'a> {
         mat: Mat2D,
         parent_rgb: (u8, u8, u8),
         parent_lt: &str,
+        parent_layer: &str,
         depth: usize,
         stack: &mut Vec<String>,
     ) {
@@ -1703,6 +1679,7 @@ impl<'a> RenderCtx<'a> {
                 let old_lt = std::mem::replace(&mut self.linetypes, child_lt);
                 let old_lt_h = std::mem::replace(&mut self.lt_by_handle, child_lt_h);
                 let old_xref_map = std::mem::replace(&mut self.xref_map, child_xref_map);
+                let old_xclip_map = std::mem::replace(&mut self.xclip_map, XClipMap::from_doc(&xref.doc));
                 let old_lt_scale = self.global_lt_scale;
 
                 self.doc = &xref.doc;
@@ -1713,7 +1690,7 @@ impl<'a> RenderCtx<'a> {
                 if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
                     for h in &mbr.entity_handles {
                         if let Some(xe) = xref.doc.get_entity(*h) {
-                            self.draw_entity(xe, eff_mat, parent_rgb, parent_lt, depth + 1, stack);
+                            self.draw_entity(xe, eff_mat, parent_rgb, parent_lt, parent_layer, depth + 1, stack);
                         }
                     }
                 }
@@ -1726,6 +1703,7 @@ impl<'a> RenderCtx<'a> {
                 self.linetypes = old_lt;
                 self.lt_by_handle = old_lt_h;
                 self.xref_map = old_xref_map;
+                self.xclip_map = old_xclip_map;
                 self.global_lt_scale = old_lt_scale;
                 return;
             }
@@ -1742,7 +1720,7 @@ impl<'a> RenderCtx<'a> {
         stack.push(bname.to_string());
         for h in &br.entity_handles {
             if let Some(be) = self.doc.get_entity(*h) {
-                self.draw_entity(be, eff_mat, parent_rgb, parent_lt, depth + 1, stack);
+                self.draw_entity(be, eff_mat, parent_rgb, parent_lt, parent_layer, depth + 1, stack);
             }
         }
         stack.pop();
@@ -1754,23 +1732,33 @@ impl<'a> RenderCtx<'a> {
         mat: Mat2D,
         parent_rgb: (u8, u8, u8),
         parent_lt: &str,
+        parent_layer: &str,
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if !entity_is_visible(e, self.layer_states) {
-            return;
-        }
         let c = e.common();
-        if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&c.layer) {
+        if c.invisible {
             return;
         }
-        let rgb = self.lut.resolve(c.color, &c.layer, self.layer_states, parent_rgb);
-        let mut lw_mul = self.lut.lw_mul(c.color, &c.layer, self.layer_states);
+        let eff_layer: String = if depth > 0 && (c.layer.is_empty() || c.layer == "0") && !parent_layer.is_empty() {
+            parent_layer.to_string()
+        } else {
+            c.layer.clone()
+        };
+        let eff_layer_lower = eff_layer.to_ascii_lowercase();
+        if !self.layer_states.get(&eff_layer_lower).map(|ls| ls.visible).unwrap_or(true) {
+            return;
+        }
+        if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
+            return;
+        }
+        let rgb = self.lut.resolve(c.color, &eff_layer, self.layer_states, parent_rgb);
+        let mut lw_mul = self.lut.lw_mul(c.color, &eff_layer, self.layer_states);
         if (lw_mul - 1.0).abs() <= 0.02 {
             let mm = match c.line_weight {
                 LineWeight::ByLayer => self
                     .layer_states
-                    .get(&c.layer)
+                    .get(&eff_layer_lower)
                     .and_then(|ls| ls.lineweight_mm),
                 LineWeight::Value(_) => c.line_weight.millimeters(),
                 _ => None,
@@ -1780,7 +1768,7 @@ impl<'a> RenderCtx<'a> {
             }
         }
         let px_scale = self.vp.scale * mat.scale_est();
-        let lt_name = self.resolve_entity_linetype_name(e, parent_lt);
+        let lt_name = self.resolve_entity_linetype_name(e, &eff_layer, parent_lt);
         let dash = self.resolve_stroke_dash(&lt_name, c.linetype_scale, px_scale);
         let alpha_u8 = transparency_to_alpha_u8(c.transparency);
 
@@ -1823,6 +1811,7 @@ impl<'a> RenderCtx<'a> {
                     self.stroke_world_pts_dashed(&center_pts, lp.is_closed, rgb, lw_mul, dash);
                     return;
                 }
+                let mir_bulge = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
                 let p_first = ocs_xy(lp.normal.z, lp.vertices[0].location.x, lp.vertices[0].location.y);
                 local_pts.push(p_first);
@@ -1831,7 +1820,7 @@ impl<'a> RenderCtx<'a> {
                     let v1 = &lp.vertices[(i + 1) % n];
                     let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
                     let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
-                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge, px_scale);
+                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * mir_bulge, px_scale);
                 }
                 let world_pts: Vec<(f64, f64)> = local_pts.into_iter().map(|(x, y)| mat.apply(x, y)).collect();
                 let eff_mul = if lp.constant_width > 1e-6 {
@@ -1849,16 +1838,19 @@ impl<'a> RenderCtx<'a> {
                 let n = p.vertices.len();
                 let closed = p.flags.is_closed();
                 let segs = if closed { n } else { n - 1 };
+                let mir_bulge = if p.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let mut pts = Vec::with_capacity(n + 8);
-                pts.push((p.vertices[0].location.x, p.vertices[0].location.y));
+                pts.push(ocs_xy(p.normal.z, p.vertices[0].location.x, p.vertices[0].location.y));
                 for i in 0..segs {
                     let v0 = &p.vertices[i];
                     let v1 = &p.vertices[(i + 1) % n];
+                    let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
+                    let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
                     append_bulge_arc(
                         &mut pts,
-                        (v0.location.x, v0.location.y),
-                        (v1.location.x, v1.location.y),
-                        v0.bulge,
+                        p0,
+                        p1,
+                        v0.bulge * mir_bulge,
                         px_scale,
                     );
                 }
@@ -1974,7 +1966,7 @@ impl<'a> RenderCtx<'a> {
             }
             EntityType::Solid(so) => {
                 // AutoCAD SOLID uses bow-tie order: 1, 2, 4, 3
-                let fill_rgb = self.lut.resolve_fill(c.color, &c.layer, self.layer_states, parent_rgb);
+                let fill_rgb = self.lut.resolve_fill(c.color, &eff_layer, self.layer_states, parent_rgb);
                 let p0 = ocs_xy(so.normal.z, so.first_corner.x, so.first_corner.y);
                 let p1 = ocs_xy(so.normal.z, so.second_corner.x, so.second_corner.y);
                 let p2 = ocs_xy(so.normal.z, so.fourth_corner.x, so.fourth_corner.y);
@@ -2109,12 +2101,12 @@ impl<'a> RenderCtx<'a> {
                         let fill_rgb = if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
                             self.lut.resolve_fill(
                                 h.gradient_color.colors[0].color,
-                                &c.layer,
+                                &eff_layer,
                                 self.layer_states,
                                 parent_rgb,
                             )
                         } else {
-                            self.lut.resolve_fill(c.color, &c.layer, self.layer_states, parent_rgb)
+                            self.lut.resolve_fill(c.color, &eff_layer, self.layer_states, parent_rgb)
                         };
                         self.fill_world_polys_rule(&loops, fill_rgb, alpha_u8, fill_rule);
                     } else if let Some(pat_segs) = generate_hatch_pattern_segments(
@@ -2282,16 +2274,13 @@ impl<'a> RenderCtx<'a> {
             EntityType::Dimension(d) => {
                 let base = d.base();
                 if !base.block_name.is_empty() && self.doc.block_records.get(&base.block_name).is_some() {
-                    self.draw_block(&base.block_name, mat, rgb, &lt_name, depth, stack);
+                    self.draw_block(&base.block_name, mat, rgb, &lt_name, &eff_layer, depth, stack);
                 } else {
                     let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                    let shown = if !ov.is_empty() && ov != "<>" {
-                        ov
-                    } else {
-                        format!("{:.1}", d.measurement())
-                    };
+                    let shown = format_dim_override_text(&ov, d.measurement());
                     let (wx, wy) = mat.apply(base.text_middle_point.x, base.text_middle_point.y);
-                    self.draw_text_styled(&shown, wx, wy, 2.5 * mat.scale_est(), base.text_rotation, 0.8, 0.5, 0.5, rgb);
+                    let trot = effective_text_rot(base.text_rotation, 1.0, &mat);
+                    self.draw_text_styled(&shown, wx, wy, 2.5 * mat.scale_est(), trot, 0.8, 0.5, 0.5, rgb);
                 }
             }
             EntityType::Table(tb) => {
@@ -2310,7 +2299,7 @@ impl<'a> RenderCtx<'a> {
                         1.0,
                         0.0,
                     ));
-                    self.draw_block(&tb.block_name, tmat, rgb, &lt_name, depth, stack);
+                    self.draw_block(&tb.block_name, tmat, rgb, &lt_name, &eff_layer, depth, stack);
                 } else if let Some(layout) = MergedTableLayout::from_table(tb) {
                     // Merged-cell-aware geometric rendering of ACAD_TABLE grid + FIELD-resolved cell texts
                     for (x0, x1, y) in layout.horiz_segments() {
@@ -2360,7 +2349,9 @@ impl<'a> RenderCtx<'a> {
             }
             EntityType::Text(t) => {
                 let underlined = cad_text_has_underline(&t.value);
-                let txt = decode_cad_text_rs(&t.value).trim().to_string();
+                let txt = decode_cad_text_with_font_rs(&t.value, self.style_font_name(&t.style))
+                    .trim()
+                    .to_string();
                 if !txt.is_empty() {
                     let v_align_default = match t.vertical_alignment {
                         TextVerticalAlignment::Top => 1.0f32,
@@ -2374,25 +2365,10 @@ impl<'a> RenderCtx<'a> {
                         t.height,
                         0.88,
                     );
-                    let (wf, align_x, align_y, anchor) = match t.horizontal_alignment {
-                        TextHorizontalAlignment::Center => (
-                            base_wf,
-                            0.5f32,
-                            v_align_default,
-                            t.alignment_point.unwrap_or(t.insertion_point),
-                        ),
-                        TextHorizontalAlignment::Middle => (
-                            base_wf,
-                            0.5f32,
-                            0.5f32,
-                            t.alignment_point.unwrap_or(t.insertion_point),
-                        ),
-                        TextHorizontalAlignment::Right => (
-                            base_wf,
-                            1.0f32,
-                            v_align_default,
-                            t.alignment_point.unwrap_or(t.insertion_point),
-                        ),
+                    let (wf, align_x, align_y) = match t.horizontal_alignment {
+                        TextHorizontalAlignment::Center => (base_wf, 0.5f32, v_align_default),
+                        TextHorizontalAlignment::Middle => (base_wf, 0.5f32, 0.5f32),
+                        TextHorizontalAlignment::Right => (base_wf, 1.0f32, v_align_default),
                         TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
                             let p0 = t.insertion_point;
                             let p1 = t.alignment_point.unwrap_or(p0);
@@ -2403,29 +2379,20 @@ impl<'a> RenderCtx<'a> {
                             } else {
                                 base_wf
                             };
-                            (fit_wf, 0.0f32, v_align_default, p0)
+                            (fit_wf, 0.0f32, v_align_default)
                         }
-                        _ => {
-                            let pt = if matches!(
-                                t.vertical_alignment,
-                                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-                            ) {
-                                t.alignment_point.unwrap_or(t.insertion_point)
-                            } else {
-                                t.insertion_point
-                            };
-                            (base_wf, 0.0f32, v_align_default, pt)
-                        }
+                        _ => (base_wf, 0.0f32, v_align_default),
                     };
-                    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+                    let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
+                    let trot = effective_text_rot(t.rotation, t.normal.z, &mat);
                     self.draw_text_with_style(
                         &t.style,
                         &txt,
                         wx,
                         wy,
                         eff_h * mat.scale_est(),
-                        t.rotation,
+                        trot,
                         wf,
                         align_x,
                         align_y,
@@ -2436,7 +2403,7 @@ impl<'a> RenderCtx<'a> {
             }
             EntityType::MText(m) => {
                 let underlined = cad_text_has_underline(&m.value);
-                let raw = decode_cad_text_rs(&m.value);
+                let raw = decode_cad_text_with_font_rs(&m.value, self.style_font_name(&m.style));
                 // Inherit TextStyle.width_factor & fixed_height, then apply leading \H/\W overrides
                 let (base_wf, base_h) = resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
@@ -2447,7 +2414,7 @@ impl<'a> RenderCtx<'a> {
                         256 => acadrust::types::Color::ByLayer,
                         idx => acadrust::types::Color::from_index(idx),
                     };
-                    self.lut.resolve(oc, &c.layer, self.layer_states, parent_rgb)
+                    self.lut.resolve(oc, &eff_layer, self.layer_states, parent_rgb)
                 } else {
                     rgb
                 };
@@ -2472,6 +2439,7 @@ impl<'a> RenderCtx<'a> {
                 let n_lines = lines.len() as f64;
                 let cr = m.rotation.cos();
                 let sr = m.rotation.sin();
+                let mrot = effective_text_rot(m.rotation, m.normal.z, &mat);
                 for (li, line) in lines.iter().enumerate() {
                     let local_dy = match v_mode {
                         0 => -((li as f64) + 0.5) * line_step,
@@ -2481,7 +2449,7 @@ impl<'a> RenderCtx<'a> {
                     let lx = m.insertion_point.x - local_dy * sr;
                     let ly = m.insertion_point.y + local_dy * cr;
                     let (wx, wy) = mat.apply(lx, ly);
-                    self.draw_text_with_style(&m.style, line, wx, wy, h_world, m.rotation, wf, align_x, 0.5, underlined, mtext_rgb);
+                    self.draw_text_with_style(&m.style, line, wx, wy, h_world, mrot, wf, align_x, 0.5, underlined, mtext_rgb);
                 }
             }
             EntityType::AttributeEntity(att) => {
@@ -2489,7 +2457,9 @@ impl<'a> RenderCtx<'a> {
                     return;
                 }
                 let underlined = cad_text_has_underline(&att.value);
-                let txt = decode_cad_text_rs(&att.value).trim().to_string();
+                let txt = decode_cad_text_with_font_rs(&att.value, self.style_font_name(&att.text_style))
+                    .trim()
+                    .to_string();
                 if !txt.is_empty() {
                     let (wf, eff_h) = resolve_style_wf_h(
                         &self.text_styles,
@@ -2513,13 +2483,14 @@ impl<'a> RenderCtx<'a> {
                     let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
                     let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                     let (wx, wy) = mat.apply(ox, oy);
+                    let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
                     self.draw_text_with_style(
                         &att.text_style,
                         &txt,
                         wx,
                         wy,
                         eff_h * mat.scale_est(),
-                        att.rotation,
+                        arot,
                         wf,
                         align_x,
                         align_y,
@@ -2532,7 +2503,7 @@ impl<'a> RenderCtx<'a> {
                 let txt = strip_mtext_formatting(&tol.text);
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-                    let rot = tol.direction.y.atan2(tol.direction.x);
+                    let rot = effective_text_rot(tol.direction.y.atan2(tol.direction.x), 1.0, &mat);
                     self.draw_text_styled(&txt, wx, wy, 3.0 * mat.scale_est(), rot, 0.85, 0.0, 0.5, rgb);
                 }
             }
@@ -2578,29 +2549,97 @@ impl<'a> RenderCtx<'a> {
                 }
             }
             EntityType::Insert(ins) => {
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let cols = ins.column_count.max(1).min(100) as usize;
-                let rows = ins.row_count.max(1).min(100) as usize;
-                let cr = ins.rotation.cos();
-                let sr = ins.rotation.sin();
-                let eff_sx = mir * ins.x_scale();
-                let eff_rot = mir * ins.rotation;
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let gx = (c as f64) * ins.column_spacing;
-                        let gy = (r as f64) * ins.row_spacing;
-                        let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
-                        let oy = ins.insert_point.y + gx * sr + gy * cr;
-                        let sub_mat = mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
-                        self.draw_block(&ins.block_name, sub_mat, rgb, &lt_name, depth, stack);
+                let old_mask = self.clip_mask.take();
+                let old_rect = self.clip_rect_px.take();
+                let mut skip_by_xclip = false;
+                if let Some((cx0, cy0, cx1, cy1)) =
+                    resolve_insert_xclip_wcs_indexed(self.doc, &self.xclip_map, ins)
+                {
+                    let corners_w = [
+                        mat.apply(cx0, cy0),
+                        mat.apply(cx1, cy0),
+                        mat.apply(cx1, cy1),
+                        mat.apply(cx0, cy1),
+                    ];
+                    let corners_px: Vec<(f32, f32)> = corners_w
+                        .iter()
+                        .map(|&(wx, wy)| self.vp.to_px(wx, wy))
+                        .collect();
+                    let mut rx0 = f32::INFINITY;
+                    let mut ry0 = f32::INFINITY;
+                    let mut rx1 = f32::NEG_INFINITY;
+                    let mut ry1 = f32::NEG_INFINITY;
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(corners_px[0].0, corners_px[0].1);
+                    for &(px, py) in &corners_px {
+                        rx0 = rx0.min(px);
+                        ry0 = ry0.min(py);
+                        rx1 = rx1.max(px);
+                        ry1 = ry1.max(py);
+                    }
+                    for &(px, py) in &corners_px[1..] {
+                        pb.line_to(px, py);
+                    }
+                    pb.close();
+                    let pw = self.pixmap.width() as f32;
+                    let ph = self.pixmap.height() as f32;
+                    if rx1 < 0.0 || rx0 > pw || ry1 < 0.0 || ry0 > ph {
+                        skip_by_xclip = true;
+                    } else if let (Some(cpath), Some(mut xmask)) =
+                        (pb.finish(), Mask::new(self.pixmap.width(), self.pixmap.height()))
+                    {
+                        xmask.fill_path(&cpath, FillRule::Winding, false, Transform::identity());
+                        if let Some(ref outer) = old_mask {
+                            for (m, &o) in xmask.data_mut().iter_mut().zip(outer.data().iter()) {
+                                *m = ((*m as u16 * o as u16) / 255) as u8;
+                            }
+                        }
+                        self.clip_mask = Some(xmask);
+                        self.clip_rect_px = Some(match old_rect {
+                            Some((ox0, oy0, ox1, oy1)) => {
+                                (rx0.max(ox0), ry0.max(oy0), rx1.min(ox1), ry1.min(oy1))
+                            }
+                            None => (rx0, ry0, rx1, ry1),
+                        });
+                    } else {
+                        self.clip_mask = old_mask.clone();
+                        self.clip_rect_px = old_rect;
+                    }
+                } else {
+                    self.clip_mask = old_mask.clone();
+                    self.clip_rect_px = old_rect;
+                }
+
+                if !skip_by_xclip {
+                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                    let cols = ins.column_count.max(1).min(100) as usize;
+                    let rows = ins.row_count.max(1).min(100) as usize;
+                    let cr = ins.rotation.cos();
+                    let sr = ins.rotation.sin();
+                    let eff_sx = mir * ins.x_scale();
+                    let eff_rot = mir * ins.rotation;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let gx = (c as f64) * ins.column_spacing;
+                            let gy = (r as f64) * ins.row_spacing;
+                            let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
+                            let oy = ins.insert_point.y + gx * sr + gy * cr;
+                            let sub_mat = mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
+                            self.draw_block(&ins.block_name, sub_mat, rgb, &lt_name, &eff_layer, depth, stack);
+                        }
                     }
                 }
+                self.clip_mask = old_mask;
+                self.clip_rect_px = old_rect;
+
                 for att in &ins.attributes {
                     if att.flags.invisible {
                         continue;
                     }
                     let underlined = cad_text_has_underline(&att.value);
-                    let txt = decode_cad_text_rs(&att.value).trim().to_string();
+                    let txt = decode_cad_text_with_font_rs(&att.value, self.style_font_name(&att.text_style))
+                        .trim()
+                        .to_string();
                     if !txt.is_empty() {
                         let (wf, eff_h) = resolve_style_wf_h(
                             &self.text_styles,
@@ -2623,15 +2662,21 @@ impl<'a> RenderCtx<'a> {
                         let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
                         let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
                         let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
-                        let a_rgb = self.lut.resolve(att.common.color, &att.common.layer, self.layer_states, rgb);
+                        let a_layer = if (att.common.layer.is_empty() || att.common.layer == "0") && !eff_layer.is_empty() {
+                            eff_layer.as_str()
+                        } else {
+                            att.common.layer.as_str()
+                        };
+                        let a_rgb = self.lut.resolve(att.common.color, a_layer, self.layer_states, rgb);
                         let (wx, wy) = mat.apply(ox, oy);
+                        let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
                         self.draw_text_with_style(
                             &att.text_style,
                             &txt,
                             wx,
                             wy,
                             eff_h * mat.scale_est(),
-                            att.rotation,
+                            arot,
                             wf,
                             align_x,
                             align_y,
@@ -2643,7 +2688,11 @@ impl<'a> RenderCtx<'a> {
             }
             EntityType::Solid3D(_)
             | EntityType::Surface(_) => self.note_unsupported("3DSOLID"),
-            EntityType::Viewport(_) => self.note_unsupported("VIEWPORT"),
+            EntityType::Viewport(_) => {
+                if !self.viewport_rendered {
+                    self.note_unsupported("VIEWPORT");
+                }
+            }
             EntityType::RasterImage(img) => {
                 self.note_unsupported("IMAGE");
                 self.draw_raster_image_placeholder(img, mat);
@@ -2863,6 +2912,7 @@ fn collect_xref_insert_boxes(
         .map(|c| (c.block_name.to_ascii_lowercase(), c))
         .collect();
     let xref_blk_bboxes = compute_block_bboxes(&xref.doc, &xref.layer_states);
+    let xref_xclip = XClipMap::from_doc(&xref.doc);
     let xclip_box = if depth == 0 {
         resolve_insert_xclip_wcs(parent_doc, ins)
     } else {
@@ -2927,7 +2977,7 @@ fn collect_xref_insert_boxes(
                     }
                 }
                 if let Some((bx0, by0, bx1, by1)) =
-                    entity_bbox_rotated(&xref.doc, xe, &xref_blk_bboxes, 1.0, 0.0, false)
+                    entity_bbox_rotated_indexed(&xref.doc, xe, &xref_blk_bboxes, Some(&xref_xclip), 1.0, 0.0, false)
                 {
                     let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
                     let mut xmin = f64::INFINITY;
@@ -2995,6 +3045,7 @@ pub(crate) fn compute_robust_bbox_for_doc(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
+    let xclip_map = XClipMap::from_doc(doc);
     let resolved_xrefs = crate::fidelity_ext::resolve_xrefs_rs(doc, path, 4);
     let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
         .iter()
@@ -3015,7 +3066,7 @@ pub(crate) fn compute_robust_bbox_for_doc(
                 ps_viewports.push(vpe);
             }
         }
-        let eb_opt = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+        let eb_opt = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_map), cos_a, sin_a, do_rot);
         let mut pushed_xref = false;
         if let EntityType::Insert(ins) = e {
             let tiny_or_none = eb_opt
@@ -3063,7 +3114,7 @@ pub(crate) fn compute_robust_bbox_for_doc(
                 continue;
             }
             if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs(doc, ins).is_none() {
+                if resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins).is_none() {
                     expand_insert_boxes_for_smart_bbox(
                         doc,
                         ins,
@@ -3133,6 +3184,39 @@ pub fn render_file_with_revclouds(
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
 ) -> Result<RenderOutcome, String> {
+    render_file_with_options(
+        path_str,
+        out_path_str,
+        layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        max_kb,
+        font_path,
+        ctb_path,
+        coord_grid,
+        revcloud_boxes,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_file_with_options(
+    path_str: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    max_kb: usize,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    coord_grid: bool,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    shx_dir: Option<&str>,
+) -> Result<RenderOutcome, String> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -3151,6 +3235,7 @@ pub fn render_file_with_revclouds(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
+    let xclip_map = XClipMap::from_doc(&doc);
     let resolved_xrefs = crate::fidelity_ext::resolve_xrefs_rs(&doc, path, 4);
     let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
         .iter()
@@ -3162,7 +3247,6 @@ pub fn render_file_with_revclouds(
     let mut boxes = Vec::new();
     let mut xref_boxes_all = Vec::new();
     let mut ps_viewports: Vec<&acadrust::entities::Viewport> = Vec::new();
-    let mut has_viewport = false;
     let mut has_image = false;
     let mut has_underlay = false;
     for &e in &ents {
@@ -3173,7 +3257,6 @@ pub fn render_file_with_revclouds(
         match e {
             EntityType::Text(_) | EntityType::MText(_) => vis_text_count += 1,
             EntityType::Viewport(vpe) => {
-                has_viewport = true;
                 if is_renderable_ps_viewport(vpe) {
                     ps_viewports.push(vpe);
                 }
@@ -3183,7 +3266,7 @@ pub fn render_file_with_revclouds(
             _ => {}
         }
         if bbox_override.is_none() {
-            let eb_opt = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+            let eb_opt = entity_bbox_rotated_indexed(&doc, e, &blk_bboxes, Some(&xclip_map), cos_a, sin_a, do_rot);
             let mut pushed_xref = false;
             if let EntityType::Insert(ins) = e {
                 let tiny_or_none = eb_opt
@@ -3233,7 +3316,7 @@ pub fn render_file_with_revclouds(
                 continue;
             }
             if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs(&doc, ins).is_none() {
+                if resolve_insert_xclip_wcs_indexed(&doc, &xclip_map, ins).is_none() {
                     expand_insert_boxes_for_smart_bbox(
                         &doc,
                         ins,
@@ -3258,8 +3341,6 @@ pub fn render_file_with_revclouds(
         fallback_reason = Some("tianzheng_suspected".to_string());
     } else if probe.unknown_entities > 0 {
         fallback_reason = Some(format!("unknown_entities={}", probe.unknown_entities));
-    } else if has_viewport && !raw_layout.eq_ignore_ascii_case("Model") {
-        fallback_reason = Some("paperspace_viewport".to_string());
     } else if has_image {
         fallback_reason = Some("unsupported_IMAGE".to_string());
     } else if has_underlay {
@@ -3294,7 +3375,7 @@ pub fn render_file_with_revclouds(
     pixmap.fill(bg);
 
     let font = load_font(font_path);
-    let stroke_w = if max_px >= 1100 { 0.95 } else { 0.95 };
+    let stroke_w = 0.95f32;
     let (linetypes, lt_by_handle) = build_linetype_tables(&doc);
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let mut ctx = RenderCtx {
@@ -3302,8 +3383,9 @@ pub fn render_file_with_revclouds(
         layer_states: &layer_states,
         text_styles: build_text_style_map(&doc),
         text_style_fonts: build_text_style_font_map(&doc),
-        shx_registry: cached_shx_registry(None),
+        shx_registry: cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new)),
         xref_map,
+        xclip_map: xclip_map.clone(),
         linetypes,
         lt_by_handle,
         global_lt_scale,
@@ -3327,6 +3409,7 @@ pub fn render_file_with_revclouds(
         halo_rgb: if theme_mode == ThemeMode::Dark { (0, 0, 0) } else { (255, 255, 255) },
         drawn: 0,
         text_drawn: 0,
+        viewport_rendered: false,
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
     };
@@ -3378,14 +3461,18 @@ pub fn render_file_with_revclouds(
             ctx.vp_frozen_layers.clear();
             for fh in &vpe.frozen_layers {
                 if let Some(lname) = layer_name_by_handle.get(fh) {
-                    ctx.vp_frozen_layers.insert(lname.clone());
+                    ctx.vp_frozen_layers.insert(lname.to_ascii_lowercase());
                 }
             }
             let vp_mat = viewport_model_to_paper_mat(vpe);
             let old_subpixel = ctx.subpixel_cull;
             ctx.subpixel_cull = msp_ents.len() > 60_000;
+            let drawn_before = ctx.drawn;
             for &me in &msp_ents {
-                ctx.draw_entity(me, vp_mat, default_rgb, "continuous", 0, &mut stack);
+                ctx.draw_entity(me, vp_mat, default_rgb, "continuous", "", 0, &mut stack);
+            }
+            if ctx.drawn > drawn_before {
+                ctx.viewport_rendered = true;
             }
             ctx.subpixel_cull = old_subpixel;
             ctx.clip_mask = None;
@@ -3398,7 +3485,7 @@ pub fn render_file_with_revclouds(
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
-        if let Some(eb) = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot) {
+        if let Some(eb) = entity_bbox_rotated_indexed(&doc, e, &blk_bboxes, Some(&xclip_map), cos_a, sin_a, do_rot) {
             if !vp.box_intersects(eb) {
                 continue;
             }
@@ -3422,7 +3509,7 @@ pub fn render_file_with_revclouds(
                 continue;
             }
         }
-        ctx.draw_entity(e, Mat2D::identity(), default_rgb, "continuous", 0, &mut stack);
+        ctx.draw_entity(e, Mat2D::identity(), default_rgb, "continuous", "", 0, &mut stack);
     }
 
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`

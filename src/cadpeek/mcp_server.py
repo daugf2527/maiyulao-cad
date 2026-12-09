@@ -1,24 +1,32 @@
 # -*- coding: utf-8 -*-
-"""MCP server exposing cadpeek CAD inspection, search, normalized cropping, tables & frames."""
+"""MCP server exposing cadpeek / maiyulao-cad CAD inspection, query, geometry & rendering tools."""
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 from typing import Any, Literal
 
 from . import __version__
 from .core import (
+    annotate_drawing,
     audit_drawing,
+    compute_health,
     crop_cad,
     diff_drawings,
     doctor,
     export_frames,
+    export_pdf,
+    export_svg,
+    extract_loops,
     inspect_cad,
+    list_block_instances,
+    query_entities,
     search_cad,
     stats_drawing,
 )
-from .renderer import norm_to_world, world_to_norm
+from .renderer import _normalize_norm_coords, norm_to_world, world_to_norm
 
 try:
     from mcp.server.mcpserver import Image, MCPServer
@@ -34,18 +42,30 @@ def _require_mcp() -> None:
     if _MCP_IMPORT_ERROR is not None or MCPServer is None or Image is None:
         raise ImportError(
             "MCP server support requires optional [server] dependencies. "
-            "Install with: pip install 'cadpeek[server]'"
+            "Install with: pip install 'maiyulao-cad[server]'"
         ) from _MCP_IMPORT_ERROR
 
 
+def _coerce_box4(raw: list[float] | str | None, name: str) -> list[float] | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, str):
+        vals = [float(v.strip()) for v in raw.split(",") if v.strip()]
+    else:
+        vals = [float(v) for v in raw]
+    if len(vals) != 4:
+        raise ValueError(f"{name} requires 4 numbers")
+    return vals
+
+
 def create_mcp_server() -> Any:
-    """Create and configure the cadpeek MCPServer with all CAD inspection/crop tools."""
+    """Create and configure the cadpeek MCPServer with full v8.0.0 CAD tool parity."""
     _require_mcp()
     mcp = MCPServer(
-        name="cadpeek",
+        name="maiyulao-cad",
         instructions=(
-            "Headless CAD (.dwg/.dxf) vision, R*Tree search, and high-fidelity local cropping tools. "
-            "Normalized coordinates use 0..1000 top-left origin matching VLM visual boxes."
+            "Headless pure-Rust CAD (.dwg/.dxf) vision, Scene-IR query, closed-loop & engineering audit tools. "
+            "Normalized coordinates use canonical [0..1] top-left origin (legacy 0..1000 inputs also auto-normalize)."
         ),
         version=__version__,
     )
@@ -77,7 +97,7 @@ def create_mcp_server() -> Any:
         meta = {
             **payload,
             "view_bbox": payload["geometry"]["bbox"],
-            "norm_coord_convention": "0..1000 top-left",
+            "norm_coord_convention": "0..1 top-left",
         }
         meta_json = json.dumps(meta, ensure_ascii=False)
         preview_jpg = payload.get("preview_jpg")
@@ -100,8 +120,10 @@ def create_mcp_server() -> Any:
     @mcp.tool()
     def cad_crop(
         file: str,
-        bbox: list[float] | None = None,
-        norm_bbox: list[float] | None = None,
+        bbox: list[float] | str | None = None,
+        norm_bbox: list[float] | str | None = None,
+        norm: list[float] | str | None = None,
+        out: str | None = None,
         layout: str = "auto",
         auto_rotate: bool = True,
         theme: str = "color",
@@ -111,26 +133,29 @@ def create_mcp_server() -> Any:
         ctb: str | None = None,
         font_dirs: list[str] | None = None,
     ):
-        """Render a 100%-fidelity local crop using world bbox or top-left 0..1000 norm_bbox."""
+        """Render a 100%-fidelity local crop using world bbox or top-left [0..1] norm_bbox/norm."""
+        eff_norm_in = _coerce_box4(norm_bbox if norm_bbox is not None else norm, "norm_bbox")
+        eff_bbox_in = _coerce_box4(bbox, "bbox")
         info = inspect_cad(
             file, layout=layout, auto_rotate=auto_rotate, no_preview=True, font_dirs=font_dirs
         )
         view_bbox = info["geometry"]["bbox"]
-        if norm_bbox is not None:
+        if eff_norm_in is not None:
             if not view_bbox:
                 raise ValueError("Cannot resolve norm_bbox on a drawing with empty bounding box")
-            world_bbox = list(norm_to_world(tuple(float(v) for v in norm_bbox), view_bbox))
-            eff_norm = [float(v) for v in norm_bbox]
-        elif bbox is not None:
-            world_bbox = [float(v) for v in bbox]
+            world_bbox = list(norm_to_world(tuple(eff_norm_in), view_bbox))
+            eff_norm = list(_normalize_norm_coords(eff_norm_in))
+        elif eff_bbox_in is not None:
+            world_bbox = eff_bbox_in
             eff_norm = list(world_to_norm(tuple(world_bbox), view_bbox)) if view_bbox else None
         else:
             raise ValueError("Either bbox or norm_bbox must be provided")
 
         out_path = crop_cad(
             file,
-            bbox=bbox,
-            norm_bbox=norm_bbox,
+            bbox=eff_bbox_in,
+            norm_bbox=eff_norm_in,
+            out=out,
             layout=layout,
             auto_rotate=auto_rotate,
             theme=theme,
@@ -145,7 +170,7 @@ def create_mcp_server() -> Any:
             "world_bbox": world_bbox,
             "norm_bbox": eff_norm,
             "view_bbox": view_bbox,
-            "norm_coord_convention": "0..1000 top-left",
+            "norm_coord_convention": "0..1 top-left",
         }
         meta_json = json.dumps(meta, ensure_ascii=False)
         if out_path.is_file():
@@ -175,9 +200,76 @@ def create_mcp_server() -> Any:
         file: str,
         layout: str = "auto",
         auto_rotate: bool = True,
+        export_dir: str | None = None,
+        pdf: str | None = None,
+        theme: str = "color",
+        max_px: int = 980,
     ) -> str:
         """Detect multi-frame drawing sheets and return their CAD coordinates & title hints."""
-        res = export_frames(file, layout=layout, auto_rotate=auto_rotate)
+        res = export_frames(
+            file,
+            layout=layout,
+            auto_rotate=auto_rotate,
+            export_dir=export_dir,
+            pdf=pdf,
+            theme=theme,
+            max_px=max_px,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_pdf(
+        file: str,
+        out: str | None = None,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+        theme: str = "color",
+        bbox: list[float] | str | None = None,
+        norm_bbox: list[float] | str | None = None,
+        ctb: str | None = None,
+        grid: bool = False,
+    ) -> str:
+        """Export searchable vector PDF (single layout or --layout all multi-page PDF)."""
+        out_p = export_pdf(
+            file,
+            out=out,
+            layout=layout,
+            auto_rotate=auto_rotate,
+            theme=theme,
+            bbox=_coerce_box4(bbox, "bbox"),
+            norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
+            ctb=ctb,
+            coord_grid=grid,
+        )
+        return json.dumps(
+            {"ok": True, "out_path": str(out_p), "size_kb": round(out_p.stat().st_size / 1024.0, 2)},
+            ensure_ascii=False,
+        )
+
+    @mcp.tool()
+    def cad_svg(
+        file: str,
+        out: str | None = None,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+        theme: str = "color",
+        bbox: list[float] | str | None = None,
+        norm_bbox: list[float] | str | None = None,
+        max_px: int = 1600,
+        ctb: str | None = None,
+    ) -> str:
+        """Export layer-grouped vector SVG from a CAD drawing."""
+        res = export_svg(
+            file,
+            out=out,
+            layout=layout,
+            auto_rotate=auto_rotate,
+            theme=theme,
+            bbox=_coerce_box4(bbox, "bbox"),
+            norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
+            max_px=max_px,
+            ctb=ctb,
+        )
         return json.dumps(res, ensure_ascii=False)
 
     @mcp.tool()
@@ -191,7 +283,7 @@ def create_mcp_server() -> Any:
         layer_filter: str | None = None,
         font_dirs: list[str] | None = None,
     ) -> str:
-        """Run Phase 3 dimension override, leader->entity semantic graph, and closed-loop area audit."""
+        """Run dimension override, leader->entity semantic graph, and closed-loop area audit."""
         res = audit_drawing(
             file,
             layout=layout,
@@ -230,8 +322,10 @@ def create_mcp_server() -> Any:
 
     @mcp.tool()
     def cad_diff(
-        file_old: str,
-        file_new: str,
+        file_old: str | None = None,
+        file_new: str | None = None,
+        file_a: str | None = None,
+        file_b: str | None = None,
         layout: str = "auto",
         auto_rotate: bool = True,
         tol: float | None = None,
@@ -244,9 +338,13 @@ def create_mcp_server() -> Any:
         font_dirs: list[str] | None = None,
     ):
         """Compare two CAD revisions geometrically/semantically and return redline image + diff JSON."""
+        old_p = file_old or file_a
+        new_p = file_new or file_b
+        if not old_p or not new_p:
+            raise ValueError("Both file_old/file_a and file_new/file_b are required")
         res = diff_drawings(
-            file_old,
-            file_new,
+            old_p,
+            new_p,
             layout=layout,
             auto_rotate=auto_rotate,
             tol=tol,
@@ -265,8 +363,101 @@ def create_mcp_server() -> Any:
         return res_json
 
     @mcp.tool()
+    def cad_query(
+        file: str,
+        layout: str = "auto",
+        bbox: list[float] | str | None = None,
+        norm_bbox: list[float] | str | None = None,
+        layers: list[str] | None = None,
+        etypes: list[str] | None = None,
+        block_name: str | None = None,
+        include_points: bool = False,
+        limit: int = 500,
+    ) -> str:
+        """Query normalized CAD entities by RTree bbox, layers, entity types & block path."""
+        res = query_entities(
+            file,
+            layout=layout,
+            bbox=_coerce_box4(bbox, "bbox"),
+            norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
+            layers=layers,
+            etypes=etypes,
+            block_name=block_name,
+            include_points=include_points,
+            limit=limit,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_block_instances(
+        file: str,
+        layout: str = "auto",
+        block_filter: str | None = None,
+        bbox: list[float] | str | None = None,
+        norm_bbox: list[float] | str | None = None,
+        layer_filter: str | None = None,
+        limit: int = 500,
+    ) -> str:
+        """List expanded block and MINSERT grid instances with ATTRIB metadata and spatial filter."""
+        res = list_block_instances(
+            file,
+            layout=layout,
+            block_filter=block_filter,
+            bbox=_coerce_box4(bbox, "bbox"),
+            norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
+            layer_filter=layer_filter,
+            limit=limit,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_loops(
+        file: str,
+        layout: str = "auto",
+        layers: list[str] | None = None,
+        bbox: list[float] | str | None = None,
+        norm_bbox: list[float] | str | None = None,
+        min_area: float = 0.0,
+        include_vertices: bool = False,
+        limit: int = 200,
+    ) -> str:
+        """Extract closed polygon loops, exact net union areas, and contained text labels."""
+        res = extract_loops(
+            file,
+            layout=layout,
+            layers=layers,
+            bbox=_coerce_box4(bbox, "bbox"),
+            norm_bbox=_coerce_box4(norm_bbox, "norm_bbox"),
+            min_area=min_area,
+            include_vertices=include_vertices,
+            limit=limit,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_health(
+        file: str,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+    ) -> str:
+        """Compute objective 0-100 CAD drawing hygiene, structural completeness & AI-readiness score."""
+        return json.dumps(compute_health(file, layout=layout, auto_rotate=auto_rotate), ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_annotate(
+        file: str,
+        out: str,
+        notes: list[dict[str, Any]] | None = None,
+        include_audit: bool = False,
+        layer: str | None = None,
+    ) -> str:
+        """Write non-destructive UTF-8 DXF review callouts onto a dedicated layer."""
+        res = annotate_drawing(file, out, notes=notes, include_audit=include_audit, layer=layer)
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
     def cad_doctor() -> str:
-        """Check Python dependencies, SQLite R*Tree support, ODAFileConverter, Xvfb & CJK fonts."""
+        """Check pure-Rust core, SQLite R*Tree support, CJK fonts, cache & optional legacy deps."""
         return json.dumps(doctor(), ensure_ascii=False)
 
     return mcp
@@ -283,3 +474,17 @@ def run_mcp_server(
         srv.run(transport="stdio")
     else:
         srv.run(transport=transport, host=host, port=port)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console script entry point for `cadpeek-mcp`."""
+    ap = argparse.ArgumentParser(prog="cadpeek-mcp", description=f"maiyulao-cad MCP server v{__version__}")
+    ap.add_argument("--transport", choices=["stdio", "sse", "streamable-http"], default="stdio")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8766)
+    args = ap.parse_args(argv)
+    run_mcp_server(transport=args.transport, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()

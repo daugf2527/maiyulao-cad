@@ -8,9 +8,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-import ezdxf
-from ezdxf import dwginfo, recover, xref as ez_xref
-
 _TIANZHENG_MARKERS = (b"TCH_", b"TArch", b"Tangent")
 _FUZZY_ASSET_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".dwg", ".dxf"}
 
@@ -27,11 +24,21 @@ def probe_dwg_header(src: Path) -> dict[str, Any]:
     try:
         if not src.is_file():
             return result
-        info = dwginfo.dwg_file_info(src)
-        if info.version != "invalid" and info.version.startswith("AC10"):
+        try:
+            from ezdxf import dwginfo
+
+            info = dwginfo.dwg_file_info(src)
+            ver = info.version
+            rel = info.release
+        except ImportError:
+            with open(src, "rb") as f:
+                ver_bytes = f.read(6)
+            ver = ver_bytes.decode("ascii", errors="ignore")
+            rel = ver
+        if ver != "invalid" and ver.startswith("AC10"):
             result["is_dwg"] = True
-            result["version_code"] = info.version
-            result["release"] = info.release
+            result["version_code"] = ver
+            result["release"] = rel
             with open(src, "rb") as f:
                 head = f.read(65536)
             result["tianzheng_suspected"] = any(marker in head for marker in _TIANZHENG_MARKERS)
@@ -227,6 +234,9 @@ def find_companion_assets(src: Path, doc: Any) -> dict[str, list[dict[str, str]]
 
 
 def _safe_read_dxf(path_str: str) -> Any:
+    import ezdxf
+    from ezdxf import recover
+
     try:
         return ezdxf.readfile(path_str)
     except Exception:
@@ -240,6 +250,8 @@ def embed_local_xrefs(
     convert_dwg_fn: Callable[[Path], Path] | None = None,
 ) -> list[str]:
     """Embed resolvable local DXF (or converted DWG) XREF blocks safely into host doc."""
+    from ezdxf import xref as ez_xref
+
     embedded: list[str] = []
     dirs = [Path(d) for d in search_dirs]
 

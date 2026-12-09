@@ -48,7 +48,7 @@ def _find_first(base: Path, pattern: str) -> Path | None:
 
 def test_v6_version_string():
     v = _rust_core.version()
-    assert v.startswith(("6.", "7.")), f"Unexpected version: {v}"
+    assert v.startswith(("6.", "7.", "8.")), f"Unexpected version: {v}"
 
 
 def test_standalone_binary_zero_python_linkage():

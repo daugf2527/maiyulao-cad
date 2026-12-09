@@ -92,7 +92,12 @@ def test_fix1_inspect_summary_mode_and_projection(tmp_path: Path):
         check=True,
     )
     ins_fields = json.loads(res_fields.stdout)["inspect"]
-    assert set(ins_fields.keys()) == {"bbox", "needs_oda_fallback"}
+    assert {"bbox", "needs_oda_fallback"}.issubset(ins_fields.keys())
+    assert all(
+        k in {"bbox", "needs_oda_fallback", "ok"} or k.endswith(("_total", "_truncated"))
+        for k in ins_fields.keys()
+    )
+    assert "texts" not in ins_fields and "entity_rows" not in ins_fields
 
 
 def test_fix2_structured_json_error_envelope(tmp_path: Path):

@@ -31,20 +31,30 @@ pub(crate) struct MergedTableLayout {
 impl MergedTableLayout {
     pub(crate) fn from_table(tb: &Table) -> Option<Self> {
         let n_rows = tb.rows.len();
-        let n_cols = tb.columns.len();
+        let max_row_cols = tb.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+        let n_cols = tb.columns.len().max(max_row_cols);
         if n_rows == 0 || n_cols == 0 {
             return None;
         }
         let ox = tb.insertion_point.x;
         let oy = tb.insertion_point.y;
+        let avg_rh = tb
+            .rows
+            .iter()
+            .filter(|r| r.height.is_finite() && r.height > 1e-6)
+            .map(|r| r.height)
+            .next()
+            .unwrap_or(5.0);
+        let fallback_cw = (avg_rh * 4.0).max(10.0);
         let mut xs = Vec::with_capacity(n_cols + 1);
         xs.push(ox);
-        for col in &tb.columns {
-            let cw = if col.width.is_finite() && col.width > 1e-6 {
-                col.width
-            } else {
-                10.0
-            };
+        for ci in 0..n_cols {
+            let cw = tb
+                .columns
+                .get(ci)
+                .map(|c| c.width)
+                .filter(|&w| w.is_finite() && w > 1e-6)
+                .unwrap_or(fallback_cw);
             xs.push(xs[xs.len() - 1] + cw);
         }
         let mut ys = Vec::with_capacity(n_rows + 1);
@@ -670,4 +680,30 @@ pub(crate) fn build_var_width_quads(
         ]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{TableCell, TableRow};
+
+    #[test]
+    fn test_merged_table_layout_synthesizes_fallback_columns_when_empty() {
+        let mut tb = Table::default();
+        let mut r0 = TableRow::default();
+        r0.height = 6.0;
+        r0.cells = vec![TableCell::default(), TableCell::default(), TableCell::default()];
+        let mut r1 = TableRow::default();
+        r1.height = 6.0;
+        r1.cells = vec![TableCell::default(), TableCell::default()];
+        tb.columns.clear();
+        tb.rows = vec![r0, r1];
+        assert!(tb.columns.is_empty());
+
+        let layout = MergedTableLayout::from_table(&tb).expect("fallback columns must be synthesized");
+        assert_eq!(layout.n_rows, 2);
+        assert_eq!(layout.n_cols, 3);
+        assert_eq!(layout.xs.len(), 4);
+        assert!(layout.xs[3] > layout.xs[0]);
+    }
 }

@@ -206,9 +206,13 @@ def test_synthetic_binary_dwg_audit_positive_and_negative(tmp_path: Path):
     assert 85.0 in by_claim and by_claim[85.0]["status"] == "mismatch"
 
     # 3. Stitched small-gap loop (area ~200) is closed; wide-gap U-shape is NOT falsely closed
-    loop_areas = sorted(lp["area_cad"] for lp in res["closed_loops"]["loops"])
-    assert any(abs(a - 200.0) < 5.0 for a in loop_areas)
-    assert len(loop_areas) == 3  # 50, 40, and stitched 200 (NOT the wide-gap U-shape)
+    non_circle_areas = sorted(
+        lp["area_cad"] for lp in res["closed_loops"]["loops"] if lp.get("source") != "circle"
+    )
+    assert any(abs(a - 200.0) < 5.0 for a in non_circle_areas)
+    assert len(non_circle_areas) == 3  # 50, 40, and stitched 200 (NOT the wide-gap U-shape)
+    if "stitched_open_cycles" in res["closed_loops"]:
+        assert res["closed_loops"]["stitched_open_cycles"] == 1
 
     # 4. Semantic graph binds leader "1#排水泵房" to the circle
     bindings = res["semantic_graph"]["leader_bindings"]

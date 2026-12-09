@@ -21,6 +21,8 @@ const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 const CFB_DIFAT_SECTOR: u32 = 0xFFFF_FFFC;
 const MAX_ZIP_UNCOMPRESSED: usize = 64 * 1024 * 1024;
+const MAX_XLSX_ROWS: usize = 5000;
+const MAX_XLSX_COLS: usize = 200;
 
 // ---------------------------------------------------------------------------
 // 1. Diagonal Split Header Detector (斜线表头)
@@ -161,9 +163,9 @@ pub fn detect_diagonal_header_from_segments(
     // Sort descending by angle: index 0 = shallower (upper), last = steeper (lower).
     diagonals.sort_by(|x, y| y.2.total_cmp(&x.2));
     if diagonals.len() > 2 {
-        let first = diagonals[0];
-        let last = *diagonals.last().unwrap();
-        diagonals = vec![first, last];
+        if let (Some(&first), Some(&last)) = (diagonals.first(), diagonals.last()) {
+            diagonals = vec![first, last];
+        }
     }
 
     let cell_texts: Vec<&TextItem> = texts
@@ -281,21 +283,19 @@ fn detect_diagonal_headers_with_layers(
 
     let pad = (tw.min(th) * 0.03).clamp(1.0, 20.0);
     let mut segs = Vec::new();
+    let mut stack = Vec::new();
+    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for &e in ents {
         collect_segments_in_bbox(
             doc,
             e,
             layer_states,
-            0.0,
-            0.0,
-            1.0,
-            1.0,
-            1.0,
-            0.0,
+            id_mat,
             do_rot,
             cos_a,
             sin_a,
             0,
+            &mut stack,
             (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad),
             &mut segs,
         );
@@ -373,25 +373,21 @@ fn collect_segments_in_bbox(
     doc: &CadDocument,
     e: &EntityType,
     layer_states: &HashMap<String, LayerState>,
-    ix: f64,
-    iy: f64,
-    sx: f64,
-    sy: f64,
-    cr: f64,
-    sr: f64,
+    mat: [f64; 6],
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
     depth: usize,
+    stack: &mut Vec<String>,
     clip: (f64, f64, f64, f64),
     out: &mut Vec<((f64, f64), (f64, f64))>,
 ) {
-    if depth > 3 || out.len() >= 16_384 || !entity_is_visible(e, layer_states) {
+    if depth > 5 || out.len() >= 16_384 || !entity_is_visible(e, layer_states) {
         return;
     }
     let xf = |lx: f64, ly: f64| -> (f64, f64) {
-        let wx = ix + (lx * sx) * cr - (ly * sy) * sr;
-        let wy = iy + (lx * sx) * sr + (ly * sy) * cr;
+        let wx = mat[0] * lx + mat[1] * ly + mat[4];
+        let wy = mat[2] * lx + mat[3] * ly + mat[5];
         if do_rot {
             rot_xy(wx, wy, cos_a, sin_a)
         } else {
@@ -436,43 +432,63 @@ fn collect_segments_in_bbox(
                 for i in 0..count {
                     let v0 = &p2.vertices[i];
                     let v1 = &p2.vertices[(i + 1) % n];
-                    push_if_inside(xf(v0.location.x, v0.location.y), xf(v1.location.x, v1.location.y));
+                    if v0.bulge.abs() > 0.05 {
+                        continue;
+                    }
+                    let (ox0, oy0) = ocs_xy(p2.normal.z, v0.location.x, v0.location.y);
+                    let (ox1, oy1) = ocs_xy(p2.normal.z, v1.location.x, v1.location.y);
+                    push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
                 }
             }
         }
         EntityType::Insert(ins) => {
+            if stack.iter().any(|s| s == &ins.block_name) {
+                return;
+            }
             if let Some(br) = doc.block_records.get(&ins.block_name) {
                 if br.entity_handles.len() <= 4000 {
-                    let (oix, oiy) = ocs_xy(ins.normal.z, ins.insert_point.x, ins.insert_point.y);
-                    let wx = ix + (oix * sx) * cr - (oiy * sy) * sr;
-                    let wy = iy + (oix * sx) * sr + (oiy * sy) * cr;
-                    let n_sx = sx * ins.x_scale();
-                    let n_sy = sy * ins.y_scale();
-                    let icr = ins.rotation.cos();
-                    let isr = ins.rotation.sin();
-                    let n_cr = cr * icr - sr * isr;
-                    let n_sr = sr * icr + cr * isr;
+                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                    let sx = mir * ins.x_scale();
+                    let sy = ins.y_scale();
+                    let eff_rot = mir * ins.rotation;
+                    let cr = eff_rot.cos();
+                    let sr = eff_rot.sin();
+                    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                    let bp = br.base_point;
+                    let la = cr * sx;
+                    let lb = -sr * sy;
+                    let lc = sr * sx;
+                    let ld = cr * sy;
+                    let ltx = ix - (la * bp.x + lb * bp.y);
+                    let lty = iy - (lc * bp.x + ld * bp.y);
+                    let [pa, pb, pc, pd, ptx, pty] = mat;
+                    let cur = [
+                        pa * la + pb * lc,
+                        pa * lb + pb * ld,
+                        pc * la + pd * lc,
+                        pc * lb + pd * ld,
+                        pa * ltx + pb * lty + ptx,
+                        pc * ltx + pd * lty + pty,
+                    ];
+                    stack.push(ins.block_name.clone());
                     for &bh in &br.entity_handles {
                         if let Some(be) = doc.get_entity(bh) {
                             collect_segments_in_bbox(
                                 doc,
                                 be,
                                 layer_states,
-                                wx,
-                                wy,
-                                n_sx,
-                                n_sy,
-                                n_cr,
-                                n_sr,
+                                cur,
                                 do_rot,
                                 cos_a,
                                 sin_a,
                                 depth + 1,
+                                stack,
                                 clip,
                                 out,
                             );
                         }
                     }
+                    stack.pop();
                 }
             }
         }
@@ -603,9 +619,11 @@ pub fn stitch_split_tables_rs(
             let ch = &chunks[k];
             part_bboxes.push(ch.bbox);
             if table_title.is_none() {
-                table_title = ch.table_title.map(|s| s.to_string());
+                table_title = ch.table_title.map(|s| s.to_string()).or_else(|| {
+                    ch.grid.first().and_then(|r| extract_spanning_title(r))
+                });
             }
-            let start_row = if pos == 0 { 0 } else { 1 };
+            let start_row = if pos == 0 { 0 } else { chunk_header_depth(ch) };
             for row in ch.grid.iter().skip(start_row) {
                 let mut padded = row.clone();
                 if padded.len() < max_cols {
@@ -633,18 +651,37 @@ pub fn stitch_split_tables_rs(
     out
 }
 
+fn extract_spanning_title(row: &[String]) -> Option<String> {
+    let mut non_empty = row.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let first = non_empty.next()?;
+    if non_empty.next().is_some() {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+fn chunk_header_depth(ch: &TableChunk<'_>) -> usize {
+    if ch.grid.len() >= 3 && extract_spanning_title(&ch.grid[0]).is_some() {
+        2
+    } else {
+        1
+    }
+}
+
 fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     let col_diff = (a.col_count as isize - b.col_count as isize).abs();
     if col_diff > 1 {
         return false;
     }
-    let Some(r0_a) = a.grid.first() else {
+    let idx_a = chunk_header_depth(a) - 1;
+    let idx_b = chunk_header_depth(b) - 1;
+    let Some(hdr_a) = a.grid.get(idx_a) else {
         return false;
     };
-    let Some(r0_b) = b.grid.first() else {
+    let Some(hdr_b) = b.grid.get(idx_b) else {
         return false;
     };
-    if header_jaccard_similarity(r0_a, r0_b) < 0.75 {
+    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 {
         return false;
     }
 
@@ -727,60 +764,151 @@ pub struct OleTableItem {
     pub col_count: usize,
     pub grid: Vec<Vec<String>>,
     pub rows: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Extract embedded Excel (`.xlsx` OOXML or OLE2 CFB `Package` / BIFF8 `.xls`) tables from every
-/// `EntityType::Ole2Frame` in the active layout.
+/// `EntityType::Ole2Frame` in the `"auto"` active layout.
 pub fn extract_ole_tables_rs(doc: &CadDocument) -> Vec<OleTableItem> {
     let layer_states = build_layer_states(doc);
-    let ents: Vec<&EntityType> = match resolve_active_layout(doc, "auto", &layer_states) {
+    extract_ole_tables_for_layout_rs(doc, "auto", &layer_states)
+}
+
+/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` in `layout`
+/// (recursing into `INSERT` block references with cycle protection).
+pub fn extract_ole_tables_for_layout_rs(
+    doc: &CadDocument,
+    layout: &str,
+    layer_states: &HashMap<String, LayerState>,
+) -> Vec<OleTableItem> {
+    let ents: Vec<&EntityType> = match resolve_active_layout(doc, layout, layer_states) {
         Ok((_name, _h, list, _summaries)) => list,
         Err(_) => doc.entities().collect(),
     };
 
     let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for e in ents {
-        let EntityType::Ole2Frame(ole) = e else {
-            continue;
-        };
-        if !entity_is_visible(e, &layer_states) {
-            continue;
-        }
-        let bb = ole.bounding_box();
-        let r2 = |v: f64| (v * 100.0).round() / 100.0;
-        let bbox = [r2(bb.min.x), r2(bb.min.y), r2(bb.max.x), r2(bb.max.y)];
-        let layer = ole.common.layer.clone();
-        let src_app = ole.source_application.clone();
-
-        if ole.ole_object_type == OleObjectType::Link {
-            out.push(unreadable_ole_item(layer, src_app, bbox));
-            continue;
-        }
-
-        let raw_payload = ole.encoded_payload();
-        let payload = unwrap_ole_frame_payload(&raw_payload);
-        if let Some((kind, sheet_name, grid)) = extract_spreadsheet_from_bytes(payload) {
-            let col_count = grid.iter().map(|r| r.len()).max().unwrap_or(0);
-            let row_count = grid.len();
-            let rows = grid_to_row_strings(&grid);
-            out.push(OleTableItem {
-                source: "ole2frame",
-                layer,
-                source_application: src_app,
-                bbox,
-                extracted: true,
-                kind,
-                sheet_name,
-                row_count,
-                col_count,
-                grid,
-                rows,
-            });
-        } else {
-            out.push(unreadable_ole_item(layer, src_app, bbox));
-        }
+        collect_ole_tables_rec(doc, e, layer_states, id_mat, 0, &mut stack, &mut out);
     }
     out
+}
+
+fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> [f64; 4] {
+    let corners = [
+        (bb_min.0, bb_min.1),
+        (bb_max.0, bb_min.1),
+        (bb_max.0, bb_max.1),
+        (bb_min.0, bb_max.1),
+    ];
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for (lx, ly) in corners {
+        let wx = mat[0] * lx + mat[1] * ly + mat[4];
+        let wy = mat[2] * lx + mat[3] * ly + mat[5];
+        xmin = xmin.min(wx);
+        ymin = ymin.min(wy);
+        xmax = xmax.max(wx);
+        ymax = ymax.max(wy);
+    }
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    [r2(xmin), r2(ymin), r2(xmax), r2(ymax)]
+}
+
+fn collect_ole_tables_rec(
+    doc: &CadDocument,
+    e: &EntityType,
+    layer_states: &HashMap<String, LayerState>,
+    mat: [f64; 6],
+    depth: usize,
+    stack: &mut Vec<String>,
+    out: &mut Vec<OleTableItem>,
+) {
+    if depth > 5 || !entity_is_visible(e, layer_states) {
+        return;
+    }
+    match e {
+        EntityType::Ole2Frame(ole) => {
+            let bb = ole.bounding_box();
+            let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
+            let layer = ole.common.layer.clone();
+            let src_app = ole.source_application.clone();
+
+            if ole.ole_object_type == OleObjectType::Link {
+                out.push(unreadable_ole_item(layer, src_app, bbox));
+                return;
+            }
+
+            let raw_payload = ole.encoded_payload();
+            let payload = unwrap_ole_frame_payload(&raw_payload);
+            let sheets = extract_spreadsheets_from_bytes(payload);
+            if sheets.is_empty() {
+                out.push(unreadable_ole_item(layer, src_app, bbox));
+            } else {
+                for (kind, sheet_name, grid, truncated) in sheets {
+                    let col_count = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+                    let row_count = grid.len();
+                    let rows = grid_to_row_strings(&grid);
+                    out.push(OleTableItem {
+                        source: "ole2frame",
+                        layer: layer.clone(),
+                        source_application: src_app.clone(),
+                        bbox,
+                        extracted: true,
+                        kind,
+                        sheet_name,
+                        row_count,
+                        col_count,
+                        grid,
+                        rows,
+                        truncated,
+                    });
+                }
+            }
+        }
+        EntityType::Insert(ins) => {
+            if stack.iter().any(|s| s == &ins.block_name) {
+                return;
+            }
+            if let Some(br) = doc.block_records.get(&ins.block_name) {
+                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let sx = mir * ins.x_scale();
+                let sy = ins.y_scale();
+                let eff_rot = mir * ins.rotation;
+                let cr = eff_rot.cos();
+                let sr = eff_rot.sin();
+                let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                let bp = br.base_point;
+                let la = cr * sx;
+                let lb = -sr * sy;
+                let lc = sr * sx;
+                let ld = cr * sy;
+                let ltx = ix - (la * bp.x + lb * bp.y);
+                let lty = iy - (lc * bp.x + ld * bp.y);
+                let [pa, pb, pc, pd, ptx, pty] = mat;
+                let cur = [
+                    pa * la + pb * lc,
+                    pa * lb + pb * ld,
+                    pc * la + pd * lc,
+                    pc * lb + pd * ld,
+                    pa * ltx + pb * lty + ptx,
+                    pc * ltx + pd * lty + pty,
+                ];
+                stack.push(ins.block_name.clone());
+                for &bh in &br.entity_handles {
+                    if let Some(be) = doc.get_entity(bh) {
+                        collect_ole_tables_rec(doc, be, layer_states, cur, depth + 1, stack, out);
+                    }
+                }
+                stack.pop();
+            }
+        }
+        _ => {}
+    }
 }
 
 fn unreadable_ole_item(layer: String, source_application: String, bbox: [f64; 4]) -> OleTableItem {
@@ -796,6 +924,7 @@ fn unreadable_ole_item(layer: String, source_application: String, bbox: [f64; 4]
         col_count: 0,
         grid: Vec::new(),
         rows: Vec::new(),
+        truncated: false,
     }
 }
 
@@ -820,29 +949,48 @@ fn grid_to_row_strings(grid: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-/// Extract spreadsheet `(kind, sheet_name, grid)` from raw `.xlsx` ZIP or OLE2 CFB bytes.
+/// Extract the first non-empty spreadsheet `(kind, sheet_name, grid)` from raw `.xlsx` ZIP or OLE2 CFB bytes.
 pub fn extract_spreadsheet_from_bytes(
     data: &[u8],
 ) -> Option<(String, Option<String>, Vec<Vec<String>>)> {
+    extract_spreadsheets_from_bytes(data)
+        .into_iter()
+        .next()
+        .map(|(kind, sheet_name, grid, _)| (kind, sheet_name, grid))
+}
+
+/// Extract ALL non-empty spreadsheets `(kind, sheet_name, grid, truncated)` from raw `.xlsx` ZIP or OLE2 CFB bytes.
+pub fn extract_spreadsheets_from_bytes(
+    data: &[u8],
+) -> Vec<(String, Option<String>, Vec<Vec<String>>, bool)> {
     if data.starts_with(&ZIP_LOCAL_SIG) {
-        let (sheet_name, grid) = parse_xlsx_bytes(data)?;
-        return Some(("xlsx".to_string(), sheet_name, grid));
+        return parse_xlsx_sheets(data)
+            .into_iter()
+            .map(|(name, grid, trunc)| ("xlsx".to_string(), name, grid, trunc))
+            .collect();
     }
     if data.starts_with(&CFB_MAGIC) {
-        return parse_cfb_excel_bytes(data);
+        return parse_cfb_excel_sheets(data);
     }
-    None
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
 // Case 1: Pure-Rust minimal ZIP + .xlsx OOXML Reader
 // ---------------------------------------------------------------------------
 
-/// Parse an in-memory `.xlsx` ZIP payload into `(sheet_name, grid)`.
+/// Parse the first non-empty worksheet in an in-memory `.xlsx` ZIP payload into `(sheet_name, grid)`.
 pub fn parse_xlsx_bytes(zip_bytes: &[u8]) -> Option<(Option<String>, Vec<Vec<String>>)> {
+    parse_xlsx_sheets(zip_bytes)
+        .into_iter()
+        .next()
+        .map(|(name, grid, _)| (name, grid))
+}
+
+fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>, bool)> {
     let files = read_zip_entries(zip_bytes);
     if files.is_empty() {
-        return None;
+        return Vec::new();
     }
 
     let shared_strings = files
@@ -861,18 +1009,20 @@ pub fn parse_xlsx_bytes(zip_bytes: &[u8]) -> Option<(Option<String>, Vec<Vec<Str
         .collect();
     sheets.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
 
+    let mut out = Vec::new();
     for (path, xml_bytes) in sheets {
-        let grid = parse_worksheet_xml(&String::from_utf8_lossy(xml_bytes), &shared_strings);
+        let (grid, trunc) =
+            parse_worksheet_xml_bounded(&String::from_utf8_lossy(xml_bytes), &shared_strings);
         if !grid.is_empty() {
             let name = path
                 .rsplit('/')
                 .next()
                 .and_then(|s| s.strip_suffix(".xml"))
                 .map(|s| s.to_string());
-            return Some((name, grid));
+            out.push((name, grid, trunc));
         }
     }
-    None
+    out
 }
 
 fn read_zip_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -907,7 +1057,10 @@ fn read_zip_via_central_dir(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut off = cd_offset;
     for _ in 0..total_entries {
-        if off + 46 > data.len() || data[off..off + 4] != ZIP_CD_SIG {
+        let Some(cd_hdr_end) = off.checked_add(46) else {
+            break;
+        };
+        if cd_hdr_end > data.len() || data[off..off + 4] != ZIP_CD_SIG {
             break;
         }
         let method = u16::from_le_bytes([data[off + 10], data[off + 11]]);
@@ -918,19 +1071,38 @@ fn read_zip_via_central_dir(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
         let comment_len = u16::from_le_bytes([data[off + 32], data[off + 33]]) as usize;
         let local_off = u32::from_le_bytes(data[off + 42..off + 46].try_into().ok()?) as usize;
 
-        if off + 46 + fname_len > data.len() {
+        let Some(fname_end) = cd_hdr_end.checked_add(fname_len) else {
+            break;
+        };
+        if fname_end > data.len() {
             break;
         }
-        let fname = String::from_utf8_lossy(&data[off + 46..off + 46 + fname_len]).to_string();
-        off += 46 + fname_len + extra_len + comment_len;
+        let fname = String::from_utf8_lossy(&data[cd_hdr_end..fname_end]).to_string();
+        let Some(next_off) = fname_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        off = next_off;
 
-        if local_off + 30 > data.len() || data[local_off..local_off + 4] != ZIP_LOCAL_SIG {
+        let Some(local_hdr_end) = local_off.checked_add(30) else {
+            continue;
+        };
+        if local_hdr_end > data.len() || data[local_off..local_off + 4] != ZIP_LOCAL_SIG {
             continue;
         }
         let l_fname = u16::from_le_bytes([data[local_off + 26], data[local_off + 27]]) as usize;
         let l_extra = u16::from_le_bytes([data[local_off + 28], data[local_off + 29]]) as usize;
-        let payload_start = local_off + 30 + l_fname + l_extra;
-        let payload_end = payload_start.saturating_add(comp_size);
+        let Some(payload_start) = local_hdr_end
+            .checked_add(l_fname)
+            .and_then(|v| v.checked_add(l_extra))
+        else {
+            continue;
+        };
+        let Some(payload_end) = payload_start.checked_add(comp_size) else {
+            continue;
+        };
         if payload_end > data.len() || uncomp_size > MAX_ZIP_UNCOMPRESSED {
             continue;
         }
@@ -944,8 +1116,8 @@ fn read_zip_via_central_dir(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 fn read_zip_via_local_headers(data: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    while off + 30 <= data.len() {
-        if data[off..off + 4] != ZIP_LOCAL_SIG {
+    while let Some(name_start) = off.checked_add(30) {
+        if name_start > data.len() || data[off..off + 4] != ZIP_LOCAL_SIG {
             break;
         }
         let method = u16::from_le_bytes([data[off + 8], data[off + 9]]);
@@ -953,13 +1125,19 @@ fn read_zip_via_local_headers(data: &[u8]) -> Vec<(String, Vec<u8>)> {
         let uncomp_size = u32::from_le_bytes([data[off + 22], data[off + 23], data[off + 24], data[off + 25]]) as usize;
         let fname_len = u16::from_le_bytes([data[off + 26], data[off + 27]]) as usize;
         let extra_len = u16::from_le_bytes([data[off + 28], data[off + 29]]) as usize;
-        let name_start = off + 30;
-        let payload_start = name_start + fname_len + extra_len;
-        let payload_end = payload_start.saturating_add(comp_size);
+        let Some(name_end) = name_start.checked_add(fname_len) else {
+            break;
+        };
+        let Some(payload_start) = name_end.checked_add(extra_len) else {
+            break;
+        };
+        let Some(payload_end) = payload_start.checked_add(comp_size) else {
+            break;
+        };
         if payload_end > data.len() || uncomp_size > MAX_ZIP_UNCOMPRESSED {
             break;
         }
-        let fname = String::from_utf8_lossy(&data[name_start..name_start + fname_len]).to_string();
+        let fname = String::from_utf8_lossy(&data[name_start..name_end]).to_string();
         if comp_size > 0 {
             if let Some(decoded) = decompress_zip_entry(&data[payload_start..payload_end], method) {
                 out.push((fname, decoded));
@@ -1034,10 +1212,47 @@ fn extract_xml_t_runs(fragment: &str) -> String {
     out
 }
 
-fn parse_worksheet_xml(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
-    let mut cells: Vec<(usize, usize, String)> = Vec::new();
+fn build_bounded_grid(cells: Vec<(usize, usize, String)>) -> (Vec<Vec<String>>, bool) {
+    if cells.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut truncated = false;
     let mut max_row = 0usize;
     let mut max_col = 0usize;
+    let mut kept: Vec<(usize, usize, String)> = Vec::new();
+    for (r, c, v) in cells {
+        if r >= MAX_XLSX_ROWS || c >= MAX_XLSX_COLS {
+            truncated = true;
+            continue;
+        }
+        max_row = max_row.max(r);
+        max_col = max_col.max(c);
+        kept.push((r, c, v));
+    }
+    if kept.is_empty() {
+        return (Vec::new(), truncated);
+    }
+    let mut grid = vec![vec![String::new(); max_col + 1]; max_row + 1];
+    for (r, c, v) in kept {
+        grid[r][c] = v;
+    }
+    while grid.last().is_some_and(|r| r.iter().all(|c| c.is_empty())) {
+        grid.pop();
+    }
+    (grid, truncated)
+}
+
+#[allow(dead_code)]
+fn parse_worksheet_xml(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
+    parse_worksheet_xml_bounded(xml, shared_strings).0
+}
+
+fn parse_worksheet_xml_bounded(
+    xml: &str,
+    shared_strings: &[String],
+) -> (Vec<Vec<String>>, bool) {
+    let mut cells: Vec<(usize, usize, String)> = Vec::new();
+    let mut truncated = false;
     let mut seq_row = 0usize;
     let mut pos = 0usize;
 
@@ -1120,24 +1335,17 @@ fn parse_worksheet_xml(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>>
             };
             let val = val.trim().to_string();
             if !val.is_empty() {
-                max_row = max_row.max(r_idx);
-                max_col = max_col.max(c_idx);
-                cells.push((r_idx, c_idx, val));
+                if r_idx >= MAX_XLSX_ROWS || c_idx >= MAX_XLSX_COLS {
+                    truncated = true;
+                } else {
+                    cells.push((r_idx, c_idx, val));
+                }
             }
         }
     }
 
-    if cells.is_empty() {
-        return Vec::new();
-    }
-    let mut grid = vec![vec![String::new(); max_col + 1]; max_row + 1];
-    for (r, c, v) in cells {
-        grid[r][c] = v;
-    }
-    while grid.last().is_some_and(|r| r.iter().all(|c| c.is_empty())) {
-        grid.pop();
-    }
-    grid
+    let (grid, build_trunc) = build_bounded_grid(cells);
+    (grid, truncated || build_trunc)
 }
 
 fn parse_cell_ref(r: &str) -> Option<(usize, usize)> {
@@ -1145,7 +1353,8 @@ fn parse_cell_ref(r: &str) -> Option<(usize, usize)> {
     let mut split = 0usize;
     for (i, ch) in r.char_indices() {
         if ch.is_ascii_alphabetic() {
-            col = col * 26 + ((ch.to_ascii_uppercase() as u8 - b'A') as usize + 1);
+            let digit = (ch.to_ascii_uppercase() as u8 - b'A') as usize + 1;
+            col = col.checked_mul(26)?.checked_add(digit)?;
             split = i + 1;
         } else {
             break;
@@ -1216,7 +1425,9 @@ fn unescape_xml(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1234,16 +1445,22 @@ struct CfbDirEntry {
     size: u64,
 }
 
-fn parse_cfb_excel_bytes(data: &[u8]) -> Option<(String, Option<String>, Vec<Vec<String>>)> {
-    let streams = parse_cfb_streams(data)?;
+fn parse_cfb_excel_sheets(data: &[u8]) -> Vec<(String, Option<String>, Vec<Vec<String>>, bool)> {
+    let Some(streams) = parse_cfb_streams(data) else {
+        return Vec::new();
+    };
     // Prefer embedded OOXML `Package` stream when present
     if let Some((_, pkg)) = streams
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("package"))
     {
         if pkg.starts_with(&ZIP_LOCAL_SIG) {
-            if let Some((sheet, grid)) = parse_xlsx_bytes(pkg) {
-                return Some(("xlsx".to_string(), sheet, grid));
+            let sheets = parse_xlsx_sheets(pkg);
+            if !sheets.is_empty() {
+                return sheets
+                    .into_iter()
+                    .map(|(sheet, grid, trunc)| ("xlsx".to_string(), sheet, grid, trunc))
+                    .collect();
             }
         }
     }
@@ -1252,12 +1469,12 @@ fn parse_cfb_excel_bytes(data: &[u8]) -> Option<(String, Option<String>, Vec<Vec
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("workbook") || n.eq_ignore_ascii_case("book"))
     {
-        let grid = parse_biff8_workbook(wb);
-        if !grid.is_empty() {
-            return Some(("biff8".to_string(), None, grid));
-        }
+        return parse_biff8_worksheets(wb)
+            .into_iter()
+            .map(|(sheet, grid, trunc)| ("biff8".to_string(), sheet, grid, trunc))
+            .collect();
     }
-    None
+    Vec::new()
 }
 
 fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
@@ -1316,7 +1533,9 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     for sec in fat_sectors.into_iter().take(num_fat) {
         let buf = read_sector(sec)?;
         for chunk in buf.chunks_exact(4) {
-            fat.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            if let Ok(arr) = chunk.try_into() {
+                fat.push(u32::from_le_bytes(arr));
+            }
         }
     }
     if fat.is_empty() {
@@ -1357,11 +1576,19 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let name = String::from_utf16_lossy(&u16s);
-        let start_sector = u32::from_le_bytes(raw[116..120].try_into().unwrap());
+        let Some(start_sector) = raw.get(116..120).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+            continue;
+        };
         let size = if major <= 3 {
-            u32::from_le_bytes(raw[120..124].try_into().unwrap()) as u64
+            let Some(sz) = raw.get(120..124).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
+                continue;
+            };
+            sz as u64
         } else {
-            u64::from_le_bytes(raw[120..128].try_into().unwrap())
+            let Some(sz) = raw.get(120..128).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) else {
+                continue;
+            };
+            sz
         };
         entries.push(CfbDirEntry {
             name,
@@ -1379,9 +1606,11 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 
     let mut mini_fat = Vec::new();
     if num_minifat > 0 && first_minifat < CFB_DIFAT_SECTOR {
-        let mf_bytes = read_fat_chain(first_minifat, Some(num_minifat * sector_size));
+        let mf_bytes = read_fat_chain(first_minifat, Some(num_minifat.saturating_mul(sector_size)));
         for chunk in mf_bytes.chunks_exact(4) {
-            mini_fat.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+            if let Ok(arr) = chunk.try_into() {
+                mini_fat.push(u32::from_le_bytes(arr));
+            }
         }
     }
 
@@ -1395,8 +1624,13 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
             let mut cur = e.start_sector;
             let mut steps = 0usize;
             while cur < CFB_DIFAT_SECTOR && steps <= mini_fat.len() && out.len() < e.size as usize {
-                let off = (cur as usize) * mini_sector_size;
-                let Some(slice) = mini_stream.get(off..off + mini_sector_size) else {
+                let Some(off) = (cur as usize).checked_mul(mini_sector_size) else {
+                    break;
+                };
+                let Some(end) = off.checked_add(mini_sector_size) else {
+                    break;
+                };
+                let Some(slice) = mini_stream.get(off..end) else {
                     break;
                 };
                 out.extend_from_slice(slice);
@@ -1414,7 +1648,17 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 /// Minimal BIFF8 (`Workbook` / `Book`) parser supporting `SST`, `LABELSST`, `NUMBER`, `RK`, `MULRK`, `LABEL`.
+#[allow(dead_code)]
 fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
+    parse_biff8_worksheets(data)
+        .into_iter()
+        .next()
+        .map(|(_, g, _)| g)
+        .unwrap_or_default()
+}
+
+/// Extract ALL non-empty worksheets from a BIFF8 (`Workbook` / `Book`) stream.
+fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>, bool)> {
     // Collect logical records (merging immediately following CONTINUE 0x003C chunks)
     let mut records: Vec<(u16, Vec<&[u8]>)> = Vec::new();
     let mut off = 0usize;
@@ -1437,25 +1681,47 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
     }
 
     let mut sst: Vec<String> = Vec::new();
+    let mut sheet_names: Vec<String> = Vec::new();
+    let mut sheets_out: Vec<(Option<String>, Vec<Vec<String>>, bool)> = Vec::new();
     let mut cells: Vec<(usize, usize, String)> = Vec::new();
-    let mut max_row = 0usize;
-    let mut max_col = 0usize;
     let mut in_worksheet = false;
-    let mut got_first_worksheet = false;
+    let mut ws_index = 0usize;
     let mut last_formula_rc: Option<(usize, usize)> = None;
+
+    let flush_sheet = |cells: &mut Vec<(usize, usize, String)>,
+                       ws_idx: usize,
+                       sheet_names: &[String],
+                       sheets_out: &mut Vec<(Option<String>, Vec<Vec<String>>, bool)>| {
+        if cells.is_empty() {
+            return;
+        }
+        let taken = std::mem::take(cells);
+        let (grid, trunc) = build_bounded_grid(taken);
+        if !grid.is_empty() {
+            let name = sheet_names.get(ws_idx).cloned();
+            sheets_out.push((name, grid, trunc));
+        }
+    };
 
     for (op, chunks) in records {
         let p = chunks[0];
         match op {
+            0x0085 if p.len() >= 8 => {
+                // BOUNDSHEET: sheet name (cch at byte 6, flags at byte 7)
+                let cch = p[6] as usize;
+                let flags = p[7];
+                let name = decode_biff8_inline_str(&p[8..], cch, (flags & 1) != 0);
+                sheet_names.push(name.trim().to_string());
+            }
             0x0809 if p.len() >= 4 => {
                 // BOF: substream type 0x0010 = worksheet
                 let dt = u16::from_le_bytes([p[2], p[3]]);
                 if dt == 0x0010 {
-                    if got_first_worksheet && !cells.is_empty() {
-                        break;
+                    if in_worksheet {
+                        flush_sheet(&mut cells, ws_index, &sheet_names, &mut sheets_out);
+                        ws_index += 1;
                     }
                     in_worksheet = true;
-                    got_first_worksheet = true;
                 } else {
                     in_worksheet = false;
                 }
@@ -1463,8 +1729,9 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
             }
             0x000A => {
                 // EOF
-                if in_worksheet && !cells.is_empty() {
-                    break;
+                if in_worksheet {
+                    flush_sheet(&mut cells, ws_index, &sheet_names, &mut sheets_out);
+                    ws_index += 1;
                 }
                 in_worksheet = false;
                 last_formula_rc = None;
@@ -1481,8 +1748,6 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                 if let Some(s) = sst.get(idx) {
                     let t = s.trim().to_string();
                     if !t.is_empty() {
-                        max_row = max_row.max(r);
-                        max_col = max_col.max(c);
                         cells.push((r, c, t));
                     }
                 }
@@ -1492,11 +1757,11 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                 // NUMBER
                 let r = u16::from_le_bytes([p[0], p[1]]) as usize;
                 let c = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let val = f64::from_le_bytes(p[6..14].try_into().unwrap());
-                if val.is_finite() {
-                    max_row = max_row.max(r);
-                    max_col = max_col.max(c);
-                    cells.push((r, c, format_excel_num(val)));
+                if let Some(arr) = p.get(6..14).and_then(|s| s.try_into().ok()) {
+                    let val = f64::from_le_bytes(arr);
+                    if val.is_finite() {
+                        cells.push((r, c, format_excel_num(val)));
+                    }
                 }
                 last_formula_rc = None;
             }
@@ -1507,8 +1772,6 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                 let rk = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
                 let val = decode_biff8_rk(rk);
                 if val.is_finite() {
-                    max_row = max_row.max(r);
-                    max_col = max_col.max(c);
                     cells.push((r, c, format_excel_num(val)));
                 }
                 last_formula_rc = None;
@@ -1520,12 +1783,13 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                 let n_rks = (p.len() - 6) / 6;
                 for k in 0..n_rks {
                     let base = 4 + k * 6;
-                    let rk = u32::from_le_bytes(p[base + 2..base + 6].try_into().unwrap());
+                    let Some(rk_bytes) = p.get(base + 2..base + 6).and_then(|s| s.try_into().ok()) else {
+                        break;
+                    };
+                    let rk = u32::from_le_bytes(rk_bytes);
                     let val = decode_biff8_rk(rk);
                     if val.is_finite() {
                         let c = c_first + k;
-                        max_row = max_row.max(r);
-                        max_col = max_col.max(c);
                         cells.push((r, c, format_excel_num(val)));
                     }
                 }
@@ -1540,8 +1804,6 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                 let s = decode_biff8_inline_str(&p[9..], cch, (flags & 1) != 0);
                 let t = s.trim().to_string();
                 if !t.is_empty() {
-                    max_row = max_row.max(r);
-                    max_col = max_col.max(c);
                     cells.push((r, c, t));
                 }
                 last_formula_rc = None;
@@ -1552,11 +1814,11 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                 let c = u16::from_le_bytes([p[2], p[3]]) as usize;
                 let res = &p[6..14];
                 if res[6] != 0xFF || res[7] != 0xFF {
-                    let val = f64::from_le_bytes(res.try_into().unwrap());
-                    if val.is_finite() {
-                        max_row = max_row.max(r);
-                        max_col = max_col.max(c);
-                        cells.push((r, c, format_excel_num(val)));
+                    if let Ok(arr) = res.try_into() {
+                        let val = f64::from_le_bytes(arr);
+                        if val.is_finite() {
+                            cells.push((r, c, format_excel_num(val)));
+                        }
                     }
                     last_formula_rc = None;
                 } else if res[0] == 0 {
@@ -1571,8 +1833,6 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
                     let s = decode_biff8_inline_str(&p[3..], cch, (flags & 1) != 0);
                     let t = s.trim().to_string();
                     if !t.is_empty() {
-                        max_row = max_row.max(r);
-                        max_col = max_col.max(c);
                         cells.push((r, c, t));
                     }
                 }
@@ -1583,17 +1843,10 @@ fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
         }
     }
 
-    if cells.is_empty() {
-        return Vec::new();
+    if in_worksheet {
+        flush_sheet(&mut cells, ws_index, &sheet_names, &mut sheets_out);
     }
-    let mut grid = vec![vec![String::new(); max_col + 1]; max_row + 1];
-    for (r, c, v) in cells {
-        grid[r][c] = v;
-    }
-    while grid.last().is_some_and(|r| r.iter().all(|c| c.is_empty())) {
-        grid.pop();
-    }
-    grid
+    sheets_out
 }
 
 struct ChunkCursor<'a> {
@@ -1703,7 +1956,7 @@ impl<'a> ChunkCursor<'a> {
                 left -= take;
             }
         }
-        self.skip(c_run * 4 + cb_ext);
+        self.skip(c_run.saturating_mul(4).saturating_add(cb_ext));
         Some(out)
     }
 }
@@ -1793,6 +2046,7 @@ mod tests {
             layer: "0".to_string(),
             aci: 7,
             height: 3.0,
+            handle: None,
         }
     }
 
@@ -1820,6 +2074,8 @@ mod tests {
                 colspan: 1,
                 text: String::new(),
             }],
+            handle: None,
+            space: None,
         }
     }
 
@@ -2101,5 +2357,126 @@ mod tests {
         assert_eq!(grid[0], vec!["Item", "Cost"]);
         assert_eq!(grid[1], vec!["Beam", "12.34"]);
         assert_eq!(grid[2], vec!["10", "20"]);
+    }
+
+    #[test]
+    fn test_xlsx_oom_guard_and_multisheet_and_block_ole() {
+        // Sheet 1 has normal cells plus an XFD1048576 outlier cell (must NOT OOM!)
+        let sheet1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Part</t></is></c><c r="B1" t="inlineStr"><is><t>Mass</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Plate</t></is></c><c r="B2"><v>42</v></c></row>
+    <row r="1048576"><c r="XFD1048576"><v>999</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let sheet2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Sheet2Col</t></is></c></row>
+    <row r="2"><c r="A2"><v>77</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let xlsx = build_zip(&[
+            ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes()),
+            ("xl/worksheets/sheet2.xml", sheet2_xml.as_bytes()),
+        ]);
+
+        let mut doc = CadDocument::new();
+        let mut blk = acadrust::tables::BlockRecord::new("OLE_BLK");
+        let blk_h = doc.allocate_handle();
+        blk.handle = blk_h;
+        blk.block_entity_handle = doc.allocate_handle();
+        blk.block_end_handle = doc.allocate_handle();
+        doc.block_records.add(blk).unwrap();
+
+        let mut ole = Ole2Frame::new();
+        ole.source_application = "Excel.Sheet.12".to_string();
+        ole.upper_left_corner = Vector3::new(0.0, 20.0, 0.0);
+        ole.lower_right_corner = Vector3::new(40.0, 0.0, 0.0);
+        ole.common.owner_handle = blk_h;
+        ole.storage.leading_records = vec![BinaryRecord {
+            sequence: 0,
+            data: xlsx,
+        }];
+        doc.add_entity(EntityType::Ole2Frame(Box::new(ole))).unwrap();
+
+        let ins = acadrust::entities::Insert::new("OLE_BLK", Vector3::new(100.0, 50.0, 0.0));
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let items = extract_ole_tables_for_layout_rs(&doc, "auto", &build_layer_states(&doc));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].sheet_name.as_deref(), Some("sheet1"));
+        assert!(items[0].truncated);
+        assert_eq!(items[0].grid, vec![vec!["Part", "Mass"], vec!["Plate", "42"]]);
+        assert_eq!(items[0].bbox, [100.0, 50.0, 140.0, 70.0]);
+        assert_eq!(items[1].sheet_name.as_deref(), Some("sheet2"));
+        assert!(!items[1].truncated);
+        assert_eq!(items[1].grid, vec![vec!["Sheet2Col"], vec!["77"]]);
+    }
+
+    #[test]
+    fn test_stitch_tables_with_spanning_title_row() {
+        let left = make_grid_table(
+            [0.0, 0.0, 100.0, 200.0],
+            vec![
+                vec!["Material Schedule", "", ""],
+                vec!["Item", "Material", "Qty"],
+                vec!["1", "Steel", "10"],
+            ],
+            None,
+        );
+        let right = make_grid_table(
+            [120.0, 0.0, 220.0, 200.0],
+            vec![
+                vec!["Material Schedule", "", ""],
+                vec!["Item", "Material", "Qty"],
+                vec!["2", "Bolt", "40"],
+            ],
+            None,
+        );
+        let stitched = stitch_split_tables_rs(&[left, right], &[]);
+        assert_eq!(stitched.len(), 1);
+        assert_eq!(stitched[0].table_title.as_deref(), Some("Material Schedule"));
+        assert_eq!(stitched[0].row_count, 4);
+        assert_eq!(stitched[0].grid[2], vec!["1", "Steel", "10"]);
+        assert_eq!(stitched[0].grid[3], vec!["2", "Bolt", "40"]);
+    }
+
+    #[test]
+    fn test_parse_cell_ref_overflow_returns_none() {
+        assert_eq!(parse_cell_ref("A1"), Some((0, 0)));
+        assert_eq!(parse_cell_ref("XFD1048576"), Some((1_048_575, 16_383)));
+        assert_eq!(parse_cell_ref("ZZZZZZZZZZZZZZZZZZZZ1"), None);
+        assert_eq!(parse_cell_ref("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"), None);
+        assert_eq!(parse_cell_ref("A99999999999999999999999999999"), None);
+        assert_eq!(parse_cell_ref("123"), None);
+        assert_eq!(parse_cell_ref("A"), None);
+    }
+
+    #[test]
+    fn test_read_zip_malformed_bounds_no_panic() {
+        // Empty / truncated header
+        assert!(read_zip_via_local_headers(b"").is_empty());
+        assert!(read_zip_via_local_headers(b"PK\x03\x04short").is_empty());
+
+        // Local header claiming huge fname_len / extra_len / comp_size past buffer end
+        let mut bad_local = Vec::new();
+        bad_local.extend_from_slice(&ZIP_LOCAL_SIG);
+        bad_local.resize(30, 0);
+        // comp_size = 0xFFFF_FFFF (bytes 18..22)
+        bad_local[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        // fname_len = 0xFFFF (bytes 26..28), extra_len = 0xFFFF (bytes 28..30)
+        bad_local[26..28].copy_from_slice(&u16::MAX.to_le_bytes());
+        bad_local[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(read_zip_via_local_headers(&bad_local).is_empty());
+        assert!(read_zip_entries(&bad_local).is_empty());
+
+        // Also test fname_len exceeding remaining buffer when comp_size=0
+        let mut bad_fname = Vec::new();
+        bad_fname.extend_from_slice(&ZIP_LOCAL_SIG);
+        bad_fname.resize(30, 0);
+        bad_fname[26..28].copy_from_slice(&500u16.to_le_bytes());
+        assert!(read_zip_via_local_headers(&bad_fname).is_empty());
     }
 }

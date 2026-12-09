@@ -136,19 +136,27 @@ def test_parse_ctb_compressed_plaintext_and_invalid(tmp_path: Path):
 def test_world_norm_roundtrip_and_clamping():
     view_bbox = {"xmin": 100.0, "ymin": 200.0, "xmax": 500.0, "ymax": 400.0}
 
-    # Top-left origin: y_norm=0 <-> ymax, y_norm=1000 <-> ymin
+    # Canonical [0..1] top-left origin: y_norm=0 <-> ymax, y_norm=1 <-> ymin
     assert world_to_norm((100.0, 400.0), view_bbox) == pytest.approx((0.0, 0.0))
-    assert world_to_norm((500.0, 200.0), view_bbox) == pytest.approx((1000.0, 1000.0))
+    assert world_to_norm((500.0, 200.0), view_bbox) == pytest.approx((1.0, 1.0))
     assert norm_to_world((0.0, 0.0), view_bbox) == pytest.approx((100.0, 400.0))
+    assert norm_to_world((1.0, 1.0), view_bbox) == pytest.approx((500.0, 200.0))
+
+    # Legacy 0..1000 compatibility via scale=1000.0 and auto-normalizing norm_to_world
+    assert world_to_norm((500.0, 200.0), view_bbox, scale=1000.0) == pytest.approx((1000.0, 1000.0))
     assert norm_to_world((1000.0, 1000.0), view_bbox) == pytest.approx((500.0, 200.0))
 
     # Box round-trip (top-left quadrant in norm -> top-left quadrant in CAD)
     world_box = (140.0, 260.0, 320.0, 380.0)
     norm_box = world_to_norm(world_box, view_bbox)
-    assert norm_box == pytest.approx((100.0, 100.0, 550.0, 700.0))
+    assert norm_box == pytest.approx((0.1, 0.1, 0.55, 0.7))
     assert norm_to_world(norm_box, view_bbox) == pytest.approx(world_box)
+    norm_box_1000 = world_to_norm(world_box, view_bbox, scale=1000.0)
+    assert norm_box_1000 == pytest.approx((100.0, 100.0, 550.0, 700.0))
+    assert norm_to_world(norm_box_1000, view_bbox) == pytest.approx(world_box)
 
-    # Out-of-range clamping to [0, 1000]
+    # Out-of-range clamping for both [0..1] (negative lower bound) and legacy 0..1000 inputs
+    assert norm_to_world((-0.2, -0.1, 1.0, 1.0), view_bbox) == pytest.approx((100.0, 200.0, 500.0, 400.0))
     assert norm_to_world((-50.0, -20.0, 1200.0, 1500.0), view_bbox) == pytest.approx(
         (100.0, 200.0, 500.0, 400.0)
     )

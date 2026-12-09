@@ -6,7 +6,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "4.0.0"
+__version__ = "8.0.0"
 __all__ = [
     "__version__",
     "inspect_cad",
@@ -14,9 +14,15 @@ __all__ = [
     "crop_cad",
     "export_frames",
     "export_pdf",
+    "export_svg",
     "audit_drawing",
     "stats_drawing",
     "diff_drawings",
+    "query_entities",
+    "list_block_instances",
+    "extract_loops",
+    "compute_health",
+    "annotate_drawing",
     "ensure_dxf",
     "decode_cad_text",
     "doctor",
@@ -33,8 +39,10 @@ __all__ = [
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SpatialIndexCache": (".cache_store", "SpatialIndexCache"),
+    "annotate_drawing": (".core", "annotate_drawing"),
     "audit_drawing": (".core", "audit_drawing"),
     "clear_doc_cache": (".core", "clear_doc_cache"),
+    "compute_health": (".core", "compute_health"),
     "configure_logging": (".telemetry", "configure_logging"),
     "crop_cad": (".core", "crop_cad"),
     "decode_cad_text": (".core", "decode_cad_text"),
@@ -43,8 +51,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ensure_dxf": (".core", "ensure_dxf"),
     "export_frames": (".core", "export_frames"),
     "export_pdf": (".core", "export_pdf"),
+    "export_svg": (".core", "export_svg"),
+    "extract_loops": (".core", "extract_loops"),
     "get_trace_events": (".telemetry", "get_trace_events"),
     "inspect_cad": (".core", "inspect_cad"),
+    "list_block_instances": (".core", "list_block_instances"),
+    "query_entities": (".core", "query_entities"),
     "rust_core_available": (".rust_bridge", "rust_core_available"),
     "rust_core_version": (".rust_bridge", "rust_core_version"),
     "search_cad": (".core", "search_cad"),

@@ -10,10 +10,10 @@
 //! - [`search_catalog_rs`]: Instant offline cross-drawing search over `catalog_search.jsonl`.
 
 use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
-use crate::render::{load_cached_doc, render_file_ex};
+use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
-    extract_title_block_rs, inspect_impl, load_cad_doc, maybe_trim_heap, ocs_xy,
+    extract_title_block_rs, inspect_impl, load_cad_doc_cached, maybe_trim_heap, ocs_xy,
     resolve_active_layout, rot_xy, BBoxDict, InspectOutput, LayerState, TextItem, TitleBlockInfo,
 };
 use acadrust::{CadDocument, EntityType};
@@ -56,6 +56,10 @@ pub struct FramesOutput {
     pub active_layout: String,
     pub ucs_deg: f64,
     pub frame_count: usize,
+    #[serde(default)]
+    pub total_frames_detected: usize,
+    #[serde(default)]
+    pub frames_truncated: bool,
     pub frames: Vec<FrameInfo>,
 }
 
@@ -82,7 +86,29 @@ pub struct SplitFramesOutcome {
     pub active_layout: String,
     pub ucs_deg: f64,
     pub frame_count: usize,
+    #[serde(default)]
+    pub total_frames_detected: usize,
+    #[serde(default)]
+    pub frames_truncated: bool,
     pub frames_json_path: String,
+    pub combined_pdf_path: Option<String>,
+    pub items: Vec<SplitFrameExportItem>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct UnifiedFramesOutcome {
+    pub ok: bool,
+    pub file: String,
+    pub active_layout: String,
+    pub ucs_deg: f64,
+    pub frame_count: usize,
+    #[serde(default)]
+    pub total_frames_detected: usize,
+    #[serde(default)]
+    pub frames_truncated: bool,
+    pub frames: Vec<FrameInfo>,
+    pub out_dir: Option<String>,
+    pub frames_json_path: Option<String>,
     pub combined_pdf_path: Option<String>,
     pub items: Vec<SplitFrameExportItem>,
 }
@@ -305,7 +331,14 @@ fn block_looks_like_border(
         return false;
     }
     let bname_l = bname.to_ascii_lowercase();
-    if bname_l.contains("tk")
+    let is_tk = bname_l == "tk"
+        || bname_l.starts_with("tk_")
+        || bname_l.starts_with("tk-")
+        || bname_l.ends_with("_tk")
+        || bname_l.ends_with("-tk")
+        || bname_l.contains("_tk_")
+        || bname_l.contains("-tk-");
+    if is_tk
         || bname_l.contains("frame")
         || bname_l.contains("border")
         || bname_l.contains("title")
@@ -405,9 +438,14 @@ fn block_looks_like_border(
 
 /// Deduplicate concentric double-border frames (inner/outer ratio > 0.72 -> keep outer)
 /// and skip small inner sub-rectangles completely nested inside a larger frame.
-fn deduplicate_nested_frames(mut cands: Vec<FrameCandidate>) -> Vec<FrameCandidate> {
+fn deduplicate_nested_frames_with_stats(
+    mut cands: Vec<FrameCandidate>,
+) -> (Vec<FrameCandidate>, usize, bool) {
+    const MAX_KEPT_FRAMES: usize = 256;
     cands.sort_by(|a, b| bbox_area(b.bbox).total_cmp(&bbox_area(a.bbox)));
     let mut kept: Vec<FrameCandidate> = Vec::new();
+    let mut total_detected = 0usize;
+    let mut truncated = false;
     for cand in cands {
         let ca = bbox_area(cand.bbox).max(1e-12);
         let dominated = kept.iter().any(|outer| {
@@ -429,13 +467,20 @@ fn deduplicate_nested_frames(mut cands: Vec<FrameCandidate>) -> Vec<FrameCandida
             inside_outer && contain_ratio > 0.88 && area_ratio < 0.72
         });
         if !dominated {
-            kept.push(cand);
-            if kept.len() >= 128 {
-                break;
+            total_detected += 1;
+            if kept.len() < MAX_KEPT_FRAMES {
+                kept.push(cand);
+            } else {
+                truncated = true;
             }
         }
     }
-    kept
+    (kept, total_detected, truncated)
+}
+
+#[cfg(test)]
+fn deduplicate_nested_frames(cands: Vec<FrameCandidate>) -> Vec<FrameCandidate> {
+    deduplicate_nested_frames_with_stats(cands).0
 }
 
 /// Sort frames in reading order: top-to-bottom rows, left-to-right within each row.
@@ -490,12 +535,8 @@ fn infer_frame_title(texts: &[TextItem], bb: (f64, f64, f64, f64)) -> Option<Str
             continue;
         }
         let in_br = t.cx >= bb.0 + w * 0.55 && t.cy <= bb.1 + h * 0.30;
-        let has_cjk = s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
-        let is_title_suffix = s.ends_with('图') && !s.contains("图号") && !s.contains("制图");
         let score = t.height.abs()
             + if in_br { 45.0 } else { 0.0 }
-            + if has_cjk { 25.0 } else { 0.0 }
-            + if is_title_suffix { 35.0 } else { 0.0 }
             + (cc.min(24) as f64);
         if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
             best = Some((score, s.to_string()));
@@ -778,7 +819,8 @@ fn detect_frames_from_loaded(
         })
         .collect();
 
-    let deduped = deduplicate_nested_frames(geom_filtered);
+    let (deduped, total_frames_detected_raw, frames_truncated) =
+        deduplicate_nested_frames_with_stats(geom_filtered);
 
     // Build R*-tree over inspect.texts for O(log N) per-frame text lookup
     let text_rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = inspect
@@ -901,12 +943,19 @@ fn detect_frames_from_loaded(
         }
     }
 
+    let total_frames_detected = if frames_truncated {
+        total_frames_detected_raw
+    } else {
+        frames.len()
+    };
     Ok(FramesOutput {
         ok: true,
         file: path_str.to_string(),
         active_layout: inspect.active_layout.clone(),
         ucs_deg: inspect.ucs_deg,
         frame_count: frames.len(),
+        total_frames_detected,
+        frames_truncated,
         frames,
     })
 }
@@ -970,6 +1019,37 @@ pub fn split_frames_export_rs(
     font_path: Option<&str>,
     grid: bool,
 ) -> Result<SplitFramesOutcome, String> {
+    split_frames_export_with_shx_rs(
+        path_str,
+        out_dir,
+        layout_arg,
+        auto_rotate,
+        theme,
+        max_px,
+        max_kb,
+        export_pdf,
+        ctb_path,
+        font_path,
+        grid,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_frames_export_with_shx_rs(
+    path_str: &str,
+    out_dir: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    export_pdf: bool,
+    ctb_path: Option<&str>,
+    font_path: Option<&str>,
+    grid: bool,
+    shx_dir: Option<&str>,
+) -> Result<SplitFramesOutcome, String> {
     let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
@@ -997,7 +1077,7 @@ pub fn split_frames_export_rs(
         let jpg_target_str = jpg_target.to_string_lossy().into_owned();
         let mut errs: Vec<String> = Vec::new();
 
-        let jpg_path = match render_file_ex(
+        let jpg_path = match render_file_with_options(
             path_str,
             &jpg_target_str,
             layout_arg,
@@ -1009,6 +1089,8 @@ pub fn split_frames_export_rs(
             font_path,
             ctb_path,
             grid,
+            &[],
+            shx_dir,
         ) {
             Ok(_) => Some(jpg_target_str),
             Err(e) => {
@@ -1099,6 +1181,8 @@ pub fn split_frames_export_rs(
         active_layout: detected.active_layout,
         ucs_deg: detected.ucs_deg,
         frame_count: items.len(),
+        total_frames_detected: detected.total_frames_detected,
+        frames_truncated: detected.frames_truncated,
         frames_json_path: frames_json_str.clone(),
         combined_pdf_path,
         items,
@@ -1110,6 +1194,137 @@ pub fn split_frames_export_rs(
         .map_err(|e| format!("Failed writing frames.json: {e}"))?;
 
     Ok(outcome)
+}
+
+/// Unified sheet-frame detection + optional JPEG/PDF export backed by `detect_frames_rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_frames_unified_rs(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    export_dir: Option<&str>,
+    export_pdf_path: Option<&str>,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    ctb_path: Option<&str>,
+    font_path: Option<&str>,
+    grid: bool,
+) -> Result<UnifiedFramesOutcome, String> {
+    if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
+        let split = split_frames_export_rs(
+            path_str,
+            dir,
+            layout_arg,
+            auto_rotate,
+            theme,
+            max_px,
+            max_kb,
+            export_pdf_path.is_some(),
+            ctb_path,
+            font_path,
+            grid,
+        )?;
+        let mut combined_pdf_path = split.combined_pdf_path.clone();
+        if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
+            let pdf_args: Vec<(String, (f64, f64, f64, f64))> = split
+                .items
+                .iter()
+                .map(|it| {
+                    let label = it
+                        .drawing_title
+                        .clone()
+                        .or_else(|| it.drawing_no.clone())
+                        .unwrap_or_else(|| format!("Frame_{}", it.index));
+                    let [x0, y0, x1, y1] = it.padded_bbox;
+                    (label, (x0, y0, x1, y1))
+                })
+                .collect();
+            if !pdf_args.is_empty()
+                && export_pdf_frames(
+                    path_str,
+                    custom_pdf,
+                    layout_arg,
+                    auto_rotate,
+                    theme,
+                    &pdf_args,
+                    font_path,
+                    ctb_path,
+                )
+                .is_ok()
+            {
+                combined_pdf_path = Some(custom_pdf.to_string());
+            }
+        }
+        let frames: Vec<FrameInfo> = split.items.iter().map(|it| it.frame.clone()).collect();
+        return Ok(UnifiedFramesOutcome {
+            ok: split.ok,
+            file: split.file,
+            active_layout: split.active_layout,
+            ucs_deg: split.ucs_deg,
+            frame_count: split.frame_count,
+            total_frames_detected: split.total_frames_detected,
+            frames_truncated: split.frames_truncated,
+            frames,
+            out_dir: Some(split.out_dir),
+            frames_json_path: Some(split.frames_json_path),
+            combined_pdf_path,
+            items: split.items,
+        });
+    }
+
+    let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
+    let combined_pdf_path = if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
+        let pdf_args: Vec<(String, (f64, f64, f64, f64))> = detected
+            .frames
+            .iter()
+            .map(|f| {
+                let [x0, y0, x1, y1] = f.bbox;
+                let px = (x1 - x0).abs() * 0.015;
+                let py = (y1 - y0).abs() * 0.015;
+                let label = f
+                    .drawing_title
+                    .clone()
+                    .or_else(|| f.drawing_no.clone())
+                    .unwrap_or_else(|| format!("Frame_{}", f.index));
+                (label, (x0 - px, y0 - py, x1 + px, y1 + py))
+            })
+            .collect();
+        if !pdf_args.is_empty()
+            && export_pdf_frames(
+                path_str,
+                custom_pdf,
+                layout_arg,
+                auto_rotate,
+                theme,
+                &pdf_args,
+                font_path,
+                ctb_path,
+            )
+            .is_ok()
+        {
+            Some(custom_pdf.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(UnifiedFramesOutcome {
+        ok: detected.ok,
+        file: detected.file,
+        active_layout: detected.active_layout,
+        ucs_deg: detected.ucs_deg,
+        frame_count: detected.frame_count,
+        total_frames_detected: detected.total_frames_detected,
+        frames_truncated: detected.frames_truncated,
+        frames: detected.frames,
+        out_dir: None,
+        frames_json_path: None,
+        combined_pdf_path,
+        items: Vec::new(),
+    })
 }
 
 // ===========================================================================
@@ -1202,63 +1417,68 @@ fn format_csv_row(fields: &[String]) -> String {
 fn render_catalog_csv(entries: &[CatalogEntry]) -> String {
     let mut out = String::from("\u{FEFF}");
     out.push_str(
-        "序号,文件名,相对路径,图号,图名,专业/项目,设计,校核,审查,核定,比例,日期,表格数,表标题汇总,设计说明条数,图元数,需ODA兜底,状态\r\n",
+        "index,filename,rel_path,drawing_no,drawing_title,project,designer,checker,reviewer,date,scale,entity_count,text_count,table_count,needs_fallback\r\n",
     );
     for e in entries {
         let tb = e.title_block.as_ref();
-        let get_field = |k: &str| -> String {
-            tb.and_then(|t| t.fields.get(k))
-                .cloned()
-                .unwrap_or_default()
+        let get_field_any = |keys: &[&str]| -> String {
+            let Some(t) = tb else {
+                return String::new();
+            };
+            for &k in keys {
+                if let Some(v) = t.fields.get(k) {
+                    if !v.trim().is_empty() {
+                        return v.clone();
+                    }
+                }
+                let kl = k.to_ascii_lowercase();
+                for (fk, fv) in &t.fields {
+                    if fk.to_ascii_lowercase() == kl && !fv.trim().is_empty() {
+                        return fv.clone();
+                    }
+                }
+            }
+            String::new()
         };
         let drawing_no = tb
             .and_then(|t| t.drawing_no.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field("图号"));
+            .unwrap_or_else(|| get_field_any(&["DWG NO", "DRAWING NO", "DOC NO", "图号"]));
         let drawing_title = tb
             .and_then(|t| t.drawing_title.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field("图名"));
-        let specialty = get_field("专业");
-        let project = tb.and_then(|t| t.project.clone()).unwrap_or_default();
-        let spec_proj = match (specialty.is_empty(), project.is_empty()) {
-            (false, false) => format!("{specialty} / {project}"),
-            (false, true) => specialty,
-            (true, false) => project,
-            (true, true) => String::new(),
-        };
-        let scale = tb
-            .and_then(|t| t.scale.clone())
+            .unwrap_or_else(|| get_field_any(&["DRAWING TITLE", "TITLE", "图名"]));
+        let project = tb
+            .and_then(|t| t.project.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field("比例"));
+            .unwrap_or_else(|| get_field_any(&["PROJECT", "项目", "工程", "专业"]));
+        let designer = get_field_any(&["DRAWN", "DESIGNED", "DESIGNER", "设计", "制图"]);
+        let checker = get_field_any(&["CHECKED", "CHECKER", "校核"]);
+        let reviewer = get_field_any(&["APPROVED", "REVIEWED", "REVIEWER", "审查", "审核", "核定"]);
         let date = tb
             .and_then(|t| t.date.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field("日期"));
-        let status = if e.ok {
-            "OK".to_string()
-        } else {
-            format!("ERR: {}", e.error.as_deref().unwrap_or("failed"))
-        };
+            .unwrap_or_else(|| get_field_any(&["DATE", "日期"]));
+        let scale = tb
+            .and_then(|t| t.scale.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| get_field_any(&["SCALE", "比例"]));
         let row = [
             e.index.to_string(),
             e.file_name.clone(),
             e.rel_path.clone(),
             drawing_no,
             drawing_title,
-            spec_proj,
-            get_field("设计"),
-            get_field("校核"),
-            get_field("审查"),
-            get_field("核定"),
-            scale,
+            project,
+            designer,
+            checker,
+            reviewer,
             date,
-            e.table_count.to_string(),
-            e.table_titles.join("; "),
-            e.design_note_count.to_string(),
+            scale,
             e.visible_entities.to_string(),
-            if e.needs_oda_fallback { "是" } else { "否" }.to_string(),
-            status,
+            e.text_count.to_string(),
+            e.table_count.to_string(),
+            if e.needs_oda_fallback { "true" } else { "false" }.to_string(),
         ];
         out.push_str(&format_csv_row(&row));
         out.push_str("\r\n");
@@ -1453,8 +1673,8 @@ fn process_single_catalog_file(
 
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(InspectOutput, usize), String> {
         let inspect = inspect_impl(&file_str, layout_arg, auto_rotate)?;
-        let frame_count = match load_cad_doc(path) {
-            Ok((doc, _)) => detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate)
+        let frame_count = match load_cad_doc_cached(&file_str) {
+            Ok(cached) => detect_frames_from_loaded(&file_str, &cached.doc, &inspect, layout_arg, auto_rotate)
                 .map(|f| f.frame_count)
                 .unwrap_or(if inspect.bbox.is_some() { 1 } else { 0 }),
             Err(_) => if inspect.bbox.is_some() { 1 } else { 0 },
@@ -1977,6 +2197,7 @@ mod tests {
                 date: Some("2026.10".to_string()),
                 fields,
                 raw_rows: vec![],
+                title_block_raw_cells: vec![],
             }),
             table_titles: table_titles.into_iter().map(String::from).collect(),
             design_notes_preview: vec!["1. 混凝土强度等级C30".to_string()],
@@ -2036,9 +2257,21 @@ mod tests {
         assert!(csv.starts_with('\u{FEFF}'), "CSV must begin with UTF-8 BOM");
         let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
         assert_eq!(lines.len(), 2, "Newlines inside fields must be flattened");
-        assert!(lines[0].starts_with("序号,文件名,相对路径,图号,图名,专业/项目"));
+        assert!(lines[0].starts_with("index,filename,rel_path,drawing_no,drawing_title,project"));
         assert!(lines[1].contains("\"厂房 \"\"主厂房\"\", 剖面图 第1页\""));
-        assert!(lines[1].contains("\"工程量表; 材料,汇总表\""));
+        assert!(lines[1].ends_with(",420,30,2,false\r") || lines[1].ends_with(",420,30,2,false"));
+    }
+
+    #[test]
+    fn test_border_block_tk_boundary_and_title_scoring() {
+        let doc = CadDocument::new();
+        let ls = HashMap::new();
+        assert!(!block_looks_like_border(&doc, "tank_300", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        assert!(!block_looks_like_border(&doc, "stack_unit", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        assert!(!block_looks_like_border(&doc, "sketch_box", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        assert!(block_looks_like_border(&doc, "TK", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        assert!(block_looks_like_border(&doc, "tk_A1", (0.0, 0.0, 100.0, 100.0), &ls, 0));
+        assert!(block_looks_like_border(&doc, "std_tk", (0.0, 0.0, 100.0, 100.0), &ls, 0));
     }
 
     #[test]

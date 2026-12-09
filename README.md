@@ -25,6 +25,14 @@ Whether you are building an **AI Agent / MCP tool** that needs to inspect engine
 
 ## ✨ Key Capabilities
 
+- **v8.0.0 Clean Scene-IR Architecture — General-Purpose, Deterministic, Zero-Domain-Coupling Eyes + Caliper + Calculator for CAD**:
+  - True `OCS` (`normal.z = -1`), `bulge` arc stroking, `XCLIP` spatial clipping, `MINSERT` grid expansion, and `0`-layer inheritance fidelity across every extraction and rendering pipeline.
+  - Hybrid **ModelSpace + PaperSpace** extraction with zero silent truncation (`total`, `returned`, and `truncated` guarantees across all query/audit/diff endpoints).
+  - **3 New Universal AI Primitives**:
+    - `query`: R*-tree spatial & layer/type/block entity queries with optional stroked points (`maiyulao-cad query`).
+    - `stats --instances`: Expanded block & `MINSERT` instance coordinates with `ATTRIB` metadata (`maiyulao-cad stats --instances`).
+    - `loops`: Closed polygon loop extraction with `i_overlay` exact net union areas, `$INSUNITS`-derived `area_m2`, and `contained_texts` (`maiyulao-cad loops`).
+  - **15-Tool Pure-Rust MCP Parity**: Zero-Python `maiyulao-cad mcp` JSON-RPC 2.0 `stdio` server + lightweight `pip install maiyulao-cad` Python wrapper routed unconditionally through `_rust_core` (legacy `ezdxf`/`pymupdf`/`shapely` moved to optional `[legacy]`).
 - **14 MB Standalone Native Binary (`libc` + `libm` only)**: Replaces the ~487 MB legacy stack (`ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF` + `Shapely` + `NumPy`), running **5×–25× faster** with zero crash/timeout hangs on 20 MB+ topographic site plans.
 - **High-Fidelity Headless 2D Raster & Vector PDF Rendering**:
   - Native binary DWG/DXF decoding via `acadrust`, rasterization via `tiny-skia` + `fontdue`, and searchable vector PDF with automatic CJK font subsetting (`ToUnicode` CMap) via `krilla`.
@@ -80,10 +88,10 @@ maiyulao-cad inspect drawing.dwg --json
 ### 3. Python (`pip` — CLI + Python SDK + MCP + FastAPI)
 
 ```bash
-# Install directly from GitHub
+# Install directly from GitHub (lightweight pure-Rust PyO3 core, zero heavy legacy deps)
 pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
 
-# Or install from PyPI once published (with optional MCP / FastAPI server extras)
+# Or install from PyPI (optional [server] for MCP/FastAPI, [legacy] for optional ezdxf/PyMuPDF fallback)
 pip install maiyulao-cad
 pip install "maiyulao-cad[server]"
 ```
@@ -119,7 +127,7 @@ maiyulao-cad inspect drawing.dwg --preview preview.jpg --grid --json
 # 3. Search keywords / regex and get exact crop bounding boxes
 maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
 
-# 4. High-res crop (world bbox or 0..1000 normalized region, light/dark/bw themes, .ctb support)
+# 4. High-res crop (world bbox or [0..1] normalized region, light/dark/bw themes, .ctb support)
 maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
 maiyulao-cad crop drawing.dwg --norm 0.2,0.1,0.6,0.5 --grid -o detail.jpg
 
@@ -156,11 +164,16 @@ maiyulao-cad schema crop
 # See skills/maiyulao-cad/SKILL.md for the Agent-first CAD blueprint reading SOP.
 
 # 14. v7.1.0: Native stdio MCP, Claude Plugin, SVG, Grounded Labels, Health & DXF Review Annotator
-maiyulao-cad mcp                                                        # Pure-Rust JSON-RPC 2.0 stdio MCP (9 tools)
 maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # Grounded pixel/norm label boxes
 maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # Layer-grouped vector SVG
-maiyulao-cad health drawing.dwg --json                                  # 0-100 engineering hygiene score & grade
-maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,Check clearance" --include-audit --json
+maiyulao-cad health drawing.dwg --json                                  # 0-100 objective engineering hygiene score & grade
+maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,Check clearance" --include-audit --json  # UTF-8 PaperSpace-safe
+
+# 15. v8.0.0: Clean Scene-IR AI Primitives (`query`, `stats --instances`, `loops`) & 15-Tool Pure-Rust MCP
+maiyulao-cad mcp                                                        # Pure-Rust JSON-RPC 2.0 stdio MCP (15 tools)
+maiyulao-cad query drawing.dwg --bbox 0,0,1000,800 --layer WALL --json  # R*-tree spatial entity query (zero silent truncation)
+maiyulao-cad stats drawing.dwg --instances --block VALVE --json         # Expanded block/MINSERT instances + ATTRIBs
+maiyulao-cad loops drawing.dwg --min-area 1.0 --json                    # Closed loops, net union area_m2 & contained texts
 ```
 
 ### Claude Code Plugin (`.claude-plugin`) & Native Pure-Rust MCP
@@ -171,7 +184,7 @@ claude plugin marketplace add daugf2527/maiyulao-cad
 claude plugin install maiyulao-cad@maiyulao-cad
 ```
 
-Or register the zero-Python native `stdio` MCP server in any MCP client:
+Or register the zero-Python native `stdio` MCP server (15-tool complete parity) in any MCP client:
 ```json
 {
   "mcpServers": {
@@ -184,13 +197,17 @@ Or register the zero-Python native `stdio` MCP server in any MCP client:
 
 ```python
 from cadpeek import (
-    inspect_cad, search_cad, crop_cad, export_pdf,
+    inspect_cad, search_cad, crop_cad, export_pdf, export_svg,
+    query_entities, list_block_instances, extract_loops,
+    compute_health, annotate_drawing,
     audit_drawing, stats_drawing, diff_drawings,
 )
 
 info = inspect_cad("drawing.dwg")
-print(info["layouts"], len(info["texts"]), len(info["native_tables"]))
+print(info["geometry"]["layouts"], info["text_count"], len(info["tables"]))
 
+entities = query_entities("drawing.dwg", layers=["WALL"], limit=200)
+loops = extract_loops("drawing.dwg", min_area=1.0)
 export_pdf("drawing.dwg", "output.pdf", layout="all")
 audit = audit_drawing("drawing.dwg")
 ```

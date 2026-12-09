@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI entry point for cadpeek."""
+"""CLI entry point for cadpeek / maiyulao-cad."""
 
 from __future__ import annotations
 
@@ -75,9 +75,15 @@ def _fast_search_cached(
     dim_hits = [d for d in info.get("dimensions", []) if pat.search(d.get("shown", ""))]
     table_hits = [tb for tb in info.get("tables", []) if any(pat.search(r) for r in tb.get("rows", []))]
 
+    def _vert_cmd(v: dict[str, Any]) -> str:
+        bb = v.get("bbox")
+        yb = float(v.get("y_bot", bb[1] if isinstance(bb, (list, tuple)) and len(bb) == 4 else v.get("y", 0.0)))
+        yt = float(v.get("y_top", bb[3] if isinstance(bb, (list, tuple)) and len(bb) == 4 else v.get("y", 0.0)))
+        return mk_cmd(float(v["x"]) - eff_pad, yb - eff_pad, float(v["x"]) + eff_pad, yt + eff_pad)
+
     first_cmd: str | None = (
         text_hits[0]["crop_cmd"] if text_hits else
-        mk_cmd(vertical_hits[0]["x"] - eff_pad, vertical_hits[0]["y_bot"] - eff_pad, vertical_hits[0]["x"] + eff_pad, vertical_hits[0]["y_top"] + eff_pad) if vertical_hits else
+        _vert_cmd(vertical_hits[0]) if vertical_hits else
         mk_cmd(*(v + d for v, d in zip(table_hits[0]["bbox"], (-eff_pad, -eff_pad, eff_pad, eff_pad)))) if table_hits else None
     )
     return {
@@ -103,6 +109,20 @@ def _parse_box4(raw: str, flag_name: str) -> list[float]:
     if len(parts) != 4:
         raise SystemExit(f"{flag_name} requires 4 numbers: x0,y0,x1,y1")
     return parts
+
+
+def _frame_bounds(frame: dict[str, Any]) -> tuple[float, float, float, float, int, str]:
+    bb = frame.get("bbox")
+    if isinstance(bb, (list, tuple)) and len(bb) == 4:
+        x0, y0, x1, y1 = (float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3]))
+    else:
+        x0 = float(frame.get("xmin", 0.0))
+        y0 = float(frame.get("ymin", 0.0))
+        x1 = float(frame.get("xmax", 0.0))
+        y1 = float(frame.get("ymax", 0.0))
+    txt_cnt = int(frame.get("text_count", 0))
+    hint = str(frame.get("title_hint") or frame.get("title") or frame.get("drawing_title") or "")
+    return x0, y0, x1, y1, txt_cnt, hint
 
 
 def cmd_inspect(args):
@@ -140,70 +160,71 @@ def cmd_inspect(args):
     src = Path(payload["source"])
     geom = payload["geometry"]
     ucs_deg = payload["ucs_rotation_straightened_deg"]
-    preview_path = Path(payload["preview_jpg"]) if payload["preview_jpg"] else None
+    preview_path = Path(payload["preview_jpg"]) if payload.get("preview_jpg") else None
 
     print(f"=== CADPEEK v{__version__} INSPECT: {src.name} ===")
     print(f"Source  : {src}")
-    print(f"Layout  : {geom['active_layout']}  (all layouts: {[(l['name'], l['entities']) for l in geom['layouts']]})")
+    print(f"Layout  : {geom['active_layout']}  (all layouts: {[(l['name'], l['entities']) for l in geom.get('layouts', [])]})")
     if abs(ucs_deg) > 1.0:
         print(f"UCS Fix : Auto-straightened rotated sheet by {-ucs_deg:+.1f}° (original $UCSXDIR={ucs_deg:.1f}°)")
-    print(f"BBox    : {geom['bbox']}  (visible: {geom['visible_entities']}, hidden/off skipped: {geom['hidden_entities_skipped']})")
-    print(f"Entities: {geom['entity_counts']}")
+    print(f"BBox    : {geom.get('bbox')}  (visible: {geom.get('visible_entities', 0)}, hidden/off skipped: {geom.get('hidden_entities_skipped', 0)})")
+    print(f"Entities: {geom.get('entity_counts', geom.get('entity_types', {}))}")
     if preview_path and preview_path.exists():
-        print(f"Preview : {preview_path} ({preview_path.stat().st_size / 1024:.1f} KB, theme={args.theme}, engine={args.engine})")
+        print(f"Preview : {preview_path} ({preview_path.stat().st_size / 1024:.1f} KB, theme={args.theme}, engine={payload.get('engine', args.engine)})")
 
-    if payload["rich_other_layouts"]:
+    if payload.get("rich_other_layouts"):
         print("\n[!] Rich Other Layouts Detected (PaperSpace / Multi-Sheet):")
         for l in payload["rich_other_layouts"]:
             print(f"  Layout='{l['name']}' (entities={l['entities']}, annotations={l['annotations']}) -> cadpeek inspect \"{src}\" --layout \"{l['name']}\"")
 
-    if payload["warnings"]:
+    if payload.get("warnings"):
         print("\n[!] Embedded / Special Objects Notice:")
         for k, v in payload["warnings"].items():
             print(f"  {k}: {v}")
 
-    frames = payload["frames_detected"]
+    frames = payload.get("frames_detected") or []
     if len(frames) >= 2:
         print(f"\n[Multi-Frame Sheet Detected: {len(frames)} frames -> run `cadpeek frames \"{src}\"` to split]")
-        for f in frames[:10]:
-            print(f"  Frame #{f['index']}: bbox={f['xmin']},{f['ymin']},{f['xmax']},{f['ymax']} ({f['text_count']} texts) | {f['title_hint']}")
+        for i, f in enumerate(frames[:10], 1):
+            x0, y0, x1, y1, txt_cnt, hint = _frame_bounds(f)
+            print(f"  Frame #{f.get('index', i)}: bbox={x0},{y0},{x1},{y1} ({txt_cnt} texts) | {hint}")
 
-    if geom["layer_legend"]:
+    if geom.get("layer_legend"):
         print("\n[Color & Layer Legend (Visible Layers)]")
         for lg in geom["layer_legend"][:10]:
-            samps = ", ".join(lg["sample_texts"]) if lg["sample_texts"] else "-"
+            samps = ", ".join(lg.get("sample_texts") or []) or "-"
             print(f"  Layer={lg['layer']:<22} Color={lg['color']:<14} N={lg['entities']:<6} Samples: {samps}")
 
-    if geom["concentric_circle_groups"]:
+    if geom.get("concentric_circle_groups"):
         print("\n[Concentric Circles]")
         for g in geom["concentric_circle_groups"]:
             print(f"  center={g['center']}, radii(CAD)={g['radii_cad']}")
-    if geom["ring_block_counts"]:
+    if geom.get("ring_block_counts"):
         print("\n[Ring Block Counts (Exact CAD Geometry)]")
         for rb in geom["ring_block_counts"]:
             print(f"  block='{rb['block']}' center={rb['center']} rings={rb['rings']} TOTAL={rb['total']}")
 
-    tables = payload.get("tables", payload["acad_tables"])
+    tables = payload.get("tables", payload.get("acad_tables", []))
     if tables:
         print(f"\n[Tables Structured Extraction ({len(tables)} total, grid={payload.get('grid_tables', 0)})]")
         for ti, tb in enumerate(tables, 1):
-            print(f"  -- Table #{ti} ({tb.get('source', 'acad_table')}, layer={tb['layer']}, {tb['cell_count']} cells, bbox={tb['bbox']}) --")
-            for rline in tb["rows"][:30]:
+            print(f"  -- Table #{ti} ({tb.get('source', 'acad_table')}, layer={tb.get('layer', '0')}, {tb.get('cell_count', 0)} cells, bbox={tb.get('bbox')}) --")
+            for rline in (tb.get("rows") or [])[:30]:
                 print(f"    | {rline} |")
 
-    vlabels = payload["vertical_labels"]
+    vlabels = payload.get("vertical_labels") or []
     if vlabels:
         print(f"\n[Stitched Vertical CJK Labels ({len(vlabels)})]")
         print("  " + " | ".join(f"{v['text']} @(X={v['x']:.0f})" for v in vlabels[:20]))
 
-    dims = payload["dimensions"]
+    dims = payload.get("dimensions") or []
     if dims:
         uniq_dims = Counter(d["shown"] for d in dims).most_common(20)
-        print(f"\n[Dimensions ({payload['dimension_count']} total, top values)]")
+        print(f"\n[Dimensions ({payload.get('dimension_count', len(dims))} total, top values)]")
         print("  " + " | ".join(f"{k} (×{v})" for k, v in uniq_dims))
 
-    rows = payload["text_rows"]
-    print(f"\n[Decoded Text Rows ({len(rows)} rows, {payload['text_count']} visible texts incl. MULTILEADER & ACAD_TABLE)]")
+    rows = payload.get("text_rows") or []
+    print(f"\n[Decoded Text Rows ({len(rows)} rows, {payload.get('text_count', 0)} visible texts incl. MULTILEADER & ACAD_TABLE)]")
     for r in rows[: args.max_rows]:
         print(f"  Y={r['y']:8.1f} X=[{r['x_min']:7.1f}..{r['x_max']:7.1f}] | {r['line']}")
     if len(rows) > args.max_rows:
@@ -245,8 +266,11 @@ def cmd_search(args):
         print(f"  [{h['type']}|{aci_label(h['aci'])}] (X={x:8.1f}, Y={y:8.1f}) {h['text']}")
         print(f"    -> crop: cadpeek crop \"{src}\"{ly_opt} --bbox={bbox}")
     for v in vhits[:15]:
-        x, y = v["x"], (v["y_top"] + v["y_bot"]) / 2
-        bbox = f"{x - pad:.1f},{v['y_bot'] - pad:.1f},{x + pad:.1f},{v['y_top'] + pad:.1f}"
+        bb = v.get("bbox")
+        yb = float(v.get("y_bot", bb[1] if isinstance(bb, (list, tuple)) and len(bb) == 4 else v.get("y", 0.0)))
+        yt = float(v.get("y_top", bb[3] if isinstance(bb, (list, tuple)) and len(bb) == 4 else v.get("y", 0.0)))
+        x, y = float(v["x"]), (yt + yb) / 2.0
+        bbox = f"{x - pad:.1f},{yb - pad:.1f},{x + pad:.1f},{yt + pad:.1f}"
         print(f"  [VERTICAL] (X={x:8.1f}, Y={y:8.1f}) {v['text']}")
         print(f"    -> crop: cadpeek crop \"{src}\"{ly_opt} --bbox={bbox}")
     for d in dim_hits[:20]:
@@ -289,6 +313,7 @@ def cmd_frames(args):
         max_px=args.max_px,
         font_dirs=_parse_font_dirs(args.font_dirs),
         ctb=args.ctb,
+        engine=args.engine,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -296,19 +321,24 @@ def cmd_frames(args):
     src = Path(res["source"])
     frames = res["frames"]
     print(f"=== CADPEEK FRAMES: {src.name} [layout={res['layout']}] -> {len(frames)} frame(s) ===")
-    for f in frames:
-        print(f"  #{f['index']:2d} | bbox={f['xmin']},{f['ymin']},{f['xmax']},{f['ymax']} | texts={f['text_count']:<4} | {f['title_hint']}")
+    for i, f in enumerate(frames, 1):
+        x0, y0, x1, y1, txt_cnt, hint = _frame_bounds(f)
+        print(f"  #{f.get('index', i):2d} | bbox={x0},{y0},{x1},{y1} | texts={txt_cnt:<4} | {hint}")
     for jpg in res["exported_jpgs"]:
         p = Path(jpg)
-        print(f"  Exported JPG -> {p} ({p.stat().st_size / 1024:.1f} KB)")
-    if res["exported_pdf"]:
+        if p.exists():
+            print(f"  Exported JPG -> {p} ({p.stat().st_size / 1024:.1f} KB)")
+    if res.get("exported_pdf"):
         p = Path(res["exported_pdf"])
-        print(f"Exported multi-page PDF ({len(frames)} pages) -> {p} ({p.stat().st_size / 1024:.1f} KB)")
+        if p.exists():
+            print(f"Exported multi-page PDF ({len(frames)} pages) -> {p} ({p.stat().st_size / 1024:.1f} KB)")
 
 
 def cmd_pdf(args):
     from .core import export_pdf
 
+    bbox = _parse_box4(args.bbox, "--bbox") if getattr(args, "bbox", None) else None
+    norm_bbox = _parse_box4(args.norm, "--norm") if getattr(args, "norm", None) else None
     out = export_pdf(
         args.file,
         out=args.out,
@@ -320,8 +350,14 @@ def cmd_pdf(args):
         use_cache=args.use_cache,
         font_dirs=_parse_font_dirs(args.font_dirs),
         ctb=args.ctb,
+        bbox=bbox,
+        norm_bbox=norm_bbox,
+        coord_grid=getattr(args, "grid", False),
     )
-    print(str(out))
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "out_path": str(out), "size_kb": round(out.stat().st_size / 1024.0, 2)}, ensure_ascii=False))
+    else:
+        print(str(out))
 
 
 def _crop_hint(src_str: str, layout: str, x0: float, y0: float, x1: float, y1: float) -> str:
@@ -340,6 +376,7 @@ def cmd_audit(args):
         gap_tol=args.gap_tol,
         layer_filter=args.layer_filter,
         font_dirs=_parse_font_dirs(args.font_dirs),
+        engine=args.engine,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -362,19 +399,33 @@ def cmd_audit(args):
     gs = sg["graph_stats"]
     print(f"\n[Semantic Graph] nodes={gs['nodes']} edges={gs['edges']} components={gs['connected_components']} bindings={len(sg['leader_bindings'])}")
     for lb in sg["leader_bindings"][:15]:
-        print(f"  {lb['type']} '{lb['text']}' -> {lb['target_type']} ({lb['target_layer']}, dist={lb['distance']})")
+        print(f"  {lb.get('type', lb.get('leader_type', 'LEADER'))} '{lb['text']}' -> {lb['target_type']} ({lb['target_layer']}, dist={lb.get('distance', lb.get('target_distance'))})")
 
     print(f"\n[Closed Loops] loops={loops['loop_count']} mismatches={loops['mismatch_count']} truncated={loops.get('truncated', False)}")
     for lp in loops["loops"][:15]:
-        print(f"  #{lp['loop_id']} layer={lp['layer']} area_cad={lp['area_cad']} perim={lp['perimeter_cad']} labels={lp.get('enclosed_labels', [])[:3]}")
+        print(f"  #{lp['loop_id']} layer={lp['layer']} area_cad={lp['area_cad']} perim={lp.get('perimeter_cad', 0)} labels={lp.get('enclosed_labels', [])[:3]}")
     for chk in loops["area_cross_checks"][:15]:
         print(f"  [AREA {chk['status'].upper()}] loop#{chk['loop_id']} {chk.get('source')} claimed={chk.get('claimed_m2')} m2 vs calc={chk.get('computed_m2')} m2 (scale={chk.get('unit_scale')}, dev={chk.get('deviation_pct')}%)")
 
 
 def cmd_stats(args):
+    region_bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
+    if getattr(args, "instances", False):
+        from .core import list_block_instances
+
+        res = list_block_instances(
+            args.file,
+            layout=args.layout,
+            block_filter=getattr(args, "block", None),
+            bbox=region_bbox,
+            layer_filter=args.layer_filter,
+            limit=getattr(args, "limit", 500),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
     from .core import stats_drawing
 
-    region_bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
     res = stats_drawing(
         args.file,
         layout=args.layout,
@@ -384,6 +435,7 @@ def cmd_stats(args):
         csv_dir=args.csv_dir,
         csv_prefix=args.csv_prefix,
         font_dirs=_parse_font_dirs(args.font_dirs),
+        engine=args.engine,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -428,6 +480,7 @@ def cmd_diff(args):
         out_pdf=args.out_pdf,
         out_jpg=args.out_jpg,
         font_dirs=_parse_font_dirs(args.font_dirs),
+        engine=args.engine,
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -463,6 +516,96 @@ def cmd_diff(args):
         print(f"Redline JPG : {res['redline_jpg']}")
 
 
+def cmd_query(args):
+    from .core import query_entities
+
+    bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
+    norm_bbox = _parse_box4(args.norm, "--norm") if args.norm else None
+    res = query_entities(
+        args.file,
+        layout=args.layout,
+        bbox=bbox,
+        norm_bbox=norm_bbox,
+        layers=args.layers,
+        etypes=args.etypes,
+        block_name=args.block_name,
+        include_points=args.include_points,
+        limit=args.limit,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_loops(args):
+    from .core import extract_loops
+
+    bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
+    norm_bbox = _parse_box4(args.norm, "--norm") if args.norm else None
+    res = extract_loops(
+        args.file,
+        layout=args.layout,
+        layers=args.layers,
+        bbox=bbox,
+        norm_bbox=norm_bbox,
+        min_area=args.min_area,
+        include_vertices=args.include_vertices,
+        limit=args.limit,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_svg(args):
+    from .core import export_svg
+
+    bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
+    norm_bbox = _parse_box4(args.norm, "--norm") if args.norm else None
+    res = export_svg(
+        args.file,
+        out=args.out,
+        layout=args.layout,
+        auto_rotate=not args.no_auto_rotate,
+        theme=args.theme,
+        bbox=bbox,
+        norm_bbox=norm_bbox,
+        max_px=args.max_px,
+        ctb=args.ctb,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res.get("out_path", ""))
+
+
+def cmd_health(args):
+    from .core import compute_health
+
+    res = compute_health(args.file, layout=args.layout, auto_rotate=not args.no_auto_rotate)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_annotate(args):
+    from .core import annotate_drawing
+
+    notes: list[dict[str, Any]] = []
+    if args.notes_json:
+        loaded = json.loads(args.notes_json)
+        if isinstance(loaded, list):
+            notes.extend(loaded)
+    for raw_note in args.notes or []:
+        parts = raw_note.split(",", 2)
+        if len(parts) != 3:
+            raise SystemExit(f"--note requires 'x,y,message', got: {raw_note!r}")
+        notes.append({"x": float(parts[0]), "y": float(parts[1]), "message": parts[2].strip()})
+
+    res = annotate_drawing(
+        args.file,
+        args.out,
+        notes=notes,
+        include_audit=args.include_audit,
+        layer=args.layer,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def cmd_doctor(args):
     from .core import doctor
 
@@ -472,14 +615,15 @@ def cmd_doctor(args):
     else:
         status = "OK (Ready for production)" if info["ok"] else "INCOMPLETE (See missing items below)"
         print(f"=== CADPEEK v{__version__} DOCTOR: {status} ===")
+        print(f"Runtime      : {info.get('runtime', 'pure-rust')} (Rust Core: {info.get('rust_core') or 'MISSING'})")
         print(f"Python       : {info['python']} ({info['python_executable']})")
-        print(f"Dependencies : {info['dependencies']}")
         print(f"SQLite RTree : {info['sqlite_rtree']}")
-        print(f"ODA Binary   : {info['oda_binary'] or 'MISSING -> set CADPEEK_ODA_BIN or run install.sh'}")
-        print(f"xvfb-run     : {info['xvfb_run'] or 'MISSING -> install xvfb'}")
+        print(f"ODA Binary   : {info['oda_binary'] or 'optional (not required by pure-Rust core)'}")
+        print(f"xvfb-run     : {info['xvfb_run'] or 'optional (not required by pure-Rust core)'}")
         print(f"CJK Fonts    : {info['cjk_fonts'] or 'MISSING -> install fonts-noto-cjk'}")
         print(f"Font Dirs    : {info['font_dirs']}")
         print(f"Cache Dir    : {info['cache_dir']} (writable={info['cache_writable']})")
+        print(f"Legacy Deps  : {info['dependencies']}")
     sys.exit(0 if info["ok"] else 1)
 
 
@@ -494,7 +638,7 @@ def cmd_serve(args):
         import uvicorn
     except ImportError as exc:
         raise RuntimeError(
-            "HTTP server mode requires uvicorn/fastapi. Install with: pip install 'cadpeek[server]'"
+            "HTTP server mode requires uvicorn/fastapi. Install with: pip install 'maiyulao-cad[server]'"
         ) from exc
     os.environ["CADPEEK_WORKERS"] = str(args.workers)
     uvicorn.run(
@@ -545,7 +689,7 @@ def main(argv: list[str] | None = None):
     p_ins.add_argument("--preview", help="Custom JPEG preview output path")
     p_ins.add_argument("--no-preview", action="store_true", help="Skip JPEG preview rendering")
     p_ins.add_argument("--theme", choices=["color", "dark", "bw"], default="color")
-    p_ins.add_argument("--engine", choices=["auto", "rust", "pymupdf", "mpl"], default="auto")
+    p_ins.add_argument("--engine", choices=["auto", "rust", "ezdxf", "pymupdf", "mpl"], default="auto")
     p_ins.add_argument("--full-hatch", action="store_true", help="Force full hatch rendering even on >60k entity mega drawings")
     p_ins.add_argument("--y-tol", type=float, default=6.5, help="Row clustering Y tolerance in CAD units")
     p_ins.add_argument("--max-rows", type=int, default=80, help="Max text rows to print")
@@ -561,15 +705,15 @@ def main(argv: list[str] | None = None):
     p_s.add_argument("--json", action="store_true")
     p_s.set_defaults(func=cmd_search)
 
-    p_c = sub.add_parser("crop", help="Render high-res local JPEG crop around CAD world or 0..1000 norm coordinates")
+    p_c = sub.add_parser("crop", help="Render high-res local JPEG crop around CAD world or [0..1] norm coordinates")
     add_common(p_c)
     add_render_opts(p_c)
     crop_box_grp = p_c.add_mutually_exclusive_group(required=True)
     crop_box_grp.add_argument("--bbox", help="xmin,ymin,xmax,ymax in CAD units")
-    crop_box_grp.add_argument("--norm", help="x0,y0,x1,y1 in top-left 0..1000 normalized view coordinates")
+    crop_box_grp.add_argument("--norm", help="u0,v0,u1,v1 in top-left [0..1] normalized view coordinates (legacy 0..1000 also accepted)")
     p_c.add_argument("-o", "--out", help="Output JPEG path")
     p_c.add_argument("--theme", choices=["color", "dark", "bw"], default="color")
-    p_c.add_argument("--engine", choices=["auto", "rust", "pymupdf", "mpl"], default="auto")
+    p_c.add_argument("--engine", choices=["auto", "rust", "ezdxf", "pymupdf", "mpl"], default="auto")
     p_c.add_argument("--full-hatch", action="store_true")
     p_c.add_argument("--max-px", type=int, default=980)
     p_c.add_argument("--grid", action="store_true", help="Overlay CAD coordinate ruler grid on cropped JPEG")
@@ -582,6 +726,7 @@ def main(argv: list[str] | None = None):
     p_f.add_argument("--export-dir", help="Export each detected frame as a compressed JPEG into this directory")
     p_f.add_argument("--pdf", help="Export all detected frames as a multi-page vector PDF")
     p_f.add_argument("--theme", choices=["color", "dark", "bw"], default="color")
+    p_f.add_argument("--engine", choices=["auto", "rust", "ezdxf", "pymupdf"], default="auto")
     p_f.add_argument("--max-px", type=int, default=980)
     p_f.set_defaults(func=cmd_frames)
 
@@ -590,9 +735,13 @@ def main(argv: list[str] | None = None):
     add_render_opts(p_p)
     p_p.add_argument("-o", "--out", help="Output PDF path")
     p_p.add_argument("--theme", choices=["color", "dark", "bw"], default="color")
-    p_p.add_argument("--engine", choices=["pymupdf", "mpl"], default="pymupdf")
+    p_p.add_argument("--engine", choices=["auto", "rust", "pymupdf", "mpl"], default="auto")
+    p_p.add_argument("--bbox", default=None, help="xmin,ymin,xmax,ymax in CAD units")
+    p_p.add_argument("--norm", default=None, help="u0,v0,u1,v1 in top-left [0..1] normalized view coordinates")
+    p_p.add_argument("--grid", action="store_true", help="Draw CAD coordinate ruler grid")
     p_p.add_argument("--full-hatch", action="store_true")
     p_p.add_argument("--use-cache", action="store_true")
+    p_p.add_argument("--json", action="store_true")
     p_p.set_defaults(func=cmd_pdf)
 
     p_au = sub.add_parser("audit", help="Audit dimensions, leader->entity semantic graph, and closed-loop areas")
@@ -601,6 +750,7 @@ def main(argv: list[str] | None = None):
     p_au.add_argument("--gap-tol", type=float, default=0.5, help="Endpoint gap stitching tolerance in CAD units")
     p_au.add_argument("--layer", dest="layer_filter", default=None, help="Filter closed-loop check to a specific layer")
     p_au.add_argument("--font-dir", action="append", dest="font_dirs", default=None, help="Extra font directory (repeatable)")
+    p_au.add_argument("--engine", choices=["auto", "rust", "ezdxf"], default="auto")
     p_au.add_argument("--json", action="store_true", help="Output structured JSON")
     p_au.set_defaults(func=cmd_audit)
 
@@ -608,9 +758,13 @@ def main(argv: list[str] | None = None):
     add_common(p_st)
     p_st.add_argument("--layer", dest="layer_filter", default=None, help="Filter statistics to a specific layer")
     p_st.add_argument("--bbox", default=None, help="xmin,ymin,xmax,ymax filter region in CAD units")
+    p_st.add_argument("--instances", action="store_true", help="List expanded block/MINSERT instances with ATTRIBs")
+    p_st.add_argument("--block", default=None, help="Filter block name when --instances is set")
+    p_st.add_argument("--limit", type=int, default=500, help="Max instances returned when --instances is set")
     p_st.add_argument("--csv-dir", default=None, help="Export UTF-8-SIG blocks & layers CSVs into this directory")
     p_st.add_argument("--csv-prefix", default="stats", help="CSV filename prefix (default: stats)")
     p_st.add_argument("--font-dir", action="append", dest="font_dirs", default=None, help="Extra font directory (repeatable)")
+    p_st.add_argument("--engine", choices=["auto", "rust", "ezdxf"], default="auto")
     p_st.add_argument("--json", action="store_true", help="Output structured JSON")
     p_st.set_defaults(func=cmd_stats)
 
@@ -625,10 +779,60 @@ def main(argv: list[str] | None = None):
     p_df.add_argument("--pdf", dest="out_pdf", default=None, help="Output OCG redline PDF path")
     p_df.add_argument("--preview", "--jpg", dest="out_jpg", default=None, help="Output redline overview JPEG path")
     p_df.add_argument("--font-dir", action="append", dest="font_dirs", default=None, help="Extra font directory (repeatable)")
+    p_df.add_argument("--engine", choices=["auto", "rust", "ezdxf"], default="auto")
     p_df.add_argument("--json", action="store_true", help="Output structured JSON")
     p_df.set_defaults(func=cmd_diff)
 
-    p_d = sub.add_parser("doctor", help="Verify Python deps, SQLite R*Tree, ODAFileConverter, xvfb, CJK fonts & cache")
+    p_q = sub.add_parser("query", help="Query normalized CAD entities with RTree spatial & layer/type/block filters")
+    add_common(p_q)
+    p_q.add_argument("--bbox", default=None, help="xmin,ymin,xmax,ymax in CAD units")
+    p_q.add_argument("--norm", default=None, help="u0,v0,u1,v1 in [0..1] normalized view coordinates")
+    p_q.add_argument("--layer", action="append", dest="layers", default=None, help="Filter by layer (repeatable)")
+    p_q.add_argument("--etype", action="append", dest="etypes", default=None, help="Filter by entity type (repeatable)")
+    p_q.add_argument("--block", dest="block_name", default=None, help="Filter by block name")
+    p_q.add_argument("--include-points", action="store_true", help="Include stroked geometry points")
+    p_q.add_argument("--limit", type=int, default=500)
+    p_q.add_argument("--json", action="store_true")
+    p_q.set_defaults(func=cmd_query)
+
+    p_lp = sub.add_parser("loops", help="Extract closed polygon loops, net union areas, and contained texts")
+    add_common(p_lp)
+    p_lp.add_argument("--bbox", default=None, help="xmin,ymin,xmax,ymax in CAD units")
+    p_lp.add_argument("--norm", default=None, help="u0,v0,u1,v1 in [0..1] normalized view coordinates")
+    p_lp.add_argument("--layer", action="append", dest="layers", default=None, help="Filter by layer (repeatable)")
+    p_lp.add_argument("--min-area", type=float, default=0.0)
+    p_lp.add_argument("--include-vertices", action="store_true")
+    p_lp.add_argument("--limit", type=int, default=200)
+    p_lp.add_argument("--json", action="store_true")
+    p_lp.set_defaults(func=cmd_loops)
+
+    p_svg = sub.add_parser("svg", help="Export layer-grouped vector SVG via pure-Rust engine")
+    add_common(p_svg)
+    add_render_opts(p_svg)
+    p_svg.add_argument("-o", "--out", default=None, help="Output SVG path")
+    p_svg.add_argument("--bbox", default=None, help="xmin,ymin,xmax,ymax in CAD units")
+    p_svg.add_argument("--norm", default=None, help="u0,v0,u1,v1 in [0..1] normalized view coordinates")
+    p_svg.add_argument("--theme", choices=["color", "dark", "bw"], default="color")
+    p_svg.add_argument("--max-px", type=int, default=1600)
+    p_svg.add_argument("--json", action="store_true")
+    p_svg.set_defaults(func=cmd_svg)
+
+    p_hl = sub.add_parser("health", help="Compute objective 0-100 CAD drawing hygiene score")
+    add_common(p_hl)
+    p_hl.add_argument("--json", action="store_true")
+    p_hl.set_defaults(func=cmd_health)
+
+    p_an = sub.add_parser("annotate", help="Write non-destructive UTF-8 DXF review callouts onto a dedicated layer")
+    p_an.add_argument("file", help="Input .dwg or .dxf path")
+    p_an.add_argument("-o", "--out", required=True, help="Output annotated .dxf path")
+    p_an.add_argument("--note", action="append", dest="notes", default=None, help="x,y,message (repeatable)")
+    p_an.add_argument("--notes-json", default=None, help="JSON array of {x,y,message} annotations")
+    p_an.add_argument("--include-audit", action="store_true", help="Include top audit anomalies")
+    p_an.add_argument("--layer", default=None, help="Target DXF annotation layer")
+    p_an.add_argument("--json", action="store_true")
+    p_an.set_defaults(func=cmd_annotate)
+
+    p_d = sub.add_parser("doctor", help="Verify pure-Rust core, SQLite R*Tree, CJK fonts, cache & optional legacy tools")
     p_d.add_argument("--json", action="store_true")
     p_d.set_defaults(func=cmd_doctor)
 

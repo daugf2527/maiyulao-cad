@@ -10,12 +10,10 @@ import math
 import tempfile
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ezdxf.addons import acadctb
-from ezdxf.colors import aci2rgb
-from ezdxf.lldxf import const as dxf_const
-from ezdxf.math import BoundingBox2d, Matrix44
+if TYPE_CHECKING:
+    from ezdxf.math import Matrix44
 
 from .config import find_cjk_fonts
 from .telemetry import trace_stage
@@ -149,6 +147,8 @@ def parse_ctb(path: str | Path) -> dict[int, dict[str, Any]]:
     if not p.is_file():
         return {}
     try:
+        from ezdxf.addons import acadctb
+
         text = _decompress_ctb_text(p.read_bytes())
         if not text:
             return {}
@@ -179,6 +179,8 @@ def parse_ctb(path: str | Path) -> dict[int, dict[str, Any]]:
 
 
 def _snap_dxf_lineweight(lw_mm: float) -> int:
+    from ezdxf.lldxf import const as dxf_const
+
     target = int(round(lw_mm * 100.0))
     return min(dxf_const.VALID_DXF_LINEWEIGHTS, key=lambda v: abs(v - target))
 
@@ -193,6 +195,8 @@ def _apply_doc_contrast(
     only_handles: set[str] | None = None,
 ) -> None:
     """Shared contrast remapper for white ('light') and black ('dark') paper themes."""
+    from ezdxf.colors import aci2rgb
+
     is_dark = mode == "dark"
     aci_rgb_map: dict[int, tuple[int, int, int]] = {}
     aci_lw_map: dict[int, int] = {}
@@ -385,48 +389,59 @@ def _unpack_bbox(view_bbox: dict | tuple[float, float, float, float]) -> tuple[f
     return xmin, ymin, xmax, ymax, width, height
 
 
+def _normalize_norm_coords(norm_coords: tuple[float, ...] | list[float]) -> tuple[float, ...]:
+    """Normalize canonical [0..1] or legacy [0..1000] coordinates into clamped [0..1] fractions."""
+    vals = [float(v) for v in norm_coords]
+    if any(v > 1.0 for v in vals):
+        vals = [v / 1000.0 for v in vals]
+    return tuple(max(0.0, min(1.0, v)) for v in vals)
+
+
 def world_to_norm(
-    coords: tuple[float, ...],
+    coords: tuple[float, ...] | list[float],
     view_bbox: dict | tuple[float, float, float, float],
+    *,
+    scale: float = 1.0,
 ) -> tuple[float, ...]:
-    """Map CAD world point (x, y) or box (xmin, ymin, xmax, ymax) into top-left 0..1000 space."""
+    """Map CAD world point (x, y) or box (xmin, ymin, xmax, ymax) into top-left [0..1] space."""
     xmin, _, _, ymax, width, height = _unpack_bbox(view_bbox)
+    s = float(scale)
     if len(coords) == 2:
         x, y = float(coords[0]), float(coords[1])
-        return ((x - xmin) / width * 1000.0, (ymax - y) / height * 1000.0)
+        return (((x - xmin) / width) * s, ((ymax - y) / height) * s)
     if len(coords) == 4:
         wx0, wy0, wx1, wy1 = (float(v) for v in coords)
         x_lo, x_hi = min(wx0, wx1), max(wx0, wx1)
         y_lo, y_hi = min(wy0, wy1), max(wy0, wy1)
         return (
-            (x_lo - xmin) / width * 1000.0,
-            (ymax - y_hi) / height * 1000.0,
-            (x_hi - xmin) / width * 1000.0,
-            (ymax - y_lo) / height * 1000.0,
+            ((x_lo - xmin) / width) * s,
+            ((ymax - y_hi) / height) * s,
+            ((x_hi - xmin) / width) * s,
+            ((ymax - y_lo) / height) * s,
         )
     raise ValueError(f"Expected 2 or 4 coordinates, got {len(coords)}")
 
 
 def norm_to_world(
-    norm_coords: tuple[float, ...],
+    norm_coords: tuple[float, ...] | list[float],
     view_bbox: dict | tuple[float, float, float, float],
 ) -> tuple[float, ...]:
-    """Map top-left 0..1000 normalized point or box back to CAD world coords, clamped to [0, 1000]."""
+    """Map top-left [0..1] (or legacy 0..1000) normalized point or box back to CAD world coords."""
     xmin, _, _, ymax, width, height = _unpack_bbox(view_bbox)
-    clamp = lambda v: max(0.0, min(1000.0, float(v)))
+    vals = _normalize_norm_coords(norm_coords)
 
-    if len(norm_coords) == 2:
-        nx, ny = clamp(norm_coords[0]), clamp(norm_coords[1])
-        return (xmin + (nx / 1000.0) * width, ymax - (ny / 1000.0) * height)
-    if len(norm_coords) == 4:
-        nx0, ny0, nx1, ny1 = (clamp(v) for v in norm_coords)
+    if len(vals) == 2:
+        nx, ny = vals
+        return (xmin + nx * width, ymax - ny * height)
+    if len(vals) == 4:
+        nx0, ny0, nx1, ny1 = vals
         x_lo, x_hi = min(nx0, nx1), max(nx0, nx1)
         y_top, y_bot = min(ny0, ny1), max(ny0, ny1)
         return (
-            xmin + (x_lo / 1000.0) * width,
-            ymax - (y_bot / 1000.0) * height,
-            xmin + (x_hi / 1000.0) * width,
-            ymax - (y_top / 1000.0) * height,
+            xmin + x_lo * width,
+            ymax - y_bot * height,
+            xmin + x_hi * width,
+            ymax - y_top * height,
         )
     raise ValueError(f"Expected 2 or 4 coordinates, got {len(norm_coords)}")
 
@@ -561,7 +576,22 @@ def make_fast_pymupdf_backend():
     return FastPyMuPdfBackend
 
 
-FastPyMuPdfBackend = make_fast_pymupdf_backend()
+_FAST_PYMUPDF_BACKEND: Any = None
+
+
+def _get_fast_pymupdf_backend():
+    global _FAST_PYMUPDF_BACKEND
+    if _FAST_PYMUPDF_BACKEND is None:
+        _FAST_PYMUPDF_BACKEND = make_fast_pymupdf_backend()
+    return _FAST_PYMUPDF_BACKEND
+
+
+def __getattr__(name: str) -> Any:
+    if name == "FastPyMuPdfBackend":
+        cls = _get_fast_pymupdf_backend()
+        globals()["FastPyMuPdfBackend"] = cls
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def record_layout_pymupdf(
@@ -617,7 +647,8 @@ def record_layout_pymupdf(
         eff_timeout = float(hatching_timeout)
         handles_set = None
 
-    rec = FastPyMuPdfBackend()
+    backend_cls = _get_fast_pymupdf_backend()
+    rec = backend_cls()
     cfg = Configuration(
         background_policy=bg_pol,
         color_policy=col_pol,
@@ -651,7 +682,7 @@ def record_layout_pymupdf(
     if rot_mat is not None:
         player = rec.player()
         player.transform(rot_mat)
-        rec2 = FastPyMuPdfBackend()
+        rec2 = backend_cls()
         player.replay(rec2)
         return rec2
     return rec
@@ -665,11 +696,13 @@ def replay_region_to_pdf_bytes(
 ) -> bytes:
     """Replay a recorded layout (or target bounding box) into vector PDF bytes."""
     from ezdxf.addons.drawing import layout as dlayout
+    from ezdxf.math import BoundingBox2d
 
+    backend_cls = _get_fast_pymupdf_backend()
     if inplace:
         cloned = rec
     else:
-        cloned = FastPyMuPdfBackend()
+        cloned = backend_cls()
         rec.player().copy().replay(cloned)
 
     rb = None

@@ -11,11 +11,11 @@ import io
 import logging
 import math
 from collections import Counter, defaultdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ezdxf.math import Matrix44
-import shapely
-from shapely import LineString, MultiLineString, Point, Polygon, STRtree, box
+if TYPE_CHECKING:
+    from ezdxf.math import Matrix44
+    from shapely import LineString, Polygon
 
 from .text import aci_label, decode_cad_text
 
@@ -48,14 +48,25 @@ def entity_visible(e, layer_states: dict) -> bool:
     return True
 
 
-def entity_aci(e, layer_states: dict) -> int:
-    """Resolve effective AutoCAD Color Index (ACI) for an entity."""
+def entity_aci(e, layer_states: dict | Any, parent_aci: int | None = None) -> int:
+    """Resolve effective AutoCAD Color Index (ACI) for an entity.
+
+    Color 256 resolves via layer; color 0 (ByBlock) resolves to ``parent_aci``
+    when provided, or preserves ``0`` instead of silently mapping to ``7``.
+    """
     c = getattr(e.dxf, "color", 256)
     if c == 256:
-        st = layer_states.get(getattr(e.dxf, "layer", "0"))
-        return st["aci"] if st else 7
-    if c == 0:
+        ly_name = getattr(e.dxf, "layer", "0")
+        if isinstance(layer_states, dict):
+            st = layer_states.get(ly_name)
+            return st["aci"] if st else 7
+        if hasattr(layer_states, "layers"):
+            ly = layer_states.layers.get(ly_name)
+            if ly is not None:
+                return abs(int(ly.dxf.color))
         return 7
+    if c == 0:
+        return abs(int(parent_aci)) if parent_aci is not None else 0
     return abs(int(c))
 
 
@@ -561,6 +572,8 @@ def compute_smart_bbox(
 
 def _rect_poly_if_valid(pts: list[tuple[float, float]], min_dim: float) -> Polygon | None:
     """Validate 4-6 vertex axis-aligned OR rotated rectangle polygon."""
+    from shapely import Polygon
+
     cleaned: list[tuple[float, float]] = []
     for p in pts:
         if not cleaned or math.hypot(p[0] - cleaned[-1][0], p[1] - cleaned[-1][1]) > 1e-3:
@@ -680,6 +693,9 @@ def detect_frames(
     rot_mat: Matrix44 | None = None,
 ) -> list[dict]:
     """Detect rectangular drawing sheet frames via closed polylines (incl. rotated), INSERT blocks, and 4-LINE polygons."""
+    import shapely
+    from shapely import LineString, MultiLineString, Point, Polygon, STRtree
+
     bbox, _ = compute_smart_bbox(doc, layout_obj, layer_states, rot_mat)
     if not bbox:
         return []
@@ -813,6 +829,8 @@ def analyze_circles_and_rings(
     valid = [(cx, cy, r) for cx, cy, r in circles if r > 1.0]
     if len(valid) < 2:
         return [], []
+
+    from shapely import Point, STRtree, box
 
     pts = [Point(cx, cy) for cx, cy, _ in valid]
     tree = STRtree(pts)
@@ -982,6 +1000,8 @@ def _collect_ortho_segments(
     max_segs: int = 15000,
 ) -> list[tuple[LineString, str, bool]]:
     """Collect orthogonal/near-orthogonal segments (LineString, layer, is_horiz)."""
+    from shapely import LineString
+
     segs: list[tuple[LineString, str, bool]] = []
 
     def add_seg(p1: tuple[float, float], p2: tuple[float, float], ly: str) -> None:
@@ -1036,6 +1056,8 @@ def _collect_ortho_segments(
 
 
 def _connected_components(geoms: list, tol: float) -> list[list[int]]:
+    from shapely import STRtree
+
     n = len(geoms)
     parent = list(range(n))
 
@@ -1073,6 +1095,9 @@ def extract_grid_tables(
     pdf_bytes: bytes | None = None,
 ) -> list[dict]:
     """Extract tables drawn as orthogonal LINE/LWPOLYLINE/INSERT grids + TEXT/MTEXT cells via C-GEOS polygonize."""
+    import shapely
+    from shapely import MultiLineString, Point, Polygon, STRtree, box
+
     native_boxes = [
         (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
         for b in (native_table_bboxes or ())

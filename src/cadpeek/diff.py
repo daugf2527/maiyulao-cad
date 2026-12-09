@@ -7,13 +7,10 @@ import math
 import re
 from collections import Counter, defaultdict, deque
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import ezdxf
-import ezdxf.path
-import ezdxf.revcloud
-from ezdxf.math import Matrix44
-from shapely import LineString, Point, STRtree, box
+if TYPE_CHECKING:
+    from ezdxf.math import Matrix44
 
 from .geometry import (
     _bbox_iou,
@@ -313,6 +310,8 @@ def _diff_props(p_old: dict[str, Any], p_new: dict[str, Any], tol: float) -> dic
 
 
 def _entity_shapely_geom(e, bbox: tuple[float, float, float, float] | None, rot_mat: Matrix44 | None):
+    from shapely import LineString, Point, box
+
     t = e.dxftype()
     if t in ("TEXT", "MTEXT", "ATTRIB", "ATTDEF", "INSERT", "POINT"):
         if t == "POINT":
@@ -419,6 +418,8 @@ def _diff_texts(
         if t.get("layer", "0") not in ignore_layers and not _is_seen(t, seen_mod_new)
     ]
 
+    from shapely import Point, STRtree, box
+
     used_new: set[int] = set()
     unmatched_old: list[int] = []
     match_tol = max(tol, 1.0)
@@ -511,6 +512,8 @@ def _diff_tables(
 
     candidates.sort(key=lambda x: -x[0])
     used_old: set[int] = set()
+    from shapely import Point, STRtree, box
+
     used_new: set[int] = set()
     modified_tables: list[dict[str, Any]] = []
     unchanged_count = 0
@@ -640,6 +643,8 @@ def _cluster_changes(
     change_items: list[dict[str, Any]],
     sheet_span: float,
 ) -> list[dict[str, Any]]:
+    from shapely import STRtree, box
+
     items = [it for it in change_items if it.get("bbox") is not None]
     if not items:
         return []
@@ -715,6 +720,8 @@ def diff_cad_docs(
     ignore_layers: set[str] | None = None,
 ) -> dict[str, Any]:
     """Perform 3-tier geometric, spatial STRtree, and semantic revision diff between two CAD layouts."""
+    from shapely import STRtree
+
     ignored = set(ignore_layers or ())
     recs_old = _collect_records(doc_old, ly_old, ls_old, rot_old, ignored)
     recs_new = _collect_records(doc_new, ly_new, ls_new, rot_new, ignored)
@@ -1011,6 +1018,8 @@ def _emit_overlay_entity(
             return True
 
         if t in ("SPLINE", "ELLIPSE"):
+            import ezdxf.path
+
             p = ezdxf.path.make_path(e)
             pts = [rot_pt(float(v.x), float(v.y), rot_mat) for v in p.flattening(0.5)]
             if len(pts) >= 2:
@@ -1019,6 +1028,8 @@ def _emit_overlay_entity(
             return False
 
         if t == "HATCH":
+            import ezdxf.path
+
             hp = ezdxf.path.make_path(e)
             drew = False
             for sp in hp.sub_paths():
@@ -1060,6 +1071,9 @@ def render_redline_pdf_and_jpg(
     max_kb: int = 150,
 ) -> dict[str, Any]:
     """Render 5-layer OCG redline vector PDF/DXF (with DIFF_REVCLOUD) and bounded overview JPEG."""
+    import ezdxf
+    import ezdxf.revcloud
+
     overlay_doc = ezdxf.new("R2010")
     apply_font_styles(overlay_doc)
     overlay_msp = overlay_doc.modelspace()

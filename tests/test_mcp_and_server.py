@@ -47,7 +47,7 @@ def test_mcp_server_tools_and_multimodal_outputs(tmp_path: Path, monkeypatch):
         assert len(ins_res.content) == 2
         assert ins_res.content[0].type == "image"
         ins_json = json.loads(ins_res.content[1].text)
-        assert ins_json["norm_coord_convention"] == "0..1000 top-left"
+        assert ins_json["norm_coord_convention"] == "0..1 top-left"
         assert "view_bbox" in ins_json
 
         srch_res = await srv.call_tool("cad_search", {"file": str(dxf_path), "pattern": "主厂房"})
@@ -61,7 +61,7 @@ def test_mcp_server_tools_and_multimodal_outputs(tmp_path: Path, monkeypatch):
         assert len(crop_res.content) == 2
         assert crop_res.content[0].type == "image"
         crop_json = json.loads(crop_res.content[1].text)
-        assert crop_json["norm_coord_convention"] == "0..1000 top-left"
+        assert crop_json["norm_coord_convention"] == "0..1 top-left"
         assert Path(crop_json["crop_path"]).is_file()
 
         tbl_res = await srv.call_tool("cad_tables", {"file": str(dxf_path)})
@@ -119,7 +119,7 @@ def test_fastapi_server_endpoints(tmp_path: Path, monkeypatch):
         crp_json = crp.json()
         img_bytes = base64.b64decode(crp_json["image_base64"])
         assert img_bytes[:2] == b"\xff\xd8"
-        assert crp_json["norm_coord_convention"] == "0..1000 top-left"
+        assert crp_json["norm_coord_convention"] == "0..1 top-left"
 
         pdf_resp = client.post(
             "/v1/pdf",

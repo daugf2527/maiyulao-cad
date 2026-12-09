@@ -253,12 +253,21 @@ def test_export_frames_displaylist_clustered_and_sparse(tmp_path: Path):
 
     out_dir = tmp_path / "clustered_jpgs"
     with mock.patch("cadpeek.core.pdf_bytes_to_jpg_regions", wraps=__import__("cadpeek.renderer", fromlist=["pdf_bytes_to_jpg_regions"]).pdf_bytes_to_jpg_regions) as spy_dl:
-        res = export_frames(dxf_clustered, export_dir=out_dir, theme="dark", cache_dir=tmp_path / "cache")
+        res = export_frames(dxf_clustered, export_dir=out_dir, theme="dark", engine="pymupdf", cache_dir=tmp_path / "cache")
         assert len(res["frames"]) == 2
         assert len(res["exported_jpgs"]) == 2
         assert spy_dl.call_count == 1
         for jpg in res["exported_jpgs"]:
             assert Path(jpg).is_file() and Path(jpg).stat().st_size > 500
+
+    # Pure Rust frame export also succeeds cleanly on clustered frames
+    rust_dir = tmp_path / "clustered_rust_jpgs"
+    res_rust = export_frames(dxf_clustered, export_dir=rust_dir, theme="dark", cache_dir=tmp_path / "cache_rust")
+    assert res_rust.get("engine") == "rust"
+    assert len(res_rust["frames"]) == 2
+    assert len(res_rust["exported_jpgs"]) == 2
+    for jpg in res_rust["exported_jpgs"]:
+        assert Path(jpg).is_file() and Path(jpg).stat().st_size > 500
 
     # Verify world_bbox_to_pdf_rect coordinate mapping sanity
     class _Rect:
@@ -281,7 +290,7 @@ def test_export_frames_displaylist_clustered_and_sparse(tmp_path: Path):
 
     out_sparse = tmp_path / "sparse_jpgs"
     with mock.patch("cadpeek.core.pdf_bytes_to_jpg_regions") as spy_dl_sparse:
-        res_s = export_frames(dxf_sparse, export_dir=out_sparse, cache_dir=tmp_path / "cache")
+        res_s = export_frames(dxf_sparse, export_dir=out_sparse, engine="pymupdf", cache_dir=tmp_path / "cache")
         assert len(res_s["frames"]) == 2
         assert len(res_s["exported_jpgs"]) == 2
         assert spy_dl_sparse.call_count == 0
@@ -440,13 +449,14 @@ def test_telemetry_verbose_stderr_and_jsonl_trace_never_pollute_stdout(tmp_path:
     parsed = json.loads(proc.stdout)
     assert parsed["text_count"] == 1
     assert "stage=inspect.pipeline" in proc.stderr
-    assert "stage=doc.prepare" in proc.stderr
+    assert ("stage=doc.prepare" in proc.stderr or "stage=rust.inspect" in proc.stderr)
     assert ("stage=render.layout" in proc.stderr or "stage=rust.render" in proc.stderr)
 
     # JSONL trace file contains structured records with ms & rss_mb
     lines = [json.loads(ln) for ln in trace_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
     stages = {rec["stage"] for rec in lines}
-    assert {"cache.ensure_dxf", "doc.load_decoded", "doc.prepare", "inspect.pipeline"}.issubset(stages)
+    assert "inspect.pipeline" in stages
+    assert ("rust.inspect" in stages or {"cache.ensure_dxf", "doc.load_decoded", "doc.prepare"}.issubset(stages))
     assert ("render.layout" in stages or "rust.render" in stages)
     assert all(isinstance(rec["ms"], (int, float)) and rec["ok"] is True for rec in lines)
 

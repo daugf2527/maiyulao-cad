@@ -5,8 +5,8 @@
 //! - **Unifont 1.0** (`AutoCAD-86 unifont 1.0\r\n\x1a`)
 //! - **BigFont 1.0** (`AutoCAD-86 bigfont 1.0\r\n\x1a` — GB2312/GBK/GB18030 CJK double-byte fonts)
 
-use acadrust::TextStyle;
-use std::collections::HashMap;
+use acadrust::{CadDocument, EntityType, TextStyle};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,18 @@ pub enum ShxFontKind {
     Shapes,
     Unifont,
     Bigfont,
+}
+
+/// Single decoded SHX stroke polyline in baseline-relative coordinates.
+pub type ShxStroke = Vec<(f64, f64)>;
+
+/// Structured result of laying out a text string with SHX vector fonts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxTextLayout {
+    pub polylines: Vec<ShxStroke>,
+    pub total_width: f64,
+    pub missing_glyphs: usize,
+    pub missing_chars: Vec<char>,
 }
 
 /// Decoded vector strokes and horizontal advance for a single glyph in target font units.
@@ -1317,8 +1329,10 @@ impl ShxFontRegistry {
 
     /// Layout `text` into world-unit baseline polylines `(strokes, total_width)` using `.shx` fonts.
     ///
-    /// Returns `None` when neither SHX font is installed OR when any non-whitespace character in `text`
-    /// is missing from the loaded SHX font(s), allowing `render.rs` to fall back cleanly to `fontdue`.
+    /// Preserves partial SHX strokes whenever at least one glyph is found in the loaded SHX
+    /// font(s), advancing past missing characters instead of discarding the entire string.
+    /// Returns `None` when neither SHX font is installed OR when zero non-whitespace characters
+    /// could be resolved from the SHX font(s).
     pub fn layout_shx_text(
         &self,
         text: &str,
@@ -1327,6 +1341,26 @@ impl ShxFontRegistry {
         height: f64,
         width_factor: f64,
     ) -> Option<(Vec<Vec<(f64, f64)>>, f64)> {
+        let layout =
+            self.layout_shx_text_ex(text, primary_shx, bigfont_shx, height, width_factor)?;
+        if layout.polylines.is_empty() && layout.missing_glyphs > 0 {
+            return None;
+        }
+        Some((layout.polylines, layout.total_width))
+    }
+
+    /// Extended SHX layout returning strokes, total width, and missing-glyph diagnostics.
+    ///
+    /// Returns `None` only when inputs are invalid or neither `primary_shx` nor `bigfont_shx`
+    /// is loaded in the registry.
+    pub fn layout_shx_text_ex(
+        &self,
+        text: &str,
+        primary_shx: &str,
+        bigfont_shx: &str,
+        height: f64,
+        width_factor: f64,
+    ) -> Option<ShxTextLayout> {
         if text.is_empty() || !height.is_finite() || height <= 0.0 {
             return None;
         }
@@ -1343,6 +1377,9 @@ impl ShxFontRegistry {
 
         let mut out_polylines = Vec::new();
         let mut cursor_x = 0.0f64;
+        let mut missing_glyphs = 0usize;
+        let mut missing_chars = Vec::new();
+        let mut seen_missing: HashSet<char> = HashSet::new();
 
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
@@ -1379,7 +1416,21 @@ impl ShxFontRegistry {
                             f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf))
                         })
                     })
-            }?;
+            };
+
+            let Some(glyph) = glyph else {
+                missing_glyphs += 1;
+                if seen_missing.insert(ch) {
+                    missing_chars.push(ch);
+                }
+                let fallback_adv = if ch.is_ascii() {
+                    0.6 * height * wf
+                } else {
+                    height * wf
+                };
+                cursor_x += fallback_adv;
+                continue;
+            };
 
             for pl in glyph.polylines {
                 if pl.len() >= 2 {
@@ -1393,8 +1444,132 @@ impl ShxFontRegistry {
             cursor_x += glyph.advance;
         }
 
-        Some((out_polylines, cursor_x))
+        Some(ShxTextLayout {
+            polylines: out_polylines,
+            total_width: cursor_x,
+            missing_glyphs,
+            missing_chars,
+        })
     }
+}
+
+fn is_known_shx_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "txt"
+            | "romans"
+            | "romand"
+            | "romanc"
+            | "romant"
+            | "simplex"
+            | "duplex"
+            | "complex"
+            | "triplex"
+            | "italic"
+            | "italicc"
+            | "italict"
+            | "monotxt"
+            | "isocp"
+            | "isocp2"
+            | "isocp3"
+            | "isoct"
+            | "isoct2"
+            | "isoct3"
+            | "gothice"
+            | "gothicg"
+            | "gothici"
+            | "greeks"
+            | "greekc"
+            | "scripts"
+            | "scriptc"
+            | "syastro"
+            | "symap"
+            | "symath"
+            | "symeteo"
+            | "symusic"
+            | "gbenor"
+            | "gbeitc"
+            | "gbcbig"
+            | "tssdeng"
+            | "tssdchn"
+            | "hztxt"
+            | "hzdx"
+            | "china"
+            | "ltypeshp"
+            | "amgdt"
+    )
+}
+
+fn shx_ref_exists_on_disk(raw: &str, reg: &ShxFontRegistry) -> bool {
+    if reg.get(raw).is_some() {
+        return true;
+    }
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return false;
+    }
+    let p = Path::new(&normalized);
+    p.is_file()
+}
+
+/// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk.
+pub fn find_missing_shx_fonts(doc: &CadDocument, extra_dirs: &[PathBuf]) -> Vec<String> {
+    let reg = ShxFontRegistry::with_dirs(extra_dirs);
+
+    let mut used_styles: HashSet<String> = HashSet::new();
+    for e in doc.entities() {
+        match e {
+            EntityType::Text(t) => {
+                used_styles.insert(t.style.to_ascii_lowercase());
+            }
+            EntityType::MText(m) => {
+                used_styles.insert(m.style.to_ascii_lowercase());
+            }
+            EntityType::Dimension(d) => {
+                used_styles.insert(d.base().style_name.to_ascii_lowercase());
+            }
+            EntityType::AttributeEntity(a) => {
+                used_styles.insert(a.text_style.to_ascii_lowercase());
+            }
+            EntityType::AttributeDefinition(a) => {
+                used_styles.insert(a.text_style.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    for style in doc.text_styles.iter() {
+        let style_used = used_styles.contains(&style.name.to_ascii_lowercase());
+        let primary = style.font_file.trim();
+        if !primary.is_empty() {
+            let lower = primary.to_ascii_lowercase();
+            let is_ttf = lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
+            if !is_ttf {
+                let stem = normalize_shx_key(primary);
+                let explicit_shx = lower.ends_with(".shx");
+                let check_primary = explicit_shx
+                    || (!stem.is_empty()
+                        && is_known_shx_stem(&stem)
+                        && (stem != "txt" || style_used));
+                if check_primary && !shx_ref_exists_on_disk(primary, &reg) {
+                    let label = primary.rsplit(['/', '\\']).next().unwrap_or(primary).trim();
+                    missing.insert(label.to_string());
+                }
+            }
+        }
+
+        let big = style.big_font_file.trim();
+        if !big.is_empty() {
+            let lower = big.to_ascii_lowercase();
+            let is_ttf = lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
+            if !is_ttf && !shx_ref_exists_on_disk(big, &reg) {
+                let label = big.rsplit(['/', '\\']).next().unwrap_or(big).trim();
+                missing.insert(label.to_string());
+            }
+        }
+    }
+    missing.into_iter().collect()
 }
 
 fn normalize_shx_key(raw: &str) -> String {
@@ -1630,15 +1805,50 @@ mod tests {
         assert!(!strokes.is_empty());
         assert!(total_w > 12.0);
 
-        // Uncovered character triggers clean None fallback to fontdue
-        assert!(reg
+        // Mixed ASCII + missing CJK: keep resolved 'A' strokes instead of discarding entire string
+        let (partial_strokes, partial_w) = reg
             .layout_shx_text("A缺", "romans.shx", "hztxt.shx", 10.0, 1.0)
+            .expect("partial SHX layout should preserve available glyphs");
+        assert!(!partial_strokes.is_empty());
+        assert!(partial_w > 10.0);
+
+        let ex = reg
+            .layout_shx_text_ex("A缺", "romans.shx", "hztxt.shx", 10.0, 1.0)
+            .expect("extended SHX layout should return diagnostics");
+        assert_eq!(ex.missing_glyphs, 1);
+        assert_eq!(ex.missing_chars, vec!['缺']);
+
+        // When ZERO characters exist in SHX, layout_shx_text returns None for fontdue fallback
+        assert!(reg
+            .layout_shx_text("缺", "romans.shx", "hztxt.shx", 10.0, 1.0)
             .is_none());
 
         // Missing font triggers clean None fallback
         assert!(reg
             .layout_shx_text("A", "nonexistent.shx", "", 10.0, 1.0)
             .is_none());
+    }
+
+    #[test]
+    fn test_find_missing_shx_fonts_reports_missing_and_ignores_ttf() {
+        let mut doc = CadDocument::new();
+        let mut st_shx = TextStyle::new("MY_SHX");
+        st_shx.font_file = "C:\\CAD\\Fonts\\missing_romans.shx".to_string();
+        st_shx.big_font_file = "missing_hztxt.shx".to_string();
+        doc.text_styles.add(st_shx).unwrap();
+
+        let mut st_ttf = TextStyle::new("MY_TTF");
+        st_ttf.font_file = "arial.ttf".to_string();
+        doc.text_styles.add(st_ttf).unwrap();
+
+        let missing = find_missing_shx_fonts(&doc, &[]);
+        assert_eq!(
+            missing,
+            vec![
+                "missing_hztxt.shx".to_string(),
+                "missing_romans.shx".to_string(),
+            ]
+        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ REBAR_CODES: dict[str, str] = {
     "%%134": "Φ(R)",   # 冷轧带肋钢筋
 }
 
-_M5_PATTERN = re.compile(r"\\{1,2}M\+5([0-9A-Fa-f]{4})")
+_M5_PATTERN = re.compile(r"(?<!\\)((?:\\\\)*)\\[Mm]\+5([0-9A-Fa-f]{4})")
 _UNICODE_PATTERN = re.compile(r"\\[Uu]\+([0-9A-Fa-f]{4})")
 _UNDERLINE_OVERLINE_RE = re.compile(r"%%[uUoO]")
 _MTEXT_FMT_RE = re.compile(r"\\[fFHWCQATp][^;]*;")
@@ -67,7 +67,14 @@ def aci_label(aci: int) -> str:
 
 
 def _decode_m5_match(match: re.Match[str]) -> str:
-    return bytes.fromhex(match.group(1)).decode("gbk", errors="replace")
+    return match.group(1) + bytes.fromhex(match.group(2)).decode("gbk", errors="replace")
+
+
+def _decode_unicode_match(match: re.Match[str]) -> str:
+    cp = int(match.group(1), 16)
+    if 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+        return match.group(0)
+    return chr(cp)
 
 
 def _replace_rebar_and_symbols(s: str) -> str:
@@ -92,10 +99,10 @@ def decode_cad_text(s: str) -> str:
     """Decode GBK \\M+5, Unicode \\U+, MTEXT formatting, and %% rebar/CAD symbols."""
     if not s:
         return ""
-    if "M+5" in s:
+    if "M+5" in s or "m+5" in s:
         s = _M5_PATTERN.sub(_decode_m5_match, s)
     if "\\U+" in s or "\\u+" in s:
-        s = _UNICODE_PATTERN.sub(lambda m: chr(int(m.group(1), 16)), s)
+        s = _UNICODE_PATTERN.sub(_decode_unicode_match, s)
     s = s.replace("\\P", "\n").replace("\\~", " ")
     s = _MTEXT_FMT_RE.sub("", s)
     s = _MTEXT_TOGGLE_RE.sub("", s)
@@ -107,10 +114,10 @@ def decode_mtext_preserve_layout(s: str) -> str:
     """Decode GBK/Unicode/rebar escapes inside MTEXT while keeping line breaks & formatting."""
     if not s:
         return ""
-    if "M+5" in s:
+    if "M+5" in s or "m+5" in s:
         s = _M5_PATTERN.sub(_decode_m5_match, s)
     if "\\U+" in s or "\\u+" in s:
-        s = _UNICODE_PATTERN.sub(lambda m: chr(int(m.group(1), 16)), s)
+        s = _UNICODE_PATTERN.sub(_decode_unicode_match, s)
     return _replace_rebar_and_symbols(s)
 
 
@@ -133,7 +140,7 @@ def convert_dxf_m5_streaming(src_dxf: Path, dst_dxf: Path) -> None:
             open(tmp_path, "w", encoding="utf-8", newline="") as fout,
         ):
             for line in fin:
-                if "M+5" in line:
+                if "M+5" in line or "m+5" in line:
                     line = _M5_PATTERN.sub(_decode_m5_match, line)
                 fout.write(line)
         os.replace(tmp_path, dst_dxf)

@@ -51,8 +51,20 @@ pub fn build_top_schema() -> Value {
             },
             {
                 "name": "search",
-                "summary": "Search text, MTEXT, MULTILEADER, DIMENSION & ACAD_TABLE cells with CAD coordinates and suggested_bbox",
-                "key_flags": ["--regex", "--layout", "--no-rotate", "--json"],
+                "summary": "Search text, MTEXT, MULTILEADER, DIMENSION, tables & design notes with CAD coordinates and suggested_bbox",
+                "key_flags": ["--regex", "--layout", "--no-rotate", "--limit", "--json"],
+                "output_kind": "json"
+            },
+            {
+                "name": "query",
+                "summary": "Spatial RTree query for normalized CAD entities by bbox, layer, entity type & block name",
+                "key_flags": ["--bbox", "--layer", "--type", "--block", "--include-points", "--limit", "--json"],
+                "output_kind": "json"
+            },
+            {
+                "name": "loops",
+                "summary": "Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text labels",
+                "key_flags": ["--layer", "--bbox", "--min-area", "--no-vertices", "--limit", "--json"],
                 "output_kind": "json"
             },
             {
@@ -75,8 +87,8 @@ pub fn build_top_schema() -> Value {
             },
             {
                 "name": "stats",
-                "summary": "Compute block BOM counts, per-layer lengths & closed areas (optional CSV export)",
-                "key_flags": ["--layer", "--bbox", "--csv-dir", "--json"],
+                "summary": "Compute block BOM counts, per-layer lengths & closed areas, or full per-INSERT/MINSERT instances",
+                "key_flags": ["--instances", "--block", "--layer", "--bbox", "--limit", "--csv-dir", "--json"],
                 "output_kind": "json+optional-csv"
             },
             {
@@ -100,7 +112,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "batch",
                 "summary": "Batch-inspect a folder of DWG/DXF drawings in parallel and build a searchable catalog",
-                "key_flags": ["-o/--out", "--recursive", "--max-files", "--json"],
+                "key_flags": ["-o/--out", "--recursive", "--no-recursive", "--max-files", "--json"],
                 "output_kind": "catalog-files+json"
             },
             {
@@ -117,7 +129,7 @@ pub fn build_top_schema() -> Value {
             },
             {
                 "name": "mcp",
-                "summary": "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (9 consolidated tools, zero Python)",
+                "summary": "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (15 consolidated tools, zero Python)",
                 "key_flags": [],
                 "output_kind": "jsonrpc-stdio"
             },
@@ -189,10 +201,12 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             ],
             "json_output_keys": [
                 "inspect", "preview",
-                "inspect.probe", "inspect.active_layout", "inspect.bbox", "inspect.title_block",
+                "inspect.ok", "inspect.probe", "inspect.active_layout", "inspect.bbox", "inspect.title_block",
                 "inspect.design_notes", "inspect.native_tables", "inspect.grid_tables",
                 "inspect.texts", "inspect.dims", "inspect.geodata", "inspect.xref_status",
                 "inspect.needs_oda_fallback", "inspect.summary_mode", "inspect.texts_total",
+                "inspect.texts_truncated", "inspect.dims_total", "inspect.dims_truncated",
+                "inspect.text_rows_total", "inspect.text_rows_truncated",
                 "inspect.entity_rows_total", "inspect.hint"
             ],
             "examples": [
@@ -203,7 +217,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
         }),
         "search" => json!({
             "command": "search",
-            "summary": "Search text, MTEXT, MULTILEADER, DIMENSION & ACAD_TABLE cells with CAD coordinates",
+            "summary": "Search text, MTEXT, MULTILEADER, DIMENSION, tables & design notes with CAD coordinates",
             "args": [
                 arg_pos("file", "path", true, "Path to .dwg or .dxf file"),
                 arg_pos("pattern", "string", true, "Substring (case-insensitive) or regex pattern (with --regex)")
@@ -212,10 +226,50 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--regex", None, "bool", Some(json!(false)), None, false, "Interpret PATTERN as a regular expression"),
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
+                flag("--limit", None, "integer", Some(json!(100)), None, false, "Maximum number of hits to return"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
-            "json_output_keys": ["ok", "query", "active_layout", "hit_count", "hits"],
-            "examples": ["maiyulao-cad search drawing.dwg \"C30|Φ\" --regex --json"]
+            "json_output_keys": ["ok", "query", "active_layout", "hit_count", "returned_hits", "truncated", "hits"],
+            "examples": ["maiyulao-cad search drawing.dwg \"M10|DN100|DOOR\" --regex --json"]
+        }),
+        "query" => json!({
+            "command": "query",
+            "summary": "Spatial RTree query for normalized CAD entities by bbox, layer, entity type & block name",
+            "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
+            "flags": [
+                flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
+                flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox: xmin,ymin,xmax,ymax"),
+                flag("--layer", None, "csv", None, None, false, "Comma-separated layer filter (e.g. A-WALL,A-DOOR)"),
+                flag("--type", None, "csv", None, None, false, "Comma-separated entity type filter (e.g. LINE,ARC,INSERT)"),
+                flag("--block", None, "string", None, None, false, "Filter entities inside a named block reference"),
+                flag("--include-points", None, "bool", Some(json!(false)), None, false, "Include full geometry vertex coordinates on each entity"),
+                flag("--limit", None, "integer", Some(json!(200)), None, false, "Maximum number of entities to return (0 = unlimited)"),
+                flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
+            ],
+            "json_output_keys": ["ok", "active_layout", "units", "missing_shx_fonts", "total", "returned", "truncated", "entities"],
+            "examples": [
+                "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
+                "maiyulao-cad query drawing.dwg --bbox -100,-100,500,500 --include-points --json"
+            ]
+        }),
+        "loops" => json!({
+            "command": "loops",
+            "summary": "Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text labels",
+            "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
+            "flags": [
+                flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
+                flag("--layer", None, "csv", None, None, false, "Comma-separated layer filter (e.g. A-WALL,A-AREA)"),
+                flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox: xmin,ymin,xmax,ymax"),
+                flag("--min-area", None, "number", Some(json!(0.0)), None, false, "Minimum polygon area in CAD squared units"),
+                flag("--no-vertices", None, "bool", Some(json!(false)), None, false, "Omit polygon vertex coordinates from output"),
+                flag("--limit", None, "integer", Some(json!(200)), None, false, "Maximum number of loops to return (0 = unlimited)"),
+                flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
+            ],
+            "json_output_keys": ["ok", "active_layout", "units", "total", "returned", "truncated", "total_net_area", "total_net_area_m2", "loops"],
+            "examples": [
+                "maiyulao-cad loops drawing.dwg --layer A-WALL --min-area 10 --json",
+                "maiyulao-cad loops drawing.dwg --bbox 0,0,1000,1000 --no-vertices --json"
+            ]
         }),
         "crop" => json!({
             "command": "crop",
@@ -229,7 +283,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--theme", None, "string", Some(json!("color")), Some(&["color", "dark", "bw"]), false, "Color theme"),
                 flag("--max-px", None, "integer", Some(json!(1200)), None, false, "Max output edge in pixels (8..4096)"),
-                flag("--max-kb", None, "integer", Some(json!(120)), None, false, "Target max JPEG size in KB (use <=100 for VLM)"),
+                flag("--max-kb", None, "integer", Some(json!(100)), None, false, "Target max JPEG size in KB (use <=100 for VLM)"),
                 flag("--ctb", None, "path", None, None, false, "Optional AutoCAD .ctb plot-style file"),
                 flag("--grid", None, "bool", Some(json!(false)), None, false, "Overlay CAD world coordinate ruler grid"),
                 flag("--font", None, "path", None, None, false, "Optional explicit TTF/TTC/OTF CJK font file path"),
@@ -278,23 +332,29 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--max-kb", None, "integer", Some(json!(98)), None, false, "Target max KB for exported frame JPEGs"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
-            "json_output_keys": ["ok", "active_layout", "frame_count", "frames", "pdf_path"],
+            "json_output_keys": ["ok", "file", "active_layout", "ucs_deg", "frame_count", "total_frames_detected", "frames_truncated", "frames", "out_dir", "frames_json_path", "combined_pdf_path", "items"],
             "examples": ["maiyulao-cad frames drawing.dwg --json"]
         }),
         "stats" => json!({
             "command": "stats",
-            "summary": "Compute block BOM counts, per-layer lengths & closed areas (optional CSV export)",
+            "summary": "Compute block BOM counts, per-layer lengths & closed areas, or full per-INSERT/MINSERT instances",
             "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
             "flags": [
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
-                flag("--layer", None, "string", None, None, false, "Filter statistics to a specific layer name"),
+                flag("--layer", None, "string", None, None, false, "Filter statistics or instances to a specific layer name"),
                 flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox filter: xmin,ymin,xmax,ymax"),
+                flag("--instances", None, "bool", Some(json!(false)), None, false, "Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes"),
+                flag("--block", None, "string", None, None, false, "Filter --instances output by block name substring"),
+                flag("--limit", None, "integer", Some(json!(500)), None, false, "Max block instances to return when --instances is set"),
                 flag("--csv-dir", None, "path", None, None, false, "Optional directory to export blocks.csv & layers.csv"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
-            "json_output_keys": ["probe", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts", "total_linear_length", "total_closed_area", "by_block", "by_layer"],
-            "examples": ["maiyulao-cad stats drawing.dwg --csv-dir ./bom_csv --json"]
+            "json_output_keys": ["probe", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts", "total_linear_length", "total_closed_area", "by_block", "by_layer", "ok", "units", "total", "returned", "truncated", "instances"],
+            "examples": [
+                "maiyulao-cad stats drawing.dwg --csv-dir ./bom_csv --json",
+                "maiyulao-cad stats drawing.dwg --instances --layer A-DOOR --json"
+            ]
         }),
         "audit" => json!({
             "command": "audit",
@@ -354,7 +414,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             "args": [arg_pos("input_dir", "path", true, "Input directory containing .dwg / .dxf files")],
             "flags": [
                 flag("--out", Some("-o"), "path", None, None, true, "Output catalog directory"),
-                flag("--recursive", None, "bool", Some(json!(false)), None, false, "Recursively scan subdirectories"),
+                flag("--recursive", None, "bool", Some(json!(true)), None, false, "Recursively scan subdirectories (default: true)"),
+                flag("--no-recursive", None, "bool", Some(json!(false)), None, false, "Disable recursive subdirectory scanning"),
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name per drawing"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--max-files", None, "integer", None, None, false, "Optional max number of files to process"),
@@ -376,7 +437,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
             "json_output_keys": ["ok", "query", "total_hits", "matched_drawings", "total_drawings_searched", "results"],
-            "examples": ["maiyulao-cad catalog-search ./catalog \"C30\" --json"]
+            "examples": ["maiyulao-cad catalog-search ./catalog \"TITLE\" --json"]
         }),
         "schema" => json!({
             "command": "schema",
@@ -390,12 +451,13 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
         }),
         "mcp" => json!({
             "command": "mcp",
-            "summary": "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (9 consolidated tools, zero Python)",
+            "summary": "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (15 consolidated tools, zero Python)",
             "args": [],
             "flags": [],
             "mcp_tools": [
-                "cad_inspect", "cad_search", "cad_crop", "cad_frames",
-                "cad_batch", "cad_audit", "cad_diff", "cad_tile", "cad_health"
+                "cad_inspect", "cad_search", "cad_query", "cad_stats", "cad_loops",
+                "cad_crop", "cad_svg", "cad_pdf", "cad_frames", "cad_audit",
+                "cad_health", "cad_annotate", "cad_diff", "cad_tile", "cad_batch"
             ],
             "examples": ["maiyulao-cad mcp"]
         }),

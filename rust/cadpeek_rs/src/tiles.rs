@@ -11,21 +11,25 @@
 //! - Outputs `{out_dir}/{z}/{x}/{y}.{png|jpg}`, `{out_dir}/tilemap.json`, and `{out_dir}/index.html`
 
 use crate::ctb::{parse_ctb_file, CtbMap};
+use crate::fidelity_ext::{collect_mesh_wireframe_edges, extract_proxy_fallback};
 use crate::hatch_table::{
     build_var_width_quads, extract_mtext_inline_aci, fit_table_cell_lines,
     generate_hatch_pattern_segments, MergedTableLayout,
 };
 use crate::render::{
-    append_bulge_arc, build_linetype_tables, elems_to_dash_vec, is_renderable_ps_viewport,
-    load_cached_doc, load_font_bytes, name_fallback_dash_px, transparency_to_alpha_u8,
+    append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
+    effective_text_rot, elems_to_dash_vec, is_renderable_ps_viewport, load_cached_doc,
+    load_font_bytes, name_fallback_dash_px, transparency_to_alpha_u8,
     viewport_model_to_paper_mat, Mat2D, PaletteLut, ThemeMode,
 };
+use crate::shx_font::ShxFontRegistry;
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
-    compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg, entity_bbox_rotated,
-    entity_is_visible, entity_raw_bbox_2d, eval_spline_2d,
-    is_finite_box, ocs_xy, parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
-    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState,
+    compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs, detect_ucs_deg,
+    entity_bbox_rotated_indexed, entity_is_visible, entity_raw_bbox_2d, eval_spline_2d,
+    format_dim_override_text, is_finite_box, ocs_xy, parse_mtext_leading_hw, resolve_active_layout,
+    resolve_insert_xclip_wcs_indexed, resolve_style_wf_h, resolve_table_cell_text, rot_xy,
+    strip_mtext_formatting, strip_mtext_formatting_with_font, text_anchor_ocs, LayerState, XClipMap,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -1152,6 +1156,21 @@ struct TileItem<'a> {
     mat: Mat2D,
     parent_rgb: (u8, u8, u8),
     parent_lt: &'a str,
+    parent_layer: &'a str,
+    vp_clip_world: Option<(f64, f64, f64, f64)>,
+    vp_frozen_idx: Option<usize>,
+}
+
+struct RawTileItem<'a> {
+    source: TileSource<'a>,
+    mat: Mat2D,
+    parent_rgb: (u8, u8, u8),
+    parent_lt: &'a str,
+    parent_layer: &'a str,
+    world_bbox: (f64, f64, f64, f64),
+    is_text_like: bool,
+    vp_clip_world: Option<(f64, f64, f64, f64)>,
+    vp_frozen_idx: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -1182,16 +1201,18 @@ fn expand_insert_to_items<'a>(
     ins: &'a acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    xclip_map: &XClipMap,
     lut: &PaletteLut,
     parent_mat: Mat2D,
     parent_rgb: (u8, u8, u8),
     parent_lt: &'a str,
+    parent_layer: &'a str,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
     depth: usize,
     stack: &mut Vec<String>,
-    out: &mut Vec<(TileSource<'a>, Mat2D, (u8, u8, u8), &'a str, (f64, f64, f64, f64), bool)>,
+    out: &mut Vec<RawTileItem<'a>>,
 ) {
     if depth > 4 || stack.iter().any(|s| s == &ins.block_name) || out.len() > 250_000 {
         return;
@@ -1206,7 +1227,12 @@ fn expand_insert_to_items<'a>(
     let sr = ins.rotation.sin();
     let eff_sx = mir * ins.x_scale();
     let eff_rot = mir * ins.rotation;
-    let ins_rgb = lut.resolve(ins.common.color, &ins.common.layer, layer_states, parent_rgb);
+    let ins_layer: &'a str = if ins.common.layer == "0" && !parent_layer.is_empty() {
+        parent_layer
+    } else {
+        ins.common.layer.as_str()
+    };
+    let ins_rgb = lut.resolve(ins.common.color, ins_layer, layer_states, parent_rgb);
     let ins_lt = if !ins.common.linetype.is_empty() && !ins.common.linetype.eq_ignore_ascii_case("bylayer") {
         ins.common.linetype.as_str()
     } else {
@@ -1235,15 +1261,25 @@ fn expand_insert_to_items<'a>(
                     continue;
                 }
                 match be {
-                    EntityType::Insert(sub) if resolve_insert_xclip_wcs(doc, sub).is_none() => {
+                    EntityType::Insert(sub)
+                        if resolve_insert_xclip_wcs_indexed(doc, xclip_map, sub).is_none() =>
+                    {
                         expand_insert_to_items(
-                            doc, sub, layer_states, blk_bboxes, lut, eff_mat, ins_rgb, ins_lt,
-                            cos_a, sin_a, do_rot, depth + 1, stack, out,
+                            doc, sub, layer_states, blk_bboxes, xclip_map, lut, eff_mat, ins_rgb,
+                            ins_lt, ins_layer, cos_a, sin_a, do_rot, depth + 1, stack, out,
                         );
                     }
                     _ => {
                         let raw_b = entity_raw_bbox_2d(be).or_else(|| {
-                            entity_bbox_rotated(doc, be, blk_bboxes, 1.0, 0.0, false)
+                            entity_bbox_rotated_indexed(
+                                doc,
+                                be,
+                                blk_bboxes,
+                                Some(xclip_map),
+                                1.0,
+                                0.0,
+                                false,
+                            )
                         });
                         if let Some((bx0, by0, bx1, by1)) = raw_b {
                             let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
@@ -1260,14 +1296,17 @@ fn expand_insert_to_items<'a>(
                                 ymax = ymax.max(ry);
                             }
                             if is_finite_box((xmin, ymin, xmax, ymax)) {
-                                out.push((
-                                    TileSource::Entity(be),
-                                    eff_mat,
-                                    ins_rgb,
-                                    ins_lt,
-                                    (xmin, ymin, xmax, ymax),
-                                    is_text_like_entity(be),
-                                ));
+                                out.push(RawTileItem {
+                                    source: TileSource::Entity(be),
+                                    mat: eff_mat,
+                                    parent_rgb: ins_rgb,
+                                    parent_lt: ins_lt,
+                                    parent_layer: ins_layer,
+                                    world_bbox: (xmin, ymin, xmax, ymax),
+                                    is_text_like: is_text_like_entity(be),
+                                    vp_clip_world: None,
+                                    vp_frozen_idx: None,
+                                });
                             }
                         }
                     }
@@ -1285,15 +1324,23 @@ fn expand_insert_to_items<'a>(
         let (wx, wy) = parent_mat.apply(ox, oy);
         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
         let pad = (att.height.abs() * att.value.chars().count().max(2) as f64).max(1e-4);
-        let a_rgb = lut.resolve(att.common.color, &att.common.layer, layer_states, ins_rgb);
-        out.push((
-            TileSource::Attribute(att),
-            parent_mat,
-            a_rgb,
-            ins_lt,
-            (rx - pad, ry - pad, rx + pad, ry + pad),
-            true,
-        ));
+        let att_layer = if att.common.layer == "0" && !ins_layer.is_empty() {
+            ins_layer
+        } else {
+            att.common.layer.as_str()
+        };
+        let a_rgb = lut.resolve(att.common.color, att_layer, layer_states, ins_rgb);
+        out.push(RawTileItem {
+            source: TileSource::Attribute(att),
+            mat: parent_mat,
+            parent_rgb: a_rgb,
+            parent_lt: ins_lt,
+            parent_layer: ins_layer,
+            world_bbox: (rx - pad, ry - pad, rx + pad, ry + pad),
+            is_text_like: true,
+            vp_clip_world: None,
+            vp_frozen_idx: None,
+        });
     }
 }
 
@@ -1430,10 +1477,14 @@ impl<'a> TileProj<'a> {
     }
 }
 
-struct TileCtx<'a> {
+struct TileCtx<'a, 'b> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     text_styles: &'a HashMap<String, (f64, f64)>,
+    text_style_fonts: &'a HashMap<String, (String, String)>,
+    shx_registry: &'a Arc<ShxFontRegistry>,
+    xclip_map: &'a XClipMap,
+    vp_frozen_layers: Option<&'a HashSet<String>>,
     linetypes: &'a HashMap<String, Vec<f64>>,
     lt_by_handle: &'a HashMap<Handle, String>,
     global_lt_scale: f64,
@@ -1442,14 +1493,56 @@ struct TileCtx<'a> {
     pixmap: Pixmap,
     clip_mask: Option<Mask>,
     font: Option<&'a Arc<Font>>,
-    glyph_cache: HashMap<(char, u16), (Metrics, Vec<u8>)>,
+    glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
     stroke_w: f32,
     subpixel_cull: bool,
     drawn: usize,
 }
 
-impl<'a> TileCtx<'a> {
-    fn resolve_entity_linetype_name(&self, e: &EntityType, parent_lt: &str) -> String {
+impl<'a, 'b> TileCtx<'a, 'b> {
+    #[inline]
+    fn style_font_name<'s>(&'s self, style_name: &str) -> &'s str {
+        self.text_style_fonts
+            .get(&style_name.to_ascii_lowercase())
+            .map(|(ff, _)| ff.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn effective_layer<'s>(&self, raw_layer: &'s str, parent_layer: &'s str) -> &'s str {
+        if raw_layer == "0" && !parent_layer.is_empty() {
+            parent_layer
+        } else {
+            raw_layer
+        }
+    }
+
+    fn build_quad_clip_mask(&self, corners_world: [(f64, f64); 4]) -> Option<Mask> {
+        let mut pb = PathBuilder::new();
+        for (i, &(wx, wy)) in corners_world.iter().enumerate() {
+            let (px, py) = self.proj.to_px(wx, wy);
+            if !px.is_finite() || !py.is_finite() {
+                return None;
+            }
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        pb.close();
+        let path = pb.finish()?;
+        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())?;
+        mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
+        if let Some(ref outer) = self.clip_mask {
+            for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
+                *m = ((*m as u16 * o as u16) / 255) as u8;
+            }
+        }
+        Some(mask)
+    }
+
+    fn resolve_entity_linetype_name(&self, e: &EntityType, eff_layer: &str, parent_lt: &str) -> String {
         let c = e.common();
         let raw = if !c.linetype.is_empty() {
             c.linetype.to_ascii_lowercase()
@@ -1464,7 +1557,7 @@ impl<'a> TileCtx<'a> {
         if raw.is_empty() || raw == "bylayer" {
             return self
                 .layer_states
-                .get(&c.layer)
+                .get(&eff_layer.to_ascii_lowercase())
                 .map(|ls| ls.linetype.to_ascii_lowercase())
                 .unwrap_or_else(|| "continuous".to_string());
         }
@@ -1622,6 +1715,94 @@ impl<'a> TileCtx<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_style(
+        &mut self,
+        style_name: Option<&str>,
+        text: &str,
+        wx: f64,
+        wy: f64,
+        height_world: f64,
+        rot_rad: f64,
+        width_factor: f64,
+        align_x: f32,
+        align_y: f32,
+        underlined: bool,
+        rgb: (u8, u8, u8),
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(sname) = style_name {
+            if let Some((primary_shx, bigfont_shx)) = self
+                .text_style_fonts
+                .get(&sname.to_ascii_lowercase())
+                .map(|(p, b)| (p.as_str(), b.as_str()))
+            {
+                if !primary_shx.is_empty() || !bigfont_shx.is_empty() {
+                    let h_abs = height_world.abs();
+                    if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
+                        text,
+                        primary_shx,
+                        bigfont_shx,
+                        h_abs,
+                        width_factor,
+                    ) {
+                        if h_abs * self.proj.px_scale() < 1.5 {
+                            return;
+                        }
+                        let dx = -total_w * (align_x as f64);
+                        let dy = -h_abs * (align_y as f64);
+                        let cr = rot_rad.cos();
+                        let sr = rot_rad.sin();
+                        let mut any = false;
+                        for poly in &polylines {
+                            if poly.len() < 2 {
+                                continue;
+                            }
+                            let wpts: Vec<(f64, f64)> = poly
+                                .iter()
+                                .map(|&(lx, ly)| {
+                                    let rx = lx + dx;
+                                    let ry = ly + dy;
+                                    (wx + rx * cr - ry * sr, wy + rx * sr + ry * cr)
+                                })
+                                .collect();
+                            self.stroke_world_pts(&wpts, false, rgb, 0.85);
+                            any = true;
+                        }
+                        if underlined && total_w > 1e-6 {
+                            let uy = dy - h_abs * 0.12;
+                            let p0 = (wx + dx * cr - uy * sr, wy + dx * sr + uy * cr);
+                            let p1 = (
+                                wx + (dx + total_w) * cr - uy * sr,
+                                wy + (dx + total_w) * sr + uy * cr,
+                            );
+                            self.stroke_world_pts(&[p0, p1], false, rgb, 0.85);
+                            any = true;
+                        }
+                        if any {
+                            self.drawn += 1;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.draw_text_styled_u(
+            text,
+            wx,
+            wy,
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            underlined,
+            rgb,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_styled_u(
         &mut self,
         text: &str,
@@ -1662,7 +1843,7 @@ impl<'a> TileCtx<'a> {
         let cos_r = eff_rot.cos() as f32;
         let sin_r = eff_rot.sin() as f32;
 
-        let chars: Vec<char> = text.chars().take(120).take_while(|&c| c != '\r' && c != '\n').collect();
+        let chars: Vec<char> = text.chars().take(512).take_while(|&c| c != '\r' && c != '\n').collect();
         if chars.is_empty() {
             return;
         }
@@ -1766,12 +1947,33 @@ impl<'a> TileCtx<'a> {
         }
     }
 
-    fn draw_attribute(&mut self, att: &AttributeEntity, mat: Mat2D, parent_rgb: (u8, u8, u8)) {
+    fn draw_attribute(
+        &mut self,
+        att: &AttributeEntity,
+        mat: Mat2D,
+        parent_rgb: (u8, u8, u8),
+        parent_layer: &str,
+    ) {
         if att.flags.invisible {
             return;
         }
+        let eff_layer = self.effective_layer(&att.common.layer, parent_layer);
+        if !self
+            .layer_states
+            .get(&eff_layer.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if let Some(vp_frozen) = self.vp_frozen_layers {
+            if vp_frozen.contains(&eff_layer.to_ascii_lowercase()) {
+                return;
+            }
+        }
         let underlined = cad_text_has_underline(&att.value);
-        let txt = decode_cad_text_rs(&att.value).trim().to_string();
+        let font_name = self.style_font_name(&att.text_style);
+        let txt = decode_cad_text_with_font_rs(&att.value, font_name).trim().to_string();
         if txt.is_empty() {
             return;
         }
@@ -1801,13 +2003,15 @@ impl<'a> TileCtx<'a> {
         let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
         let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
         let (wx, wy) = mat.apply(ox, oy);
-        let a_rgb = self.lut.resolve(att.common.color, &att.common.layer, self.layer_states, parent_rgb);
-        self.draw_text_styled_u(
+        let a_rgb = self.lut.resolve(att.common.color, eff_layer, self.layer_states, parent_rgb);
+        let eff_rot = effective_text_rot(att.rotation, att.normal.z, &mat);
+        self.draw_text_with_style(
+            Some(&att.text_style),
             &txt,
             wx,
             wy,
             eff_h * mat.scale_est(),
-            att.rotation,
+            eff_rot,
             wf,
             align_x,
             align_y,
@@ -1822,6 +2026,7 @@ impl<'a> TileCtx<'a> {
         mat: Mat2D,
         parent_rgb: (u8, u8, u8),
         parent_lt: &str,
+        parent_layer: &str,
         depth: usize,
         stack: &mut Vec<String>,
     ) {
@@ -1839,7 +2044,7 @@ impl<'a> TileCtx<'a> {
         stack.push(bname.to_string());
         for h in &br.entity_handles {
             if let Some(be) = self.doc.get_entity(*h) {
-                self.draw_entity(be, eff_mat, parent_rgb, parent_lt, depth + 1, stack);
+                self.draw_entity(be, eff_mat, parent_rgb, parent_lt, parent_layer, depth + 1, stack);
             }
         }
         stack.pop();
@@ -1851,6 +2056,7 @@ impl<'a> TileCtx<'a> {
         mat: Mat2D,
         parent_rgb: (u8, u8, u8),
         parent_lt: &str,
+        parent_layer: &str,
         depth: usize,
         stack: &mut Vec<String>,
     ) {
@@ -1858,11 +2064,26 @@ impl<'a> TileCtx<'a> {
             return;
         }
         let c = e.common();
-        let rgb = self.lut.resolve(c.color, &c.layer, self.layer_states, parent_rgb);
-        let mut lw_mul = self.lut.lw_mul(c.color, &c.layer, self.layer_states);
+        let eff_layer = self.effective_layer(&c.layer, parent_layer);
+        let eff_layer_lower = eff_layer.to_ascii_lowercase();
+        if !self
+            .layer_states
+            .get(&eff_layer_lower)
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if let Some(vp_frozen) = self.vp_frozen_layers {
+            if vp_frozen.contains(&eff_layer_lower) {
+                return;
+            }
+        }
+        let rgb = self.lut.resolve(c.color, eff_layer, self.layer_states, parent_rgb);
+        let mut lw_mul = self.lut.lw_mul(c.color, eff_layer, self.layer_states);
         if (lw_mul - 1.0).abs() <= 0.02 {
             let mm = match c.line_weight {
-                LineWeight::ByLayer => self.layer_states.get(&c.layer).and_then(|ls| ls.lineweight_mm),
+                LineWeight::ByLayer => self.layer_states.get(&eff_layer_lower).and_then(|ls| ls.lineweight_mm),
                 LineWeight::Value(_) => c.line_weight.millimeters(),
                 _ => None,
             };
@@ -1871,7 +2092,7 @@ impl<'a> TileCtx<'a> {
             }
         }
         let px_scale = self.proj.px_scale() * mat.scale_est();
-        let lt_name = self.resolve_entity_linetype_name(e, parent_lt);
+        let lt_name = self.resolve_entity_linetype_name(e, eff_layer, parent_lt);
         let dash = self.resolve_stroke_dash(&lt_name, c.linetype_scale, px_scale);
         let alpha_u8 = transparency_to_alpha_u8(c.transparency);
 
@@ -1910,6 +2131,7 @@ impl<'a> TileCtx<'a> {
                     self.stroke_world_pts_dashed(&center_pts, lp.is_closed, rgb, lw_mul, dash);
                     return;
                 }
+                let b_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
                 local_pts.push(ocs_xy(lp.normal.z, lp.vertices[0].location.x, lp.vertices[0].location.y));
                 for i in 0..segs {
@@ -1917,7 +2139,7 @@ impl<'a> TileCtx<'a> {
                     let v1 = &lp.vertices[(i + 1) % n];
                     let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
                     let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
-                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge, px_scale);
+                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * b_sign, px_scale);
                 }
                 let world_pts: Vec<(f64, f64)> = local_pts.into_iter().map(|(x, y)| mat.apply(x, y)).collect();
                 let eff_mul = if lp.constant_width > 1e-6 {
@@ -1935,12 +2157,15 @@ impl<'a> TileCtx<'a> {
                 let n = p.vertices.len();
                 let closed = p.flags.is_closed();
                 let segs = if closed { n } else { n - 1 };
+                let b_sign = if p.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let mut pts = Vec::with_capacity(n + 8);
-                pts.push((p.vertices[0].location.x, p.vertices[0].location.y));
+                pts.push(ocs_xy(p.normal.z, p.vertices[0].location.x, p.vertices[0].location.y));
                 for i in 0..segs {
                     let v0 = &p.vertices[i];
                     let v1 = &p.vertices[(i + 1) % n];
-                    append_bulge_arc(&mut pts, (v0.location.x, v0.location.y), (v1.location.x, v1.location.y), v0.bulge, px_scale);
+                    let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
+                    let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
+                    append_bulge_arc(&mut pts, p0, p1, v0.bulge * b_sign, px_scale);
                 }
                 let wpts: Vec<(f64, f64)> = pts.into_iter().map(|(x, y)| mat.apply(x, y)).collect();
                 self.stroke_world_pts_dashed(&wpts, closed, rgb, lw_mul, dash);
@@ -2258,22 +2483,29 @@ impl<'a> TileCtx<'a> {
                 let txt = strip_mtext_formatting(&ml.context.text_string);
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
-                    self.draw_text_styled(&txt, wx, wy, ml.context.text_height * mat.scale_est(), 0.0, 0.78, 0.0, 0.5, rgb);
+                    let eff_rot = effective_text_rot(ml.context.text_rotation, ml.context.text_normal.z, &mat);
+                    self.draw_text_styled(&txt, wx, wy, ml.context.text_height * mat.scale_est(), eff_rot, 0.78, 0.0, 0.5, rgb);
                 }
             }
             EntityType::Dimension(d) => {
                 let base = d.base();
                 if !base.block_name.is_empty() && self.doc.block_records.get(&base.block_name).is_some() {
-                    self.draw_block(&base.block_name, mat, rgb, &lt_name, depth, stack);
+                    self.draw_block(&base.block_name, mat, rgb, &lt_name, eff_layer, depth, stack);
                 } else {
                     let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                    let shown = if !ov.is_empty() && ov != "<>" {
+                    let m = d.measurement();
+                    let shown = if m.is_finite() {
+                        format_dim_override_text(&ov, m)
+                    } else if !ov.is_empty() && ov != "<>" {
                         ov
                     } else {
-                        format!("{:.1}", d.measurement())
+                        String::new()
                     };
-                    let (wx, wy) = mat.apply(base.text_middle_point.x, base.text_middle_point.y);
-                    self.draw_text_styled(&shown, wx, wy, 2.5 * mat.scale_est(), base.text_rotation, 0.8, 0.5, 0.5, rgb);
+                    if !shown.is_empty() {
+                        let (wx, wy) = mat.apply(base.text_middle_point.x, base.text_middle_point.y);
+                        let eff_rot = effective_text_rot(base.text_rotation, base.normal.z, &mat);
+                        self.draw_text_styled(&shown, wx, wy, 2.5 * mat.scale_est(), eff_rot, 0.8, 0.5, 0.5, rgb);
+                    }
                 }
             }
             EntityType::Table(tb) => {
@@ -2286,7 +2518,7 @@ impl<'a> TileCtx<'a> {
                         .unwrap_or(false);
                 if has_blk {
                     let tmat = mat.mul(&Mat2D::from_insert(tb.insertion_point.x, tb.insertion_point.y, 1.0, 1.0, 0.0));
-                    self.draw_block(&tb.block_name, tmat, rgb, &lt_name, depth, stack);
+                    self.draw_block(&tb.block_name, tmat, rgb, &lt_name, eff_layer, depth, stack);
                 } else if let Some(layout) = MergedTableLayout::from_table(tb) {
                     for (x0, x1, y) in layout.horiz_segments() {
                         self.stroke_world_pts(&[mat.apply(x0, y), mat.apply(x1, y)], false, rgb, 0.85);
@@ -2322,7 +2554,8 @@ impl<'a> TileCtx<'a> {
             }
             EntityType::Text(t) => {
                 let underlined = cad_text_has_underline(&t.value);
-                let txt = decode_cad_text_rs(&t.value).trim().to_string();
+                let font_name = self.style_font_name(&t.style);
+                let txt = decode_cad_text_with_font_rs(&t.value, font_name).trim().to_string();
                 if !txt.is_empty() {
                     let v_align_default = match t.vertical_alignment {
                         TextVerticalAlignment::Top => 1.0f32,
@@ -2330,10 +2563,10 @@ impl<'a> TileCtx<'a> {
                         _ => 0.0f32,
                     };
                     let (base_wf, eff_h) = resolve_style_wf_h(self.text_styles, &t.style, Some(t.width_factor), t.height, 0.88);
-                    let (wf, align_x, align_y, anchor) = match t.horizontal_alignment {
-                        TextHorizontalAlignment::Center => (base_wf, 0.5f32, v_align_default, t.alignment_point.unwrap_or(t.insertion_point)),
-                        TextHorizontalAlignment::Middle => (base_wf, 0.5f32, 0.5f32, t.alignment_point.unwrap_or(t.insertion_point)),
-                        TextHorizontalAlignment::Right => (base_wf, 1.0f32, v_align_default, t.alignment_point.unwrap_or(t.insertion_point)),
+                    let (wf, align_x, align_y) = match t.horizontal_alignment {
+                        TextHorizontalAlignment::Center => (base_wf, 0.5f32, v_align_default),
+                        TextHorizontalAlignment::Middle => (base_wf, 0.5f32, 0.5f32),
+                        TextHorizontalAlignment::Right => (base_wf, 1.0f32, v_align_default),
                         TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
                             let p0 = t.insertion_point;
                             let p1 = t.alignment_point.unwrap_or(p0);
@@ -2344,25 +2577,32 @@ impl<'a> TileCtx<'a> {
                             } else {
                                 base_wf
                             };
-                            (fit_wf, 0.0f32, v_align_default, p0)
+                            (fit_wf, 0.0f32, v_align_default)
                         }
-                        _ => {
-                            let pt = if matches!(t.vertical_alignment, TextVerticalAlignment::Top | TextVerticalAlignment::Middle) {
-                                t.alignment_point.unwrap_or(t.insertion_point)
-                            } else {
-                                t.insertion_point
-                            };
-                            (base_wf, 0.0f32, v_align_default, pt)
-                        }
+                        _ => (base_wf, 0.0f32, v_align_default),
                     };
-                    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+                    let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    self.draw_text_styled_u(&txt, wx, wy, eff_h * mat.scale_est(), t.rotation, wf, align_x, align_y, underlined, rgb);
+                    let eff_rot = effective_text_rot(t.rotation, t.normal.z, &mat);
+                    self.draw_text_with_style(
+                        Some(&t.style),
+                        &txt,
+                        wx,
+                        wy,
+                        eff_h * mat.scale_est(),
+                        eff_rot,
+                        wf,
+                        align_x,
+                        align_y,
+                        underlined,
+                        rgb,
+                    );
                 }
             }
             EntityType::MText(m) => {
                 let underlined = cad_text_has_underline(&m.value);
-                let raw = decode_cad_text_rs(&m.value);
+                let font_name = self.style_font_name(&m.style);
+                let raw = decode_cad_text_with_font_rs(&m.value, font_name);
                 let (base_wf, base_h) = resolve_style_wf_h(self.text_styles, &m.style, None, m.height, 0.78);
                 let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
                 let mtext_rgb = if let Some(aci) = extract_mtext_inline_aci(&raw) {
@@ -2371,13 +2611,13 @@ impl<'a> TileCtx<'a> {
                         256 => Color::ByLayer,
                         idx => Color::from_index(idx),
                     };
-                    self.lut.resolve(oc, &c.layer, self.layer_states, parent_rgb)
+                    self.lut.resolve(oc, eff_layer, self.layer_states, parent_rgb)
                 } else {
                     rgb
                 };
                 let mut lines: Vec<String> = Vec::new();
-                for part in raw.split("\\P") {
-                    let clean = strip_mtext_formatting(part);
+                for part in raw.replace("\\p", "\\P").split("\\P") {
+                    let clean = strip_mtext_formatting_with_font(part, font_name);
                     if !clean.is_empty() {
                         lines.push(clean);
                     }
@@ -2402,6 +2642,7 @@ impl<'a> TileCtx<'a> {
                 let n_lines = lines.len() as f64;
                 let cr = m.rotation.cos();
                 let sr = m.rotation.sin();
+                let eff_rot = effective_text_rot(m.rotation, m.normal.z, &mat);
                 for (li, line) in lines.iter().enumerate() {
                     let local_dy = match v_mode {
                         0 => -((li as f64) + 0.5) * line_step,
@@ -2411,15 +2652,31 @@ impl<'a> TileCtx<'a> {
                     let lx = m.insertion_point.x - local_dy * sr;
                     let ly = m.insertion_point.y + local_dy * cr;
                     let (wx, wy) = mat.apply(lx, ly);
-                    self.draw_text_styled_u(line, wx, wy, h_world, m.rotation, wf, align_x, 0.5, underlined, mtext_rgb);
+                    self.draw_text_with_style(
+                        Some(&m.style),
+                        line,
+                        wx,
+                        wy,
+                        h_world,
+                        eff_rot,
+                        wf,
+                        align_x,
+                        0.5,
+                        underlined,
+                        mtext_rgb,
+                    );
                 }
             }
-            EntityType::AttributeEntity(att) => self.draw_attribute(att, mat, parent_rgb),
+            EntityType::AttributeEntity(att) => self.draw_attribute(att, mat, parent_rgb, parent_layer),
             EntityType::Tolerance(tol) => {
                 let txt = strip_mtext_formatting(&tol.text);
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-                    let rot = tol.direction.y.atan2(tol.direction.x);
+                    let rot = effective_text_rot(
+                        tol.direction.y.atan2(tol.direction.x),
+                        tol.normal.z,
+                        &mat,
+                    );
                     self.draw_text_styled(&txt, wx, wy, 3.0 * mat.scale_est(), rot, 0.85, 0.0, 0.5, rgb);
                 }
             }
@@ -2428,6 +2685,79 @@ impl<'a> TileCtx<'a> {
                 let d = 1.6 / self.proj.px_scale().max(1e-9);
                 self.stroke_world_pts(&[(wx - d, wy), (wx + d, wy)], false, rgb, 0.75);
                 self.stroke_world_pts(&[(wx, wy - d), (wx, wy + d)], false, rgb, 0.75);
+            }
+            EntityType::Mesh(_)
+            | EntityType::PolyfaceMesh(_)
+            | EntityType::PolygonMesh(_) => {
+                let edges = collect_mesh_wireframe_edges(e);
+                for (p0, p1) in edges {
+                    self.stroke_world_pts_dashed(
+                        &[mat.apply(p0.0, p0.1), mat.apply(p1.0, p1.1)],
+                        false,
+                        rgb,
+                        lw_mul,
+                        dash.clone(),
+                    );
+                }
+            }
+            EntityType::RasterImage(img) => {
+                let w_px = img.size.x;
+                let h_px = img.size.y;
+                if w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0 {
+                    let ux = img.u_vector.x * w_px;
+                    let uy = img.u_vector.y * w_px;
+                    let vx = img.v_vector.x * h_px;
+                    let vy = img.v_vector.y * h_px;
+                    let p0 = mat.apply(img.insertion_point.x, img.insertion_point.y);
+                    let p1 = mat.apply(img.insertion_point.x + ux, img.insertion_point.y + uy);
+                    let p2 = mat.apply(img.insertion_point.x + ux + vx, img.insertion_point.y + uy + vy);
+                    let p3 = mat.apply(img.insertion_point.x + vx, img.insertion_point.y + vy);
+                    let border_rgb = (138, 152, 172);
+                    let cross_rgb = (206, 214, 224);
+                    let bdash = StrokeDash::new(vec![6.0, 4.0], 0.0);
+                    self.stroke_world_pts_dashed(&[p0, p1, p2, p3], true, border_rgb, 1.0, bdash);
+                    self.stroke_world_pts(&[p0, p2], false, cross_rgb, 0.7);
+                    self.stroke_world_pts(&[p1, p3], false, cross_rgb, 0.7);
+                }
+            }
+            EntityType::Extended(_) | EntityType::Unknown(_) => {
+                if let Some(pf) = extract_proxy_fallback(e) {
+                    if !pf.polylines.is_empty() || !pf.texts.is_empty() {
+                        for poly in &pf.polylines {
+                            if poly.len() >= 2 {
+                                let wpts: Vec<(f64, f64)> =
+                                    poly.iter().map(|&(x, y)| mat.apply(x, y)).collect();
+                                self.stroke_world_pts_dashed(&wpts, false, rgb, lw_mul, dash.clone());
+                            }
+                        }
+                        let eff_rot = effective_text_rot(0.0, 1.0, &mat);
+                        for (tx, ty, th, txt) in &pf.texts {
+                            let trimmed = txt.trim();
+                            if !trimmed.is_empty() {
+                                let (wx, wy) = mat.apply(*tx, *ty);
+                                self.draw_text_styled(
+                                    trimmed,
+                                    wx,
+                                    wy,
+                                    th.abs().max(1.0) * mat.scale_est(),
+                                    eff_rot,
+                                    0.85,
+                                    0.0,
+                                    0.0,
+                                    rgb,
+                                );
+                            }
+                        }
+                    } else if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                        let corners = [
+                            mat.apply(x0, y0),
+                            mat.apply(x1, y0),
+                            mat.apply(x1, y1),
+                            mat.apply(x0, y1),
+                        ];
+                        self.stroke_world_pts_dashed(&corners, true, rgb, lw_mul, dash);
+                    }
+                }
             }
             EntityType::Wipeout(w) => {
                 let verts = w.world_boundary_vertices();
@@ -2438,6 +2768,20 @@ impl<'a> TileCtx<'a> {
                 }
             }
             EntityType::Insert(ins) => {
+                let old_mask = self.clip_mask.clone();
+                if let Some((cx0, cy0, cx1, cy1)) =
+                    resolve_insert_xclip_wcs_indexed(self.doc, self.xclip_map, ins)
+                {
+                    let corners = [
+                        mat.apply(cx0, cy0),
+                        mat.apply(cx1, cy0),
+                        mat.apply(cx1, cy1),
+                        mat.apply(cx0, cy1),
+                    ];
+                    if let Some(m) = self.build_quad_clip_mask(corners) {
+                        self.clip_mask = Some(m);
+                    }
+                }
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let cols = ins.column_count.max(1).min(100) as usize;
                 let rows = ins.row_count.max(1).min(100) as usize;
@@ -2452,11 +2796,12 @@ impl<'a> TileCtx<'a> {
                         let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
                         let oy = ins.insert_point.y + gx * sr + gy * cr;
                         let sub_mat = mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
-                        self.draw_block(&ins.block_name, sub_mat, rgb, &lt_name, depth, stack);
+                        self.draw_block(&ins.block_name, sub_mat, rgb, &lt_name, eff_layer, depth, stack);
                     }
                 }
+                self.clip_mask = old_mask;
                 for att in &ins.attributes {
-                    self.draw_attribute(att, mat, rgb);
+                    self.draw_attribute(att, mat, rgb, eff_layer);
                 }
             }
             _ => {}
@@ -2741,14 +3086,15 @@ const TILE_META = {meta_json};
 }
 
 fn collect_text_label_points(
-    raw_items: &[(TileSource<'_>, Mat2D, (u8, u8, u8), &str, (f64, f64, f64, f64), bool)],
+    raw_items: &[RawTileItem<'_>],
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
 ) -> Vec<(f64, f64, String)> {
     let mut out = Vec::new();
-    for (src, mat, _, _, _, _) in raw_items {
-        match src {
+    for item in raw_items {
+        let mat = &item.mat;
+        match item.source {
             TileSource::Entity(EntityType::Text(t)) => {
                 let clean: String = decode_cad_text_rs(&t.value)
                     .split_whitespace()
@@ -2757,24 +3103,7 @@ fn collect_text_label_points(
                 if clean.is_empty() {
                     continue;
                 }
-                let anchor = match t.horizontal_alignment {
-                    TextHorizontalAlignment::Center
-                    | TextHorizontalAlignment::Middle
-                    | TextHorizontalAlignment::Right => {
-                        t.alignment_point.unwrap_or(t.insertion_point)
-                    }
-                    _ => {
-                        if matches!(
-                            t.vertical_alignment,
-                            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-                        ) {
-                            t.alignment_point.unwrap_or(t.insertion_point)
-                        } else {
-                            t.insertion_point
-                        }
-                    }
-                };
-                let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+                let (ox, oy) = text_anchor_ocs(t);
                 let (wx, wy) = mat.apply(ox, oy);
                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 if rx.is_finite() && ry.is_finite() {
@@ -2851,6 +3180,39 @@ pub fn generate_tiles_rs(
     font_path: Option<&str>,
     ctb_path: Option<&str>,
 ) -> Result<TilePyramidOutcome, String> {
+    generate_tiles_with_shx_rs(
+        path_str,
+        out_dir,
+        layout_arg,
+        auto_rotate,
+        theme,
+        min_zoom,
+        max_zoom,
+        tile_size,
+        format,
+        epsg_override,
+        font_path,
+        ctb_path,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_tiles_with_shx_rs(
+    path_str: &str,
+    out_dir: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    min_zoom: u32,
+    max_zoom: u32,
+    tile_size: u32,
+    format: &str,
+    epsg_override: Option<u32>,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    shx_dir: Option<&str>,
+) -> Result<TilePyramidOutcome, String> {
     let t0 = Instant::now();
     let fmt = match format.to_ascii_lowercase().as_str() {
         "png" => "png",
@@ -2880,6 +3242,7 @@ pub fn generate_tiles_rs(
         });
 
     let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
+    let xclip_map = XClipMap::from_doc(&doc);
 
     // Compute unrotated raw CAD bbox first so geographic-degree detection works cleanly
     let mut raw_boxes = Vec::new();
@@ -2887,7 +3250,15 @@ pub fn generate_tiles_rs(
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
-        if let Some(eb) = entity_bbox_rotated(&doc, e, &blk_bboxes, 1.0, 0.0, false) {
+        if let Some(eb) = entity_bbox_rotated_indexed(
+            &doc,
+            e,
+            &blk_bboxes,
+            Some(&xclip_map),
+            1.0,
+            0.0,
+            false,
+        ) {
             raw_boxes.push(eb);
         }
     }
@@ -2929,8 +3300,7 @@ pub fn generate_tiles_rs(
         .collect();
     let expand_top_inserts = vis_ents.len() <= 8;
 
-    let mut raw_items: Vec<(TileSource<'_>, Mat2D, (u8, u8, u8), &str, (f64, f64, f64, f64), bool)> =
-        Vec::with_capacity(vis_ents.len());
+    let mut raw_items: Vec<RawTileItem<'_>> = Vec::with_capacity(vis_ents.len());
     let mut smart_boxes = Vec::with_capacity(vis_ents.len());
     let mut ps_viewports = Vec::new();
 
@@ -2943,7 +3313,7 @@ pub fn generate_tiles_rs(
         }
         if expand_top_inserts {
             if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs(&doc, ins).is_none() {
+                if resolve_insert_xclip_wcs_indexed(&doc, &xclip_map, ins).is_none() {
                     let mut stack = Vec::new();
                     let before = raw_items.len();
                     expand_insert_to_items(
@@ -2951,10 +3321,12 @@ pub fn generate_tiles_rs(
                         ins,
                         &layer_states,
                         &blk_bboxes,
+                        &xclip_map,
                         &lut,
                         Mat2D::identity(),
                         default_rgb,
                         "continuous",
+                        "",
                         cos_a,
                         sin_a,
                         do_rot,
@@ -2963,27 +3335,44 @@ pub fn generate_tiles_rs(
                         &mut raw_items,
                     );
                     for item in &raw_items[before..] {
-                        smart_boxes.push(item.4);
+                        smart_boxes.push(item.world_bbox);
                     }
                     continue;
                 }
             }
         }
-        if let Some(wb) = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot) {
+        if let Some(wb) = entity_bbox_rotated_indexed(
+            &doc,
+            e,
+            &blk_bboxes,
+            Some(&xclip_map),
+            cos_a,
+            sin_a,
+            do_rot,
+        ) {
             smart_boxes.push(wb);
-            raw_items.push((
-                TileSource::Entity(e),
-                Mat2D::identity(),
-                default_rgb,
-                "continuous",
-                wb,
-                is_text_like_entity(e),
-            ));
+            raw_items.push(RawTileItem {
+                source: TileSource::Entity(e),
+                mat: Mat2D::identity(),
+                parent_rgb: default_rgb,
+                parent_lt: "continuous",
+                parent_layer: "",
+                world_bbox: wb,
+                is_text_like: is_text_like_entity(e),
+                vp_clip_world: None,
+                vp_frozen_idx: None,
+            });
         }
     }
 
     // Also index PaperSpace VIEWPORT contents if sheet is PaperSpace-only
+    let mut vp_frozen_sets: Vec<HashSet<String>> = Vec::new();
     if !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
+        let layer_name_by_handle: HashMap<Handle, String> = doc
+            .layers
+            .iter()
+            .map(|ly| (ly.handle, ly.name.to_ascii_lowercase()))
+            .collect();
         if let Some(br) = doc.block_records.get("*Model_Space") {
             let msp_ents: Vec<&EntityType> = br
                 .entity_handles
@@ -2995,11 +3384,37 @@ pub fn generate_tiles_rs(
                 let hw = vpe.width * 0.5;
                 let hh = vpe.height * 0.5;
                 let vp_clip = (vpe.center.x - hw, vpe.center.y - hh, vpe.center.x + hw, vpe.center.y + hh);
+                let mut frozen = HashSet::new();
+                for fh in &vpe.frozen_layers {
+                    if let Some(lname) = layer_name_by_handle.get(fh) {
+                        frozen.insert(lname.clone());
+                    }
+                }
+                let frozen_idx = if frozen.is_empty() {
+                    None
+                } else {
+                    let idx = vp_frozen_sets.len();
+                    vp_frozen_sets.push(frozen);
+                    Some(idx)
+                };
                 smart_boxes.push(vp_clip);
                 let vp_mat = viewport_model_to_paper_mat(vpe);
                 for &me in &msp_ents {
+                    if let Some(fi) = frozen_idx {
+                        if vp_frozen_sets[fi].contains(&me.common().layer.to_ascii_lowercase()) {
+                            continue;
+                        }
+                    }
                     if let Some(raw_b) = entity_raw_bbox_2d(me).or_else(|| {
-                        entity_bbox_rotated(&doc, me, &blk_bboxes, 1.0, 0.0, false)
+                        entity_bbox_rotated_indexed(
+                            &doc,
+                            me,
+                            &blk_bboxes,
+                            Some(&xclip_map),
+                            1.0,
+                            0.0,
+                            false,
+                        )
                     }) {
                         let corners = [
                             vp_mat.apply(raw_b.0, raw_b.1),
@@ -3025,14 +3440,17 @@ pub fn generate_tiles_rs(
                                 xmax.min(vp_clip.2),
                                 ymax.min(vp_clip.3),
                             );
-                            raw_items.push((
-                                TileSource::Entity(me),
-                                vp_mat,
-                                default_rgb,
-                                "continuous",
-                                clipped,
-                                is_text_like_entity(me),
-                            ));
+                            raw_items.push(RawTileItem {
+                                source: TileSource::Entity(me),
+                                mat: vp_mat,
+                                parent_rgb: default_rgb,
+                                parent_lt: "continuous",
+                                parent_layer: "",
+                                world_bbox: clipped,
+                                is_text_like: is_text_like_entity(me),
+                                vp_clip_world: Some(vp_clip),
+                                vp_frozen_idx: frozen_idx,
+                            });
                         }
                     }
                 }
@@ -3076,16 +3494,16 @@ pub fn generate_tiles_rs(
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::with_capacity(raw_items.len());
 
     let cad_span_max = (cad_box.2 - cad_box.0).abs().max((cad_box.3 - cad_box.1).abs()).max(1e-6);
-    for (src, mat, prgb, plt, wb, is_txt) in raw_items {
+    for item in raw_items {
         let mut ib = if let Some(ref m) = mapper {
-            m.bbox_cad_to_mercator(wb)
+            m.bbox_cad_to_mercator(item.world_bbox)
         } else {
-            wb
+            item.world_bbox
         };
         if !is_finite_box(ib) {
             continue;
         }
-        if is_txt {
+        if item.is_text_like {
             let tpad = if mapper.is_some() {
                 ((ib.2 - ib.0).abs().max((ib.3 - ib.1).abs()) * 0.25).max(5.0)
             } else {
@@ -3096,10 +3514,13 @@ pub fn generate_tiles_rs(
         let idx = tile_items.len();
         rtree_items.push(GeomWithData::new(Rectangle::from_corners([ib.0, ib.1], [ib.2, ib.3]), idx));
         tile_items.push(TileItem {
-            source: src,
-            mat,
-            parent_rgb: prgb,
-            parent_lt: plt,
+            source: item.source,
+            mat: item.mat,
+            parent_rgb: item.parent_rgb,
+            parent_lt: item.parent_lt,
+            parent_layer: item.parent_layer,
+            vp_clip_world: item.vp_clip_world,
+            vp_frozen_idx: item.vp_frozen_idx,
         });
     }
     let rtree = RTree::bulk_load(rtree_items);
@@ -3185,6 +3606,8 @@ pub fn generate_tiles_rs(
     }
 
     let text_styles = build_text_style_map(&doc);
+    let text_style_fonts = build_text_style_font_map(&doc);
+    let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
     let (linetypes, lt_by_handle) = build_linetype_tables(&doc);
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let font = load_tile_font(font_path);
@@ -3192,144 +3615,173 @@ pub fn generate_tiles_rs(
 
     let results: Vec<Result<Option<(u32, u32, u32, (f64, f64, f64, f64))>, String>> = jobs
         .par_iter()
-        .map(|job| {
-            let mut pixmap = Pixmap::new(tile_size, tile_size)
-                .ok_or_else(|| "Failed to allocate tile Pixmap".to_string())?;
-            if !transparent_bg {
-                let bg = if theme_mode == ThemeMode::Dark {
-                    SkColor::from_rgba8(0, 0, 0, 255)
-                } else {
-                    SkColor::from_rgba8(255, 255, 255, 255)
-                };
-                pixmap.fill(bg);
-            }
+        .map_init(
+            || HashMap::with_capacity(256),
+            |glyph_cache, job| {
+                let mut pixmap = Pixmap::new(tile_size, tile_size)
+                    .ok_or_else(|| "Failed to allocate tile Pixmap".to_string())?;
+                if !transparent_bg {
+                    let bg = if theme_mode == ThemeMode::Dark {
+                        SkColor::from_rgba8(0, 0, 0, 255)
+                    } else {
+                        SkColor::from_rgba8(255, 255, 255, 255)
+                    };
+                    pixmap.fill(bg);
+                }
 
-            let proj = if let Some(ref m) = mapper {
-                let (mx0, my0, mx1, my1) = job.bounds;
-                let m_span = (mx1 - mx0).abs().max(1e-6);
-                let m_scale = (tile_size as f64) / m_span;
-                // Compute local Jacobian at tile center for accurate px_per_unit & north-up text rotation
-                let (clon, clat) = mercator_to_lonlat(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
-                let (cwx, cwy) = match m.mode {
-                    GeoMappingMode::DirectCrs { epsg } => {
-                        wgs84_to_crs_with_ref(clon, clat, epsg, Some(raw_cad_bbox.0)).unwrap_or((clon, clat))
-                    }
-                    GeoMappingMode::GeoDataCrs {
-                        epsg,
-                        design,
-                        reference,
-                        ux,
-                        uy,
-                        scale,
-                        is_geo_deg,
-                    } => {
-                        let (de, dn) = if is_geo_deg {
+                let proj = if let Some(ref m) = mapper {
+                    let (mx0, my0, mx1, my1) = job.bounds;
+                    let m_span = (mx1 - mx0).abs().max(1e-6);
+                    let m_scale = (tile_size as f64) / m_span;
+                    // Compute local Jacobian at tile center for accurate px_per_unit & north-up text rotation
+                    let (clon, clat) = mercator_to_lonlat(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
+                    let (cwx, cwy) = match m.mode {
+                        GeoMappingMode::DirectCrs { epsg } => {
+                            wgs84_to_crs_with_ref(clon, clat, epsg, Some(raw_cad_bbox.0)).unwrap_or((clon, clat))
+                        }
+                        GeoMappingMode::GeoDataCrs {
+                            epsg,
+                            design,
+                            reference,
+                            ux,
+                            uy,
+                            scale,
+                            is_geo_deg,
+                        } => {
+                            let (de, dn) = if is_geo_deg {
+                                (
+                                    (clon - reference[0]) * 111_319.49 * reference[1].to_radians().cos().abs().max(0.01),
+                                    (clat - reference[1]) * 111_319.49,
+                                )
+                            } else {
+                                let (cx, cy) = wgs84_to_crs_with_ref(clon, clat, epsg, Some(reference[0]))
+                                    .unwrap_or((clon, clat));
+                                (cx - reference[0], cy - reference[1])
+                            };
                             (
-                                (clon - reference[0]) * 111_319.49 * reference[1].to_radians().cos().abs().max(0.01),
-                                (clat - reference[1]) * 111_319.49,
+                                design[0] + (de * uy + dn * ux) / scale,
+                                design[1] + (-de * ux + dn * uy) / scale,
                             )
-                        } else {
-                            let (cx, cy) = wgs84_to_crs_with_ref(clon, clat, epsg, Some(reference[0]))
-                                .unwrap_or((clon, clat));
-                            (cx - reference[0], cy - reference[1])
-                        };
-                        (
-                            design[0] + (de * uy + dn * ux) / scale,
-                            design[1] + (-de * ux + dn * uy) / scale,
-                        )
+                        }
+                        GeoMappingMode::GeoRssEnu {
+                            design,
+                            lon0,
+                            lat0,
+                            ux,
+                            uy,
+                            scale,
+                        } => {
+                            let dn = (clat - lat0) * 111_319.49;
+                            let de = (clon - lon0) * 111_319.49 * lat0.to_radians().cos().abs().max(0.01);
+                            (
+                                design[0] + (de * uy + dn * ux) / scale,
+                                design[1] + (-de * ux + dn * uy) / scale,
+                            )
+                        }
+                    };
+                    let eps = (m_span / 100.0).min(10.0).max(1e-6);
+                    let (mxc, myc) = m.cad_to_mercator(cwx, cwy);
+                    let (mxx, myx) = m.cad_to_mercator(cwx + eps, cwy);
+                    let dmx = (mxx - mxc) / eps;
+                    let dmy = (myx - myc) / eps;
+                    let px_per_unit = (dmx.hypot(dmy) * m_scale).max(1e-9);
+                    let geo_rot_rad = dmy.atan2(dmx);
+
+                    TileProj::GeoMercator {
+                        mapper: m,
+                        mx_min: mx0,
+                        my_max: my1,
+                        m_scale,
+                        px_per_unit,
+                        geo_rot_rad,
+                        width: tile_size,
+                        height: tile_size,
                     }
-                    GeoMappingMode::GeoRssEnu {
-                        design,
-                        lon0,
-                        lat0,
-                        ux,
-                        uy,
+                } else {
+                    let (bx0, _by0, bx1, by1) = job.bounds;
+                    let scale = (tile_size as f64) / (bx1 - bx0).abs().max(1e-9);
+                    TileProj::LocalDeepZoom {
+                        xmin: bx0,
+                        ymax: by1,
                         scale,
-                    } => {
-                        let dn = (clat - lat0) * 111_319.49;
-                        let de = (clon - lon0) * 111_319.49 * lat0.to_radians().cos().abs().max(0.01);
-                        (
-                            design[0] + (de * uy + dn * ux) / scale,
-                            design[1] + (-de * ux + dn * uy) / scale,
-                        )
+                        do_rot,
+                        cos_a,
+                        sin_a,
+                        width: tile_size,
+                        height: tile_size,
                     }
                 };
-                let eps = (m_span / 100.0).min(10.0).max(1e-6);
-                let (mxc, myc) = m.cad_to_mercator(cwx, cwy);
-                let (mxx, myx) = m.cad_to_mercator(cwx + eps, cwy);
-                let dmx = (mxx - mxc) / eps;
-                let dmy = (myx - myc) / eps;
-                let px_per_unit = (dmx.hypot(dmy) * m_scale).max(1e-9);
-                let geo_rot_rad = dmy.atan2(dmx);
 
-                TileProj::GeoMercator {
-                    mapper: m,
-                    mx_min: mx0,
-                    my_max: my1,
-                    m_scale,
-                    px_per_unit,
-                    geo_rot_rad,
-                    width: tile_size,
-                    height: tile_size,
-                }
-            } else {
-                let (bx0, _by0, bx1, by1) = job.bounds;
-                let scale = (tile_size as f64) / (bx1 - bx0).abs().max(1e-9);
-                TileProj::LocalDeepZoom {
-                    xmin: bx0,
-                    ymax: by1,
-                    scale,
-                    do_rot,
-                    cos_a,
-                    sin_a,
-                    width: tile_size,
-                    height: tile_size,
-                }
-            };
-
-            let mut ctx = TileCtx {
-                doc: &doc,
-                layer_states: &layer_states,
-                text_styles: &text_styles,
-                linetypes: &linetypes,
-                lt_by_handle: &lt_by_handle,
-                global_lt_scale,
-                proj: &proj,
-                lut: &lut,
-                pixmap,
-                clip_mask: None,
-                font: font.as_ref(),
-                glyph_cache: HashMap::with_capacity(64),
-                stroke_w: 1.0,
-                subpixel_cull: tile_items.len() > 60_000,
-                drawn: 0,
-            };
-            let mut stack = Vec::new();
-            for &idx in &job.indices {
-                let item = &tile_items[idx];
-                match item.source {
-                    TileSource::Entity(e) => {
-                        ctx.draw_entity(e, item.mat, item.parent_rgb, item.parent_lt, 0, &mut stack);
+                let mut ctx = TileCtx {
+                    doc: &doc,
+                    layer_states: &layer_states,
+                    text_styles: &text_styles,
+                    text_style_fonts: &text_style_fonts,
+                    shx_registry: &shx_registry,
+                    xclip_map: &xclip_map,
+                    vp_frozen_layers: None,
+                    linetypes: &linetypes,
+                    lt_by_handle: &lt_by_handle,
+                    global_lt_scale,
+                    proj: &proj,
+                    lut: &lut,
+                    pixmap,
+                    clip_mask: None,
+                    font: font.as_ref(),
+                    glyph_cache,
+                    stroke_w: 1.0,
+                    subpixel_cull: tile_items.len() > 60_000,
+                    drawn: 0,
+                };
+                let mut stack = Vec::new();
+                for &idx in &job.indices {
+                    let item = &tile_items[idx];
+                    ctx.vp_frozen_layers = item.vp_frozen_idx.and_then(|fi| vp_frozen_sets.get(fi));
+                    let old_mask = ctx.clip_mask.clone();
+                    if let Some((vx0, vy0, vx1, vy1)) = item.vp_clip_world {
+                        if let Some(m) = ctx.build_quad_clip_mask([
+                            (vx0, vy0),
+                            (vx1, vy0),
+                            (vx1, vy1),
+                            (vx0, vy1),
+                        ]) {
+                            ctx.clip_mask = Some(m);
+                        }
                     }
-                    TileSource::Attribute(att) => {
-                        ctx.draw_attribute(att, item.mat, item.parent_rgb);
+                    match item.source {
+                        TileSource::Entity(e) => {
+                            ctx.draw_entity(
+                                e,
+                                item.mat,
+                                item.parent_rgb,
+                                item.parent_lt,
+                                item.parent_layer,
+                                0,
+                                &mut stack,
+                            );
+                        }
+                        TileSource::Attribute(att) => {
+                            ctx.draw_attribute(att, item.mat, item.parent_rgb, item.parent_layer);
+                        }
                     }
+                    ctx.clip_mask = old_mask;
+                    ctx.vp_frozen_layers = None;
                 }
-            }
 
-            if ctx.drawn == 0
-                || (transparent_bg && !ctx.pixmap.data().chunks_exact(4).any(|px| px[3] > 0))
-            {
-                return Ok(None);
-            }
-            let bytes = encode_tile_bytes(&ctx.pixmap, fmt)?;
-            let tile_path = out_root
-                .join(job.z.to_string())
-                .join(job.tx.to_string())
-                .join(format!("{}.{fmt}", job.ty));
-            fs::write(&tile_path, &bytes).map_err(|e| format!("write tile {} failed: {e}", tile_path.display()))?;
-            Ok(Some((job.z, job.tx, job.ty, job.bounds)))
-        })
+                if ctx.drawn == 0
+                    || (transparent_bg && !ctx.pixmap.data().chunks_exact(4).any(|px| px[3] > 0))
+                {
+                    return Ok(None);
+                }
+                let bytes = encode_tile_bytes(&ctx.pixmap, fmt)?;
+                let tile_path = out_root
+                    .join(job.z.to_string())
+                    .join(job.tx.to_string())
+                    .join(format!("{}.{fmt}", job.ty));
+                fs::write(&tile_path, &bytes).map_err(|e| format!("write tile {} failed: {e}", tile_path.display()))?;
+                Ok(Some((job.z, job.tx, job.ty, job.bounds)))
+            },
+        )
         .collect();
 
     let mut generated_tiles = Vec::new();

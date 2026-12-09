@@ -8,11 +8,10 @@ import json
 import math
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import ezdxf.path
-from ezdxf.math import Matrix44
-from shapely import Polygon
+if TYPE_CHECKING:
+    from ezdxf.math import Matrix44
 
 from .geometry import (
     compute_block_local_bboxes,
@@ -43,6 +42,8 @@ def _polyline_length(pts: list[tuple[float, float]]) -> float:
 def _polygon_area_from_pts(pts: list[tuple[float, float]]) -> float:
     if len(pts) < 3:
         return 0.0
+    from shapely import Polygon
+
     try:
         poly = Polygon(pts)
         if not poly.is_valid:
@@ -65,6 +66,9 @@ def _adaptive_flat_tol(pts_hint: list[tuple[float, float]]) -> float:
 
 def _entity_length_and_area(e) -> tuple[float, float]:
     """Compute accurate CAD linear length and closed area for a single entity."""
+    import ezdxf.path
+    from shapely import Polygon
+
     t = e.dxftype()
     if t == "LINE":
         dx = float(e.dxf.end.x) - float(e.dxf.start.x)

@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Process-isolated FastAPI service for headless CAD inspection, search, cropping & PDF export."""
+"""Process-isolated FastAPI service for headless CAD inspection, query, cropping & PDF/SVG export."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import contextlib
 import io
+import json
 import multiprocessing
 import os
 import sys
@@ -18,16 +20,22 @@ from typing import Any
 from . import __version__
 from .config import get_cache_dir
 from .core import (
+    annotate_drawing,
     audit_drawing,
+    compute_health,
     crop_cad,
     diff_drawings,
     doctor,
     export_pdf,
+    export_svg,
+    extract_loops,
     inspect_cad,
+    list_block_instances,
+    query_entities,
     search_cad,
     stats_drawing,
 )
-from .renderer import norm_to_world, world_to_norm
+from .renderer import _normalize_norm_coords, norm_to_world, world_to_norm
 
 try:
     from fastapi import FastAPI, HTTPException, Request
@@ -47,7 +55,7 @@ def _require_server_deps() -> None:
     if _SERVER_IMPORT_ERROR is not None or FastAPI is None:
         raise ImportError(
             "FastAPI server support requires optional [server] dependencies. "
-            "Install with: pip install 'cadpeek[server]'"
+            "Install with: pip install 'maiyulao-cad[server]'"
         ) from _SERVER_IMPORT_ERROR
 
 
@@ -107,7 +115,7 @@ def _worker_crop(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         if not view_bbox:
             raise ValueError("Cannot resolve norm_bbox: drawing has empty bounding box")
         world_bbox = list(norm_to_world(tuple(norm_bbox), view_bbox))
-        eff_norm = list(norm_bbox)
+        eff_norm = list(_normalize_norm_coords(norm_bbox))
     else:
         world_bbox = list(bbox)
         eff_norm = list(world_to_norm(tuple(world_bbox), view_bbox)) if view_bbox else None
@@ -124,7 +132,7 @@ def _worker_crop(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         "world_bbox": world_bbox,
         "norm_bbox": eff_norm,
         "view_bbox": view_bbox,
-        "norm_coord_convention": "0..1000 top-left",
+        "norm_coord_convention": "0..1 top-left",
         "mime_type": "image/jpeg",
         "image_bytes": jpg_bytes,
     }
@@ -141,6 +149,18 @@ def _worker_pdf(file_path: str, kwargs: dict[str, Any]) -> bytes:
         tmp_pdf.unlink(missing_ok=True)
 
 
+def _worker_svg(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    _apply_worker_limits()
+    with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as tf:
+        tmp_svg = Path(tf.name)
+    try:
+        res = export_svg(file_path, out=tmp_svg, **kwargs)
+        res["svg_text"] = tmp_svg.read_text(encoding="utf-8", errors="replace") if tmp_svg.is_file() else ""
+        return res
+    finally:
+        tmp_svg.unlink(missing_ok=True)
+
+
 def _worker_audit(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
     _apply_worker_limits()
     return audit_drawing(file_path, **kwargs)
@@ -149,6 +169,39 @@ def _worker_audit(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
 def _worker_stats(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
     _apply_worker_limits()
     return stats_drawing(file_path, **kwargs)
+
+
+def _worker_query(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    _apply_worker_limits()
+    return query_entities(file_path, **kwargs)
+
+
+def _worker_block_instances(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    _apply_worker_limits()
+    return list_block_instances(file_path, **kwargs)
+
+
+def _worker_loops(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    _apply_worker_limits()
+    return extract_loops(file_path, **kwargs)
+
+
+def _worker_health(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    _apply_worker_limits()
+    return compute_health(file_path, **kwargs)
+
+
+def _worker_annotate(file_path: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    _apply_worker_limits()
+    with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as tf:
+        tmp_dxf = Path(tf.name)
+    try:
+        res = annotate_drawing(file_path, tmp_dxf, **kwargs)
+        if tmp_dxf.is_file():
+            res["dxf_base64"] = base64.b64encode(tmp_dxf.read_bytes()).decode("ascii")
+        return res
+    finally:
+        tmp_dxf.unlink(missing_ok=True)
 
 
 def _worker_diff(file_old: str, file_new: str, kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -332,7 +385,7 @@ def create_app() -> Any:
         finally:
             app_inst.state.executor.shutdown(wait=True)
 
-    app = FastAPI(title="cadpeek", version=__version__, lifespan=lifespan)
+    app = FastAPI(title="maiyulao-cad", version=__version__, lifespan=lifespan)
 
     def _get_executor() -> ProcessPoolExecutor:
         ex = getattr(app.state, "executor", None)
@@ -403,7 +456,7 @@ def create_app() -> Any:
         with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
             fpath, _, p = await _extract_input(request, Path(td))
             bbox = _parse_box4(p.get("bbox"), "bbox")
-            norm_bbox = _parse_box4(p.get("norm_bbox"), "norm_bbox")
+            norm_bbox = _parse_box4(p.get("norm_bbox") or p.get("norm"), "norm_bbox")
             if bbox is None and norm_bbox is None:
                 raise HTTPException(status_code=400, detail="Either 'bbox' or 'norm_bbox' is required")
             kwargs = {
@@ -435,8 +488,11 @@ def create_app() -> Any:
                 "layout": str(p.get("layout", "auto")),
                 "auto_rotate": _as_bool(p.get("auto_rotate"), True),
                 "theme": str(p.get("theme", "color")),
-                "engine": str(p.get("engine", "pymupdf")),
+                "engine": str(p.get("engine", "auto")),
                 "full_hatch": _as_bool(p.get("full_hatch"), False),
+                "bbox": _parse_box4(p.get("bbox"), "bbox"),
+                "norm_bbox": _parse_box4(p.get("norm_bbox") or p.get("norm"), "norm_bbox"),
+                "coord_grid": _as_bool(p.get("grid"), False),
                 "ctb": p.get("ctb"),
                 "cache_dir": get_cache_dir(),
             }
@@ -446,6 +502,22 @@ def create_app() -> Any:
                 media_type="application/pdf",
                 headers={"Content-Disposition": f'attachment; filename="{stem}.pdf"'},
             )
+
+    @app.post("/v1/svg")
+    async def v1_svg(request: Request) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
+            fpath, _, p = await _extract_input(request, Path(td))
+            kwargs = {
+                "layout": str(p.get("layout", "auto")),
+                "auto_rotate": _as_bool(p.get("auto_rotate"), True),
+                "theme": str(p.get("theme", "color")),
+                "bbox": _parse_box4(p.get("bbox"), "bbox"),
+                "norm_bbox": _parse_box4(p.get("norm_bbox") or p.get("norm"), "norm_bbox"),
+                "max_px": int(p.get("max_px", 1600)),
+                "ctb": p.get("ctb"),
+                "cache_dir": get_cache_dir(),
+            }
+            return await _run_in_worker(_worker_svg, fpath, kwargs)
 
     @app.post("/v1/audit")
     async def v1_audit(request: Request) -> dict[str, Any]:
@@ -477,6 +549,77 @@ def create_app() -> Any:
             }
             return await _run_in_worker(_worker_stats, fpath, kwargs)
 
+    @app.post("/v1/query")
+    async def v1_query(request: Request) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
+            fpath, _, p = await _extract_input(request, Path(td))
+            kwargs = {
+                "layout": str(p.get("layout", "auto")),
+                "bbox": _parse_box4(p.get("bbox"), "bbox"),
+                "norm_bbox": _parse_box4(p.get("norm_bbox") or p.get("norm"), "norm_bbox"),
+                "layers": _parse_str_list(p.get("layers")),
+                "etypes": _parse_str_list(p.get("etypes")),
+                "block_name": p.get("block_name") or None,
+                "include_points": _as_bool(p.get("include_points"), False),
+                "limit": int(p.get("limit", 500)),
+                "cache_dir": get_cache_dir(),
+            }
+            return await _run_in_worker(_worker_query, fpath, kwargs)
+
+    @app.post("/v1/block-instances")
+    async def v1_block_instances(request: Request) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
+            fpath, _, p = await _extract_input(request, Path(td))
+            kwargs = {
+                "layout": str(p.get("layout", "auto")),
+                "block_filter": p.get("block_filter") or None,
+                "bbox": _parse_box4(p.get("bbox"), "bbox"),
+                "norm_bbox": _parse_box4(p.get("norm_bbox") or p.get("norm"), "norm_bbox"),
+                "layer_filter": p.get("layer_filter") or p.get("layer") or None,
+                "limit": int(p.get("limit", 500)),
+                "cache_dir": get_cache_dir(),
+            }
+            return await _run_in_worker(_worker_block_instances, fpath, kwargs)
+
+    @app.post("/v1/loops")
+    async def v1_loops(request: Request) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
+            fpath, _, p = await _extract_input(request, Path(td))
+            kwargs = {
+                "layout": str(p.get("layout", "auto")),
+                "layers": _parse_str_list(p.get("layers")),
+                "bbox": _parse_box4(p.get("bbox"), "bbox"),
+                "norm_bbox": _parse_box4(p.get("norm_bbox") or p.get("norm"), "norm_bbox"),
+                "min_area": float(p.get("min_area", 0.0)),
+                "include_vertices": _as_bool(p.get("include_vertices"), False),
+                "limit": int(p.get("limit", 200)),
+                "cache_dir": get_cache_dir(),
+            }
+            return await _run_in_worker(_worker_loops, fpath, kwargs)
+
+    @app.post("/v1/health")
+    async def v1_health(request: Request) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
+            fpath, _, p = await _extract_input(request, Path(td))
+            kwargs = {
+                "layout": str(p.get("layout", "auto")),
+                "auto_rotate": _as_bool(p.get("auto_rotate"), True),
+            }
+            return await _run_in_worker(_worker_health, fpath, kwargs)
+
+    @app.post("/v1/annotate")
+    async def v1_annotate(request: Request) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
+            fpath, _, p = await _extract_input(request, Path(td))
+            raw_notes = p.get("notes")
+            notes = json.loads(raw_notes) if isinstance(raw_notes, str) else raw_notes
+            kwargs = {
+                "notes": notes,
+                "include_audit": _as_bool(p.get("include_audit"), False),
+                "layer": p.get("layer") or None,
+            }
+            return await _run_in_worker(_worker_annotate, fpath, kwargs)
+
     @app.post("/v1/diff")
     async def v1_diff(request: Request) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="cadpeek_srv_") as td:
@@ -497,3 +640,30 @@ def create_app() -> Any:
             return await _run_in_worker(_worker_diff, f_old, f_new, kwargs)
 
     return app
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console script entry point for `cadpeek-serve`."""
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise RuntimeError(
+            "HTTP server mode requires uvicorn/fastapi. Install with: pip install 'maiyulao-cad[server]'"
+        ) from exc
+    ap = argparse.ArgumentParser(prog="cadpeek-serve", description=f"maiyulao-cad HTTP API v{__version__}")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--workers", type=int, default=2)
+    args = ap.parse_args(argv)
+    os.environ["CADPEEK_WORKERS"] = str(args.workers)
+    uvicorn.run(
+        "cadpeek.server:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+        workers=args.workers,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -14,16 +14,18 @@ use crate::hatch_table::{
     generate_hatch_pattern_segments, MergedTableLayout,
 };
 use crate::render::{
-    build_linetype_tables, elems_to_dash_vec, is_renderable_ps_viewport, load_cached_doc,
-    load_font_bytes, name_fallback_dash_px, transparency_to_alpha_f32,
-    viewport_model_to_paper_mat, Mat2D, PaletteLut, ThemeMode,
+    build_linetype_tables, build_text_style_font_map, effective_text_rot, elems_to_dash_vec,
+    is_renderable_ps_viewport, load_cached_doc, load_font_bytes, name_fallback_dash_px,
+    transparency_to_alpha_f32, viewport_model_to_paper_mat, Mat2D, PaletteLut, ThemeMode,
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, collect_layouts,
-    compute_block_bboxes, compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg,
-    entity_bbox_rotated, entity_is_visible, expand_insert_boxes_for_smart_bbox, layout_entities,
-    ocs_xy, parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
-    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState,
+    compute_block_bboxes, compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs,
+    detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
+    expand_insert_boxes_for_smart_bbox, format_dim_override_text, layout_entities, ocs_xy,
+    parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs_indexed,
+    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting,
+    strip_mtext_formatting_with_font, text_anchor_ocs, LayerState, XClipMap,
 };
 use acadrust::entities::attribute_definition::{HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign};
 use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
@@ -168,12 +170,12 @@ impl PdfViewport {
     }
 }
 
-fn strip_mtext_multiline(raw: &str) -> String {
+fn strip_mtext_multiline(raw: &str, font_name: &str) -> String {
     let sentinel = "\x1F";
-    let with_mark = raw.replace("\\P", sentinel);
+    let with_mark = raw.replace("\\P", sentinel).replace("\\p", sentinel);
     with_mark
         .split(sentinel)
-        .map(strip_mtext_formatting)
+        .map(|seg| strip_mtext_formatting_with_font(seg, font_name))
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -227,6 +229,8 @@ struct PdfCtx<'a, 'b> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     text_styles: HashMap<String, (f64, f64)>,
+    text_style_fonts: HashMap<String, (String, String)>,
+    xclip_map: &'a XClipMap,
     lt_dashes: HashMap<String, Vec<f64>>,
     lt_by_handle: HashMap<Handle, String>,
     ltscale_global: f64,
@@ -244,11 +248,28 @@ struct PdfCtx<'a, 'b> {
 
 impl<'a, 'b> PdfCtx<'a, 'b> {
     #[inline]
-    fn resolve_color(&self, e: &EntityType, parent_rgb: [u8; 3]) -> [u8; 3] {
+    fn style_font_name<'s>(&'s self, style_name: &str) -> &'s str {
+        self.text_style_fonts
+            .get(&style_name.to_ascii_lowercase())
+            .map(|(ff, _)| ff.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    fn effective_layer<'s>(&self, raw_layer: &'s str, parent_layer: &'s str) -> &'s str {
+        if raw_layer == "0" && !parent_layer.is_empty() {
+            parent_layer
+        } else {
+            raw_layer
+        }
+    }
+
+    #[inline]
+    fn resolve_color(&self, e: &EntityType, eff_layer: &str, parent_rgb: [u8; 3]) -> [u8; 3] {
         let c = e.common();
         let (r, g, b) = self.lut.resolve(
             c.color,
-            &c.layer,
+            eff_layer,
             self.layer_states,
             (parent_rgb[0], parent_rgb[1], parent_rgb[2]),
         );
@@ -256,10 +277,10 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
     }
 
     #[inline]
-    fn resolve_fill_color(&self, color: Color, layer: &str, parent_rgb: [u8; 3]) -> [u8; 3] {
+    fn resolve_fill_color(&self, color: Color, eff_layer: &str, parent_rgb: [u8; 3]) -> [u8; 3] {
         let (r, g, b) = self.lut.resolve_fill(
             color,
-            layer,
+            eff_layer,
             self.layer_states,
             (parent_rgb[0], parent_rgb[1], parent_rgb[2]),
         );
@@ -267,9 +288,9 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
     }
 
     #[inline]
-    fn resolve_lw(&self, e: &EntityType) -> f32 {
+    fn resolve_lw(&self, e: &EntityType, eff_layer: &str) -> f32 {
         let c = e.common();
-        let ctb_mul = self.lut.lw_mul(c.color, &c.layer, self.layer_states);
+        let ctb_mul = self.lut.lw_mul(c.color, eff_layer, self.layer_states);
         if (ctb_mul - 1.0).abs() > 0.02 {
             return (self.base_lw * ctb_mul).clamp(0.16, 3.0);
         }
@@ -277,7 +298,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         let mm = match c.line_weight {
             LineWeight::ByLayer => self
                 .layer_states
-                .get(&c.layer)
+                .get(&eff_layer.to_ascii_lowercase())
                 .and_then(|ls| ls.lineweight_mm),
             LineWeight::Value(_) => c.line_weight.millimeters(),
             _ => None,
@@ -290,7 +311,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         }
     }
 
-    fn resolve_linetype_name(&self, e: &EntityType, parent_lt: &str) -> String {
+    fn resolve_linetype_name(&self, e: &EntityType, eff_layer: &str, parent_lt: &str) -> String {
         let c = e.common();
         let raw = c.linetype.trim();
         let mut lower = raw.to_ascii_lowercase();
@@ -303,7 +324,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         }
         if lower.is_empty() || lower == "bylayer" {
             self.layer_states
-                .get(&c.layer)
+                .get(&eff_layer.to_ascii_lowercase())
                 .map(|ls| ls.linetype.to_ascii_lowercase())
                 .unwrap_or_else(|| "continuous".to_string())
         } else if lower == "byblock" {
@@ -313,8 +334,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         }
     }
 
-    fn resolve_dash_pt(&self, e: &EntityType, parent_lt: &str, mat_scale: f64) -> Option<StrokeDash> {
-        let lt_name = self.resolve_linetype_name(e, parent_lt);
+    fn resolve_dash_pt(&self, e: &EntityType, eff_layer: &str, parent_lt: &str, mat_scale: f64) -> Option<StrokeDash> {
+        let lt_name = self.resolve_linetype_name(e, eff_layer, parent_lt);
         if lt_name.is_empty() || lt_name == "continuous" || lt_name == "solid" {
             return None;
         }
@@ -612,24 +633,34 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         mat: Mat2D,
         parent_rgb: [u8; 3],
         parent_lt: &str,
+        parent_layer: &str,
         depth: usize,
         stack: &mut HashSet<String>,
     ) {
-        if depth > 6 || !entity_is_visible(e, self.layer_states) {
+        if depth > 8 || !entity_is_visible(e, self.layer_states) {
+            return;
+        }
+        let eff_layer = self.effective_layer(&e.common().layer, parent_layer);
+        if !self
+            .layer_states
+            .get(&eff_layer.to_ascii_lowercase())
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
             return;
         }
         if !self.vp_frozen_layers.is_empty()
             && self
                 .vp_frozen_layers
-                .contains(&e.common().layer.to_ascii_lowercase())
+                .contains(&eff_layer.to_ascii_lowercase())
         {
             return;
         }
-        let col = self.resolve_color(e, parent_rgb);
+        let col = self.resolve_color(e, eff_layer, parent_rgb);
         let mat_scale = mat.scale_est();
-        let lw = self.resolve_lw(e);
-        let dash = self.resolve_dash_pt(e, parent_lt, mat_scale);
-        let cur_lt = self.resolve_linetype_name(e, parent_lt);
+        let lw = self.resolve_lw(e, eff_layer);
+        let dash = self.resolve_dash_pt(e, eff_layer, parent_lt, mat_scale);
+        let cur_lt = self.resolve_linetype_name(e, eff_layer, parent_lt);
 
         match e {
             EntityType::Line(ln) => {
@@ -690,14 +721,22 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 let (wx0, wy0) = mat.apply(prev.0, prev.1);
                 let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
                 pb.move_to(sx0, sy0);
+                let b_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
                 for i in 1..lp.vertices.len() {
                     let cur = ocs_xy(lp.normal.z, lp.vertices[i].location.x, lp.vertices[i].location.y);
-                    append_bulge_arc_pdf(&mut pb, &self.vp, mat, prev, cur, lp.vertices[i - 1].bulge);
+                    append_bulge_arc_pdf(
+                        &mut pb,
+                        &self.vp,
+                        mat,
+                        prev,
+                        cur,
+                        lp.vertices[i - 1].bulge * b_sign,
+                    );
                     prev = cur;
                 }
                 if lp.is_closed && lp.vertices.len() >= 3 {
                     let first = ocs_xy(lp.normal.z, lp.vertices[0].location.x, lp.vertices[0].location.y);
-                    let last_b = lp.vertices[lp.vertices.len() - 1].bulge;
+                    let last_b = lp.vertices[lp.vertices.len() - 1].bulge * b_sign;
                     if last_b.abs() > 1e-6 {
                         append_bulge_arc_pdf(&mut pb, &self.vp, mat, prev, first, last_b);
                     }
@@ -717,16 +756,31 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     return;
                 }
                 let mut pb = PathBuilder::new();
-                let mut prev = (p2.vertices[0].location.x, p2.vertices[0].location.y);
+                let b_sign = if p2.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let mut prev = ocs_xy(p2.normal.z, p2.vertices[0].location.x, p2.vertices[0].location.y);
                 let (wx0, wy0) = mat.apply(prev.0, prev.1);
                 let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
                 pb.move_to(sx0, sy0);
                 for i in 1..p2.vertices.len() {
-                    let cur = (p2.vertices[i].location.x, p2.vertices[i].location.y);
-                    append_bulge_arc_pdf(&mut pb, &self.vp, mat, prev, cur, p2.vertices[i - 1].bulge);
+                    let cur = ocs_xy(p2.normal.z, p2.vertices[i].location.x, p2.vertices[i].location.y);
+                    append_bulge_arc_pdf(
+                        &mut pb,
+                        &self.vp,
+                        mat,
+                        prev,
+                        cur,
+                        p2.vertices[i - 1].bulge * b_sign,
+                    );
                     prev = cur;
                 }
                 if p2.flags.is_closed() {
+                    if p2.vertices.len() >= 3 {
+                        let first = ocs_xy(p2.normal.z, p2.vertices[0].location.x, p2.vertices[0].location.y);
+                        let last_b = p2.vertices[p2.vertices.len() - 1].bulge * b_sign;
+                        if last_b.abs() > 1e-6 {
+                            append_bulge_arc_pdf(&mut pb, &self.vp, mat, prev, first, last_b);
+                        }
+                    }
                     pb.close();
                 }
                 if let Some(p) = pb.finish() {
@@ -905,7 +959,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
             }
             EntityType::Solid(s) => {
                 let c = e.common();
-                let fcol = self.resolve_fill_color(c.color, &c.layer, parent_rgb);
+                let fcol = self.resolve_fill_color(c.color, eff_layer, parent_rgb);
                 let alpha = transparency_to_alpha_f32(c.transparency);
                 let mut pb = PathBuilder::new();
                 let pts = [s.first_corner, s.second_corner, s.fourth_corner, s.third_corner];
@@ -1124,11 +1178,11 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                             let fcol = if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
                                 self.resolve_fill_color(
                                     h.gradient_color.colors[0].color,
-                                    &c.layer,
+                                    eff_layer,
                                     parent_rgb,
                                 )
                             } else {
-                                self.resolve_fill_color(c.color, &c.layer, parent_rgb)
+                                self.resolve_fill_color(c.color, eff_layer, parent_rgb)
                             };
                             self.fill_path(&p, fcol, alpha, fill_rule);
                         } else if let Some(pat_segs) = generate_hatch_pattern_segments(
@@ -1287,7 +1341,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                         }
                     }
                 }
-                let txt = strip_mtext_multiline(&ml.context.text_string);
+                let txt = strip_mtext_multiline(&ml.context.text_string, "");
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
                     self.draw_text_str(
@@ -1302,7 +1356,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
             }
             EntityType::Text(t) => {
                 let underlined = cad_text_has_underline(&t.value);
-                let txt = decode_cad_text_rs(&t.value);
+                let font_name = self.style_font_name(&t.style);
+                let txt = decode_cad_text_with_font_rs(&t.value, font_name);
                 if !txt.trim().is_empty() {
                     let h_align = match t.horizontal_alignment {
                         TextHorizontalAlignment::Center
@@ -1323,20 +1378,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                             }
                         }
                     };
-                    let use_ap = (t.horizontal_alignment != TextHorizontalAlignment::Left
-                        || matches!(
-                            t.vertical_alignment,
-                            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-                        ))
-                        && t.alignment_point
-                            .map(|ap| ap.x.abs() > 1e-6 || ap.y.abs() > 1e-6)
-                            .unwrap_or(false);
-                    let pt = if use_ap {
-                        t.alignment_point.unwrap()
-                    } else {
-                        t.insertion_point
-                    };
-                    let (ox, oy) = ocs_xy(t.normal.z, pt.x, pt.y);
+                    let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
                     let (wf, eff_h) = resolve_style_wf_h(
                         &self.text_styles,
@@ -1345,12 +1387,13 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                         t.height,
                         0.88,
                     );
+                    let eff_rot = effective_text_rot(t.rotation, t.normal.z, &mat);
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
                         eff_h * mat_scale,
-                        t.rotation,
+                        eff_rot,
                         wf,
                         h_align,
                         v_align,
@@ -1362,7 +1405,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
             }
             EntityType::MText(m) => {
                 let underlined = cad_text_has_underline(&m.value);
-                let raw_dec = decode_cad_text_rs(&m.value);
+                let font_name = self.style_font_name(&m.style);
+                let raw_dec = decode_cad_text_with_font_rs(&m.value, font_name);
                 let (base_wf, base_h) = resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let (h_eff, wf) = parse_mtext_leading_hw(&raw_dec, base_h, base_wf);
                 let mtext_col = if let Some(aci) = extract_mtext_inline_aci(&raw_dec) {
@@ -1373,7 +1417,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     };
                     let (r, g, b) = self.lut.resolve(
                         oc,
-                        &e.common().layer,
+                        eff_layer,
                         self.layer_states,
                         (parent_rgb[0], parent_rgb[1], parent_rgb[2]),
                     );
@@ -1381,7 +1425,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 } else {
                     col
                 };
-                let txt = strip_mtext_multiline(&m.value);
+                let txt = strip_mtext_multiline(&m.value, font_name);
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(m.insertion_point.x, m.insertion_point.y);
                     let (h_align, v_align) = match m.attachment_point {
@@ -1400,12 +1444,13 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     } else {
                         None
                     };
+                    let eff_rot = effective_text_rot(m.rotation, m.normal.z, &mat);
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
                         h_eff * mat_scale,
-                        m.rotation,
+                        eff_rot,
                         wf,
                         h_align,
                         v_align,
@@ -1420,7 +1465,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     return;
                 }
                 let underlined = cad_text_has_underline(&att.value);
-                let txt = decode_cad_text_rs(&att.value);
+                let font_name = self.style_font_name(&att.text_style);
+                let txt = decode_cad_text_with_font_rs(&att.value, font_name);
                 if !txt.trim().is_empty() {
                     let (wf, eff_h) = resolve_style_wf_h(
                         &self.text_styles,
@@ -1444,12 +1490,13 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
                     let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                     let (wx, wy) = mat.apply(ox, oy);
+                    let eff_rot = effective_text_rot(att.rotation, att.normal.z, &mat);
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
                         eff_h * mat_scale,
-                        att.rotation,
+                        eff_rot,
                         wf,
                         h_align,
                         v_eff,
@@ -1468,7 +1515,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                             let handles = br.entity_handles.clone();
                             for h in handles {
                                 if let Some(be) = self.doc.get_entity(h) {
-                                    self.draw_entity(be, mat, col, &cur_lt, depth + 1, stack);
+                                    self.draw_entity(be, mat, col, &cur_lt, eff_layer, depth + 1, stack);
                                 }
                             }
                             stack.remove(&base.block_name);
@@ -1477,15 +1524,13 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     }
                 }
                 let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                let shown = if !ov.is_empty() && ov != "<>" {
+                let m = d.measurement();
+                let shown = if m.is_finite() {
+                    format_dim_override_text(&ov, m)
+                } else if !ov.is_empty() && ov != "<>" {
                     ov
                 } else {
-                    let m = d.measurement();
-                    if m.is_finite() {
-                        format!("{:.1}", m)
-                    } else {
-                        String::new()
-                    }
+                    String::new()
                 };
                 if !shown.is_empty() {
                     let (wx, wy) = mat.apply(base.text_middle_point.x, base.text_middle_point.y);
@@ -1494,7 +1539,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     } else {
                         (self.vp.xmax - self.vp.xmin) * 0.008
                     };
-                    self.draw_text_str(&shown, wx, wy, h * mat_scale, 0.0, col);
+                    let eff_rot = effective_text_rot(0.0, base.normal.z, &mat);
+                    self.draw_text_str(&shown, wx, wy, h * mat_scale, eff_rot, col);
                 }
             }
             EntityType::Table(tb) => {
@@ -1512,7 +1558,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                             let handles = br.entity_handles.clone();
                             for h in handles {
                                 if let Some(be) = self.doc.get_entity(h) {
-                                    self.draw_entity(be, tmat, col, &cur_lt, depth + 1, stack);
+                                    self.draw_entity(be, tmat, col, &cur_lt, eff_layer, depth + 1, stack);
                                 }
                             }
                             stack.remove(&tb.block_name);
@@ -1574,7 +1620,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 }
             }
             EntityType::Insert(ins) => {
-                if stack.contains(&ins.block_name) {
+                if depth >= 8 || stack.contains(&ins.block_name) {
                     return;
                 }
                 let Some(br) = self.doc.block_records.get(&ins.block_name) else {
@@ -1583,7 +1629,9 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 if br.entity_handles.is_empty() {
                     return;
                 }
-                let clip_pushed = if let Some((cx0, cy0, cx1, cy1)) = resolve_insert_xclip_wcs(self.doc, ins) {
+                let clip_pushed = if let Some((cx0, cy0, cx1, cy1)) =
+                    resolve_insert_xclip_wcs_indexed(self.doc, self.xclip_map, ins)
+                {
                     let (wx0, wy0) = mat.apply(cx0, cy0);
                     let (wx1, wy1) = mat.apply(cx1, cy1);
                     let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
@@ -1637,7 +1685,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                         }
                         for &h in &handles {
                             if let Some(be) = self.doc.get_entity(h) {
-                                self.draw_entity(be, combined, col, &cur_lt, depth + 1, stack);
+                                self.draw_entity(be, combined, col, &cur_lt, eff_layer, depth + 1, stack);
                             }
                         }
                     }
@@ -1654,7 +1702,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                         continue;
                     }
                     let underlined = cad_text_has_underline(&att.value);
-                    let txt = decode_cad_text_rs(&att.value);
+                    let font_name = self.style_font_name(&att.text_style);
+                    let txt = decode_cad_text_with_font_rs(&att.value, font_name);
                     if !txt.trim().is_empty() {
                         let (wf, eff_h) = resolve_style_wf_h(
                             &self.text_styles,
@@ -1677,19 +1726,21 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                         let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
                         let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
                         let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+                        let att_layer = self.effective_layer(&att.common.layer, eff_layer);
                         let (ar, ag, ab) = self.lut.resolve(
                             att.common.color,
-                            &att.common.layer,
+                            att_layer,
                             self.layer_states,
                             (col[0], col[1], col[2]),
                         );
                         let (wx, wy) = mat.apply(ox, oy);
+                        let eff_rot = effective_text_rot(att.rotation, att.normal.z, &mat);
                         self.draw_text_styled_u(
                             &txt,
                             wx,
                             wy,
                             eff_h * mat_scale,
-                            att.rotation,
+                            eff_rot,
                             wf,
                             h_align,
                             v_eff,
@@ -1765,7 +1816,11 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 let txt = strip_mtext_formatting(&tol.text);
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-                    let rot = tol.direction.y.atan2(tol.direction.x);
+                    let rot = effective_text_rot(
+                        tol.direction.y.atan2(tol.direction.x),
+                        tol.normal.z,
+                        &mat,
+                    );
                     self.draw_text_styled(&txt, wx, wy, 3.0 * mat_scale, rot, 0.85, 0.0, 0.5, None, col);
                 }
             }
@@ -1816,12 +1871,13 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                             let trimmed = txt.trim();
                             if !trimmed.is_empty() {
                                 let (wx, wy) = mat.apply(*tx, *ty);
+                                let rot = effective_text_rot(0.0, 1.0, &mat);
                                 self.draw_text_styled(
                                     trimmed,
                                     wx,
                                     wy,
                                     th.abs().max(1.0) * mat_scale,
-                                    0.0,
+                                    rot,
                                     0.85,
                                     0.0,
                                     0.0,
@@ -1970,6 +2026,7 @@ fn compute_layout_target_bbox(
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    xclip_map: &XClipMap,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -1988,7 +2045,9 @@ fn compute_layout_target_bbox(
             continue;
         }
         vis_count += 1;
-        if let Some(eb) = entity_bbox_rotated(doc, e, blk_bboxes, cos_a, sin_a, do_rot) {
+        if let Some(eb) =
+            entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_map), cos_a, sin_a, do_rot)
+        {
             boxes.push(eb);
         }
     }
@@ -1999,7 +2058,7 @@ fn compute_layout_target_bbox(
                 continue;
             }
             if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs(doc, ins).is_none() {
+                if resolve_insert_xclip_wcs_indexed(doc, xclip_map, ins).is_none() {
                     expand_insert_boxes_for_smart_bbox(
                         doc,
                         ins,
@@ -2066,11 +2125,13 @@ fn render_layout_into_pdf_doc(
         }
     }
 
+    let xclip_map = XClipMap::from_doc(doc);
     let mut target_bbox = compute_layout_target_bbox(
         doc,
         ents,
         layer_states,
         blk_bboxes,
+        &xclip_map,
         cos_a,
         sin_a,
         do_rot,
@@ -2132,6 +2193,8 @@ fn render_layout_into_pdf_doc(
             doc,
             layer_states,
             text_styles: build_text_style_map(doc),
+            text_style_fonts: build_text_style_font_map(doc),
+            xclip_map: &xclip_map,
             lt_dashes,
             lt_by_handle,
             ltscale_global,
@@ -2182,7 +2245,7 @@ fn render_layout_into_pdf_doc(
                     let old_cull = ctx.subpixel_cull;
                     ctx.subpixel_cull = msp_ents.len() > 60_000;
                     for &me in &msp_ents {
-                        ctx.draw_entity(me, vp_mat, default_rgb, "continuous", 0, &mut stack);
+                        ctx.draw_entity(me, vp_mat, default_rgb, "continuous", "", 0, &mut stack);
                     }
                     ctx.subpixel_cull = old_cull;
                     ctx.surface.pop();
@@ -2196,7 +2259,15 @@ fn render_layout_into_pdf_doc(
             if !entity_is_visible(e, layer_states) {
                 continue;
             }
-            if let Some(eb) = entity_bbox_rotated(doc, e, blk_bboxes, cos_a, sin_a, do_rot) {
+            if let Some(eb) = entity_bbox_rotated_indexed(
+                doc,
+                e,
+                blk_bboxes,
+                Some(&xclip_map),
+                cos_a,
+                sin_a,
+                do_rot,
+            ) {
                 if !vp.box_intersects(eb) {
                     continue;
                 }
@@ -2220,7 +2291,7 @@ fn render_layout_into_pdf_doc(
                     continue;
                 }
             }
-            ctx.draw_entity(e, Mat2D::identity(), default_rgb, "continuous", 0, &mut stack);
+            ctx.draw_entity(e, Mat2D::identity(), default_rgb, "continuous", "", 0, &mut stack);
         }
 
         // 3. Optional wavy scalloped revision cloud overlays (for `diff --pdf`)

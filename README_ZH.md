@@ -25,6 +25,14 @@
 
 ## ✨ 核心特性
 
+- **v8.0.0 全新 Clean Scene-IR 架构 —— 通用、确定性、零领域耦合的 CAD "眼睛 + 卡尺 + 计算器"**：
+  - 完整还原 `OCS`（`normal.z = -1`）、`bulge` 圆弧插值、`XCLIP` 空间裁剪、`MINSERT` 阵列展开及 `0` 图层继承，彻底消除 Python 与 Rust 双引擎口径分裂。
+  - **ModelSpace + PaperSpace 混合提取**，所有查询接口均提供显式 `total` / `returned` / `truncated` 字段，杜绝静默截断。
+  - **三大通用 AI 原语**：
+    - `query`：基于 R*-tree 空间索引与图层/图元类型/块名的结构化实体查询（`maiyulao-cad query`）。
+    - `stats --instances`：展开后的块与 `MINSERT` 实例级坐标及 `ATTRIB` 属性清单（`maiyulao-cad stats --instances`）。
+    - `loops`：闭合多边形环提取、基于 `i_overlay` 的精确净面积并集、`$INSUNITS` 自动换算 `area_m2` 及环内文本绑定（`maiyulao-cad loops`）。
+  - **15 大工具纯 Rust MCP 完整对齐**：零 Python 原生 `maiyulao-cad mcp` 与轻量级 `pip install maiyulao-cad`（重型旧栈 `ezdxf`/`pymupdf`/`shapely` 移入可选 `[legacy]`）。
 - **14 MB 独立单文件二进制（仅依赖 `libc / libm`）**：彻底替代传统 ~487 MB 巨无霸依赖栈（`ODAFileConverter + Qt + ezdxf + PyMuPDF + Shapely + NumPy`），体积瘦身 **35×**、实测提速 **5×～25×**，20 MB+ 超大地形管网图 2–3 秒出图绝不卡死。
 - **高保真无头 2D 渲染与可检索矢量 PDF**：
   - `acadrust` 原生直读二进制 DWG/DXF，`tiny-skia + fontdue` 无头光栅渲染，`krilla` 纯 Rust 导出矢量 PDF（自动中文字体子集化 + `ToUnicode` CMap，中文可直接复制检索）。
@@ -80,10 +88,10 @@ maiyulao-cad inspect drawing.dwg --json
 ### 3. Python（`pip` · 含 Python SDK / MCP / FastAPI）
 
 ```bash
-# 直接从 GitHub 安装
+# 直接从 GitHub 安装（纯 Rust PyO3 轻量核心，无需安装笨重传统 Python/ODA 依赖）
 pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
 
-# 发布到 PyPI 后直接安装（可选 server 扩展启 MCP / FastAPI）
+# 发布到 PyPI 后直接安装（可选 [server] 启 MCP / FastAPI，[legacy] 启传统 ezdxf/PyMuPDF 兼容回退）
 pip install maiyulao-cad
 pip install "maiyulao-cad[server]"
 ```
@@ -119,7 +127,7 @@ maiyulao-cad inspect drawing.dwg --preview preview.jpg --grid --json
 # 3. 正则检索文字/钢筋符号/表格，并返回精准裁剪坐标
 maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
 
-# 4. 高清出图或局部放大（支持世界坐标、0..1000 归一化坐标、白底/暗黑/黑白主题、.ctb 样式）
+# 4. 高清出图或局部放大（支持世界坐标、[0..1] 归一化坐标、白底/暗黑/黑白主题、.ctb 样式）
 maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
 maiyulao-cad crop drawing.dwg --norm 0.2,0.1,0.6,0.5 --grid -o detail.jpg
 
@@ -156,11 +164,16 @@ maiyulao-cad schema crop
 # Agent 读图标准作业规范见 skills/maiyulao-cad/SKILL.md
 
 # 14. v7.1.0: 原生纯 Rust MCP、Claude 插件、矢量 SVG、像素标签框、图纸体检与审图批注
-maiyulao-cad mcp                                                        # 原生纯 Rust JSON-RPC 2.0 stdio MCP（9 大工具）
 maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # 导出带像素坐标的标签 JSON
 maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # 按图层分组的纯矢量 SVG
-maiyulao-cad health drawing.dwg --json                                  # 0-100 工程图纸体检评分与分级
-maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,核对净距" --include-audit --json
+maiyulao-cad health drawing.dwg --json                                  # 0-100 客观工程图纸体检评分与分级
+maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,核对净距" --include-audit --json  # UTF-8 与 PaperSpace 安全
+
+# 15. v8.0.0: Clean Scene-IR AI 三大通用原语 (`query` / `stats --instances` / `loops`) 与 15 工具纯 Rust MCP
+maiyulao-cad mcp                                                        # 原生纯 Rust JSON-RPC 2.0 stdio MCP（15 大工具完整对齐）
+maiyulao-cad query drawing.dwg --bbox 0,0,1000,800 --layer WALL --json  # R*-tree 空间实体查询（零静默截断）
+maiyulao-cad stats drawing.dwg --instances --block VALVE --json         # 展开后块/MINSERT 实例与 ATTRIB 属性清单
+maiyulao-cad loops drawing.dwg --min-area 1.0 --json                    # 闭合环提取、净面积 area_m2 与环内文本绑定
 ```
 
 ### Claude Code 插件（`.claude-plugin`）与原生纯 Rust MCP
@@ -171,7 +184,7 @@ claude plugin marketplace add daugf2527/maiyulao-cad
 claude plugin install maiyulao-cad@maiyulao-cad
 ```
 
-或在任意 MCP 客户端中注册零 Python 依赖的原生 `stdio` MCP Server：
+或在任意 MCP 客户端中注册零 Python 依赖的原生 `stdio` MCP Server（15 大工具完整对齐）：
 ```json
 {
   "mcpServers": {
@@ -184,13 +197,17 @@ claude plugin install maiyulao-cad@maiyulao-cad
 
 ```python
 from cadpeek import (
-    inspect_cad, search_cad, crop_cad, export_pdf,
+    inspect_cad, search_cad, crop_cad, export_pdf, export_svg,
+    query_entities, list_block_instances, extract_loops,
+    compute_health, annotate_drawing,
     audit_drawing, stats_drawing, diff_drawings,
 )
 
 info = inspect_cad("drawing.dwg")
-print(info["layouts"], len(info["texts"]), len(info["native_tables"]))
+print(info["geometry"]["layouts"], info["text_count"], len(info["tables"]))
 
+entities = query_entities("drawing.dwg", layers=["WALL"], limit=200)
+loops = extract_loops("drawing.dwg", min_area=1.0)
 export_pdf("drawing.dwg", "output.pdf", layout="all")
 audit = audit_drawing("drawing.dwg")
 ```

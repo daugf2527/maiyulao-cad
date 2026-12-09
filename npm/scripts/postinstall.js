@@ -42,10 +42,19 @@ if (fs.existsSync(binDest)) {
 const asset = `maiyulao-cad-v${VERSION}-${spec.target}.${spec.ext}`;
 const defaultBase = `https://github.com/${REPO}/releases/download/v${VERSION}`;
 const proxy = (process.env.GH_PROXY || "").replace(/\/+$/, "");
-const baseUrl =
-  process.env.MAIYULAO_CAD_DOWNLOAD_BASE ||
-  (proxy ? `${proxy}/${defaultBase}` : defaultBase);
-const url = `${baseUrl.replace(/\/+$/, "")}/${asset}`;
+const downloadUrls = [];
+if (process.env.MAIYULAO_CAD_DOWNLOAD_BASE) {
+  downloadUrls.push(`${process.env.MAIYULAO_CAD_DOWNLOAD_BASE.replace(/\/+$/, "")}/${asset}`);
+} else {
+  if (proxy) {
+    downloadUrls.push(`${proxy}/${defaultBase}/${asset}`);
+  }
+  downloadUrls.push(`${defaultBase}/${asset}`);
+  if (!proxy) {
+    downloadUrls.push(`https://gh-proxy.com/${defaultBase}/${asset}`);
+    downloadUrls.push(`https://ghfast.top/${defaultBase}/${asset}`);
+  }
+}
 
 function download(targetUrl, destPath, redirects = 0) {
   return new Promise((resolve, reject) => {
@@ -88,7 +97,20 @@ function download(targetUrl, destPath, redirects = 0) {
   const archivePath = path.join(vendorDir, asset);
   try {
     console.log(`[maiyulao-cad] Downloading ${asset}...`);
-    await download(url, archivePath);
+    let lastErr = null;
+    for (const candidate of downloadUrls) {
+      try {
+        await download(candidate, archivePath);
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        console.warn(`[maiyulao-cad] Download failed (${e.message}), trying next mirror...`);
+      }
+    }
+    if (lastErr) {
+      throw lastErr;
+    }
     if (spec.ext === "tar.gz") {
       execFileSync("tar", ["-xzf", archivePath, "-C", vendorDir], { stdio: "inherit" });
     } else {

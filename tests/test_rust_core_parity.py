@@ -145,7 +145,7 @@ def test_rust_renderer_safe_auto_fallback_on_paperspace_viewport_and_killswitch(
 ):
     from cadpeek.rust_bridge import try_rust_render
 
-    # 1. Synthetic DXF with PaperSpace VIEWPORT -> try_rust_render(engine="auto") must return None to trigger PyMuPDF fallback
+    # 1. Synthetic DXF with PaperSpace VIEWPORT -> native Rust v8.0.0 renders VIEWPORTs directly
     doc = ezdxf.new("R2010")
     doc.modelspace().add_circle((50, 50), radius=30)
     psp = doc.layout("Layout1")
@@ -156,17 +156,22 @@ def test_rust_renderer_safe_auto_fallback_on_paperspace_viewport_and_killswitch(
 
     out_vp = tmp_path / "vp.jpg"
     res_auto = try_rust_render(ps_dxf, out_vp, layout="Layout1", engine="auto")
-    assert res_auto is None
-    assert not out_vp.exists()
+    assert res_auto is not None and res_auto.get("ok") is True
+    assert res_auto.get("engine") == "rust"
+    assert out_vp.is_file() and out_vp.stat().st_size > 500
 
     # 2. Global kill-switch CADPEEK_RENDER_ENGINE=pymupdf disables Rust render in auto mode
     dxf_ok = _build_ground_truth_dxf(tmp_path / "killswitch.dxf")
     monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "pymupdf")
     assert try_rust_render(dxf_ok, tmp_path / "ks.jpg", engine="auto") is None
 
-    # 3. CTB plot style automatically falls back to PyMuPDF in auto mode
+    # 3. CTB plot style now succeeds natively via Rust in auto mode
     monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "auto")
-    assert try_rust_render(dxf_ok, tmp_path / "ctb.jpg", ctb="monochrome.ctb", engine="auto") is None
+    ctb_jpg = tmp_path / "ctb.jpg"
+    res_ctb = try_rust_render(dxf_ok, ctb_jpg, ctb="monochrome.ctb", engine="auto")
+    assert res_ctb is not None and res_ctb.get("ok") is True
+    assert res_ctb.get("engine") == "rust"
+    assert ctb_jpg.is_file() and ctb_jpg.stat().st_size > 500
 
 
 def test_rust_renderer_dashed_center_phantom_bylayer_linetypes(tmp_path: Path):

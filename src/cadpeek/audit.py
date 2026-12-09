@@ -10,12 +10,11 @@ from __future__ import annotations
 import math
 import re
 from statistics import median
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ezdxf import edgeminer, edgesmith, path as ezpath
-from ezdxf.math import Matrix44
-import networkx as nx
-from shapely import LineString, Point, Polygon, STRtree, box, polygonize, snap, unary_union
+if TYPE_CHECKING:
+    from ezdxf.math import Matrix44
+    from shapely import LineString, Polygon, STRtree
 
 from .geometry import (
     compute_block_local_bboxes,
@@ -301,6 +300,9 @@ def _entity_to_shapely(
     blk_cache: dict[str, tuple[float, float, float, float]],
 ):
     """Build a 2D Shapely geometry in rotated WCS for supported target entity types."""
+    from ezdxf import path as ezpath
+    from shapely import LineString, Point, Polygon, box
+
     t = e.dxftype()
     if t == "INSERT":
         eb = entity_bbox_2d(e, rot_mat=rot_mat, doc=doc, block_bbox_cache=blk_cache)
@@ -411,6 +413,8 @@ def _resolve_leader_text(
 
     if text_tree is None or not text_items:
         return ""
+    from shapely import Point
+
     tail_pt = Point(tail_xy[0], tail_xy[1])
     cand_idxs = text_tree.query(tail_pt.buffer(max_text_dist))
     if len(cand_idxs) == 0:
@@ -432,6 +436,9 @@ def build_semantic_graph(
     search_radius: float | None = None,
 ) -> dict[str, Any]:
     """Bind LEADER/MULTILEADER callouts (live or exploded hints) to nearest CAD targets via STRtree."""
+    import networkx as nx
+    from shapely import Point, STRtree
+
     blk_cache = compute_block_local_bboxes(doc, layer_states=layer_states)
     targets: list[dict[str, Any]] = []
     minx, miny, maxx, maxy = math.inf, math.inf, -math.inf, -math.inf
@@ -618,6 +625,9 @@ def _stitch_open_entities(
     gap_tol: float,
 ) -> list[Polygon]:
     """Stitch open segments using STRtree-localized shapely.snap + polygonize and edgesmith/edgeminer."""
+    from ezdxf import edgeminer, edgesmith
+    from shapely import Polygon, STRtree, polygonize, snap, unary_union
+
     faces: list[Polygon] = []
 
     if open_segments:
@@ -775,6 +785,9 @@ def extract_closed_loops_and_cross_check(
     inferred_scale: float | None = None,
 ) -> dict[str, Any]:
     """Extract closed loops (polylines + stitched open segments) and cross-check m² areas against labels/tables."""
+    from ezdxf import path as ezpath
+    from shapely import LineString, Point, Polygon, STRtree, box
+
     blk_cache = compute_block_local_bboxes(doc, layer_states=layer_states)
     tx0, ty0, tx1, ty1 = math.inf, math.inf, -math.inf, -math.inf
 

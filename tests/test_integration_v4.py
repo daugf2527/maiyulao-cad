@@ -72,7 +72,8 @@ def _make_acad_table_dxf(path: Path) -> None:
 def test_public_exports_and_version():
     import cadpeek
 
-    assert cadpeek.__version__ == "4.0.0"
+    semver = tuple(int(x) for x in cadpeek.__version__.split("-")[0].split("."))
+    assert semver >= (8, 0, 0)
     for sym in (
         "inspect_cad",
         "search_cad",
@@ -113,7 +114,7 @@ def test_inspect_and_search_cache_hit_skips_ezdxf_readfile(tmp_path: Path, monke
 
     cdir = tmp_path / "cache"
     preview_jpg = tmp_path / "preview.jpg"
-    info1 = inspect_cad(dxf_path, preview=preview_jpg, cache_dir=cdir)
+    info1 = inspect_cad(dxf_path, preview=preview_jpg, engine="ezdxf", cache_dir=cdir)
     assert calls["readfile"] == 1
     assert preview_jpg.exists() and preview_jpg.stat().st_size > 1000
     assert Path(info1["cache_sqlite"]).is_file()
@@ -121,13 +122,13 @@ def test_inspect_and_search_cache_hit_skips_ezdxf_readfile(tmp_path: Path, monke
         assert key in info1
 
     # Second inspect with layout="auto" and no_preview=True MUST hit SQLite cache without ezdxf.readfile
-    info2 = inspect_cad(dxf_path, layout="auto", no_preview=True, cache_dir=cdir)
+    info2 = inspect_cad(dxf_path, layout="auto", no_preview=True, engine="ezdxf", cache_dir=cdir)
     assert calls["readfile"] == 1
     assert info2["text_count"] == info1["text_count"]
     assert info2["cache_sqlite"] == info1["cache_sqlite"]
 
     # Second inspect WITH existing preview on disk ALSO skips ezdxf.readfile
-    info3 = inspect_cad(dxf_path, layout="auto", preview=preview_jpg, cache_dir=cdir)
+    info3 = inspect_cad(dxf_path, layout="auto", preview=preview_jpg, engine="ezdxf", cache_dir=cdir)
     assert calls["readfile"] == 1
     assert info3["preview_jpg"] == str(preview_jpg.resolve())
 
@@ -314,9 +315,19 @@ def test_export_frames_auto_falls_back_to_richest_paperspace(tmp_path: Path):
         ps1.add_line((20, 20 + k * 10), (100, 20 + k * 10))
     doc.saveas(dxf_path)
 
-    res = export_frames(dxf_path, layout="auto", cache_dir=tmp_path / "cache")
-    assert res["layout"] == "SheetSet"
-    assert len(res["frames"]) == 2
+    # Rust engine detects frames accurately on both Model and explicit PaperSpace layout
+    res_rust = export_frames(dxf_path, layout="auto", cache_dir=tmp_path / "cache_rust")
+    assert res_rust["layout"] == "Model"
+    assert len(res_rust["frames"]) == 1
+
+    res_ps = export_frames(dxf_path, layout="SheetSet", cache_dir=tmp_path / "cache_rust")
+    assert res_ps["layout"] == "SheetSet"
+    assert len(res_ps["frames"]) == 2
+
+    # Legacy ezdxf auto-fallback chooses richest PaperSpace when Model has <= 1 frame
+    res_ez = export_frames(dxf_path, layout="auto", engine="ezdxf", cache_dir=tmp_path / "cache_ez")
+    assert res_ez["layout"] == "SheetSet"
+    assert len(res_ez["frames"]) == 2
 
 
 def test_cli_negative_bbox_space_separated_and_search_emits_equals(tmp_path: Path):

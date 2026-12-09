@@ -3,11 +3,19 @@
 //! Pure-Rust, zero-new-dependency engineering hygiene evaluator and non-destructive
 //! DXF revision-cloud annotator powered by `acadrust` (`DxfWriter` / `DxfReader`).
 
-use crate::render::compute_robust_bbox_for_doc;
-use crate::topology::{audit_impl, AuditOutcome};
-use crate::{inspect_impl, load_cad_doc, InspectOutput};
+use crate::fidelity_ext::{extract_proxy_fallback, resolve_xref_path};
+use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
+use crate::shx_font::find_missing_shx_fonts;
+use crate::topology::{audit_doc, AuditOutcome};
+use crate::{
+    build_layer_states, decode_cad_text_rs, entity_is_visible, inspect_impl,
+    resolve_active_layout, InspectOutput,
+};
+use acadrust::entities::ExtendedEntityData;
+use acadrust::objects::ObjectType;
 use acadrust::{
-    CadDocument, Color, DxfWriter, EntityType, Layer, Line, LwPolyline, Text, Vector2, Vector3,
+    CadDocument, Color, DxfVersion, DxfWriter, EntityType, Layer, Line, LwPolyline, Text, Vector2,
+    Vector3,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -41,6 +49,12 @@ pub struct DrawingHealthReport {
     pub needs_oda_fallback: bool,
     pub findings: Vec<HealthFinding>,
     pub summary: String,
+    #[serde(default)]
+    pub has_title_block: bool,
+    #[serde(default)]
+    pub missing_shx_fonts: Vec<String>,
+    #[serde(default)]
+    pub advisories: Vec<String>,
 }
 
 fn score_to_grade(score: i32) -> &'static str {
@@ -68,11 +82,15 @@ struct HealthInputs<'a> {
     missing_xref_names: Vec<&'a str>,
     missing_image_count: usize,
     layer_zero_count: usize,
+    missing_shx_fonts: Vec<String>,
+    zero_length_count: usize,
+    unexploded_proxy_count: usize,
 }
 
 fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
     let mut score: i32 = 100;
     let mut findings: Vec<HealthFinding> = Vec::new();
+    let mut advisories: Vec<String> = Vec::new();
 
     if inputs.visible_entities == 0 {
         score = 0;
@@ -136,53 +154,107 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
                 deduction: ded,
                 count: inputs.missing_image_count,
                 message: format!(
-                    "{} raster IMAGE / UNDERLAY reference(s) detected (external asset dependency).",
+                    "{} referenced raster IMAGE / UNDERLAY file(s) not found on disk.",
                     inputs.missing_image_count
                 ),
-                recommendation: "Embed or bundle referenced raster images / PDF underlays, or verify visually in AutoCAD.".to_string(),
+                recommendation: "Place referenced raster images / PDF underlays beside the drawing or bind/embed them.".to_string(),
+            });
+        }
+
+        if inputs.zero_length_count > 0 {
+            let ded = (inputs.zero_length_count as i32).min(5);
+            score -= ded;
+            findings.push(HealthFinding {
+                code: "ZERO_LENGTH_ENTITIES".to_string(),
+                severity: "warning".to_string(),
+                deduction: ded,
+                count: inputs.zero_length_count,
+                message: format!(
+                    "{} zero-length or degenerate geometric entity(s) detected.",
+                    inputs.zero_length_count
+                ),
+                recommendation: "Purge/remove zero-length lines, arcs, or degenerate polylines (`OVERKILL`).".to_string(),
+            });
+        }
+
+        if inputs.unexploded_proxy_count > 0 {
+            let ded = ((inputs.unexploded_proxy_count as i32) * 2).min(10);
+            score -= ded;
+            findings.push(HealthFinding {
+                code: "UNEXPLODED_PROXY_WITHOUT_GRAPHICS".to_string(),
+                severity: "warning".to_string(),
+                deduction: ded,
+                count: inputs.unexploded_proxy_count,
+                message: format!(
+                    "{} proxy/custom entity(s) lack embedded fallback graphics.",
+                    inputs.unexploded_proxy_count
+                ),
+                recommendation: "Explode custom proxy objects in the authoring CAD application or enable proxy graphics saving.".to_string(),
+            });
+        }
+
+        if !inputs.missing_shx_fonts.is_empty() {
+            let sample = inputs
+                .missing_shx_fonts
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            advisories.push(format!("missing_shx_fonts: {sample}"));
+            findings.push(HealthFinding {
+                code: "MISSING_SHX_FONTS".to_string(),
+                severity: "info".to_string(),
+                deduction: 0,
+                count: inputs.missing_shx_fonts.len(),
+                message: format!(
+                    "{} referenced SHX font file(s) not found on disk ({sample}); text rendering falls back to system TTF.",
+                    inputs.missing_shx_fonts.len()
+                ),
+                recommendation: "Provide `--shx-dir` or install referenced `.shx` fonts for exact glyph fidelity.".to_string(),
             });
         }
 
         if inputs.needs_oda_fallback {
-            score -= 15;
             let reason = inputs.oda_fallback_reason.unwrap_or("3D/proprietary entities");
+            advisories.push(format!("needs_oda_fallback: {reason}"));
             findings.push(HealthFinding {
                 code: "PROPRIETARY_OR_3D_FALLBACK".to_string(),
-                severity: "warning".to_string(),
-                deduction: 15,
+                severity: "info".to_string(),
+                deduction: 0,
                 count: 1,
-                message: format!("Drawing relies on proprietary/3D geometry ({reason}); ODA/AutoCAD verification recommended."),
-                recommendation: "Verify geometry with ODA File Converter or AutoCAD if full 3D ACIS/custom-object fidelity is required.".to_string(),
+                message: format!("Drawing includes proprietary/3D geometry ({reason}); parser advisory only."),
+                recommendation: "Use ODA File Converter or AutoCAD if full 3D ACIS/custom-object fidelity is required.".to_string(),
             });
         }
 
         if !inputs.has_title_block && inputs.text_count >= 20 {
-            score -= 8;
+            advisories.push("no_title_block_detected".to_string());
             findings.push(HealthFinding {
                 code: "MISSING_TITLE_BLOCK".to_string(),
-                severity: "warning".to_string(),
-                deduction: 8,
+                severity: "info".to_string(),
+                deduction: 0,
                 count: 1,
                 message: format!(
-                    "No standard title block detected despite {} text annotations.",
+                    "No standard title block detected among {} text annotations (advisory).",
                     inputs.text_count
                 ),
-                recommendation: "Verify sheet border/title block attributes or check if drawing uses a non-standard title block.".to_string(),
+                recommendation: "Optional: verify sheet border/title block attributes if this drawing is a plotted sheet.".to_string(),
             });
         }
 
         if inputs.design_notes_empty && inputs.text_count >= 20 {
-            score -= 3;
+            advisories.push("no_design_notes_block".to_string());
             findings.push(HealthFinding {
                 code: "MISSING_DESIGN_NOTES".to_string(),
                 severity: "info".to_string(),
-                deduction: 3,
+                deduction: 0,
                 count: 1,
                 message: format!(
-                    "No structured design-notes block identified among {} text annotations.",
+                    "No structured general-notes block identified among {} text annotations (advisory).",
                     inputs.text_count
                 ),
-                recommendation: "Include numbered general/design notes (`设计说明`) for engineering clarity.".to_string(),
+                recommendation: "Optional: include a general notes / specification block if required by drawing conventions.".to_string(),
             });
         }
 
@@ -200,7 +272,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
                     "{pct:.1}% of visible entities ({}/{}) are placed on layer \"0\".",
                     inputs.layer_zero_count, inputs.visible_entities
                 ),
-                recommendation: "Segregate walls, axes, dimensions, and annotations onto discipline-specific CAD layers.".to_string(),
+                recommendation: "Organize entities onto semantic layers instead of putting most geometry on layer 0.".to_string(),
             });
         }
 
@@ -244,6 +316,145 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         needs_oda_fallback: inputs.needs_oda_fallback,
         findings,
         summary,
+        has_title_block: inputs.has_title_block,
+        missing_shx_fonts: inputs.missing_shx_fonts.clone(),
+        advisories,
+    }
+}
+
+fn resolve_external_asset_exists(raw_path: &str, host_path: &Path) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if resolve_xref_path(trimmed, host_path).is_some() {
+        return true;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let parent_dir = host_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(basename) = normalized.rsplit('/').find(|seg| !seg.is_empty()) {
+        for sub in ["images", "Images", "img", "assets", "underlays"] {
+            if parent_dir.join(sub).join(basename).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct DocHygieneCounts {
+    missing_image_count: usize,
+    zero_length_count: usize,
+    unexploded_proxy_count: usize,
+    missing_shx_fonts: Vec<String>,
+}
+
+fn collect_doc_hygiene_counts(
+    doc: &CadDocument,
+    host_path: &Path,
+    layout_arg: &str,
+) -> DocHygieneCounts {
+    let layer_states = build_layer_states(doc);
+    let ents: Vec<&EntityType> = match resolve_active_layout(doc, layout_arg, &layer_states) {
+        Ok((_name, _h, list, _summaries)) => list,
+        Err(_) => doc.entities().collect(),
+    };
+
+    let mut missing_image_count = 0usize;
+    let mut zero_length_count = 0usize;
+    let mut unexploded_proxy_count = 0usize;
+
+    for e in ents {
+        if !entity_is_visible(e, &layer_states) {
+            continue;
+        }
+        match e {
+            EntityType::RasterImage(img) => {
+                let mut raw = img.file_path.trim().to_string();
+                if raw.is_empty() {
+                    if let Some(dh) = img.definition_handle {
+                        if let Some(ObjectType::ImageDefinition(def)) = doc.objects.get(&dh) {
+                            raw = def.file_name.trim().to_string();
+                        }
+                    }
+                }
+                if !resolve_external_asset_exists(&raw, host_path) {
+                    missing_image_count += 1;
+                }
+            }
+            EntityType::Underlay(ul) => {
+                let raw = doc
+                    .objects
+                    .get(&ul.definition_handle)
+                    .and_then(|o| match o {
+                        ObjectType::UnderlayDefinition(def) => Some(def.file_path.trim().to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if !resolve_external_asset_exists(&raw, host_path) {
+                    missing_image_count += 1;
+                }
+            }
+            EntityType::Line(ln) => {
+                if (ln.end.x - ln.start.x)
+                    .hypot(ln.end.y - ln.start.y)
+                    .hypot(ln.end.z - ln.start.z)
+                    < 1e-6
+                {
+                    zero_length_count += 1;
+                }
+            }
+            EntityType::Circle(c) => {
+                if c.radius.abs() < 1e-6 {
+                    zero_length_count += 1;
+                }
+            }
+            EntityType::Arc(a) => {
+                if a.radius.abs() < 1e-6 {
+                    zero_length_count += 1;
+                }
+            }
+            EntityType::LwPolyline(lp) => {
+                if lp.vertices.len() < 2 {
+                    zero_length_count += 1;
+                }
+            }
+            EntityType::Polyline2D(p2) => {
+                if p2.vertices.len() < 2 {
+                    zero_length_count += 1;
+                }
+            }
+            EntityType::Unknown(_) => {
+                let has_gfx = extract_proxy_fallback(e)
+                    .map(|pf| !pf.polylines.is_empty() || !pf.texts.is_empty())
+                    .unwrap_or(false);
+                if !has_gfx {
+                    unexploded_proxy_count += 1;
+                }
+            }
+            EntityType::Extended(ext) => {
+                if matches!(ext.data, ExtendedEntityData::Proxy(_)) {
+                    let has_gfx = extract_proxy_fallback(e)
+                        .map(|pf| !pf.polylines.is_empty() || !pf.texts.is_empty())
+                        .unwrap_or(false);
+                    if !has_gfx {
+                        unexploded_proxy_count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let missing_shx_fonts = find_missing_shx_fonts(doc, &[]);
+    DocHygieneCounts {
+        missing_image_count,
+        zero_length_count,
+        unexploded_proxy_count,
+        missing_shx_fonts,
     }
 }
 
@@ -251,6 +462,7 @@ fn evaluate_health_from_inspect(
     file: &str,
     inspect: &InspectOutput,
     audit: Option<&AuditOutcome>,
+    hygiene: &DocHygieneCounts,
 ) -> DrawingHealthReport {
     let missing_xref_names: Vec<&str> = inspect
         .xref_status
@@ -258,8 +470,6 @@ fn evaluate_health_from_inspect(
         .filter(|x| !x.found)
         .map(|x| x.block_name.as_str())
         .collect();
-    let missing_image_count = inspect.warning_counts.get("IMAGE").copied().unwrap_or(0)
-        + inspect.warning_counts.get("UNDERLAY").copied().unwrap_or(0);
     let layer_zero_count = inspect.layers_counts.get("0").copied().unwrap_or(0);
     let overridden_dim_count = audit.map(|a| a.dim_anomalies.len()).unwrap_or(0);
     let table_count = inspect.grid_tables.len() + inspect.native_tables.len();
@@ -277,8 +487,11 @@ fn evaluate_health_from_inspect(
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
         overridden_dim_count,
         missing_xref_names,
-        missing_image_count,
+        missing_image_count: hygiene.missing_image_count,
         layer_zero_count,
+        missing_shx_fonts: hygiene.missing_shx_fonts.clone(),
+        zero_length_count: hygiene.zero_length_count,
+        unexploded_proxy_count: hygiene.unexploded_proxy_count,
     };
     evaluate_health_inputs(&inputs)
 }
@@ -290,15 +503,18 @@ pub fn compute_health_rs(
     auto_rotate: bool,
 ) -> Result<DrawingHealthReport, String> {
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
+    let (doc, _probe, _) = load_cached_doc(Path::new(path_str))?;
     let audit = if inspect.visible_entities > 0 {
-        audit_impl(path_str, layout_arg, auto_rotate).ok()
+        audit_doc(&doc, layout_arg, auto_rotate).ok()
     } else {
         None
     };
+    let hygiene = collect_doc_hygiene_counts(&doc, Path::new(path_str), layout_arg);
     Ok(evaluate_health_from_inspect(
         path_str,
         &inspect,
         audit.as_ref(),
+        &hygiene,
     ))
 }
 
@@ -325,6 +541,12 @@ pub struct AnnotateReviewOutcome {
     pub layer: String,
     pub annotations_added: usize,
     pub audit_anomalies_added: usize,
+    #[serde(default)]
+    pub target_layout: String,
+    #[serde(default)]
+    pub omitted_arch_records: usize,
+    #[serde(default)]
+    pub write_warnings: Vec<String>,
 }
 
 fn same_target_path(input: &Path, output: &Path) -> bool {
@@ -397,20 +619,52 @@ fn resolve_callout_scale(
     }
 }
 
+struct CalloutPlacement {
+    cloud_x: f64,
+    cloud_y: f64,
+    text_x: f64,
+    text_y: f64,
+    message: String,
+    radius: Option<f64>,
+    severity: Option<String>,
+    has_exact_coord: bool,
+}
+
+fn add_entity_in_target_layout(
+    doc: &mut CadDocument,
+    entity: EntityType,
+    raw_layout: &str,
+) -> Result<(), String> {
+    if raw_layout.eq_ignore_ascii_case("Model") {
+        doc.add_entity(entity)
+            .map(|_| ())
+            .map_err(|e| format!("Failed adding entity to ModelSpace: {e}"))
+    } else {
+        doc.add_entity_to_layout(entity, raw_layout)
+            .map(|_| ())
+            .map_err(|e| format!("Failed adding entity to layout '{raw_layout}': {e}"))
+    }
+}
+
 fn add_revcloud_callout(
     doc: &mut CadDocument,
+    raw_layout: &str,
     layer: &str,
     text_style: &str,
     bbox: (f64, f64, f64, f64),
-    note: &ReviewAnnotation,
+    note: &CalloutPlacement,
 ) -> Result<(), String> {
-    if !note.x.is_finite() || !note.y.is_finite() {
+    if !note.cloud_x.is_finite()
+        || !note.cloud_y.is_finite()
+        || !note.text_x.is_finite()
+        || !note.text_y.is_finite()
+    {
         return Err("ReviewAnnotation coordinates must be finite numbers".to_string());
     }
     let (r, text_h, _span) = resolve_callout_scale(bbox, note.radius);
     let color = severity_color(note.severity.as_deref());
 
-    // 8-arc scalloped revision cloud (CCW vertices with positive bulge = 0.45 => outward arcs)
+    // 8-arc scalloped revision cloud pinned at exact defect coordinate (cloud_x, cloud_y)
     let mut cloud = LwPolyline::new();
     cloud.common.layer = layer.to_string();
     cloud.common.color = color;
@@ -419,32 +673,37 @@ fn add_revcloud_callout(
     const REVCLOUD_BULGE: f64 = 0.45;
     for k in 0..REVCLOUD_VERTS {
         let theta = (k as f64) * (TAU / (REVCLOUD_VERTS as f64));
-        let vx = note.x + r * theta.cos();
-        let vy = note.y + r * theta.sin();
+        let vx = note.cloud_x + r * theta.cos();
+        let vy = note.cloud_y + r * theta.sin();
         cloud.add_point_with_bulge(Vector2::new(vx, vy), REVCLOUD_BULGE);
     }
-    doc.add_entity(EntityType::LwPolyline(cloud))
-        .map_err(|e| format!("Failed to add revision cloud entity: {e}"))?;
+    add_entity_in_target_layout(doc, EntityType::LwPolyline(cloud), raw_layout)?;
 
-    // Leader line from cloud perimeter toward callout text anchor (proportionally scaled)
-    let tip_x = note.x + r * 1.3;
-    let tip_y = note.y + r * 0.9;
-    let dir_len = (1.3_f64).hypot(0.9);
-    let edge_x = note.x + r * (1.3 / dir_len);
-    let edge_y = note.y + r * (0.9 / dir_len);
-    let mut leader = Line::from_coords(edge_x, edge_y, 0.0, tip_x, tip_y, 0.0);
+    // Leader line from cloud perimeter facing staggered text endpoint (text_x, text_y)
+    let dx = note.text_x - note.cloud_x;
+    let dy = note.text_y - note.cloud_y;
+    let dist = dx.hypot(dy);
+    let (edge_x, edge_y) = if dist > 1e-6 {
+        (note.cloud_x + r * (dx / dist), note.cloud_y + r * (dy / dist))
+    } else {
+        let dir_len = (1.3_f64).hypot(0.9);
+        (
+            note.cloud_x + r * (1.3 / dir_len),
+            note.cloud_y + r * (0.9 / dir_len),
+        )
+    };
+    let mut leader = Line::from_coords(edge_x, edge_y, 0.0, note.text_x, note.text_y, 0.0);
     leader.common.layer = layer.to_string();
     leader.common.color = color;
-    doc.add_entity(EntityType::Line(leader))
-        .map_err(|e| format!("Failed to add leader line entity: {e}"))?;
+    add_entity_in_target_layout(doc, EntityType::Line(leader), raw_layout)?;
 
     let msg_line = sanitize_dxf_single_line(&note.message);
-    let mut label = Text::with_value(msg_line, Vector3::new(tip_x, tip_y, 0.0)).with_height(text_h);
+    let mut label =
+        Text::with_value(msg_line, Vector3::new(note.text_x, note.text_y, 0.0)).with_height(text_h);
     label.common.layer = layer.to_string();
     label.common.color = color;
     label.style = text_style.to_string();
-    doc.add_entity(EntityType::Text(label))
-        .map_err(|e| format!("Failed to add review note text entity: {e}"))?;
+    add_entity_in_target_layout(doc, EntityType::Text(label), raw_layout)?;
 
     Ok(())
 }
@@ -474,34 +733,62 @@ fn coord_near_bbox(x: f64, y: f64, bbox: (f64, f64, f64, f64), span: f64) -> boo
     true
 }
 
-fn stagger_overlapping_notes(notes: &mut [ReviewAnnotation], bbox: (f64, f64, f64, f64)) {
-    let mut placed: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(notes.len());
+fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64, f64, f64)) {
+    let mut placed_anchors: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(notes.len());
+    let mut placed_labels: Vec<(f64, f64, f64)> = Vec::with_capacity(notes.len());
+
     for note in notes.iter_mut() {
-        if !note.x.is_finite() || !note.y.is_finite() {
+        if !note.cloud_x.is_finite() || !note.cloud_y.is_finite() {
             continue;
         }
         let (r, text_h, span) = resolve_callout_scale(bbox, note.radius);
         let step_y = (r * 2.6).max(text_h * 3.0);
-        let mut nx = note.x;
-        let mut ny = note.y;
+
+        if !note.has_exact_coord {
+            // Margin findings with no exact coord: stagger the margin anchor itself
+            let mut nx = note.cloud_x;
+            let mut ny = note.cloud_y;
+            for _ in 0..100 {
+                let collides = placed_anchors.iter().any(|&(px, py, pr, pth)| {
+                    let min_dx = r.max(pr) * 1.6;
+                    let min_dy = (r.max(pr) * 2.5).max(text_h.max(pth) * 2.8);
+                    (nx - px).abs() < min_dx && (ny - py).abs() < min_dy
+                });
+                if !collides {
+                    break;
+                }
+                ny -= step_y;
+                if ny - r < bbox.1 && bbox.3 - bbox.1 > step_y {
+                    nx += span * 0.35;
+                    ny = bbox.3 - span * 0.04;
+                }
+            }
+            note.cloud_x = nx;
+            note.cloud_y = ny;
+            placed_anchors.push((nx, ny, r, text_h));
+        }
+
+        // Keep cloud pinned at (cloud_x, cloud_y); only stagger callout text endpoint (text_x, text_y)
+        let mut tx = note.cloud_x + r * 1.3;
+        let mut ty = note.cloud_y + r * 0.9;
         for _ in 0..100 {
-            let collides = placed.iter().any(|&(px, py, pr, pth)| {
-                let min_dx = r.max(pr) * 1.6;
-                let min_dy = (r.max(pr) * 2.5).max(text_h.max(pth) * 2.8);
-                (nx - px).abs() < min_dx && (ny - py).abs() < min_dy
+            let collides = placed_labels.iter().any(|&(px, py, pth)| {
+                let min_dx = (r * 2.2).max(text_h * 6.0);
+                let min_dy = text_h.max(pth) * 2.8;
+                (tx - px).abs() < min_dx && (ty - py).abs() < min_dy
             });
             if !collides {
                 break;
             }
-            ny -= step_y;
-            if ny - r < bbox.1 && bbox.3 - bbox.1 > step_y {
-                nx += span * 0.35;
-                ny = bbox.3 - span * 0.04;
+            ty -= step_y;
+            if ty < bbox.1 && bbox.3 - bbox.1 > step_y {
+                tx += (r * 3.2).max(span * 0.25);
+                ty = note.cloud_y + r * 0.9;
             }
         }
-        note.x = nx;
-        note.y = ny;
-        placed.push((nx, ny, r, text_h));
+        note.text_x = tx;
+        note.text_y = ty;
+        placed_labels.push((tx, ty, text_h));
     }
 }
 
@@ -526,7 +813,16 @@ pub fn annotate_review_dxf_rs(
         );
     }
 
-    let (mut doc, _probe) = load_cad_doc(in_p)?;
+    let (doc_arc, _probe, _) = load_cached_doc(in_p)?;
+    let mut doc = (*doc_arc).clone();
+    // Ensure UTF-8 DXF output (R2013+) so Chinese/Unicode review notes never corrupt on legacy codepages
+    if doc.version < DxfVersion::AC1021 {
+        doc.version = DxfVersion::AC1027;
+    }
+
+    let layer_states = build_layer_states(&doc);
+    let (raw_layout, _br_h, _ents, _) = resolve_active_layout(&doc, "auto", &layer_states)?;
+
     let target_layer = layer_name
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
@@ -540,7 +836,7 @@ pub fn annotate_review_dxf_rs(
             .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
     }
 
-    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, "auto", false)?;
+    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)?;
     let span = (robust_bbox.2 - robust_bbox.0)
         .abs()
         .max((robust_bbox.3 - robust_bbox.1).abs())
@@ -548,10 +844,23 @@ pub fn annotate_review_dxf_rs(
     let fallback_x = robust_bbox.0 + span * 0.04;
     let fallback_y = robust_bbox.3 - span * 0.04;
 
-    let mut all_notes: Vec<ReviewAnnotation> = notes.to_vec();
+    let mut placements: Vec<CalloutPlacement> = notes
+        .iter()
+        .map(|n| CalloutPlacement {
+            cloud_x: n.x,
+            cloud_y: n.y,
+            text_x: n.x,
+            text_y: n.y,
+            message: n.message.clone(),
+            radius: n.radius,
+            severity: n.severity.clone(),
+            has_exact_coord: true,
+        })
+        .collect();
+
     let mut audit_anomalies_added = 0usize;
     if include_audit_anomalies {
-        if let Ok(audit) = audit_impl(input_path, "auto", false) {
+        if let Ok(audit) = audit_doc(&doc, &raw_layout, false) {
             const MAX_AUDIT_CALLOUTS: usize = 10;
             let total_anom = audit.dim_anomalies.len();
             let emit_count = if total_anom > MAX_AUDIT_CALLOUTS {
@@ -565,43 +874,50 @@ pub fn annotate_review_dxf_rs(
                     "medium" => "warning",
                     _ => "info",
                 };
-                let (ax, ay) = if coord_near_bbox(anom.x, anom.y, robust_bbox, span) {
+                let exact = coord_near_bbox(anom.x, anom.y, robust_bbox, span);
+                let (ax, ay) = if exact {
                     (anom.x, anom.y)
                 } else {
                     (fallback_x, fallback_y)
                 };
-                all_notes.push(ReviewAnnotation {
-                    x: ax,
-                    y: ay,
+                placements.push(CalloutPlacement {
+                    cloud_x: ax,
+                    cloud_y: ay,
+                    text_x: ax,
+                    text_y: ay,
                     message: format!(
                         "[AI-AUDIT] Dim override: '{}' (CAD {:.2}, {})",
                         anom.shown, anom.measured_cad, anom.kind
                     ),
                     radius: None,
                     severity: Some(sev.to_string()),
+                    has_exact_coord: exact,
                 });
                 audit_anomalies_added += 1;
             }
             if total_anom > MAX_AUDIT_CALLOUTS {
                 let remaining = total_anom - emit_count;
-                all_notes.push(ReviewAnnotation {
-                    x: fallback_x,
-                    y: fallback_y,
+                placements.push(CalloutPlacement {
+                    cloud_x: fallback_x,
+                    cloud_y: fallback_y,
+                    text_x: fallback_x,
+                    text_y: fallback_y,
                     message: format!(
                         "[AI-AUDIT] +{remaining} more dim override(s) (see `audit --json`)"
                     ),
                     radius: None,
                     severity: Some("warning".to_string()),
+                    has_exact_coord: false,
                 });
                 audit_anomalies_added += 1;
             }
         }
     }
 
-    stagger_overlapping_notes(&mut all_notes, robust_bbox);
+    stagger_overlapping_callouts(&mut placements, robust_bbox);
     let text_style = pick_text_style(&doc);
-    for note in &all_notes {
-        add_revcloud_callout(&mut doc, &target_layer, &text_style, robust_bbox, note)?;
+    for p in &placements {
+        add_revcloud_callout(&mut doc, &raw_layout, &target_layer, &text_style, robust_bbox, p)?;
     }
 
     if let Some(parent) = out_p.parent() {
@@ -610,7 +926,22 @@ pub fn annotate_review_dxf_rs(
                 .map_err(|e| format!("Failed to create output directory: {e}"))?;
         }
     }
-    DxfWriter::new(&doc)
+
+    let writer = DxfWriter::new(&doc);
+    let omissions = writer.omitted_architecture_records();
+    let omitted_arch_records = omissions.len();
+    let mut write_warnings: Vec<String> = omissions
+        .iter()
+        .take(20)
+        .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
+        .collect();
+    if omitted_arch_records > 20 {
+        write_warnings.push(format!(
+            "... and {} more omitted architecture/custom record(s)",
+            omitted_arch_records - 20
+        ));
+    }
+    writer
         .write_to_file(out_p)
         .map_err(|e| format!("Failed to write annotated DXF '{}': {e}", out_p.display()))?;
 
@@ -619,8 +950,11 @@ pub fn annotate_review_dxf_rs(
         input_path: input_path.to_string(),
         out_dxf_path: out_dxf_path.to_string(),
         layer: target_layer,
-        annotations_added: all_notes.len(),
+        annotations_added: placements.len(),
         audit_anomalies_added,
+        target_layout: decode_cad_text_rs(&raw_layout),
+        omitted_arch_records,
+        write_warnings,
     })
 }
 
@@ -669,7 +1003,7 @@ mod tests {
         assert_eq!(score_to_grade(59), "F");
         assert_eq!(score_to_grade(0), "F");
 
-        // Maximum deductions across all rules should clamp cleanly at 0 and grade F.
+        // Maximum deductions across objective rules should clamp cleanly without subjective AEC penalties.
         let worst = HealthInputs {
             file: "worst.dwg",
             layout: "Model",
@@ -685,12 +1019,17 @@ mod tests {
             missing_xref_names: vec!["X1", "X2", "X3", "X4"], // cap -25
             missing_image_count: 5,   // cap -15
             layer_zero_count: 190,    // -8
+            missing_shx_fonts: vec!["romans.shx".to_string()], // info (0)
+            zero_length_count: 2,     // -2
+            unexploded_proxy_count: 3, // -6
         };
         let rep = evaluate_health_inputs(&worst);
-        // 100 - 20 - 25 - 15 - 15 - 8 - 3 - 8 = 6
-        assert_eq!(rep.score, 6);
+        // 100 - 20 - 25 - 15 - 8 - 2 - 6 = 24 (MISSING_TITLE_BLOCK/MISSING_DESIGN_NOTES/PROPRIETARY_OR_3D_FALLBACK/MISSING_SHX_FONTS are info, deduction=0)
+        assert_eq!(rep.score, 24);
         assert_eq!(rep.grade, "F");
-        assert_eq!(rep.findings.len(), 7);
+        assert_eq!(rep.findings.len(), 10);
+        assert!(!rep.has_title_block);
+        assert_eq!(rep.missing_shx_fonts, vec!["romans.shx".to_string()]);
     }
 
     #[test]
@@ -710,6 +1049,9 @@ mod tests {
             missing_xref_names: vec!["BASE"], // -10
             missing_image_count: 1,           // -5
             layer_zero_count: 40,             // ignored because visible_entities < 50
+            missing_shx_fonts: Vec::new(),
+            zero_length_count: 0,
+            unexploded_proxy_count: 0,
         };
         let rep = evaluate_health_inputs(&partial);
         assert_eq!(rep.score, 77);
@@ -775,9 +1117,9 @@ mod tests {
         }
         DxfWriter::new(&messy_doc).write_to_file(&messy_p).unwrap();
         let rep_messy = compute_health_rs(messy_p.to_str().unwrap(), "auto", false).unwrap();
-        // 100 - 8 (MISSING_TITLE_BLOCK) - 3 (MISSING_DESIGN_NOTES) - 8 (HEAVY_LAYER_ZERO) = 81 (Grade B)
-        assert_eq!(rep_messy.score, 81);
-        assert_eq!(rep_messy.grade, "B");
+        // 100 - 8 (HEAVY_LAYER_ZERO) = 92 (Grade A); MISSING_TITLE_BLOCK & MISSING_DESIGN_NOTES are info (deduction=0)
+        assert_eq!(rep_messy.score, 92);
+        assert_eq!(rep_messy.grade, "A");
         assert!(rep_messy
             .findings
             .iter()
@@ -785,11 +1127,11 @@ mod tests {
         assert!(rep_messy
             .findings
             .iter()
-            .any(|f| f.code == "MISSING_TITLE_BLOCK"));
+            .any(|f| f.code == "MISSING_TITLE_BLOCK" && f.deduction == 0 && f.severity == "info"));
         assert!(rep_messy
             .findings
             .iter()
-            .any(|f| f.code == "MISSING_DESIGN_NOTES"));
+            .any(|f| f.code == "MISSING_DESIGN_NOTES" && f.deduction == 0 && f.severity == "info"));
     }
 
     #[test]
@@ -1058,13 +1400,31 @@ mod tests {
         let reloaded = DxfReader::from_file(&out_p).unwrap().read().unwrap();
         let mut ys: Vec<f64> = Vec::new();
         let mut text_h = 0.0f64;
+        let mut cloud_centers: Vec<(f64, f64)> = Vec::new();
         for e in reloaded.entities() {
             if e.common().layer == "AI_REVIEW_NOTES" {
-                if let EntityType::Text(t) = e {
-                    ys.push(t.insertion_point.y);
-                    text_h = t.height;
+                match e {
+                    EntityType::Text(t) => {
+                        ys.push(t.insertion_point.y);
+                        text_h = t.height;
+                    }
+                    EntityType::LwPolyline(lp) => {
+                        let cx = lp.vertices.iter().map(|v| v.location.x).sum::<f64>()
+                            / (lp.vertices.len().max(1) as f64);
+                        let cy = lp.vertices.iter().map(|v| v.location.y).sum::<f64>()
+                            / (lp.vertices.len().max(1) as f64);
+                        cloud_centers.push((cx, cy));
+                    }
+                    _ => {}
                 }
             }
+        }
+        assert_eq!(cloud_centers.len(), 5);
+        for (cx, cy) in cloud_centers {
+            assert!(
+                (cx - 300.0).abs() < 1e-4 && (cy - 500.0).abs() < 1e-4,
+                "Revision cloud must stay pinned at exact defect coord (300, 500), got ({cx}, {cy})"
+            );
         }
         assert_eq!(ys.len(), 5);
         ys.sort_by(|a, b| a.total_cmp(b));
@@ -1075,5 +1435,152 @@ mod tests {
                 "Overlapping callouts not staggered enough: gap={gap}, text_h={text_h}"
             );
         }
+    }
+
+    #[test]
+    fn test_annotate_legacy_dxf_chinese_utf8_and_paperspace() {
+        let in_p = temp_dxf_path("legacy_cn_in");
+        let out_p = temp_dxf_path("legacy_cn_out");
+        let ps_in_p = temp_dxf_path("paperspace_in");
+        let ps_out_p = temp_dxf_path("paperspace_out");
+        let _guard = TempGuard(vec![
+            in_p.clone(),
+            out_p.clone(),
+            ps_in_p.clone(),
+            ps_out_p.clone(),
+        ]);
+
+        // 1. Legacy AC1015 (R2000) DXF + Chinese review note must upgrade to AC1027 UTF-8 without mojibake
+        let mut legacy_doc = CadDocument::with_version(DxfVersion::AC1015);
+        legacy_doc
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 500.0, 400.0, 0.0,
+            )))
+            .unwrap();
+        DxfWriter::new(&legacy_doc).write_to_file(&in_p).unwrap();
+
+        let cn_notes = [ReviewAnnotation {
+            x: 200.0,
+            y: 150.0,
+            message: "消防通道宽度不足1.2m".to_string(),
+            radius: None,
+            severity: Some("error".to_string()),
+        }];
+        let cn_out = annotate_review_dxf_rs(
+            in_p.to_str().unwrap(),
+            out_p.to_str().unwrap(),
+            &cn_notes,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cn_out.omitted_arch_records, 0);
+        let reloaded_cn = DxfReader::from_file(&out_p).unwrap().read().unwrap();
+        assert!(reloaded_cn.version >= DxfVersion::AC1021);
+        assert!(reloaded_cn.entities().any(|e| matches!(
+            e,
+            EntityType::Text(t) if t.value == "消防通道宽度不足1.2m"
+        )));
+
+        // 2. PaperSpace-dominant drawing must annotate inside PaperSpace layout, not ModelSpace
+        let mut ps_doc = CadDocument::new();
+        for i in 0..15 {
+            let x = (i as f64) * 20.0;
+            ps_doc
+                .add_entity_to_layout(
+                    EntityType::Line(Line::from_coords(x, 0.0, 0.0, x + 10.0, 100.0, 0.0)),
+                    "Layout1",
+                )
+                .unwrap();
+        }
+        DxfWriter::new(&ps_doc).write_to_file(&ps_in_p).unwrap();
+        let ps_notes = [ReviewAnnotation {
+            x: 50.0,
+            y: 50.0,
+            message: "PaperSpace Callout".to_string(),
+            radius: None,
+            severity: Some("warning".to_string()),
+        }];
+        let ps_res = annotate_review_dxf_rs(
+            ps_in_p.to_str().unwrap(),
+            ps_out_p.to_str().unwrap(),
+            &ps_notes,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ps_res.target_layout, "Layout1");
+        let reloaded_ps = DxfReader::from_file(&ps_out_p).unwrap().read().unwrap();
+        let ms_review_cnt = reloaded_ps
+            .block_records
+            .get("*Model_Space")
+            .map(|br| {
+                br.entity_handles
+                    .iter()
+                    .filter(|h| {
+                        reloaded_ps
+                            .get_entity(**h)
+                            .is_some_and(|e| e.common().layer == "AI_REVIEW_NOTES")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(ms_review_cnt, 0, "ModelSpace must have 0 PaperSpace review entities");
+        let ps_review_cnt = reloaded_ps
+            .entities()
+            .filter(|e| e.common().layer == "AI_REVIEW_NOTES")
+            .count();
+        assert_eq!(ps_review_cnt, 3);
+    }
+
+    #[test]
+    fn test_health_disk_verified_raster_image() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_img_health_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let img_p = dir.join("site.png");
+        let dxf_ok = dir.join("with_img.dxf");
+        let dxf_miss = dir.join("missing_img.dxf");
+        fs::write(&img_p, b"PNG_STUB").unwrap();
+        let _guard = TempGuard(vec![img_p.clone(), dxf_ok.clone(), dxf_miss.clone()]);
+
+        let build_img_dxf = |path: &Path, ref_name: &str| {
+            let mut doc = CadDocument::new();
+            doc.layers
+                .add(Layer::with_color("PLAN", Color::GREEN))
+                .unwrap();
+            let mut img = acadrust::entities::RasterImage::new(
+                ref_name,
+                Vector3::new(0.0, 0.0, 0.0),
+                100.0,
+                100.0,
+            );
+            img.common.layer = "PLAN".to_string();
+            let mut def = acadrust::objects::ImageDefinition::new(ref_name);
+            let def_h = doc.allocate_handle();
+            def.handle = def_h;
+            doc.objects.insert(def_h, ObjectType::ImageDefinition(def));
+            img.definition_handle = Some(def_h);
+            doc.add_entity(EntityType::RasterImage(img)).unwrap();
+            DxfWriter::new(&doc).write_to_file(path).unwrap();
+        };
+
+        build_img_dxf(&dxf_ok, "site.png");
+        build_img_dxf(&dxf_miss, "nonexistent_photo.png");
+
+        let rep_ok = compute_health_rs(dxf_ok.to_str().unwrap(), "auto", false).unwrap();
+        assert_eq!(rep_ok.score, 100);
+        assert!(
+            !rep_ok.findings.iter().any(|f| f.code == "MISSING_EXTERNAL_IMAGES"),
+            "Image exists on disk, must not penalize!"
+        );
+
+        let rep_miss = compute_health_rs(dxf_miss.to_str().unwrap(), "auto", false).unwrap();
+        assert_eq!(rep_miss.score, 95);
+        assert!(rep_miss
+            .findings
+            .iter()
+            .any(|f| f.code == "MISSING_EXTERNAL_IMAGES"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

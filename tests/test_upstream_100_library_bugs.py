@@ -193,7 +193,7 @@ def test_a08_multiloop_hatch_island_evenodd_acadrust_12(tmp_path: Path):
 
 
 def test_a09_paperspace_viewport_fallback_acadrust_1023(tmp_path: Path):
-    """acadrust #1023: PaperSpace layout with VIEWPORT recommends PyMuPDF fallback."""
+    """acadrust #1023: PaperSpace layout with VIEWPORT renders natively in Rust v8.0.0."""
     doc = ezdxf.new("R2010")
     doc.modelspace().add_circle((50, 50), radius=20)
     psp = doc.layout("Layout1")
@@ -201,8 +201,13 @@ def test_a09_paperspace_viewport_fallback_acadrust_1023(tmp_path: Path):
     psp.add_line((0, 0), (200, 0))
     p = tmp_path / "a09_vp.dxf"
     doc.saveas(str(p))
-    rr = json.loads(_rust_core.render_file(str(p), str(tmp_path / "a09.jpg"), "Layout1", True, "light", None, 400, 100, None))
-    assert rr["recommend_fallback"] is True and rr["fallback_reason"] == "paperspace_viewport"
+    out_jpg = tmp_path / "a09.jpg"
+    rr = json.loads(_rust_core.render_file(str(p), str(out_jpg), "Layout1", True, "light", None, 400, 100, None))
+    assert rr["recommend_fallback"] is False
+    assert rr["fallback_reason"] is None
+    assert rr["drawn_primitives"] > 0
+    assert "VIEWPORT" not in rr["unsupported_kinds"]
+    _verify_valid_jpeg(out_jpg)
 
 
 def test_a10_empty_text_and_empty_block_acadsharp_1417(tmp_path: Path):

@@ -88,7 +88,8 @@ def test_text_exports_and_decoding():
     assert 1 in ACI_NAMES
     assert "红" in aci_label(1)
     assert decode_cad_text(r"\M+5B1AC\M+5C6C6") == "爆破"
-    assert decode_cad_text(r"\\M+5B1AC\\M+5C6C6") == "爆破"
+    assert decode_cad_text(r"\\M+5B1AC\\M+5C6C6") == r"\\M+5B1AC\\M+5C6C6"
+    assert decode_cad_text(r"\\\M+5B1AC") == r"\\爆"
     assert decode_cad_text("%%130 %%131 %%132 %%133 %%134") == "Φ(Ⅰ) Φ(Ⅱ) Φ(Ⅲ) Φ(Ⅳ) Φ(R)"
     assert decode_cad_text("%%c50 %%d90 %%p2 %%% %%u下划线%%O") == "Ø50 °90 ±2 % 下划线"
     assert decode_mtext_preserve_layout(r"{\H2.0;\M+5B1AC\P%%13216}") == r"{\H2.0;爆\PΦ(Ⅲ)16}"
@@ -163,7 +164,7 @@ def test_convert_dxf_m5_streaming(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     texts = [e.dxf.text for e in loaded.modelspace().query("TEXT")]
     mtexts = [e.text for e in loaded.modelspace().query("MTEXT")]
     assert "爆破" in texts
-    assert any("爆破" in mt for mt in mtexts)
+    assert any(r"\\M+5B1AC\\M+5C6C6" in mt for mt in mtexts)
 
 
 def test_apply_font_styles_preserves_ttf_single_shx_and_rejects_bigfont(tmp_path: Path):

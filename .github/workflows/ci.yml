@@ -16,6 +16,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
+      - name: Run Rust unit tests
+        working-directory: rust/cadpeek_rs
+        run: cargo test --no-default-features --features cli
       - name: Build standalone CLI
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
@@ -23,6 +26,7 @@ jobs:
         run: |
           ./rust/cadpeek_rs/target/release/maiyulao-cad --version
           ./rust/cadpeek_rs/target/release/maiyulao-cad doctor --json
+          ./rust/cadpeek_rs/target/release/maiyulao-cad schema --json
 
   python-suite:
     name: Python + PyO3 Suite
@@ -40,12 +44,32 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest httpx ezdxf pymupdf Pillow shapely networkx
+          .venv/bin/pip install --upgrade pip maturin pytest httpx ezdxf pymupdf Pillow shapely networkx matplotlib fastapi mcp anyio
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
-      - name: Verify Rust PyO3 core & run zero-ODA pytest suite
+      - name: Build standalone CLI for CLI/agent integration tests
+        working-directory: rust/cadpeek_rs
+        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
         run: |
-          .venv/bin/python -c "from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version()); assert '-pure-rust-' in _rust_core.version()"
-          .venv/bin/pytest -q tests/test_smoke.py tests/test_phase1_cache_text_xref.py tests/test_phase2_geometry_tables.py tests/test_phase2_renderer.py tests/test_phase3_audit.py tests/test_phase4_diff_stats.py
+          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version()); assert '-pure-rust-' in _rust_core.version()"
+          .venv/bin/pytest -q \
+            tests/test_smoke.py \
+            tests/test_phase1_cache_text_xref.py \
+            tests/test_phase2_geometry_tables.py \
+            tests/test_phase2_renderer.py \
+            tests/test_phase3_audit.py \
+            tests/test_phase4_diff_stats.py \
+            tests/test_integration_v4.py \
+            tests/test_v4_remediation.py \
+            tests/test_phase3_4_integration.py \
+            tests/test_mcp_and_server.py \
+            tests/test_positive_negative_matrix.py \
+            tests/test_rust_historical_bugs.py \
+            tests/test_rust_v6_standalone.py \
+            tests/test_v702_agent_native.py \
+            tests/test_v710_polish.py \
+            tests/test_v800_hardening.py
+          .venv/bin/pytest -q tests/test_rust_core_parity.py -k "not binary_dwg_with_zero_oda and not renderer_zero_oda_light_dark"
 
   npm-pack:
     name: npm Package Check

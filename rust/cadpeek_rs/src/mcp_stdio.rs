@@ -1,19 +1,28 @@
 //! Native pure-Rust JSON-RPC 2.0 `stdio` MCP server for `maiyulao-cad`.
 //!
 //! Protocol contract:
-//! - Reads newline-delimited JSON-RPC 2.0 requests from `stdin`.
-//! - Writes valid JSON-RPC 2.0 responses strictly to `stdout` (one JSON object per line).
+//! - Supports BOTH newline-delimited JSON-RPC 2.0 AND `Content-Length: N\r\n\r\n` LSP/MCP framing on `stdin`.
+//! - Writes valid JSON-RPC 2.0 responses strictly to `stdout` using the matching framing.
 //! - Any diagnostics or non-protocol notices go exclusively to `stderr`.
 
 use crate::batch_frames::{
-    batch_catalog_rs, detect_frames_rs, search_catalog_rs, split_frames_export_rs,
+    batch_catalog_rs, detect_frames_rs, export_frames_unified_rs, search_catalog_rs,
+    split_frames_export_rs, split_frames_export_with_shx_rs,
 };
-use crate::render::{render_file_ex, render_file_with_revclouds};
-use crate::tiles::generate_tiles_rs;
-use crate::topology::{audit_impl, diff_impl, frames_impl};
-use crate::{inspect_impl, InspectOutput, CORE_VERSION};
-use regex::RegexBuilder;
-use serde::Serialize;
+use crate::health_annotate::{annotate_review_dxf_rs, compute_health_rs, ReviewAnnotation};
+use crate::pdf_export::export_pdf_impl;
+use crate::render::{
+    compute_robust_bbox_for_doc, render_file_with_options,
+};
+use crate::scene_ir::{
+    extract_closed_loops_rs, list_block_instances_rs, query_scene_entities_rs,
+};
+use crate::svg_labels::{export_labels_json_rs, export_svg_rs};
+use crate::tiles::generate_tiles_with_shx_rs;
+use crate::topology::{audit_impl, diff_impl};
+use crate::{
+    inspect_impl, load_cad_doc_cached, search_file_rs, stats_impl, InspectOutput, CORE_VERSION,
+};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -22,9 +31,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-const DEFAULT_INSPECT_MAX_TEXTS: usize = 120;
+const DEFAULT_INSPECT_MAX_TEXTS: usize = 150;
 const DEFAULT_TEXT_ROWS_BYTE_BUDGET: usize = 24_000;
 const DEFAULT_SEARCH_LIMIT: usize = 100;
+const DEFAULT_AUDIT_MAX_ANOMALIES: usize = 150;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireFraming {
+    Newline,
+    ContentLength,
+}
 
 /// Encode raw bytes as standard RFC 4648 base64 (zero external dependencies).
 pub fn base64_encode(bytes: &[u8]) -> String {
@@ -54,42 +70,124 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF.
-pub fn run_mcp_stdio_server() -> Result<(), String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
-    let mut line = String::new();
-
+/// Read the next JSON-RPC 2.0 message from `reader`, auto-detecting either
+/// `Content-Length: N\r\n\r\n` framing or newline-delimited JSON lines.
+pub fn read_next_mcp_message<R: BufRead>(
+    reader: &mut R,
+) -> Result<Option<(String, WireFraming)>, String> {
+    let mut first_line = String::new();
     loop {
-        line.clear();
+        first_line.clear();
         let n = reader
-            .read_line(&mut line)
+            .read_line(&mut first_line)
             .map_err(|e| format!("MCP stdin read failed: {e}"))?;
         if n == 0 {
-            break;
+            return Ok(None);
         }
-        let trimmed = line.trim();
+        let trimmed = first_line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(resp) = handle_mcp_message(trimmed) {
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Ok(Some((trimmed.to_string(), WireFraming::Newline)));
+        }
+        // Check for LSP/MCP Content-Length header framing
+        let mut content_length: Option<usize> = parse_content_length_header(trimmed);
+        let mut header_line = String::new();
+        loop {
+            header_line.clear();
+            let hn = reader
+                .read_line(&mut header_line)
+                .map_err(|e| format!("MCP header read failed: {e}"))?;
+            if hn == 0 {
+                return Err("Unexpected EOF while reading MCP headers".to_string());
+            }
+            let htrim = header_line.trim();
+            if htrim.is_empty() {
+                break;
+            }
+            if content_length.is_none() {
+                content_length = parse_content_length_header(htrim);
+            }
+        }
+        let len = content_length.ok_or_else(|| {
+            format!("Invalid MCP framing: expected JSON or Content-Length header, got '{trimmed}'")
+        })?;
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("MCP body read_exact({len}) failed: {e}"))?;
+        let body = String::from_utf8(buf)
+            .map_err(|e| format!("MCP body is not valid UTF-8: {e}"))?;
+        return Ok(Some((body, WireFraming::ContentLength)));
+    }
+}
+
+fn parse_content_length_header(line: &str) -> Option<usize> {
+    let (name, val) = line.split_once(':')?;
+    if name.trim().eq_ignore_ascii_case("content-length") {
+        val.trim().parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+/// Write a JSON-RPC 2.0 response string using the detected framing.
+pub fn write_mcp_response<W: Write>(
+    writer: &mut W,
+    resp: &str,
+    framing: WireFraming,
+) -> Result<(), String> {
+    match framing {
+        WireFraming::Newline => {
             writer
                 .write_all(resp.as_bytes())
                 .map_err(|e| format!("MCP stdout write failed: {e}"))?;
             writer
                 .write_all(b"\n")
                 .map_err(|e| format!("MCP stdout newline failed: {e}"))?;
+        }
+        WireFraming::ContentLength => {
+            let header = format!("Content-Length: {}\r\n\r\n", resp.len());
             writer
-                .flush()
-                .map_err(|e| format!("MCP stdout flush failed: {e}"))?;
+                .write_all(header.as_bytes())
+                .map_err(|e| format!("MCP stdout header write failed: {e}"))?;
+            writer
+                .write_all(resp.as_bytes())
+                .map_err(|e| format!("MCP stdout body write failed: {e}"))?;
+        }
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("MCP stdout flush failed: {e}"))
+}
+
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF.
+pub fn run_mcp_stdio_server() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+
+    loop {
+        match read_next_mcp_message(&mut reader) {
+            Ok(None) => break,
+            Ok(Some((msg, framing))) => {
+                if let Some(resp) = handle_mcp_message(&msg) {
+                    write_mcp_response(&mut writer, &resp, framing)?;
+                }
+            }
+            Err(e) => {
+                let err = jsonrpc_error(Value::Null, -32700, &e);
+                write_mcp_response(&mut writer, &err, WireFraming::Newline)?;
+                break;
+            }
         }
     }
     Ok(())
 }
 
-/// Process a single JSON-RPC 2.0 message line and return an optional JSON response string.
+/// Process a single JSON-RPC 2.0 message and return an optional JSON response string.
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
@@ -262,13 +360,19 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), S
     match name {
         "cad_inspect" => tool_cad_inspect(args).map(|v| (v, None)),
         "cad_search" => tool_cad_search(args).map(|v| (v, None)),
+        "cad_query" => tool_cad_query(args).map(|v| (v, None)),
+        "cad_stats" => tool_cad_stats(args).map(|v| (v, None)),
+        "cad_loops" => tool_cad_loops(args).map(|v| (v, None)),
         "cad_crop" => tool_cad_crop(args),
+        "cad_svg" => tool_cad_svg(args).map(|v| (v, None)),
+        "cad_pdf" => tool_cad_pdf(args).map(|v| (v, None)),
         "cad_frames" => tool_cad_frames(args).map(|v| (v, None)),
-        "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
         "cad_audit" => tool_cad_audit(args).map(|v| (v, None)),
+        "cad_health" => tool_cad_health(args).map(|v| (v, None)),
+        "cad_annotate" => tool_cad_annotate(args).map(|v| (v, None)),
         "cad_diff" => tool_cad_diff(args).map(|v| (v, None)),
         "cad_tile" => tool_cad_tile(args).map(|v| (v, None)),
-        "cad_health" => tool_cad_health(args).map(|v| (v, None)),
+        "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
     }
 }
@@ -315,6 +419,24 @@ fn opt_f64(args: &Value, key: &str, default: f64) -> f64 {
         .and_then(|v| v.as_f64())
         .filter(|n| n.is_finite())
         .unwrap_or(default)
+}
+
+fn opt_string_list(args: &Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .flat_map(|s| s.split(','))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn parse_bbox_value(val: &Value) -> Result<(f64, f64, f64, f64), String> {
@@ -369,6 +491,39 @@ fn parse_bbox_value(val: &Value) -> Result<(f64, f64, f64, f64), String> {
     Err("InvalidBBox: expected 'xmin,ymin,xmax,ymax' string or [xmin,ymin,xmax,ymax] array".to_string())
 }
 
+fn opt_bbox4(args: &Value, key: &str) -> Result<Option<(f64, f64, f64, f64)>, String> {
+    match args.get(key).filter(|v| !v.is_null()) {
+        Some(v) => Ok(Some(parse_bbox_value(v)?)),
+        None => Ok(None),
+    }
+}
+
+fn resolve_bbox_or_norm_cached(
+    args: &Value,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> Result<Option<(f64, f64, f64, f64)>, String> {
+    if let Some(bb) = opt_bbox4(args, "bbox")? {
+        return Ok(Some(bb));
+    }
+    if let Some(n_val) = args.get("norm").filter(|v| !v.is_null()) {
+        let (u0, v0, u1, v1) = parse_bbox_value(n_val)?;
+        let cached = load_cad_doc_cached(file)?;
+        let (xmin, ymin, xmax, ymax) =
+            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
+        let w = (xmax - xmin).abs();
+        let h = (ymax - ymin).abs();
+        return Ok(Some((
+            xmin + w * u0.min(u1),
+            ymin + h * v0.min(v1),
+            xmin + w * u0.max(u1),
+            ymin + h * v0.max(v1),
+        )));
+    }
+    Ok(None)
+}
+
 fn classify_mcp_error(msg: &str) -> &'static str {
     let low = msg.to_ascii_lowercase();
     if msg.contains("UnknownTool:") {
@@ -407,7 +562,7 @@ fn classify_mcp_error(msg: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// 9 High-Cohesion MCP Tool Implementations
+// 15 Consolidated High-Cohesion MCP Tool Implementations
 // ---------------------------------------------------------------------------
 
 fn truncate_json_array(val: Option<&mut Value>, cap: usize) -> (usize, bool) {
@@ -491,7 +646,12 @@ fn format_compact_inspect(
                 .filter(|s| !s.is_empty())
                 .collect();
             if !wanted.is_empty() {
-                obj.retain(|k, _| k == "ok" || wanted.contains(k.as_str()));
+                obj.retain(|k, _| {
+                    k == "ok"
+                        || k.ends_with("_truncated")
+                        || k.ends_with("_total")
+                        || wanted.contains(k.as_str())
+                });
             }
         }
     }
@@ -515,20 +675,6 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     ))
 }
 
-#[derive(Serialize)]
-struct McpSearchHit {
-    source: &'static str,
-    text: String,
-    x: f64,
-    y: f64,
-    layer: String,
-    suggested_bbox: [f64; 4],
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
 fn tool_cad_search(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let pattern = req_str(args, "pattern")?;
@@ -537,180 +683,117 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
     let no_rotate = opt_bool(args, "no_rotate", false);
     let limit = opt_usize(args, "limit", DEFAULT_SEARCH_LIMIT).max(1);
 
-    let res = inspect_impl(file, layout, !no_rotate)?;
-    let span = res
-        .bbox
-        .as_ref()
-        .map(|b| (b.width.max(b.height) * 0.08).max(50.0))
-        .unwrap_or(500.0);
+    let out = search_file_rs(file, pattern, is_regex, layout, !no_rotate, limit)?;
+    serde_json::to_value(&out).map_err(|e| format!("Failed serializing search result: {e}"))
+}
 
-    let re = if is_regex {
-        Some(
-            RegexBuilder::new(pattern)
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| format!("Invalid regex: {e}"))?,
-        )
+fn tool_cad_query(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let bbox = opt_bbox4(args, "bbox")?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    let layers = opt_string_list(args, "layers");
+    let types = opt_string_list(args, "types");
+    let block_name = opt_str(args, "block_name");
+    let include_points = opt_bool(args, "include_points", false);
+    let limit = opt_usize(args, "limit", 200);
+
+    let res = query_scene_entities_rs(
+        file,
+        layout,
+        bbox,
+        &layers,
+        &types,
+        block_name,
+        include_points,
+        limit,
+    )?;
+    serde_json::to_value(&res).map_err(|e| format!("Failed serializing query result: {e}"))
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        None
-    };
-    let needle_l = pattern.to_lowercase();
-    let matches = |s: &str| -> bool {
-        if let Some(ref r) = re {
-            r.is_match(s)
-        } else {
-            s.to_lowercase().contains(&needle_l)
-        }
-    };
+        s.to_string()
+    }
+}
 
-    let mut hits: Vec<McpSearchHit> = Vec::new();
-    for t in &res.texts {
-        if matches(&t.text) {
-            hits.push(McpSearchHit {
-                source: "TEXT",
-                text: t.text.clone(),
-                x: round2(t.x),
-                y: round2(t.y),
-                layer: t.layer.clone(),
-                suggested_bbox: [
-                    round2(t.x - span),
-                    round2(t.y - span),
-                    round2(t.x + span),
-                    round2(t.y + span),
-                ],
-            });
-        }
-    }
-    for vl in &res.vertical_labels {
-        if matches(&vl.text) {
-            hits.push(McpSearchHit {
-                source: "VERTICAL_LABEL",
-                text: vl.text.clone(),
-                x: round2(vl.x),
-                y: round2(vl.y),
-                layer: vl.layer.clone(),
-                suggested_bbox: [
-                    round2(vl.x - span),
-                    round2(vl.y - span),
-                    round2(vl.x + span),
-                    round2(vl.y + span),
-                ],
-            });
-        }
-    }
-    for d in &res.dims {
-        if matches(&d.shown) {
-            hits.push(McpSearchHit {
-                source: "DIM",
-                text: d.shown.clone(),
-                x: round2(d.x),
-                y: round2(d.y),
-                layer: d.layer.clone(),
-                suggested_bbox: [
-                    round2(d.x - span),
-                    round2(d.y - span),
-                    round2(d.x + span),
-                    round2(d.y + span),
-                ],
-            });
-        }
-    }
-    for tbl in &res.native_tables {
-        let title = tbl.table_title.as_deref().unwrap_or("");
-        let matched_row = tbl.rows.iter().find(|r| matches(r));
-        if (!title.is_empty() && matches(title)) || matched_row.is_some() {
-            let cx = (tbl.bbox[0] + tbl.bbox[2]) * 0.5;
-            let cy = (tbl.bbox[1] + tbl.bbox[3]) * 0.5;
-            let snippet = matched_row
-                .map(|r| r.as_str())
-                .unwrap_or(title)
-                .chars()
-                .take(160)
-                .collect();
-            hits.push(McpSearchHit {
-                source: "NATIVE_TABLE",
-                text: snippet,
-                x: round2(cx),
-                y: round2(cy),
-                layer: tbl.layer.clone(),
-                suggested_bbox: [
-                    round2(tbl.bbox[0]),
-                    round2(tbl.bbox[1]),
-                    round2(tbl.bbox[2]),
-                    round2(tbl.bbox[3]),
-                ],
-            });
-        }
-    }
-    for tbl in &res.grid_tables {
-        let title = tbl.table_title.as_deref().unwrap_or("");
-        let matched_row = tbl.rows.iter().find(|r| matches(r));
-        if (!title.is_empty() && matches(title)) || matched_row.is_some() {
-            let cx = (tbl.bbox[0] + tbl.bbox[2]) * 0.5;
-            let cy = (tbl.bbox[1] + tbl.bbox[3]) * 0.5;
-            let snippet = matched_row
-                .map(|r| r.as_str())
-                .unwrap_or(title)
-                .chars()
-                .take(160)
-                .collect();
-            hits.push(McpSearchHit {
-                source: "GRID_TABLE",
-                text: snippet,
-                x: round2(cx),
-                y: round2(cy),
-                layer: String::new(),
-                suggested_bbox: [
-                    round2(tbl.bbox[0]),
-                    round2(tbl.bbox[1]),
-                    round2(tbl.bbox[2]),
-                    round2(tbl.bbox[3]),
-                ],
-            });
-        }
-    }
-    for note in &res.design_notes {
-        let matched_line = note.lines.iter().find(|l| matches(l));
-        if matches(&note.header) || matched_line.is_some() {
-            let cx = (note.bbox[0] + note.bbox[2]) * 0.5;
-            let cy = (note.bbox[1] + note.bbox[3]) * 0.5;
-            let snippet = matched_line
-                .map(|l| l.as_str())
-                .unwrap_or(&note.header)
-                .chars()
-                .take(160)
-                .collect();
-            hits.push(McpSearchHit {
-                source: "DESIGN_NOTE",
-                text: snippet,
-                x: round2(cx),
-                y: round2(cy),
-                layer: String::new(),
-                suggested_bbox: [
-                    round2(note.bbox[0]),
-                    round2(note.bbox[1]),
-                    round2(note.bbox[2]),
-                    round2(note.bbox[3]),
-                ],
-            });
-        }
+fn tool_cad_stats(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let layer = opt_str(args, "layer");
+    let bbox = opt_bbox4(args, "bbox")?;
+    let instances = opt_bool(args, "instances", false);
+    let block_filter = opt_str(args, "block_filter");
+    let limit = opt_usize(args, "limit", 500);
+    let csv_dir = opt_str(args, "csv_dir");
+
+    if instances {
+        let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+        let res = list_block_instances_rs(file, layout, block_filter, bb, layer, limit)?;
+        return serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
 
-    let total_hits = hits.len();
-    let truncated = total_hits > limit;
-    if truncated {
-        hits.truncate(limit);
+    let res = stats_impl(file, layout, !no_rotate, layer, bbox)?;
+    if let Some(dir) = csv_dir {
+        let d = Path::new(dir);
+        fs::create_dir_all(d).map_err(|e| format!("Failed creating csv_dir: {e}"))?;
+        let mut b_csv = String::from("block,count,dynamic_count,layers\n");
+        for b in &res.by_block {
+            b_csv.push_str(&format!(
+                "{},{},{},{}\n",
+                csv_escape(&b.block),
+                b.count,
+                b.dynamic_count,
+                csv_escape(&b.layers.join(";"))
+            ));
+        }
+        fs::write(d.join("blocks.csv"), b_csv)
+            .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
+
+        let mut l_csv = String::from("layer,entity_count,total_length,closed_area\n");
+        for l in &res.by_layer {
+            l_csv.push_str(&format!(
+                "{},{},{:.3},{:.3}\n",
+                csv_escape(&l.layer),
+                l.entity_count,
+                l.total_length,
+                l.closed_area
+            ));
+        }
+        fs::write(d.join("layers.csv"), l_csv)
+            .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
     }
 
-    Ok(json!({
-        "ok": true,
-        "query": pattern,
-        "active_layout": res.active_layout,
-        "hit_count": total_hits,
-        "returned_hits": hits.len(),
-        "truncated": truncated,
-        "hits": hits
-    }))
+    let mut val = serde_json::to_value(&res)
+        .map_err(|e| format!("Failed serializing stats result: {e}"))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), Value::Bool(true));
+    }
+    Ok(val)
+}
+
+fn tool_cad_loops(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let layers = opt_string_list(args, "layers");
+    let bbox = opt_bbox4(args, "bbox")?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    let min_area = opt_f64(args, "min_area", 0.0);
+    let include_vertices = opt_bool(args, "include_vertices", true);
+    let limit = opt_usize(args, "limit", 200);
+
+    let res = extract_closed_loops_rs(
+        file,
+        layout,
+        &layers,
+        bbox,
+        min_area,
+        include_vertices,
+        limit,
+    )?;
+    serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
 }
 
 fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 3])> {
@@ -768,73 +851,6 @@ fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 
     out
 }
 
-fn export_crop_labels_json(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    out_img: &str,
-    crop_bbox: [f64; 4],
-    labels_path: &str,
-) -> Result<usize, String> {
-    let ins = inspect_impl(file, layout, auto_rotate)?;
-    let [xmin, ymin, xmax, ymax] = crop_bbox;
-    let w = (xmax - xmin).abs().max(1e-9);
-    let h = (ymax - ymin).abs().max(1e-9);
-    let mut labels = Vec::new();
-    for t in &ins.texts {
-        if t.x >= xmin && t.x <= xmax && t.y >= ymin && t.y <= ymax {
-            labels.push(json!({
-                "id": labels.len() + 1,
-                "kind": "TEXT",
-                "text": t.text,
-                "layer": t.layer,
-                "x": round2(t.x),
-                "y": round2(t.y),
-                "norm": [
-                    round2((t.x - xmin) / w),
-                    round2((t.y - ymin) / h)
-                ]
-            }));
-        }
-    }
-    for d in &ins.dims {
-        if d.x >= xmin && d.x <= xmax && d.y >= ymin && d.y <= ymax {
-            labels.push(json!({
-                "id": labels.len() + 1,
-                "kind": "DIM",
-                "text": d.shown,
-                "layer": d.layer,
-                "x": round2(d.x),
-                "y": round2(d.y),
-                "norm": [
-                    round2((d.x - xmin) / w),
-                    round2((d.y - ymin) / h)
-                ]
-            }));
-        }
-    }
-    let count = labels.len();
-    let payload = json!({
-        "ok": true,
-        "image_path": out_img,
-        "bbox": crop_bbox,
-        "count": count,
-        "labels": labels
-    });
-    if let Some(parent) = Path::new(labels_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed creating labels dir: {e}"))?;
-        }
-    }
-    fs::write(
-        labels_path,
-        serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("Failed serializing labels JSON: {e}"))?,
-    )
-    .map_err(|e| format!("Failed writing labels JSON '{labels_path}': {e}"))?;
-    Ok(count)
-}
-
 fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
@@ -845,17 +861,14 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let max_kb = opt_usize(args, "max_kb", 100);
     let ctb = opt_str(args, "ctb");
     let font = opt_str(args, "font");
+    let shx_dir = opt_str(args, "shx_dir");
     let grid = opt_bool(args, "grid", false);
     let split_frames = opt_bool(args, "split_frames", false);
     let labels_json = opt_str(args, "labels_json");
     let return_base64 = opt_bool(args, "return_base64", false);
 
-    if let Some(sd) = opt_str(args, "shx_dir") {
-        std::env::set_var("CADPEEK_SHX_DIR", sd);
-    }
-
     if split_frames {
-        let res = split_frames_export_rs(
+        let res = split_frames_export_with_shx_rs(
             file,
             out,
             layout,
@@ -867,29 +880,14 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             ctb,
             font,
             grid,
+            shx_dir,
         )?;
         let val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
         return Ok((val, None));
     }
 
-    let resolved_bbox = if let Some(b_val) = args.get("bbox").filter(|v| !v.is_null()) {
-        Some(parse_bbox_value(b_val)?)
-    } else if let Some(n_val) = args.get("norm").filter(|v| !v.is_null()) {
-        let (u0, v0, u1, v1) = parse_bbox_value(n_val)?;
-        let ins = inspect_impl(file, layout, !no_rotate)?;
-        let bb = ins
-            .bbox
-            .ok_or_else(|| "EmptyFile: cannot compute normalized bbox on empty drawing".to_string())?;
-        Some((
-            bb.xmin + bb.width * u0.min(u1),
-            bb.ymin + bb.height * v0.min(v1),
-            bb.xmin + bb.width * u0.max(u1),
-            bb.ymin + bb.height * v0.max(v1),
-        ))
-    } else {
-        None
-    };
+    let resolved_bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
 
     let mut revclouds: Vec<(f64, f64, f64, f64, [u8; 3])> = Vec::new();
     let mut labels_out_path: Option<&str> = None;
@@ -913,46 +911,47 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         }
     }
 
-    let outcome = if revclouds.is_empty() {
-        render_file_ex(
-            file,
-            out,
-            layout,
-            !no_rotate,
-            theme,
-            resolved_bbox,
-            max_px,
-            max_kb,
-            font,
-            ctb,
-            grid,
-        )?
-    } else {
-        render_file_with_revclouds(
-            file,
-            out,
-            layout,
-            !no_rotate,
-            theme,
-            resolved_bbox,
-            max_px,
-            max_kb,
-            font,
-            ctb,
-            grid,
-            &revclouds,
-        )?
-    };
+    let outcome = render_file_with_options(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        resolved_bbox,
+        max_px,
+        max_kb,
+        font,
+        ctb,
+        grid,
+        &revclouds,
+        shx_dir,
+    )?;
 
     let mut val = serde_json::to_value(&outcome)
         .map_err(|e| format!("Failed serializing render result: {e}"))?;
 
     if let Some(lp) = labels_out_path {
-        let label_count =
-            export_crop_labels_json(file, layout, !no_rotate, &outcome.out_path, outcome.bbox, lp)?;
+        let lo = export_labels_json_rs(
+            file,
+            lp,
+            layout,
+            !no_rotate,
+            resolved_bbox,
+            outcome.width,
+            outcome.height,
+            outcome.bbox,
+        )?;
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("labels_json".into(), json!(lp));
-            obj.insert("labels_count".into(), json!(label_count));
+            obj.insert(
+                "labels_json".into(),
+                json!({
+                    "out_json_path": lo.out_json_path,
+                    "label_count": lo.label_count,
+                    "image_width": lo.image_width,
+                    "image_height": lo.image_height,
+                }),
+            );
+            obj.insert("labels_count".into(), json!(lo.label_count));
         }
     }
 
@@ -965,6 +964,44 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     };
 
     Ok((val, img_bytes))
+}
+
+fn tool_cad_svg(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let out = req_str(args, "out")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let theme = opt_str(args, "theme").unwrap_or("color");
+    let max_px = opt_u32(args, "max_px", 1600).clamp(8, 4096);
+    let ctb = opt_str(args, "ctb");
+    let resolved_bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
+
+    let res = export_svg_rs(file, out, layout, !no_rotate, theme, resolved_bbox, max_px, ctb)?;
+    serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
+}
+
+fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let out = req_str(args, "out")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let theme = opt_str(args, "theme").unwrap_or("color");
+    let bbox = opt_bbox4(args, "bbox")?;
+    let ctb = opt_str(args, "ctb");
+    let grid = opt_bool(args, "grid", false);
+    let font = opt_str(args, "font");
+    let split_frames = opt_bool(args, "split_frames", false);
+
+    if split_frames {
+        let res = split_frames_export_rs(
+            file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
+        )?;
+        return serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing split-frames PDF result: {e}"));
+    }
+
+    let res = export_pdf_impl(file, out, layout, !no_rotate, theme, bbox, font, ctb, grid)?;
+    serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
 }
 
 fn tool_cad_frames(args: &Value) -> Result<Value, String> {
@@ -981,7 +1018,7 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
         let res = detect_frames_rs(file, layout, !no_rotate)?;
         serde_json::to_value(&res).map_err(|e| format!("Failed serializing frames result: {e}"))
     } else {
-        let res = frames_impl(
+        let res = export_frames_unified_rs(
             file,
             layout,
             !no_rotate,
@@ -990,6 +1027,9 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
             theme,
             max_px,
             max_kb,
+            None,
+            None,
+            false,
         )?;
         serde_json::to_value(&res).map_err(|e| format!("Failed serializing frames export: {e}"))
     }
@@ -1027,8 +1067,21 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
+    let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
+
     let res = audit_impl(file, layout, !no_rotate)?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing audit result: {e}"))
+    let mut val = serde_json::to_value(&res)
+        .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+    if let Some(obj) = val.as_object_mut() {
+        let (dim_anomalies_total, dim_anomalies_truncated) =
+            truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
+        obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
+        obj.insert(
+            "dim_anomalies_truncated".into(),
+            json!(dim_anomalies_truncated),
+        );
+    }
+    Ok(val)
 }
 
 fn tool_cad_diff(args: &Value) -> Result<Value, String> {
@@ -1060,12 +1113,9 @@ fn tool_cad_tile(args: &Value) -> Result<Value, String> {
         .and_then(|n| u32::try_from(n).ok());
     let ctb = opt_str(args, "ctb");
     let font = opt_str(args, "font");
+    let shx_dir = opt_str(args, "shx_dir");
 
-    if let Some(sd) = opt_str(args, "shx_dir") {
-        std::env::set_var("CADPEEK_SHX_DIR", sd);
-    }
-
-    let res = generate_tiles_rs(
+    let res = generate_tiles_with_shx_rs(
         file,
         out_dir,
         layout,
@@ -1078,6 +1128,7 @@ fn tool_cad_tile(args: &Value) -> Result<Value, String> {
         epsg,
         font,
         ctb,
+        shx_dir,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
 }
@@ -1086,27 +1137,70 @@ fn tool_cad_health(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let res = crate::health_annotate::compute_health_rs(file, layout, !no_rotate)?;
+    let res = compute_health_rs(file, layout, !no_rotate)?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing health result: {e}"))
 }
 
+fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String> {
+    let arr_val = if val.is_array() {
+        val.clone()
+    } else if let Some(n) = val.get("notes").filter(|v| v.is_array()) {
+        n.clone()
+    } else if let Some(a) = val.get("annotations").filter(|v| v.is_array()) {
+        a.clone()
+    } else {
+        return Err("InvalidArgs: expected JSON array or object with 'notes' array".to_string());
+    };
+    serde_json::from_value::<Vec<ReviewAnnotation>>(arr_val)
+        .map_err(|e| format!("InvalidArgs: invalid review annotation schema: {e}"))
+}
+
+fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let out = req_str(args, "out")?;
+    let include_audit = opt_bool(args, "include_audit", false);
+    let layer = opt_str(args, "layer");
+
+    let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
+    if let Some(notes_val) = args.get("notes").filter(|v| !v.is_null()) {
+        all_notes.extend(parse_annotations_value(notes_val)?);
+    }
+    if let Some(nj) = opt_str(args, "notes_json") {
+        let parsed: Value = if nj.starts_with('[') || nj.starts_with('{') {
+            serde_json::from_str(nj).map_err(|e| format!("InvalidArgs: invalid notes_json: {e}"))?
+        } else {
+            if !Path::new(nj).exists() {
+                return Err(format!("FileNotFound: notes_json file does not exist: {nj}"));
+            }
+            let raw = fs::read_to_string(nj)
+                .map_err(|e| format!("Failed reading notes_json '{nj}': {e}"))?;
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("InvalidArgs: invalid notes_json '{nj}': {e}"))?
+        };
+        all_notes.extend(parse_annotations_value(&parsed)?);
+    }
+
+    let res = annotate_review_dxf_rs(file, out, &all_notes, include_audit, layer)?;
+    serde_json::to_value(&res).map_err(|e| format!("Failed serializing annotate result: {e}"))
+}
+
 // ---------------------------------------------------------------------------
-// MCP Tool Definitions (9 consolidated high-cohesion tools)
+// MCP Tool Definitions (15 consolidated high-cohesion tools)
 // ---------------------------------------------------------------------------
 
 fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "cad_inspect",
-            "description": "Compact context-safe CAD (.dwg/.dxf) inspection returning title_block, design_notes, native_tables, grid_tables, dims, geodata, xref_status, bbox, and needs_oda_fallback. Always omits entity_rows by default so LLM context never overflows.",
+            "description": "Compact context-safe CAD (.dwg/.dxf) inspection returning title_block, design_notes, native_tables, grid_tables, dims, geodata, xref_status, bbox, and needs_oda_fallback. Always omits entity_rows by default and preserves ok + *_truncated/*_total safety flags when fields is set.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
                     "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
-                    "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (e.g. 'title_block,grid_tables,bbox')" },
-                    "max_texts": { "type": "integer", "default": 120, "description": "Max items for texts, text_rows, and dims arrays" },
+                    "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
+                    "max_texts": { "type": "integer", "default": 150, "description": "Max items for texts, text_rows, and dims arrays" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default to protect context budget)" }
                 },
                 "required": ["file"]
@@ -1114,7 +1208,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "cad_search",
-            "description": "Search CAD texts, vertical labels, dimensions, tables, and design notes via case-insensitive substring or regex. Returns exact CAD world (x, y) and suggested_bbox for immediate cad_crop follow-up.",
+            "description": "Search CAD texts, vertical labels, dimensions, every matching row of native/grid tables, and design notes via case-insensitive substring or regex. Returns handle, exact CAD world (x, y), and suggested_bbox.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1129,15 +1223,69 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "cad_query",
+            "description": "Spatial R*-Tree query over the normalized 2D CAD scene IR with bbox, layer, entity type, and block filters, returning exact lengths, areas, handles, and optional vertex coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto", "description": "Layout name (default: auto)" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
+                    "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
+                    "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT)" },
+                    "block_name": { "type": "string", "description": "Filter entities inside a specific block reference" },
+                    "include_points": { "type": "boolean", "default": false, "description": "Include geometry vertex points on each returned entity" },
+                    "limit": { "type": "integer", "default": 200, "description": "Maximum entities to return (0 = unlimited)" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_stats",
+            "description": "Compute block BOM counts, per-layer lengths & closed areas (with optional CSV export), OR set instances=true to emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & all block attributes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "layer": { "type": "string", "description": "Optional layer filter" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
+                    "instances": { "type": "boolean", "default": false, "description": "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes" },
+                    "block_filter": { "type": "string", "description": "Filter block instances by name substring when instances=true" },
+                    "limit": { "type": "integer", "default": 500, "description": "Max block instances to return when instances=true (0 = unlimited)" },
+                    "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv when instances=false" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_loops",
+            "description": "Extract closed planar polygon loops (i_overlay + noded open segments) with exact area, $INSUNITS m2 conversion, contained text labels, and optional vertices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
+                    "min_area": { "type": "number", "default": 0.0, "description": "Minimum polygon area in CAD squared units" },
+                    "include_vertices": { "type": "boolean", "default": true, "description": "Include polygon vertices on each loop" },
+                    "limit": { "type": "integer", "default": 200, "description": "Max loops to return (0 = unlimited)" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
             "name": "cad_crop",
-            "description": "Render full drawing, cropped region (bbox or norm [0..1]), or split multi-frame sheets to VLM-optimized JPEG. Optionally writes/overlays labels_json and returns native MCP image content when return_base64=true.",
+            "description": "Render full drawing, cropped region (bbox or norm [0..1]), or split multi-frame sheets to VLM-optimized JPEG. Exports grounded pixel_bbox/norm_bbox labels_json (or draws revclouds) and returns native MCP image content when return_base64=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "out": { "type": "string", "description": "Output JPEG file path (or output directory when split_frames=true)" },
-                    "bbox": { "type": "string", "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' (supports negative coords)" },
-                    "norm": { "type": "string", "description": "Optional normalized [0..1] bbox 'u0,v0,u1,v1'" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
+                    "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox 'u0,v0,u1,v1'" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name (default: auto)" },
                     "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
                     "theme": { "type": "string", "enum": ["color", "dark", "bw"], "default": "color" },
@@ -1148,15 +1296,54 @@ fn mcp_tool_definitions() -> Value {
                     "font": { "type": "string", "description": "Optional explicit CJK TTF/TTC/OTF font path" },
                     "shx_dir": { "type": "string", "description": "Optional directory containing AutoCAD .shx fonts" },
                     "split_frames": { "type": "boolean", "default": false, "description": "Auto-detect frames and export one JPEG per sheet into out dir" },
-                    "labels_json": { "type": "string", "description": "Optional JSON highlight boxes string or output path to export coordinate labels JSON" },
+                    "labels_json": { "type": "string", "description": "Optional revcloud JSON string/file OR output path to export grounded pixel_bbox/norm_bbox labels JSON" },
                     "return_base64": { "type": "boolean", "default": false, "description": "Include native MCP JPEG image content block in tool response" }
                 },
                 "required": ["file", "out"]
             }
         },
         {
+            "name": "cad_svg",
+            "description": "Export pure-Rust layer-grouped vector SVG (<g data-layer=...>) with optional bbox/norm crop, themes, and .ctb plot styles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "out": { "type": "string", "description": "Output SVG file path" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox" },
+                    "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "theme": { "type": "string", "enum": ["color", "dark", "bw"], "default": "color" },
+                    "max_px": { "type": "integer", "default": 1600 },
+                    "ctb": { "type": "string", "description": "Optional AutoCAD .ctb plot-style file path" }
+                },
+                "required": ["file", "out"]
+            }
+        },
+        {
+            "name": "cad_pdf",
+            "description": "Export pure-Rust searchable vector PDF (supports layout='all', split_frames=true, CJK font subsetting, and .ctb plot styles).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "out": { "type": "string", "description": "Output PDF path (or directory when split_frames=true)" },
+                    "layout": { "type": "string", "default": "auto", "description": "'auto', 'all', 'Model', or PaperSpace name" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "theme": { "type": "string", "enum": ["color", "dark", "bw"], "default": "color" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox" },
+                    "ctb": { "type": "string", "description": "Optional AutoCAD .ctb plot-style file path" },
+                    "grid": { "type": "boolean", "default": false },
+                    "font": { "type": "string", "description": "Optional explicit CJK TTF/TTC/OTF font path" },
+                    "split_frames": { "type": "boolean", "default": false, "description": "Auto-detect frames and export per-frame PDFs into out dir" }
+                },
+                "required": ["file", "out"]
+            }
+        },
+        {
             "name": "cad_frames",
-            "description": "Detect multi-frame drawing sheets inside a CAD file and optionally export per-frame JPEGs or a multi-page vector PDF.",
+            "description": "Detect multi-frame drawing sheets inside a CAD file and optionally export per-frame JPEGs or a multi-page vector PDF via the unified batch_frames engine.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1173,27 +1360,22 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "cad_batch",
-            "description": "Index a folder of DWG/DXF drawings in parallel (rayon) into catalog.json, catalog_summary.csv, and catalog_search.jsonl, with optional immediate full-text catalog search.",
+            "name": "cad_audit",
+            "description": "Engineering QA audit: flags overridden/tampered dimensions vs measured CAD geometry (capped safely with dim_anomalies_total/truncated), binds callout leaders (rstar), and verifies closed-loop polygon areas (i_overlay).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "input_dir": { "type": "string", "description": "Input directory containing .dwg/.dxf drawings" },
-                    "out_dir": { "type": "string", "description": "Output catalog directory" },
-                    "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories" },
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "layout": { "type": "string", "default": "auto" },
                     "no_rotate": { "type": "boolean", "default": false },
-                    "max_files": { "type": "integer", "description": "Optional cap on number of files processed" },
-                    "query": { "type": "string", "description": "Optional search query to immediately search the generated catalog" },
-                    "regex": { "type": "boolean", "default": false, "description": "Interpret query as regex" },
-                    "limit": { "type": "integer", "default": 50, "description": "Max matching drawings when query is provided" }
+                    "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" }
                 },
-                "required": ["input_dir", "out_dir"]
+                "required": ["file"]
             }
         },
         {
-            "name": "cad_audit",
-            "description": "Engineering QA audit: flags overridden/tampered dimensions vs measured CAD geometry, binds callout leaders to nearby geometry (rstar), and verifies closed-loop polygon areas (i_overlay).",
+            "name": "cad_health",
+            "description": "Compute 0-100 CAD drawing hygiene, structural completeness, and AI-readiness score with actionable diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1202,6 +1384,26 @@ fn mcp_tool_definitions() -> Value {
                     "no_rotate": { "type": "boolean", "default": false }
                 },
                 "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_annotate",
+            "description": "Non-destructively draw AI review revision clouds & callouts onto a dedicated DXF layer in a new output .dxf file (never overwrites source file).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to source .dwg or .dxf file" },
+                    "out": { "type": "string", "description": "Output .dxf file path (must differ from input file)" },
+                    "notes": {
+                        "type": "array",
+                        "description": "Review annotations [{x, y, message, radius?, severity?}]",
+                        "items": { "type": "object" }
+                    },
+                    "notes_json": { "type": "string", "description": "Optional JSON file path or JSON string containing annotations" },
+                    "include_audit": { "type": "boolean", "default": false, "description": "Automatically include overridden dimension anomalies from audit" },
+                    "layer": { "type": "string", "default": "AI_REVIEW_NOTES", "description": "Target DXF layer for review callouts" }
+                },
+                "required": ["file", "out"]
             }
         },
         {
@@ -1245,16 +1447,22 @@ fn mcp_tool_definitions() -> Value {
             }
         },
         {
-            "name": "cad_health",
-            "description": "Compute 0-100 CAD drawing hygiene, structural completeness, and AI-readiness score with actionable diagnostics.",
+            "name": "cad_batch",
+            "description": "Index a folder of DWG/DXF drawings in parallel (rayon) into catalog.json, catalog_summary.csv, and catalog_search.jsonl, with optional immediate full-text catalog search.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "input_dir": { "type": "string", "description": "Input directory containing .dwg/.dxf drawings" },
+                    "out_dir": { "type": "string", "description": "Output catalog directory" },
+                    "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories" },
                     "layout": { "type": "string", "default": "auto" },
-                    "no_rotate": { "type": "boolean", "default": false }
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "max_files": { "type": "integer", "description": "Optional cap on number of files processed" },
+                    "query": { "type": "string", "description": "Optional search query to immediately search the generated catalog" },
+                    "regex": { "type": "boolean", "default": false, "description": "Interpret query as regex" },
+                    "limit": { "type": "integer", "default": 50, "description": "Max matching drawings when query is provided" }
                 },
-                "required": ["file"]
+                "required": ["input_dir", "out_dir"]
             }
         }
     ])
@@ -1263,6 +1471,7 @@ fn mcp_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn test_base64_encode_rfc4648() {
@@ -1272,6 +1481,38 @@ mod tests {
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(&[0xFF, 0xD8, 0xFF, 0xE0]), "/9j/4A==");
+    }
+
+    #[test]
+    fn test_dual_stdin_framing_newline_and_content_length() {
+        let nl_msg = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let lsp_body = r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"note":"中文"}}"#;
+        let stream = format!(
+            "\n{nl_msg}\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            lsp_body.len(),
+            lsp_body
+        );
+        let mut cursor = Cursor::new(stream.as_bytes());
+        let (m1, f1) = read_next_mcp_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(f1, WireFraming::Newline);
+        assert_eq!(m1, nl_msg);
+
+        let (m2, f2) = read_next_mcp_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(f2, WireFraming::ContentLength);
+        assert_eq!(m2, lsp_body);
+
+        assert!(read_next_mcp_message(&mut cursor).unwrap().is_none());
+
+        let mut out_nl = Vec::new();
+        write_mcp_response(&mut out_nl, "{\"ok\":true}", WireFraming::Newline).unwrap();
+        assert_eq!(String::from_utf8(out_nl).unwrap(), "{\"ok\":true}\n");
+
+        let mut out_cl = Vec::new();
+        write_mcp_response(&mut out_cl, "{\"ok\":true}", WireFraming::ContentLength).unwrap();
+        assert_eq!(
+            String::from_utf8(out_cl).unwrap(),
+            "Content-Length: 11\r\n\r\n{\"ok\":true}"
+        );
     }
 
     #[test]
@@ -1304,22 +1545,28 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_tools_list_has_nine_valid_tools() {
+    fn test_mcp_tools_list_has_fifteen_valid_tools_and_unified_defaults() {
         let raw = handle_mcp_message(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
         let val: Value = serde_json::from_str(&raw).unwrap();
         let tools = val["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 15);
 
         let expected = [
             "cad_inspect",
             "cad_search",
+            "cad_query",
+            "cad_stats",
+            "cad_loops",
             "cad_crop",
+            "cad_svg",
+            "cad_pdf",
             "cad_frames",
-            "cad_batch",
             "cad_audit",
+            "cad_health",
+            "cad_annotate",
             "cad_diff",
             "cad_tile",
-            "cad_health",
+            "cad_batch",
         ];
         for (tool, name) in tools.iter().zip(expected.iter()) {
             assert_eq!(tool["name"], *name);
@@ -1328,6 +1575,18 @@ mod tests {
             assert!(tool["inputSchema"]["properties"].is_object());
             assert!(tool["inputSchema"]["required"].is_array());
         }
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["max_texts"]["default"],
+            150
+        );
+        assert_eq!(
+            tools[5]["inputSchema"]["properties"]["max_kb"]["default"],
+            100
+        );
+        assert_eq!(
+            tools[14]["inputSchema"]["properties"]["recursive"]["default"],
+            true
+        );
     }
 
     #[test]
@@ -1342,5 +1601,164 @@ mod tests {
         assert_eq!(inner["ok"], false);
         assert!(inner["error_code"].is_string());
         assert!(inner["message"].is_string());
+    }
+
+    #[test]
+    fn test_mcp_e2e_new_tools_and_fixed_search_crop_on_dxf() {
+        use acadrust::entities::{DimensionAligned, Line, LwPolyline, MText, Text};
+        use acadrust::{CadDocument, EntityType, Vector2, Vector3};
+
+        let mut doc = CadDocument::new();
+        let mut l1 = Line::default();
+        l1.common.layer = "A-WALL".to_string();
+        l1.start = Vector3::new(0.0, 0.0, 0.0);
+        l1.end = Vector3::new(100.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Line(l1)).unwrap();
+
+        let mut poly = LwPolyline::new();
+        poly.common.layer = "A-AREA".to_string();
+        poly.is_closed = true;
+        for (x, y) in [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)] {
+            poly.add_point(Vector2::new(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+
+        let mut t1 = Text::default();
+        t1.common.layer = "A-ANNO".to_string();
+        t1.value = "ROOM 101".to_string();
+        t1.insertion_point = Vector3::new(20.0, 20.0, 0.0);
+        t1.height = 5.0;
+        doc.add_entity(EntityType::Text(t1)).unwrap();
+
+        let mut m1 = MText::default();
+        m1.common.layer = "A-NOTE".to_string();
+        m1.value = "NOTES:\\P1. M10 anchor\\P2. M10 washer".to_string();
+        m1.insertion_point = Vector3::new(150.0, 50.0, 0.0);
+        m1.height = 5.0;
+        doc.add_entity(EntityType::MText(Box::new(m1))).unwrap();
+
+        let mut d1 = DimensionAligned::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+        );
+        d1.base.common.layer = "A-DIM".to_string();
+        d1.base.text_middle_point = Vector3::new(50.0, -10.0, 0.0);
+        d1.base.text = "999".to_string();
+        doc.add_entity(EntityType::Dimension(Box::new(
+            acadrust::entities::Dimension::Aligned(d1),
+        )))
+        .unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("cadpeek_mcp_test_{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let dxf_path = tmp.join("sample.dxf");
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+        let dxf_str = dxf_path.to_str().unwrap();
+
+        // 1. cad_inspect with fields preserves ok and safety flags
+        let ins_req = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "cad_inspect", "arguments": { "file": dxf_str, "fields": "bbox" } }
+        });
+        let ins_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&ins_req.to_string()).unwrap()).unwrap();
+        assert_eq!(ins_resp["result"]["isError"], false);
+        let ins_body: Value =
+            serde_json::from_str(ins_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ins_body["ok"], true);
+        assert!(ins_body.get("dims_total").is_some());
+        assert!(ins_body.get("dims_truncated").is_some());
+        assert!(ins_body.get("probe").is_none());
+
+        // 2. cad_query
+        let q_req = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "cad_query", "arguments": { "file": dxf_str, "layers": ["A-WALL"], "types": "LINE" } }
+        });
+        let q_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&q_req.to_string()).unwrap()).unwrap();
+        let q_body: Value =
+            serde_json::from_str(q_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(q_body["ok"], true);
+        assert_eq!(q_body["total"], 1);
+        assert_eq!(q_body["entities"][0]["etype"], "LINE");
+
+        // 3. cad_loops
+        let lp_req = json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": { "name": "cad_loops", "arguments": { "file": dxf_str, "min_area": 100.0 } }
+        });
+        let lp_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&lp_req.to_string()).unwrap()).unwrap();
+        let lp_body: Value =
+            serde_json::from_str(lp_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(lp_body["ok"], true);
+        assert!(lp_body["total"].as_u64().unwrap() >= 1);
+
+        // 4. cad_crop with labels_json exports real pixel_bbox & norm_bbox
+        let jpg_path = tmp.join("crop.jpg");
+        let labels_path = tmp.join("labels.json");
+        let cr_req = json!({
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": {
+                "name": "cad_crop",
+                "arguments": {
+                    "file": dxf_str,
+                    "out": jpg_path.to_str().unwrap(),
+                    "labels_json": labels_path.to_str().unwrap()
+                }
+            }
+        });
+        let cr_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&cr_req.to_string()).unwrap()).unwrap();
+        assert_eq!(cr_resp["result"]["isError"], false);
+        let lbl_val: Value =
+            serde_json::from_str(&fs::read_to_string(&labels_path).unwrap()).unwrap();
+        assert!(lbl_val["label_count"].as_u64().unwrap() >= 1);
+        assert!(lbl_val["labels"][0]["pixel_bbox"].is_array());
+        assert!(lbl_val["labels"][0]["norm_bbox"].is_array());
+
+        // 5. cad_svg, cad_pdf, cad_annotate, cad_stats, cad_audit
+        let svg_path = tmp.join("out.svg");
+        let svg_req = json!({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": { "name": "cad_svg", "arguments": { "file": dxf_str, "out": svg_path.to_str().unwrap() } }
+        });
+        let svg_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&svg_req.to_string()).unwrap()).unwrap();
+        assert_eq!(svg_resp["result"]["isError"], false);
+        assert!(svg_path.exists());
+
+        let pdf_path = tmp.join("out.pdf");
+        let pdf_req = json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": { "name": "cad_pdf", "arguments": { "file": dxf_str, "out": pdf_path.to_str().unwrap() } }
+        });
+        let pdf_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&pdf_req.to_string()).unwrap()).unwrap();
+        assert_eq!(pdf_resp["result"]["isError"], false);
+        assert!(pdf_path.exists());
+
+        let ann_path = tmp.join("ann.dxf");
+        let ann_req = json!({
+            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+            "params": {
+                "name": "cad_annotate",
+                "arguments": {
+                    "file": dxf_str,
+                    "out": ann_path.to_str().unwrap(),
+                    "notes": [{ "x": 10.0, "y": 10.0, "message": "Check corner" }],
+                    "include_audit": true
+                }
+            }
+        });
+        let ann_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&ann_req.to_string()).unwrap()).unwrap();
+        assert_eq!(ann_resp["result"]["isError"], false);
+        assert!(ann_path.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

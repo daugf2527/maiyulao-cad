@@ -1,36 +1,49 @@
 # -*- coding: utf-8 -*-
-"""cadpeek.core — Orchestrator delegating to config, text, xrefs, cache_store, geometry & renderer."""
+"""cadpeek.core — Orchestrator routing CAD operations through pure-Rust `_rust_core` with optional legacy fallback."""
 
 from __future__ import annotations
 
-import json, math, os, re, shutil, sqlite3, sys, tempfile, threading, time
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
 from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
-from typing import Any, NamedTuple
-
-from ezdxf.math import Matrix44
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .cache_store import SpatialIndexCache, ensure_dxf, file_sha256, prune_cache
-from .telemetry import trace_stage
 from .config import (
-    find_cjk_fonts, find_font_dirs, find_oda_binary,
-    get_cache_dir, get_cache_max_bytes, primary_cjk_font_name, resolve_ctb_path,
+    find_cjk_fonts,
+    find_font_dirs,
+    find_oda_binary,
+    get_cache_dir,
+    get_cache_max_bytes,
+    primary_cjk_font_name,
+    resolve_ctb_path,
 )
-from .geometry import (
-    analyze_geometry_and_colors, compute_block_local_bboxes, compute_smart_bbox,
-    detect_frames, entity_aci, entity_bbox_2d, entity_visible, extract_grid_tables,
-    get_layer_states, ocs_pt_2d, rot_pt, silent_virtual_entities,
-)
-from .renderer import (
-    brighten_doc_for_dark_paper, darken_doc_for_white_paper, norm_to_world, parse_ctb,
-    pdf_bytes_to_jpg, pdf_bytes_to_jpg_regions, record_layout_pymupdf, render_layout,
-    replay_region_to_pdf_bytes, world_bbox_to_pdf_rect,
-)
+from .renderer import norm_to_world, pdf_bytes_to_jpg_regions, render_layout
+from .telemetry import trace_stage
 from .text import (
-    aci_label, apply_font_styles, decode_cad_text, decode_mtext_preserve_layout,
-    group_text_rows, load_decoded_doc, stitch_vertical_cjk,
+    aci_label,
+    apply_font_styles,
+    decode_cad_text,
+    decode_mtext_preserve_layout,
+    group_text_rows,
+    load_decoded_doc,
+    stitch_vertical_cjk,
 )
-from .xrefs import embed_local_xrefs, find_companion_assets, probe_dwg_header
+
+if TYPE_CHECKING:
+    from ezdxf.math import Matrix44
+
+logger = logging.getLogger(__name__)
 
 
 class PreparedDoc(NamedTuple):
@@ -47,6 +60,25 @@ class PreparedDoc(NamedTuple):
     embedded_xrefs: list[str]
 
 
+def _validate_src_file(file: str | Path) -> Path:
+    src_p = Path(file).expanduser().resolve()
+    if not src_p.exists():
+        raise FileNotFoundError(f"File not found: {src_p}")
+    if src_p.stat().st_size == 0:
+        raise ValueError(f"Empty / corrupted 0-byte CAD file: {src_p}")
+    return src_p
+
+
+def _legacy_ezdxf_available() -> bool:
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("ezdxf") is not None
+    except Exception:
+        logger.debug("_legacy_ezdxf_available check failed", exc_info=True)
+        return False
+
+
 def _merge_font_dirs(font_dirs: list[Path] | list[str] | None) -> list[Path] | None:
     if font_dirs is None:
         return None
@@ -61,11 +93,17 @@ def _merge_font_dirs(font_dirs: list[Path] | list[str] | None) -> list[Path] | N
 
 def _load_ctb_map(ctb: str | Path | None) -> dict[int, dict[str, Any]] | None:
     p = resolve_ctb_path(ctb)
-    return parse_ctb(p) if p is not None else None
+    if p is None:
+        return None
+    from .renderer import parse_ctb
+
+    return parse_ctb(p)
 
 
 def detect_ucs_rotation_deg(doc, layout_obj, layer_states: dict) -> float:
     """Detect rotated ModelSpace custom UCS ($UCSXDIR) when visible texts align with it."""
+    from .geometry import entity_visible
+
     if layout_obj.name != "Model":
         return 0.0
     ux = doc.header.get("$UCSXDIR", None)
@@ -74,12 +112,14 @@ def detect_ucs_rotation_deg(doc, layout_obj, layer_states: dict) -> float:
     try:
         ang = math.degrees(math.atan2(float(ux[1]), float(ux[0]))) % 360.0
     except Exception:
+        logger.debug("Invalid $UCSXDIR in layout %s", layout_obj.name, exc_info=True)
         return 0.0
     if not (1.0 <= ang <= 359.0):
         return 0.0
     vis_rots = [
         round(float(getattr(e.dxf, "rotation", 0.0)) % 360.0)
-        for e in layout_obj if entity_visible(e, layer_states) and e.dxftype() in ("TEXT", "MTEXT")
+        for e in layout_obj
+        if entity_visible(e, layer_states) and e.dxftype() in ("TEXT", "MTEXT")
     ]
     if not vis_rots:
         return 0.0
@@ -90,6 +130,8 @@ def detect_ucs_rotation_deg(doc, layout_obj, layer_states: dict) -> float:
 
 def resolve_layout(doc, layout_arg: str, layer_states: dict):
     """Resolve explicit layout name or auto-select ModelSpace / richest PaperSpace."""
+    from .geometry import entity_visible
+
     if layout_arg and layout_arg.lower() != "auto":
         for ly in doc.layouts:
             if ly.name == layout_arg or decode_cad_text(ly.name) == layout_arg:
@@ -99,7 +141,7 @@ def resolve_layout(doc, layout_arg: str, layer_states: dict):
     ann = ("TEXT", "MTEXT", "DIMENSION", "ACAD_TABLE", "INSERT")
     if sum(1 for e in msp if entity_visible(e, layer_states) and e.dxftype() in ann) == 0:
         best_ps = max((l for l in doc.layouts if l.name != "Model"), key=lambda l: len(l), default=None)
-        if best_ps is not None and len(best_ps) > 10:
+        if best_ps is not None and len(best_ps) > 0:
             return best_ps
     return msp
 
@@ -137,7 +179,6 @@ def _doc_cache_key(
     except OSError:
         return None
     font_key = tuple(str(p) for p in eff_fonts) if eff_fonts is not None else None
-    # Key on content hash `sig` + size rather than mtime (ensure_dxf touches mtime for disk LRU).
     return (str(sig), str(dxf_path), st.st_size, font_key, bool(embed_xrefs), str(cache_slot))
 
 
@@ -174,12 +215,13 @@ def prepare_doc_and_layout(
     embed_xrefs: bool = True,
     cache_slot: str = "raw",
 ) -> PreparedDoc:
-    """Probe DWG, convert/cache DXF, decode text/fonts, embed local XREFs, and resolve layout/UCS."""
-    src_p = Path(src).expanduser().resolve()
-    if not src_p.exists():
-        raise FileNotFoundError(f"File not found: {src_p}")
-    if src_p.stat().st_size == 0:
-        raise ValueError(f"Empty / corrupted 0-byte CAD file: {src_p}")
+    """Legacy ezdxf path: probe DWG, convert/cache DXF, decode text/fonts, embed XREFs, resolve layout/UCS."""
+    from ezdxf.math import Matrix44
+
+    from .geometry import get_layer_states
+    from .xrefs import embed_local_xrefs, find_companion_assets, probe_dwg_header
+
+    src_p = _validate_src_file(src)
     with trace_stage("doc.prepare", file=src_p.name, cache_slot=cache_slot) as tf:
         probe = probe_dwg_header(src_p)
         tf["dwg_ver"] = probe.get("version_code") or src_p.suffix.lower()
@@ -207,7 +249,8 @@ def prepare_doc_and_layout(
                 t_xr = time.perf_counter()
                 sdir = src_p.parent
                 embedded_xrefs = embed_local_xrefs(
-                    doc, [sdir, sdir / "xref", sdir / "XREF", sdir / "images"],
+                    doc,
+                    [sdir, sdir / "xref", sdir / "XREF", sdir / "images"],
                     convert_dwg_fn=lambda p: ensure_dxf(p, cache_dir=cache_dir)[0],
                 )
                 if embedded_xrefs:
@@ -223,7 +266,6 @@ def prepare_doc_and_layout(
             if cache_key is not None and limit > 0:
                 dxf_size = dxf_path.stat().st_size if dxf_path.exists() else 0
                 with _DOC_MEM_LOCK:
-                    # For mega DXFs (>50MB), avoid dual-slot (>2GB) co-residency by clearing older entries first.
                     if dxf_size > 50 * 1024 * 1024:
                         _DOC_MEM_CACHE.clear()
                     _DOC_MEM_CACHE[cache_key] = (doc, assets, embedded_xrefs, meta)
@@ -251,11 +293,14 @@ def prepare_doc_and_layout(
 
 
 def _extract_dim_entry(doc, e, ly: str, aci: int, rot_mat: Matrix44 | None) -> dict[str, Any] | None:
+    from .geometry import rot_pt
+
     ov = decode_cad_text(getattr(e.dxf, "text", "").strip())
     try:
         meas = e.get_measurement()
         meas_val = round(float(meas), 3) if isinstance(meas, (int, float)) else None
     except Exception:
+        logger.debug("Dimension get_measurement failed on layer %s", ly, exc_info=True)
         meas_val = None
     shown = ""
     gname = getattr(e.dxf, "geometry", None)
@@ -275,20 +320,29 @@ def _extract_dim_entry(doc, e, ly: str, aci: int, rot_mat: Matrix44 | None) -> d
 
 
 def extract_content(doc, layout_obj, layer_states: dict, rot_mat: Matrix44 | None = None) -> dict[str, Any]:
-    """Extract texts, dimensions, ACAD_TABLEs, LINE+TEXT grid tables, vertical labels & warnings."""
+    """Legacy ezdxf extractor: texts, dimensions, ACAD_TABLEs, LINE+TEXT grid tables, vertical labels & warnings."""
+    from .geometry import (
+        entity_aci,
+        entity_visible,
+        extract_grid_tables,
+        ocs_pt_2d,
+        rot_pt,
+        silent_virtual_entities,
+    )
+
     texts, dims, native_tables = [], [], []
     warnings: dict[str, list[Any]] = defaultdict(list)
 
     def _txt(rx: float, ry: float, txt: str, et: str, ly: str, aci: int, h: float = 0.0) -> dict[str, Any]:
         return {"x": round(rx, 2), "y": round(ry, 2), "text": txt, "type": et, "layer": ly, "aci": aci, "height": round(h, 2)}
 
-    def visit(entities, depth: int = 0) -> None:
+    def visit(entities, depth: int = 0, parent_aci: int | None = None) -> None:
         if depth > 6:
             return
         for e in entities:
             if not entity_visible(e, layer_states):
                 continue
-            t, ly, aci = e.dxftype(), getattr(e.dxf, "layer", "0"), entity_aci(e, layer_states)
+            t, ly, aci = e.dxftype(), getattr(e.dxf, "layer", "0"), entity_aci(e, layer_states, parent_aci=parent_aci)
             if t == "TEXT" and (txt := decode_cad_text(e.dxf.text).strip()):
                 rx, ry = rot_pt(*ocs_pt_2d(e, float(e.dxf.insert.x), float(e.dxf.insert.y)), rot_mat)
                 texts.append(_txt(rx, ry, txt, t, ly, aci, float(getattr(e.dxf, "height", 0.0))))
@@ -301,12 +355,14 @@ def extract_content(doc, layout_obj, layer_states: dict, rot_mat: Matrix44 | Non
                     if mc and mc.default_content and (txt := re.sub(r"\s+", " ", decode_cad_text(mc.default_content)).strip()):
                         texts.append(_txt(*rot_pt(float(mc.insert.x), float(mc.insert.y), rot_mat), txt, t, ly, aci))
                 except Exception:
-                    pass
+                    logger.debug("Failed to extract MULTILEADER text on layer %s", ly, exc_info=True)
             elif t == "ACAD_TABLE":
                 t_cells = [
-                    _txt(*(rot_pt(float(ve.dxf.insert.x), float(ve.dxf.insert.y), rot_mat) if ve.dxftype() == "MTEXT"
-                           else rot_pt(*ocs_pt_2d(ve, float(ve.dxf.insert.x), float(ve.dxf.insert.y)), rot_mat)),
-                         txt, "ACAD_TABLE_CELL", ly, aci)
+                    _txt(
+                        *(rot_pt(float(ve.dxf.insert.x), float(ve.dxf.insert.y), rot_mat) if ve.dxftype() == "MTEXT"
+                          else rot_pt(*ocs_pt_2d(ve, float(ve.dxf.insert.x), float(ve.dxf.insert.y)), rot_mat)),
+                        txt, "ACAD_TABLE_CELL", ly, aci,
+                    )
                     for ve in silent_virtual_entities(e)
                     if (ve.dxftype() == "MTEXT" and (txt := re.sub(r"\s+", " ", decode_cad_text(ve.plain_text())).strip()))
                     or (ve.dxftype() == "TEXT" and (txt := decode_cad_text(ve.dxf.text).strip()))
@@ -324,10 +380,13 @@ def extract_content(doc, layout_obj, layer_states: dict, rot_mat: Matrix44 | Non
             elif t == "INSERT":
                 for a in e.attribs:
                     if txt := decode_cad_text(a.dxf.text).strip():
-                        texts.append(_txt(*rot_pt(float(a.dxf.insert.x), float(a.dxf.insert.y), rot_mat), txt, "ATTRIB", a.dxf.layer, entity_aci(a, layer_states)))
+                        texts.append(_txt(
+                            *rot_pt(float(a.dxf.insert.x), float(a.dxf.insert.y), rot_mat),
+                            txt, "ATTRIB", a.dxf.layer, entity_aci(a, layer_states, parent_aci=aci),
+                        ))
                 blk = doc.blocks.get(e.dxf.name)
                 if blk and any(be.dxftype() in ("TEXT", "MTEXT", "INSERT", "MULTILEADER", "ACAD_TABLE", "DIMENSION") for be in blk):
-                    visit(silent_virtual_entities(e), depth + 1)
+                    visit(silent_virtual_entities(e), depth + 1, parent_aci=aci)
             elif t in ("OLE2FRAME", "IMAGE", "UNDERLAY", "PDFUNDERLAY", "WIPEOUT"):
                 info: dict[str, Any] = {"layer": ly}
                 if t == "IMAGE" and (h := getattr(e.dxf, "image_def_handle", None)) and h in doc.entitydb:
@@ -344,8 +403,27 @@ def extract_content(doc, layout_obj, layer_states: dict, rot_mat: Matrix44 | Non
 
     texts.sort(key=lambda d: (-d["y"], d["x"]))
     dedup: list[dict[str, Any]] = []
+    cell_size = 0.5
+    grid_buckets: dict[tuple[int, int, str], list[tuple[float, float]]] = defaultdict(list)
     for it in texts:
-        if not any(abs(it["x"] - d["x"]) < 0.5 and abs(it["y"] - d["y"]) < 0.5 and it["text"] == d["text"] for d in dedup):
+        x = float(it["x"])
+        y = float(it["y"])
+        txt = it["text"]
+        gx = math.floor(x / cell_size)
+        gy = math.floor(y / cell_size)
+        dup = False
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for ox, oy in grid_buckets.get((gx + dx, gy + dy, txt), ()):
+                    if abs(x - ox) < cell_size and abs(y - oy) < cell_size:
+                        dup = True
+                        break
+                if dup:
+                    break
+            if dup:
+                break
+        if not dup:
+            grid_buckets[(gx, gy, txt)].append((x, y))
             dedup.append(it)
     dims.sort(key=lambda d: (-d["y"], d["x"]))
 
@@ -382,6 +460,8 @@ def _default_preview_path(cdir: Path, sig: str, layout_name: str, theme: str, uc
 
 
 def _build_entity_rows(doc, layout_obj, layer_states: dict, rot_mat: Matrix44 | None) -> list[dict[str, Any]]:
+    from .geometry import compute_block_local_bboxes, entity_aci, entity_bbox_2d, entity_visible
+
     blk_cache = compute_block_local_bboxes(doc, layer_states=layer_states)
     rows: list[dict[str, Any]] = []
     for e in layout_obj:
@@ -407,6 +487,37 @@ def _overview_lod_args(
     return None, True
 
 
+def _resolve_world_bbox_arg(
+    file: str | Path,
+    bbox: tuple[float, float, float, float] | list[float] | None,
+    norm_bbox: tuple[float, float, float, float] | list[float] | None,
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+    cache_dir: Path | None = None,
+    font_dirs: list[Path] | list[str] | None = None,
+) -> tuple[float, float, float, float] | None:
+    if bbox is not None and norm_bbox is not None:
+        raise ValueError("Provide either bbox or norm_bbox, not both")
+    if norm_bbox is not None:
+        if len(norm_bbox) != 4:
+            raise ValueError("norm_bbox requires 4 numbers: u0,v0,u1,v1 ([0..1] top-left)")
+        info = inspect_cad(
+            file, layout=layout, auto_rotate=auto_rotate, no_preview=True, cache_dir=cache_dir, font_dirs=font_dirs
+        )
+        view_bbox = (info.get("geometry") or {}).get("bbox")
+        if not view_bbox:
+            raise ValueError("Cannot resolve norm_bbox: drawing has empty bounding box")
+        wb = norm_to_world(tuple(float(v) for v in norm_bbox), view_bbox)
+        return (min(wb[0], wb[2]), min(wb[1], wb[3]), max(wb[0], wb[2]), max(wb[1], wb[3]))
+    if bbox is not None:
+        if len(bbox) != 4:
+            raise ValueError("bbox requires 4 numbers: xmin,ymin,xmax,ymax")
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+    return None
+
+
 def inspect_cad(
     file: str | Path, *, layout: str = "auto", auto_rotate: bool = True, preview: str | Path | None = None,
     no_preview: bool = False, theme: str = "color", engine: str = "auto", full_hatch: bool = False,
@@ -414,12 +525,7 @@ def inspect_cad(
     font_dirs: list[Path] | list[str] | None = None, ctb: str | Path | None = None, grid: bool = False,
 ) -> dict[str, Any]:
     """Inspect a .dwg/.dxf, persist R*Tree SQLite index, and return full structured payload."""
-    src_p = Path(file).expanduser().resolve()
-    if not src_p.exists():
-        raise FileNotFoundError(f"File not found: {src_p}")
-    if src_p.stat().st_size == 0:
-        raise ValueError(f"Empty / corrupted 0-byte CAD file: {src_p}")
-
+    src_p = _validate_src_file(file)
     cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
     cdir.mkdir(parents=True, exist_ok=True)
     with trace_stage("inspect.pipeline", file=src_p.name, theme=theme, no_preview=no_preview) as tf:
@@ -467,11 +573,7 @@ def inspect_cad(
 
         tf["sqlite_cache_hit"] = False
         eng_mode = get_engine_mode()
-        want_rust_inspect = (
-            eng_mode == "rust"
-            or engine == "rust"
-            or (eng_mode == "auto" and src_p.suffix.lower() == ".dwg" and src_p.stat().st_size >= 3 * 1024 * 1024)
-        )
+        want_rust_inspect = (eng_mode != "ezdxf") and (engine != "ezdxf")
         if want_rust_inspect:
             rust_res = try_rust_inspect(
                 src_p, sig=sig, layout=layout, auto_rotate=auto_rotate, y_tol=y_tol, cdir=cdir,
@@ -493,10 +595,9 @@ def inspect_cad(
                         engine="rust" if engine == "rust" else engine,
                     )
                     if rust_rendered is None:
-                        # Fall back to ODA+ezdxf+PyMuPDF so PaperSpace/CTB/IMAGE/XREF renders stay faithful
                         rust_render_ok = False
-                if rust_render_ok:
-                    payload["preview_jpg"] = str(preview_path) if preview_path else None
+                if rust_render_ok or not _legacy_ezdxf_available():
+                    payload["preview_jpg"] = str(preview_path) if (preview_path and preview_path.is_file()) else None
                     t_sq = time.perf_counter()
                     cache_payload = {**payload, "_cache_opts": {"auto_rotate": bool(auto_rotate), "y_tol": float(y_tol)}}
                     SpatialIndexCache.write_atomic(db_path, sig, active_name, entity_rows, texts, cache_payload)
@@ -512,6 +613,8 @@ def inspect_cad(
                     })
                     prune_cache(cdir, get_cache_max_bytes())
                     return payload
+
+        from .geometry import analyze_geometry_and_colors, detect_frames
 
         prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
 
@@ -596,7 +699,7 @@ def search_cad(
     file: str | Path, pattern: str, *, layout: str = "auto", auto_rotate: bool = True,
     context: float = 60.0, pad: float | None = None, cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Query indexed SQLite texts, vertical labels, dimensions & tables via regex without re-parsing DXF."""
+    """Query indexed SQLite texts, vertical labels, dimensions & tables via regex without re-parsing."""
     with trace_stage("search.sqlite", file=Path(file).name, pattern=pattern) as tf:
         cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
         eff_pad = float(pad if pad is not None else context)
@@ -612,9 +715,15 @@ def search_cad(
         dim_hits = [d for d in info.get("dimensions", []) if pat.search(d.get("shown", ""))]
         table_hits = [tb for tb in info.get("tables", []) if any(pat.search(r) for r in tb.get("rows", []))]
 
+        def _vert_cmd(v: dict[str, Any]) -> str:
+            bb = v.get("bbox")
+            yb = float(v.get("y_bot", bb[1] if isinstance(bb, (list, tuple)) and len(bb) == 4 else v.get("y", 0.0)))
+            yt = float(v.get("y_top", bb[3] if isinstance(bb, (list, tuple)) and len(bb) == 4 else v.get("y", 0.0)))
+            return mk_cmd(float(v["x"]) - eff_pad, yb - eff_pad, float(v["x"]) + eff_pad, yt + eff_pad)
+
         first_cmd: str | None = (
             text_hits[0]["crop_cmd"] if text_hits else
-            mk_cmd(vertical_hits[0]["x"] - eff_pad, vertical_hits[0]["y_bot"] - eff_pad, vertical_hits[0]["x"] + eff_pad, vertical_hits[0]["y_top"] + eff_pad) if vertical_hits else
+            _vert_cmd(vertical_hits[0]) if vertical_hits else
             mk_cmd(*(v + d for v, d in zip(table_hits[0]["bbox"], (-eff_pad, -eff_pad, eff_pad, eff_pad)))) if table_hits else None
         )
         tf.update({
@@ -645,7 +754,7 @@ def crop_cad(
 
         if norm_bbox is not None:
             if len(norm_bbox) != 4:
-                raise ValueError("norm_bbox requires 4 numbers: x0,y0,x1,y1 (0..1000 top-left)")
+                raise ValueError("norm_bbox requires 4 numbers: u0,v0,u1,v1 ([0..1] top-left)")
             if not (view_bbox := info["geometry"]["bbox"]):
                 raise ValueError("Cannot resolve norm_bbox: drawing has empty bounding box")
             world_bbox = norm_to_world(tuple(float(v) for v in norm_bbox), view_bbox)
@@ -707,18 +816,54 @@ def crop_cad(
 
 def export_pdf(
     file: str | Path, out: str | Path | None = None, *, layout: str = "auto", auto_rotate: bool = True,
-    theme: str = "color", engine: str = "pymupdf", full_hatch: bool = False, use_cache: bool = False,
+    theme: str = "color", engine: str = "auto", full_hatch: bool = False, use_cache: bool = False,
     cache_dir: Path | None = None, font_dirs: list[Path] | list[str] | None = None, ctb: str | Path | None = None,
+    bbox: tuple[float, float, float, float] | list[float] | None = None,
+    norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    coord_grid: bool = False,
 ) -> Path:
-    """Export crisp vector PDF (single layout or --layout all multi-page PDF)."""
-    import pymupdf
-
-    src = Path(file).expanduser().resolve()
+    """Export searchable vector PDF (pure-Rust krilla by default, with optional legacy PyMuPDF fallback)."""
+    src = _validate_src_file(file)
     out_p = Path(out).expanduser().resolve() if out else src.with_suffix(".pdf")
     if use_cache and out_p.exists() and out_p.stat().st_size > 0:
         return out_p
+
+    resolved_bbox = _resolve_world_bbox_arg(
+        src, bbox, norm_bbox, layout=layout, auto_rotate=auto_rotate, cache_dir=cache_dir, font_dirs=font_dirs
+    )
+
+    from .rust_bridge import try_rust_pdf
+
+    rust_pdf = try_rust_pdf(
+        src,
+        out_p,
+        layout=layout,
+        auto_rotate=auto_rotate,
+        theme=theme,
+        bbox=resolved_bbox,
+        font_dirs=font_dirs,
+        ctb=ctb,
+        coord_grid=coord_grid,
+        engine=engine,
+    )
+    if rust_pdf is not None:
+        return out_p
+
+    import pymupdf
+    from ezdxf.math import Matrix44
+
+    from .geometry import compute_smart_bbox, entity_visible
+    from .renderer import (
+        brighten_doc_for_dark_paper,
+        darken_doc_for_white_paper,
+        record_layout_pymupdf,
+        render_layout,
+        replay_region_to_pdf_bytes,
+    )
+
     ctb_map = _load_ctb_map(ctb)
     render_slot = f"render:{theme}:{ctb or ''}"
+    fallback_eng = "mpl" if engine == "mpl" else "pymupdf"
     if layout.lower() == "all":
         prep = prepare_doc_and_layout(src, "Model", auto_rotate, cache_dir=cache_dir, font_dirs=font_dirs, cache_slot=render_slot)
         if theme == "color":
@@ -748,28 +893,59 @@ def export_pdf(
     smart_bbox, _ = compute_smart_bbox(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
     vis_count = sum(1 for e in prep.layout if entity_visible(e, prep.layer_states))
     return render_layout(
-        prep.doc, prep.layout, out_p, fmt="pdf", theme=theme, engine=engine, smart_bbox=smart_bbox,
-        rot_mat=prep.rot_mat, vis_count=vis_count, full_hatch=full_hatch, ctb_map=ctb_map,
+        prep.doc, prep.layout, out_p, fmt="pdf", theme=theme, engine=fallback_eng, bbox=resolved_bbox,
+        smart_bbox=smart_bbox, rot_mat=prep.rot_mat, vis_count=vis_count, full_hatch=full_hatch,
+        ctb_map=ctb_map, coord_grid=coord_grid,
     )
 
 
 def export_frames(
     file: str | Path, *, layout: str = "auto", auto_rotate: bool = True, export_dir: str | Path | None = None,
-    pdf: str | Path | None = None, theme: str = "color", max_px: int = 980, cache_dir: Path | None = None,
-    font_dirs: list[Path] | list[str] | None = None, ctb: str | Path | None = None,
+    pdf: str | Path | None = None, theme: str = "color", max_px: int = 980, max_kb: int = 150,
+    cache_dir: Path | None = None, font_dirs: list[Path] | list[str] | None = None,
+    ctb: str | Path | None = None, engine: str = "auto",
 ) -> dict[str, Any]:
     """Detect rectangular frames and optionally export each frame to JPG and/or multi-page PDF."""
+    src_p = _validate_src_file(file)
+    from .rust_bridge import try_rust_frames
+
+    rust_frames = try_rust_frames(
+        src_p,
+        layout=layout,
+        auto_rotate=auto_rotate,
+        export_dir=export_dir,
+        pdf=pdf,
+        theme=theme,
+        max_px=max_px,
+        max_kb=max_kb,
+        font_dirs=font_dirs,
+        ctb=ctb,
+        engine=engine,
+    )
+    if rust_frames is not None:
+        return rust_frames
+
     import pymupdf
 
-    with trace_stage("frames.pipeline", file=Path(file).name, theme=theme) as tf:
-        prep = prepare_doc_and_layout(file, layout, auto_rotate, cache_dir=cache_dir, font_dirs=font_dirs)
+    from .geometry import detect_frames, entity_visible
+    from .renderer import (
+        brighten_doc_for_dark_paper,
+        darken_doc_for_white_paper,
+        pdf_bytes_to_jpg,
+        record_layout_pymupdf,
+        replay_region_to_pdf_bytes,
+        world_bbox_to_pdf_rect,
+    )
+
+    with trace_stage("frames.pipeline", file=src_p.name, theme=theme) as tf:
+        prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cache_dir, font_dirs=font_dirs)
         active_layout = prep.layout
         active_rot = prep.rot_mat
         content = extract_content(prep.doc, active_layout, prep.layer_states, rot_mat=active_rot)
         frames = detect_frames(prep.doc, active_layout, prep.layer_states, content["texts"], rot_mat=active_rot)
 
         if layout.lower() == "auto" and active_layout.name == "Model" and len(frames) <= 1:
-            best_ps: tuple[Any, Matrix44 | None, list[dict[str, Any]]] | None = None
+            best_ps: tuple[Any, Any, list[dict[str, Any]]] | None = None
             for ps_ly in prep.doc.layouts:
                 if ps_ly.name == "Model" or len(ps_ly) < 20:
                     continue
@@ -873,12 +1049,22 @@ def audit_drawing(
     layer_filter: str | None = None,
     cache_dir: Path | None = None,
     font_dirs: list[Path] | list[str] | None = None,
+    engine: str = "auto",
 ) -> dict[str, Any]:
-    """Run Phase 3 dimension, semantic-graph & closed-loop audit on a .dwg/.dxf drawing."""
+    """Run engineering dimension, leader->entity semantic graph & closed-loop audit (pure-Rust by default)."""
+    src_p = _validate_src_file(file)
+    from .rust_bridge import try_rust_audit
+
+    rust_audit = try_rust_audit(
+        src_p, layout=layout, auto_rotate=auto_rotate, tol_ratio=tol_ratio, gap_tol=gap_tol, engine=engine
+    )
+    if rust_audit is not None:
+        return rust_audit
+
     from .audit import audit_cad
 
     cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
-    prep = prepare_doc_and_layout(file, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
+    prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
     content = extract_content(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
     res = audit_cad(
         prep.doc,
@@ -912,9 +1098,10 @@ def stats_drawing(
     csv_prefix: str = "stats",
     cache_dir: Path | None = None,
     font_dirs: list[Path] | list[str] | None = None,
+    engine: str = "auto",
 ) -> dict[str, Any]:
     """Compute exact block, layer length/area & ring statistics with optional UTF-8-SIG CSV export."""
-    from .stats import compute_drawing_stats, export_stats_csv
+    from .stats import export_stats_csv
 
     norm_region: tuple[float, float, float, float] | None = None
     if region_bbox is not None:
@@ -927,24 +1114,18 @@ def stats_drawing(
             float(region_bbox[3]),
         )
 
-    src_p = Path(file).expanduser().resolve()
-    if not src_p.exists():
-        raise FileNotFoundError(f"File not found: {src_p}")
-    if src_p.stat().st_size == 0:
-        raise ValueError(f"Empty / corrupted 0-byte CAD file: {src_p}")
-
+    src_p = _validate_src_file(file)
     from .rust_bridge import get_engine_mode, try_rust_stats
 
     eng_mode = get_engine_mode()
-    if eng_mode == "rust" or (
-        eng_mode == "auto" and (src_p.suffix.lower() == ".dwg" or src_p.stat().st_size >= 5 * 1024 * 1024)
-    ):
+    if eng_mode != "ezdxf" and engine != "ezdxf":
         rust_stats = try_rust_stats(
             src_p,
             layout=layout,
             auto_rotate=auto_rotate,
             layer_filter=layer_filter,
             region_bbox=norm_region,
+            engine=engine,
         )
         if rust_stats is not None:
             csv_files = (
@@ -955,8 +1136,11 @@ def stats_drawing(
             rust_stats["csv_files"] = csv_files
             return rust_stats
 
+    from .geometry import analyze_geometry_and_colors
+    from .stats import compute_drawing_stats
+
     cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
-    prep = prepare_doc_and_layout(file, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
+    prep = prepare_doc_and_layout(src_p, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs, cache_slot="raw")
     content = extract_content(prep.doc, prep.layout, prep.layer_states, rot_mat=prep.rot_mat)
     geom = analyze_geometry_and_colors(
         prep.doc, prep.layout, prep.layer_states, content["texts"], rot_mat=prep.rot_mat
@@ -1000,14 +1184,36 @@ def diff_drawings(
     max_kb: int = 150,
     cache_dir: Path | None = None,
     font_dirs: list[Path] | list[str] | None = None,
+    engine: str = "auto",
 ) -> dict[str, Any]:
     """Compare two .dwg/.dxf revisions geometrically/semantically and optionally render redline PDF/JPG/DXF."""
-    from .diff import diff_cad_docs, render_redline_pdf_and_jpg
+    src_old = _validate_src_file(file_old)
+    src_new = _validate_src_file(file_new)
 
-    with trace_stage("diff.pipeline", old=Path(file_old).name, new=Path(file_new).name) as tf:
+    from .rust_bridge import try_rust_diff
+
+    need_legacy_only = bool(out_dxf is not None or ignore_layers) and engine == "auto" and _legacy_ezdxf_available()
+    if not need_legacy_only:
+        rust_diff = try_rust_diff(
+            src_old,
+            src_new,
+            layout=layout,
+            auto_rotate=auto_rotate,
+            tol=tol,
+            out_pdf=out_pdf,
+            out_jpg=out_jpg,
+            engine=engine,
+        )
+        if rust_diff is not None:
+            return rust_diff
+
+    from .diff import diff_cad_docs, render_redline_pdf_and_jpg
+    from .geometry import analyze_geometry_and_colors
+
+    with trace_stage("diff.pipeline", old=src_old.name, new=src_new.name) as tf:
         cdir = Path(cache_dir) if cache_dir is not None else get_cache_dir()
-        prep_old = prepare_doc_and_layout(file_old, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs)
-        prep_new = prepare_doc_and_layout(file_new, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs)
+        prep_old = prepare_doc_and_layout(src_old, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs)
+        prep_new = prepare_doc_and_layout(src_new, layout, auto_rotate, cache_dir=cdir, font_dirs=font_dirs)
         t_ex = time.perf_counter()
         content_old = extract_content(prep_old.doc, prep_old.layout, prep_old.layer_states, rot_mat=prep_old.rot_mat)
         content_new = extract_content(prep_new.doc, prep_new.layout, prep_new.layer_states, rot_mat=prep_new.rot_mat)
@@ -1082,8 +1288,154 @@ def diff_drawings(
         }
 
 
+def query_entities(
+    file: str | Path,
+    *,
+    layout: str = "auto",
+    bbox: tuple[float, float, float, float] | list[float] | None = None,
+    norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    layers: list[str] | None = None,
+    etypes: list[str] | None = None,
+    block_name: str | None = None,
+    include_points: bool = False,
+    limit: int = 500,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Query normalized CAD entities with RTree spatial & layer/type/block filters."""
+    src_p = _validate_src_file(file)
+    resolved_bbox = _resolve_world_bbox_arg(src_p, bbox, norm_bbox, layout=layout, cache_dir=cache_dir)
+    from .rust_bridge import try_rust_query
+
+    return try_rust_query(
+        src_p,
+        layout=layout,
+        bbox=resolved_bbox,
+        layers=layers,
+        etypes=etypes,
+        block_name=block_name,
+        include_points=include_points,
+        limit=limit,
+    )
+
+
+def list_block_instances(
+    file: str | Path,
+    *,
+    layout: str = "auto",
+    block_filter: str | None = None,
+    bbox: tuple[float, float, float, float] | list[float] | None = None,
+    norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    layer_filter: str | None = None,
+    limit: int = 500,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """List expanded block & MINSERT instances with ATTRIBs and RTree spatial filter."""
+    src_p = _validate_src_file(file)
+    resolved_bbox = _resolve_world_bbox_arg(src_p, bbox, norm_bbox, layout=layout, cache_dir=cache_dir)
+    from .rust_bridge import try_rust_block_instances
+
+    return try_rust_block_instances(
+        src_p,
+        layout=layout,
+        block_filter=block_filter,
+        bbox=resolved_bbox,
+        layer_filter=layer_filter,
+        limit=limit,
+    )
+
+
+def extract_loops(
+    file: str | Path,
+    *,
+    layout: str = "auto",
+    layers: list[str] | None = None,
+    bbox: tuple[float, float, float, float] | list[float] | None = None,
+    norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    min_area: float = 0.0,
+    include_vertices: bool = False,
+    limit: int = 200,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extract closed polygon loops, net union areas, and contained texts."""
+    src_p = _validate_src_file(file)
+    resolved_bbox = _resolve_world_bbox_arg(src_p, bbox, norm_bbox, layout=layout, cache_dir=cache_dir)
+    from .rust_bridge import try_rust_loops
+
+    return try_rust_loops(
+        src_p,
+        layout=layout,
+        layers=layers,
+        bbox=resolved_bbox,
+        min_area=min_area,
+        include_vertices=include_vertices,
+        limit=limit,
+    )
+
+
+def export_svg(
+    file: str | Path,
+    out: str | Path | None = None,
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+    theme: str = "color",
+    bbox: tuple[float, float, float, float] | list[float] | None = None,
+    norm_bbox: tuple[float, float, float, float] | list[float] | None = None,
+    max_px: int = 1600,
+    ctb: str | Path | None = None,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Export layer-grouped vector SVG via pure-Rust engine."""
+    src_p = _validate_src_file(file)
+    out_p = Path(out).expanduser().resolve() if out else src_p.with_suffix(".svg")
+    resolved_bbox = _resolve_world_bbox_arg(
+        src_p, bbox, norm_bbox, layout=layout, auto_rotate=auto_rotate, cache_dir=cache_dir
+    )
+    from .rust_bridge import try_rust_svg
+
+    return try_rust_svg(
+        src_p,
+        out_p,
+        layout=layout,
+        auto_rotate=auto_rotate,
+        theme=theme,
+        bbox=resolved_bbox,
+        max_px=max_px,
+        ctb=ctb,
+    )
+
+
+def compute_health(
+    file: str | Path,
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+) -> dict[str, Any]:
+    """Compute objective 0-100 CAD drawing hygiene & completeness score."""
+    src_p = _validate_src_file(file)
+    from .rust_bridge import try_rust_health
+
+    return try_rust_health(src_p, layout=layout, auto_rotate=auto_rotate)
+
+
+def annotate_drawing(
+    file: str | Path,
+    out: str | Path,
+    *,
+    notes: list[dict[str, Any]] | None = None,
+    include_audit: bool = False,
+    layer: str | None = None,
+) -> dict[str, Any]:
+    """Write non-destructive UTF-8 DXF review callouts onto a dedicated layer."""
+    src_p = _validate_src_file(file)
+    out_p = Path(out).expanduser().resolve()
+    from .rust_bridge import try_rust_annotate
+
+    return try_rust_annotate(src_p, out_p, notes=notes, include_audit=include_audit, layer=layer)
+
+
 def doctor() -> dict[str, Any]:
-    """Self-diagnose runtime dependencies, SQLite R*Tree, fonts, ODA, xvfb & cache."""
+    """Self-diagnose pure-Rust core, SQLite R*Tree, fonts, cache & optional legacy tools."""
     oda, xvfb, fonts, fdirs, cdir = find_oda_binary(), shutil.which("xvfb-run"), find_cjk_fonts(), find_font_dirs(), get_cache_dir()
     cache_ok = False
     try:
@@ -1093,6 +1445,7 @@ def doctor() -> dict[str, Any]:
         tf.unlink(missing_ok=True)
         cache_ok = True
     except Exception:
+        logger.debug("Cache directory writability check failed for %s", cdir, exc_info=True)
         cache_ok = False
 
     rtree_ok = False
@@ -1102,6 +1455,7 @@ def doctor() -> dict[str, Any]:
         con.close()
         rtree_ok = True
     except Exception:
+        logger.debug("SQLite R*Tree check failed", exc_info=True)
         rtree_ok = False
 
     deps: dict[str, str | None] = {}
@@ -1110,16 +1464,31 @@ def doctor() -> dict[str, Any]:
             m = __import__(mod)
             deps[mod] = getattr(m, "__version__", getattr(m, "VersionBind", "installed"))
         except Exception:
+            logger.debug("Optional dependency %s unavailable", mod, exc_info=True)
             deps[mod] = None
 
     from .rust_bridge import rust_core_available, rust_core_version
 
-    ok = bool(deps["ezdxf"] and deps["pymupdf"] and deps["PIL"] and deps["shapely"] and deps["networkx"] and rtree_ok and oda and xvfb and fonts and cache_ok)
+    has_rust = rust_core_available()
+    legacy_ok = bool(deps["ezdxf"] and deps["pymupdf"] and deps["PIL"] and deps["shapely"] and deps["networkx"])
+    ok = bool((has_rust or legacy_ok) and rtree_ok and cache_ok)
     return {
-        "ok": ok, "python": sys.version.split()[0], "python_executable": sys.executable,
+        "ok": ok,
+        "runtime": "pure-rust" if has_rust else "legacy-python",
+        "oda_required": False,
+        "xvfb_required": False,
+        "legacy_python_required": False,
+        "python": sys.version.split()[0],
+        "python_executable": sys.executable,
         "rust_core": rust_core_version(),
-        "rust_renderer": rust_core_available(),
-        "dependencies": deps, "sqlite_rtree": rtree_ok, "oda_binary": str(oda) if oda else None,
-        "xvfb_run": xvfb, "cjk_fonts": [str(f) for f in fonts[:4]], "font_dirs": [str(d) for d in fdirs],
-        "primary_cjk_font": primary_cjk_font_name(), "cache_dir": str(cdir), "cache_writable": cache_ok,
+        "rust_renderer": has_rust,
+        "dependencies": deps,
+        "sqlite_rtree": rtree_ok,
+        "oda_binary": str(oda) if oda else None,
+        "xvfb_run": xvfb,
+        "cjk_fonts": [str(f) for f in fonts[:4]],
+        "font_dirs": [str(d) for d in fdirs],
+        "primary_cjk_font": primary_cjk_font_name(),
+        "cache_dir": str(cdir),
+        "cache_writable": cache_ok,
     }

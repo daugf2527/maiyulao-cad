@@ -25,12 +25,12 @@ _RTREE_SCHEMA_VERSION = "4.0"
 
 
 def file_sha256(path: Path) -> str:
-    """Return truncated 16-char SHA-256 hex digest of a file."""
+    """Return full 64-char SHA-256 hex digest of a file."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()[:16]
+    return h.hexdigest()
 
 
 @contextlib.contextmanager
@@ -41,6 +41,10 @@ def file_lock(lock_path: Path) -> Iterator[None]:
     f = open(lock_path, "a+", encoding="utf-8")
     try:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            os.utime(lock_path, None)
+        except OSError:
+            pass
         yield
     finally:
         try:
@@ -49,13 +53,54 @@ def file_lock(lock_path: Path) -> Iterator[None]:
             f.close()
 
 
-def prune_cache(cache_dir: Path, max_bytes: int) -> list[Path]:
-    """Evict oldest cached .dxf/.sqlite/.jpg/.pdf files by mtime until total <= max_bytes."""
+def _try_unlink_stale_lock(lock_path: Path, now: float, max_age_sec: float) -> bool:
+    """Unlink a stale .lock file only if older than ``max_age_sec`` and unlocked via LOCK_NB."""
+    try:
+        st = lock_path.stat()
+    except OSError:
+        return False
+    if (now - st.st_mtime) < max_age_sec:
+        return False
+    fd = -1
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        return False
+    try:
+        try:
+            st2 = lock_path.stat()
+            if st2.st_ino != st.st_ino or (now - st2.st_mtime) < max_age_sec:
+                return False
+        except OSError:
+            return False
+        lock_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def prune_cache(
+    cache_dir: Path,
+    max_bytes: int,
+    *,
+    lock_max_age_sec: float = 3600.0,
+) -> list[Path]:
+    """Evict oldest cached files by mtime until <= max_bytes, and reap unlocked stale .lock files."""
     cache_dir = Path(cache_dir)
     if max_bytes <= 0 or not cache_dir.is_dir():
         return []
 
     entries: list[tuple[float, int, Path]] = []
+    lock_candidates: list[Path] = []
     total = 0
     for item in cache_dir.iterdir():
         try:
@@ -63,6 +108,7 @@ def prune_cache(cache_dir: Path, max_bytes: int) -> list[Path]:
                 continue
             name_lower = item.name.lower()
             if name_lower.endswith(".lock"):
+                lock_candidates.append(item)
                 continue
             if item.suffix.lower() not in _PRUNABLE_EXTS:
                 continue
@@ -72,20 +118,25 @@ def prune_cache(cache_dir: Path, max_bytes: int) -> list[Path]:
         except OSError:
             continue
 
-    if total <= max_bytes:
-        return []
-
-    entries.sort(key=lambda t: t[0])
     removed: list[Path] = []
-    for _, size, path in entries:
-        if total <= max_bytes:
-            break
-        try:
-            path.unlink(missing_ok=True)
-            total -= size
-            removed.append(path)
-        except OSError:
-            continue
+    if total > max_bytes:
+        entries.sort(key=lambda t: t[0])
+        for _, size, path in entries:
+            if total <= max_bytes:
+                break
+            try:
+                path.unlink(missing_ok=True)
+                total -= size
+                removed.append(path)
+            except OSError:
+                continue
+
+    if lock_candidates and lock_max_age_sec >= 0:
+        now = time.time()
+        for lp in lock_candidates:
+            if _try_unlink_stale_lock(lp, now, lock_max_age_sec):
+                removed.append(lp)
+
     return removed
 
 
