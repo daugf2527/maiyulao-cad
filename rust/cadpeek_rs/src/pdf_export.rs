@@ -1651,7 +1651,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
             EntityType::Ray(r) => {
                 let dlen = r.direction.x.hypot(r.direction.y);
                 if dlen > 1e-9 {
-                    let span = ((self.vp.xmax - self.vp.xmin).max(self.vp.ymax - self.vp.ymin)).max(1.0) * 2.0;
+                    let span = ((self.vp.xmax - self.vp.xmin).max(self.vp.ymax - self.vp.ymin)).max(1e-6) * 2.0;
                     let (wx0, wy0) = mat.apply(r.base_point.x, r.base_point.y);
                     let (wx1, wy1) = mat.apply(
                         r.base_point.x + (r.direction.x / dlen) * span,
@@ -1670,7 +1670,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
             EntityType::XLine(xl) => {
                 let dlen = xl.direction.x.hypot(xl.direction.y);
                 if dlen > 1e-9 {
-                    let span = ((self.vp.xmax - self.vp.xmin).max(self.vp.ymax - self.vp.ymin)).max(1.0) * 2.0;
+                    let span = ((self.vp.xmax - self.vp.xmin).max(self.vp.ymax - self.vp.ymin)).max(1e-6) * 2.0;
                     let ux = xl.direction.x / dlen;
                     let uy = xl.direction.y / dlen;
                     let (wx0, wy0) = mat.apply(xl.base_point.x - ux * span, xl.base_point.y - uy * span);

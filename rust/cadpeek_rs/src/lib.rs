@@ -1277,7 +1277,7 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
         }
         let q02 = sorted[len / 50];
         let q98 = sorted[((len * 49) / 50).min(len - 1)];
-        let tol = ((q98 - q02) * 0.004).max(1e-3);
+        let tol = ((q98 - q02) * 0.004).max(1e-9);
         let mut out = Vec::with_capacity(256);
         let mut last = f64::NEG_INFINITY;
         for &v in sorted {
@@ -1300,8 +1300,10 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
     let p90_x = ux[((nx * 9) / 10).min(nx - 1)];
     let p10_y = uy[ny / 10];
     let p90_y = uy[((ny * 9) / 10).min(ny - 1)];
-    let span_x = (p90_x - p10_x).max(1.0);
-    let span_y = (p90_y - p10_y).max(1.0);
+    let raw_w = (pts_x[pts_x.len() - 1] - pts_x[0]).abs();
+    let raw_h = (pts_y[pts_y.len() - 1] - pts_y[0]).abs();
+    let span_x = (p90_x - p10_x).max(raw_w * 0.01).max(1e-9);
+    let span_y = (p90_y - p10_y).max(raw_h * 0.01).max(1e-9);
     // Preserve standard drawing frames/title blocks around elongated horizontal/vertical diagrams
     let ref_span_x = span_x.max(span_y * 0.45);
     let ref_span_y = span_y.max(span_x * 0.45);
@@ -1326,7 +1328,7 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
         }
         let w = cur_x[cur_x.len() - 1] - cur_x[0];
         let h = cur_y[cur_y.len() - 1] - cur_y[0];
-        if w <= 1e-3 || h <= 1e-3 {
+        if w <= 1e-9 || h <= 1e-9 {
             break;
         }
         let mut changed = false;
@@ -1346,6 +1348,7 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
         if (w / h > 7.0 && gx > w * 0.35)
             || (gx > w * 0.45 && maj_x >= 0.72)
             || (gx > w * 0.28 && maj_x >= 0.88)
+            || (gx > w * 0.14 && maj_x >= 0.985)
         {
             if lx >= rx {
                 cur_x.truncate(ix);
@@ -1370,6 +1373,7 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
         if (h / w > 7.0 && gy > h * 0.35)
             || (gy > h * 0.45 && maj_y >= 0.72)
             || (gy > h * 0.28 && maj_y >= 0.88)
+            || (gy > h * 0.14 && maj_y >= 0.985)
         {
             if by >= ty {
                 cur_y.truncate(iy);
@@ -1388,7 +1392,7 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
     let xmax = cur_x[cur_x.len() - 1];
     let ymin = cur_y[0];
     let ymax = cur_y[cur_y.len() - 1];
-    if (xmax - xmin) < 1e-3 || (ymax - ymin) < 1e-3 {
+    if (xmax - xmin) < 1e-9 || (ymax - ymin) < 1e-9 {
         return None;
     }
     Some(BBoxDict::from_bounds(xmin, ymin, xmax, ymax))
@@ -1615,7 +1619,9 @@ pub struct BBoxDict {
 
 impl BBoxDict {
     fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
-        let r = |v: f64| (v * 100.0).round() / 100.0;
+        let span = (xmax - xmin).abs().max((ymax - ymin).abs());
+        let factor = if span < 5.0 { 1_000_000.0 } else { 100.0 };
+        let r = |v: f64| (v * factor).round() / factor;
         Self {
             xmin: r(xmin),
             ymin: r(ymin),
@@ -2707,15 +2713,32 @@ fn extract_grid_tables_rs(
     cos_a: f64,
     sin_a: f64,
 ) -> Vec<GridTableItem> {
-    if texts.is_empty() {
+    if texts.is_empty() || (texts.len() > 5_000 && ents.len() > 50_000) {
         return Vec::new();
     }
-    let apply_r = |x: f64, y: f64| -> (f64, f64) {
-        if do_rot {
-            rot_xy(x, y, cos_a, sin_a)
-        } else {
-            (x, y)
-        }
+    use rstar::primitives::{GeomWithData, Rectangle};
+    use rstar::{RTree, AABB};
+
+    // On massive terrain/plan drawings (>20k entities), pre-filter orthogonal segments by proximity
+    // to extracted texts so 400k+ distant contour lines cannot exhaust the segment budget before
+    // reaching parameter tables and title blocks at the end of the DWG.
+    let text_tree_opt: Option<(RTree<[f64; 2]>, f64, f64)> = if ents.len() > 20_000 && texts.len() <= 5_000 {
+        let pts: Vec<[f64; 2]> = texts.iter().map(|t| [t.x, t.y]).collect();
+        let mut hs: Vec<f64> = texts
+            .iter()
+            .map(|t| t.height.abs())
+            .filter(|&h| h.is_finite() && h > 1e-4)
+            .collect();
+        hs.sort_by(|a, b| a.total_cmp(b));
+        let med_th = if hs.is_empty() { 10.0 } else { hs[hs.len() / 2] };
+        let sheet_ref = smart_bbox
+            .map(|b| b.width.max(b.height))
+            .unwrap_or(1000.0);
+        let pad = (med_th * 16.0).max(sheet_ref * 0.04);
+        let min_seg_len = (med_th * 0.65).max(0.8);
+        Some((RTree::bulk_load(pts), pad, min_seg_len))
+    } else {
+        None
     };
 
     // (p0, p1, is_horizontal)
@@ -2736,11 +2759,13 @@ fn extract_grid_tables_rs(
         cos_a: f64,
         sin_a: f64,
         depth: usize,
+        text_filter: Option<(&RTree<[f64; 2]>, f64, f64)>,
         out: &mut Vec<((f64, f64), (f64, f64), bool)>,
     ) {
-        if depth > 3 || out.len() >= 40_000 || !entity_is_visible(e, layer_states) {
+        if depth > 3 || out.len() >= 80_000 || !entity_is_visible(e, layer_states) {
             return;
         }
+        let min_len = text_filter.map(|(_, _, ml)| ml).unwrap_or(0.8);
         let xf = |lx: f64, ly: f64| -> (f64, f64) {
             let wx = ix + (lx * sx) * cr - (ly * sy) * sr;
             let wy = iy + (lx * sx) * sr + (ly * sy) * cr;
@@ -2754,13 +2779,27 @@ fn extract_grid_tables_rs(
             let dx = (p1.0 - p0.0).abs();
             let dy = (p1.1 - p0.1).abs();
             let len = dx.hypot(dy);
-            if len < 0.8 {
+            if len < min_len {
                 return;
             }
-            if dy <= len * 0.015 && dx >= 0.8 {
+            let is_h = dy <= len * 0.015 && dx >= min_len;
+            let is_v = !is_h && dx <= len * 0.015 && dy >= min_len;
+            if !is_h && !is_v {
+                return;
+            }
+            if let Some((ttree, pad, _)) = text_filter {
+                let env = AABB::from_corners(
+                    [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
+                    [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
+                );
+                if ttree.locate_in_envelope_intersecting(env).next().is_none() {
+                    return;
+                }
+            }
+            if is_h {
                 let y = 0.5 * (p0.1 + p1.1);
                 out.push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
-            } else if dx <= len * 0.015 && dy >= 0.8 {
+            } else {
                 let x = 0.5 * (p0.0 + p1.0);
                 out.push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
             }
@@ -2771,7 +2810,7 @@ fn extract_grid_tables_rs(
             }
             EntityType::LwPolyline(lp) => {
                 let n = lp.vertices.len();
-                if n >= 2 {
+                if n >= 2 && (text_filter.is_none() || n <= 16) {
                     let count = if lp.is_closed { n } else { n - 1 };
                     for i in 0..count {
                         let v0 = &lp.vertices[i];
@@ -2787,7 +2826,7 @@ fn extract_grid_tables_rs(
             }
             EntityType::Polyline2D(p2) => {
                 let n = p2.vertices.len();
-                if n >= 2 {
+                if n >= 2 && (text_filter.is_none() || n <= 16) {
                     let count = if p2.flags.is_closed() { n } else { n - 1 };
                     for i in 0..count {
                         let v0 = &p2.vertices[i];
@@ -2824,6 +2863,7 @@ fn extract_grid_tables_rs(
                                     cos_a,
                                     sin_a,
                                     depth + 1,
+                                    text_filter,
                                     out,
                                 );
                             }
@@ -2835,6 +2875,7 @@ fn extract_grid_tables_rs(
         }
     }
 
+    let tf_ref = text_tree_opt.as_ref().map(|(t, p, ml)| (t, *p, *ml));
     for &e in ents {
         collect_ortho_recursive(
             doc,
@@ -2850,6 +2891,7 @@ fn extract_grid_tables_rs(
             cos_a,
             sin_a,
             0,
+            tf_ref,
             &mut ortho_segs,
         );
     }
@@ -2888,8 +2930,6 @@ fn extract_grid_tables_rs(
     let snap_tol = (p10_len * 0.02).clamp(1e-3, 1.0);
 
     // Connected components of orthogonal segments via R*-tree
-    use rstar::primitives::{GeomWithData, Rectangle};
-    use rstar::{RTree, AABB};
     let n_segs = ortho_segs.len();
     let seg_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = ortho_segs
         .iter()
@@ -3238,7 +3278,6 @@ fn extract_grid_tables_rs(
     }
     tables_out.sort_by(|a, b| b.bbox[3].total_cmp(&a.bbox[3]).then_with(|| a.bbox[0].total_cmp(&b.bbox[0])));
     tables_out.truncate(16);
-    let _ = apply_r;
     tables_out
 }
 

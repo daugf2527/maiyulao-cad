@@ -121,7 +121,7 @@ maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
 
 # 4. 高清出图或局部放大（支持世界坐标、0..1000 归一化坐标、白底/暗黑/黑白主题、.ctb 样式）
 maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
-maiyulao-cad crop drawing.dwg --norm 200,100,600,500 --grid -o detail.jpg
+maiyulao-cad crop drawing.dwg --norm 0.2,0.1,0.6,0.5 --grid -o detail.jpg
 
 # 5. 导出中文可搜索的纯矢量 PDF（支持 --layout all 全部布局多页导出）
 maiyulao-cad pdf drawing.dwg -o out.pdf --layout all

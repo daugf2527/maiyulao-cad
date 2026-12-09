@@ -121,7 +121,7 @@ maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
 
 # 4. High-res crop (world bbox or 0..1000 normalized region, light/dark/bw themes, .ctb support)
 maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
-maiyulao-cad crop drawing.dwg --norm 200,100,600,500 --grid -o detail.jpg
+maiyulao-cad crop drawing.dwg --norm 0.2,0.1,0.6,0.5 --grid -o detail.jpg
 
 # 5. Export searchable vector PDF (single layout or all layouts multi-page)
 maiyulao-cad pdf drawing.dwg -o out.pdf --layout all

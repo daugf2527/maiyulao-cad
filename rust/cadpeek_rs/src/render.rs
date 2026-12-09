@@ -758,6 +758,10 @@ struct RenderCtx<'a> {
     glyph_cache: HashMap<(char, u16), (Metrics, Vec<u8>)>,
     stroke_w: f32,
     subpixel_cull: bool,
+    /// Screen-space 4px occupancy grid for de-conflicting ultra-dense GIS map labels (>4000 texts).
+    /// None on normal engineering drawings so 100% of annotations are always drawn.
+    label_occ: Option<(Vec<u8>, usize, usize)>,
+    halo_rgb: (u8, u8, u8),
     drawn: usize,
     text_drawn: usize,
     unsupported_count: usize,
@@ -930,6 +934,57 @@ impl<'a> RenderCtx<'a> {
         self.unsupported_count += 1;
         if !self.unsupported_kinds.contains(&kind) {
             self.unsupported_kinds.push(kind);
+        }
+    }
+
+    fn draw_raster_image_placeholder(&mut self, img: &acadrust::entities::RasterImage, mat: Mat2D) {
+        let w_px = img.size.x;
+        let h_px = img.size.y;
+        if !(w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0) {
+            return;
+        }
+        let ux = img.u_vector.x * w_px;
+        let uy = img.u_vector.y * w_px;
+        let vx = img.v_vector.x * h_px;
+        let vy = img.v_vector.y * h_px;
+        let p0 = mat.apply(img.insertion_point.x, img.insertion_point.y);
+        let p1 = mat.apply(img.insertion_point.x + ux, img.insertion_point.y + uy);
+        let p2 = mat.apply(img.insertion_point.x + ux + vx, img.insertion_point.y + uy + vy);
+        let p3 = mat.apply(img.insertion_point.x + vx, img.insertion_point.y + vy);
+
+        let border_rgb = (138, 152, 172);
+        let cross_rgb = (206, 214, 224);
+        let dash = StrokeDash::new(vec![6.0, 4.0], 0.0);
+        self.stroke_world_pts_dashed(&[p0, p1, p2, p3], true, border_rgb, 1.0, dash);
+        self.stroke_world_pts(&[p0, p2], false, cross_rgb, 0.7);
+        self.stroke_world_pts(&[p1, p3], false, cross_rgb, 0.7);
+
+        // Draw compact centered placeholder label when the box spans >= 44px on screen
+        let (s0x, s0y) = self.vp.to_px(p0.0, p0.1);
+        let (s1x, s1y) = self.vp.to_px(p1.0, p1.1);
+        let (s3x, s3y) = self.vp.to_px(p3.0, p3.1);
+        let sw = (s1x - s0x).hypot(s1y - s0y);
+        let sh = (s3x - s0x).hypot(s3y - s0y);
+        if sw >= 44.0 && sh >= 22.0 {
+            let mut fname = img.file_path.trim().to_string();
+            if fname.is_empty() {
+                if let Some(dh) = img.definition_handle {
+                    if let Some(acadrust::objects::ObjectType::ImageDefinition(def)) = self.doc.objects.get(&dh) {
+                        fname = def.file_name.trim().to_string();
+                    }
+                }
+            }
+            let base = fname
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("IMAGE");
+            let label = format!("[IMAGE: {}]", base);
+            let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
+            let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
+            let target_px = (sw / (label.chars().count().max(6) as f32 * 0.72)).clamp(8.0, 14.0).min(sh * 0.35);
+            let h_world = (target_px as f64) / (self.vp.scale.max(1e-9) * 1.28);
+            self.draw_text_styled(&label, cx, cy, h_world, 0.0, 0.85, 0.5, 0.5, (110, 125, 145));
         }
     }
 
@@ -1114,9 +1169,108 @@ impl<'a> RenderCtx<'a> {
 
         let mut pen_x = -total_w * align_x;
         let y_shift = px_h * 0.85 * align_y;
+
+        // Ultra-dense GIS map label collision avoidance (active only when vis_text_count > 4000)
+        if let Some((ref mut grid, gw_cells, gh_cells)) = self.label_occ {
+            let pad_px = 3.0f32;
+            let lx0 = -total_w * align_x - pad_px;
+            let lx1 = lx0 + total_w + 2.0 * pad_px;
+            let ly0 = y_shift - px_h * 0.95 - pad_px;
+            let ly1 = y_shift + px_h * 0.20 + pad_px;
+            let (sx0, sy0, sx1, sy1) = if rotated {
+                let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)];
+                let mut mnx = f32::INFINITY;
+                let mut mny = f32::INFINITY;
+                let mut mxx = f32::NEG_INFINITY;
+                let mut mxy = f32::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    let rx = base_x + cx * cos_r - cy * sin_r;
+                    let ry = base_y + cx * sin_r + cy * cos_r;
+                    mnx = mnx.min(rx);
+                    mny = mny.min(ry);
+                    mxx = mxx.max(rx);
+                    mxy = mxy.max(ry);
+                }
+                (mnx, mny, mxx, mxy)
+            } else {
+                (base_x + lx0, base_y + ly0, base_x + lx1, base_y + ly1)
+            };
+            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= w as f32 || sy0 >= h as f32 {
+                return;
+            }
+            let gx0 = ((sx0.max(0.0) as usize) / 4).min(gw_cells - 1);
+            let gy0 = ((sy0.max(0.0) as usize) / 4).min(gh_cells - 1);
+            let gx1 = ((sx1.max(0.0) as usize) / 4).min(gw_cells - 1);
+            let gy1 = ((sy1.max(0.0) as usize) / 4).min(gh_cells - 1);
+            for gy in gy0..=gy1 {
+                let row_off = gy * gw_cells;
+                for gx in gx0..=gx1 {
+                    if grid[row_off + gx] != 0 {
+                        return;
+                    }
+                }
+            }
+            for gy in gy0..=gy1 {
+                let row_off = gy * gw_cells;
+                for gx in gx0..=gx1 {
+                    grid[row_off + gx] = 1;
+                }
+            }
+        }
+
+        let use_halo = self.label_occ.is_some();
+        let halo_rgb = self.halo_rgb;
         let mut drawn_any = false;
         let data = self.pixmap.data_mut();
         let stride = (w as usize) * 4;
+
+        // Pass 1 (ultra-dense GIS maps only): 1px white/dark halo so map labels stay crisp over dense buildings/roads
+        if use_halo {
+            let mut hpen_x = -total_w * align_x;
+            for &ch in &chars {
+                let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
+                let gw = metrics.width;
+                let gh = metrics.height;
+                if gw > 0 && gh > 0 {
+                    let gx0 = hpen_x + (metrics.xmin as f32) * wf;
+                    let gy0 = -(metrics.ymin as f32 + gh as f32) + y_shift;
+                    for row in 0..gh {
+                        for col in 0..gw {
+                            let cov = bitmap[row * gw + col];
+                            if cov < 24 {
+                                continue;
+                            }
+                            let lx = gx0 + (col as f32) * wf;
+                            let ly = gy0 + row as f32;
+                            let (sx, sy) = if rotated {
+                                (base_x + lx * cos_r - ly * sin_r, base_y + lx * sin_r + ly * cos_r)
+                            } else {
+                                (base_x + lx, base_y + ly)
+                            };
+                            let ix = sx.round() as i32;
+                            let iy = sy.round() as i32;
+                            let a = ((cov as u32) * 215) / 255;
+                            let inv = 255 - a;
+                            for &(dx, dy) in &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                                let nx = ix + dx;
+                                let ny = iy + dy;
+                                if nx >= 0 && nx < w && ny >= 0 && ny < h {
+                                    let idx = (ny as usize) * stride + (nx as usize) * 4;
+                                    let dr = data[idx] as u32;
+                                    let dg = data[idx + 1] as u32;
+                                    let db = data[idx + 2] as u32;
+                                    data[idx] = ((halo_rgb.0 as u32 * a + dr * inv) / 255) as u8;
+                                    data[idx + 1] = ((halo_rgb.1 as u32 * a + dg * inv) / 255) as u8;
+                                    data[idx + 2] = ((halo_rgb.2 as u32 * a + db * inv) / 255) as u8;
+                                    data[idx + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+                hpen_x += metrics.advance_width * wf;
+            }
+        }
 
         for ch in chars {
             let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
@@ -2153,7 +2307,10 @@ impl<'a> RenderCtx<'a> {
             | EntityType::Mesh(_)
             | EntityType::PolyfaceMesh(_) => self.note_unsupported("3DSOLID"),
             EntityType::Viewport(_) => self.note_unsupported("VIEWPORT"),
-            EntityType::RasterImage(_) => self.note_unsupported("IMAGE"),
+            EntityType::RasterImage(img) => {
+                self.note_unsupported("IMAGE");
+                self.draw_raster_image_placeholder(img, mat);
+            }
             EntityType::Ole2Frame(_) => self.note_unsupported("OLE2FRAME"),
             EntityType::Underlay(_) => self.note_unsupported("UNDERLAY"),
             EntityType::Unknown(_) => self.note_unsupported("UNKNOWN"),
@@ -2393,6 +2550,7 @@ pub fn render_file_with_revclouds(
     let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
 
     let mut vis_count = 0usize;
+    let mut vis_text_count = 0usize;
     let mut boxes = Vec::new();
     let mut ps_viewports: Vec<&acadrust::entities::Viewport> = Vec::new();
     let mut has_viewport = false;
@@ -2404,6 +2562,7 @@ pub fn render_file_with_revclouds(
         }
         vis_count += 1;
         match e {
+            EntityType::Text(_) | EntityType::MText(_) => vis_text_count += 1,
             EntityType::Viewport(vpe) => {
                 has_viewport = true;
                 if is_renderable_ps_viewport(vpe) {
@@ -2470,8 +2629,9 @@ pub fn render_file_with_revclouds(
     let target_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else if let Some(sb) = compute_smart_bbox_rs(&boxes) {
-        let px = (sb.width * 0.025).max(1.0);
-        let py = (sb.height * 0.025).max(1.0);
+        let max_dim = sb.width.max(sb.height).max(1e-9);
+        let px = (sb.width * 0.025).max(max_dim * 0.005);
+        let py = (sb.height * 0.025).max(max_dim * 0.005);
         (sb.xmin - px, sb.ymin - py, sb.xmax + px, sb.ymax + py)
     } else {
         (0.0, 0.0, 100.0, 100.0)
@@ -2513,6 +2673,14 @@ pub fn render_file_with_revclouds(
         glyph_cache: HashMap::with_capacity(256),
         stroke_w,
         subpixel_cull: vis_count > 60_000,
+        label_occ: if vis_text_count > 4_000 {
+            let gw = ((vp.width as usize) + 3) / 4;
+            let gh = ((vp.height as usize) + 3) / 4;
+            Some((vec![0u8; gw.max(1) * gh.max(1)], gw.max(1), gh.max(1)))
+        } else {
+            None
+        },
+        halo_rgb: if theme_mode == ThemeMode::Dark { (0, 0, 0) } else { (255, 255, 255) },
         drawn: 0,
         text_drawn: 0,
         unsupported_count: 0,
