@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-cli:
+    name: Rust CLI Build & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Build standalone CLI
+        working-directory: rust/cadpeek_rs
+        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Smoke test CLI
+        run: |
+          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+          ./rust/cadpeek_rs/target/release/maiyulao-cad doctor --json
+
+  python-suite:
+    name: Python + PyO3 Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Install dependencies & build PyO3 extension
+        run: |
+          python -m pip install --upgrade pip maturin pytest httpx
+          maturin develop --release --manifest-path rust/cadpeek_rs/Cargo.toml
+          pip install --no-build-isolation --no-deps -e .
+          pip install ezdxf pymupdf Pillow shapely networkx
+      - name: Run pytest
+        run: pytest -q tests/test_smoke.py tests/test_rust_core_parity.py tests/test_synthetic_binary_dwg.py
+
+  npm-pack:
+    name: npm Package Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify npm pack
+        run: |
+          MAIYULAO_CAD_SKIP_DOWNLOAD=1 npm pack --dry-run
+          node -c npm/bin/maiyulao-cad.js
+          node -c npm/scripts/postinstall.js
+          node -c npm/index.js

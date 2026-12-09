@@ -1,0 +1,200 @@
+<div align="center">
+
+# 🐟 卖鱼佬看图王 (Maiyulao CAD)
+
+**零依赖纯 Rust CAD（`.dwg` / `.dxf`）极速看图、矢量 PDF 导出、工程审图与 AI Agent 工具包**
+
+[![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Rust](https://img.shields.io/badge/内核-纯%20Rust%2014MB-orange)](./rust/cadpeek_rs)
+
+[English](./README.md) | **简体中文**
+
+</div>
+
+---
+
+**卖鱼佬看图王（`maiyulao-cad`）** 是一套**纯 Rust 原生驱动**的 CAD 图纸解析、渲染、矢量 PDF、工程算量审图与版本对比工具包。**无需 AutoCAD、无需 ODAFileConverter、无需 Xvfb 桌面环境、无需 500 MB 庞大的 Python/Qt 运行时**，直接原生读取二进制 `.dwg`（R12–R2018+ / AC1009–AC1032）与 `.dxf` 图纸。
+
+既可以作为 **14 MB 独立单文件命令行工具**直接拷到任意服务器（含内网离线环境）开箱即用，也同步提供 **Python（`pip` / SDK / MCP / FastAPI）**、**Node.js（`npm` / `npx`）**、**Rust（`cargo`）** 与 **Docker** 全渠道分发形态。
+
+![卖鱼佬看图王 公开 DWG 渲染实测展示](./docs/showcase_public.jpg)
+
+---
+
+## ✨ 核心特性
+
+- **14 MB 独立单文件二进制（仅依赖 `libc / libm`）**：彻底替代传统 ~487 MB 巨无霸依赖栈（`ODAFileConverter + Qt + ezdxf + PyMuPDF + Shapely + NumPy`），体积瘦身 **35×**、实测提速 **5×～25×**，20 MB+ 超大地形管网图 2–3 秒出图绝不卡死。
+- **高保真无头 2D 渲染与可检索矢量 PDF**：
+  - `acadrust` 原生直读二进制 DWG/DXF，`tiny-skia + fontdue` 无头光栅渲染，`krilla` 纯 Rust 导出矢量 PDF（自动中文字体子集化 + `ToUnicode` CMap，中文可直接复制检索）。
+  - 完整支持 PaperSpace 多视口（`VIEWPORT`）裁剪、`.ctb` 打印样式表、虚线/点划线/中心线、`HATCH` 真矢量填充花纹（`ANSI31–38`、`AR-CONC`、`AR-SAND`、`GRAVEL`、`EARTH` 等）与纯色/渐变真彩填充、合并单元格 `ACAD_TABLE`（含 `FIELD` 公式字段还原）、`MULTILEADER` 引线箭头、`Wipeout` 白底遮罩、`XClip` 裁剪、镜像 OCS（`Z = -1`）与 `$UCSXDIR` 倒斜图自动旋正。
+  - **中文工程图深度适配**：`\M+5` GBK、`\U+` Unicode、钢筋符号 `%%130–134`、`%%u`/`\L` 下划线、MTEXT 内联 `\C` 颜色覆盖与花括号作用域解析、竖排单字中文拼接。
+- **结构化提取、工程审图与版本红线对比**：
+  - `inspect` / `search`：一键导出文本、尺寸标注、`ACAD_TABLE` 原生表格与线框表、图层、布局与外参 JSON，直接喂给大模型/AI Agent。
+  - `frames`：多图框自动识别并批量拆分单张图片或多页 PDF。
+  - `audit`：尺寸篡改审计、`rstar` R*-tree 引线语义绑定、`i_overlay` 平面断线缝合与净面积交叉核验（彻底突破旧版 8,000 线段上限）。
+  - `stats`：按块与图层统计工程长度/闭合面积并导出 Excel 友好 UTF-8-SIG CSV。
+  - `diff`：三层几何/语义版本对比，自动绘制 CAD 修订云线红线图（JPG / 矢量 PDF）。
+- **AI Agent 开箱即用**：内置 **MCP Server**（`stdio` / `streamable-http`）与进程隔离 **FastAPI** 微服务（`cadpeek-mcp` / `cadpeek-serve`）。
+
+---
+
+## 🚀 全渠道安装方式
+
+### 1. 独立单文件二进制（强烈推荐 · 零 Python / 零 Node 依赖）
+
+**Linux / macOS 一键安装：**
+```bash
+curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+```
+
+**国内镜像加速一键安装：**
+```bash
+GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+```
+
+**Windows（PowerShell）：**
+```powershell
+irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
+```
+
+**手动下载预编译包**：前往 [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) 下载对应平台压缩包（`linux-x86_64`、`linux-aarch64`、`darwin-arm64`、`darwin-x86_64`、`windows-x86_64`）。
+
+### 2. Node.js（`npm` / `npx`）
+
+```bash
+# 直接通过 GitHub 体验（立即可用）
+npx github:daugf2527/maiyulao-cad doctor
+
+# 发布到 npm 后全局安装（国内可加 GH_PROXY=https://gh-proxy.com 加速下载二进制）
+npm install -g maiyulao-cad
+maiyulao-cad inspect drawing.dwg --json
+```
+
+### 3. Python（`pip` · 含 Python SDK / MCP / FastAPI）
+
+```bash
+# 直接从 GitHub 安装
+pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
+
+# 发布到 PyPI 后直接安装（可选 server 扩展启 MCP / FastAPI）
+pip install maiyulao-cad
+pip install "maiyulao-cad[server]"
+```
+
+### 4. Rust（`cargo`）
+
+```bash
+cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
+```
+
+### 5. 源码编译
+
+```bash
+git clone https://github.com/daugf2527/maiyulao-cad.git
+cd maiyulao-cad/rust/cadpeek_rs
+cargo build --release --no-default-features --features cli --bin maiyulao-cad
+./target/release/maiyulao-cad doctor
+```
+
+---
+
+## 🛠️ 快速上手
+
+### 命令行 CLI
+
+```bash
+# 1. 环境与内置纯 Rust 引擎自检
+maiyulao-cad doctor
+
+# 2. 解析图纸结构/文字/表格/标注，并输出带坐标标尺的预览图
+maiyulao-cad inspect drawing.dwg --preview preview.jpg --grid --json
+
+# 3. 正则检索文字/钢筋符号/表格，并返回精准裁剪坐标
+maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
+
+# 4. 高清出图或局部放大（支持世界坐标、0..1000 归一化坐标、白底/暗黑/黑白主题、.ctb 样式）
+maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
+maiyulao-cad crop drawing.dwg --norm 200,100,600,500 --grid -o detail.jpg
+
+# 5. 导出中文可搜索的纯矢量 PDF（支持 --layout all 全部布局多页导出）
+maiyulao-cad pdf drawing.dwg -o out.pdf --layout all
+
+# 6. 多图框自动拆图（单张 JPG 或多页 PDF）
+maiyulao-cad frames drawing.dwg --export-dir ./sheets --pdf sheets.pdf
+
+# 7. 工程审图（尺寸篡改识别、引线绑定、断线缝合与面积核验）
+maiyulao-cad audit drawing.dwg --json
+
+# 8. 块与图层工程量统计并导出 UTF-8-SIG CSV
+maiyulao-cad stats drawing.dwg --csv-dir ./csv --json
+
+# 9. 两版本对比 + CAD 修订云线红线图（PDF / JPG）
+maiyulao-cad diff v1.dwg v2.dwg --pdf redline.pdf --jpg redline.jpg
+```
+
+### Python SDK 与 AI Agent / MCP
+
+```python
+from cadpeek import (
+    inspect_cad, search_cad, crop_cad, export_pdf,
+    audit_drawing, stats_drawing, diff_drawings,
+)
+
+info = inspect_cad("drawing.dwg")
+print(info["layouts"], len(info["texts"]), len(info["native_tables"]))
+
+export_pdf("drawing.dwg", "output.pdf", layout="all")
+audit = audit_drawing("drawing.dwg")
+```
+
+启动 MCP 服务接入 Claude / Cursor / AI Agent：
+```bash
+cadpeek-mcp --transport stdio
+# 或启动高并发 FastAPI 微服务：
+cadpeek-serve --host 127.0.0.1 --port 8765 --workers 2
+```
+
+### Node.js 调用示例
+
+```js
+const cad = require("maiyulao-cad");
+
+const info = cad.inspect("drawing.dwg");
+console.log(info.probe, info.layouts);
+
+cad.crop("drawing.dwg", "preview.jpg", ["--max-px", "1400"]);
+cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
+```
+
+---
+
+## 📊 实测性能与质量数据
+
+基于 **900+ 张真实工程 DWG/DXF 图纸**（R12–R2018+，最大 41 MB / 48.6 万实体）及 [公开开源 DWG 测试集](./docs/benchmark_public_dwg_suite.md)（Autodesk / LibreCAD / mlightcad）实测：
+
+| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v6.3.1` 纯 Rust）** |
+|---|---:|---:|
+| 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **14 MB** 单文件（仅依赖 `libc/libm`） |
+| 900+ 真实 DWG 全量压力测试 | 20 MB+ 大图易超时卡死 | **901 / 901 全通**（中位 **31 ms / 图**） |
+| 23.6 MB 地形总图（48.6 万实体） | 超时卡死（>4 分钟未出图） | **2.88 秒**（等高线 + 156 标注 + 一览表全出） |
+| 30 张未知图纸随机盲测 | 29 / 30（`222.4 s`） | **30 / 30（`25.6 s`，快 8.7×）** |
+| 自动化回归测试 | — | **206 / 206 pytest 全绿** |
+
+---
+
+## 🔧 维护者：自动发布到 PyPI / npm / crates.io
+
+仓库已内置完整的 [.github/workflows/release.yml](./.github/workflows/release.yml) 跨平台发布流水线，推送 `v*` 标签即可自动编译 **Linux (x86_64/aarch64) / macOS (arm64/x64) / Windows (x64)** 五端单文件二进制与 Python Wheels 并同步发版：
+
+1. **GitHub Releases**：自动执行，无需额外配置。
+2. **PyPI (`pip`)**：在 PyPI 后台为 `daugf2527/maiyulao-cad` 绑定 Trusted Publisher（Workflow 填 `release.yml`，Environment 填 `pypi`），或在仓库 Secrets 配置 `PYPI_API_TOKEN`。
+3. **npm (`node`)**：在仓库 Secrets 添加 `NPM_TOKEN` 后推 tag 自动 `npm publish --access public`。
+4. **crates.io (`cargo`)**：在仓库 Secrets 添加 `CARGO_REGISTRY_TOKEN` 后推 tag 自动 `cargo publish`。
+
+---
+
+## 📄 开源协议
+
+基于 [MIT License](./LICENSE) 开源。

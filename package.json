@@ -1,0 +1,48 @@
+{
+  "name": "maiyulao-cad",
+  "version": "6.3.1",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero-dependency pure-Rust DWG/DXF viewer, renderer, vector PDF exporter & engineering audit CLI",
+  "keywords": [
+    "cad",
+    "dwg",
+    "dxf",
+    "pdf",
+    "engineering",
+    "viewer",
+    "cli",
+    "rust",
+    "ai-agent",
+    "mcp",
+    "maiyulao",
+    "卖鱼佬看图王"
+  ],
+  "homepage": "https://github.com/daugf2527/maiyulao-cad#readme",
+  "bugs": {
+    "url": "https://github.com/daugf2527/maiyulao-cad/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/daugf2527/maiyulao-cad.git"
+  },
+  "license": "MIT",
+  "author": "Maiyulao CAD Contributors",
+  "main": "npm/index.js",
+  "bin": {
+    "maiyulao-cad": "npm/bin/maiyulao-cad.js",
+    "cadpeek": "npm/bin/maiyulao-cad.js"
+  },
+  "files": [
+    "npm/bin/",
+    "npm/scripts/",
+    "npm/index.js",
+    "README.md",
+    "README_ZH.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "node npm/scripts/postinstall.js"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}

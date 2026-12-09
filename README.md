@@ -1,0 +1,189 @@
+<div align="center">
+
+# 🐟 Maiyulao CAD (卖鱼佬看图王)
+
+**Zero-dependency Pure-Rust CAD (`.dwg` / `.dxf`) Viewer, Renderer, Vector PDF Exporter, Engineering Audit & AI-Agent Toolkit**
+
+[![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Rust](https://img.shields.io/badge/Core-Pure%20Rust%2014MB-orange)](./rust/cadpeek_rs)
+
+**English** | [简体中文](./README_ZH.md)
+
+</div>
+
+---
+
+**Maiyulao CAD (卖鱼佬看图王, `maiyulao-cad`)** reads binary AutoCAD `.dwg` (R12–R2018+ / AC1009–AC1032) and `.dxf` files **directly in pure Rust** — with **no AutoCAD, no ODA File Converter, no Xvfb, and no 500 MB Python/Qt/C++ runtime required**.
+
+Whether you are building an **AI Agent / MCP tool** that needs to inspect engineering drawings, batch-converting thousands of DWGs into searchable vector PDFs on headless Linux servers, or auditing dimensions and drawing revisions in CI, `maiyulao-cad` ships as a **14 MB single native binary** plus **Python (`pip`)**, **Node.js (`npm` / `npx`)**, **Rust (`cargo`)**, and **Docker** packages.
+
+![Maiyulao CAD Public DWG Showcase](./docs/showcase_public.jpg)
+
+---
+
+## ✨ Key Capabilities
+
+- **14 MB Standalone Native Binary (`libc` + `libm` only)**: Replaces the ~487 MB legacy stack (`ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF` + `Shapely` + `NumPy`), running **5×–25× faster** with zero crash/timeout hangs on 20 MB+ topographic site plans.
+- **High-Fidelity Headless 2D Raster & Vector PDF Rendering**:
+  - Native binary DWG/DXF decoding via `acadrust`, rasterization via `tiny-skia` + `fontdue`, and searchable vector PDF with automatic CJK font subsetting (`ToUnicode` CMap) via `krilla`.
+  - Native PaperSpace multi-`VIEWPORT` clipping, `.ctb` plot-style color/lineweight overrides, dashed/dotted/center/phantom linetypes, true vector `HATCH` patterns (`ANSI31–38`, `AR-CONC`, `AR-SAND`, `GRAVEL`, `EARTH`, etc.) + solid/gradient true colors, merged `ACAD_TABLE` cells with `FIELD` formula recovery, `MULTILEADER` arrows, `Wipeout`, `XClip`, mirrored OCS (`Z = -1`), and `$UCSXDIR` auto-straightening.
+  - Deep CJK / Chinese engineering support: `\M+5` GBK, `\U+` Unicode, rebar symbols `%%130–134`, `%%u`/`\L` underlines, inline MTEXT `\C` color overrides, and vertical single-character label stitching.
+- **Structured Extraction, Engineering Audit & Revision Diff**:
+  - `inspect` / `search`: Extract texts, dimensions, `ACAD_TABLE` (incl. `FIELD` formulas), wireframe grid tables, layers, layouts, and XREFs as clean JSON for LLMs.
+  - `frames`: Automatic multi-frame sheet detection and batch JPEG / multi-page PDF splitting.
+  - `audit`: Dimension override/tampering detection, `rstar` R*-tree leader-to-geometry binding, and `i_overlay` planar polygon stitching with area verification (no 8,000-segment limit).
+  - `stats`: Per-block and per-layer length & closed-area takeoff with UTF-8-SIG CSV export.
+  - `diff`: Three-tier geometric & semantic revision comparison with wavy CAD revision-cloud redline JPEG / vector PDF (`DIFF_REVCLOUD`).
+- **AI Agent Ready**: Native **MCP Server** (`stdio` / `streamable-http`) and process-isolated **FastAPI** microservice (`cadpeek-mcp` / `cadpeek-serve`).
+
+---
+
+## 🚀 Installation
+
+### 1. Standalone Binary (Recommended — Zero Python / Zero Node)
+
+**Linux & macOS:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+```
+
+**China mirror (fast download):**
+```bash
+GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
+```
+
+**Prebuilt archives:** Download directly from [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`, `windows-x86_64`).
+
+### 2. Node.js (`npm` / `npx`)
+
+```bash
+# Run immediately via GitHub (works right now)
+npx github:daugf2527/maiyulao-cad doctor
+
+# Or install globally once published on npm
+npm install -g maiyulao-cad
+maiyulao-cad inspect drawing.dwg --json
+```
+
+### 3. Python (`pip` — CLI + Python SDK + MCP + FastAPI)
+
+```bash
+# Install directly from GitHub
+pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
+
+# Or install from PyPI once published (with optional MCP / FastAPI server extras)
+pip install maiyulao-cad
+pip install "maiyulao-cad[server]"
+```
+
+### 4. Rust (`cargo`)
+
+```bash
+cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
+```
+
+### 5. Build from Source
+
+```bash
+git clone https://github.com/daugf2527/maiyulao-cad.git
+cd maiyulao-cad/rust/cadpeek_rs
+cargo build --release --no-default-features --features cli --bin maiyulao-cad
+./target/release/maiyulao-cad doctor
+```
+
+---
+
+## 🛠️ Quick Start
+
+### Command-Line Interface
+
+```bash
+# 1. Self-check engine & system CJK fonts
+maiyulao-cad doctor
+
+# 2. Inspect structure, texts, tables, dimensions & render preview JPG with coordinate grid
+maiyulao-cad inspect drawing.dwg --preview preview.jpg --grid --json
+
+# 3. Search keywords / regex and get exact crop bounding boxes
+maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
+
+# 4. High-res crop (world bbox or 0..1000 normalized region, light/dark/bw themes, .ctb support)
+maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
+maiyulao-cad crop drawing.dwg --norm 200,100,600,500 --grid -o detail.jpg
+
+# 5. Export searchable vector PDF (single layout or all layouts multi-page)
+maiyulao-cad pdf drawing.dwg -o out.pdf --layout all
+
+# 6. Auto-detect multi-frame sheets and split into individual images / PDF pages
+maiyulao-cad frames drawing.dwg --export-dir ./sheets --pdf sheets.pdf
+
+# 7. Engineering audit (dimension overrides, leader bindings, stitched closed areas)
+maiyulao-cad audit drawing.dwg --json
+
+# 8. Quantity takeoff (block & layer lengths/areas) to UTF-8-SIG CSV
+maiyulao-cad stats drawing.dwg --csv-dir ./csv --json
+
+# 9. Revision diff with CAD revision-cloud redline PDF & JPEG
+maiyulao-cad diff v1.dwg v2.dwg --pdf redline.pdf --jpg redline.jpg
+```
+
+### Python SDK & AI Agent / MCP
+
+```python
+from cadpeek import (
+    inspect_cad, search_cad, crop_cad, export_pdf,
+    audit_drawing, stats_drawing, diff_drawings,
+)
+
+info = inspect_cad("drawing.dwg")
+print(info["layouts"], len(info["texts"]), len(info["native_tables"]))
+
+export_pdf("drawing.dwg", "output.pdf", layout="all")
+audit = audit_drawing("drawing.dwg")
+```
+
+Start the MCP server for Claude / Cursor / AI agents:
+```bash
+cadpeek-mcp --transport stdio
+# Or HTTP microservice:
+cadpeek-serve --host 127.0.0.1 --port 8765 --workers 2
+```
+
+### Node.js SDK
+
+```js
+const cad = require("maiyulao-cad");
+
+const info = cad.inspect("drawing.dwg");
+console.log(info.probe, info.layouts);
+
+cad.crop("drawing.dwg", "preview.jpg", ["--max-px", "1400"]);
+cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
+```
+
+---
+
+## 📊 Real-World Benchmarks
+
+Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 41 MB / 486,000+ entities) and the [public open-source DWG benchmark suite](./docs/benchmark_public_dwg_suite.md) (Autodesk / LibreCAD / mlightcad):
+
+| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v6.3.1` Pure Rust)** |
+|---|---:|---:|
+| Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **14 MB** single binary (`libc/libm` only) |
+| 900-DWG Batch Success | Slow / hangs on 20 MB+ files | **901 / 901 passed** (median **31 ms / drawing**) |
+| 23.6 MB Site Plan (486k entities) | Timeout (>4 min hung) | **2.88 s** (full contours + 156 labels + tables) |
+| 30-File Unseen Blind Comparison | 29 / 30 passed (`222.4 s`) | **30 / 30 passed (`25.6 s`, 8.7× faster)** |
+| Automated Test Suite | — | **206 / 206 pytest passed** |
+
+---
+
+## 📄 License
+
+Released under the [MIT License](./LICENSE).

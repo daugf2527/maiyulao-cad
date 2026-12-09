@@ -1,0 +1,3513 @@
+//! cadpeek._rust_core — Native Rust DWG/DXF parsing, extraction, geometry & stats engine.
+//!
+//! Uses `acadrust` for native binary DWG (AC1009..AC1032) and ASCII/binary DXF parsing,
+//! and `mimalloc` as the global allocator so RSS returns cleanly after mega (>40MB) drawings.
+
+pub mod ctb;
+pub(crate) mod hatch_table;
+pub mod pdf_export;
+pub mod render;
+pub mod topology;
+
+use acadrust::entities::Entity;
+use acadrust::objects::ObjectType;
+use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+#[cfg(feature = "python")]
+use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
+#[cfg(feature = "python")]
+use pyo3::prelude::*;
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+use std::fs::{self, File};
+use std::io::Read;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+pub fn maybe_trim_heap(entities: usize) {
+    #[cfg(target_os = "linux")]
+    if entities > 50_000 {
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = entities;
+}
+
+// ---------------------------------------------------------------------------
+// Text decoding (CAD %%c/%%d/%%p, \U+XXXX, MTEXT formatting strip)
+// ---------------------------------------------------------------------------
+pub(crate) fn cad_text_has_underline(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    raw.contains("%%u")
+        || raw.contains("%%U")
+        || raw.contains("\\L")
+}
+
+fn format_cad_num(v: f64) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{:.4}", v);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+pub(crate) fn resolve_field_object_text(doc: &CadDocument, h: Handle, depth: usize) -> String {
+    if depth > 4 || h.is_null() {
+        return String::new();
+    }
+    match doc.objects.get(&h) {
+        Some(ObjectType::Field(f)) => {
+            let s = strip_mtext_formatting(&f.value_string);
+            if !s.is_empty() {
+                return s;
+            }
+            let d = strip_mtext_formatting(f.value.display());
+            if !d.is_empty() {
+                return d;
+            }
+            if matches!(
+                f.value.value_type,
+                acadrust::entities::CellValueType::Long | acadrust::entities::CellValueType::Double
+            ) && f.value.numeric_value.is_finite()
+            {
+                return format_cad_num(f.value.numeric_value);
+            }
+            let mut parts = Vec::new();
+            for &ch in &f.child_fields {
+                let cs = resolve_field_object_text(doc, ch, depth + 1);
+                if !cs.is_empty() {
+                    parts.push(cs);
+                }
+            }
+            parts.join("")
+        }
+        Some(ObjectType::FieldList(fl)) => {
+            let mut parts = Vec::new();
+            for &ch in &fl.fields {
+                let cs = resolve_field_object_text(doc, ch, depth + 1);
+                if !cs.is_empty() {
+                    parts.push(cs);
+                }
+            }
+            parts.join(" ")
+        }
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn resolve_table_cell_text(
+    doc: &CadDocument,
+    cell: &acadrust::entities::TableCell,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for content in &cell.contents {
+        let mut piece = strip_mtext_formatting(content.value.display());
+        if piece.is_empty() {
+            if let Some(fh) = content.field_handle {
+                piece = resolve_field_object_text(doc, fh, 0);
+            }
+        }
+        if piece.is_empty()
+            && matches!(
+                content.value.value_type,
+                acadrust::entities::CellValueType::Long | acadrust::entities::CellValueType::Double
+            )
+            && content.value.numeric_value.is_finite()
+        {
+            piece = format_cad_num(content.value.numeric_value);
+        }
+        if !piece.is_empty() {
+            parts.push(piece);
+        }
+    }
+    if parts.is_empty() {
+        if let Some(vh) = cell.value_handle {
+            let s = resolve_field_object_text(doc, vh, 0);
+            if !s.is_empty() {
+                parts.push(s);
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+pub fn decode_cad_text_rs(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut s = raw
+        .replace("%%130", "Φ(Ⅰ)")
+        .replace("%%131", "Φ(Ⅱ)")
+        .replace("%%132", "Φ(Ⅲ)")
+        .replace("%%133", "Φ(Ⅳ)")
+        .replace("%%134", "Φ(R)")
+        .replace("%%c", "Ø")
+        .replace("%%C", "Ø")
+        .replace("%%d", "°")
+        .replace("%%D", "°")
+        .replace("%%p", "±")
+        .replace("%%P", "±")
+        .replace("%%%", "%")
+        .replace("%%u", "")
+        .replace("%%U", "")
+        .replace("%%o", "")
+        .replace("%%O", "");
+
+    // Decode \M+5XXXX (AutoCAD GBK / CP936 hex escapes) via encoding_rs::GB18030
+    if s.contains("\\M+5") || s.contains("\\m+5") {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < chars.len() {
+            if i + 7 < chars.len()
+                && chars[i] == '\\'
+                && (chars[i + 1] == 'M' || chars[i + 1] == 'm')
+                && chars[i + 2] == '+'
+                && chars[i + 3] == '5'
+            {
+                let hex: String = chars[i + 4..i + 8].iter().collect();
+                if let Ok(val) = u16::from_str_radix(&hex, 16) {
+                    let bytes = [(val >> 8) as u8, (val & 0xFF) as u8];
+                    let (decoded, _) = encoding_rs::GB18030.decode_without_bom_handling(&bytes);
+                    out.push_str(&decoded);
+                    i += 8;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        s = out;
+    }
+
+    // Decode \U+XXXX Unicode escapes
+    if s.contains("\\U+") || s.contains("\\u+") {
+        let chars: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < chars.len() {
+            if i + 6 < chars.len()
+                && chars[i] == '\\'
+                && (chars[i + 1] == 'U' || chars[i + 1] == 'u')
+                && chars[i + 2] == '+'
+            {
+                let hex: String = chars[i + 3..i + 7].iter().collect();
+                if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(cp) {
+                        out.push(ch);
+                        i += 7;
+                        continue;
+                    }
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        s = out;
+    }
+    s
+}
+
+pub fn strip_mtext_formatting(raw: &str) -> String {
+    let decoded = decode_cad_text_rs(raw);
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut out = String::with_capacity(decoded.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '{' || c == '}' {
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            let n = chars[i + 1];
+            match n {
+                'P' | 'p' => {
+                    if n == 'p' {
+                        // Paragraph property \px...;
+                        i += 2;
+                        while i < chars.len() && chars[i] != ';' {
+                            i += 1;
+                        }
+                        if i < chars.len() {
+                            i += 1;
+                        }
+                    } else {
+                        out.push(' ');
+                        i += 2;
+                    }
+                    continue;
+                }
+                '~' => {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                '\\' | '{' | '}' => {
+                    out.push(n);
+                    i += 2;
+                    continue;
+                }
+                'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {
+                    i += 2;
+                    continue;
+                }
+                'S' => {
+                    // Stacked fraction \Snum/den; or superscript \S3^; or subscript \S^2;
+                    i += 2;
+                    let start = i;
+                    while i < chars.len() && chars[i] != ';' {
+                        i += 1;
+                    }
+                    let frac: String = chars[start..i].iter().collect();
+                    let cleaned = if let Some((num, den)) = frac.split_once('^') {
+                        if den.trim().is_empty() {
+                            num.trim().to_string()
+                        } else if num.trim().is_empty() {
+                            den.trim().to_string()
+                        } else {
+                            format!("{}/{}", num.trim(), den.trim())
+                        }
+                    } else if let Some((num, den)) = frac.split_once('#') {
+                        if den.trim().is_empty() {
+                            num.trim().to_string()
+                        } else {
+                            format!("{}/{}", num.trim(), den.trim())
+                        }
+                    } else {
+                        frac.trim().to_string()
+                    };
+                    out.push_str(&cleaned);
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                'f' | 'F' | 'H' | 'C' | 'c' | 'W' | 'T' | 'Q' | 'A' | 'N' => {
+                    i += 2;
+                    while i < chars.len() && chars[i] != ';' {
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    // Collapse runs of whitespace
+    let mut collapsed = String::with_capacity(out.len());
+    let mut prev_ws = true;
+    for ch in out.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Document loading (native DWG or DXF) with panic guard & Tianzheng probe
+// ---------------------------------------------------------------------------
+#[derive(Serialize, Clone)]
+pub struct ProbeInfo {
+    pub version_code: Option<String>,
+    pub tianzheng_suspected: bool,
+    pub tianzheng_markers: Vec<String>,
+    pub file_size_bytes: u64,
+    pub skipped_records: usize,
+    pub recovered_errors: usize,
+    pub unknown_entities: usize,
+    pub extended_entities: usize,
+    pub diag_count: usize,
+}
+
+fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64) {
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut buf = vec![0u8; size.min(262_144) as usize];
+    if let Ok(mut f) = File::open(path) {
+        let _ = f.read_exact(&mut buf);
+    }
+    let version_code = if buf.len() >= 6 && &buf[0..4] == b"AC10" {
+        Some(String::from_utf8_lossy(&buf[0..6]).into_owned())
+    } else {
+        None
+    };
+    let mut markers = Vec::new();
+    for needle in [b"TCH_".as_slice(), b"TArch", b"TDbSym", b"TIANZHENG"] {
+        if buf.windows(needle.len()).any(|w| w == needle) {
+            markers.push(String::from_utf8_lossy(needle).into_owned());
+        }
+    }
+    let tz = !markers.is_empty();
+    (version_code, tz, markers, size)
+}
+
+pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
+    if !path.exists() {
+        return Err(format!("FileNotFound: {}", path.display()));
+    }
+    let (ver, tz, markers, size) = scan_file_header(path);
+    if size == 0 {
+        return Err(format!("EmptyFile: {}", path.display()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), String> {
+        if ext == "dwg" {
+            let mut r = DwgReader::from_file(path).map_err(|e| format!("{e}"))?;
+            let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
+            Ok((
+                out.document,
+                out.stats.skipped_source_records,
+                out.stats.recovered_errors,
+                out.stats.diagnostics.len(),
+            ))
+        } else if ext == "dxf" {
+            let r = DxfReader::from_file(path).map_err(|e| format!("{e}"))?;
+            let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
+            Ok((
+                out.document,
+                out.stats.skipped_source_records,
+                out.stats.recovered_errors,
+                out.stats.diagnostics.len(),
+            ))
+        } else {
+            Err(format!("Unsupported extension: .{ext}"))
+        }
+    }));
+
+    match res {
+        Err(_) => Err("acadrust panicked while reading CAD file".to_string()),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok((doc, skipped, recovered, diag_count))) => {
+            let mut unknown_entities = 0usize;
+            let mut extended_entities = 0usize;
+            for e in doc.entities() {
+                match e {
+                    EntityType::Unknown(_) => unknown_entities += 1,
+                    EntityType::Extended(_) => extended_entities += 1,
+                    _ => {}
+                }
+            }
+            let probe = ProbeInfo {
+                version_code: ver,
+                tianzheng_suspected: tz,
+                tianzheng_markers: markers,
+                file_size_bytes: size,
+                skipped_records: skipped,
+                recovered_errors: recovered,
+                unknown_entities,
+                extended_entities,
+                diag_count,
+            };
+            Ok((doc, probe))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer states, layout resolution, UCS rotation & OCS helpers
+// ---------------------------------------------------------------------------
+#[derive(Clone)]
+pub struct LayerState {
+    pub visible: bool,
+    pub aci: u16,
+    pub linetype: String,
+    pub lineweight_mm: Option<f64>,
+}
+
+pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
+    let mut map = HashMap::with_capacity(doc.layers.len() + 2);
+    for ly in doc.layers.iter() {
+        let aci = ly.color.index().unwrap_or(7);
+        let vis = ly.is_visible() && !ly.is_frozen() && !ly.is_off();
+        let lt = if ly.line_type.is_empty() {
+            "Continuous".to_string()
+        } else {
+            ly.line_type.clone()
+        };
+        let lw = ly.line_weight.millimeters().filter(|&v| v > 0.0);
+        map.insert(
+            ly.name.clone(),
+            LayerState {
+                visible: vis,
+                aci,
+                linetype: lt,
+                lineweight_mm: lw,
+            },
+        );
+    }
+    map.entry("0".to_string()).or_insert(LayerState {
+        visible: true,
+        aci: 7,
+        linetype: "Continuous".to_string(),
+        lineweight_mm: None,
+    });
+    map
+}
+
+pub fn entity_is_visible(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> bool {
+    let c = e.common();
+    if c.invisible {
+        return false;
+    }
+    layer_states.get(&c.layer).map(|ls| ls.visible).unwrap_or(true)
+}
+
+pub fn entity_aci_rs(e: &EntityType, layer_states: &HashMap<String, LayerState>) -> u16 {
+    let c = e.common();
+    match c.color {
+        Color::ByLayer => layer_states.get(&c.layer).map(|ls| ls.aci).unwrap_or(7),
+        Color::ByBlock => 7,
+        _ => c.color.index().unwrap_or(7),
+    }
+}
+
+pub fn rot_xy(x: f64, y: f64, cos_a: f64, sin_a: f64) -> (f64, f64) {
+    (x * cos_a - y * sin_a, x * sin_a + y * cos_a)
+}
+
+pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
+    if normal_z < -0.999 {
+        (-x, y)
+    } else {
+        (x, y)
+    }
+}
+
+pub fn dxftype_name(e: &EntityType) -> &'static str {
+    match e {
+        EntityType::Point(_) => "POINT",
+        EntityType::Line(_) => "LINE",
+        EntityType::Circle(_) => "CIRCLE",
+        EntityType::Arc(_) => "ARC",
+        EntityType::Ellipse(_) => "ELLIPSE",
+        EntityType::Polyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline3D(_) => "POLYLINE",
+        EntityType::LwPolyline(_) => "LWPOLYLINE",
+        EntityType::Text(_) => "TEXT",
+        EntityType::MText(_) => "MTEXT",
+        EntityType::Spline(_) => "SPLINE",
+        EntityType::Helix(_) => "HELIX",
+        EntityType::Dimension(_) => "DIMENSION",
+        EntityType::Hatch(_) => "HATCH",
+        EntityType::Solid(_) => "SOLID",
+        EntityType::Face3D(_) => "3DFACE",
+        EntityType::Insert(_) => "INSERT",
+        EntityType::Ray(_) => "RAY",
+        EntityType::XLine(_) => "XLINE",
+        EntityType::Viewport(_) => "VIEWPORT",
+        EntityType::AttributeDefinition(_) => "ATTDEF",
+        EntityType::AttributeEntity(_) => "ATTRIB",
+        EntityType::Leader(_) => "LEADER",
+        EntityType::MultiLeader(_) => "MULTILEADER",
+        EntityType::MLine(_) => "MLINE",
+        EntityType::Mesh(_) => "MESH",
+        EntityType::RasterImage(_) => "IMAGE",
+        EntityType::Solid3D(_) => "3DSOLID",
+        EntityType::Region(_) => "REGION",
+        EntityType::Body(_) => "BODY",
+        EntityType::Surface(_) => "SURFACE",
+        EntityType::Table(_) => "ACAD_TABLE",
+        EntityType::Tolerance(_) => "TOLERANCE",
+        EntityType::PolyfaceMesh(_) => "POLYFACE",
+        EntityType::Wipeout(_) => "WIPEOUT",
+        EntityType::Shape(_) => "SHAPE",
+        EntityType::Underlay(_) => "UNDERLAY",
+        EntityType::Ole2Frame(_) => "OLE2FRAME",
+        EntityType::PolygonMesh(_) => "POLYGONMESH",
+        EntityType::Extended(_) => "ACAD_PROXY_ENTITY",
+        EntityType::Unknown(_) => "UNKNOWN",
+        _ => "OTHER",
+    }
+}
+
+pub fn collect_layouts(doc: &CadDocument) -> Vec<(String, Handle)> {
+    let mut layouts: Vec<(i16, String, Handle)> = Vec::new();
+    for obj in doc.objects.values() {
+        if let ObjectType::Layout(ly) = obj {
+            layouts.push((ly.tab_order, ly.name.clone(), ly.block_record));
+        }
+    }
+    layouts.sort_by_key(|(ord, _, _)| *ord);
+    if layouts.is_empty() {
+        if let Some(br) = doc.block_records.get("*Model_Space") {
+            layouts.push((0, "Model".to_string(), br.handle));
+        }
+    }
+    layouts.into_iter().map(|(_, n, h)| (n, h)).collect()
+}
+
+pub fn layout_entities<'a>(doc: &'a CadDocument, block_handle: Handle) -> Vec<&'a EntityType> {
+    if let Some(br) = doc.block_records.iter().find(|b| b.handle == block_handle) {
+        if !br.entity_handles.is_empty() {
+            return br
+                .entity_handles
+                .iter()
+                .filter_map(|h| doc.get_entity(*h))
+                .collect();
+        }
+    }
+    // Fallback by owner_handle scan
+    doc.entities()
+        .filter(|e| e.common().owner_handle == block_handle)
+        .collect()
+}
+
+pub fn resolve_active_layout<'a>(
+    doc: &'a CadDocument,
+    layout_arg: &str,
+    layer_states: &HashMap<String, LayerState>,
+) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>), String> {
+    let all_layouts = collect_layouts(doc);
+    let mut summaries = Vec::with_capacity(all_layouts.len());
+    let mut cached_ents: Vec<(String, Handle, Vec<&'a EntityType>, usize, usize)> = Vec::new();
+
+    for (raw_name, br_h) in all_layouts {
+        let ents = layout_entities(doc, br_h);
+        let mut vis = 0usize;
+        let mut ann = 0usize;
+        for e in &ents {
+            if entity_is_visible(e, layer_states) {
+                vis += 1;
+                if matches!(
+                    e,
+                    EntityType::Text(_)
+                        | EntityType::MText(_)
+                        | EntityType::Dimension(_)
+                        | EntityType::Table(_)
+                        | EntityType::Insert(_)
+                        | EntityType::MultiLeader(_)
+                ) {
+                    ann += 1;
+                }
+            }
+        }
+        summaries.push(LayoutSummary {
+            name: decode_cad_text_rs(&raw_name),
+            raw_name: raw_name.clone(),
+            entities: vis,
+            annotations: ann,
+        });
+        cached_ents.push((raw_name, br_h, ents, vis, ann));
+    }
+
+    if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
+        for (raw_name, br_h, ents, _, _) in cached_ents {
+            if raw_name == layout_arg || decode_cad_text_rs(&raw_name) == layout_arg {
+                return Ok((raw_name, br_h, ents, summaries));
+            }
+        }
+        let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
+        return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
+    }
+
+    // Auto selection matching Python resolve_layout
+    let model_idx = cached_ents
+        .iter()
+        .position(|(n, _, _, _, _)| n.eq_ignore_ascii_case("Model"));
+    if let Some(mi) = model_idx {
+        if cached_ents[mi].4 == 0 {
+            if let Some((best_i, _)) = cached_ents
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != mi)
+                .max_by_key(|(_, (_, _, ents, _, _))| ents.len())
+            {
+                if cached_ents[best_i].2.len() > 10 {
+                    let (n, h, ents, _, _) = cached_ents.swap_remove(best_i);
+                    return Ok((n, h, ents, summaries));
+                }
+            }
+        }
+        let (n, h, ents, _, _) = cached_ents.swap_remove(mi);
+        return Ok((n, h, ents, summaries));
+    }
+
+    if let Some((n, h, ents, _, _)) = cached_ents.into_iter().next() {
+        return Ok((n, h, ents, summaries));
+    }
+    Err("No layouts found in CAD document".to_string())
+}
+
+pub fn detect_ucs_deg(
+    doc: &CadDocument,
+    layout_name: &str,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+) -> f64 {
+    if !layout_name.eq_ignore_ascii_case("Model") {
+        return 0.0;
+    }
+    let ux = doc.header.model_space_ucs_x_axis;
+    let ang = ux.y.atan2(ux.x).to_degrees().rem_euclid(360.0);
+    if !(1.0..=359.0).contains(&ang) {
+        return 0.0;
+    }
+    let mut vis_rots = Vec::new();
+    for e in ents {
+        if !entity_is_visible(e, layer_states) {
+            continue;
+        }
+        match e {
+            EntityType::Text(t) => vis_rots.push(t.rotation.to_degrees().rem_euclid(360.0).round()),
+            EntityType::MText(m) => vis_rots.push(m.rotation.to_degrees().rem_euclid(360.0).round()),
+            _ => {}
+        }
+    }
+    if vis_rots.is_empty() {
+        return 0.0;
+    }
+    let near_ucs = vis_rots
+        .iter()
+        .filter(|&&r| (r - ang).abs().min(360.0 - (r - ang).abs()) <= 5.0)
+        .count();
+    let near_zero = vis_rots
+        .iter()
+        .filter(|&&r| r.min(360.0 - r) <= 5.0)
+        .count();
+    let thresh = ((vis_rots.len() as f64) * 0.45) as usize;
+    if near_ucs >= thresh.max(3) && near_ucs > near_zero {
+        (ang * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block local bboxes & exact 2D entity bbox
+// ---------------------------------------------------------------------------
+fn is_finite_box(b: (f64, f64, f64, f64)) -> bool {
+    b.0.is_finite()
+        && b.1.is_finite()
+        && b.2.is_finite()
+        && b.3.is_finite()
+        && b.0 <= b.2
+        && b.1 <= b.3
+        && b.0.abs() < 1e12
+        && b.1.abs() < 1e12
+        && b.2.abs() < 1e12
+        && b.3.abs() < 1e12
+}
+
+fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
+    match e {
+        EntityType::Ray(_) | EntityType::XLine(_) | EntityType::Viewport(_) => return None,
+        EntityType::Text(t) => {
+            if decode_cad_text_rs(&t.value).trim().is_empty() {
+                return None;
+            }
+            let (x, y) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+            let b = (x, y, x, y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::MText(m) => {
+            if strip_mtext_formatting(&m.value).trim().is_empty() {
+                return None;
+            }
+            let b = (m.insertion_point.x, m.insertion_point.y, m.insertion_point.x, m.insertion_point.y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Circle(c) => {
+            let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+            let r = c.radius.abs();
+            let b = (cx - r, cy - r, cx + r, cy + r);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Arc(a) => {
+            let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+            let r = a.radius.abs();
+            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(std::f64::consts::TAU);
+            if sweep < 1e-9 {
+                sweep = std::f64::consts::TAU;
+            }
+            let mirror = a.normal.z < -0.999;
+            let pt_at = |ang: f64| -> (f64, f64) {
+                let dx = r * ang.cos();
+                let dy = r * ang.sin();
+                (cx + if mirror { -dx } else { dx }, cy + dy)
+            };
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            let mut acc = |(x, y): (f64, f64)| {
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
+            };
+            acc(pt_at(a.start_angle));
+            acc(pt_at(a.start_angle + sweep));
+            let sa = a.start_angle.rem_euclid(std::f64::consts::TAU);
+            for k in 0..4 {
+                let card = (k as f64) * std::f64::consts::FRAC_PI_2;
+                let diff = (card - sa).rem_euclid(std::f64::consts::TAU);
+                if diff <= sweep + 1e-9 {
+                    acc(pt_at(card));
+                }
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Insert(ins) => {
+            let (x, y) = ocs_xy(ins.normal.z, ins.insert_point.x, ins.insert_point.y);
+            let b = (x, y, x, y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Wipeout(w) => {
+            let verts = w.world_boundary_vertices();
+            if verts.len() >= 3 {
+                let mut xmin = f64::INFINITY;
+                let mut ymin = f64::INFINITY;
+                let mut xmax = f64::NEG_INFINITY;
+                let mut ymax = f64::NEG_INFINITY;
+                for v in &verts {
+                    xmin = xmin.min(v.x);
+                    ymin = ymin.min(v.y);
+                    xmax = xmax.max(v.x);
+                    ymax = ymax.max(v.y);
+                }
+                let b = (xmin, ymin, xmax, ymax);
+                return if is_finite_box(b) { Some(b) } else { None };
+            }
+            return None;
+        }
+        EntityType::Tolerance(tol) => {
+            let b = (
+                tol.insertion_point.x,
+                tol.insertion_point.y,
+                tol.insertion_point.x,
+                tol.insertion_point.y,
+            );
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::AttributeEntity(att) => {
+            if decode_cad_text_rs(&att.value).trim().is_empty() {
+                return None;
+            }
+            let (x, y) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+            let b = (x, y, x, y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::LwPolyline(lp) => {
+            if lp.vertices.is_empty() {
+                return None;
+            }
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for v in &lp.vertices {
+                let (x, y) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        _ => {}
+    }
+    let bb = e.bounding_box();
+    let b = (bb.min.x, bb.min.y, bb.max.x, bb.max.y);
+    if is_finite_box(b) {
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn compute_block_bboxes(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+) -> HashMap<String, (f64, f64, f64, f64)> {
+    let mut out = HashMap::new();
+    for br in doc.block_records.iter() {
+        if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
+            continue;
+        }
+        let mut xmin = f64::INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        let mut count = 0usize;
+        for h in &br.entity_handles {
+            if let Some(e) = doc.get_entity(*h) {
+                if !entity_is_visible(e, layer_states) {
+                    continue;
+                }
+                if let Some((x0, y0, x1, y1)) = entity_raw_bbox_2d(e) {
+                    xmin = xmin.min(x0);
+                    ymin = ymin.min(y0);
+                    xmax = xmax.max(x1);
+                    ymax = ymax.max(y1);
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 && is_finite_box((xmin, ymin, xmax, ymax)) {
+            out.insert(br.name.clone(), (xmin, ymin, xmax, ymax));
+        }
+    }
+    out
+}
+
+fn resolve_insert_xclip_wcs(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+) -> Option<(f64, f64, f64, f64)> {
+    let xdic_h = ins.common.xdictionary_handle?;
+    let ObjectType::Dictionary(root_dic) = doc.objects.get(&xdic_h)? else {
+        return None;
+    };
+    let filter_h = root_dic
+        .entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FILTER"))
+        .map(|(_, h)| *h)?;
+    let ObjectType::Dictionary(filter_dic) = doc.objects.get(&filter_h)? else {
+        return None;
+    };
+    let spatial_h = filter_dic
+        .entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("SPATIAL"))
+        .map(|(_, h)| *h)?;
+    let ObjectType::SpatialFilter(sf) = doc.objects.get(&spatial_h)? else {
+        return None;
+    };
+    if !sf.display_enabled || sf.boundary_points.len() < 2 {
+        return None;
+    }
+    // Check for inverted XClip (AutoCAD/ezdxf stores ACAD_XREC_ROUNDTRIP dictionary owned by SpatialFilter)
+    let is_inverted = doc.objects.values().any(|obj| {
+        if let ObjectType::Dictionary(d) = obj {
+            d.owner == sf.handle
+                && d.entries
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP"))
+        } else {
+            false
+        }
+    });
+    if is_inverted {
+        return None;
+    }
+    // Transform clip boundary points from block-reference local coords into WCS
+    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+    let sx = mir * ins.x_scale();
+    let sy = ins.y_scale();
+    let eff_rot = mir * ins.rotation;
+    let cr = eff_rot.cos();
+    let sr = eff_rot.sin();
+    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for pt in &sf.boundary_points {
+        let tx = pt.x * sx;
+        let ty = pt.y * sy;
+        let wx = ix + tx * cr - ty * sr;
+        let wy = iy + tx * sr + ty * cr;
+        xmin = xmin.min(wx);
+        ymin = ymin.min(wy);
+        xmax = xmax.max(wx);
+        ymax = ymax.max(wy);
+    }
+    if is_finite_box((xmin, ymin, xmax, ymax)) {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    }
+}
+
+fn expand_insert_boxes_rec(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    layer_states: &HashMap<String, LayerState>,
+    parent_mat: [f64; 6], // [a, b, c, d, tx, ty]
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    depth: usize,
+    stack: &mut Vec<String>,
+    out: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    if depth > 5 || stack.iter().any(|s| s == &ins.block_name) {
+        return;
+    }
+    let Some(br) = doc.block_records.get(&ins.block_name) else {
+        return;
+    };
+    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+    let sx = mir * ins.x_scale();
+    let sy = ins.y_scale();
+    let eff_rot = mir * ins.rotation;
+    let cr = eff_rot.cos();
+    let sr = eff_rot.sin();
+    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+    let bp = br.base_point;
+    // Local block transform: p' = R(rot) * S(sx, sy) * (p - base_point) + (ix, iy)
+    let la = cr * sx;
+    let lb = -sr * sy;
+    let lc = sr * sx;
+    let ld = cr * sy;
+    let ltx = ix - (la * bp.x + lb * bp.y);
+    let lty = iy - (lc * bp.x + ld * bp.y);
+    // Compose parent_mat * local_mat
+    let [pa, pb, pc, pd, ptx, pty] = parent_mat;
+    let cur = [
+        pa * la + pb * lc,
+        pa * lb + pb * ld,
+        pc * la + pd * lc,
+        pc * lb + pd * ld,
+        pa * ltx + pb * lty + ptx,
+        pc * ltx + pd * lty + pty,
+    ];
+    let xform = |lx: f64, ly: f64| -> (f64, f64) {
+        let wx = cur[0] * lx + cur[1] * ly + cur[4];
+        let wy = cur[2] * lx + cur[3] * ly + cur[5];
+        if do_rot {
+            rot_xy(wx, wy, cos_a, sin_a)
+        } else {
+            (wx, wy)
+        }
+    };
+    stack.push(ins.block_name.clone());
+    for h in &br.entity_handles {
+        let Some(be) = doc.get_entity(*h) else {
+            continue;
+        };
+        if !entity_is_visible(be, layer_states) {
+            continue;
+        }
+        match be {
+            EntityType::Insert(sub) => {
+                expand_insert_boxes_rec(
+                    doc,
+                    sub,
+                    layer_states,
+                    cur,
+                    cos_a,
+                    sin_a,
+                    do_rot,
+                    depth + 1,
+                    stack,
+                    out,
+                );
+            }
+            _ => {
+                if let Some((bx0, by0, bx1, by1)) = entity_raw_bbox_2d(be) {
+                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                    let mut xmin = f64::INFINITY;
+                    let mut ymin = f64::INFINITY;
+                    let mut xmax = f64::NEG_INFINITY;
+                    let mut ymax = f64::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        let (wx, wy) = xform(cx, cy);
+                        xmin = xmin.min(wx);
+                        ymin = ymin.min(wy);
+                        xmax = xmax.max(wx);
+                        ymax = ymax.max(wy);
+                    }
+                    if is_finite_box((xmin, ymin, xmax, ymax)) {
+                        out.push((xmin, ymin, xmax, ymax));
+                    }
+                }
+            }
+        }
+    }
+    stack.pop();
+}
+
+fn expand_insert_boxes_for_smart_bbox(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    layer_states: &HashMap<String, LayerState>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    depth: usize,
+    out: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    let mut stack = Vec::new();
+    expand_insert_boxes_rec(
+        doc,
+        ins,
+        layer_states,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        cos_a,
+        sin_a,
+        do_rot,
+        depth,
+        &mut stack,
+        out,
+    );
+}
+
+fn entity_bbox_rotated(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    let apply_r = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot {
+            rot_xy(x, y, cos_a, sin_a)
+        } else {
+            (x, y)
+        }
+    };
+    let box_of_pts = |pts: &[(f64, f64)]| -> Option<(f64, f64, f64, f64)> {
+        if pts.is_empty() {
+            return None;
+        }
+        let mut xmin = f64::INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for &(x, y) in pts {
+            let (rx, ry) = apply_r(x, y);
+            xmin = xmin.min(rx);
+            ymin = ymin.min(ry);
+            xmax = xmax.max(rx);
+            ymax = ymax.max(ry);
+        }
+        let b = (xmin, ymin, xmax, ymax);
+        if is_finite_box(b) { Some(b) } else { None }
+    };
+
+    match e {
+        EntityType::Insert(ins) => {
+            let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+            let sx = mir * ins.x_scale();
+            let sy = ins.y_scale();
+            let eff_rot = mir * ins.rotation;
+            let cr = eff_rot.cos();
+            let sr = eff_rot.sin();
+            let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+            let cols = ins.column_count.max(1).min(200) as usize;
+            let rows = ins.row_count.max(1).min(200) as usize;
+            let mut wpts: Vec<(f64, f64)> = Vec::with_capacity(if cols > 1 || rows > 1 { 16 } else { 4 });
+            // Only need 4 extreme grid cells (0,0), (cols-1,0), (0,rows-1), (cols-1,rows-1) for exact MINSERT bbox
+            let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
+            let row_idxs: &[usize] = if rows > 1 { &[0, rows - 1] } else { &[0] };
+            if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
+                let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                for &r in row_idxs {
+                    for &c in col_idxs {
+                        let gx = (c as f64) * ins.column_spacing;
+                        let gy = (r as f64) * ins.row_spacing;
+                        let ox = ix + gx * cr - gy * sr;
+                        let oy = iy + gx * sr + gy * cr;
+                        for &(lx, ly) in &corners {
+                            let tx = lx * sx;
+                            let ty = ly * sy;
+                            wpts.push((ox + tx * cr - ty * sr, oy + tx * sr + ty * cr));
+                        }
+                    }
+                }
+            } else {
+                for &r in row_idxs {
+                    for &c in col_idxs {
+                        let gx = (c as f64) * ins.column_spacing;
+                        let gy = (r as f64) * ins.row_spacing;
+                        wpts.push((ix + gx * cr - gy * sr, iy + gx * sr + gy * cr));
+                    }
+                }
+            }
+            let mut wbox = box_of_pts(&wpts)?;
+            if let Some((cx0, cy0, cx1, cy1)) = resolve_insert_xclip_wcs(doc, ins) {
+                let cbox = box_of_pts(&[(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)])?;
+                let ix0 = wbox.0.max(cbox.0);
+                let iy0 = wbox.1.max(cbox.1);
+                let ix1 = wbox.2.min(cbox.2);
+                let iy1 = wbox.3.min(cbox.3);
+                if ix1 >= ix0 && iy1 >= iy0 {
+                    wbox = (ix0, iy0, ix1, iy1);
+                } else {
+                    wbox = cbox;
+                }
+            }
+            return Some(wbox);
+        }
+        EntityType::Line(l) if do_rot => {
+            return box_of_pts(&[(l.start.x, l.start.y), (l.end.x, l.end.y)]);
+        }
+        EntityType::LwPolyline(lp) if do_rot => {
+            let pts: Vec<(f64, f64)> = lp
+                .vertices
+                .iter()
+                .map(|v| ocs_xy(lp.normal.z, v.location.x, v.location.y))
+                .collect();
+            return box_of_pts(&pts);
+        }
+        EntityType::Polyline2D(p) if do_rot => {
+            let pts: Vec<(f64, f64)> = p
+                .vertices
+                .iter()
+                .map(|v| ocs_xy(p.normal.z, v.location.x, v.location.y))
+                .collect();
+            return box_of_pts(&pts);
+        }
+        EntityType::Polyline3D(p) if do_rot => {
+            let pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
+            return box_of_pts(&pts);
+        }
+        EntityType::Polyline(p) if do_rot => {
+            let pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.location.x, v.location.y)).collect();
+            return box_of_pts(&pts);
+        }
+        EntityType::Circle(c) if do_rot => {
+            let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+            let (rx, ry) = apply_r(cx, cy);
+            let r = c.radius.abs();
+            let b = (rx - r, ry - r, rx + r, ry + r);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Arc(a) if do_rot => {
+            let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+            let r = a.radius.abs();
+            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(std::f64::consts::TAU);
+            if sweep < 1e-9 {
+                sweep = std::f64::consts::TAU;
+            }
+            let mut pts = Vec::with_capacity(9);
+            for s in 0..=8 {
+                let ang = a.start_angle + sweep * (s as f64) / 8.0;
+                let lx = cx + r * ang.cos();
+                let ly = cy + r * ang.sin();
+                pts.push(if a.normal.z < -0.999 { (-lx, ly) } else { (lx, ly) });
+            }
+            return box_of_pts(&pts);
+        }
+        EntityType::Solid(s) if do_rot => {
+            let pts = [
+                ocs_xy(s.normal.z, s.first_corner.x, s.first_corner.y),
+                ocs_xy(s.normal.z, s.second_corner.x, s.second_corner.y),
+                ocs_xy(s.normal.z, s.third_corner.x, s.third_corner.y),
+                ocs_xy(s.normal.z, s.fourth_corner.x, s.fourth_corner.y),
+            ];
+            return box_of_pts(&pts);
+        }
+        _ => {}
+    }
+
+    let raw = entity_raw_bbox_2d(e)?;
+    if !do_rot {
+        return Some(raw);
+    }
+    box_of_pts(&[(raw.0, raw.1), (raw.2, raw.1), (raw.2, raw.3), (raw.0, raw.3)])
+}
+
+fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
+    if boxes.is_empty() {
+        return None;
+    }
+    if boxes.len() < 12 {
+        let mut xmin = f64::INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for &(x0, y0, x1, y1) in boxes {
+            xmin = xmin.min(x0);
+            ymin = ymin.min(y0);
+            xmax = xmax.max(x1);
+            ymax = ymax.max(y1);
+        }
+        return Some(BBoxDict::from_bounds(xmin, ymin, xmax, ymax));
+    }
+
+    // Match Python cadpeek.geometry.compute_smart_bbox: P10-P90 fence + 5-iter gap trim on endpoint coords
+    let mut pts_x: Vec<f64> = Vec::with_capacity(boxes.len() * 2);
+    let mut pts_y: Vec<f64> = Vec::with_capacity(boxes.len() * 2);
+    for &(x0, y0, x1, y1) in boxes {
+        pts_x.push(x0);
+        pts_x.push(x1);
+        pts_y.push(y0);
+        pts_y.push(y1);
+    }
+    pts_x.sort_by(|a, b| a.total_cmp(b));
+    pts_y.sort_by(|a, b| a.total_cmp(b));
+    let n = pts_x.len();
+    let p10_x = pts_x[n / 10];
+    let p90_x = pts_x[((n * 9) / 10).min(n - 1)];
+    let p10_y = pts_y[n / 10];
+    let p90_y = pts_y[((n * 9) / 10).min(n - 1)];
+    let span_x = (p90_x - p10_x).max(1.0);
+    let span_y = (p90_y - p10_y).max(1.0);
+    // Preserve standard drawing frames/title blocks around elongated horizontal/vertical diagrams
+    let ref_span_x = span_x.max(span_y * 0.45);
+    let ref_span_y = span_y.max(span_x * 0.45);
+
+    let lo_x = p10_x - ref_span_x * 1.8;
+    let hi_x = p90_x + ref_span_x * 1.8;
+    let lo_y = p10_y - ref_span_y * 1.8;
+    let hi_y = p90_y + ref_span_y * 1.8;
+
+    let mut cur_x: Vec<f64> = pts_x.iter().copied().filter(|&x| x >= lo_x && x <= hi_x).collect();
+    if cur_x.len() < 4 {
+        cur_x = pts_x;
+    }
+    let mut cur_y: Vec<f64> = pts_y.iter().copied().filter(|&y| y >= lo_y && y <= hi_y).collect();
+    if cur_y.len() < 4 {
+        cur_y = pts_y;
+    }
+
+    for _ in 0..5 {
+        if cur_x.len() < 6 || cur_y.len() < 6 {
+            break;
+        }
+        let w = cur_x[cur_x.len() - 1] - cur_x[0];
+        let h = cur_y[cur_y.len() - 1] - cur_y[0];
+        if w <= 1e-3 || h <= 1e-3 {
+            break;
+        }
+        let mut changed = false;
+
+        let mut gx = 0.0f64;
+        let mut ix = 0usize;
+        for i in 0..(cur_x.len() - 1) {
+            let g = cur_x[i + 1] - cur_x[i];
+            if g > gx {
+                gx = g;
+                ix = i + 1;
+            }
+        }
+        let lx = ix;
+        let rx = cur_x.len() - ix;
+        let maj_x = (lx.max(rx) as f64) / (cur_x.len() as f64);
+        if (w / h > 7.0 && gx > w * 0.35)
+            || (gx > w * 0.45 && maj_x >= 0.72)
+            || (gx > w * 0.28 && maj_x >= 0.88)
+        {
+            if lx >= rx {
+                cur_x.truncate(ix);
+            } else {
+                cur_x = cur_x.split_off(ix);
+            }
+            changed = true;
+        }
+
+        let mut gy = 0.0f64;
+        let mut iy = 0usize;
+        for i in 0..(cur_y.len() - 1) {
+            let g = cur_y[i + 1] - cur_y[i];
+            if g > gy {
+                gy = g;
+                iy = i + 1;
+            }
+        }
+        let by = iy;
+        let ty = cur_y.len() - iy;
+        let maj_y = (by.max(ty) as f64) / (cur_y.len() as f64);
+        if (h / w > 7.0 && gy > h * 0.35)
+            || (gy > h * 0.45 && maj_y >= 0.72)
+            || (gy > h * 0.28 && maj_y >= 0.88)
+        {
+            if by >= ty {
+                cur_y.truncate(iy);
+            } else {
+                cur_y = cur_y.split_off(iy);
+            }
+            changed = true;
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let xmin = cur_x[0];
+    let xmax = cur_x[cur_x.len() - 1];
+    let ymin = cur_y[0];
+    let ymax = cur_y[cur_y.len() - 1];
+    if (xmax - xmin) < 1e-3 || (ymax - ymin) < 1e-3 {
+        return None;
+    }
+    Some(BBoxDict::from_bounds(xmin, ymin, xmax, ymax))
+}
+
+/// True Cox-de Boor rational/non-rational B-spline evaluator for DXF/DWG `SPLINE` entities.
+pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
+    let n = sp.control_points.len();
+    let deg = (sp.degree.max(1) as usize).min(n.saturating_sub(1));
+    let expected_knots = n + deg + 1;
+    if n >= 2 && deg >= 1 && sp.knots.len() >= expected_knots {
+        let t_min = sp.knots[deg];
+        let t_max = sp.knots[n];
+        if t_min.is_finite() && t_max.is_finite() && t_max > t_min + 1e-9 {
+            let samples = (n * 8).clamp(16, 256);
+            let has_weights = sp.weights.len() == n;
+            let mut out = Vec::with_capacity(samples + 1);
+            let mut basis = vec![0.0_f64; deg + 1];
+            for s in 0..=samples {
+                let mut u = t_min + (t_max - t_min) * (s as f64 / samples as f64);
+                if s == samples {
+                    u = t_max - 1e-12;
+                }
+                let mut k = deg;
+                for i in deg..n {
+                    if u >= sp.knots[i] && u < sp.knots[i + 1] {
+                        k = i;
+                        break;
+                    }
+                }
+                if s == samples {
+                    k = n - 1;
+                }
+                for b in &mut basis {
+                    *b = 0.0;
+                }
+                basis[0] = 1.0;
+                for j in 1..=deg {
+                    let mut saved = 0.0;
+                    for r in 0..j {
+                        let left = u - sp.knots[k + 1 - j + r];
+                        let right = sp.knots[k + 1 + r] - u;
+                        let denom = right + left;
+                        let term = if denom.abs() > 1e-12 {
+                            basis[r] / denom
+                        } else {
+                            0.0
+                        };
+                        basis[r] = saved + right * term;
+                        saved = left * term;
+                    }
+                    basis[j] = saved;
+                }
+                let mut x = 0.0;
+                let mut y = 0.0;
+                let mut w_sum = 0.0;
+                for r in 0..=deg {
+                    let ci = (k + r).saturating_sub(deg);
+                    if ci < n {
+                        let w = if has_weights {
+                            sp.weights[ci].max(1e-6)
+                        } else {
+                            1.0
+                        };
+                        let bw = basis[r] * w;
+                        x += bw * sp.control_points[ci].x;
+                        y += bw * sp.control_points[ci].y;
+                        w_sum += bw;
+                    }
+                }
+                if w_sum > 1e-12 && x.is_finite() && y.is_finite() {
+                    out.push((x / w_sum, y / w_sum));
+                }
+            }
+            if out.len() >= 2 {
+                return out;
+            }
+        }
+    }
+    let src = if !sp.fit_points.is_empty() {
+        &sp.fit_points
+    } else {
+        &sp.control_points
+    };
+    src.iter().map(|p| (p.x, p.y)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Exact 2D geometry length & area helpers (matching Python stats.py)
+// ---------------------------------------------------------------------------
+fn bulge_segment_length_and_area(p0: (f64, f64), p1: (f64, f64), bulge: f64) -> (f64, f64) {
+    let chord = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+    if chord < 1e-12 {
+        return (0.0, 0.0);
+    }
+    if bulge.abs() < 1e-9 {
+        return (chord, 0.0);
+    }
+    let theta = 4.0 * bulge.atan();
+    let sin_half = (0.5 * theta).sin();
+    if sin_half.abs() < 1e-12 {
+        return (chord, 0.0);
+    }
+    let r = (chord / (2.0 * sin_half)).abs();
+    let arc_len = r * theta.abs();
+    // Signed circular segment area contribution (CCW positive)
+    let seg_area = 0.5 * r * r * (theta - theta.sin());
+    (arc_len, seg_area)
+}
+
+fn poly_length_and_area(pts: &[((f64, f64), f64)], closed: bool) -> (f64, f64) {
+    let n = pts.len();
+    if n < 2 {
+        return (0.0, 0.0);
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut total_len = 0.0;
+    let mut shoelace2 = 0.0;
+    let mut bulge_area = 0.0;
+
+    for i in 0..segs {
+        let (p0, bulge) = pts[i];
+        let (p1, _) = pts[(i + 1) % n];
+        let (sl, sa) = bulge_segment_length_and_area(p0, p1, bulge);
+        total_len += sl;
+        if closed {
+            shoelace2 += p0.0 * p1.1 - p1.0 * p0.1;
+            bulge_area += sa;
+        }
+    }
+    let area = if closed {
+        (0.5 * shoelace2 + bulge_area).abs()
+    } else {
+        0.0
+    };
+    (total_len, area)
+}
+
+fn entity_length_and_area(e: &EntityType) -> (f64, f64) {
+    match e {
+        EntityType::Line(l) => ((l.end.x - l.start.x).hypot(l.end.y - l.start.y), 0.0),
+        EntityType::Circle(c) => (2.0 * PI * c.radius.abs(), PI * c.radius * c.radius),
+        EntityType::Arc(a) => {
+            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(2.0 * PI);
+            if sweep < 1e-12 {
+                sweep = 2.0 * PI;
+            }
+            (a.radius.abs() * sweep, 0.0)
+        }
+        EntityType::Ellipse(el) => {
+            let a = el.major_axis.x.hypot(el.major_axis.y);
+            let b = a * el.minor_axis_ratio.abs();
+            let full = (el.end_parameter - el.start_parameter).abs();
+            let frac = (full / (2.0 * PI)).clamp(0.0, 1.0);
+            // Ramanujan approximation
+            let h = ((a - b) * (a - b)) / ((a + b) * (a + b)).max(1e-12);
+            let perim = PI * (a + b) * (1.0 + (3.0 * h) / (10.0 + (4.0 - 3.0 * h).sqrt()));
+            let area = if frac > 0.999 { PI * a * b } else { 0.0 };
+            (perim * frac, area)
+        }
+        EntityType::LwPolyline(lp) => {
+            let pts: Vec<((f64, f64), f64)> = lp
+                .vertices
+                .iter()
+                .map(|v| ((v.location.x, v.location.y), v.bulge))
+                .collect();
+            let closed = lp.is_closed
+                || (pts.len() >= 3
+                    && (pts[0].0 .0 - pts[pts.len() - 1].0 .0)
+                        .hypot(pts[0].0 .1 - pts[pts.len() - 1].0 .1)
+                        < 1e-6);
+            poly_length_and_area(&pts, closed)
+        }
+        EntityType::Polyline2D(p) => {
+            let pts: Vec<((f64, f64), f64)> = p
+                .vertices
+                .iter()
+                .map(|v| ((v.location.x, v.location.y), v.bulge))
+                .collect();
+            let closed = p.flags.is_closed();
+            poly_length_and_area(&pts, closed)
+        }
+        EntityType::Polyline3D(p) => {
+            let pts: Vec<((f64, f64), f64)> = p
+                .vertices
+                .iter()
+                .map(|v| ((v.position.x, v.position.y), 0.0))
+                .collect();
+            poly_length_and_area(&pts, p.flags.closed)
+        }
+        EntityType::Polyline(p) => {
+            let pts: Vec<((f64, f64), f64)> = p
+                .vertices
+                .iter()
+                .map(|v| ((v.location.x, v.location.y), 0.0))
+                .collect();
+            poly_length_and_area(&pts, p.flags.is_closed())
+        }
+        EntityType::Spline(sp) => {
+            let pts = eval_spline_2d(sp);
+            let mut len = 0.0;
+            for w in pts.windows(2) {
+                len += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            }
+            (len, 0.0)
+        }
+        EntityType::Hatch(h) => (0.0, h.area().unwrap_or(0.0).abs()),
+        _ => (0.0, 0.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serializable JSON outputs
+// ---------------------------------------------------------------------------
+#[derive(Serialize, Clone)]
+pub struct BBoxDict {
+    pub xmin: f64,
+    pub ymin: f64,
+    pub xmax: f64,
+    pub ymax: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl BBoxDict {
+    fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        Self {
+            xmin: r(xmin),
+            ymin: r(ymin),
+            xmax: r(xmax),
+            ymax: r(ymax),
+            width: r(xmax - xmin),
+            height: r(ymax - ymin),
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+pub struct LayoutSummary {
+    pub name: String,
+    pub raw_name: String,
+    pub entities: usize,
+    pub annotations: usize,
+}
+
+#[derive(Serialize, Clone)]
+pub struct TextItem {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    #[serde(rename = "type")]
+    pub etype: String,
+    pub layer: String,
+    pub aci: u16,
+    pub height: f64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DimItem {
+    pub x: f64,
+    pub y: f64,
+    pub shown: String,
+    #[serde(rename = "override")]
+    pub override_txt: String,
+    pub measured_cad: Option<f64>,
+    pub layer: String,
+    pub aci: u16,
+}
+
+#[derive(Serialize, Clone)]
+pub struct NativeTableItem {
+    pub source: &'static str,
+    pub layer: String,
+    pub bbox: [f64; 4],
+    pub cell_count: usize,
+    pub rows: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct VerticalLabelItem {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub bbox: [f64; 4],
+    pub char_count: usize,
+    pub layer: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct TextRowItem {
+    pub y: f64,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub line: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct GridCellItem {
+    pub r0: usize,
+    pub c0: usize,
+    pub rowspan: usize,
+    pub colspan: usize,
+    pub text: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct GridTableItem {
+    pub source: &'static str,
+    pub bbox: [f64; 4],
+    pub row_count: usize,
+    pub col_count: usize,
+    pub cell_count: usize,
+    pub rows: Vec<String>,
+    pub grid: Vec<Vec<String>>,
+    pub cells: Vec<GridCellItem>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct InspectOutput {
+    pub probe: ProbeInfo,
+    pub active_layout: String,
+    pub raw_layout: String,
+    pub ucs_deg: f64,
+    pub visible_entities: usize,
+    pub bbox: Option<BBoxDict>,
+    pub layouts: Vec<LayoutSummary>,
+    pub rich_other_layouts: Vec<LayoutSummary>,
+    pub entity_types: HashMap<String, usize>,
+    pub layers_counts: HashMap<String, usize>,
+    pub aci_counts: HashMap<u16, usize>,
+    pub texts: Vec<TextItem>,
+    pub text_rows: Vec<TextRowItem>,
+    pub vertical_labels: Vec<VerticalLabelItem>,
+    pub dims: Vec<DimItem>,
+    pub native_tables: Vec<NativeTableItem>,
+    pub grid_tables: Vec<GridTableItem>,
+    pub xrefs: Vec<String>,
+    pub has_3d: HashMap<String, usize>,
+    pub warning_counts: HashMap<String, usize>,
+    pub warning_samples: HashMap<String, Vec<String>>,
+    /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
+    pub entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct BlockStatRow {
+    pub block: String,
+    pub count: usize,
+    pub layers: Vec<String>,
+    pub dynamic_count: usize,
+    pub sample_attribs: Vec<HashMap<String, String>>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct LayerStatRow {
+    pub layer: String,
+    pub entity_count: usize,
+    pub total_length: f64,
+    pub closed_area: f64,
+    pub types: HashMap<String, usize>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct StatsOutput {
+    pub probe: ProbeInfo,
+    pub active_layout: String,
+    pub ucs_deg: f64,
+    pub total_visible_entities: usize,
+    pub total_inserts: usize,
+    pub total_linear_length: f64,
+    pub total_closed_area: f64,
+    pub by_block: Vec<BlockStatRow>,
+    pub by_layer: Vec<LayerStatRow>,
+}
+
+// ---------------------------------------------------------------------------
+// Core inspect & stats implementations
+// ---------------------------------------------------------------------------
+pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Result<InspectOutput, String> {
+    let path = Path::new(path_str);
+    let (doc, probe) = load_cad_doc(path)?;
+    let layer_states = build_layer_states(&doc);
+    let (raw_layout, _br_h, ents, layouts) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
+    let ucs_deg = if auto_rotate {
+        detect_ucs_deg(&doc, &raw_layout, &ents, &layer_states)
+    } else {
+        0.0
+    };
+    let do_rot = ucs_deg.abs() > 1.0;
+    let rad = -ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
+
+    let mut visible_entities = 0usize;
+    let mut entity_types: HashMap<String, usize> = HashMap::new();
+    let mut layers_counts: HashMap<String, usize> = HashMap::new();
+    let mut aci_counts: HashMap<u16, usize> = HashMap::new();
+    let mut texts: Vec<TextItem> = Vec::new();
+    let mut dims: Vec<DimItem> = Vec::new();
+    let mut native_tables: Vec<NativeTableItem> = Vec::new();
+    let mut has_3d: HashMap<String, usize> = HashMap::new();
+    let mut warning_counts: HashMap<String, usize> = HashMap::new();
+    let mut warning_samples: HashMap<String, Vec<String>> = HashMap::new();
+    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
+    let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
+        Vec::with_capacity(ents.len());
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    // Recursive helper for nested INSERT text + DIMENSION extraction
+    #[allow(clippy::too_many_arguments)]
+    fn collect_block_annotations(
+        doc: &CadDocument,
+        bname: &str,
+        layer_states: &HashMap<String, LayerState>,
+        ix: f64,
+        iy: f64,
+        sx: f64,
+        sy: f64,
+        rot: f64,
+        do_rot: bool,
+        cos_a: f64,
+        sin_a: f64,
+        depth: usize,
+        out_texts: &mut Vec<TextItem>,
+        out_dims: &mut Vec<DimItem>,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        let Some(br) = doc.block_records.get(bname) else {
+            return;
+        };
+        let cr = rot.cos();
+        let sr = rot.sin();
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        let sc = 0.5 * (sx.abs() + sy.abs());
+        for h in &br.entity_handles {
+            let Some(be) = doc.get_entity(*h) else {
+                continue;
+            };
+            if !entity_is_visible(be, layer_states) {
+                continue;
+            }
+            let ly = be.common().layer.clone();
+            let aci = entity_aci_rs(be, layer_states);
+            match be {
+                EntityType::Text(t) => {
+                    let txt = decode_cad_text_rs(&t.value).trim().to_string();
+                    if !txt.is_empty() {
+                        let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+                        let lx = ox * sx;
+                        let ly_p = oy * sy;
+                        let wx = ix + lx * cr - ly_p * sr;
+                        let wy = iy + lx * sr + ly_p * cr;
+                        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                        out_texts.push(TextItem {
+                            x: r2(rx),
+                            y: r2(ry),
+                            text: txt,
+                            etype: "TEXT".to_string(),
+                            layer: ly,
+                            aci,
+                            height: r2(t.height * sy.abs()),
+                        });
+                    }
+                }
+                EntityType::MText(m) => {
+                    let txt = strip_mtext_formatting(&m.value);
+                    if !txt.is_empty() {
+                        let lx = m.insertion_point.x * sx;
+                        let ly_p = m.insertion_point.y * sy;
+                        let wx = ix + lx * cr - ly_p * sr;
+                        let wy = iy + lx * sr + ly_p * cr;
+                        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                        out_texts.push(TextItem {
+                            x: r2(rx),
+                            y: r2(ry),
+                            text: txt,
+                            etype: "MTEXT".to_string(),
+                            layer: ly,
+                            aci,
+                            height: r2(m.height * sy.abs()),
+                        });
+                    }
+                }
+                EntityType::Dimension(d) => {
+                    let base = d.base();
+                    let ov = decode_cad_text_rs(&base.text).trim().to_string();
+                    let meas = d.measurement() * sc;
+                    let meas_opt = if meas.is_finite() {
+                        Some((meas * 1000.0).round() / 1000.0)
+                    } else {
+                        None
+                    };
+                    let mut blk_shown = String::new();
+                    if !base.block_name.is_empty() {
+                        if let Some(dbr) = doc.block_records.get(&base.block_name) {
+                            for dh in &dbr.entity_handles {
+                                if let Some(de) = doc.get_entity(*dh) {
+                                    match de {
+                                        EntityType::MText(m) => {
+                                            let s = strip_mtext_formatting(&m.value);
+                                            if !s.is_empty() {
+                                                blk_shown = s;
+                                                break;
+                                            }
+                                        }
+                                        EntityType::Text(t) => {
+                                            let s = decode_cad_text_rs(&t.value).trim().to_string();
+                                            if !s.is_empty() {
+                                                blk_shown = s;
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let shown = if !blk_shown.is_empty() {
+                        blk_shown
+                    } else if !ov.is_empty() && ov != "<>" {
+                        ov.clone()
+                    } else if let Some(mv) = meas_opt {
+                        format!("{mv}")
+                    } else {
+                        String::new()
+                    };
+                    if !shown.is_empty() {
+                        let lx = base.text_middle_point.x * sx;
+                        let ly_p = base.text_middle_point.y * sy;
+                        let wx = ix + lx * cr - ly_p * sr;
+                        let wy = iy + lx * sr + ly_p * cr;
+                        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                        out_dims.push(DimItem {
+                            x: r2(rx),
+                            y: r2(ry),
+                            shown,
+                            override_txt: ov,
+                            measured_cad: meas_opt,
+                            layer: ly,
+                            aci,
+                        });
+                    }
+                }
+                EntityType::Insert(sub) => {
+                    let (sox, soy) = ocs_xy(sub.normal.z, sub.insert_point.x, sub.insert_point.y);
+                    let lx = sox * sx;
+                    let ly_p = soy * sy;
+                    let wx = ix + lx * cr - ly_p * sr;
+                    let wy = iy + lx * sr + ly_p * cr;
+                    collect_block_annotations(
+                        doc,
+                        &sub.block_name,
+                        layer_states,
+                        wx,
+                        wy,
+                        sx * sub.x_scale(),
+                        sy * sub.y_scale(),
+                        rot + sub.rotation,
+                        do_rot,
+                        cos_a,
+                        sin_a,
+                        depth + 1,
+                        out_texts,
+                        out_dims,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for &e in &ents {
+        if !entity_is_visible(e, &layer_states) {
+            continue;
+        }
+        visible_entities += 1;
+        let dt = dxftype_name(e);
+        let ly = e.common().layer.clone();
+        let aci = entity_aci_rs(e, &layer_states);
+        *entity_types.entry(dt.to_string()).or_insert(0) += 1;
+        *layers_counts.entry(ly.clone()).or_insert(0) += 1;
+        *aci_counts.entry(aci).or_insert(0) += 1;
+
+        if let Some(eb) = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot) {
+            boxes.push(eb);
+            let h_hex = format!("{:X}", e.common().handle.value());
+            entity_rows.push((h_hex, dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
+        }
+
+        match e {
+            EntityType::Text(t) => {
+                let txt = decode_cad_text_rs(&t.value).trim().to_string();
+                if !txt.is_empty() {
+                    let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+                    let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
+                    texts.push(TextItem {
+                        x: r2(rx),
+                        y: r2(ry),
+                        text: txt,
+                        etype: "TEXT".to_string(),
+                        layer: ly,
+                        aci,
+                        height: r2(t.height),
+                    });
+                }
+            }
+            EntityType::MText(m) => {
+                let txt = strip_mtext_formatting(&m.value);
+                if !txt.is_empty() {
+                    let (rx, ry) = if do_rot {
+                        rot_xy(m.insertion_point.x, m.insertion_point.y, cos_a, sin_a)
+                    } else {
+                        (m.insertion_point.x, m.insertion_point.y)
+                    };
+                    texts.push(TextItem {
+                        x: r2(rx),
+                        y: r2(ry),
+                        text: txt,
+                        etype: "MTEXT".to_string(),
+                        layer: ly,
+                        aci,
+                        height: r2(m.height),
+                    });
+                }
+            }
+            EntityType::MultiLeader(ml) => {
+                let txt = strip_mtext_formatting(&ml.context.text_string);
+                if !txt.is_empty() {
+                    let pt = ml.context.text_location;
+                    let (rx, ry) = if do_rot { rot_xy(pt.x, pt.y, cos_a, sin_a) } else { (pt.x, pt.y) };
+                    texts.push(TextItem {
+                        x: r2(rx),
+                        y: r2(ry),
+                        text: txt,
+                        etype: "MULTILEADER".to_string(),
+                        layer: ly,
+                        aci,
+                        height: r2(ml.context.text_height),
+                    });
+                }
+            }
+            EntityType::Dimension(d) => {
+                let base = d.base();
+                let ov = decode_cad_text_rs(&base.text).trim().to_string();
+                let meas = d.measurement();
+                let meas_opt = if meas.is_finite() {
+                    Some((meas * 1000.0).round() / 1000.0)
+                } else {
+                    None
+                };
+                let mut blk_shown = String::new();
+                if !base.block_name.is_empty() {
+                    if let Some(br) = doc.block_records.get(&base.block_name) {
+                        for h in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(*h) {
+                                match be {
+                                    EntityType::MText(m) => {
+                                        let s = strip_mtext_formatting(&m.value);
+                                        if !s.is_empty() {
+                                            blk_shown = s;
+                                            break;
+                                        }
+                                    }
+                                    EntityType::Text(t) => {
+                                        let s = decode_cad_text_rs(&t.value).trim().to_string();
+                                        if !s.is_empty() {
+                                            blk_shown = s;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                let shown = if !blk_shown.is_empty() {
+                    blk_shown
+                } else if !ov.is_empty() && ov != "<>" {
+                    ov.clone()
+                } else if let Some(mv) = meas_opt {
+                    format!("{mv}")
+                } else {
+                    String::new()
+                };
+                if !shown.is_empty() {
+                    let mp = base.text_middle_point;
+                    let (rx, ry) = if do_rot { rot_xy(mp.x, mp.y, cos_a, sin_a) } else { (mp.x, mp.y) };
+                    dims.push(DimItem {
+                        x: r2(rx),
+                        y: r2(ry),
+                        shown,
+                        override_txt: ov,
+                        measured_cad: meas_opt,
+                        layer: ly,
+                        aci,
+                    });
+                }
+            }
+            EntityType::Table(tb) => {
+                let bb = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot)
+                    .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                let mut rows_out = Vec::new();
+                let mut cell_count = 0usize;
+                let n_rows = tb.rows.len().max(1) as f64;
+                // Also inspect anonymous *T block MTEXT/TEXT so formula/FIELD cells (e.g. =A3*G3 -> 174.37) are never lost
+                let mut blk_texts: Vec<(f64, f64, String)> = Vec::new();
+                if !tb.block_name.is_empty() {
+                    if let Some(tbr) = doc.block_records.get(&tb.block_name) {
+                        for &bh in &tbr.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                match be {
+                                    EntityType::MText(m) => {
+                                        let s = strip_mtext_formatting(&m.value);
+                                        if !s.is_empty() {
+                                            let wx = tb.insertion_point.x + m.insertion_point.x;
+                                            let wy = tb.insertion_point.y + m.insertion_point.y;
+                                            let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                                            blk_texts.push((rx, ry, s));
+                                        }
+                                    }
+                                    EntityType::Text(t) => {
+                                        let s = decode_cad_text_rs(&t.value).trim().to_string();
+                                        if !s.is_empty() {
+                                            let wx = tb.insertion_point.x + t.insertion_point.x;
+                                            let wy = tb.insertion_point.y + t.insertion_point.y;
+                                            let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                                            blk_texts.push((rx, ry, s));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut seen_cell_texts: HashSet<String> = HashSet::new();
+                for (r_idx, row) in tb.rows.iter().enumerate() {
+                    let mut rcells = Vec::new();
+                    let n_cols = row.cells.len().max(1) as f64;
+                    for (c_idx, cell) in row.cells.iter().enumerate() {
+                        let ctxt = resolve_table_cell_text(&doc, cell);
+                        if !ctxt.is_empty() {
+                            cell_count += 1;
+                            seen_cell_texts.insert(ctxt.clone());
+                            let cx = bb.0 + (bb.2 - bb.0) * ((c_idx as f64 + 0.5) / n_cols);
+                            let cy = bb.3 - (bb.3 - bb.1) * ((r_idx as f64 + 0.5) / n_rows);
+                            texts.push(TextItem {
+                                x: r2(cx),
+                                y: r2(cy),
+                                text: ctxt.clone(),
+                                etype: "ACAD_TABLE_CELL".to_string(),
+                                layer: ly.clone(),
+                                aci,
+                                height: 0.0,
+                            });
+                            rcells.push(ctxt);
+                        }
+                    }
+                    if !rcells.is_empty() {
+                        rows_out.push(rcells.join("  |  "));
+                    }
+                }
+                // Recover any formula / FIELD display values from *T block OR tb.field_handles not already in TableCell
+                let mut extra_formula_vals = Vec::new();
+                for (bx, by, btxt) in blk_texts {
+                    if !seen_cell_texts.contains(&btxt) {
+                        seen_cell_texts.insert(btxt.clone());
+                        cell_count += 1;
+                        texts.push(TextItem {
+                            x: r2(bx),
+                            y: r2(by),
+                            text: btxt.clone(),
+                            etype: "ACAD_TABLE_FIELD".to_string(),
+                            layer: ly.clone(),
+                            aci,
+                            height: 0.0,
+                        });
+                        extra_formula_vals.push(btxt);
+                    }
+                }
+                for &fh in &tb.field_handles {
+                    let ftxt = resolve_field_object_text(&doc, fh, 0);
+                    if !ftxt.is_empty() && !seen_cell_texts.contains(&ftxt) {
+                        seen_cell_texts.insert(ftxt.clone());
+                        cell_count += 1;
+                        texts.push(TextItem {
+                            x: r2(0.5 * (bb.0 + bb.2)),
+                            y: r2(0.5 * (bb.1 + bb.3)),
+                            text: ftxt.clone(),
+                            etype: "ACAD_TABLE_FIELD".to_string(),
+                            layer: ly.clone(),
+                            aci,
+                            height: 0.0,
+                        });
+                        extra_formula_vals.push(ftxt);
+                    }
+                }
+                if !extra_formula_vals.is_empty() {
+                    rows_out.push(format!("[formula_cells] {}", extra_formula_vals.join("  |  ")));
+                }
+                if !rows_out.is_empty() {
+                    native_tables.push(NativeTableItem {
+                        source: "acad_table",
+                        layer: ly,
+                        bbox: [r2(bb.0), r2(bb.1), r2(bb.2), r2(bb.3)],
+                        cell_count,
+                        rows: rows_out,
+                    });
+                }
+            }
+            EntityType::Tolerance(tol) => {
+                let txt = strip_mtext_formatting(&tol.text);
+                if !txt.is_empty() {
+                    let (rx, ry) = if do_rot {
+                        rot_xy(tol.insertion_point.x, tol.insertion_point.y, cos_a, sin_a)
+                    } else {
+                        (tol.insertion_point.x, tol.insertion_point.y)
+                    };
+                    texts.push(TextItem {
+                        x: r2(rx),
+                        y: r2(ry),
+                        text: txt,
+                        etype: "TOLERANCE".to_string(),
+                        layer: ly,
+                        aci,
+                        height: 0.0,
+                    });
+                }
+            }
+            EntityType::Insert(ins) => {
+                for att in &ins.attributes {
+                    let txt = decode_cad_text_rs(&att.value).trim().to_string();
+                    if !txt.is_empty() {
+                        let (rx, ry) = if do_rot {
+                            rot_xy(att.insertion_point.x, att.insertion_point.y, cos_a, sin_a)
+                        } else {
+                            (att.insertion_point.x, att.insertion_point.y)
+                        };
+                        texts.push(TextItem {
+                            x: r2(rx),
+                            y: r2(ry),
+                            text: txt,
+                            etype: "ATTRIB".to_string(),
+                            layer: att.common.layer.clone(),
+                            aci,
+                            height: 0.0,
+                        });
+                    }
+                }
+                let (ix, iy) = ocs_xy(ins.normal.z, ins.insert_point.x, ins.insert_point.y);
+                collect_block_annotations(
+                    &doc,
+                    &ins.block_name,
+                    &layer_states,
+                    ix,
+                    iy,
+                    ins.x_scale(),
+                    ins.y_scale(),
+                    ins.rotation,
+                    do_rot,
+                    cos_a,
+                    sin_a,
+                    1,
+                    &mut texts,
+                    &mut dims,
+                );
+            }
+            EntityType::RasterImage(img) => {
+                *warning_counts.entry(dt.to_string()).or_insert(0) += 1;
+                let samples = warning_samples.entry(dt.to_string()).or_default();
+                if samples.len() < 5 {
+                    let mut fname = img.file_path.trim().to_string();
+                    if fname.is_empty() {
+                        if let Some(dh) = img.definition_handle {
+                            if let Some(ObjectType::ImageDefinition(def)) = doc.objects.get(&dh) {
+                                fname = def.file_name.trim().to_string();
+                            }
+                        }
+                    }
+                    let label = if !fname.is_empty() {
+                        format!("{} (layer={}, at=({:.1},{:.1}))", fname, ly, img.insertion_point.x, img.insertion_point.y)
+                    } else {
+                        format!("layer={}, at=({:.1},{:.1})", ly, img.insertion_point.x, img.insertion_point.y)
+                    };
+                    samples.push(label);
+                }
+            }
+            EntityType::Ole2Frame(_) | EntityType::Underlay(_) | EntityType::Wipeout(_) => {
+                *warning_counts.entry(dt.to_string()).or_insert(0) += 1;
+                let samples = warning_samples.entry(dt.to_string()).or_default();
+                if samples.len() < 5 {
+                    if let Some(eb) = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot) {
+                        samples.push(format!("layer={}, at=({:.1},{:.1})", ly, 0.5 * (eb.0 + eb.2), 0.5 * (eb.1 + eb.3)));
+                    } else {
+                        samples.push(format!("layer={ly}"));
+                    }
+                }
+            }
+            EntityType::Solid3D(_)
+            | EntityType::Face3D(_)
+            | EntityType::Mesh(_)
+            | EntityType::Surface(_)
+            | EntityType::PolyfaceMesh(_) => {
+                *has_3d.entry(dt.to_string()).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    // Deduplicate nearby identical texts
+    texts.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut dedup_texts: Vec<TextItem> = Vec::with_capacity(texts.len());
+    for it in texts {
+        let dup = dedup_texts
+            .iter()
+            .rev()
+            .take(32)
+            .any(|d| (it.x - d.x).abs() < 0.5 && (it.y - d.y).abs() < 0.5 && it.text == d.text);
+        if !dup {
+            dedup_texts.push(it);
+        }
+    }
+    dims.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+
+    let xrefs: Vec<String> = doc
+        .block_records
+        .iter()
+        .filter(|b| b.flags.is_xref)
+        .map(|b| b.name.clone())
+        .collect();
+
+    // If drawing is wrapped inside 1..4 top-level INSERT blocks (e.g. 10-15), expand child boxes for smart bbox
+    let mut smart_boxes = boxes;
+    if visible_entities <= 4 {
+        let mut expanded = Vec::new();
+        for &e in &ents {
+            if !entity_is_visible(e, &layer_states) {
+                continue;
+            }
+            if let EntityType::Insert(ins) = e {
+                if resolve_insert_xclip_wcs(&doc, ins).is_none() {
+                    expand_insert_boxes_for_smart_bbox(
+                        &doc,
+                        ins,
+                        &layer_states,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        0,
+                        &mut expanded,
+                    );
+                }
+            }
+        }
+        if expanded.len() >= 12 {
+            smart_boxes = expanded;
+        }
+    }
+    let bbox = compute_smart_bbox_rs(&smart_boxes);
+
+    // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables
+    let text_rows = build_text_rows_rs(&dedup_texts);
+    let vertical_labels = extract_vertical_labels_rs(&dedup_texts);
+    let grid_tables = extract_grid_tables_rs(
+        &doc,
+        &ents,
+        &layer_states,
+        &dedup_texts,
+        &native_tables,
+        do_rot,
+        cos_a,
+        sin_a,
+    );
+
+    let rich_other_layouts: Vec<LayoutSummary> = layouts
+        .iter()
+        .filter(|l| l.raw_name != raw_layout && (l.entities >= 20 || l.annotations >= 5))
+        .cloned()
+        .collect();
+
+    Ok(InspectOutput {
+        probe,
+        active_layout: decode_cad_text_rs(&raw_layout),
+        raw_layout,
+        ucs_deg,
+        visible_entities,
+        bbox,
+        layouts,
+        rich_other_layouts,
+        entity_types,
+        layers_counts,
+        aci_counts,
+        texts: dedup_texts,
+        text_rows,
+        vertical_labels,
+        dims,
+        native_tables,
+        grid_tables,
+        xrefs,
+        has_3d,
+        warning_counts,
+        warning_samples,
+        entity_rows,
+    })
+}
+
+fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h > 1e-4)
+        .collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(3.0);
+    let y_tol = (med_h * 0.65).clamp(1.2, 400.0);
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    let mut groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
+    for it in texts {
+        if let Some((gy, items)) = groups.last_mut() {
+            if (*gy - it.y).abs() <= y_tol {
+                items.push(it);
+                continue;
+            }
+        }
+        groups.push((it.y, vec![it]));
+    }
+    let mut rows = Vec::with_capacity(groups.len());
+    for (gy, mut items) in groups {
+        items.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let x_min = items.first().map(|t| t.x).unwrap_or(0.0);
+        let x_max = items.last().map(|t| t.x).unwrap_or(0.0);
+        let line = items
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join("  |  ");
+        rows.push(TextRowItem {
+            y: r2(gy),
+            x_min: r2(x_min),
+            x_max: r2(x_max),
+            line,
+        });
+    }
+    rows
+}
+
+fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabelItem> {
+    // Collect single-character CJK / letter texts (skip digits/punctuation noise)
+    let singles: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            let mut chars = t.text.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                ('\u{4E00}'..='\u{9FFF}').contains(&ch) || ch.is_ascii_alphabetic()
+            } else {
+                false
+            }
+        })
+        .collect();
+    if singles.len() < 2 {
+        return Vec::new();
+    }
+    let mut used = vec![false; singles.len()];
+    let mut out = Vec::new();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    for i in 0..singles.len() {
+        if used[i] {
+            continue;
+        }
+        let anchor = singles[i];
+        let h_ref = anchor.height.abs().max(2.0);
+        let x_tol = (h_ref * 0.85).max(1.5);
+        // Gather all unused single-char items in the same vertical column
+        let mut col_idx: Vec<usize> = vec![i];
+        for j in (i + 1)..singles.len() {
+            if !used[j] && (singles[j].x - anchor.x).abs() <= x_tol {
+                col_idx.push(j);
+            }
+        }
+        if col_idx.len() < 2 {
+            continue;
+        }
+        col_idx.sort_by(|&a, &b| singles[b].y.total_cmp(&singles[a].y));
+        // Split column into contiguous vertical runs with consistent spacing
+        let mut run: Vec<usize> = vec![col_idx[0]];
+        let flush_run = |run: &[usize], used: &mut [bool], out: &mut Vec<VerticalLabelItem>| {
+            if run.len() >= 2 {
+                let mut label = String::new();
+                let mut xmin = f64::INFINITY;
+                let mut ymin = f64::INFINITY;
+                let mut xmax = f64::NEG_INFINITY;
+                let mut ymax = f64::NEG_INFINITY;
+                let mut has_cjk = false;
+                for &idx in run {
+                    let it = singles[idx];
+                    if it.text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+                        has_cjk = true;
+                    }
+                    label.push_str(&it.text);
+                    xmin = xmin.min(it.x);
+                    ymin = ymin.min(it.y);
+                    xmax = xmax.max(it.x);
+                    ymax = ymax.max(it.y);
+                }
+                if has_cjk && run.len() >= 2 {
+                    for &idx in run {
+                        used[idx] = true;
+                    }
+                    out.push(VerticalLabelItem {
+                        text: label,
+                        x: r2(0.5 * (xmin + xmax)),
+                        y: r2(0.5 * (ymin + ymax)),
+                        bbox: [r2(xmin), r2(ymin), r2(xmax), r2(ymax)],
+                        char_count: run.len(),
+                        layer: singles[run[0]].layer.clone(),
+                    });
+                }
+            }
+        };
+        for &idx in &col_idx[1..] {
+            let prev = singles[*run.last().unwrap()];
+            let cur = singles[idx];
+            let dy = (prev.y - cur.y).abs();
+            let lh = prev.height.abs().max(cur.height.abs()).max(2.0);
+            if dy >= lh * 0.25 && dy <= lh * 4.5 {
+                run.push(idx);
+            } else {
+                flush_run(&run, &mut used, &mut out);
+                run.clear();
+                run.push(idx);
+            }
+        }
+        flush_run(&run, &mut used, &mut out);
+    }
+    out
+}
+
+/// Cell-face orthogonal grid table extractor (1-to-1 aligned with Old `geometry.py`,
+/// working on >=3 MB big drawings too and preserving merged-cell `rowspan`/`colspan`!).
+#[allow(clippy::too_many_arguments)]
+fn extract_grid_tables_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    texts: &[TextItem],
+    native_tables: &[NativeTableItem],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Vec<GridTableItem> {
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    let apply_r = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot {
+            rot_xy(x, y, cos_a, sin_a)
+        } else {
+            (x, y)
+        }
+    };
+
+    // (p0, p1, is_horizontal)
+    let mut ortho_segs: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_ortho_recursive(
+        doc: &CadDocument,
+        e: &EntityType,
+        layer_states: &HashMap<String, LayerState>,
+        ix: f64,
+        iy: f64,
+        sx: f64,
+        sy: f64,
+        cr: f64,
+        sr: f64,
+        do_rot: bool,
+        cos_a: f64,
+        sin_a: f64,
+        depth: usize,
+        out: &mut Vec<((f64, f64), (f64, f64), bool)>,
+    ) {
+        if depth > 3 || out.len() >= 40_000 || !entity_is_visible(e, layer_states) {
+            return;
+        }
+        let xf = |lx: f64, ly: f64| -> (f64, f64) {
+            let wx = ix + (lx * sx) * cr - (ly * sy) * sr;
+            let wy = iy + (lx * sx) * sr + (ly * sy) * cr;
+            if do_rot {
+                rot_xy(wx, wy, cos_a, sin_a)
+            } else {
+                (wx, wy)
+            }
+        };
+        let mut push_seg = |p0: (f64, f64), p1: (f64, f64)| {
+            let dx = (p1.0 - p0.0).abs();
+            let dy = (p1.1 - p0.1).abs();
+            let len = dx.hypot(dy);
+            if len < 0.8 {
+                return;
+            }
+            if dy <= len * 0.015 && dx >= 0.8 {
+                let y = 0.5 * (p0.1 + p1.1);
+                out.push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
+            } else if dx <= len * 0.015 && dy >= 0.8 {
+                let x = 0.5 * (p0.0 + p1.0);
+                out.push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
+            }
+        };
+        match e {
+            EntityType::Line(ln) => {
+                push_seg(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
+            }
+            EntityType::LwPolyline(lp) => {
+                let n = lp.vertices.len();
+                if n >= 2 {
+                    let count = if lp.is_closed { n } else { n - 1 };
+                    for i in 0..count {
+                        let v0 = &lp.vertices[i];
+                        let v1 = &lp.vertices[(i + 1) % n];
+                        if v0.bulge.abs() > 0.05 {
+                            continue;
+                        }
+                        let (ox0, oy0) = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
+                        let (ox1, oy1) = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                        push_seg(xf(ox0, oy0), xf(ox1, oy1));
+                    }
+                }
+            }
+            EntityType::Polyline2D(p2) => {
+                let n = p2.vertices.len();
+                if n >= 2 {
+                    let count = if p2.flags.is_closed() { n } else { n - 1 };
+                    for i in 0..count {
+                        let v0 = &p2.vertices[i];
+                        let v1 = &p2.vertices[(i + 1) % n];
+                        push_seg(xf(v0.location.x, v0.location.y), xf(v1.location.x, v1.location.y));
+                    }
+                }
+            }
+            EntityType::Insert(ins) => {
+                if let Some(br) = doc.block_records.get(&ins.block_name) {
+                    if br.entity_handles.len() <= 4000 {
+                        let (oix, oiy) = ocs_xy(ins.normal.z, ins.insert_point.x, ins.insert_point.y);
+                        let wx = ix + (oix * sx) * cr - (oiy * sy) * sr;
+                        let wy = iy + (oix * sx) * sr + (oiy * sy) * cr;
+                        let n_sx = sx * ins.x_scale();
+                        let n_sy = sy * ins.y_scale();
+                        let icr = ins.rotation.cos();
+                        let isr = ins.rotation.sin();
+                        let n_cr = cr * icr - sr * isr;
+                        let n_sr = sr * icr + cr * isr;
+                        for &bh in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                collect_ortho_recursive(
+                                    doc,
+                                    be,
+                                    layer_states,
+                                    wx,
+                                    wy,
+                                    n_sx,
+                                    n_sy,
+                                    n_cr,
+                                    n_sr,
+                                    do_rot,
+                                    cos_a,
+                                    sin_a,
+                                    depth + 1,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for &e in ents {
+        collect_ortho_recursive(
+            doc,
+            e,
+            layer_states,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            do_rot,
+            cos_a,
+            sin_a,
+            0,
+            &mut ortho_segs,
+        );
+    }
+    if ortho_segs.len() < 6 {
+        return Vec::new();
+    }
+
+    // Sheet extents for outer-border face discarding
+    let mut s_xmin = f64::INFINITY;
+    let mut s_ymin = f64::INFINITY;
+    let mut s_xmax = f64::NEG_INFINITY;
+    let mut s_ymax = f64::NEG_INFINITY;
+    let mut lens = Vec::with_capacity(ortho_segs.len());
+    for &(a, b, _) in &ortho_segs {
+        s_xmin = s_xmin.min(a.0).min(b.0);
+        s_ymin = s_ymin.min(a.1).min(b.1);
+        s_xmax = s_xmax.max(a.0).max(b.0);
+        s_ymax = s_ymax.max(a.1).max(b.1);
+        lens.push((b.0 - a.0).hypot(b.1 - a.1));
+    }
+    for t in texts {
+        s_xmin = s_xmin.min(t.x);
+        s_ymin = s_ymin.min(t.y);
+        s_xmax = s_xmax.max(t.x);
+        s_ymax = s_ymax.max(t.y);
+    }
+    let sheet_w = (s_xmax - s_xmin).max(1e-6);
+    let sheet_h = (s_ymax - s_ymin).max(1e-6);
+    let sheet_area = sheet_w * sheet_h;
+    lens.sort_by(|a, b| a.total_cmp(b));
+    let p10_len = lens[lens.len() / 10];
+    let snap_tol = (p10_len * 0.02).clamp(1e-3, 1.0);
+
+    // Connected components of orthogonal segments via R*-tree
+    use rstar::primitives::{GeomWithData, Rectangle};
+    use rstar::{RTree, AABB};
+    let n_segs = ortho_segs.len();
+    let seg_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = ortho_segs
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b, _))| {
+            GeomWithData::new(
+                Rectangle::from_corners([a.0.min(b.0), a.1.min(b.1)], [a.0.max(b.0), a.1.max(b.1)]),
+                i,
+            )
+        })
+        .collect();
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    let mut parent: Vec<usize> = (0..n_segs).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (i, &(a, b, _)) in ortho_segs.iter().enumerate() {
+        let env = AABB::from_corners(
+            [a.0.min(b.0) - snap_tol, a.1.min(b.1) - snap_tol],
+            [a.0.max(b.0) + snap_tol, a.1.max(b.1) + snap_tol],
+        );
+        for cand in seg_tree.locate_in_envelope_intersecting(env) {
+            let j = cand.data;
+            if j > i {
+                let ri = uf_find(&mut parent, i);
+                let rj = uf_find(&mut parent, j);
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut seg_comps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n_segs {
+        let r = uf_find(&mut parent, i);
+        seg_comps.entry(r).or_default().push(i);
+    }
+
+    // Polygonize each component into rectangular cell faces!
+    let mut raw_cells: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // (x0, y0, x1, y1, area)
+    for (_root, idxs) in &seg_comps {
+        if idxs.len() < 6 || idxs.len() > 8_000 {
+            continue;
+        }
+        let n_h = idxs.iter().filter(|&&i| ortho_segs[i].2).count();
+        let n_v = idxs.len() - n_h;
+        if n_h < 3 || n_v < 3 {
+            continue;
+        }
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        let mut comp_segs = Vec::with_capacity(idxs.len());
+        for &i in idxs {
+            let (a, b, _) = ortho_segs[i];
+            bx0 = bx0.min(a.0).min(b.0);
+            by0 = by0.min(a.1).min(b.1);
+            bx1 = bx1.max(a.0).max(b.0);
+            by1 = by1.max(a.1).max(b.1);
+            comp_segs.push((a, b));
+        }
+        let texts_in = texts
+            .iter()
+            .filter(|t| t.x >= bx0 - 2.0 && t.x <= bx1 + 2.0 && t.y >= by0 - 2.0 && t.y <= by1 + 2.0)
+            .count();
+        if texts_in < 2 {
+            continue;
+        }
+        let cycles = topology::extract_cycles_from_open_segments(&comp_segs, snap_tol.max(0.05));
+        for poly in cycles {
+            let area = topology::contour_signed_area(&poly).abs();
+            if area <= 0.0 {
+                continue;
+            }
+            let mut cx0 = f64::INFINITY;
+            let mut cy0 = f64::INFINITY;
+            let mut cx1 = f64::NEG_INFINITY;
+            let mut cy1 = f64::NEG_INFINITY;
+            for p in &poly {
+                cx0 = cx0.min(p[0]);
+                cy0 = cy0.min(p[1]);
+                cx1 = cx1.max(p[0]);
+                cy1 = cy1.max(p[1]);
+            }
+            let cw = cx1 - cx0;
+            let ch = cy1 - cy0;
+            if cw.min(ch) <= snap_tol * 2.0 {
+                continue;
+            }
+            if area / (cw * ch).max(1e-9) < 0.90 {
+                continue;
+            }
+            raw_cells.push((cx0, cy0, cx1, cy1, area));
+        }
+    }
+    if raw_cells.len() < 4 {
+        return Vec::new();
+    }
+
+    // Discard giant outer sheet border faces (this detaches titleblocks from outer frame!)
+    let mut sorted_areas: Vec<f64> = raw_cells.iter().map(|c| c.4).collect();
+    sorted_areas.sort_by(|a, b| a.total_cmp(b));
+    let med_area = sorted_areas[sorted_areas.len() / 2];
+    let has_ext = seg_comps.len() > 1
+        || !native_tables.is_empty()
+        || raw_cells.iter().any(|c| (c.2 - c.0) > sheet_w * 0.45 && (c.3 - c.1) > sheet_h * 0.40)
+        || (sorted_areas[sorted_areas.len() - 1] > sheet_area * 0.18
+            && sorted_areas[sorted_areas.len() - 1] > med_area * 6.0);
+
+    let mut discarded_border = false;
+    let mut cell_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for (cx0, cy0, cx1, cy1, area) in raw_cells {
+        let cw = cx1 - cx0;
+        let ch = cy1 - cy0;
+        if cw > sheet_w * 0.45 && ch > sheet_h * 0.40 {
+            discarded_border = true;
+            continue;
+        }
+        if has_ext && area > sheet_area * 0.18 {
+            discarded_border = true;
+            continue;
+        }
+        cell_boxes.push((cx0, cy0, cx1, cy1));
+    }
+    if cell_boxes.len() < 4 {
+        return Vec::new();
+    }
+
+    // Group adjacent cells into individual tables
+    let min_cell_dim = cell_boxes
+        .iter()
+        .map(|b| (b.2 - b.0).min(b.3 - b.1))
+        .fold(f64::INFINITY, f64::min);
+    let cell_buf = (min_cell_dim * 0.15).max(snap_tol * 2.0).min(2.0);
+    let nc = cell_boxes.len();
+    let cell_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = cell_boxes
+        .iter()
+        .enumerate()
+        .map(|(i, &(x0, y0, x1, y1))| GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i))
+        .collect();
+    let cell_tree = RTree::bulk_load(cell_items);
+    let mut c_parent: Vec<usize> = (0..nc).collect();
+    for (i, &(x0, y0, x1, y1)) in cell_boxes.iter().enumerate() {
+        let env = AABB::from_corners([x0 - cell_buf, y0 - cell_buf], [x1 + cell_buf, y1 + cell_buf]);
+        for cand in cell_tree.locate_in_envelope_intersecting(env) {
+            let j = cand.data;
+            if j > i {
+                let ri = uf_find(&mut c_parent, i);
+                let rj = uf_find(&mut c_parent, j);
+                if ri != rj {
+                    c_parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut tbl_comps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..nc {
+        let r = uf_find(&mut c_parent, i);
+        tbl_comps.entry(r).or_default().push(i);
+    }
+
+    let cluster_coords = |mut vals: Vec<f64>, tol: f64| -> Vec<f64> {
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mut out: Vec<f64> = Vec::new();
+        for v in vals {
+            if let Some(last) = out.last_mut() {
+                if (v - *last).abs() <= tol {
+                    *last = 0.5 * (*last + v);
+                    continue;
+                }
+            }
+            out.push(v);
+        }
+        out
+    };
+    let nearest_idx = |val: f64, edges: &[f64]| -> usize {
+        edges
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - val).abs().total_cmp(&(b.1 - val).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut tables_out = Vec::new();
+
+    for (_root, comp) in tbl_comps {
+        if comp.len() < 4 {
+            continue;
+        }
+        let mut tx0 = f64::INFINITY;
+        let mut ty0 = f64::INFINITY;
+        let mut tx1 = f64::NEG_INFINITY;
+        let mut ty1 = f64::NEG_INFINITY;
+        let mut min_cw = f64::INFINITY;
+        let mut min_ch = f64::INFINITY;
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            tx0 = tx0.min(x0);
+            ty0 = ty0.min(y0);
+            tx1 = tx1.max(x1);
+            ty1 = ty1.max(y1);
+            min_cw = min_cw.min(x1 - x0);
+            min_ch = min_ch.min(y1 - y0);
+        }
+        let tw = tx1 - tx0;
+        let th = ty1 - ty0;
+        if tw <= 1e-3 || th <= 1e-3 || tw.max(th) / tw.min(th).max(1e-6) > 15.0 {
+            continue;
+        }
+        if (has_ext || discarded_border) && tw > sheet_w * 0.80 && th > sheet_h * 0.75 {
+            continue;
+        }
+        // Skip if overlaps native ACAD_TABLE
+        let overlaps_native = native_tables.iter().any(|nt| {
+            let ix0 = tx0.max(nt.bbox[0]);
+            let iy0 = ty0.max(nt.bbox[1]);
+            let ix1 = tx1.min(nt.bbox[2]);
+            let iy1 = ty1.min(nt.bbox[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return false;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = tw * th
+                + (nt.bbox[2] - nt.bbox[0]).max(0.0) * (nt.bbox[3] - nt.bbox[1]).max(0.0)
+                - inter;
+            inter / uni.max(1e-6) > 0.45
+        });
+        if overlaps_native {
+            continue;
+        }
+
+        // Assign each text inside table bbox to at most ONE cell (exact cover first, else nearest padded cell)
+        let pad = (min_cw.min(min_ch) * 0.15).min(1.5);
+        let mut cell_txts: Vec<Vec<&TextItem>> = vec![Vec::new(); comp.len()];
+        for t in texts {
+            if t.x < tx0 - pad || t.x > tx1 + pad || t.y < ty0 - pad || t.y > ty1 + pad {
+                continue;
+            }
+            let mut chosen: Option<usize> = None;
+            for (li, &ci) in comp.iter().enumerate() {
+                let (x0, y0, x1, y1) = cell_boxes[ci];
+                if t.x >= x0 && t.x <= x1 && t.y >= y0 && t.y <= y1 {
+                    chosen = Some(li);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                let mut best_d = f64::INFINITY;
+                for (li, &ci) in comp.iter().enumerate() {
+                    let (x0, y0, x1, y1) = cell_boxes[ci];
+                    if t.x >= x0 - pad && t.x <= x1 + pad && t.y >= y0 - pad && t.y <= y1 + pad {
+                        let dx = (x0 - t.x).max(0.0).max(t.x - x1);
+                        let dy = (y0 - t.y).max(0.0).max(t.y - y1);
+                        let d = dx.hypot(dy);
+                        if d < best_d {
+                            best_d = d;
+                            chosen = Some(li);
+                        }
+                    }
+                }
+            }
+            if let Some(li) = chosen {
+                cell_txts[li].push(t);
+            }
+        }
+        let populated = cell_txts.iter().filter(|v| !v.is_empty()).count();
+        if populated < 2 {
+            continue;
+        }
+
+        let x_tol = (min_cw * 0.12).max(snap_tol * 2.0);
+        let y_tol = (min_ch * 0.12).max(snap_tol * 2.0);
+        let mut xs_raw = Vec::with_capacity(comp.len() * 2);
+        let mut ys_raw = Vec::with_capacity(comp.len() * 2);
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            xs_raw.push(x0);
+            xs_raw.push(x1);
+            ys_raw.push(y0);
+            ys_raw.push(y1);
+        }
+        let x_edges = cluster_coords(xs_raw, x_tol);
+        let mut y_edges = cluster_coords(ys_raw, y_tol);
+        y_edges.reverse(); // top-to-bottom!
+        if x_edges.len() < 3 || y_edges.len() < 3 || y_edges.len() > 100 || x_edges.len() > 50 {
+            continue;
+        }
+        let n_rows = y_edges.len() - 1;
+        let n_cols = x_edges.len() - 1;
+        let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
+        let mut cells_meta: Vec<GridCellItem> = Vec::new();
+
+        for (li, &ci) in comp.iter().enumerate() {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            let c0 = nearest_idx(x0, &x_edges).min(n_cols - 1);
+            let c1 = nearest_idx(x1, &x_edges).max(c0 + 1).min(n_cols);
+            let r0 = nearest_idx(y1, &y_edges).min(n_rows - 1);
+            let r1 = nearest_idx(y0, &y_edges).max(r0 + 1).min(n_rows);
+            let items = &mut cell_txts[li];
+            if !items.is_empty() {
+                items.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+                let txt = items.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+                grid[r0][c0] = txt.clone();
+                cells_meta.push(GridCellItem {
+                    r0,
+                    c0,
+                    rowspan: r1 - r0,
+                    colspan: c1 - c0,
+                    text: txt,
+                });
+            }
+        }
+        cells_meta.sort_by_key(|c| (c.r0, c.c0));
+        let rows_str: Vec<String> = grid
+            .iter()
+            .map(|r| r.join("  |  ").trim_end_matches(|c| c == ' ' || c == '|').to_string())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if rows_str.len() >= 2 {
+            tables_out.push(GridTableItem {
+                source: "line_grid",
+                bbox: [r2(tx0), r2(ty0), r2(tx1), r2(ty1)],
+                row_count: n_rows,
+                col_count: n_cols,
+                cell_count: comp.len(),
+                rows: rows_str,
+                grid,
+                cells: cells_meta,
+            });
+        }
+    }
+    tables_out.sort_by(|a, b| b.bbox[3].total_cmp(&a.bbox[3]).then_with(|| a.bbox[0].total_cmp(&b.bbox[0])));
+    tables_out.truncate(16);
+    let _ = apply_r;
+    tables_out
+}
+
+pub fn stats_impl(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    layer_filter: Option<&str>,
+    region_bbox: Option<(f64, f64, f64, f64)>,
+) -> Result<StatsOutput, String> {
+    let path = Path::new(path_str);
+    let (doc, probe) = load_cad_doc(path)?;
+    let layer_states = build_layer_states(&doc);
+    let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
+    let ucs_deg = if auto_rotate {
+        detect_ucs_deg(&doc, &raw_layout, &ents, &layer_states)
+    } else {
+        0.0
+    };
+    let do_rot = ucs_deg.abs() > 1.0;
+    let rad = -ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let blk_bboxes = if region_bbox.is_some() {
+        compute_block_bboxes(&doc, &layer_states)
+    } else {
+        HashMap::new()
+    };
+    let norm_region = region_bbox.map(|(x0, y0, x1, y1)| (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+
+    struct BlkAcc {
+        count: usize,
+        layers: HashSet<String>,
+        dynamic_count: usize,
+        sample_attribs: Vec<HashMap<String, String>>,
+    }
+    struct LyAcc {
+        entity_count: usize,
+        total_length: f64,
+        closed_area: f64,
+        types: HashMap<String, usize>,
+    }
+
+    let mut blk_map: HashMap<String, BlkAcc> = HashMap::new();
+    let mut ly_map: HashMap<String, LyAcc> = HashMap::new();
+    let mut vis_entities = 0usize;
+    let mut total_inserts = 0usize;
+    let mut total_length = 0.0;
+    let mut total_area = 0.0;
+
+    // If whole drawing is wrapped inside 1..4 top-level INSERT blocks (e.g. 10-15), expand 1 level for real length/area stats
+    let top_vis_count = ents.iter().filter(|&&e| entity_is_visible(e, &layer_states)).count();
+    let mut expanded_work: Vec<(&EntityType, f64)> = Vec::with_capacity(ents.len());
+    if top_vis_count <= 4
+        && ents
+            .iter()
+            .any(|&e| entity_is_visible(e, &layer_states) && matches!(e, EntityType::Insert(_)))
+    {
+        for &e in &ents {
+            if !entity_is_visible(e, &layer_states) {
+                continue;
+            }
+            if let EntityType::Insert(ins) = e {
+                if let Some(br) = doc.block_records.get(&ins.block_name) {
+                    if br.entity_handles.len() >= 8 {
+                        let sc = 0.5 * (ins.x_scale().abs() + ins.y_scale().abs());
+                        for &bh in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                expanded_work.push((be, sc));
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            expanded_work.push((e, 1.0));
+        }
+    } else {
+        for &e in &ents {
+            expanded_work.push((e, 1.0));
+        }
+    }
+
+    for (e, sc) in expanded_work {
+        if !entity_is_visible(e, &layer_states) {
+            continue;
+        }
+        let ly = &e.common().layer;
+        if let Some(lf) = layer_filter {
+            if ly != lf {
+                continue;
+            }
+        }
+        if let Some((rx0, ry0, rx1, ry1)) = norm_region {
+            let Some((x0, y0, x1, y1)) = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+                continue;
+            };
+            if x1 < rx0 || x0 > rx1 || y1 < ry0 || y0 > ry1 {
+                continue;
+            }
+        }
+
+        vis_entities += 1;
+        let dt = dxftype_name(e);
+        let (elen_raw, earea_raw) = entity_length_and_area(e);
+        let elen = elen_raw * sc;
+        let earea = earea_raw * sc * sc;
+        total_length += elen;
+        total_area += earea;
+
+        let lacc = ly_map.entry(ly.clone()).or_insert_with(|| LyAcc {
+            entity_count: 0,
+            total_length: 0.0,
+            closed_area: 0.0,
+            types: HashMap::new(),
+        });
+        lacc.entity_count += 1;
+        lacc.total_length += elen;
+        lacc.closed_area += earea;
+        *lacc.types.entry(dt.to_string()).or_insert(0) += 1;
+
+        if let EntityType::Insert(ins) = e {
+            total_inserts += 1;
+            let bname = decode_cad_text_rs(&ins.block_name);
+            let is_dyn = ins.block_name.starts_with("*U");
+            let bacc = blk_map.entry(bname).or_insert_with(|| BlkAcc {
+                count: 0,
+                layers: HashSet::new(),
+                dynamic_count: 0,
+                sample_attribs: Vec::new(),
+            });
+            bacc.count += 1;
+            bacc.layers.insert(ly.clone());
+            if is_dyn {
+                bacc.dynamic_count += 1;
+            }
+            if !ins.attributes.is_empty() && bacc.sample_attribs.len() < 5 {
+                let mut m = HashMap::new();
+                for a in &ins.attributes {
+                    let v = decode_cad_text_rs(&a.value).trim().to_string();
+                    if !v.is_empty() {
+                        m.insert(decode_cad_text_rs(&a.tag), v);
+                    }
+                }
+                if !m.is_empty() {
+                    bacc.sample_attribs.push(m);
+                }
+            }
+        }
+    }
+
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let mut by_block: Vec<BlockStatRow> = blk_map
+        .into_iter()
+        .map(|(block, acc)| {
+            let mut layers: Vec<String> = acc.layers.into_iter().collect();
+            layers.sort();
+            BlockStatRow {
+                block,
+                count: acc.count,
+                layers,
+                dynamic_count: acc.dynamic_count,
+                sample_attribs: acc.sample_attribs,
+            }
+        })
+        .collect();
+    by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
+
+    let mut by_layer: Vec<LayerStatRow> = ly_map
+        .into_iter()
+        .map(|(layer, acc)| LayerStatRow {
+            layer,
+            entity_count: acc.entity_count,
+            total_length: r3(acc.total_length),
+            closed_area: r3(acc.closed_area),
+            types: acc.types,
+        })
+        .collect();
+    by_layer.sort_by(|a, b| {
+        b.entity_count
+            .cmp(&a.entity_count)
+            .then_with(|| a.layer.cmp(&b.layer))
+    });
+
+    Ok(StatsOutput {
+        probe,
+        active_layout: decode_cad_text_rs(&raw_layout),
+        ucs_deg,
+        total_visible_entities: vis_entities,
+        total_inserts,
+        total_linear_length: r3(total_length),
+        total_closed_area: r3(total_area),
+        by_block,
+        by_layer,
+    })
+}
+
+#[cfg(feature = "python")]
+fn map_err(e: String) -> PyErr {
+    if e.starts_with("FileNotFound:") {
+        PyFileNotFoundError::new_err(e)
+    } else if e.starts_with("EmptyFile:")
+        || e.starts_with("Layout '")
+        || e.starts_with("Unsupported")
+        || e.starts_with("InvalidBBox:")
+    {
+        PyValueError::new_err(e)
+    } else {
+        PyRuntimeError::new_err(e)
+    }
+}
+
+pub const CORE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-pure-rust-acadrust-0.6.9");
+
+// ---------------------------------------------------------------------------
+// PyO3 Module Exports (enabled only with `--features python`)
+// ---------------------------------------------------------------------------
+#[cfg(feature = "python")]
+#[pyfunction]
+fn version() -> &'static str {
+    CORE_VERSION
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn probe_file(py: Python<'_>, path: String) -> PyResult<String> {
+    let out = py.allow_threads(|| {
+        let (_doc, probe) = load_cad_doc(Path::new(&path))?;
+        serde_json::to_string(&probe).map_err(|e| e.to_string())
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn inspect_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = inspect_impl(&path, &layout_owned, auto_rotate)?;
+        let vis = res.visible_entities;
+        let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
+        drop(res);
+        maybe_trim_heap(vis);
+        Ok(s)
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None))]
+fn stats_file(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+    layer_filter: Option<String>,
+    region_bbox: Option<(f64, f64, f64, f64)>,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = stats_impl(&path, &layout_owned, auto_rotate, layer_filter.as_deref(), region_bbox)?;
+        let vis = res.total_visible_entities;
+        let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
+        drop(res);
+        maybe_trim_heap(vis);
+        Ok(s)
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn clear_cache() {
+    render::clear_rust_doc_cache();
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=980, max_kb=98, font_path=None, ctb_path=None, coord_grid=false))]
+fn render_file(
+    py: Python<'_>,
+    path: String,
+    out_path: String,
+    layout: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    max_kb: usize,
+    font_path: Option<String>,
+    ctb_path: Option<String>,
+    coord_grid: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let theme_owned = theme.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            render::render_file_ex(
+                &path,
+                &out_path,
+                &layout_owned,
+                auto_rotate,
+                &theme_owned,
+                bbox,
+                max_px,
+                max_kb,
+                font_path.as_deref(),
+                ctb_path.as_deref(),
+                coord_grid,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust renderer panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => {
+                let vis = outcome.visible_entities;
+                let s = serde_json::to_string(&outcome).map_err(|e| e.to_string())?;
+                maybe_trim_heap(vis);
+                Ok(s)
+            }
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, font_path=None, ctb_path=None, coord_grid=false))]
+fn export_pdf_file(
+    py: Python<'_>,
+    path: String,
+    out_path: String,
+    layout: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox: Option<(f64, f64, f64, f64)>,
+    font_path: Option<String>,
+    ctb_path: Option<String>,
+    coord_grid: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let theme_owned = theme.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            pdf_export::export_pdf_impl(
+                &path,
+                &out_path,
+                &layout_owned,
+                auto_rotate,
+                &theme_owned,
+                bbox,
+                font_path.as_deref(),
+                ctb_path.as_deref(),
+                coord_grid,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust PDF exporter panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => {
+                let s = serde_json::to_string(&outcome).map_err(|e| e.to_string())?;
+                Ok(s)
+            }
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, export_dir=None, export_pdf=None, theme="color", max_px=980, max_kb=98))]
+fn frames_file(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+    export_dir: Option<String>,
+    export_pdf: Option<String>,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let theme_owned = theme.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            topology::frames_impl(
+                &path,
+                &layout_owned,
+                auto_rotate,
+                export_dir.as_deref(),
+                export_pdf.as_deref(),
+                &theme_owned,
+                max_px,
+                max_kb,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust frames panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn audit_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            topology::audit_impl(&path, &layout_owned, auto_rotate)
+        }));
+        match res {
+            Err(_) => Err("Rust audit panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path_a, path_b, layout="auto", auto_rotate=true, tol=5.0, redline_pdf=None, redline_jpg=None))]
+fn diff_files(
+    py: Python<'_>,
+    path_a: String,
+    path_b: String,
+    layout: &str,
+    auto_rotate: bool,
+    tol: f64,
+    redline_pdf: Option<String>,
+    redline_jpg: Option<String>,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            topology::diff_impl(
+                &path_a,
+                &path_b,
+                &layout_owned,
+                auto_rotate,
+                tol,
+                redline_pdf.as_deref(),
+                redline_jpg.as_deref(),
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust diff panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pymodule]
+fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(probe_file, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_file, m)?)?;
+    m.add_function(wrap_pyfunction!(stats_file, m)?)?;
+    m.add_function(wrap_pyfunction!(render_file, m)?)?;
+    m.add_function(wrap_pyfunction!(export_pdf_file, m)?)?;
+    m.add_function(wrap_pyfunction!(frames_file, m)?)?;
+    m.add_function(wrap_pyfunction!(audit_file, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_files, m)?)?;
+    Ok(())
+}

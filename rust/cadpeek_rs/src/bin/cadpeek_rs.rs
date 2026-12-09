@@ -1,0 +1,749 @@
+//! `cadpeek-rs` — Standalone zero-Python, zero-ODA, zero-PyMuPDF CAD engineering CLI.
+//!
+//! Single native Rust binary (~8–12 MB) capable of:
+//! - Reading binary DWG (AC1009–AC1032) & DXF natively (`acadrust`)
+//! - Inspecting text, dimensions, ACAD_TABLE, MULTILEADER, XREF, layers, UCS
+//! - Headless color/dark/bw JPEG rendering with PaperSpace VIEWPORTs, CTB, linetypes & grid (`tiny-skia`)
+//! - Vector PDF export with CJK font subsetting & multi-page `--layout all` (`krilla`)
+//! - Multi-frame sheet detection (`frames`), BOM/length/area stats (`stats`)
+//! - Dimension/leader/topology area audit (`audit` via `rstar` + `i_overlay`)
+//! - 3-tier revision diff with redline vector PDF & JPEG (`diff`)
+
+use _rust_core::pdf_export::export_pdf_impl;
+use _rust_core::render::{load_font_bytes, render_file_ex};
+use _rust_core::topology::{audit_impl, diff_impl, frames_impl};
+use _rust_core::{inspect_impl, stats_impl, CORE_VERSION};
+use clap::{Parser, Subcommand};
+use regex::RegexBuilder;
+use serde::Serialize;
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "maiyulao-cad",
+    version = CORE_VERSION,
+    about = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD DWG/DXF inspector, renderer, vector PDF & audit CLI (zero Python/ODA)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Environment & built-in pure-Rust engine self-check
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect CAD drawing structure, texts, dimensions, tables & optional preview JPG
+    Inspect {
+        file: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long)]
+        preview: Option<String>,
+        #[arg(long, default_value = "color")]
+        theme: String,
+        #[arg(long)]
+        ctb: Option<String>,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long, default_value_t = 980)]
+        max_px: u32,
+        #[arg(long, default_value_t = 98)]
+        max_kb: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search text, MTEXT, MULTILEADER, DIMENSION & ACAD_TABLE cells with CAD coordinates
+    Search {
+        file: String,
+        pattern: String,
+        #[arg(long)]
+        regex: bool,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render full drawing or cropped region (--bbox or --norm) to compressed JPEG
+    Crop {
+        file: String,
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        /// CAD world bbox: xmin,ymin,xmax,ymax
+        #[arg(long)]
+        bbox: Option<String>,
+        /// Normalized bbox [0..1]: u0,v0,u1,v1
+        #[arg(long)]
+        norm: Option<String>,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long, default_value = "color")]
+        theme: String,
+        #[arg(long, default_value_t = 1200)]
+        max_px: u32,
+        #[arg(long, default_value_t = 120)]
+        max_kb: usize,
+        #[arg(long)]
+        ctb: Option<String>,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long)]
+        font: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export pure-Rust vector PDF (supports --layout all multi-page & CJK font subsetting)
+    Pdf {
+        file: String,
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long, default_value = "color")]
+        theme: String,
+        #[arg(long)]
+        bbox: Option<String>,
+        #[arg(long)]
+        ctb: Option<String>,
+        #[arg(long)]
+        grid: bool,
+        #[arg(long)]
+        font: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detect multi-frame drawing sheets and optionally batch-export JPGs / multi-page PDF
+    Frames {
+        file: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long)]
+        export_dir: Option<String>,
+        #[arg(long)]
+        export_pdf: Option<String>,
+        #[arg(long, default_value = "color")]
+        theme: String,
+        #[arg(long, default_value_t = 980)]
+        max_px: u32,
+        #[arg(long, default_value_t = 98)]
+        max_kb: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute block BOM counts, per-layer lengths & closed areas (optional CSV export)
+    Stats {
+        file: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long)]
+        layer: Option<String>,
+        #[arg(long)]
+        bbox: Option<String>,
+        #[arg(long)]
+        csv_dir: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Engineering audit: dimension override anomalies, rstar leader binding & i_overlay closed-loop areas
+    Audit {
+        file: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 3-tier spatial/semantic revision diff between two CAD files with optional redline PDF/JPG
+    Diff {
+        file_a: String,
+        file_b: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long, default_value_t = 5.0)]
+        tol: f64,
+        #[arg(long)]
+        pdf: Option<String>,
+        #[arg(long)]
+        jpg: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
+    let parts: Vec<&str> = s.split(',').map(|x| x.trim()).collect();
+    if parts.len() != 4 {
+        return Err(format!("Expected 4 comma-separated numbers, got: '{s}'"));
+    }
+    let x0: f64 = parts[0].parse().map_err(|_| format!("Invalid float: {}", parts[0]))?;
+    let y0: f64 = parts[1].parse().map_err(|_| format!("Invalid float: {}", parts[1]))?;
+    let x1: f64 = parts[2].parse().map_err(|_| format!("Invalid float: {}", parts[2]))?;
+    let y1: f64 = parts[3].parse().map_err(|_| format!("Invalid float: {}", parts[3]))?;
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return Err("BBox coordinates must be finite".to_string());
+    }
+    Ok((x0, y0, x1, y1))
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+#[derive(Serialize)]
+struct SearchHit {
+    source: &'static str,
+    text: String,
+    x: f64,
+    y: f64,
+    layer: String,
+    suggested_bbox: [f64; 4],
+}
+
+#[derive(Serialize)]
+struct SearchOutput {
+    ok: bool,
+    query: String,
+    active_layout: String,
+    hit_count: usize,
+    hits: Vec<SearchHit>,
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Doctor { json } => {
+            let font_ok = load_font_bytes(None).is_some();
+            if json {
+                let obj = serde_json::json!({
+                    "ok": true,
+                    "version": CORE_VERSION,
+                    "runtime": "pure-rust-standalone",
+                    "python_required": false,
+                    "oda_required": false,
+                    "engines": {
+                        "parser": "acadrust 0.6.9",
+                        "rasterizer": "tiny-skia 0.11 + fontdue 0.9",
+                        "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
+                        "topology": "i_overlay 9.2 + planar half-edge",
+                        "spatial_index": "rstar 0.14",
+                        "ctb_parser": "native flate2"
+                    },
+                    "cjk_font_detected": font_ok
+                });
+                println!("{}", serde_json::to_string_pretty(&obj).unwrap());
+            } else {
+                println!("cadpeek-rs {}", CORE_VERSION);
+                println!("Runtime     : Pure-Rust standalone (ZERO Python / ZERO ODA / ZERO PyMuPDF)");
+                println!("Parser      : acadrust 0.6.9 (native binary DWG AC1009..AC1032 + DXF)");
+                println!("Rasterizer  : tiny-skia 0.11 + fontdue 0.9 (PaperSpace VIEWPORT + CTB + Grid)");
+                println!("Vector PDF  : krilla 0.8 (multi-page + CJK font subsetting + searchable text)");
+                println!("Topology    : i_overlay 9.2 + rstar 0.14 (unbounded segment stitching)");
+                println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
+            }
+        }
+        Commands::Inspect {
+            file,
+            layout,
+            no_rotate,
+            preview,
+            theme,
+            ctb,
+            grid,
+            max_px,
+            max_kb,
+            json,
+        } => {
+            let res = inspect_impl(&file, &layout, !no_rotate)?;
+            let preview_out = if let Some(ref p) = preview {
+                Some(render_file_ex(
+                    &file,
+                    p,
+                    &layout,
+                    !no_rotate,
+                    &theme,
+                    None,
+                    max_px,
+                    max_kb,
+                    None,
+                    ctb.as_deref(),
+                    grid,
+                )?)
+            } else {
+                None
+            };
+            if json {
+                let val = serde_json::json!({
+                    "inspect": res,
+                    "preview": preview_out
+                });
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            } else {
+                println!("File         : {}", file);
+                println!(
+                    "Version      : {} ({:.1} KB)",
+                    res.probe.version_code.as_deref().unwrap_or("DXF/unknown"),
+                    res.probe.file_size_bytes as f64 / 1024.0
+                );
+                println!("Active Layout: {} (UCS={:.1} deg)", res.active_layout, res.ucs_deg);
+                println!("Visible Ents : {}", res.visible_entities);
+                if let Some(ref bb) = res.bbox {
+                    println!(
+                        "Smart BBox   : [{:.1}, {:.1}] -> [{:.1}, {:.1}] ({:.1} x {:.1})",
+                        bb.xmin, bb.ymin, bb.xmax, bb.ymax, bb.width, bb.height
+                    );
+                }
+                println!(
+                    "Extracted    : {} texts ({} rows, {} vertical), {} dims, {} tables ({} native + {} grid), {} xrefs",
+                    res.texts.len(),
+                    res.text_rows.len(),
+                    res.vertical_labels.len(),
+                    res.dims.len(),
+                    res.native_tables.len() + res.grid_tables.len(),
+                    res.native_tables.len(),
+                    res.grid_tables.len(),
+                    res.xrefs.len()
+                );
+                if res.layouts.len() > 1 {
+                    let names: Vec<String> = res
+                        .layouts
+                        .iter()
+                        .map(|l| format!("{}({})", l.name, l.entities))
+                        .collect();
+                    println!("Layouts      : {}", names.join(", "));
+                }
+                if res.probe.tianzheng_suspected {
+                    println!("WARNING      : Tianzheng markers detected: {:?}", res.probe.tianzheng_markers);
+                }
+                if let Some(po) = preview_out {
+                    println!(
+                        "Preview JPG  : {} ({}x{}, {:.1} KB, drawn={})",
+                        po.out_path, po.width, po.height, po.size_kb, po.drawn_primitives
+                    );
+                }
+            }
+        }
+        Commands::Search {
+            file,
+            pattern,
+            regex,
+            layout,
+            no_rotate,
+            json,
+        } => {
+            let res = inspect_impl(&file, &layout, !no_rotate)?;
+            let span = res
+                .bbox
+                .as_ref()
+                .map(|b| (b.width.max(b.height) * 0.08).max(50.0))
+                .unwrap_or(500.0);
+            let re = if regex {
+                Some(
+                    RegexBuilder::new(&pattern)
+                        .case_insensitive(true)
+                        .build()
+                        .map_err(|e| format!("Invalid regex: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let needle_l = pattern.to_lowercase();
+            let matches = |s: &str| -> bool {
+                if let Some(ref r) = re {
+                    r.is_match(s)
+                } else {
+                    s.to_lowercase().contains(&needle_l)
+                }
+            };
+            let r2 = |v: f64| (v * 100.0).round() / 100.0;
+            let mut hits = Vec::new();
+            for t in &res.texts {
+                if matches(&t.text) {
+                    hits.push(SearchHit {
+                        source: "TEXT",
+                        text: t.text.clone(),
+                        x: t.x,
+                        y: t.y,
+                        layer: t.layer.clone(),
+                        suggested_bbox: [r2(t.x - span), r2(t.y - span), r2(t.x + span), r2(t.y + span)],
+                    });
+                }
+            }
+            for vl in &res.vertical_labels {
+                if matches(&vl.text) {
+                    hits.push(SearchHit {
+                        source: "VERTICAL_LABEL",
+                        text: vl.text.clone(),
+                        x: vl.x,
+                        y: vl.y,
+                        layer: vl.layer.clone(),
+                        suggested_bbox: [r2(vl.x - span), r2(vl.y - span), r2(vl.x + span), r2(vl.y + span)],
+                    });
+                }
+            }
+            for d in &res.dims {
+                if matches(&d.shown) {
+                    hits.push(SearchHit {
+                        source: "DIM",
+                        text: d.shown.clone(),
+                        x: d.x,
+                        y: d.y,
+                        layer: d.layer.clone(),
+                        suggested_bbox: [r2(d.x - span), r2(d.y - span), r2(d.x + span), r2(d.y + span)],
+                    });
+                }
+            }
+            let out = SearchOutput {
+                ok: true,
+                query: pattern,
+                active_layout: res.active_layout,
+                hit_count: hits.len(),
+                hits,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                println!("Layout: {} | Hits: {}", out.active_layout, out.hit_count);
+                for (i, h) in out.hits.iter().take(50).enumerate() {
+                    println!(
+                        "  {:>2}. [{} | {}] ({:.1}, {:.1}) {}",
+                        i + 1,
+                        h.source,
+                        h.layer,
+                        h.x,
+                        h.y,
+                        h.text
+                    );
+                }
+            }
+        }
+        Commands::Crop {
+            file,
+            out,
+            bbox,
+            norm,
+            layout,
+            no_rotate,
+            theme,
+            max_px,
+            max_kb,
+            ctb,
+            grid,
+            font,
+            json,
+        } => {
+            let resolved_bbox = if let Some(ref b) = bbox {
+                Some(parse_bbox4(b)?)
+            } else if let Some(ref n) = norm {
+                let (u0, v0, u1, v1) = parse_bbox4(n)?;
+                let ins = inspect_impl(&file, &layout, !no_rotate)?;
+                let bb = ins
+                    .bbox
+                    .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
+                Some((
+                    bb.xmin + bb.width * u0.min(u1),
+                    bb.ymin + bb.height * v0.min(v1),
+                    bb.xmin + bb.width * u0.max(u1),
+                    bb.ymin + bb.height * v0.max(v1),
+                ))
+            } else {
+                None
+            };
+            let res = render_file_ex(
+                &file,
+                &out,
+                &layout,
+                !no_rotate,
+                &theme,
+                resolved_bbox,
+                max_px,
+                max_kb,
+                font.as_deref(),
+                ctb.as_deref(),
+                grid,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
+                    res.out_path,
+                    res.width,
+                    res.height,
+                    res.size_kb,
+                    res.drawn_primitives,
+                    res.text_drawn,
+                    res.layout
+                );
+            }
+        }
+        Commands::Pdf {
+            file,
+            out,
+            layout,
+            no_rotate,
+            theme,
+            bbox,
+            ctb,
+            grid,
+            font,
+            json,
+        } => {
+            let bb = match bbox {
+                Some(ref s) => Some(parse_bbox4(s)?),
+                None => None,
+            };
+            let res = export_pdf_impl(
+                &file,
+                &out,
+                &layout,
+                !no_rotate,
+                &theme,
+                bb,
+                font.as_deref(),
+                ctb.as_deref(),
+                grid,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Exported Vector PDF {} ({} pages, {:.1} KB)",
+                    res.out_path, res.total_pages, res.size_kb
+                );
+                for (i, p) in res.pages.iter().enumerate() {
+                    println!(
+                        "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
+                        i + 1,
+                        p.label,
+                        p.width_pt,
+                        p.height_pt,
+                        p.drawn_primitives,
+                        p.text_drawn
+                    );
+                }
+            }
+        }
+        Commands::Frames {
+            file,
+            layout,
+            no_rotate,
+            export_dir,
+            export_pdf,
+            theme,
+            max_px,
+            max_kb,
+            json,
+        } => {
+            let res = frames_impl(
+                &file,
+                &layout,
+                !no_rotate,
+                export_dir.as_deref(),
+                export_pdf.as_deref(),
+                &theme,
+                max_px,
+                max_kb,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!("Layout: {} | Detected Frames: {}", res.active_layout, res.frame_count);
+                for f in &res.frames {
+                    println!(
+                        "  #{:>2} [{} | {}] {:.0}x{:.0} bbox={:?} title=\"{}\"",
+                        f.index, f.source, f.layer, f.width, f.height, f.bbox, f.title
+                    );
+                }
+                if let Some(ref p) = res.pdf_path {
+                    println!("Exported Multi-Page PDF: {}", p);
+                }
+            }
+        }
+        Commands::Stats {
+            file,
+            layout,
+            no_rotate,
+            layer,
+            bbox,
+            csv_dir,
+            json,
+        } => {
+            let bb = match bbox {
+                Some(ref s) => Some(parse_bbox4(s)?),
+                None => None,
+            };
+            let res = stats_impl(&file, &layout, !no_rotate, layer.as_deref(), bb)?;
+            if let Some(ref dir) = csv_dir {
+                let d = Path::new(dir);
+                fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
+                let mut b_csv = String::from("block,count,dynamic_count,layers\n");
+                for b in &res.by_block {
+                    b_csv.push_str(&format!(
+                        "{},{},{},{}\n",
+                        csv_escape(&b.block),
+                        b.count,
+                        b.dynamic_count,
+                        csv_escape(&b.layers.join(";"))
+                    ));
+                }
+                fs::write(d.join("blocks.csv"), b_csv)
+                    .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
+
+                let mut l_csv = String::from("layer,entity_count,total_length,closed_area\n");
+                for l in &res.by_layer {
+                    l_csv.push_str(&format!(
+                        "{},{},{:.3},{:.3}\n",
+                        csv_escape(&l.layer),
+                        l.entity_count,
+                        l.total_length,
+                        l.closed_area
+                    ));
+                }
+                fs::write(d.join("layers.csv"), l_csv)
+                    .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:.2}",
+                    res.active_layout,
+                    res.total_visible_entities,
+                    res.total_inserts,
+                    res.total_linear_length,
+                    res.total_closed_area
+                );
+                println!("Top Blocks:");
+                for b in res.by_block.iter().take(10) {
+                    println!("  {:30} x{}", b.block, b.count);
+                }
+                println!("Top Layers:");
+                for l in res.by_layer.iter().take(10) {
+                    println!(
+                        "  {:30} ents={:<6} len={:<12.2} area={:.2}",
+                        l.layer, l.entity_count, l.total_length, l.closed_area
+                    );
+                }
+            }
+        }
+        Commands::Audit {
+            file,
+            layout,
+            no_rotate,
+            json,
+        } => {
+            let res = audit_impl(&file, &layout, !no_rotate)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Audit Layout: {} | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                    res.active_layout,
+                    res.total_dims,
+                    res.dim_anomalies.len(),
+                    res.leader_bindings.len()
+                );
+                println!(
+                    "Topology    : {} open segments -> {} stitched cycles | i_overlay shapes: {} | net area: {:.2}",
+                    res.open_segments_processed,
+                    res.stitched_open_cycles,
+                    res.overlay_shapes_count,
+                    res.total_net_area_cad
+                );
+                for a in res.dim_anomalies.iter().take(15) {
+                    println!(
+                        "  [DIM {}] handle={} shown=\"{}\" measured={:.2} ratio={:?}",
+                        a.severity, a.handle, a.shown, a.measured_cad, a.ratio
+                    );
+                }
+                for ac in res.area_checks.iter().take(10) {
+                    println!(
+                        "  [AREA {}] claimed={:.2} m2 matched={:?} diff={:?}% ({})",
+                        ac.status, ac.claimed_m2, ac.matched_loop_area_m2, ac.rel_diff_pct, ac.text
+                    );
+                }
+            }
+        }
+        Commands::Diff {
+            file_a,
+            file_b,
+            layout,
+            no_rotate,
+            tol,
+            pdf,
+            jpg,
+            json,
+        } => {
+            let res = diff_impl(
+                &file_a,
+                &file_b,
+                &layout,
+                !no_rotate,
+                tol,
+                pdf.as_deref(),
+                jpg.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Diff [{}] A({}) vs B({}): unchanged={}, added={}, removed={}, modified={}",
+                    res.layout,
+                    res.total_a,
+                    res.total_b,
+                    res.unchanged,
+                    res.added,
+                    res.removed,
+                    res.modified
+                );
+                for c in res.changes.iter().take(20) {
+                    println!(
+                        "  [{:>8}] {} @ {} ({})",
+                        c.status, c.entity_type, c.layer, c.detail
+                    );
+                }
+                if let Some(ref p) = res.redline_pdf {
+                    println!("Redline Vector PDF: {}", p);
+                }
+                if let Some(ref j) = res.redline_jpg {
+                    println!("Redline JPG       : {}", j);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

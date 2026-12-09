@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "maiyulao-cad"
+version = "6.3.1"
+requires-python = ">=3.10"
+
+[tool.maturin]
+module-name = "cadpeek._rust_core"
+python-source = "../../src"
+features = ["python"]

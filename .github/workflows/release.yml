@@ -1,0 +1,197 @@
+name: Release (GitHub / PyPI / npm / crates.io)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v6.3.1)"
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-binaries:
+    name: Build CLI (${{ matrix.asset_target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            asset_target: linux-x86_64
+            ext: tar.gz
+            bin: maiyulao-cad
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            asset_target: linux-aarch64
+            ext: tar.gz
+            bin: maiyulao-cad
+          - os: macos-14
+            rust_target: aarch64-apple-darwin
+            asset_target: darwin-arm64
+            ext: tar.gz
+            bin: maiyulao-cad
+          - os: macos-13
+            rust_target: x86_64-apple-darwin
+            asset_target: darwin-x86_64
+            ext: tar.gz
+            bin: maiyulao-cad
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            asset_target: windows-x86_64
+            ext: zip
+            bin: maiyulao-cad.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Build release binary
+        working-directory: rust/cadpeek_rs
+        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.rust_target }}
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist_bin
+          cp "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" dist_bin/
+          cp README.md README_ZH.md LICENSE dist_bin/
+          tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          New-Item -ItemType Directory -Force -Path dist_bin | Out-Null
+          Copy-Item "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" dist_bin/
+          Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
+          Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-${{ matrix.asset_target }}.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.asset_target }}
+          path: maiyulao-cad-*.*
+
+  build-wheels:
+    name: Build Python Wheels (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - os: macos-14
+            target: aarch64
+            manylinux: ""
+          - os: macos-13
+            target: x86_64
+            manylinux: ""
+          - os: windows-latest
+            target: x64
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --find-interpreter
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  build-sdist:
+    name: Build Python sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-wheels, build-sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-artifacts
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          overwrite_files: true
+          generate_release_notes: true
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build-wheels, build-sdist, publish-github-release]
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{wheels-*,sdist}"
+          path: dist
+          merge-multiple: true
+      - name: Publish via Trusted Publishing (OIDC) or PYPI_API_TOKEN
+        uses: pypa/gh-action-pypi-publish@release/v1
+        continue-on-error: true
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+
+  publish-npm:
+    name: Publish to npm
+    needs: [publish-github-release]
+    if: ${{ secrets.NPM_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - run: MAIYULAO_CAD_SKIP_DOWNLOAD=1 npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [publish-github-release]
+    if: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - working-directory: rust/cadpeek_rs
+        run: cargo publish --allow-dirty
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
