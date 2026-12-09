@@ -9,11 +9,18 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Repo = "daugf2527/maiyulao-cad"
-# Keep at latest published release with BUILTIN_SHA256 until v8.0.2 release artifacts are published
-$FallbackVersion = "v8.0.1"
+$FallbackVersion = "v8.0.2"
 
 # Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
 $BuiltinSha256 = @{
+    "v8.0.2" = @{
+        "maiyulao-cad-v8.0.2-android-aarch64.tar.gz" = "3f5e0e6c3c0e4b758c29288aac3ff675a5265f80c951776656fd07c0d3ba8feb"
+        "maiyulao-cad-v8.0.2-darwin-arm64.tar.gz"    = "8fc2b9ec07bc067d35519883dca3e6ef1dabe5ec2364c21b7954c35cd6666ebe"
+        "maiyulao-cad-v8.0.2-darwin-x86_64.tar.gz"   = "1cd318e9f12f23c09f3030d55bf2b2b52b5289a8dea00110629a0112befaaea2"
+        "maiyulao-cad-v8.0.2-linux-aarch64.tar.gz"   = "16ae457d4771563600e3357379fecf56e1bd351f27e5ea9b77c0f600e0a1df72"
+        "maiyulao-cad-v8.0.2-linux-x86_64.tar.gz"    = "4b52723ffdcfbfa79938eb6a4aa1e22cd6b96c7cf114a067fdfa5f3d683e8b6f"
+        "maiyulao-cad-v8.0.2-windows-x86_64.zip"     = "ddebfdcd01701b5cb07cc7a051654b96fe7e23905189c51233c1a5f9534694a5"
+    }
     "v8.0.1" = @{
         "maiyulao-cad-v8.0.1-android-aarch64.tar.gz" = "c97da098f27fe98e71d82b106eaa107f5d8eb4478d2e418a979b1748899c283e"
         "maiyulao-cad-v8.0.1-darwin-arm64.tar.gz"    = "af93c4e7bbb8bfc3ecdc14f6d45c45e448d09a2150c26a66adf37cb9a3ba404f"

@@ -7,8 +7,7 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
-# Keep at latest published release with BUILTIN_SHA256 until v8.0.2 release artifacts are published
-FALLBACK_VERSION="v8.0.1"
+FALLBACK_VERSION="v8.0.2"
 PROXY="${GH_PROXY:-}"
 SKIP_VERIFY="${MAIYULAO_SKIP_VERIFY:-0}"
 
@@ -74,6 +73,24 @@ lookup_builtin_sha256() {
   ver="$1"
   asset_name="$2"
   case "${ver}:${asset_name}" in
+    v8.0.2:maiyulao-cad-v8.0.2-android-aarch64.tar.gz)
+      printf '%s' "3f5e0e6c3c0e4b758c29288aac3ff675a5265f80c951776656fd07c0d3ba8feb"
+      ;;
+    v8.0.2:maiyulao-cad-v8.0.2-darwin-arm64.tar.gz)
+      printf '%s' "8fc2b9ec07bc067d35519883dca3e6ef1dabe5ec2364c21b7954c35cd6666ebe"
+      ;;
+    v8.0.2:maiyulao-cad-v8.0.2-darwin-x86_64.tar.gz)
+      printf '%s' "1cd318e9f12f23c09f3030d55bf2b2b52b5289a8dea00110629a0112befaaea2"
+      ;;
+    v8.0.2:maiyulao-cad-v8.0.2-linux-aarch64.tar.gz)
+      printf '%s' "16ae457d4771563600e3357379fecf56e1bd351f27e5ea9b77c0f600e0a1df72"
+      ;;
+    v8.0.2:maiyulao-cad-v8.0.2-linux-x86_64.tar.gz)
+      printf '%s' "4b52723ffdcfbfa79938eb6a4aa1e22cd6b96c7cf114a067fdfa5f3d683e8b6f"
+      ;;
+    v8.0.2:maiyulao-cad-v8.0.2-windows-x86_64.zip)
+      printf '%s' "ddebfdcd01701b5cb07cc7a051654b96fe7e23905189c51233c1a5f9534694a5"
+      ;;
     v8.0.1:maiyulao-cad-v8.0.1-android-aarch64.tar.gz)
       printf '%s' "c97da098f27fe98e71d82b106eaa107f5d8eb4478d2e418a979b1748899c283e"
       ;;
