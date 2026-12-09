@@ -9,7 +9,7 @@ pub mod pdf_export;
 pub mod render;
 pub mod topology;
 
-use acadrust::entities::Entity;
+use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
 #[cfg(feature = "python")]
@@ -1645,6 +1645,10 @@ pub struct LayoutSummary {
 pub struct TextItem {
     pub x: f64,
     pub y: f64,
+    #[serde(skip)]
+    pub cx: f64,
+    #[serde(skip)]
+    pub cy: f64,
     pub text: String,
     #[serde(rename = "type")]
     pub etype: String,
@@ -1669,6 +1673,7 @@ pub struct DimItem {
 pub struct NativeTableItem {
     pub source: &'static str,
     pub layer: String,
+    pub table_title: Option<String>,
     pub bbox: [f64; 4],
     pub row_count: usize,
     pub col_count: usize,
@@ -1731,6 +1736,7 @@ pub struct GridCellItem {
 #[derive(Serialize, Clone)]
 pub struct GridTableItem {
     pub source: &'static str,
+    pub table_title: Option<String>,
     pub bbox: [f64; 4],
     pub row_count: usize,
     pub col_count: usize,
@@ -1738,6 +1744,163 @@ pub struct GridTableItem {
     pub rows: Vec<String>,
     pub grid: Vec<Vec<String>>,
     pub cells: Vec<GridCellItem>,
+}
+
+fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
+    let wf = if width_factor.is_finite() && width_factor > 0.1 {
+        width_factor.clamp(0.35, 1.8)
+    } else {
+        0.85
+    };
+    let mut max_line_units = 0.0f64;
+    let mut cur = 0.0f64;
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            max_line_units = max_line_units.max(cur);
+            cur = 0.0;
+        } else if ch.is_ascii() {
+            cur += 0.58;
+        } else {
+            cur += 0.96;
+        }
+    }
+    max_line_units.max(cur) * height.abs() * wf
+}
+
+fn text_entity_visual_center_ocs(t: &acadrust::entities::Text, txt: &str) -> (f64, f64) {
+    let h = t.height.abs();
+    let v_align_default = match t.vertical_alignment {
+        TextVerticalAlignment::Top => 1.0,
+        TextVerticalAlignment::Middle => 0.5,
+        _ => 0.0,
+    };
+    let (align_x, align_y, anchor, est_w) = match t.horizontal_alignment {
+        TextHorizontalAlignment::Center => (
+            0.5,
+            v_align_default,
+            t.alignment_point.unwrap_or(t.insertion_point),
+            estimate_cad_text_width(txt, h, t.width_factor),
+        ),
+        TextHorizontalAlignment::Middle => (
+            0.5,
+            0.5,
+            t.alignment_point.unwrap_or(t.insertion_point),
+            estimate_cad_text_width(txt, h, t.width_factor),
+        ),
+        TextHorizontalAlignment::Right => (
+            1.0,
+            v_align_default,
+            t.alignment_point.unwrap_or(t.insertion_point),
+            estimate_cad_text_width(txt, h, t.width_factor),
+        ),
+        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
+            let p0 = t.insertion_point;
+            let p1 = t.alignment_point.unwrap_or(p0);
+            let span = (p1.x - p0.x).hypot(p1.y - p0.y);
+            let w = if span > 1e-3 {
+                span
+            } else {
+                estimate_cad_text_width(txt, h, t.width_factor)
+            };
+            (0.0, v_align_default, p0, w)
+        }
+        _ => {
+            let pt = if matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) {
+                t.alignment_point.unwrap_or(t.insertion_point)
+            } else {
+                t.insertion_point
+            };
+            (0.0, v_align_default, pt, estimate_cad_text_width(txt, h, t.width_factor))
+        }
+    };
+    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+    let dx = (0.5 - align_x) * est_w;
+    let dy = (0.5 - align_y) * h;
+    let cr = t.rotation.cos();
+    let sr = t.rotation.sin();
+    (ox + dx * cr - dy * sr, oy + dx * sr + dy * cr)
+}
+
+fn mtext_entity_visual_center_wcs(m: &acadrust::entities::MText, txt: &str) -> (f64, f64) {
+    let h = m.height.abs();
+    let (align_x, align_y) = match m.attachment_point {
+        AttachmentPoint::TopLeft => (0.0, 1.0),
+        AttachmentPoint::TopCenter => (0.5, 1.0),
+        AttachmentPoint::TopRight => (1.0, 1.0),
+        AttachmentPoint::MiddleLeft => (0.0, 0.5),
+        AttachmentPoint::MiddleCenter => (0.5, 0.5),
+        AttachmentPoint::MiddleRight => (1.0, 0.5),
+        AttachmentPoint::BottomLeft => (0.0, 0.0),
+        AttachmentPoint::BottomCenter => (0.5, 0.0),
+        AttachmentPoint::BottomRight => (1.0, 0.0),
+    };
+    let raw_w = estimate_cad_text_width(txt, h, 0.80);
+    let vis_w = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
+        raw_w.min(m.rectangle_width)
+    } else {
+        raw_w
+    };
+    let n_lines = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
+        ((raw_w / m.rectangle_width).ceil() as usize).max(txt.lines().count().max(1))
+    } else {
+        txt.lines().count().max(1)
+    };
+    let total_h = (n_lines as f64) * h * 1.25;
+    let dx = (0.5 - align_x) * vis_w;
+    let dy = (0.5 - align_y) * total_h;
+    let cr = m.rotation.cos();
+    let sr = m.rotation.sin();
+    (
+        m.insertion_point.x + dx * cr - dy * sr,
+        m.insertion_point.y + dx * sr + dy * cr,
+    )
+}
+
+fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option<String> {
+    let [tx0, _ty0, tx1, ty1] = bbox;
+    let tw = (tx1 - tx0).max(1.0);
+    let mid_x = 0.5 * (tx0 + tx1);
+    let mut best: Option<(f64, String)> = None;
+    for t in texts {
+        if t.etype == "ACAD_TABLE_CELL" {
+            continue;
+        }
+        let s = t.text.trim();
+        if s.chars().count() < 2 || s.chars().count() > 60 {
+            continue;
+        }
+        let max_gap = (row_h * 2.5).max(t.height.abs() * 3.8).max(15.0);
+        let dy = t.cy - ty1;
+        if dy <= 0.0 || dy > max_gap {
+            continue;
+        }
+        if t.cx < tx0 - tw * 0.1 || t.cx > tx1 + tw * 0.1 {
+            continue;
+        }
+        let is_table_kw = s.ends_with('表')
+            || s.contains("一览表")
+            || s.contains("特性表")
+            || s.contains("参数表")
+            || s.contains("汇总表")
+            || s.contains("工程量表")
+            || s.contains("材料表")
+            || s.contains("设备表")
+            || s.contains("图例");
+        if !is_table_kw && (t.cx - mid_x).abs() > tw * 0.35 {
+            continue;
+        }
+        // Score: prefer closer to top border, centered, and containing table keyword
+        let center_pen = ((t.cx - mid_x).abs() / tw) * row_h;
+        let kw_bonus = if is_table_kw { -row_h * 1.5 } else { 0.0 };
+        let score = dy + center_pen + kw_bonus;
+        if best.as_ref().map(|(bs, _)| score < *bs).unwrap_or(true) {
+            best = Some((score, s.to_string()));
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 #[derive(Serialize, Clone)]
@@ -1883,9 +2046,17 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         let wx = ix + lx * cr - ly_p * sr;
                         let wy = iy + lx * sr + ly_p * cr;
                         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                        let (cox, coy) = text_entity_visual_center_ocs(t, &txt);
+                        let clx = cox * sx;
+                        let cly = coy * sy;
+                        let cwx = ix + clx * cr - cly * sr;
+                        let cwy = iy + clx * sr + cly * cr;
+                        let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
                         out_texts.push(TextItem {
                             x: r2(rx),
                             y: r2(ry),
+                            cx: rcx,
+                            cy: rcy,
                             text: txt,
                             etype: "TEXT".to_string(),
                             layer: ly,
@@ -1902,9 +2073,17 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         let wx = ix + lx * cr - ly_p * sr;
                         let wy = iy + lx * sr + ly_p * cr;
                         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                        let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt);
+                        let clx = cox * sx;
+                        let cly = coy * sy;
+                        let cwx = ix + clx * cr - cly * sr;
+                        let cwy = iy + clx * sr + cly * cr;
+                        let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
                         out_texts.push(TextItem {
                             x: r2(rx),
                             y: r2(ry),
+                            cx: rcx,
+                            cy: rcy,
                             text: txt,
                             etype: "MTEXT".to_string(),
                             layer: ly,
@@ -2026,9 +2205,13 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                 if !txt.is_empty() {
                     let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
                     let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
+                    let (cox, coy) = text_entity_visual_center_ocs(t, &txt);
+                    let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
+                        cx: rcx,
+                        cy: rcy,
                         text: txt,
                         etype: "TEXT".to_string(),
                         layer: ly,
@@ -2045,9 +2228,13 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     } else {
                         (m.insertion_point.x, m.insertion_point.y)
                     };
+                    let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt);
+                    let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
+                        cx: rcx,
+                        cy: rcy,
                         text: txt,
                         etype: "MTEXT".to_string(),
                         layer: ly,
@@ -2064,6 +2251,8 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
+                        cx: rx,
+                        cy: ry,
                         text: txt,
                         etype: "MULTILEADER".to_string(),
                         layer: ly,
@@ -2196,6 +2385,8 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                             texts.push(TextItem {
                                 x: r2(cx),
                                 y: r2(cy),
+                                cx,
+                                cy,
                                 text: ctxt.clone(),
                                 etype: "ACAD_TABLE_CELL".to_string(),
                                 layer: ly.clone(),
@@ -2268,6 +2459,8 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         texts.push(TextItem {
                             x: r2(bx),
                             y: r2(by),
+                            cx: bx,
+                            cy: by,
                             text: btxt.clone(),
                             etype: "ACAD_TABLE_FIELD".to_string(),
                             layer: ly.clone(),
@@ -2282,9 +2475,13 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     if !ftxt.is_empty() && !seen_cell_texts.contains(&ftxt) {
                         seen_cell_texts.insert(ftxt.clone());
                         cell_count += 1;
+                        let fcx = 0.5 * (bb.0 + bb.2);
+                        let fcy = 0.5 * (bb.1 + bb.3);
                         texts.push(TextItem {
-                            x: r2(0.5 * (bb.0 + bb.2)),
-                            y: r2(0.5 * (bb.1 + bb.3)),
+                            x: r2(fcx),
+                            y: r2(fcy),
+                            cx: fcx,
+                            cy: fcy,
                             text: ftxt.clone(),
                             etype: "ACAD_TABLE_FIELD".to_string(),
                             layer: ly.clone(),
@@ -2298,9 +2495,21 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     rows_out.push(format!("[formula_cells] {}", extra_formula_vals.join("  |  ")));
                 }
                 if !rows_out.is_empty() {
+                    let first_row_title = grid_2d.first().and_then(|r| {
+                        let non_empty: Vec<&str> = r.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                        if !non_empty.is_empty()
+                            && non_empty.iter().all(|&s| s == non_empty[0])
+                            && non_empty[0].chars().count() >= 3
+                        {
+                            Some(non_empty[0].to_string())
+                        } else {
+                            None
+                        }
+                    });
                     native_tables.push(NativeTableItem {
                         source: "acad_table",
                         layer: ly,
+                        table_title: first_row_title,
                         bbox: [r2(bb.0), r2(bb.1), r2(bb.2), r2(bb.3)],
                         row_count: n_rows_usize,
                         col_count: n_cols_usize,
@@ -2322,6 +2531,8 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
+                        cx: rx,
+                        cy: ry,
                         text: txt,
                         etype: "TOLERANCE".to_string(),
                         layer: ly,
@@ -2342,6 +2553,8 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         texts.push(TextItem {
                             x: r2(rx),
                             y: r2(ry),
+                            cx: rx,
+                            cy: ry,
                             text: txt,
                             etype: "ATTRIB".to_string(),
                             layer: att.common.layer.clone(),
@@ -2927,7 +3140,8 @@ fn extract_grid_tables_rs(
     let sheet_area = sheet_w * sheet_h;
     lens.sort_by(|a, b| a.total_cmp(b));
     let p10_len = lens[lens.len() / 10];
-    let snap_tol = (p10_len * 0.02).clamp(1e-3, 1.0);
+    let max_snap = (sheet_w.max(sheet_h) * 0.0008).clamp(1.0, 4.5);
+    let snap_tol = (p10_len * 0.025).clamp(1e-3, max_snap);
 
     // Connected components of orthogonal segments via R*-tree
     let n_segs = ortho_segs.len();
@@ -3004,7 +3218,9 @@ fn extract_grid_tables_rs(
         if texts_in < 2 {
             continue;
         }
-        let cycles = topology::extract_cycles_from_open_segments(&comp_segs, snap_tol.max(0.05));
+        let comp_span = (bx1 - bx0).max(by1 - by0);
+        let comp_snap = (comp_span * 0.0025).clamp(snap_tol.max(0.05), 4.5);
+        let cycles = topology::extract_cycles_from_open_segments(&comp_segs, comp_snap);
         for poly in cycles {
             let area = topology::contour_signed_area(&poly).abs();
             if area <= 0.0 {
@@ -3177,17 +3393,19 @@ fn extract_grid_tables_rs(
             continue;
         }
 
-        // Assign each text inside table bbox to at most ONE cell (exact cover first, else nearest padded cell)
-        let pad = (min_cw.min(min_ch) * 0.15).min(1.5);
+        // Assign each text inside table bbox to at most ONE cell using its TRUE visual center (cx, cy)
+        // so left-aligned texts whose insertion anchor slightly touches a vertical border never shift left!
+        let pad = (min_cw.min(min_ch) * 0.15).clamp(1.5, 12.0);
         let mut cell_txts: Vec<Vec<&TextItem>> = vec![Vec::new(); comp.len()];
+        let mut unassigned_in_tbl: Vec<&TextItem> = Vec::new();
         for t in texts {
-            if t.x < tx0 - pad || t.x > tx1 + pad || t.y < ty0 - pad || t.y > ty1 + pad {
+            if t.cx < tx0 - pad || t.cx > tx1 + pad || t.cy < ty0 - pad || t.cy > ty1 + pad {
                 continue;
             }
             let mut chosen: Option<usize> = None;
             for (li, &ci) in comp.iter().enumerate() {
                 let (x0, y0, x1, y1) = cell_boxes[ci];
-                if t.x >= x0 && t.x <= x1 && t.y >= y0 && t.y <= y1 {
+                if t.cx >= x0 && t.cx <= x1 && t.cy >= y0 && t.cy <= y1 {
                     chosen = Some(li);
                     break;
                 }
@@ -3196,9 +3414,9 @@ fn extract_grid_tables_rs(
                 let mut best_d = f64::INFINITY;
                 for (li, &ci) in comp.iter().enumerate() {
                     let (x0, y0, x1, y1) = cell_boxes[ci];
-                    if t.x >= x0 - pad && t.x <= x1 + pad && t.y >= y0 - pad && t.y <= y1 + pad {
-                        let dx = (x0 - t.x).max(0.0).max(t.x - x1);
-                        let dy = (y0 - t.y).max(0.0).max(t.y - y1);
+                    if t.cx >= x0 - pad && t.cx <= x1 + pad && t.cy >= y0 - pad && t.cy <= y1 + pad {
+                        let dx = (x0 - t.cx).max(0.0).max(t.cx - x1);
+                        let dy = (y0 - t.cy).max(0.0).max(t.cy - y1);
                         let d = dx.hypot(dy);
                         if d < best_d {
                             best_d = d;
@@ -3209,6 +3427,8 @@ fn extract_grid_tables_rs(
             }
             if let Some(li) = chosen {
                 cell_txts[li].push(t);
+            } else {
+                unassigned_in_tbl.push(t);
             }
         }
         let populated = cell_txts.iter().filter(|v| !v.is_empty()).count();
@@ -3236,6 +3456,7 @@ fn extract_grid_tables_rs(
         let n_rows = y_edges.len() - 1;
         let n_cols = x_edges.len() - 1;
         let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
+        let mut covered: Vec<Vec<bool>> = vec![vec![false; n_cols]; n_rows];
         let mut cells_meta: Vec<GridCellItem> = Vec::new();
 
         for (li, &ci) in comp.iter().enumerate() {
@@ -3244,17 +3465,62 @@ fn extract_grid_tables_rs(
             let c1 = nearest_idx(x1, &x_edges).max(c0 + 1).min(n_cols);
             let r0 = nearest_idx(y1, &y_edges).min(n_rows - 1);
             let r1 = nearest_idx(y0, &y_edges).max(r0 + 1).min(n_rows);
+            for rr in r0..r1 {
+                for cc in c0..c1 {
+                    covered[rr][cc] = true;
+                }
+            }
             let items = &mut cell_txts[li];
             if !items.is_empty() {
                 let txt = join_cell_texts_rs(items);
+                let rowspan = r1 - r0;
+                let colspan = c1 - c0;
                 grid[r0][c0] = txt.clone();
+                // Inherit vertically merged data-column cells downward (matches ACAD_TABLE behavior,
+                // while skipping multi-column title-block center banners where colspan > 1)
+                if rowspan > 1 && colspan == 1 {
+                    for rr in (r0 + 1)..r1 {
+                        if grid[rr][c0].is_empty() {
+                            grid[rr][c0] = txt.clone();
+                        }
+                    }
+                }
                 cells_meta.push(GridCellItem {
                     r0,
                     c0,
-                    rowspan: r1 - r0,
-                    colspan: c1 - c0,
+                    rowspan,
+                    colspan,
                     text: txt,
                 });
+            }
+        }
+
+        // Open/incomplete corner-cell recovery: recover texts inside the table X[] x Y[] grid
+        // whose surrounding border had a small drafting gap (so no closed cycle existed)
+        if !unassigned_in_tbl.is_empty() {
+            let mut open_slots: HashMap<(usize, usize), Vec<&TextItem>> = HashMap::new();
+            for t in unassigned_in_tbl {
+                let c_opt = (0..n_cols).find(|&c| t.cx >= x_edges[c] - pad && t.cx <= x_edges[c + 1] + pad);
+                let r_opt = (0..n_rows).find(|&r| t.cy <= y_edges[r] + pad && t.cy >= y_edges[r + 1] - pad);
+                if let (Some(r), Some(c)) = (r_opt, c_opt) {
+                    if !covered[r][c] {
+                        open_slots.entry((r, c)).or_default().push(t);
+                    }
+                }
+            }
+            for ((r, c), mut items) in open_slots {
+                let txt = join_cell_texts_rs(&mut items);
+                if !txt.is_empty() {
+                    covered[r][c] = true;
+                    grid[r][c] = txt.clone();
+                    cells_meta.push(GridCellItem {
+                        r0: r,
+                        c0: c,
+                        rowspan: 1,
+                        colspan: 1,
+                        text: txt,
+                    });
+                }
             }
         }
         cells_meta.sort_by_key(|c| (c.r0, c.c0));
@@ -3264,12 +3530,22 @@ fn extract_grid_tables_rs(
             .filter(|s| !s.trim().is_empty())
             .collect();
         if rows_str.len() >= 2 {
+            let bbox_arr = [r2(tx0), r2(ty0), r2(tx1), r2(ty1)];
+            let first_blob = rows_str.first().map(|s| s.as_str()).unwrap_or("");
+            let is_tb_like = first_blob.contains("有限公司") || first_blob.contains("工程局") || first_blob.contains("设计院");
+            let avg_rh = (ty1 - ty0) / (n_rows.max(1) as f64);
+            let table_title = if is_tb_like {
+                None
+            } else {
+                find_table_title_rs(texts, bbox_arr, avg_rh)
+            };
             tables_out.push(GridTableItem {
                 source: "line_grid",
-                bbox: [r2(tx0), r2(ty0), r2(tx1), r2(ty1)],
+                table_title,
+                bbox: bbox_arr,
                 row_count: n_rows,
                 col_count: n_cols,
-                cell_count: comp.len(),
+                cell_count: cells_meta.len().max(comp.len()),
                 rows: rows_str,
                 grid,
                 cells: cells_meta,
@@ -3380,8 +3656,21 @@ fn extract_title_block_rs(
     if let Some(gt) = best_gt {
         tb_bbox = gt.bbox;
         raw_rows = gt.rows.clone();
-        // Parse adjacent label -> value pairs inside the grid
-        let key_labels = ["核定", "审查", "校核", "设计", "制图", "比例", "日期", "图号", "图名", "阶段", "专业", "合同编号"];
+        // Parse adjacent label -> value pairs inside the grid; stop immediately at the next key label
+        // so an empty field (e.g. blank 日期) never steals the adjacent 图号!
+        let key_labels = [
+            "核定", "审查", "校核", "设计", "制图", "比例", "日期", "图号", "图名", "阶段", "专业",
+            "合同编号", "招标编号",
+        ];
+        let is_plausible_date = |s: &str| -> bool {
+            let trimmed = s.trim();
+            if trimmed.contains('年') || trimmed.contains('月') {
+                return true;
+            }
+            let has_year = trimmed.contains("19") || trimmed.contains("20");
+            let sep_cnt = trimmed.chars().filter(|&c| c == '.' || c == '-' || c == '/').count();
+            (has_year && trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 4) || sep_cnt >= 2
+        };
         for row in &gt.grid {
             for c in 0..row.len() {
                 let ck = clean_key(&row[c]);
@@ -3390,16 +3679,23 @@ fn extract_title_block_rs(
                 }
                 for &kl in &key_labels {
                     if ck == kl {
-                        // Look right for first non-empty non-key cell
                         for nc in (c + 1)..row.len() {
                             let v = row[nc].trim();
-                            if !v.is_empty() && !key_labels.contains(&clean_key(v).as_str()) {
-                                fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                            if v.is_empty() {
+                                continue;
+                            }
+                            let cv = clean_key(v);
+                            if key_labels.iter().any(|&other| cv == other || cv.starts_with(other)) {
                                 break;
                             }
+                            if kl == "日期" && !is_plausible_date(v) {
+                                break;
+                            }
+                            fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                            break;
                         }
                     } else if let Some(rest) = ck.strip_prefix(kl) {
-                        if !rest.is_empty() {
+                        if !rest.is_empty() && (kl != "日期" || is_plausible_date(rest)) {
                             fields.entry(kl.to_string()).or_insert_with(|| rest.to_string());
                         }
                     }

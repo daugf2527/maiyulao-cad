@@ -79,10 +79,10 @@ enum Commands {
         #[arg(short = 'o', long = "out")]
         out: String,
         /// CAD world bbox: xmin,ymin,xmax,ymax
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
         /// Normalized bbox [0..1]: u0,v0,u1,v1
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         norm: Option<String>,
         #[arg(long, default_value = "auto")]
         layout: String,
@@ -114,7 +114,7 @@ enum Commands {
         no_rotate: bool,
         #[arg(long, default_value = "color")]
         theme: String,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
         #[arg(long)]
         ctb: Option<String>,
