@@ -36,7 +36,7 @@ jobs:
             asset_target: darwin-arm64
             ext: tar.gz
             bin: maiyulao-cad
-          - os: macos-13
+          - os: macos-14
             rust_target: x86_64-apple-darwin
             asset_target: darwin-x86_64
             ext: tar.gz
@@ -62,7 +62,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           mkdir -p dist_bin
           cp "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" dist_bin/
           cp README.md README_ZH.md LICENSE dist_bin/
@@ -71,7 +71,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
           New-Item -ItemType Directory -Force -Path dist_bin | Out-Null
           Copy-Item "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" dist_bin/
           Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
@@ -82,7 +82,7 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-wheels:
-    name: Build Python Wheels (${{ matrix.target }})
+    name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -96,7 +96,7 @@ jobs:
           - os: macos-14
             target: aarch64
             manylinux: ""
-          - os: macos-13
+          - os: macos-14
             target: x86_64
             manylinux: ""
           - os: windows-latest
@@ -147,6 +147,7 @@ jobs:
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: release-artifacts/*
           overwrite_files: true
           generate_release_notes: true
@@ -171,7 +172,6 @@ jobs:
   publish-npm:
     name: Publish to npm
     needs: [publish-github-release]
-    if: ${{ secrets.NPM_TOKEN != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -179,19 +179,32 @@ jobs:
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
-      - run: MAIYULAO_CAD_SKIP_DOWNLOAD=1 npm publish --access public
+      - name: Publish to npm if NPM_TOKEN is configured
+        shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+            exit 0
+          fi
+          MAIYULAO_CAD_SKIP_DOWNLOAD=1 npm publish --access public
 
   publish-crates:
     name: Publish to crates.io
     needs: [publish-github-release]
-    if: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - working-directory: rust/cadpeek_rs
-        run: cargo publish --allow-dirty
+      - name: Publish to crates.io if CARGO_REGISTRY_TOKEN is configured
+        shell: bash
+        working-directory: rust/cadpeek_rs
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish --allow-dirty
