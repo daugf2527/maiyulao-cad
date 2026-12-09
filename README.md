@@ -179,7 +179,7 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 41 MB / 486,000+ entities) and the [public open-source DWG benchmark suite](./docs/benchmark_public_dwg_suite.md) (Autodesk / LibreCAD / mlightcad):
 
-| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v6.3.2` Pure Rust)** |
+| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v6.3.3` Pure Rust)** |
 |---|---:|---:|
 | Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **14 MB** single binary (`libc/libm` only) |
 | 900-DWG Batch Success | Slow / hangs on 20 MB+ files | **901 / 901 passed** (median **31 ms / drawing**) |

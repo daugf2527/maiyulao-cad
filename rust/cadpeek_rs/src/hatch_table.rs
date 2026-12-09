@@ -190,6 +190,24 @@ impl MergedTableLayout {
         }
     }
 
+    /// Returns `(r0, c0, rowspan, colspan)` if `(r, c)` is an anchor cell (non-merged or top-left of merged span).
+    pub(crate) fn anchor_span(&self, r: usize, c: usize) -> Option<(usize, usize, usize, usize)> {
+        if r >= self.n_rows || c >= self.n_cols {
+            return None;
+        }
+        let o = self.owner[r][c];
+        if o == usize::MAX {
+            Some((r, c, 1, 1))
+        } else {
+            let mr = self.ranges[o];
+            if r == mr.r0 && c == mr.c0 {
+                Some((mr.r0, mr.c0, mr.r1 - mr.r0 + 1, mr.c1 - mr.c0 + 1))
+            } else {
+                None
+            }
+        }
+    }
+
     /// Estimate realistic base text height for an ACAD_TABLE:
     /// prefers explicit cell text heights from DWG metadata; falls back to
     /// the shortest row (typically 1-line header) * 0.36, never inflated by tall multi-line data rows.

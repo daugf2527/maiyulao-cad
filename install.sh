@@ -7,7 +7,7 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
-VERSION="${MAIYULAO_CAD_VERSION:-v6.3.2}"
+VERSION="${MAIYULAO_CAD_VERSION:-v6.3.3}"
 PROXY="${GH_PROXY:-}"
 
 OS="$(uname -s)"

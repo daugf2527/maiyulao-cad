@@ -4,7 +4,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "daugf2527/maiyulao-cad"
-$Version = if ($env:MAIYULAO_CAD_VERSION) { $env:MAIYULAO_CAD_VERSION } else { "v6.3.2" }
+$Version = if ($env:MAIYULAO_CAD_VERSION) { $env:MAIYULAO_CAD_VERSION } else { "v6.3.3" }
 $InstallDir = if ($env:MAIYULAO_CAD_INSTALL_DIR) { $env:MAIYULAO_CAD_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "maiyulao-cad\bin" }
 $Asset = "maiyulao-cad-$Version-windows-x86_64.zip"
 $Base = "https://github.com/$Repo/releases/download/$Version"

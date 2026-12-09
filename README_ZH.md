@@ -179,7 +179,7 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 基于 **900+ 张真实工程 DWG/DXF 图纸**（R12–R2018+，最大 41 MB / 48.6 万实体）及 [公开开源 DWG 测试集](./docs/benchmark_public_dwg_suite.md)（Autodesk / LibreCAD / mlightcad）实测：
 
-| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v6.3.2` 纯 Rust）** |
+| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v6.3.3` 纯 Rust）** |
 |---|---:|---:|
 | 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **14 MB** 单文件（仅依赖 `libc/libm`） |
 | 900+ 真实 DWG 全量压力测试 | 20 MB+ 大图易超时卡死 | **901 / 901 全通**（中位 **31 ms / 图**） |

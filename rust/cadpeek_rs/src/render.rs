@@ -2148,6 +2148,10 @@ impl<'a> RenderCtx<'a> {
                     }
                 }
             }
+            EntityType::Solid3D(_)
+            | EntityType::Surface(_)
+            | EntityType::Mesh(_)
+            | EntityType::PolyfaceMesh(_) => self.note_unsupported("3DSOLID"),
             EntityType::Viewport(_) => self.note_unsupported("VIEWPORT"),
             EntityType::RasterImage(_) => self.note_unsupported("IMAGE"),
             EntityType::Ole2Frame(_) => self.note_unsupported("OLE2FRAME"),
@@ -2652,6 +2656,13 @@ pub fn render_file_with_revclouds(
         for &k in &ctx.unsupported_kinds {
             if matches!(k, "IMAGE" | "UNDERLAY" | "UNKNOWN") {
                 fallback_reason = Some(format!("unsupported_{k}"));
+                break;
+            }
+            if k == "3DSOLID"
+                && ((ctx.unsupported_count >= 5 && ctx.unsupported_count * 2 >= vis_count.max(1))
+                    || (ctx.unsupported_count >= 10 && ctx.drawn < ctx.unsupported_count))
+            {
+                fallback_reason = Some("unsupported_3DSOLID".to_string());
                 break;
             }
         }

@@ -368,6 +368,15 @@ def try_rust_inspect(
 
         from .cache_store import SpatialIndexCache
 
+        frames_detected: list[dict[str, Any]] = []
+        if hasattr(mod, "frames_file"):
+            try:
+                fraw = mod.frames_file(str(src_p), layout, bool(auto_rotate), None, None, "light", 980, 150)
+                fdata = json.loads(fraw)
+                frames_detected = list(fdata.get("frames") or [])
+            except Exception:
+                frames_detected = []
+
         db_path = SpatialIndexCache.db_path(cdir, sig, active_name)
         payload: dict[str, Any] = {
             "source": str(src_p),
@@ -378,12 +387,16 @@ def try_rust_inspect(
             "ucs_rotation_straightened_deg": ucs_deg,
             "preview_jpg": None,
             "geometry": geom,
-            "frames_detected": [],
+            "frames_detected": frames_detected,
             "warnings": warnings,
+            "needs_oda_fallback": bool(data.get("needs_oda_fallback", False)),
+            "oda_fallback_reason": data.get("oda_fallback_reason"),
             "rich_other_layouts": rich_ps,
             "acad_tables": tables,
             "tables": tables,
             "grid_tables": len(grid_tables_list),
+            "design_notes": data.get("design_notes") or [],
+            "title_block": data.get("title_block"),
             "vertical_labels": data.get("vertical_labels") or stitch_vertical_cjk(texts),
             "text_count": len(texts),
             "dimension_count": len(dims),
