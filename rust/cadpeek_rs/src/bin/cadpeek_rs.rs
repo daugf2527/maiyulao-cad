@@ -27,6 +27,10 @@ use _rust_core::tiles::generate_tiles_with_shx_rs;
 use _rust_core::topology::{audit_impl, diff_impl};
 use _rust_core::{inspect_impl, search_file_rs, stats_impl, InspectOutput, CORE_VERSION};
 use clap::{Parser, Subcommand};
+
+#[cfg(not(target_os = "android"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -1004,32 +1008,45 @@ fn print_json_compact<T: serde::Serialize>(val: &T) -> Result<(), String> {
     Ok(())
 }
 
+fn build_doctor_json() -> Value {
+    let font_ok = load_font_bytes(None).is_some();
+    let allocator = if cfg!(not(target_os = "android")) {
+        "mimalloc"
+    } else {
+        "system"
+    };
+    serde_json::json!({
+        "ok": true,
+        "version": CORE_VERSION,
+        "runtime": "pure-rust-standalone",
+        "allocator": allocator,
+        "python_required": false,
+        "oda_required": false,
+        "engines": {
+            "parser": "acadrust 0.6.9",
+            "rasterizer": "tiny-skia 0.11 + fontdue 0.9",
+            "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
+            "topology": "i_overlay 9.2 + planar half-edge",
+            "spatial_index": "rstar 0.14",
+            "ctb_parser": "native flate2"
+        },
+        "cjk_font_detected": font_ok
+    })
+}
+
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Doctor { json } => {
-            let font_ok = load_font_bytes(None).is_some();
+            let obj = build_doctor_json();
             if json {
-                let obj = serde_json::json!({
-                    "ok": true,
-                    "version": CORE_VERSION,
-                    "runtime": "pure-rust-standalone",
-                    "python_required": false,
-                    "oda_required": false,
-                    "engines": {
-                        "parser": "acadrust 0.6.9",
-                        "rasterizer": "tiny-skia 0.11 + fontdue 0.9",
-                        "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
-                        "topology": "i_overlay 9.2 + planar half-edge",
-                        "spatial_index": "rstar 0.14",
-                        "ctb_parser": "native flate2"
-                    },
-                    "cjk_font_detected": font_ok
-                });
                 print_json_pretty(&obj)?;
             } else {
+                let font_ok = obj["cjk_font_detected"].as_bool().unwrap_or(false);
+                let allocator = obj["allocator"].as_str().unwrap_or("system");
                 println!("cadpeek-rs {}", CORE_VERSION);
                 println!("Runtime     : Pure-Rust standalone (ZERO Python / ZERO ODA / ZERO PyMuPDF)");
+                println!("Allocator   : {}", allocator);
                 println!("Parser      : acadrust 0.6.9 (native binary DWG AC1009..AC1032 + DXF)");
                 println!("Rasterizer  : tiny-skia 0.11 + fontdue 0.9 (PaperSpace VIEWPORT + CTB + Grid)");
                 println!("Vector PDF  : krilla 0.8 (multi-page + CJK font subsetting + searchable text)");
@@ -2258,5 +2275,19 @@ mod tests {
         assert!(parse_review_note_arg("100,200").is_err());
         assert!(parse_review_note_arg("100,200,   ").is_err());
         assert!(parse_review_note_arg("nan,200,msg").is_err());
+    }
+
+    #[test]
+    fn test_doctor_payload_reports_allocator() {
+        let payload = build_doctor_json();
+        let expected = if cfg!(not(target_os = "android")) {
+            "mimalloc"
+        } else {
+            "system"
+        };
+        assert_eq!(payload["allocator"], expected);
+        let doc_schema = schema::build_command_schema("doctor").unwrap();
+        let keys = doc_schema["json_output_keys"].as_array().unwrap();
+        assert!(keys.iter().any(|k| k == "allocator"));
     }
 }

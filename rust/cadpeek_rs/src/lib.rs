@@ -1,7 +1,8 @@
 //! cadpeek._rust_core — Native Rust DWG/DXF parsing, extraction, geometry & stats engine.
 //!
 //! Uses `acadrust` for native binary DWG (AC1009..AC1032) and ASCII/binary DXF parsing,
-//! and `mimalloc` as the global allocator so RSS returns cleanly after mega (>40MB) drawings.
+//! memory-budgeted LRU caches, streaming zero-cache `batch`, and `malloc_trim(0)` on Linux PyO3
+//! (the standalone `maiyulao-cad` CLI additionally uses `mimalloc` on Linux/macOS/Windows, and Bionic Scudo on Android).
 
 pub mod advanced_tables;
 pub mod batch_frames;
@@ -752,14 +753,33 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Thread-safe 8-slot LRU CadDocument cache (keyed by canonical path + mtime + size)
+// Thread-safe 8-slot + byte-budgeted LRU CadDocument cache (keyed by path + mtime + size)
 // ---------------------------------------------------------------------------
 const DOC_CACHE_CAP: usize = 8;
+const DEFAULT_DOC_CACHE_MB: usize = 192;
+const TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct CachedCadDoc {
     pub doc: Arc<CadDocument>,
     pub probe: ProbeInfo,
+}
+
+pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
+    let mb = std::env::var(env_var)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default_mb);
+    mb.saturating_mul(1024 * 1024)
+}
+
+#[inline]
+pub(crate) fn estimate_doc_bytes(file_size_bytes: u64, entity_count: usize) -> usize {
+    let by_file = usize::try_from(file_size_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(10);
+    let by_entities = entity_count.saturating_mul(400);
+    by_file.max(by_entities)
 }
 
 struct DocCacheEntry {
@@ -768,10 +788,95 @@ struct DocCacheEntry {
     size: u64,
     mtime_ns: u128,
     fingerprint: u64,
+    est_bytes: usize,
     cached: Arc<CachedCadDoc>,
 }
 
-static CORE_DOC_CACHE: OnceLock<Mutex<Vec<DocCacheEntry>>> = OnceLock::new();
+struct DocLruCache {
+    entries: Vec<DocCacheEntry>,
+}
+
+impl DocLruCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(DOC_CACHE_CAP),
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.est_bytes))
+    }
+
+    fn get_matching(
+        &mut self,
+        path: &Path,
+        path_str: &str,
+        canon_path: &str,
+        size: u64,
+        mtime_ns: u128,
+    ) -> Option<Arc<CachedCadDoc>> {
+        let idx = self.entries.iter().position(|e| {
+            (e.canon_path == canon_path || e.raw_path == path_str) && e.size == size
+        })?;
+        if self.entries[idx].mtime_ns == mtime_ns {
+            let entry = self.entries.remove(idx);
+            let out = Arc::clone(&entry.cached);
+            self.entries.push(entry);
+            return Some(out);
+        }
+        let fp = fast_file_fingerprint(path, size);
+        if fp == self.entries[idx].fingerprint {
+            let mut entry = self.entries.remove(idx);
+            entry.mtime_ns = mtime_ns;
+            let out = Arc::clone(&entry.cached);
+            self.entries.push(entry);
+            return Some(out);
+        }
+        None
+    }
+
+    fn insert_with_budget(&mut self, entry: DocCacheEntry, budget_bytes: usize) -> Vec<DocCacheEntry> {
+        let mut evicted = Vec::new();
+        if let Some(old_idx) = self
+            .entries
+            .iter()
+            .position(|e| e.canon_path == entry.canon_path || e.raw_path == entry.raw_path)
+        {
+            evicted.push(self.entries.remove(old_idx));
+        }
+        if budget_bytes == 0 {
+            evicted.extend(self.entries.drain(..));
+            return evicted;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= DOC_CACHE_CAP
+                || self.total_bytes().saturating_add(entry.est_bytes) > budget_bytes)
+        {
+            evicted.push(self.entries.remove(0));
+        }
+        self.entries.push(entry);
+        evicted
+    }
+}
+
+static CORE_DOC_CACHE: OnceLock<Mutex<DocLruCache>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
+    let canon = fs::canonicalize(path_str)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path_str.to_string());
+    CORE_DOC_CACHE
+        .get()
+        .and_then(|m| {
+            m.lock().ok().map(|g| {
+                g.entries
+                    .iter()
+                    .any(|e| e.raw_path == path_str || e.canon_path == canon)
+            })
+        })
+        .unwrap_or(false)
+}
 
 pub(crate) fn fast_file_fingerprint(path: &Path, size: u64) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325 ^ size;
@@ -798,10 +903,16 @@ pub(crate) fn fast_file_fingerprint(path: &Path, size: u64) -> u64 {
 }
 
 pub fn clear_cad_doc_cache() {
-    if let Some(m) = CORE_DOC_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            g.clear();
-        }
+    let evicted = CORE_DOC_CACHE
+        .get()
+        .and_then(|m| m.lock().ok().map(|mut g| std::mem::take(&mut g.entries)))
+        .unwrap_or_default();
+    let large_evicted = evicted
+        .iter()
+        .any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
+    drop(evicted);
+    if large_evicted {
+        maybe_trim_heap(60_000);
     }
 }
 
@@ -819,51 +930,50 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path_str.to_string());
 
-    let cell = CORE_DOC_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(DOC_CACHE_CAP)));
-    if let Ok(mut guard) = cell.lock() {
-        if let Some(idx) = guard.iter().position(|e| {
-            (e.canon_path == canon_path || e.raw_path == path_str) && e.size == size
-        }) {
-            if guard[idx].mtime_ns == mtime_ns {
-                let entry = guard.remove(idx);
-                let out = Arc::clone(&entry.cached);
-                guard.push(entry);
-                return Ok((out, true));
-            }
-            let fp = fast_file_fingerprint(path, size);
-            if fp == guard[idx].fingerprint {
-                let mut entry = guard.remove(idx);
-                entry.mtime_ns = mtime_ns;
-                let out = Arc::clone(&entry.cached);
-                guard.push(entry);
-                return Ok((out, true));
+    let budget_bytes = parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB);
+    let cell = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
+    if budget_bytes > 0 {
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(hit) = guard.get_matching(path, path_str, &canon_path, size, mtime_ns) {
+                return Ok((hit, true));
             }
         }
     }
 
     let fp = fast_file_fingerprint(path, size);
     let (doc, probe) = load_cad_doc(path)?;
+    let est_bytes = estimate_doc_bytes(size, doc.entities().count());
     let cached = Arc::new(CachedCadDoc {
         doc: Arc::new(doc),
         probe,
     });
-    if let Ok(mut guard) = cell.lock() {
-        if let Some(old_idx) = guard
-            .iter()
-            .position(|e| e.canon_path == canon_path || e.raw_path == path_str)
-        {
-            guard.remove(old_idx);
-        } else if guard.len() >= DOC_CACHE_CAP {
-            guard.remove(0);
-        }
-        guard.push(DocCacheEntry {
-            canon_path,
-            raw_path: path_str.to_string(),
-            size,
-            mtime_ns,
-            fingerprint: fp,
-            cached: Arc::clone(&cached),
-        });
+    let evicted = if budget_bytes == 0 {
+        cell.lock()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut guard.entries))
+            .unwrap_or_default()
+    } else if let Ok(mut guard) = cell.lock() {
+        guard.insert_with_budget(
+            DocCacheEntry {
+                canon_path,
+                raw_path: path_str.to_string(),
+                size,
+                mtime_ns,
+                fingerprint: fp,
+                est_bytes,
+                cached: Arc::clone(&cached),
+            },
+            budget_bytes,
+        )
+    } else {
+        Vec::new()
+    };
+    let large_evicted = evicted
+        .iter()
+        .any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
+    drop(evicted);
+    if large_evicted {
+        maybe_trim_heap(60_000);
     }
     Ok((cached, false))
 }
@@ -2648,10 +2758,19 @@ pub struct StatsOutput {
 // Core inspect & stats implementations
 // ---------------------------------------------------------------------------
 pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Result<InspectOutput, String> {
-    let path = Path::new(path_str);
     let cached = load_cad_doc_cached(path_str)?;
-    let doc = &cached.doc;
-    let probe = cached.probe.clone();
+    inspect_doc_rs(path_str, &cached.doc, cached.probe.clone(), layout_arg, auto_rotate)
+}
+
+/// Inspect an already-loaded [`CadDocument`] without inserting it into [`CORE_DOC_CACHE`].
+pub fn inspect_doc_rs(
+    path_str: &str,
+    doc: &CadDocument,
+    probe: ProbeInfo,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<InspectOutput, String> {
+    let path = Path::new(path_str);
     let layer_states = build_layer_states(doc);
     let text_styles = build_text_style_map(doc);
     let text_style_fonts = render::build_text_style_font_map(doc);
@@ -7257,5 +7376,60 @@ mod tests {
             0.0,
         );
         assert_eq!(solo_tables.len(), 1, "standalone 100%-sheet schedule must be kept");
+    }
+
+    #[test]
+    fn test_doc_cache_byte_budget_lru_eviction() {
+        let make_entry = |name: &str, est_bytes: usize| -> DocCacheEntry {
+            let probe = ProbeInfo {
+                version_code: None,
+                tianzheng_suspected: false,
+                tianzheng_markers: Vec::new(),
+                file_size_bytes: 100,
+                skipped_records: 0,
+                recovered_errors: 0,
+                unknown_entities: 0,
+                extended_entities: 0,
+                diag_count: 0,
+            };
+            DocCacheEntry {
+                canon_path: name.to_string(),
+                raw_path: name.to_string(),
+                size: 100,
+                mtime_ns: 1,
+                fingerprint: 1,
+                est_bytes,
+                cached: Arc::new(CachedCadDoc {
+                    doc: Arc::new(CadDocument::new()),
+                    probe,
+                }),
+            }
+        };
+
+        let budget = 100;
+        let mut cache = DocLruCache::new();
+        assert!(cache.insert_with_budget(make_entry("a", 40), budget).is_empty());
+        assert!(cache.insert_with_budget(make_entry("b", 40), budget).is_empty());
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes(), 80);
+
+        // Inserting 40 bytes exceeds 100-byte budget -> evicts oldest ("a")
+        let evicted = cache.insert_with_budget(make_entry("c", 40), budget);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].canon_path, "a");
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.total_bytes(), 80);
+
+        // Single mega entry exceeding budget (150 > 100) evicts all older entries but stays active
+        let evicted_mega = cache.insert_with_budget(make_entry("mega", 150), budget);
+        assert_eq!(evicted_mega.len(), 2);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].canon_path, "mega");
+
+        // Zero budget disables caching and drains existing entry
+        let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
+        assert_eq!(evicted_zero.len(), 1);
+        assert_eq!(evicted_zero[0].canon_path, "mega");
+        assert!(cache.entries.is_empty());
     }
 }

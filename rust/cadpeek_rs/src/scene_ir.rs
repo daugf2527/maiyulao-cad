@@ -36,6 +36,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const MAX_BLOCK_DEPTH: usize = 10;
 pub const MAX_MINSERT_DIM: u16 = 200;
 const SCENE_CACHE_CAPACITY: usize = 8;
+const DEFAULT_SCENE_CACHE_MB: usize = 128;
+const SCENE_TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 // ===========================================================================
 // 1. O(N) XClipIndex
@@ -1295,12 +1297,27 @@ impl NormalizedScene {
     }
 }
 
+#[inline]
+fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
+    let loops_len = scene
+        .cached_all_loops
+        .get()
+        .map_or(0, |(loops, _)| loops.len());
+    scene
+        .entities
+        .len()
+        .saturating_mul(256)
+        .saturating_add(scene.block_instances.len().saturating_mul(256))
+        .saturating_add(loops_len.saturating_mul(512))
+}
+
 struct CachedSceneSlot {
     path: String,
     layout: String,
     size: u64,
     mtime_ns: u128,
     fingerprint: u64,
+    est_bytes: usize,
     scene: Arc<NormalizedScene>,
 }
 
@@ -1313,6 +1330,12 @@ impl SceneLruCache {
         Self {
             slots: VecDeque::with_capacity(SCENE_CACHE_CAPACITY),
         }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.est_bytes))
     }
 
     fn get_matching(
@@ -1348,28 +1371,51 @@ impl SceneLruCache {
         Some(scene)
     }
 
-    fn insert(&mut self, slot: CachedSceneSlot) {
+    fn insert_with_budget(
+        &mut self,
+        slot: CachedSceneSlot,
+        budget_bytes: usize,
+    ) -> Vec<CachedSceneSlot> {
+        let mut evicted = Vec::new();
         if let Some(pos) = self
             .slots
             .iter()
             .position(|s| s.path == slot.path && s.layout == slot.layout)
         {
-            self.slots.remove(pos);
+            if let Some(old) = self.slots.remove(pos) {
+                evicted.push(old);
+            }
         }
-        if self.slots.len() >= SCENE_CACHE_CAPACITY {
-            self.slots.pop_front();
+        if budget_bytes == 0 {
+            evicted.extend(self.slots.drain(..));
+            return evicted;
+        }
+        while !self.slots.is_empty()
+            && (self.slots.len() >= SCENE_CACHE_CAPACITY
+                || self.total_bytes().saturating_add(slot.est_bytes) > budget_bytes)
+        {
+            if let Some(old) = self.slots.pop_front() {
+                evicted.push(old);
+            }
         }
         self.slots.push_back(slot);
+        evicted
     }
 }
 
 static SCENE_CACHE: OnceLock<Mutex<SceneLruCache>> = OnceLock::new();
 
 pub fn clear_scene_cache() {
-    if let Some(m) = SCENE_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            g.slots.clear();
-        }
+    let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
+        .get()
+        .and_then(|m| m.lock().ok().map(|mut g| g.slots.drain(..).collect()))
+        .unwrap_or_default();
+    let large_evicted = evicted
+        .iter()
+        .any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
+    drop(evicted);
+    if large_evicted {
+        crate::maybe_trim_heap(60_000);
     }
 }
 
@@ -1449,28 +1495,55 @@ pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<Normalize
         layout.to_string()
     };
 
+    let budget_bytes =
+        crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
     let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
-    if let Ok(mut g) = cache.lock() {
-        if let Some(hit) = g.get_matching(path, &key_path, &layout_key, size, mtime_ns) {
-            return Ok(hit);
+    if budget_bytes > 0 {
+        if let Ok(mut g) = cache.lock() {
+            if let Some(hit) = g.get_matching(path, &key_path, &layout_key, size, mtime_ns) {
+                return Ok(hit);
+            }
         }
     }
 
     let fp = fast_file_fingerprint(path, size);
     let doc = load_doc_from_disk(path)?;
     let mut scene = build_normalized_scene(&doc, &layout_key, &default_shx_dirs())?;
+    let entity_count = scene.entities.len();
+    drop(doc);
+    crate::maybe_trim_heap(entity_count);
     scene.path = key_path.clone();
+    let est_bytes = estimate_scene_bytes(&scene);
     let arc_scene = Arc::new(scene);
 
-    if let Ok(mut g) = cache.lock() {
-        g.insert(CachedSceneSlot {
-            path: key_path,
-            layout: layout_key,
-            size,
-            mtime_ns,
-            fingerprint: fp,
-            scene: Arc::clone(&arc_scene),
-        });
+    let evicted: Vec<CachedSceneSlot> = if budget_bytes == 0 {
+        cache
+            .lock()
+            .ok()
+            .map(|mut g| g.slots.drain(..).collect())
+            .unwrap_or_default()
+    } else if let Ok(mut g) = cache.lock() {
+        g.insert_with_budget(
+            CachedSceneSlot {
+                path: key_path,
+                layout: layout_key,
+                size,
+                mtime_ns,
+                fingerprint: fp,
+                est_bytes,
+                scene: Arc::clone(&arc_scene),
+            },
+            budget_bytes,
+        )
+    } else {
+        Vec::new()
+    };
+    let large_evicted = evicted
+        .iter()
+        .any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
+    drop(evicted);
+    if large_evicted {
+        crate::maybe_trim_heap(60_000);
     }
     Ok(arc_scene)
 }
@@ -4618,5 +4691,47 @@ mod tests {
         let s0_b = load_or_build_scene(paths[0].to_str().unwrap(), "Model").unwrap();
         assert!(std::sync::Arc::ptr_eq(&s0_a, &s0_b), "MRU slot should remain cached");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scene_cache_byte_budget_lru_eviction() {
+        let make_slot = |name: &str, est_bytes: usize| -> CachedSceneSlot {
+            let scene = build_normalized_scene(&CadDocument::new(), "Model", &[]).unwrap();
+            CachedSceneSlot {
+                path: name.to_string(),
+                layout: "Model".to_string(),
+                size: 100,
+                mtime_ns: 1,
+                fingerprint: 1,
+                est_bytes,
+                scene: std::sync::Arc::new(scene),
+            }
+        };
+
+        let budget = 100;
+        let mut cache = SceneLruCache::new();
+        assert!(cache.insert_with_budget(make_slot("a", 45), budget).is_empty());
+        assert!(cache.insert_with_budget(make_slot("b", 45), budget).is_empty());
+        assert_eq!(cache.slots.len(), 2);
+        assert_eq!(cache.total_bytes(), 90);
+
+        // Inserting 45 bytes exceeds 100-byte budget -> evicts LRU ("a")
+        let evicted = cache.insert_with_budget(make_slot("c", 45), budget);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].path, "a");
+        assert_eq!(cache.slots.len(), 2);
+        assert_eq!(cache.total_bytes(), 90);
+
+        // Mega scene exceeding budget evicts all existing slots but keeps 1 active entry
+        let evicted_mega = cache.insert_with_budget(make_slot("mega", 180), budget);
+        assert_eq!(evicted_mega.len(), 2);
+        assert_eq!(cache.slots.len(), 1);
+        assert_eq!(cache.slots[0].path, "mega");
+
+        // Budget == 0 disables caching and drains existing entries
+        let evicted_zero = cache.insert_with_budget(make_slot("z", 10), 0);
+        assert_eq!(evicted_zero.len(), 1);
+        assert_eq!(evicted_zero[0].path, "mega");
+        assert!(cache.slots.is_empty());
     }
 }

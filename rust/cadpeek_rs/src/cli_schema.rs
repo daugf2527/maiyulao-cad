@@ -177,7 +177,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             "flags": [
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
-            "json_output_keys": ["ok", "version", "runtime", "python_required", "oda_required", "engines", "cjk_font_detected"],
+            "json_output_keys": ["ok", "version", "runtime", "allocator", "python_required", "oda_required", "engines", "cjk_font_detected"],
             "examples": ["maiyulao-cad doctor --json"]
         }),
         "inspect" => json!({

@@ -13,7 +13,7 @@ use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
 use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
-    extract_title_block_rs, inspect_impl, load_cad_doc_cached, maybe_trim_heap, ocs_xy,
+    extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc, maybe_trim_heap, ocs_xy,
     resolve_active_layout, rot_xy, BBoxDict, InspectOutput, LayerState, TextItem, TitleBlockInfo,
 };
 use acadrust::{CadDocument, EntityType};
@@ -1672,14 +1672,14 @@ fn process_single_catalog_file(
         .unwrap_or(0.0);
 
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(InspectOutput, usize), String> {
-        let inspect = inspect_impl(&file_str, layout_arg, auto_rotate)?;
-        let frame_count = match load_cad_doc_cached(&file_str) {
-            Ok(cached) => detect_frames_from_loaded(&file_str, &cached.doc, &inspect, layout_arg, auto_rotate)
-                .map(|f| f.frame_count)
-                .unwrap_or(if inspect.bbox.is_some() { 1 } else { 0 }),
-            Err(_) => if inspect.bbox.is_some() { 1 } else { 0 },
-        };
-        maybe_trim_heap(inspect.visible_entities);
+        let (doc, probe) = load_cad_doc(path)?;
+        let inspect = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)?;
+        let frame_count = detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate)
+            .map(|f| f.frame_count)
+            .unwrap_or(if inspect.bbox.is_some() { 1 } else { 0 });
+        let vis = inspect.visible_entities;
+        drop(doc);
+        maybe_trim_heap(vis);
         Ok((inspect, frame_count))
     }));
 
@@ -1831,13 +1831,32 @@ pub fn batch_catalog_rs(
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
 
-    let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = files
+    const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+    let (mega_files, small_files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, p)| {
+        fs::metadata(p)
+            .map(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
+            .unwrap_or(false)
+    });
+
+    // Small/medium drawings run in parallel across rayon workers; mega drawings (>=10 MB)
+    // run sequentially so at most one mega CadDocument is decoded in RAM at a time
+    // (acadrust still parallelizes DWG object decoding internally).
+    let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = small_files
         .par_iter()
         .enumerate()
         .map(|(idx, (rel, path))| {
             process_single_catalog_file(idx, rel, path, layout_arg, auto_rotate)
         })
         .collect();
+    for (offset, (rel, path)) in mega_files.iter().enumerate() {
+        pairs.push(process_single_catalog_file(
+            pairs.len() + offset,
+            rel,
+            path,
+            layout_arg,
+            auto_rotate,
+        ));
+    }
 
     // Ensure deterministic order & sequential 1-based indices
     pairs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
@@ -2376,5 +2395,53 @@ mod tests {
         assert_eq!(re_out.results[0].rel_path, "c.dwg");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_batch_catalog_is_zero_cache() {
+        use acadrust::entities::Line;
+        use acadrust::{DxfWriter, Vector3};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let in_dir = std::env::temp_dir().join(format!("cadpeek_batch_nocache_in_{ts}"));
+        let out_dir = std::env::temp_dir().join(format!("cadpeek_batch_nocache_out_{ts}"));
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let mut created = Vec::new();
+        for i in 0..3 {
+            let mut doc = CadDocument::new();
+            let mut ln = Line::default();
+            ln.start = Vector3::new(0.0, 0.0, 0.0);
+            ln.end = Vector3::new((i + 1) as f64 * 10.0, 10.0, 0.0);
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+            let p = in_dir.join(format!("d{i}.dxf"));
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+            created.push(p);
+        }
+
+        let res = batch_catalog_rs(
+            in_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            false,
+            "auto",
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(res.ok);
+        assert_eq!(res.succeeded, 3);
+        for p in &created {
+            assert!(
+                !crate::doc_cache_contains_path_for_test(p.to_str().unwrap()),
+                "batch_catalog_rs must NOT pin {} in CORE_DOC_CACHE",
+                p.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
