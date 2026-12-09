@@ -44,7 +44,7 @@ jobs:
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
       - name: Verify Rust PyO3 core & run zero-ODA pytest suite
         run: |
-          .venv/bin/python -c "from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version()); assert _rust_core.version().startswith('6.')"
+          .venv/bin/python -c "from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version()); assert '-pure-rust-' in _rust_core.version()"
           .venv/bin/pytest -q tests/test_smoke.py tests/test_phase1_cache_text_xref.py tests/test_phase2_geometry_tables.py tests/test_phase2_renderer.py tests/test_phase3_audit.py tests/test_phase4_diff_stats.py
 
   npm-pack:

@@ -24,11 +24,54 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+const TOP_LONG_ABOUT: &str = "\
+卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) engine for humans & AI Agents.
+Zero Python, zero ODA, zero GUI required. Reads binary DWG (AC1009–AC1032) & DXF natively with
+deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error) and structured --json.";
+
+const AGENT_AFTER_HELP: &str = "\
+AI AGENT QUICKSTART (RECOMMENDED WORKFLOW):
+  1. Triage & extract structured data FIRST (fast, zero image tokens):
+       maiyulao-cad inspect drawing.dwg --json
+     Returns: title_block, design_notes, native_tables, grid_tables (with table_title),
+              stitched_tables, ole_tables, diagonal_headers, dims, geodata, xref_status,
+              bbox, and needs_oda_fallback.
+
+  2. Locate keywords or isolate finished sheets in multi-frame drawings:
+       maiyulao-cad search drawing.dwg \"锚杆|C30\" --regex --json
+         -> returns exact (x, y) and suggested_bbox for each hit!
+       maiyulao-cad frames drawing.dwg --json
+       maiyulao-cad crop drawing.dwg -o ./frames --split-frames --json
+
+  3. Render ONLY what you need to inspect visually (VLM token-friendly JPEG <=100KB):
+       maiyulao-cad crop drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100
+       maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --max-kb 100
+       maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
+
+  4. Multi-drawing folders (50+ DWGs), QA audit, revision diff, or GIS map tiles:
+       maiyulao-cad batch ./drawings -o ./catalog --recursive --json
+       maiyulao-cad catalog-search ./catalog \"混凝土\" --json
+       maiyulao-cad audit drawing.dwg --json
+       maiyulao-cad diff rev1.dwg rev2.dwg --jpg redline.jpg --json
+       maiyulao-cad tile map.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png --json
+
+CRITICAL RULES FOR AI AGENTS:
+  * Always pass --json to get pure machine-readable JSON on stdout (errors go to stderr).
+  * --norm takes [0..1] fractions (e.g. 0.2,0.1,0.6,0.5), NOT 0..1000.
+  * --bbox xmin,ymin,xmax,ymax accepts negative coordinates directly (no quoting hack needed).
+  * Always check `needs_oda_fallback` in `inspect --json`: if true (3D ACIS solid or proprietary
+    custom objects), inform the user that full 3D/proprietary geometry requires AutoCAD/ODA.
+  * For VLM context efficiency, keep --max-kb <= 100 and --max-px <= 1200.
+  * Set CADPEEK_SHX_DIR or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
+  * Run `maiyulao-cad <SUBCOMMAND> --help` for exact flags, JSON fields, and examples.";
+
 #[derive(Parser)]
 #[command(
     name = "maiyulao-cad",
     version = CORE_VERSION,
-    about = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD DWG/DXF inspector, renderer, vector PDF & audit CLI (zero Python/ODA)"
+    about = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD DWG/DXF CLI for humans & AI Agents (zero Python/ODA)",
+    long_about = TOP_LONG_ABOUT,
+    after_long_help = AGENT_AFTER_HELP
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,220 +81,398 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Environment & built-in pure-Rust engine self-check
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad doctor --json
+JSON OUTPUT:
+  { ok, version, runtime, python_required, oda_required, engines, cjk_font_detected }")]
     Doctor {
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Inspect CAD drawing structure, texts, dimensions, tables & optional preview JPG
+    /// Inspect CAD structure, texts, dims, tables, title_block, design_notes, geodata & xrefs
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad inspect drawing.dwg --json
+  maiyulao-cad inspect drawing.dwg --preview overview.jpg --grid --max-kb 98 --json
+AI AGENT NOTES:
+  Start here on any unseen drawing. Inspects title_block, design_notes, native_tables,
+  grid_tables (with table_title & merged cells), stitched_tables, ole_tables, diagonal_headers,
+  dims, geodata (AcDbGeoData EPSG), xref_status, bbox, and needs_oda_fallback.")]
     Inspect {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Layout name ('auto' picks richest layout, or 'Model' / PaperSpace name)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Optional path to simultaneously render an overview JPEG
         #[arg(long)]
         preview: Option<String>,
+        /// Color theme for --preview: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
+        /// Optional AutoCAD .ctb plot-style file for --preview
         #[arg(long)]
         ctb: Option<String>,
+        /// Overlay CAD world coordinate ruler grid on --preview
         #[arg(long)]
         grid: bool,
+        /// Max image edge in pixels for --preview
         #[arg(long, default_value_t = 980)]
         max_px: u32,
+        /// Target max JPEG file size in KB for --preview
         #[arg(long, default_value_t = 98)]
         max_kb: usize,
+        /// Output machine-readable JSON (recommended for AI Agents)
         #[arg(long)]
         json: bool,
     },
     /// Search text, MTEXT, MULTILEADER, DIMENSION & ACAD_TABLE cells with CAD coordinates
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad search drawing.dwg \"锚杆\" --json
+  maiyulao-cad search drawing.dwg \"C[2345]0|Φ\\(Ⅲ\\)\" --regex --json
+AI AGENT NOTES:
+  Each hit includes `suggested_bbox: [xmin, ymin, xmax, ymax]` which you can pass directly
+  to `maiyulao-cad crop drawing.dwg -o hit.jpg --bbox xmin,ymin,xmax,ymax`!")]
     Search {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Substring (case-insensitive) or regex pattern (with --regex)
         pattern: String,
+        /// Interpret PATTERN as a regular expression
         #[arg(long)]
         regex: bool,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Render full drawing or cropped region (--bbox or --norm) to compressed JPEG
+    /// Render full drawing, cropped region (--bbox/--norm), or split frames (--split-frames) to JPEG
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad crop drawing.dwg -o full.jpg --grid --max-px 1200 --max-kb 100
+  maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --max-kb 100
+  maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
+  maiyulao-cad crop multi.dwg -o ./frames_dir --split-frames --json
+AI AGENT NOTES:
+  * --norm expects [0..1] fractions (u0,v0,u1,v1), NOT 0..1000.
+  * --bbox accepts negative coordinates directly without extra flags.
+  * When --split-frames is set, -o is treated as an output DIRECTORY and each detected
+    drawing frame is rendered separately (ignoring stray draft terrain outside frames).")]
     Crop {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Output JPEG path (or output directory when --split-frames is set)
         #[arg(short = 'o', long = "out")]
         out: String,
-        /// CAD world bbox: xmin,ymin,xmax,ymax
+        /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
-        /// Normalized bbox [0..1]: u0,v0,u1,v1
+        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
         #[arg(long, allow_hyphen_values = true)]
         norm: Option<String>,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Color theme: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
+        /// Max output edge in pixels (8..4096)
         #[arg(long, default_value_t = 1200)]
         max_px: u32,
+        /// Target max JPEG size in KB (use <=100 for VLM context windows)
         #[arg(long, default_value_t = 120)]
         max_kb: usize,
+        /// Optional AutoCAD .ctb plot-style file
         #[arg(long)]
         ctb: Option<String>,
+        /// Overlay CAD world coordinate ruler grid
         #[arg(long)]
         grid: bool,
+        /// Optional explicit TTF/TTC/OTF CJK font file path
         #[arg(long)]
         font: Option<String>,
+        /// Auto-detect all drawing frames and export one clean JPEG per frame into -o dir
         #[arg(long)]
         split_frames: bool,
+        /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
         #[arg(long)]
         shx_dir: Option<String>,
+        /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
     },
-    /// Export pure-Rust vector PDF (supports --layout all multi-page & CJK font subsetting)
+    /// Export pure-Rust vector PDF (supports --layout all, --split-frames & CJK font subsetting)
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad pdf drawing.dwg -o drawing.pdf --layout all --json
+  maiyulao-cad pdf multi.dwg -o ./frames_pdf --split-frames --json
+AI AGENT NOTES:
+  Produces searchable vector PDF with embedded CJK font subsetting (no ODA/LibreOffice).
+  When --split-frames is set, -o is treated as an output DIRECTORY.")]
     Pdf {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Output PDF path (or output directory when --split-frames is set)
         #[arg(short = 'o', long = "out")]
         out: String,
+        /// Layout name ('auto', 'all' for multi-page, 'Model', or PaperSpace name)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Color theme: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
+        /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
+        /// Optional AutoCAD .ctb plot-style file
         #[arg(long)]
         ctb: Option<String>,
+        /// Overlay CAD world coordinate ruler grid
         #[arg(long)]
         grid: bool,
+        /// Optional explicit TTF/TTC/OTF CJK font file path
         #[arg(long)]
         font: Option<String>,
+        /// Auto-detect all drawing frames and export per-frame PDFs into -o dir
         #[arg(long)]
         split_frames: bool,
+        /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
     },
     /// Detect multi-frame drawing sheets and optionally batch-export JPGs / multi-page PDF
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad frames drawing.dwg --json
+  maiyulao-cad frames drawing.dwg --export-dir ./sheets --export-pdf sheets.pdf --json
+AI AGENT NOTES:
+  Use before `crop` on ModelSpace drawings that pack multiple sheets side-by-side or mix
+  draft terrain with a finished framed drawing. Returns each frame's exact bbox & title_block.")]
     Frames {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Optional directory to export one JPEG per detected frame
         #[arg(long)]
         export_dir: Option<String>,
+        /// Optional path to export a multi-page vector PDF (one page per frame)
         #[arg(long)]
         export_pdf: Option<String>,
+        /// Color theme: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
+        /// Max edge in pixels for exported frame JPEGs
         #[arg(long, default_value_t = 980)]
         max_px: u32,
+        /// Target max KB for exported frame JPEGs
         #[arg(long, default_value_t = 98)]
         max_kb: usize,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
     /// Compute block BOM counts, per-layer lengths & closed areas (optional CSV export)
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad stats drawing.dwg --json
+  maiyulao-cad stats drawing.dwg --layer HIGHWAY --csv-dir ./bom_csv --json")]
     Stats {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Filter statistics to a specific layer name
         #[arg(long)]
         layer: Option<String>,
-        #[arg(long)]
+        /// Optional CAD world bbox filter: xmin,ymin,xmax,ymax (negative values supported)
+        #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
+        /// Optional directory to export BOM & layer length CSV tables
         #[arg(long)]
         csv_dir: Option<String>,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
     /// Engineering audit: dimension override anomalies, rstar leader binding & i_overlay closed-loop areas
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad audit drawing.dwg --json
+AI AGENT NOTES:
+  Flags tampered/overridden dimensions (where displayed text disagrees with true CAD geometry),
+  binds callout leaders to nearby geometry, and computes closed-loop polygon areas.")]
     Audit {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
     /// 3-tier spatial/semantic revision diff between two CAD files with optional redline PDF/JPG
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad diff rev_old.dwg rev_new.dwg --jpg redline.jpg --pdf redline.pdf --json
+AI AGENT NOTES:
+  Compares geometry, text/notes, and dimensions between two revisions and draws revcloud
+  highlights directly onto --jpg / --pdf.")]
     Diff {
+        /// Baseline (old) .dwg or .dxf file
         file_a: String,
+        /// Revised (new) .dwg or .dxf file
         file_b: String,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Spatial matching tolerance in CAD world units
         #[arg(long, default_value_t = 5.0)]
         tol: f64,
+        /// Optional redline vector PDF output path
         #[arg(long)]
         pdf: Option<String>,
+        /// Optional redline JPEG output path
         #[arg(long)]
         jpg: Option<String>,
+        /// Output machine-readable JSON diff summary
         #[arg(long)]
         json: bool,
     },
-    /// Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid + Leaflet viewer
+    /// Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid + self-contained Leaflet viewer
+    #[command(after_long_help = "\
+EXAMPLES:
+  # Local Deep-Zoom pyramid for giant city/engineering DWG:
+  maiyulao-cad tile shanghai.dwg -o ./tiles_sh --min-zoom 0 --max-zoom 4 --format png --json
+  # Geo-referenced Slippy XYZ overlay (auto-reads AcDbGeoData or accepts --epsg 3301/4490/4526):
+  maiyulao-cad tile map.dwg -o ./tiles_geo --epsg 3301 --min-zoom 6 --max-zoom 10 --format png --json
+OUTPUT FILES:
+  <OUT>/{z}/{x}/{y}.{png|jpg}, <OUT>/tilemap.json, and <OUT>/index.html (Leaflet viewer).")]
     Tile {
+        /// Path to .dwg or .dxf file
         file: String,
+        /// Output directory for tile pyramid, tilemap.json & index.html
         #[arg(short = 'o', long = "out")]
         out: String,
+        /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Color theme: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
+        /// Minimum zoom level (inclusive)
         #[arg(long, default_value_t = 0)]
         min_zoom: u32,
+        /// Maximum zoom level (inclusive; auto-capped safely at 4096 total tiles)
         #[arg(long, default_value_t = 4)]
         max_zoom: u32,
+        /// Tile width/height in pixels (typically 256 or 512)
         #[arg(long, default_value_t = 256)]
         tile_size: u32,
+        /// Tile image format: png (transparent for geo overlays) | jpg
         #[arg(long, default_value = "png")]
         format: String,
+        /// Optional EPSG code override (e.g. 4490, 4326, 3857, 3301, 27700, 4525..4554)
         #[arg(long)]
         epsg: Option<u32>,
+        /// Optional AutoCAD .ctb plot-style file
         #[arg(long)]
         ctb: Option<String>,
+        /// Optional explicit TTF/TTC/OTF CJK font file path
         #[arg(long)]
         font: Option<String>,
+        /// Directory containing AutoCAD .shx fonts
         #[arg(long)]
         shx_dir: Option<String>,
+        /// Output machine-readable JSON summary
         #[arg(long)]
         json: bool,
     },
-    /// Batch-inspect DWG/DXF directory in parallel and generate searchable catalog
+    /// Batch-inspect a folder of DWG/DXF drawings in parallel and build a searchable catalog
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad batch ./project_drawings -o ./catalog --recursive --json
+OUTPUT FILES:
+  * <OUT>/catalog.json         — Full structured metadata per drawing
+  * <OUT>/catalog_summary.csv  — UTF-8 BOM Excel-ready drawing register (图号/图名/签审/表数)
+  * <OUT>/catalog_search.jsonl — Full-text corpus for instant `catalog-search`")]
     Batch {
+        /// Input directory containing .dwg / .dxf files
         input_dir: String,
+        /// Output catalog directory
         #[arg(short = 'o', long = "out")]
         out: String,
+        /// Recursively scan subdirectories
         #[arg(long)]
         recursive: bool,
+        /// Layout name per drawing (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Optional max number of files to process
         #[arg(long)]
         max_files: Option<usize>,
+        /// Output machine-readable JSON summary
         #[arg(long)]
         json: bool,
     },
-    /// Search across a batch-indexed CAD catalog directory
+    /// Search across a batch-indexed CAD catalog directory (title blocks, tables, notes, texts)
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad catalog-search ./catalog \"锚杆\" --json
+  maiyulao-cad catalog-search ./catalog \"C30|喷射混凝土\" --regex --limit 30 --json
+AI AGENT NOTES:
+  Run after `maiyulao-cad batch` to find which drawing(s) in a 50-drawing folder define a
+  specific spec, material grade, or table parameter before zooming into that single file.")]
     CatalogSearch {
+        /// Catalog directory previously generated by `maiyulao-cad batch`
         catalog_dir: String,
+        /// Substring (case-insensitive) or regex pattern (with --regex)
         query: String,
+        /// Interpret QUERY as a regular expression
         #[arg(long)]
         regex: bool,
+        /// Maximum number of matching drawings to return
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
