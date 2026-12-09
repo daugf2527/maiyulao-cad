@@ -877,6 +877,7 @@ pub fn match_symbol_file_rs(
         generate_hatch_patterns: false,
         decode_rasters: false,
         shx_dir: None,
+        layer_filter: None,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
     match_symbol_in_ir(

@@ -2885,6 +2885,43 @@ pub fn generate_tiles_with_opts_rs(
     shx_dir: Option<&str>,
     gcps: &[GcpPoint],
 ) -> Result<TilePyramidOutcome, String> {
+    generate_tiles_with_opts_and_layers_rs(
+        path_str,
+        out_dir,
+        layout_arg,
+        auto_rotate,
+        theme,
+        min_zoom,
+        max_zoom,
+        tile_size,
+        format,
+        epsg_override,
+        font_path,
+        ctb_path,
+        shx_dir,
+        gcps,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_tiles_with_opts_and_layers_rs(
+    path_str: &str,
+    out_dir: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    min_zoom: u32,
+    max_zoom: u32,
+    tile_size: u32,
+    format: &str,
+    epsg_override: Option<u32>,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    shx_dir: Option<&str>,
+    gcps: &[GcpPoint],
+    layers: Option<&[String]>,
+) -> Result<TilePyramidOutcome, String> {
     let t0 = Instant::now();
     let fmt = match format.to_ascii_lowercase().as_str() {
         "png" => "png",
@@ -2949,6 +2986,14 @@ pub fn generate_tiles_with_opts_rs(
     // Build RichSceneIR ONCE at deep-zoom tessellation resolution; shared read-only across rayon workers
     let max_zoom_px_per_unit =
         ((tile_size as f64) * ((1u32 << max_z.min(10)) as f64) / cad_span_max).max(1e-6);
+    let layer_filter = layers.and_then(|ls| {
+        let s: HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
     let opts = RichBuildOptions {
         px_per_unit: max_zoom_px_per_unit,
         cull_bbox: None,
@@ -2960,6 +3005,7 @@ pub fn generate_tiles_with_opts_rs(
         generate_hatch_patterns: fmt != "geojson",
         decode_rasters: fmt != "geojson",
         shx_dir: shx_dir.map(String::from),
+        layer_filter,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
 

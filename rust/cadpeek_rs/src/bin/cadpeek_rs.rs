@@ -14,22 +14,24 @@ use _rust_core::domains::{aec, attach_axis_locations_to_json, enrich_audit_json_
 
 use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
-    split_frames_export_rs, split_frames_export_with_shx_rs,
+    search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use _rust_core::health_annotate::{
     annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation,
 };
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
-use _rust_core::pdf_export::export_pdf_impl;
-use _rust_core::render::{load_font_bytes, render_file_ex, render_file_with_options, RenderOutcome};
+use _rust_core::pdf_export::export_pdf_impl_with_layers;
+use _rust_core::render::{
+    load_font_bytes, render_file_ex, render_file_with_layers, RenderOutcome,
+};
 use _rust_core::scene_ir::{
     extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
     BlockInstancesResult,
 };
-use _rust_core::svg_labels::{export_labels_json_rs, export_svg_rs};
+use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use _rust_core::symbol_match::match_symbol_file_rs;
-use _rust_core::tiles::{generate_tiles_with_opts_rs, parse_gcp_arg, GcpPoint};
-use _rust_core::topology::{audit_impl, diff_impl_with_opts};
+use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
+use _rust_core::topology::{audit_impl_opts, diff_impl_opts};
 use _rust_core::{inspect_impl, search_file_rs, stats_impl, InspectOutput, CORE_VERSION};
 use clap::{Args, Parser, Subcommand};
 
@@ -783,9 +785,9 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
-        /// Spatial matching tolerance in CAD world units
-        #[arg(long, default_value_t = 5.0)]
-        tol: f64,
+        /// Spatial matching tolerance in CAD world units (default: adaptive from drawing scale)
+        #[arg(long)]
+        tol: Option<f64>,
         /// Auto-align shifted, rotated, or rescaled drawings via 2D similarity RANSAC before diffing
         #[arg(long)]
         auto_align: bool,
@@ -1731,6 +1733,7 @@ fn execute_crop_cmd(
     split_frames: bool,
     shx_dir: Option<&str>,
     labels_json: Option<&str>,
+    layers: Option<&[String]>,
     json: bool,
 ) -> Result<(), String> {
     if split_frames {
@@ -1768,7 +1771,7 @@ fn execute_crop_cmd(
         return Ok(());
     }
     let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = render_file_with_options(
+    let res = render_file_with_layers(
         file,
         out,
         layout,
@@ -1782,6 +1785,7 @@ fn execute_crop_cmd(
         grid,
         &[],
         shx_dir,
+        layers,
     )?;
     let labels_out = if let Some(lp) = labels_json {
         Some(export_labels_json_rs(
@@ -1845,6 +1849,7 @@ fn execute_pdf_cmd(
     grid: bool,
     font: Option<&str>,
     split_frames: bool,
+    layers: Option<&[String]>,
     json: bool,
 ) -> Result<(), String> {
     if split_frames {
@@ -1870,7 +1875,9 @@ fn execute_pdf_cmd(
         return Ok(());
     }
     let bb = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_pdf_impl(file, out, layout, !no_rotate, theme, bb, font, ctb, grid)?;
+    let res = export_pdf_impl_with_layers(
+        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers,
+    )?;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -1904,10 +1911,11 @@ fn execute_svg_cmd(
     theme: &str,
     max_px: u32,
     ctb: Option<&str>,
+    layers: Option<&[String]>,
     json: bool,
 ) -> Result<(), String> {
     let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_svg_rs(
+    let res = export_svg_with_layers(
         file,
         out,
         layout,
@@ -1916,6 +1924,7 @@ fn execute_svg_cmd(
         resolved_bbox,
         max_px,
         ctb,
+        layers,
     )?;
     if json {
         print_json_pretty(&res)?;
@@ -2004,13 +2013,14 @@ fn execute_tile_cmd(
     ctb: Option<&str>,
     font: Option<&str>,
     shx_dir: Option<&str>,
+    layers: Option<&[String]>,
     json: bool,
 ) -> Result<(), String> {
     let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp_args.len());
     for raw in gcp_args {
         gcps.push(parse_gcp_arg(raw)?);
     }
-    let res = generate_tiles_with_opts_rs(
+    let res = generate_tiles_with_opts_and_layers_rs(
         file,
         out,
         layout,
@@ -2025,6 +2035,7 @@ fn execute_tile_cmd(
         ctb,
         shx_dir,
         &gcps,
+        layers,
     )?;
     if json {
         print_json_pretty(&res)?;
@@ -2258,7 +2269,39 @@ fn run() -> Result<(), String> {
             limit,
             json,
         } => {
-            execute_search_file_cmd(&file, &pattern, regex, &layout, no_rotate, limit, json)?;
+            if Path::new(&file).is_dir() {
+                let cat_dir = resolve_catalog_dir_for_query(&file);
+                let res = search_dir_or_catalog_rs(
+                    &cat_dir,
+                    &pattern,
+                    regex,
+                    &layout,
+                    !no_rotate,
+                    limit.max(1),
+                )?;
+                if json {
+                    print_json_pretty(&res)?;
+                } else {
+                    println!(
+                        "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
+                        res.query, res.total_hits, res.matched_drawings, res.total_drawings_searched
+                    );
+                    for (i, h) in res.results.iter().enumerate() {
+                        println!(
+                            "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
+                            i + 1,
+                            h.score,
+                            h.source,
+                            h.rel_path,
+                            h.drawing_no,
+                            h.drawing_title,
+                            h.matched_snippet
+                        );
+                    }
+                }
+            } else {
+                execute_search_file_cmd(&file, &pattern, regex, &layout, no_rotate, limit, json)?;
+            }
         }
         Commands::Query {
             file,
@@ -2317,7 +2360,37 @@ fn run() -> Result<(), String> {
             } else if let Some(ref pattern) = text {
                 if Path::new(&file).is_dir() {
                     let cat_dir = resolve_catalog_dir_for_query(&file);
-                    execute_catalog_search_cmd(&cat_dir, pattern, regex, limit.max(1), json)?;
+                    let res = search_dir_or_catalog_rs(
+                        &cat_dir,
+                        pattern,
+                        regex,
+                        &layout,
+                        !no_rotate,
+                        limit.max(1),
+                    )?;
+                    if json {
+                        print_json_pretty(&res)?;
+                    } else {
+                        println!(
+                            "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
+                            res.query,
+                            res.total_hits,
+                            res.matched_drawings,
+                            res.total_drawings_searched
+                        );
+                        for (i, h) in res.results.iter().enumerate() {
+                            println!(
+                                "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
+                                i + 1,
+                                h.score,
+                                h.source,
+                                h.rel_path,
+                                h.drawing_no,
+                                h.drawing_title,
+                                h.matched_snippet
+                            );
+                        }
+                    }
                 } else if json && with_axes {
                     let res = search_file_rs(&file, pattern, regex, &layout, !no_rotate, limit.max(1))?;
                     let mut val = serde_json::to_value(&res)
@@ -2347,14 +2420,13 @@ fn run() -> Result<(), String> {
                 let layers = parse_csv_list(&layer);
                 if instances {
                     if json && with_axes {
-                        let layer_single = layers.first().map(|s| s.as_str());
-                        let res = list_block_instances_rs_opts(
+                        let res = list_block_instances_multi_layer(
                             &file,
                             &layout,
                             !no_rotate,
                             block.as_deref(),
                             bb,
-                            layer_single,
+                            &layers,
                             limit,
                         )?;
                         let mut val = serde_json::to_value(&res)
@@ -2490,12 +2562,12 @@ fn run() -> Result<(), String> {
                     json,
                 )?;
             } else {
-                let layer_single = layers.first().map(|s| s.as_str());
+                let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
                 execute_stats_cmd(
                     &file,
                     &layout,
                     no_rotate,
-                    layer_single,
+                    layer_csv.as_deref(),
                     bb,
                     csv_dir.as_deref(),
                     json,
@@ -2531,7 +2603,8 @@ fn run() -> Result<(), String> {
                 gcp,
                 json,
             } = *boxed;
-            let _ = &layer;
+            let layers = parse_csv_list(&layer);
+            let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
             if tiles {
                 execute_tile_cmd(
                     &file,
@@ -2548,6 +2621,7 @@ fn run() -> Result<(), String> {
                     ctb.as_deref(),
                     font.as_deref(),
                     shx_dir.as_deref(),
+                    layers_opt,
                     json,
                 )?;
             } else if export_cad_dir.is_some() {
@@ -2603,6 +2677,7 @@ fn run() -> Result<(), String> {
                         grid,
                         font.as_deref(),
                         split_frames,
+                        layers_opt,
                         json,
                     )?,
                     Some("svg") => execute_svg_cmd(
@@ -2615,6 +2690,7 @@ fn run() -> Result<(), String> {
                         &theme,
                         max_px,
                         ctb.as_deref(),
+                        layers_opt,
                         json,
                     )?,
                     _ => execute_crop_cmd(
@@ -2633,6 +2709,7 @@ fn run() -> Result<(), String> {
                         split_frames,
                         shx_dir.as_deref(),
                         labels_json.as_deref(),
+                        layers_opt,
                         json,
                     )?,
                 }
@@ -2704,6 +2781,7 @@ fn run() -> Result<(), String> {
                 split_frames,
                 shx_dir.as_deref(),
                 labels_json.as_deref(),
+                None,
                 json,
             )?;
         }
@@ -2732,6 +2810,7 @@ fn run() -> Result<(), String> {
                 grid,
                 font.as_deref(),
                 split_frames,
+                None,
                 json,
             )?;
         }
@@ -2861,15 +2940,16 @@ fn run() -> Result<(), String> {
             with_axes,
             json,
         } => {
-            let _ = &layer;
-            let _ = resolve_bbox_or_norm(
+            let layers = parse_csv_list(&layer);
+            let bbox_arr = resolve_bbox_or_norm(
                 &file,
                 &layout,
                 !no_rotate,
                 bbox.as_deref(),
                 norm.as_deref(),
-            )?;
-            let res = audit_impl(&file, &layout, !no_rotate)?;
+            )?
+            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+            let res = audit_impl_opts(&file, &layout, !no_rotate, bbox_arr, &layers)?;
             let health = compute_health_rs(&file, &layout, !no_rotate)?;
             if json {
                 let health_val = serde_json::to_value(&health)
@@ -2939,7 +3019,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or(false);
             let eff_pdf = pdf.as_deref().or_else(|| if out_is_pdf { out.as_deref() } else { None });
             let eff_jpg = jpg.as_deref().or_else(|| if !out_is_pdf { out.as_deref() } else { None });
-            let res = diff_impl_with_opts(
+            let res = diff_impl_opts(
                 &file_a,
                 &file_b,
                 &layout,
@@ -3020,6 +3100,7 @@ fn run() -> Result<(), String> {
                 ctb.as_deref(),
                 font.as_deref(),
                 shx_dir.as_deref(),
+                None,
                 json,
             )?;
         }
@@ -3209,6 +3290,7 @@ fn run() -> Result<(), String> {
                 &theme,
                 max_px,
                 ctb.as_deref(),
+                None,
                 json,
             )?;
         }

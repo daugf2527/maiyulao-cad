@@ -383,7 +383,7 @@ fn collect_segments_in_bbox(
     clip: (f64, f64, f64, f64),
     out: &mut Vec<((f64, f64), (f64, f64))>,
 ) {
-    if depth > 5 || out.len() >= 16_384 || !entity_is_visible(e, layer_states) {
+    if depth > crate::MAX_BLOCK_DEPTH || out.len() >= 16_384 || !entity_is_visible(e, layer_states) {
         return;
     }
     let xf = |lx: f64, ly: f64| -> (f64, f64) {
@@ -829,7 +829,7 @@ fn collect_ole_tables_rec(
     stack: &mut Vec<String>,
     out: &mut Vec<OleTableItem>,
 ) {
-    if depth > 5 || !entity_is_visible(e, layer_states) {
+    if depth > crate::MAX_BLOCK_DEPTH || !entity_is_visible(e, layer_states) {
         return;
     }
     match e {

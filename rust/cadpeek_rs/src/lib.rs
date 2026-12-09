@@ -43,6 +43,182 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Unified MINSERT row/column expansion cap across all extraction, Scene-IR & render pipelines.
 pub const MAX_MINSERT_GRID: usize = 200;
 
+/// Unified nested BLOCK / XREF recursion depth cap across all traversal pipelines.
+pub const MAX_BLOCK_DEPTH: usize = 8;
+
+/// Normalized scale & unit context computed for a drawing sheet so thresholds scale cleanly
+/// from meter/inch layouts to millimeter detail sheets without hardcoded world-unit constants.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawingScaleContext {
+    pub sheet_w: f64,
+    pub sheet_h: f64,
+    pub sheet_diag: f64,
+    pub median_text_h: f64,
+    pub insunits_code: i16,
+    pub insunits_to_mm: Option<f64>,
+}
+
+impl DrawingScaleContext {
+    /// Conversion factor from `$INSUNITS` code to millimeters (`None` for unitless/unknown).
+    pub fn insunits_scale_to_mm(code: i16) -> Option<f64> {
+        match code {
+            1 => Some(25.4),           // Inches
+            2 => Some(304.8),          // Feet
+            3 => Some(1_609_344.0),    // Miles
+            4 => Some(1.0),            // Millimeters
+            5 => Some(10.0),           // Centimeters
+            6 => Some(1000.0),         // Meters
+            7 => Some(1_000_000.0),    // Kilometers
+            8 => Some(0.0000254),      // Microinches
+            9 => Some(0.0254),         // Mils
+            10 => Some(914.4),         // Yards
+            14 => Some(100.0),         // Decimeters
+            _ => None,
+        }
+    }
+
+    pub fn from_span_and_texts(
+        doc: &CadDocument,
+        span_w: f64,
+        span_h: f64,
+        text_heights: &[f64],
+    ) -> Self {
+        let w = span_w.abs().max(1e-6);
+        let h = span_h.abs().max(1e-6);
+        let diag = w.hypot(h).max(1e-6);
+        let insunits_code = doc.header.insertion_units;
+        let insunits_to_mm = Self::insunits_scale_to_mm(insunits_code);
+        let mut hs: Vec<f64> = text_heights
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 1e-6 && *v < 1e7)
+            .collect();
+        let median_text_h = if !hs.is_empty() {
+            hs.sort_by(|a, b| a.total_cmp(b));
+            hs[hs.len() / 2]
+        } else if diag.is_finite() && diag > 1e-5 {
+            (diag * 0.004).max(1e-4)
+        } else {
+            insunits_to_mm.map(|s| 3.5 / s).unwrap_or(2.5)
+        };
+        Self {
+            sheet_w: w,
+            sheet_h: h,
+            sheet_diag: diag,
+            median_text_h,
+            insunits_code,
+            insunits_to_mm,
+        }
+    }
+
+    pub fn from_doc_and_ents(
+        doc: &CadDocument,
+        ents: &[&EntityType],
+        layer_states: &HashMap<String, LayerState>,
+        blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    ) -> Self {
+        let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len().min(4096));
+        let mut text_hs: Vec<f64> = Vec::with_capacity(256);
+        let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+        fn collect_hs(
+            doc: &CadDocument,
+            e: &EntityType,
+            layer_states: &HashMap<String, LayerState>,
+            scale_est: f64,
+            depth: usize,
+            stack: &mut Vec<String>,
+            out: &mut Vec<f64>,
+        ) {
+            if depth > MAX_BLOCK_DEPTH || out.len() >= 2048 || !entity_is_visible(e, layer_states) {
+                return;
+            }
+            match e {
+                EntityType::Text(t) if t.height.is_finite() && t.height.abs() > 1e-6 => {
+                    out.push(t.height.abs() * scale_est);
+                }
+                EntityType::MText(m) if m.height.is_finite() && m.height.abs() > 1e-6 => {
+                    out.push(m.height.abs() * scale_est);
+                }
+                EntityType::AttributeEntity(a) if a.height.is_finite() && a.height.abs() > 1e-6 => {
+                    out.push(a.height.abs() * scale_est);
+                }
+                EntityType::Insert(ins) => {
+                    for att in &ins.attributes {
+                        if !att.flags.invisible && att.height.is_finite() && att.height.abs() > 1e-6 {
+                            out.push(att.height.abs() * scale_est);
+                        }
+                    }
+                    if depth < MAX_BLOCK_DEPTH && !stack.iter().any(|b| b == &ins.block_name) {
+                        if let Some(br) = doc.block_records.get(&ins.block_name) {
+                            let child_s = scale_est
+                                * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
+                            stack.push(ins.block_name.clone());
+                            for &h in &br.entity_handles {
+                                if out.len() >= 2048 {
+                                    break;
+                                }
+                                if let Some(be) = doc.get_entity(h) {
+                                    collect_hs(doc, be, layer_states, child_s, depth + 1, stack, out);
+                                }
+                            }
+                            stack.pop();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &e in ents {
+            if !entity_is_visible(e, layer_states) {
+                continue;
+            }
+            if let Some(bb) = entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, 1.0, 0.0, false) {
+                boxes.push(bb);
+            }
+            if text_hs.len() < 2048 {
+                collect_hs(doc, e, layer_states, 1.0, 0, &mut stack, &mut text_hs);
+            }
+        }
+        let (sw, sh) = compute_smart_bbox_rs(&boxes)
+            .map(|b| ((b.xmax - b.xmin).abs(), (b.ymax - b.ymin).abs()))
+            .unwrap_or((100.0, 100.0));
+        Self::from_span_and_texts(doc, sw, sh, &text_hs)
+    }
+
+    pub fn leader_text_max_dist(&self) -> f64 {
+        (self.median_text_h * 8.0)
+            .max(self.sheet_diag * 0.03)
+            .max(1e-3)
+    }
+
+    pub fn leader_geom_max_dist(&self) -> f64 {
+        (self.median_text_h * 25.0)
+            .max(self.sheet_diag * 0.08)
+            .max(1e-3)
+    }
+
+    pub fn default_diff_tol(&self) -> f64 {
+        (self.sheet_diag * 0.002)
+            .max(self.median_text_h * 0.5)
+            .max(1e-4)
+    }
+
+    pub fn default_gap_tol(&self) -> f64 {
+        (self.sheet_diag * 2e-4)
+            .clamp(1e-4, (self.median_text_h * 0.25).max(1e-4))
+    }
+
+    pub fn min_area_eps(&self) -> f64 {
+        (self.sheet_diag * 1e-4).powi(2).max(1e-10)
+    }
+
+    pub fn text_search_radius(&self) -> f64 {
+        (self.median_text_h * 20.0)
+            .max(self.sheet_diag * 0.06)
+            .max(1e-3)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" {
     fn malloc_trim(pad: usize) -> i32;
@@ -84,7 +260,7 @@ fn format_cad_num(v: f64) -> String {
 }
 
 pub(crate) fn resolve_field_object_text(doc: &CadDocument, h: Handle, depth: usize) -> String {
-    if depth > 4 || h.is_null() {
+    if depth > MAX_BLOCK_DEPTH || h.is_null() {
         return String::new();
     }
     match doc.objects.get(&h) {
@@ -285,6 +461,17 @@ pub fn decode_cad_text_with_font_rs(raw: &str, font_name: &str) -> String {
             i += 1;
         }
         s = out;
+    }
+    if s.bytes()
+        .any(|b| b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t'))
+    {
+        s = s
+            .chars()
+            .filter(|&c| {
+                let u = c as u32;
+                u != 0x7f && (u >= 0x20 || c == '\n' || c == '\r' || c == '\t')
+            })
+            .collect();
     }
     s
 }
@@ -1296,15 +1483,68 @@ pub fn detect_ucs_deg(
     if !(1.0..=359.0).contains(&ang) {
         return 0.0;
     }
-    let mut vis_rots = Vec::new();
-    for e in ents {
-        if !entity_is_visible(e, layer_states) {
-            continue;
+    fn collect_text_rots(
+        doc: &CadDocument,
+        e: &EntityType,
+        layer_states: &HashMap<String, LayerState>,
+        parent_rot_rad: f64,
+        depth: usize,
+        stack: &mut Vec<String>,
+        vis_rots: &mut Vec<f64>,
+    ) {
+        if depth > MAX_BLOCK_DEPTH || vis_rots.len() >= 2048 || !entity_is_visible(e, layer_states) {
+            return;
         }
         match e {
-            EntityType::Text(t) => vis_rots.push(t.rotation.to_degrees().rem_euclid(360.0).round()),
-            EntityType::MText(m) => vis_rots.push(m.rotation.to_degrees().rem_euclid(360.0).round()),
+            EntityType::Text(t) => {
+                vis_rots.push((t.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+            }
+            EntityType::MText(m) => {
+                vis_rots.push((m.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+            }
+            EntityType::AttributeEntity(a) if !a.flags.invisible => {
+                vis_rots.push((a.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+            }
+            EntityType::Insert(ins) => {
+                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let eff_rot = parent_rot_rad + mir * ins.rotation;
+                for att in &ins.attributes {
+                    if !att.flags.invisible {
+                        vis_rots.push((att.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
+                    }
+                }
+                if depth < MAX_BLOCK_DEPTH && !stack.iter().any(|s| s == &ins.block_name) {
+                    if let Some(br) = doc.block_records.get(&ins.block_name) {
+                        stack.push(ins.block_name.clone());
+                        for &h in &br.entity_handles {
+                            if vis_rots.len() >= 2048 {
+                                break;
+                            }
+                            if let Some(be) = doc.get_entity(h) {
+                                collect_text_rots(
+                                    doc,
+                                    be,
+                                    layer_states,
+                                    eff_rot,
+                                    depth + 1,
+                                    stack,
+                                    vis_rots,
+                                );
+                            }
+                        }
+                        stack.pop();
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    let mut vis_rots = Vec::new();
+    let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    for e in ents {
+        collect_text_rots(doc, e, layer_states, 0.0, 0, &mut stack, &mut vis_rots);
+        if vis_rots.len() >= 2048 {
+            break;
         }
     }
     if vis_rots.is_empty() {
@@ -1363,7 +1603,7 @@ fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4
     if trimmed.is_empty() {
         return None;
     }
-    let h = t.height.abs().max(1.0);
+    let h = t.height.abs().max(1e-4);
     let est_w = estimate_cad_text_width(trimmed, h, t.width_factor).max(h * 0.25);
     let v_align_default = match t.vertical_alignment {
         TextVerticalAlignment::Top => 1.0,
@@ -1428,9 +1668,9 @@ fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[(f64, f64);
     if trimmed.is_empty() {
         return None;
     }
-    let base_h = m.height.abs().max(1.0);
+    let base_h = m.height.abs().max(1e-4);
     let (raw_h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, 0.85);
-    let h = raw_h.abs().max(1.0);
+    let h = raw_h.abs().max(1e-4);
     let (align_x, align_y) = match m.attachment_point {
         AttachmentPoint::TopLeft => (0.0, 1.0),
         AttachmentPoint::TopCenter => (0.5, 1.0),
@@ -1758,7 +1998,7 @@ fn expand_insert_boxes_rec(
     stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    if depth > 5 || stack.iter().any(|s| s == &ins.block_name) {
+    if depth > MAX_BLOCK_DEPTH || stack.iter().any(|s| s == &ins.block_name) {
         return;
     }
     let Some(br) = doc.block_records.get(&ins.block_name) else {
@@ -3421,7 +3661,7 @@ pub fn inspect_doc_rs(
         out_dims: &mut Vec<DimItem>,
         out_tables: &mut Vec<NativeTableItem>,
     ) {
-        if depth > 5 || bname.is_empty() || stack.iter().any(|s| s == bname) {
+        if depth > MAX_BLOCK_DEPTH || bname.is_empty() || stack.iter().any(|s| s == bname) {
             return;
         }
         let Some(br) = doc.block_records.get(bname) else {
@@ -5050,7 +5290,7 @@ fn extract_grid_tables_rs(
         text_filter: Option<(&RTree<[f64; 2]>, f64, f64)>,
         out: &mut Vec<((f64, f64), (f64, f64), bool)>,
     ) {
-        if depth > 4 || out.len() >= 120_000 {
+        if depth > MAX_BLOCK_DEPTH || out.len() >= 120_000 {
             return;
         }
         let raw_ly = &e.common().layer;
@@ -5490,7 +5730,123 @@ fn extract_grid_tables_rs(
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut tables_out = Vec::new();
 
+    // Split off internal drawing-frame cavities inside each connected component purely by
+    // local component geometry (no full-sheet bbox dependency and no text-keyword blacklists).
+    let mut clean_comps: Vec<Vec<usize>> = Vec::with_capacity(tbl_comps.len());
     for (_root, comp) in tbl_comps {
+        if comp.len() < 4 {
+            continue;
+        }
+        let mut ctx0 = f64::INFINITY;
+        let mut cty0 = f64::INFINITY;
+        let mut ctx1 = f64::NEG_INFINITY;
+        let mut cty1 = f64::NEG_INFINITY;
+        let mut careas: Vec<f64> = Vec::with_capacity(comp.len());
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            ctx0 = ctx0.min(x0);
+            cty0 = cty0.min(y0);
+            ctx1 = ctx1.max(x1);
+            cty1 = cty1.max(y1);
+            careas.push(((x1 - x0) * (y1 - y0)).max(0.0));
+        }
+        careas.sort_by(|a, b| a.total_cmp(b));
+        let comp_med_area = careas[careas.len() / 2];
+        let comp_w = (ctx1 - ctx0).max(1e-9);
+        let comp_h = (cty1 - cty0).max(1e-9);
+        let comp_area = comp_w * comp_h;
+
+        let mut drop_idx: HashSet<usize> = HashSet::new();
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            let cw = (x1 - x0).max(0.0);
+            let ch = (y1 - y0).max(0.0);
+            let ca = cw * ch;
+            if ca >= 0.45 * comp_area {
+                let is_huge_vs_peers = ca >= 4.0 * comp_med_area;
+                let has_scattered_texts = if is_huge_vs_peers {
+                    false
+                } else {
+                    let tpad = (med_th * 0.25).max(1e-4);
+                    texts
+                        .iter()
+                        .filter(|t| {
+                            t.cx >= x0 + tpad
+                                && t.cx <= x1 - tpad
+                                && t.cy >= y0 + tpad
+                                && t.cy <= y1 - tpad
+                        })
+                        .take(4)
+                        .count()
+                        >= 4
+                };
+                if is_huge_vs_peers || has_scattered_texts {
+                    drop_idx.insert(ci);
+                }
+            }
+        }
+        if drop_idx.is_empty() {
+            clean_comps.push(comp);
+            continue;
+        }
+        let mut surviving: Vec<usize> = Vec::with_capacity(comp.len());
+        for &ci in &comp {
+            if drop_idx.contains(&ci) {
+                continue;
+            }
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            let cw = (x1 - x0).max(0.0);
+            let ch = (y1 - y0).max(0.0);
+            let is_comp_strip = (cw > comp_w * 0.55 && cw / ch.max(1e-6) > 10.0)
+                || (ch > comp_h * 0.55 && ch / cw.max(1e-6) > 10.0);
+            if is_comp_strip && !cell_has_any_text(x0, y0, x1, y1) {
+                continue;
+            }
+            surviving.push(ci);
+        }
+        if surviving.len() < 4 {
+            continue;
+        }
+        let s_min_dim = surviving
+            .iter()
+            .map(|&ci| {
+                (cell_boxes[ci].2 - cell_boxes[ci].0).min(cell_boxes[ci].3 - cell_boxes[ci].1)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let s_buf = (s_min_dim * 0.15)
+            .max(snap_tol * 2.0)
+            .min((med_th * 0.8).max(s_min_dim * 0.25));
+        let mut sub_parent: Vec<usize> = (0..surviving.len()).collect();
+        for a in 0..surviving.len() {
+            let (ax0, ay0, ax1, ay1) = cell_boxes[surviving[a]];
+            for b in (a + 1)..surviving.len() {
+                let (bx0, by0, bx1, by1) = cell_boxes[surviving[b]];
+                if ax0 - s_buf <= bx1
+                    && ax1 + s_buf >= bx0
+                    && ay0 - s_buf <= by1
+                    && ay1 + s_buf >= by0
+                {
+                    let ra = uf_find(&mut sub_parent, a);
+                    let rb = uf_find(&mut sub_parent, b);
+                    if ra != rb {
+                        sub_parent[ra] = rb;
+                    }
+                }
+            }
+        }
+        let mut sub_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for a in 0..surviving.len() {
+            let r = uf_find(&mut sub_parent, a);
+            sub_map.entry(r).or_default().push(surviving[a]);
+        }
+        for (_, sc) in sub_map {
+            if sc.len() >= 4 {
+                clean_comps.push(sc);
+            }
+        }
+    }
+
+    for comp in clean_comps {
         if comp.len() < 4 {
             continue;
         }
@@ -6513,7 +6869,12 @@ pub fn stats_impl(
         }
         let ly = &e.common().layer;
         if let Some(lf) = layer_filter {
-            if ly != lf {
+            let wanted = lf
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .any(|s| ly.eq_ignore_ascii_case(s));
+            if !wanted {
                 continue;
             }
         }

@@ -587,6 +587,7 @@ pub fn export_labels_json_rs(
         generate_hatch_patterns: false,
         decode_rasters: false,
         shx_dir: None,
+        layer_filter: None,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
 
@@ -1438,6 +1439,32 @@ pub fn export_svg_rs(
     max_px: u32,
     ctb_path: Option<&str>,
 ) -> Result<SvgExportOutcome, String> {
+    export_svg_with_layers(
+        path_str,
+        out_svg_path,
+        layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        ctb_path,
+        None,
+    )
+}
+
+/// Export a CAD drawing (or cropped region) as a layer-grouped vector SVG with optional layer filter.
+#[allow(clippy::too_many_arguments)]
+pub fn export_svg_with_layers(
+    path_str: &str,
+    out_svg_path: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    ctb_path: Option<&str>,
+    layers: Option<&[String]>,
+) -> Result<SvgExportOutcome, String> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -1459,6 +1486,14 @@ pub fn export_svg_rs(
     let vp = SvgViewport::new(target_bbox, max_px, prepared.ucs_deg);
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
 
+    let layer_filter = layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
     let opts = RichBuildOptions {
         px_per_unit: vp.scale,
         cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
@@ -1470,6 +1505,7 @@ pub fn export_svg_rs(
         generate_hatch_patterns: true,
         decode_rasters: false,
         shx_dir: None,
+        layer_filter,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
 

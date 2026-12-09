@@ -14,7 +14,8 @@ use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
     extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc, maybe_trim_heap, ocs_xy,
-    resolve_active_layout, rot_xy, BBoxDict, InspectOutput, LayerState, TextItem, TitleBlockInfo,
+    resolve_active_layout, rot_xy, search_file_rs, BBoxDict, InspectOutput, LayerState, TextItem,
+    TitleBlockInfo,
 };
 use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType, Handle, Vector3};
 use rayon::prelude::*;
@@ -329,7 +330,7 @@ fn block_looks_like_border(
     layer_states: &HashMap<String, LayerState>,
     depth: usize,
 ) -> bool {
-    if depth > 2 {
+    if depth > crate::MAX_BLOCK_DEPTH {
         return false;
     }
     let bname_l = bname.to_ascii_lowercase();
@@ -790,12 +791,16 @@ fn collect_raw_frame_candidates(
         let gap_tol = (min_side * 0.08).max(1e-2);
         let merged_h = merge_collinear_axis_segments(h_lines, coord_tol, gap_tol);
         let merged_v = merge_collinear_axis_segments(v_lines, coord_tol, gap_tol);
-        let mut h_lines = merged_h;
-        let mut v_lines = merged_v;
+        let mut h_lines: Vec<(f64, f64, f64, String)> = merged_h
+            .into_iter()
+            .filter(|&(_, xa, xb, _)| (xb - xa) >= min_side * 0.85)
+            .collect();
+        let mut v_lines: Vec<(f64, f64, f64, String)> = merged_v
+            .into_iter()
+            .filter(|&(_, ya, yb, _)| (yb - ya) >= min_side * 0.85)
+            .collect();
         h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        h_lines.truncate(240);
         v_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        v_lines.truncate(240);
         for i in 0..h_lines.len() {
             for j in (i + 1)..h_lines.len() {
                 let (y1, x1a, x1b, ref ly1) = h_lines[i];
@@ -840,90 +845,6 @@ fn collect_raw_frame_candidates(
     }
 
     raw_cands
-}
-
-/// Fast single-sheet border detector used by `PreparedLayout::prepare` to clip stray off-sheet
-/// draft lines/extensions when a ModelSpace drawing has exactly ONE authoritative sheet frame
-/// enclosing >=75% of all visible text annotations.
-pub(crate) fn detect_single_authoritative_frame(
-    doc: &CadDocument,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
-    smart_bbox: (f64, f64, f64, f64),
-) -> Option<(f64, f64, f64, f64)> {
-    let sb_w = (smart_bbox.2 - smart_bbox.0).abs();
-    let sb_h = (smart_bbox.3 - smart_bbox.1).abs();
-    let sb_area = sb_w * sb_h;
-    if sb_w <= 1e-6 || sb_h <= 1e-6 {
-        return None;
-    }
-    let min_side = (sb_w.min(sb_h) * 0.20).min(sb_w.max(sb_h) * 0.04).max(1e-3);
-    let raw_cands = collect_raw_frame_candidates(
-        doc,
-        ents,
-        layer_states,
-        blk_bboxes,
-        cos_a,
-        sin_a,
-        do_rot,
-        min_side,
-    );
-    let geom_filtered: Vec<FrameCandidate> = raw_cands
-        .into_iter()
-        .filter(|c| {
-            let w = c.bbox.2 - c.bbox.0;
-            let h = c.bbox.3 - c.bbox.1;
-            if w < min_side || h < min_side {
-                return false;
-            }
-            let asp = w.max(h) / w.min(h).max(1e-9);
-            (1.05..=2.8).contains(&asp) && (w * h) >= sb_area * 0.04
-        })
-        .collect();
-    let (deduped, _, _) = deduplicate_nested_frames_with_stats(geom_filtered);
-    if deduped.len() != 1 {
-        return None;
-    }
-    let fb = deduped[0].bbox;
-    let fw = fb.2 - fb.0;
-    let fh = fb.3 - fb.1;
-    // If the frame already matches smart_bbox closely, no tightening needed
-    let pad = fw.max(fh) * 0.015;
-    let apply_r = |x: f64, y: f64| -> (f64, f64) {
-        if do_rot {
-            rot_xy(x, y, cos_a, sin_a)
-        } else {
-            (x, y)
-        }
-    };
-    let mut total_texts = 0usize;
-    let mut inside_texts = 0usize;
-    for &e in ents {
-        if !entity_is_visible(e, layer_states) {
-            continue;
-        }
-        let pt_opt = match e {
-            EntityType::Text(t) => Some(apply_r(t.insertion_point.x, t.insertion_point.y)),
-            EntityType::MText(m) => Some(apply_r(m.insertion_point.x, m.insertion_point.y)),
-            _ => None,
-        };
-        if let Some((tx, ty)) = pt_opt {
-            total_texts += 1;
-            if tx >= fb.0 - pad && tx <= fb.2 + pad && ty >= fb.1 - pad && ty <= fb.3 + pad {
-                inside_texts += 1;
-            }
-        }
-    }
-    if total_texts >= 6 && (inside_texts as f64) / (total_texts as f64) >= 0.78 {
-        let m = fw.max(fh) * 0.005;
-        Some((fb.0 - m, fb.1 - m, fb.2 + m, fb.3 + m))
-    } else {
-        None
-    }
 }
 
 fn detect_frames_from_loaded(
@@ -2558,6 +2479,128 @@ pub fn search_catalog_rs(
         ok: true,
         catalog_dir: catalog_dir.to_string(),
         query: query.to_string(),
+        is_regex,
+        total_drawings_searched,
+        matched_drawings,
+        total_hits,
+        results,
+    })
+}
+
+/// Search either a prebuilt catalog index (`catalog_search.jsonl`) or, when absent, walk a
+/// directory of `.dwg`/`.dxf` files directly in parallel via [`search_file_rs`].
+pub fn search_dir_or_catalog_rs(
+    dir_or_catalog: &str,
+    query: &str,
+    is_regex: bool,
+    layout_arg: &str,
+    auto_rotate: bool,
+    limit: usize,
+) -> Result<CatalogSearchOutput, String> {
+    let q_trimmed = query.trim();
+    if q_trimmed.is_empty() {
+        return Err("Search query cannot be empty".to_string());
+    }
+    let root = Path::new(dir_or_catalog);
+    if root.is_file() || root.join("catalog_search.jsonl").is_file() {
+        return search_catalog_rs(dir_or_catalog, q_trimmed, is_regex, limit);
+    }
+    if !root.is_dir() {
+        return Err(format!(
+            "Search target is neither a catalog index nor a directory: {}",
+            root.display()
+        ));
+    }
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect_cad_files_walk(root, root, true, &mut files)?;
+    if files.is_empty() {
+        return Ok(CatalogSearchOutput {
+            ok: true,
+            catalog_dir: dir_or_catalog.to_string(),
+            query: q_trimmed.to_string(),
+            is_regex,
+            total_drawings_searched: 0,
+            matched_drawings: 0,
+            total_hits: 0,
+            results: Vec::new(),
+        });
+    }
+    let total_drawings_searched = files.len();
+    let per_file_outcomes: Vec<(String, PathBuf, crate::SearchOutput)> = files
+        .par_iter()
+        .filter_map(|(rel_path, p)| {
+            let p_str = p.to_string_lossy();
+            let res = panic::catch_unwind(AssertUnwindSafe(|| {
+                search_file_rs(&p_str, q_trimmed, is_regex, layout_arg, auto_rotate, 32)
+            }))
+            .ok()?
+            .ok()?;
+            if res.hits.is_empty() {
+                None
+            } else {
+                Some((rel_path.clone(), p.clone(), res))
+            }
+        })
+        .collect();
+
+    let mut total_hits = 0usize;
+    let mut results: Vec<CatalogSearchHit> = Vec::with_capacity(per_file_outcomes.len());
+    for (rel_path, p, sr) in per_file_outcomes {
+        let mut seen_snippets: HashSet<String> = HashSet::new();
+        let mut matches: Vec<CatalogFieldMatch> = Vec::new();
+        for h in &sr.hits {
+            let score = match h.source {
+                "table" => 75,
+                "design_note" => 50,
+                _ => 30,
+            };
+            let snip = h.text.chars().take(200).collect::<String>();
+            if seen_snippets.insert(format!("{}:{snip}", h.source)) {
+                matches.push(CatalogFieldMatch {
+                    source: h.source.to_string(),
+                    field: h.handle.clone(),
+                    snippet: snip,
+                    score,
+                });
+            }
+        }
+        if matches.is_empty() {
+            continue;
+        }
+        matches.sort_by(|a, b| b.score.cmp(&a.score));
+        let hit_count = sr.hit_count;
+        total_hits += hit_count;
+        let top = &matches[0];
+        let best_score = top.score + (hit_count.min(20) as u32);
+        let best_source = top.source.clone();
+        let matched_snippet = top.snippet.clone();
+        matches.truncate(12);
+        results.push(CatalogSearchHit {
+            file: p.to_string_lossy().into_owned(),
+            rel_path,
+            drawing_no: None,
+            drawing_title: None,
+            source: best_source,
+            score: best_score,
+            hit_count,
+            matched_snippet,
+            matches,
+        });
+    }
+    results.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.hit_count.cmp(&a.hit_count))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    let matched_drawings = results.len();
+    if limit > 0 && results.len() > limit {
+        results.truncate(limit);
+    }
+    Ok(CatalogSearchOutput {
+        ok: true,
+        catalog_dir: dir_or_catalog.to_string(),
+        query: q_trimmed.to_string(),
         is_regex,
         total_drawings_searched,
         matched_drawings,

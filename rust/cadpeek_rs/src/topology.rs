@@ -315,12 +315,10 @@ pub fn frames_impl(
         .map(|(_, x, y0, y1, ly)| (x, y0, y1, ly))
         .collect();
 
-    // Also stitch rectangles from long horizontal/vertical lines (top 160 longest each)
+    // Stitch rectangles from horizontal/vertical lines >= line_min_len (no arbitrary top-N truncation)
     if h_lines.len() >= 2 && v_lines.len() >= 2 {
         h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        h_lines.truncate(160);
         v_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        v_lines.truncate(160);
         for i in 0..h_lines.len() {
             for j in (i + 1)..h_lines.len() {
                 let (y1, x1a, x1b, ref ly1) = h_lines[i];
@@ -1270,7 +1268,18 @@ pub fn audit_impl(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<AuditOutcome, String> {
-    audit_impl_ex(path_str, layout_arg, auto_rotate, 0.5)
+    audit_impl_opts(path_str, layout_arg, auto_rotate, None, &[])
+}
+
+pub fn audit_impl_opts(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<AuditOutcome, String> {
+    let (doc, _probe, _) = load_cached_doc(Path::new(path_str))?;
+    audit_doc_filtered(&doc, layout_arg, auto_rotate, None, bbox_filter, layers)
 }
 
 pub fn audit_impl_ex(
@@ -1288,7 +1297,7 @@ pub(crate) fn audit_doc(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<AuditOutcome, String> {
-    audit_doc_ex(doc, layout_arg, auto_rotate, 0.5)
+    audit_doc_filtered(doc, layout_arg, auto_rotate, None, None, &[])
 }
 
 pub(crate) fn audit_doc_ex(
@@ -1297,9 +1306,29 @@ pub(crate) fn audit_doc_ex(
     auto_rotate: bool,
     gap_tol: f64,
 ) -> Result<AuditOutcome, String> {
+    audit_doc_filtered(doc, layout_arg, auto_rotate, Some(gap_tol), None, &[])
+}
+
+pub(crate) fn audit_doc_filtered(
+    doc: &CadDocument,
+    layout_arg: &str,
+    auto_rotate: bool,
+    gap_tol_opt: Option<f64>,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<AuditOutcome, String> {
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+    let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
+    let gap_tol = gap_tol_opt.unwrap_or_else(|| scale_ctx.default_gap_tol());
+    let area_eps = scale_ctx.min_area_eps();
+    let geom_snap_tol = scale_ctx.default_gap_tol().min(1e-2);
+    let layer_set: std::collections::HashSet<String> = layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let ucs_deg = if auto_rotate {
         detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
     } else {
@@ -1343,7 +1372,7 @@ pub(crate) fn audit_doc_ex(
         is_explicit_override: bool,
     }
     let mut pending_dims: Vec<PendingDim> = Vec::new();
-    let mut raw_leaders: Vec<(&'static str, [f64; 2], String)> = Vec::new();
+    let mut raw_leaders: Vec<(&'static str, [f64; 2], [f64; 2], String)> = Vec::new();
 
     // Closed contours & open line segments for i_overlay topology
     let mut closed_contours: Vec<(Vec<[f64; 2]>, &'static str, String)> = Vec::new();
@@ -1408,8 +1437,43 @@ pub(crate) fn audit_doc_ex(
             apply_r(wx, wy)
         };
         let ly = e.common().layer.clone();
+        if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
+            continue;
+        }
         let h_hex = format!("{:X}", e.common().handle.value());
         let dt = dxftype_name(e);
+        let world_bb = if is_identity {
+            entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot)
+        } else if let Some((lx0, ly0, lx1, ly1)) =
+            entity_bbox_rotated(doc, e, &blk_bboxes, 1.0, 0.0, false)
+        {
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for (cx, cy) in [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)] {
+                let (wx, wy) = xf(cx, cy);
+                xmin = xmin.min(wx);
+                ymin = ymin.min(wy);
+                xmax = xmax.max(wx);
+                ymax = ymax.max(wy);
+            }
+            if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
+                Some((xmin, ymin, xmax, ymax))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some([bx0, by0, bx1, by1]) = bbox_filter {
+            let Some((wx0, wy0, wx1, wy1)) = world_bb else {
+                continue;
+            };
+            if wx1 < bx0 || wx0 > bx1 || wy1 < by0 || wy0 > by1 {
+                continue;
+            }
+        }
 
         // Index non-text, non-leader geometry into R*-tree for leader semantic binding
         if !matches!(
@@ -1420,30 +1484,6 @@ pub(crate) fn audit_doc_ex(
                 | EntityType::MultiLeader(_)
                 | EntityType::Viewport(_)
         ) {
-            let world_bb = if is_identity {
-                entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot)
-            } else if let Some((lx0, ly0, lx1, ly1)) =
-                entity_bbox_rotated(doc, e, &blk_bboxes, 1.0, 0.0, false)
-            {
-                let mut xmin = f64::INFINITY;
-                let mut ymin = f64::INFINITY;
-                let mut xmax = f64::NEG_INFINITY;
-                let mut ymax = f64::NEG_INFINITY;
-                for (cx, cy) in [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)] {
-                    let (wx, wy) = xf(cx, cy);
-                    xmin = xmin.min(wx);
-                    ymin = ymin.min(wy);
-                    xmax = xmax.max(wx);
-                    ymax = ymax.max(wy);
-                }
-                if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
-                    Some((xmin, ymin, xmax, ymax))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
             if let Some((x0, y0, x1, y1)) = world_bb {
                 let idx = geom_metas.len();
                 geom_metas.push(EntMeta {
@@ -1558,8 +1598,10 @@ pub(crate) fn audit_doc_ex(
             }
             EntityType::Leader(ld) => {
                 if let Some(tip) = ld.vertices.first() {
+                    let tail = ld.vertices.last().unwrap_or(tip);
                     let (rx, ry) = xf(tip.x, tip.y);
-                    raw_leaders.push(("LEADER", [rx, ry], String::new()));
+                    let (tx, ty) = xf(tail.x, tail.y);
+                    raw_leaders.push(("LEADER", [rx, ry], [tx, ty], String::new()));
                 }
             }
             EntityType::MultiLeader(ml) => {
@@ -1572,19 +1614,20 @@ pub(crate) fn audit_doc_ex(
                     .and_then(|l| l.points.first())
                 {
                     let (rx, ry) = xf(tip.x, tip.y);
-                    raw_leaders.push(("MULTILEADER", [rx, ry], txt));
+                    let (tx, ty) = xf(ml.context.text_location.x, ml.context.text_location.y);
+                    raw_leaders.push(("MULTILEADER", [rx, ry], [tx, ty], txt));
                 }
             }
             EntityType::Line(ln) => {
                 let p0 = xf(ln.start.x, ln.start.y);
                 let p1 = xf(ln.end.x, ln.end.y);
-                if (p1.0 - p0.0).hypot(p1.1 - p0.1) > 1e-4 {
+                if (p1.0 - p0.0).hypot(p1.1 - p0.1) > 1e-5 {
                     open_segments.push((p0, p1));
                 }
             }
             EntityType::Arc(a) => {
                 let r = a.radius.abs();
-                if r > 1e-3 {
+                if r > (scale_ctx.sheet_diag * 1e-6).max(1e-6) {
                     let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
                     let mut sweep = (a.end_angle - a.start_angle).rem_euclid(TAU);
                     if sweep < 1e-6 {
@@ -1748,9 +1791,9 @@ pub(crate) fn audit_doc_ex(
                     }
                     let is_full = (sweep - TAU).abs() < 1e-3;
                     let steps = if is_full {
-                        24
+                        48
                     } else {
-                        ((sweep * 8.0).ceil() as usize).clamp(8, 32)
+                        ((sweep * 8.0).ceil() as usize).clamp(8, 48)
                     };
                     let mut pts = Vec::with_capacity(steps + 1);
                     let limit = if is_full { steps } else { steps + 1 };
@@ -1766,12 +1809,12 @@ pub(crate) fn audit_doc_ex(
                         pts.push([rx, ry]);
                     }
                     if is_full {
-                        if pts.len() >= 3 && contour_signed_area(&pts).abs() > 1e-2 {
+                        if pts.len() >= 3 && contour_signed_area(&pts).abs() > area_eps {
                             closed_contours.push((pts, "ellipse", ly));
                         }
                     } else {
                         for w in pts.windows(2) {
-                            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-4 {
+                            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-5 {
                                 open_segments.push(((w[0][0], w[0][1]), (w[1][0], w[1][1])));
                             }
                         }
@@ -1780,11 +1823,11 @@ pub(crate) fn audit_doc_ex(
             }
             EntityType::Circle(c) => {
                 let r = c.radius.abs();
-                if r > 1e-3 {
+                if r > (scale_ctx.sheet_diag * 1e-6).max(1e-6) {
                     let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-                    let mut pts = Vec::with_capacity(24);
-                    for i in 0..24 {
-                        let a = TAU * (i as f64 / 24.0);
+                    let mut pts = Vec::with_capacity(48);
+                    for i in 0..48 {
+                        let a = TAU * (i as f64 / 48.0);
                         let (rx, ry) = xf(cx + r * a.cos(), cy + r * a.sin());
                         pts.push([rx, ry]);
                     }
@@ -1875,28 +1918,36 @@ pub(crate) fn audit_doc_ex(
     const MAX_LEADERS: usize = 1000;
     let leaders_total = raw_leaders.len();
     let leaders_truncated = leaders_total > MAX_LEADERS;
+    let max_leader_text_d = scale_ctx.leader_text_max_dist();
+    let max_leader_geom_d2 = scale_ctx.leader_geom_max_dist().powi(2);
     let rtree = RTree::bulk_load(rtree_items);
     let mut leader_bindings: Vec<LeaderBinding> = Vec::with_capacity(leaders_total.min(MAX_LEADERS));
-    for (ltype, tip, mut txt) in raw_leaders.into_iter().take(MAX_LEADERS) {
+    for (ltype, tip, tail, mut txt) in raw_leaders.into_iter().take(MAX_LEADERS) {
         if txt.is_empty() && !text_items.is_empty() {
-            if let Some((_, _, best_t)) = text_items.iter().min_by(|a, b| {
-                let da = (a.0 - tip[0]).hypot(a.1 - tip[1]);
-                let db = (b.0 - tip[0]).hypot(b.1 - tip[1]);
+            if let Some((tx, ty, best_t)) = text_items.iter().min_by(|a, b| {
+                let da = (a.0 - tail[0]).hypot(a.1 - tail[1]);
+                let db = (b.0 - tail[0]).hypot(b.1 - tail[1]);
                 da.total_cmp(&db)
             }) {
-                txt = best_t.clone();
+                if (tx - tail[0]).hypot(ty - tail[1]) <= max_leader_text_d {
+                    txt = best_t.clone();
+                }
             }
         }
         let nearest = rtree.nearest_neighbor(tip);
         let (th, tt, tl, td) = if let Some(item) = nearest {
-            let meta = &geom_metas[item.data];
             let d2 = rstar::PointDistance::distance_2(item, &tip);
-            (
-                Some(meta.handle.clone()),
-                Some(meta.etype.to_string()),
-                Some(meta.layer.clone()),
-                Some(r2(d2.sqrt())),
-            )
+            if d2 <= max_leader_geom_d2 {
+                let meta = &geom_metas[item.data];
+                (
+                    Some(meta.handle.clone()),
+                    Some(meta.etype.to_string()),
+                    Some(meta.layer.clone()),
+                    Some(r2(d2.sqrt())),
+                )
+            } else {
+                (None, None, None, None)
+            }
         } else {
             (None, None, None, None)
         };
@@ -1911,15 +1962,15 @@ pub(crate) fn audit_doc_ex(
         });
     }
 
-    // Stitch open segments into minimal planar cycles (NO 8,000-segment limit!)
+    // Stitch open segments into minimal planar cycles (scale-adaptive gap & area floor)
     let open_segments_processed = open_segments.len();
-    let stitched_input = if gap_tol.is_finite() && gap_tol > 1e-2 {
+    let stitched_input = if gap_tol.is_finite() && gap_tol > geom_snap_tol {
         snap_open_segment_endpoints(&open_segments, gap_tol)
     } else {
         open_segments.clone()
     };
     let (stitched_cycles, noding_skipped) =
-        extract_cycles_from_open_segments_ex(&stitched_input, 1e-2);
+        extract_cycles_from_open_segments_ex(&stitched_input, geom_snap_tol);
     let stitched_open_cycles = stitched_cycles.len();
 
     // Unmerged minimal closed faces (1-to-1 with Old Shapely `polygonize` per-room faces)
@@ -1934,7 +1985,7 @@ pub(crate) fn audit_doc_ex(
         Vec::with_capacity(closed_contours.len() + stitched_cycles.len());
     let mut add_face = |pts: Vec<[f64; 2]>, src: &'static str, ly: String| {
         let area = contour_signed_area(&pts).abs();
-        if area < 1e-2 {
+        if area < area_eps {
             return;
         }
         let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -1985,7 +2036,7 @@ pub(crate) fn audit_doc_ex(
             for hole in &shape[1..] {
                 net -= contour_signed_area(hole).abs();
             }
-            if net > 1e-2 {
+            if net > area_eps {
                 total_net_area_cad += net;
             }
         }
@@ -2814,11 +2865,13 @@ fn extract_diff_entities_aligned(
     layout_arg: &str,
     auto_rotate: bool,
     align: Option<Similarity2D>,
-) -> Result<(String, Vec<DiffEnt>), String> {
+    q_step: f64,
+) -> Result<(String, Vec<DiffEnt>, crate::DrawingScaleContext), String> {
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
     let blk_hashes = compute_block_content_hashes(doc, &layer_states);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+    let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
     let ucs_deg = if auto_rotate {
         detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
     } else {
@@ -2831,7 +2884,7 @@ fn extract_diff_entities_aligned(
     let align_scale = align.map(|s| s.scale).unwrap_or(1.0);
     let align_rot = align.map(|s| s.rot_rad).unwrap_or(0.0);
 
-    let q = |v: f64| (v * 10.0).round() as i64;
+    let q = |v: f64| (v * q_step).round() as i64;
     for &e in &ents {
         if !entity_is_visible(e, &layer_states) {
             continue;
@@ -3014,7 +3067,29 @@ fn extract_diff_entities_aligned(
             text_val: txt,
         });
     }
-    Ok((decode_cad_text_rs(&raw_layout), out))
+    Ok((decode_cad_text_rs(&raw_layout), out, scale_ctx))
+}
+
+fn diff_text_compat_score(a: &str, b: &str) -> f64 {
+    if a == b {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let aset: std::collections::HashSet<char> = ac.iter().copied().collect();
+    let bset: std::collections::HashSet<char> = bc.iter().copied().collect();
+    let inter = aset.intersection(&bset).count() as f64;
+    let union = aset.union(&bset).count().max(1) as f64;
+    let jaccard = inter / union;
+    let same_prefix = ac.len().min(bc.len()) >= 2 && ac[..2] == bc[..2];
+    if same_prefix {
+        jaccard.max(0.35)
+    } else {
+        jaccard
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3027,12 +3102,12 @@ pub fn diff_impl(
     redline_pdf: Option<&str>,
     redline_jpg: Option<&str>,
 ) -> Result<DiffOutcome, String> {
-    diff_impl_with_opts(
+    diff_impl_opts(
         path_a,
         path_b,
         layout_arg,
         auto_rotate,
-        tol,
+        Some(tol),
         redline_pdf,
         redline_jpg,
         false,
@@ -3050,18 +3125,48 @@ pub fn diff_impl_with_opts(
     redline_jpg: Option<&str>,
     auto_align: bool,
 ) -> Result<DiffOutcome, String> {
+    diff_impl_opts(
+        path_a,
+        path_b,
+        layout_arg,
+        auto_rotate,
+        Some(tol),
+        redline_pdf,
+        redline_jpg,
+        auto_align,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diff_impl_opts(
+    path_a: &str,
+    path_b: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    tol_opt: Option<f64>,
+    redline_pdf: Option<&str>,
+    redline_jpg: Option<&str>,
+    auto_align: bool,
+) -> Result<DiffOutcome, String> {
     let (doc_a, _) = crate::load_cad_doc(Path::new(path_a))?;
     let (doc_b, _) = crate::load_cad_doc(Path::new(path_b))?;
-    let (layout_name, mut ents_a) =
-        extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, None)?;
-    let (_layout_b, ents_b) =
-        extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None)?;
+    // First probe doc_b scale to choose scale-adaptive quantization step (meters/inches vs mm)
+    let (_la_probe, _eb_probe, scale_b) =
+        extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None, 10.0)?;
+    let q_step = if scale_b.sheet_diag < 250.0 { 1000.0 } else { 10.0 };
+    let (layout_name, mut ents_a, _scale_a) =
+        extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, None, q_step)?;
+    let (_layout_b, ents_b, scale_b) =
+        extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None, q_step)?;
+    let tol = tol_opt
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| scale_b.default_diff_tol());
 
     let alignment = if auto_align {
         let (sim_opt, info) = estimate_diff_alignment_ransac(&ents_a, &ents_b, tol);
         if let Some(sim) = sim_opt {
-            let (_la, aligned_a) =
-                extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, Some(sim))?;
+            let (_la, aligned_a, _) =
+                extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, Some(sim), q_step)?;
             ents_a = aligned_a;
         }
         Some(info)
@@ -3095,7 +3200,7 @@ pub fn diff_impl_with_opts(
         }
     }
 
-    // Build R*-tree over remaining unmatched A entities for Tier 2 spatial/handle modification matching
+    // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
     let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
     for (ai, ea) in ents_a.iter().enumerate() {
         if !matched_a[ai] {
@@ -3113,8 +3218,17 @@ pub fn diff_impl_with_opts(
     let mut modified = 0usize;
     let mut added = 0usize;
     let mut removed = 0usize;
-    let search_tol = tol.max(1.0);
+    let search_tol = tol.max(1e-4);
+    let tight_text_dist = (scale_b.median_text_h * 2.5).max(1e-3);
 
+    let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
+        let acx = 0.5 * (a.0 + a.2);
+        let acy = 0.5 * (a.1 + a.3);
+        let bcx = 0.5 * (b.0 + b.2);
+        let bcy = 0.5 * (b.1 + b.3);
+        (acx - bcx).hypot(acy - bcy)
+    };
+    let mut cand_pairs: Vec<(f64, bool, bool, usize, usize)> = Vec::new();
     for (bi, eb) in ents_b.iter().enumerate() {
         if matched_b[bi] {
             continue;
@@ -3123,78 +3237,92 @@ pub fn diff_impl_with_opts(
             [eb.bbox.0 - search_tol, eb.bbox.1 - search_tol],
             [eb.bbox.2 + search_tol, eb.bbox.3 + search_tol],
         );
-        let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
-            let acx = 0.5 * (a.0 + a.2);
-            let acy = 0.5 * (a.1 + a.3);
-            let bcx = 0.5 * (b.0 + b.2);
-            let bcy = 0.5 * (b.1 + b.3);
-            (acx - bcx).hypot(acy - bcy)
-        };
-        let cand_ai = tree_a
-            .locate_in_envelope_intersecting(env)
-            .filter(|it| !matched_a[it.data] && ents_a[it.data].etype == eb.etype)
-            .map(|it| it.data)
-            .min_by(|&a, &b| {
-                let da = bbox_center_dist(ents_a[a].bbox, eb.bbox);
-                let db = bbox_center_dist(ents_a[b].bbox, eb.bbox);
-                da.total_cmp(&db)
-                    .then_with(|| (ents_a[a].layer != eb.layer).cmp(&(ents_a[b].layer != eb.layer)))
-                    .then_with(|| {
-                        (ents_a[a].text_val != eb.text_val).cmp(&(ents_a[b].text_val != eb.text_val))
-                    })
-            });
-
-        if let Some(ai) = cand_ai {
-            matched_a[ai] = true;
-            matched_b[bi] = true;
+        for it in tree_a.locate_in_envelope_intersecting(env) {
+            let ai = it.data;
             let ea = &ents_a[ai];
-            if let Some(eps) = align_match_eps {
-                let corner_diff = (ea.bbox.0 - eb.bbox.0)
-                    .abs()
-                    .max((ea.bbox.1 - eb.bbox.1).abs())
-                    .max((ea.bbox.2 - eb.bbox.2).abs())
-                    .max((ea.bbox.3 - eb.bbox.3).abs());
-                if ea.layer == eb.layer && ea.text_val == eb.text_val && corner_diff <= eps {
-                    unchanged += 1;
+            if matched_a[ai] || ea.etype != eb.etype {
+                continue;
+            }
+            let d = bbox_center_dist(ea.bbox, eb.bbox);
+            let is_text_bearing = matches!(
+                eb.etype,
+                "TEXT" | "MTEXT" | "DIMENSION" | "MULTILEADER" | "INSERT"
+            );
+            if is_text_bearing && ea.text_val != eb.text_val {
+                let compat = diff_text_compat_score(&ea.text_val, &eb.text_val);
+                if d > tight_text_dist && compat < 0.25 {
                     continue;
                 }
             }
-            modified += 1;
-            let detail = if ea.text_val != eb.text_val {
-                format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
-            } else if ea.layer != eb.layer {
-                format!("layer: '{}' -> '{}'", ea.layer, eb.layer)
-            } else {
-                "geometry shifted/resized".to_string()
-            };
-            revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [210, 30, 180]));
-            if changes.len() < 500 {
-                changes.push(DiffItem {
-                    status: "modified",
-                    entity_type: eb.etype.to_string(),
-                    layer: eb.layer.clone(),
-                    handle: eb.handle.clone(),
-                    bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
-                    detail,
-                });
+            cand_pairs.push((d, ea.layer != eb.layer, ea.text_val != eb.text_val, bi, ai));
+        }
+    }
+    cand_pairs.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    for (_d, _ld, _td, bi, ai) in cand_pairs {
+        if matched_a[ai] || matched_b[bi] {
+            continue;
+        }
+        matched_a[ai] = true;
+        matched_b[bi] = true;
+        let ea = &ents_a[ai];
+        let eb = &ents_b[bi];
+        if let Some(eps) = align_match_eps {
+            let corner_diff = (ea.bbox.0 - eb.bbox.0)
+                .abs()
+                .max((ea.bbox.1 - eb.bbox.1).abs())
+                .max((ea.bbox.2 - eb.bbox.2).abs())
+                .max((ea.bbox.3 - eb.bbox.3).abs());
+            if ea.layer == eb.layer && ea.text_val == eb.text_val && corner_diff <= eps {
+                unchanged += 1;
+                continue;
             }
+        }
+        modified += 1;
+        let detail = if ea.text_val != eb.text_val {
+            format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
+        } else if ea.layer != eb.layer {
+            format!("layer: '{}' -> '{}'", ea.layer, eb.layer)
         } else {
-            added += 1;
-            revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [20, 165, 65]));
-            if changes.len() < 500 {
-                changes.push(DiffItem {
-                    status: "added",
-                    entity_type: eb.etype.to_string(),
-                    layer: eb.layer.clone(),
-                    handle: eb.handle.clone(),
-                    bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
-                    detail: if eb.text_val.is_empty() {
-                        "new entity".to_string()
-                    } else {
-                        format!("added text '{}'", eb.text_val)
-                    },
-                });
-            }
+            "geometry shifted/resized".to_string()
+        };
+        revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [210, 30, 180]));
+        if changes.len() < 500 {
+            changes.push(DiffItem {
+                status: "modified",
+                entity_type: eb.etype.to_string(),
+                layer: eb.layer.clone(),
+                handle: eb.handle.clone(),
+                bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
+                detail,
+            });
+        }
+    }
+
+    for (bi, eb) in ents_b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        added += 1;
+        revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [20, 165, 65]));
+        if changes.len() < 500 {
+            changes.push(DiffItem {
+                status: "added",
+                entity_type: eb.etype.to_string(),
+                layer: eb.layer.clone(),
+                handle: eb.handle.clone(),
+                bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
+                detail: if eb.text_val.is_empty() {
+                    "new entity".to_string()
+                } else {
+                    format!("added text '{}'", eb.text_val)
+                },
+            });
         }
     }
 
@@ -3699,5 +3827,109 @@ mod tests {
         assert_eq!(aligned.removed, 0, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
         assert_eq!(aligned.modified, 2, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
         assert_eq!(aligned.unchanged, aligned.total_a - 2);
+    }
+
+    #[test]
+    fn test_diff_metric_18x12m_no_false_pair_with_default_tol() {
+        let pa = temp_dxf_path("metric_a");
+        let pb = temp_dxf_path("metric_b");
+        let _guard = TempGuard(vec![pa.clone(), pb.clone()]);
+
+        let build_metric = |room_x: f64| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 6; // meters
+            let mut border = LwPolyline::new();
+            border.is_closed = true;
+            for (x, y) in [(0.0, 0.0), (18.0, 0.0), (18.0, 12.0), (0.0, 12.0)] {
+                border.add_point(Vector2::new(x, y));
+            }
+            doc.add_entity(EntityType::LwPolyline(border)).unwrap();
+            for (txt, x, y) in [
+                ("1", 2.0, -0.8),
+                ("2", 8.0, -0.8),
+                ("3", 14.0, -0.8),
+                ("A", -0.8, 2.0),
+                ("B", -0.8, 9.0),
+                ("会议室 36.0㎡", room_x, 3.0),
+            ] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(0.25),
+                ))
+                .unwrap();
+            }
+            doc
+        };
+
+        DxfWriter::new(&build_metric(3.5)).write_to_file(&pa).unwrap();
+        DxfWriter::new(&build_metric(6.5)).write_to_file(&pb).unwrap();
+
+        let res = diff_impl_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.unchanged, 6, "all 6 unchanged entities must stay unchanged; changes={:?}", res.changes.iter().map(|c| &c.detail).collect::<Vec<_>>());
+        assert_eq!(res.added, 1);
+        assert_eq!(res.removed, 1);
+        assert_eq!(res.modified, 0, "unrelated distant texts must never cross-pair as modified");
+    }
+
+    #[test]
+    fn test_audit_bounded_leader_binding_and_filters() {
+        let mut doc = CadDocument::new();
+        // Sheet boundary 1000x800 (4 open border edges so centroid (500,400) is 400mm from borders)
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 1000.0, 0.0),
+            (1000.0, 0.0, 1000.0, 800.0),
+            (1000.0, 800.0, 0.0, 800.0),
+            (0.0, 800.0, 0.0, 0.0),
+        ] {
+            let mut fl = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            fl.common.layer = "FRAME".to_string();
+            doc.add_entity(EntityType::Line(fl)).unwrap();
+        }
+
+        // Small isolated room on WALL layer
+        let mut room = LwPolyline::new();
+        room.common.layer = "WALL".to_string();
+        room.is_closed = true;
+        for (x, y) in [(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)] {
+            room.add_point(Vector2::new(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(room)).unwrap();
+
+        // Floating leader near (500, 400) far from any text or distant geometry (>300 units)
+        let mut ld = Leader::new();
+        ld.common.layer = "ANNO".to_string();
+        ld.vertices = vec![Vector3::new(500.0, 400.0, 0.0), Vector3::new(510.0, 410.0, 0.0)];
+        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("FAR_TITLE_TEXT".to_string(), Vector3::new(920.0, 40.0, 0.0))
+                .with_height(4.0),
+        ))
+        .unwrap();
+
+        let out = audit_doc_filtered(&doc, "Model", false, None, None, &[]).unwrap();
+        assert_eq!(out.leader_bindings.len(), 1);
+        assert!(out.leader_bindings[0].text.is_empty(), "must not force-bind far text 500mm away");
+        assert!(out.leader_bindings[0].target_handle.is_none(), "must not force-bind distant geometry");
+
+        let wall_only = audit_doc_filtered(
+            &doc,
+            "Model",
+            false,
+            None,
+            Some([90.0, 90.0, 310.0, 210.0]),
+            &["wall".to_string()],
+        )
+        .unwrap();
+        assert_eq!(wall_only.closed_loops_count, 1);
+        assert!((wall_only.total_net_area_cad - 20_000.0).abs() < 1.0);
     }
 }

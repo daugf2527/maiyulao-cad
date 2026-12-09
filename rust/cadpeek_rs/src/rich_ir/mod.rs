@@ -495,6 +495,8 @@ pub struct RichBuildOptions {
     pub decode_rasters: bool,
     /// Optional explicit SHX directory for complex linetype shape glyphs.
     pub shx_dir: Option<String>,
+    /// Optional case-insensitive layer allowlist restricting emitted non-Insert primitives.
+    pub layer_filter: Option<std::collections::HashSet<String>>,
 }
 
 impl Default for RichBuildOptions {
@@ -510,6 +512,7 @@ impl Default for RichBuildOptions {
             generate_hatch_patterns: true,
             decode_rasters: true,
             shx_dir: None,
+            layer_filter: None,
         }
     }
 }

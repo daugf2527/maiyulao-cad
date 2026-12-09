@@ -681,7 +681,7 @@ pub fn extract_pmi_from_doc(
     let mut leaders: Vec<([f64; 2], [f64; 2])> = Vec::new(); // (arrow_tip, text_tail)
 
     let mut raw_gdt: Vec<(String, String, [f64; 2], String, Vec<GdtRow>)> = Vec::new();
-    let mut text_items: Vec<(String, [f64; 2], String)> = Vec::new();
+    let mut text_items: Vec<(String, [f64; 2], String, bool)> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn visit_mcad_entity(
@@ -699,9 +699,9 @@ pub fn extract_pmi_from_doc(
         geom_nodes: &mut Vec<GeomWithData<Rectangle<[f64; 2]>, usize>>,
         leaders: &mut Vec<([f64; 2], [f64; 2])>,
         raw_gdt: &mut Vec<(String, String, [f64; 2], String, Vec<GdtRow>)>,
-        text_items: &mut Vec<(String, [f64; 2], String)>,
+        text_items: &mut Vec<(String, [f64; 2], String, bool)>,
     ) {
-        if depth > 4 || !entity_is_visible(e, layer_states) {
+        if depth > crate::MAX_BLOCK_DEPTH || !entity_is_visible(e, layer_states) {
             return;
         }
         let raw_ly = e.common().layer.as_str();
@@ -738,7 +738,7 @@ pub fn extract_pmi_from_doc(
                     if !rows.is_empty() {
                         raw_gdt.push((h_hex, layer.clone(), xy, txt.clone(), rows));
                     }
-                    text_items.push((txt, xy, layer));
+                    text_items.push((txt, xy, layer, false));
                 }
             }
             EntityType::AttributeEntity(att) => {
@@ -746,7 +746,7 @@ pub fn extract_pmi_from_doc(
                     let txt = decode_cad_text_rs(&att.value).trim().to_string();
                     if !txt.is_empty() {
                         let xy = xform(att.insertion_point.x, att.insertion_point.y);
-                        text_items.push((txt, xy, layer));
+                        text_items.push((txt, xy, layer, false));
                     }
                 }
             }
@@ -759,7 +759,7 @@ pub fn extract_pmi_from_doc(
                 }
                 let txt = strip_mtext_formatting(&decode_cad_text_rs(raw_val));
                 if !txt.is_empty() {
-                    text_items.push((txt, xy, layer));
+                    text_items.push((txt, xy, layer, false));
                 }
             }
             EntityType::Dimension(d) => {
@@ -807,14 +807,14 @@ pub fn extract_pmi_from_doc(
                 if !txt.is_empty() {
                     let mp = d.base().text_middle_point;
                     let xy = xform(mp.x, mp.y);
-                    text_items.push((txt, xy, layer));
+                    text_items.push((txt, xy, layer, true));
                 }
             }
             EntityType::MultiLeader(ml) => {
                 let txt = strip_mtext_formatting(&decode_cad_text_rs(&ml.context.text_string));
                 let xy = xform(ml.context.text_location.x, ml.context.text_location.y);
                 if !txt.is_empty() {
-                    text_items.push((txt, xy, layer));
+                    text_items.push((txt, xy, layer, true));
                 }
             }
             EntityType::Insert(ins) => {
@@ -824,7 +824,7 @@ pub fn extract_pmi_from_doc(
                         let txt = decode_cad_text_rs(&att.value).trim().to_string();
                         if !txt.is_empty() {
                             let xy = xform(att.insertion_point.x, att.insertion_point.y);
-                            text_items.push((txt, xy, layer.clone()));
+                            text_items.push((txt, xy, layer.clone(), false));
                         }
                     }
                 }
@@ -945,6 +945,15 @@ pub fn extract_pmi_from_doc(
         );
     }
 
+    let blk_bboxes = crate::compute_block_bboxes(doc, &layer_states);
+    let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
+    let leader_bind_r = (scale_ctx.median_text_h * 15.0)
+        .max(scale_ctx.sheet_diag * 0.05)
+        .max(1e-3);
+    let search_r = (scale_ctx.median_text_h * 35.0)
+        .max(scale_ctx.sheet_diag * 0.12)
+        .max(1e-3);
+
     let geom_tree = RTree::bulk_load(geom_nodes);
     let mut gdt_frames = Vec::with_capacity(raw_gdt.len());
     for (handle, layer, xy, raw_text, rows) in raw_gdt {
@@ -956,11 +965,10 @@ pub fn extract_pmi_from_doc(
                 let db = (b.1[0] - xy[0]).hypot(b.1[1] - xy[1]);
                 da.total_cmp(&db)
             })
-            .filter(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= 50.0)
+            .filter(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_bind_r)
             .map(|l| l.0)
             .unwrap_or(xy);
 
-        let search_r = 200.0;
         let env = AABB::from_corners(
             [query_pt[0] - search_r, query_pt[1] - search_r],
             [query_pt[0] + search_r, query_pt[1] + search_r],
@@ -992,17 +1000,23 @@ pub fn extract_pmi_from_doc(
 
     static THREAD_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static CHAMFER_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static STANDALONE_CHAMFER_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ROUGH_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     // Match tokens without consuming surrounding delimiter bytes (`/` `,` `;`) so adjacent
     // callouts like `Ra1.6/Ra3.2,Ra0.8,Ra6.3` or `C1.5/C2,M8,M10` never swallow the next boundary.
     // ASCII identifier boundaries are verified directly on `m.start()` / `m.end()` so CJK text
-    // (where Rust regex `\w` includes CJK) like `未注倒角为C1.5` still matches cleanly.
+    // (where Rust regex `\w` includes CJK) still matches cleanly.
     let thread_re = THREAD_RE.get_or_init(|| {
         Regex::new(r"(?i)((?:M\d+(?:\.\d+)?(?:[x×]\d+(?:\.\d+)?)?(?:-[4-8][A-Za-z])?)|(?:Tr\d+[x×]\d+(?:\.\d+)?)|(?:G\s*\d+/\d+)|(?:NPT\s*\d+/\d+))").ok()
     });
     let chamfer_re = CHAMFER_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:C(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*[x×]\s*45\s*[°度]?)").ok()
+    });
+    // Ambiguous `C<N>` (e.g. `C1.5`, `C30`, `C45`) is ONLY accepted on geometry-bound entities
+    // (DIMENSION / MULTILEADER / LEADER-adjacent text) OR standalone chamfer callout labels.
+    let standalone_chamfer_re = STANDALONE_CHAMFER_RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:\d+\s*[x×]\s*)?C\d+(?:\.\d+)?(?:\s*[x×]\s*45\s*[°度]?)?(?:\s*[/,]\s*(?:\d+\s*[x×]\s*)?C\d+(?:\.\d+)?(?:\s*[x×]\s*45\s*[°度]?)?)*\s*$").ok()
     });
     let rough_re = ROUGH_RE.get_or_init(|| {
         Regex::new(r"(?i)(Ra|Rz|Ry)\s*[=:]?\s*(\d+(?:\.\d+)?)").ok()
@@ -1016,25 +1030,14 @@ pub fn extract_pmi_from_doc(
             || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
         prev_ok && next_ok
     };
-
-    let is_material_grade_context = |s: &str, start: usize, end: usize| -> bool {
-        // Inspect nearby char window before & after C<N> to reject concrete (C20..C60) & steel (C45)
-        let prefix: String = s[..start].chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
-        let suffix: String = s[end..].chars().take(10).collect();
-        let pre_u = prefix.to_ascii_uppercase();
-        let suf_u = suffix.to_ascii_uppercase();
-        let pre_kw = ["混凝土", "砼", "喷射", "喷砼", "材料", "材质", "钢", "标号", "强度", "CONCRETE", "STEEL", "GRADE", "MAT"];
-        let suf_kw = ["混凝土", "砼", "调质", "正火", "渗碳", "退火", "淬火", "钢", "CONCRETE", "STEEL"];
-        pre_kw.iter().any(|k| prefix.contains(k) || pre_u.contains(k))
-            || suf_kw.iter().any(|k| suffix.contains(k) || suf_u.contains(k))
-    };
+    let leader_txt_tol = scale_ctx.leader_text_max_dist();
 
     let mut iso286_fits = Vec::new();
     let mut threads = Vec::new();
     let mut chamfers = Vec::new();
     let mut roughness = Vec::new();
 
-    for (txt, xy, layer) in &text_items {
+    for (txt, xy, layer, is_geom_bound) in &text_items {
         if let Some(mut fit) = parse_iso286_fit(txt) {
             fit.xy = Some(*xy);
             fit.layer = Some(layer.clone());
@@ -1075,6 +1078,15 @@ pub fn extract_pmi_from_doc(
             }
         }
         if let Some(re) = chamfer_re {
+            let near_leader = !is_geom_bound
+                && leaders
+                    .iter()
+                    .any(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_txt_tol);
+            let is_standalone_chamfer = standalone_chamfer_re
+                .as_ref()
+                .map(|sr| sr.is_match(txt.trim()))
+                .unwrap_or(false);
+            let allow_c_prefix = *is_geom_bound || near_leader || is_standalone_chamfer;
             for caps in re.captures_iter(txt) {
                 let Some(full_m) = caps.get(0) else {
                     continue;
@@ -1083,6 +1095,9 @@ pub fn extract_pmi_from_doc(
                     continue;
                 }
                 let is_c_prefix = caps.get(1).is_some();
+                if is_c_prefix && !allow_c_prefix {
+                    continue;
+                }
                 let sz_opt = caps
                     .get(1)
                     .or_else(|| caps.get(2))
@@ -1095,9 +1110,6 @@ pub fn extract_pmi_from_doc(
                         }
                     });
                 if let Some(size_mm) = sz_opt {
-                    if is_c_prefix && is_material_grade_context(txt, full_m.start(), full_m.end()) {
-                        continue;
-                    }
                     chamfers.push(ChamferCallout {
                         raw_text: txt.clone(),
                         size_mm,
@@ -1270,9 +1282,23 @@ mod tests {
     #[test]
     fn test_mcad_adjacent_delimiters_and_reject_steel_concrete_grades() {
         let mut doc = CadDocument::new();
+        // Standalone chamfer callout label + geometry-bound leader chamfer
+        doc.add_entity(EntityType::Text(
+            Text::with_value("C1.5/C2".to_string(), Vector3::new(10.0, 120.0, 0.0)).with_height(3.5),
+        ))
+        .unwrap();
+        let mut ld = Leader::new();
+        ld.vertices = vec![Vector3::new(0.0, 0.0, 0.0), Vector3::new(30.0, 30.0, 0.0)];
+        doc.add_entity(EntityType::Leader(ld)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("C0.5".to_string(), Vector3::new(31.0, 30.0, 0.0)).with_height(3.5),
+        ))
+        .unwrap();
+        // Narrative engineering notes containing steel/concrete grades (`C45`, `C30`, `C12`, `C4`)
+        // plus valid roughness/thread callouts — must extract Ra + M8/M10 and ZERO false chamfers without blacklists!
         for (txt, y) in [
             ("其余表面粗糙度Ra1.6/Ra3.2,局部Ra0.8,Ra6.3", 100.0),
-            ("倒角C1.5/C2,螺孔M8,M10,材料C45调质,基础混凝土C30", 80.0),
+            ("螺孔M8,M10,材料C45调质,感应加热C4,构件C12,基础混凝土C30", 80.0),
         ] {
             doc.add_entity(EntityType::Text(
                 Text::with_value(txt.to_string(), Vector3::new(0.0, y, 0.0)).with_height(3.5),
@@ -1285,6 +1311,6 @@ mod tests {
         let thread_des: Vec<&str> = pmi.threads.iter().map(|t| t.designation.as_str()).collect();
         assert_eq!(thread_des, vec!["M8", "M10"]);
         let chamfer_sz: Vec<f64> = pmi.chamfers.iter().map(|c| c.size_mm).collect();
-        assert_eq!(chamfer_sz, vec![1.5, 2.0]);
+        assert_eq!(chamfer_sz, vec![1.5, 2.0, 0.5]);
     }
 }

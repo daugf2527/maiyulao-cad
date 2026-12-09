@@ -1893,7 +1893,7 @@ impl<'a> BuildCtx<'a> {
                     return None;
                 }
                 let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
-                let steps = 48usize;
+                let steps = 64usize;
                 let mut pts = Vec::with_capacity(steps);
                 for s in 0..steps {
                     let a = TAU * (s as f64) / (steps as f64);
@@ -1905,10 +1905,8 @@ impl<'a> BuildCtx<'a> {
                     let s = mat.a.hypot(mat.c);
                     (TAU * r * s, PI * r * r * s * s)
                 } else {
-                    (
-                        polyline_perimeter(&pts, true),
-                        contour_signed_area(&pts).abs(),
-                    )
+                    let det = (mat.a * mat.d - mat.b * mat.c).abs();
+                    (polyline_perimeter(&pts, true), PI * r * r * det)
                 };
                 self.push_entity(
                     SceneEntity {

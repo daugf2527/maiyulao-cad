@@ -915,6 +915,7 @@ fn render_prepared_into_pdf_doc<'a>(
     font: Option<KrillaFont>,
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    layer_filter: Option<&std::collections::HashSet<String>>,
     layer_names: &mut Vec<String>,
     layer_map: &mut HashMap<String, usize>,
 ) -> Result<PdfPageInfo, String> {
@@ -947,6 +948,7 @@ fn render_prepared_into_pdf_doc<'a>(
         generate_hatch_patterns: true,
         decode_rasters: true,
         shx_dir: None,
+        layer_filter: layer_filter.cloned(),
     };
     let ir = build_rich_scene_ir_prepared(doc, parent_path, prepared, &opts);
 
@@ -1076,6 +1078,41 @@ pub fn export_pdf_impl(
     ctb_path: Option<&str>,
     coord_grid: bool,
 ) -> Result<PdfExportOutcome, String> {
+    export_pdf_impl_with_layers(
+        path_str,
+        out_path_str,
+        layout_arg,
+        auto_rotate,
+        theme_str,
+        bbox_opt,
+        font_path,
+        ctb_path,
+        coord_grid,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_pdf_impl_with_layers(
+    path_str: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme_str: &str,
+    bbox_opt: Option<(f64, f64, f64, f64)>,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    coord_grid: bool,
+    layers: Option<&[String]>,
+) -> Result<PdfExportOutcome, String> {
+    let layer_filter = layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
     let path = Path::new(path_str);
     let (doc, _probe, doc_hit) = load_cached_doc(path)?;
     let theme = parse_theme(theme_str);
@@ -1121,6 +1158,7 @@ pub fn export_pdf_impl(
                 font.clone(),
                 coord_grid,
                 &[],
+                layer_filter.as_ref(),
                 &mut layer_names,
                 &mut layer_map,
             ) {
@@ -1145,6 +1183,7 @@ pub fn export_pdf_impl(
             font,
             coord_grid,
             &[],
+            layer_filter.as_ref(),
             &mut layer_names,
             &mut layer_map,
         )?;
@@ -1226,6 +1265,7 @@ pub fn export_pdf_frames(
             font.clone(),
             false,
             &[],
+            None,
             &mut layer_names,
             &mut layer_map,
         )?;
@@ -1287,6 +1327,7 @@ pub fn export_diff_redline_pdf(
         font,
         false,
         revcloud_boxes,
+        None,
         &mut layer_names,
         &mut layer_map,
     )?;

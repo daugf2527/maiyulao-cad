@@ -739,18 +739,16 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
         || lt_lower.contains("border")
         || lt_lower.contains("chain")
         || lt_lower.contains("iso10")
-        || lt_lower.contains("dianhua")
     {
         return Some(vec![9.0, 3.2, 1.6, 3.2]);
     }
-    if lt_lower.contains("dot") || lt_lower.contains("dote") || lt_lower.contains("iso07") {
+    if lt_lower.contains("dot") || lt_lower.contains("iso07") {
         return Some(vec![1.5, 3.6]);
     }
     if lt_lower.contains("dash")
         || lt_lower.contains("hidden")
         || lt_lower.contains("iso02")
         || lt_lower.contains("iso03")
-        || lt_lower.contains("xuxian")
         || lt_lower.contains("jis")
     {
         return Some(vec![7.0, 4.0]);
@@ -2218,6 +2216,41 @@ pub fn render_file_with_options(
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     shx_dir: Option<&str>,
 ) -> Result<RenderOutcome, String> {
+    render_file_with_layers(
+        path_str,
+        out_path_str,
+        layout_arg,
+        auto_rotate,
+        theme,
+        bbox_override,
+        max_px,
+        max_kb,
+        font_path,
+        ctb_path,
+        coord_grid,
+        revcloud_boxes,
+        shx_dir,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_file_with_layers(
+    path_str: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    max_kb: usize,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    coord_grid: bool,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    shx_dir: Option<&str>,
+    layers: Option<&[String]>,
+) -> Result<RenderOutcome, String> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -2258,6 +2291,14 @@ pub fn render_file_with_options(
     };
     pixmap.fill(bg);
 
+    let layer_filter = layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
     let opts = RichBuildOptions {
         px_per_unit: vp.scale,
         cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
@@ -2269,6 +2310,7 @@ pub fn render_file_with_options(
         generate_hatch_patterns: true,
         decode_rasters: true,
         shx_dir: shx_dir.map(String::from),
+        layer_filter,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
 

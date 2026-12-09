@@ -264,21 +264,6 @@ impl<'a> PreparedLayout<'a> {
                         None => (vx0, vy0, vx1, vy1),
                     });
                 }
-            } else if raw_layout.eq_ignore_ascii_case("Model") {
-                if let Some(sb) = sb_opt {
-                    if let Some(frame_bb) = crate::batch_frames::detect_single_authoritative_frame(
-                        doc,
-                        &ordered_ents,
-                        &layer_states,
-                        &blk_bboxes,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                        sb,
-                    ) {
-                        sb_opt = Some(frame_bb);
-                    }
-                }
             }
             sb_opt
         } else {
@@ -336,7 +321,7 @@ fn collect_xref_insert_boxes(
     stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    if depth >= 8 || stack.iter().any(|s| s == &ins.block_name) {
+    if depth >= crate::MAX_BLOCK_DEPTH || stack.iter().any(|s| s == &ins.block_name) {
         return;
     }
     let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
@@ -569,6 +554,7 @@ struct RichBuildCtx<'a> {
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     global_lt_scale: f64,
     vp_frozen_layers: HashSet<String>,
+    layer_filter: Option<HashSet<String>>,
     raster_cache: HashMap<PathBuf, Option<Arc<raster_vpclip::DecodedRasterImage>>>,
 
     // Build configuration
@@ -1267,7 +1253,7 @@ impl<'a> RichBuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if depth >= 8 || bname.is_empty() || stack.iter().any(|s| s == bname) {
+        if depth >= crate::MAX_BLOCK_DEPTH || bname.is_empty() || stack.iter().any(|s| s == bname) {
             return;
         }
         let br_opt = self.doc.block_records.get(bname);
@@ -1408,7 +1394,7 @@ impl<'a> RichBuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if depth > 12 {
+        if depth > crate::MAX_BLOCK_DEPTH {
             return;
         }
         let c = e.common();
@@ -1432,6 +1418,11 @@ impl<'a> RichBuildCtx<'a> {
         }
         if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
             return;
+        }
+        if let Some(ref lf) = self.layer_filter {
+            if !matches!(e, EntityType::Insert(_)) && !lf.contains(&eff_layer_lower) {
+                return;
+            }
         }
 
         // Fast skip for `labels-json` text-only mode
@@ -3109,6 +3100,11 @@ impl<'a> RichBuildCtx<'a> {
                         {
                             continue;
                         }
+                        if let Some(ref lf) = self.layer_filter {
+                            if !lf.contains(&a_layer_lower) {
+                                continue;
+                            }
+                        }
                         let (wf, eff_h) = resolve_style_wf_h(
                             &self.text_styles,
                             &att.text_style,
@@ -3301,6 +3297,14 @@ pub fn build_rich_scene_ir_prepared<'a>(
         shx_reg,
         global_lt_scale,
         vp_frozen_layers: HashSet::new(),
+        layer_filter: opts.layer_filter.as_ref().and_then(|s| {
+            let norm: HashSet<String> = s
+                .iter()
+                .map(|l| l.trim().to_ascii_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if norm.is_empty() { None } else { Some(norm) }
+        }),
         raster_cache: HashMap::new(),
         px_per_unit: opts.px_per_unit.max(1e-9),
         view_span_world: opts.view_span_world.max(1e-3),

@@ -11,7 +11,7 @@
       "name": "maiyulao-cad",
       "source": "./",
       "description": "Pure-Rust RichSceneIR binary DWG/DXF CAD inspection, query, closed-loop takeoff, VLM-safe rendering, engineering QA audit, revision diff, and Slippy/Deep-Zoom map tiling via 7 orthogonal core MCP tools (with --profile core/aec/mcad) + agent skill.",
-      "version": "9.0.0",
+      "version": "9.1.0",
       "author": {
         "name": "Maiyulao CAD Contributors",
         "url": "https://github.com/daugf2527/maiyulao-cad"

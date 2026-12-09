@@ -433,7 +433,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             "flags": [
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
-                flag("--tol", None, "number", Some(json!(5.0)), None, false, "Spatial matching tolerance in CAD world units"),
+                flag("--tol", None, "number", None, None, false, "Spatial matching tolerance in CAD world units (default: adaptive from drawing scale)"),
                 flag("--auto-align", None, "bool", Some(json!(false)), None, false, "Auto-align shifted, rotated, or rescaled drawings via 2D similarity RANSAC before diffing"),
                 flag("--with-axes", None, "bool", Some(json!(false)), None, false, "Attach structural axis grid coordinates (from revised drawing B) to every diff change"),
                 flag("--out", Some("-o"), "path", None, None, false, "Optional redline output path (auto-routed by .pdf or .jpg/.jpeg extension)"),

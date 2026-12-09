@@ -7,21 +7,21 @@
 
 use crate::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
-    split_frames_export_rs, split_frames_export_with_shx_rs,
+    search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use crate::domains::{aec, attach_axis_locations_to_json, enrich_audit_json_with_domain, mcad};
 use crate::health_annotate::{annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation};
-use crate::pdf_export::export_pdf_impl;
+use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
-    compute_robust_bbox_for_doc, render_file_with_options,
+    compute_robust_bbox_for_doc, render_file_with_layers,
 };
 use crate::scene_ir::{
     extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
 };
-use crate::svg_labels::{export_labels_json_rs, export_svg_rs};
+use crate::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use crate::symbol_match::match_symbol_file_rs;
-use crate::tiles::{generate_tiles_with_opts_rs, parse_gcp_arg, GcpPoint};
-use crate::topology::{audit_impl, diff_impl_with_opts};
+use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
+use crate::topology::{audit_impl_opts, diff_impl_opts};
 use crate::{
     inspect_impl, load_cad_doc_cached, search_file_rs, stats_impl, InspectOutput, CORE_VERSION,
 };
@@ -940,7 +940,7 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
 
     if Path::new(file).is_dir() {
         let cat_dir = resolve_catalog_dir_for_query(file);
-        let out = search_catalog_rs(&cat_dir, pattern, is_regex, limit)?;
+        let out = search_dir_or_catalog_rs(&cat_dir, pattern, is_regex, layout, !no_rotate, limit)?;
         return serde_json::to_value(&out)
             .map_err(|e| format!("Failed serializing catalog search result: {e}"));
     }
@@ -1007,7 +1007,14 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         let eff_limit = limit.max(1);
         if Path::new(file).is_dir() {
             let cat_dir = resolve_catalog_dir_for_query(file);
-            let out = search_catalog_rs(&cat_dir, pattern, is_regex, eff_limit)?;
+            let out = search_dir_or_catalog_rs(
+                &cat_dir,
+                pattern,
+                is_regex,
+                layout,
+                !no_rotate,
+                eff_limit,
+            )?;
             return serde_json::to_value(&out)
                 .map_err(|e| format!("Failed serializing catalog search result: {e}"));
         }
@@ -1077,7 +1084,7 @@ fn run_stats_or_instances_tool(
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let layer_single = layers.first().map(|s| s.as_str());
+    let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
     let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
     let instances = opt_bool(args, "instances", false);
     let block_filter = opt_str(args, "block").or_else(|| opt_str(args, "block_filter"));
@@ -1099,7 +1106,7 @@ fn run_stats_or_instances_tool(
             .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
 
-    let res = stats_impl(file, layout, !no_rotate, layer_single, bbox)?;
+    let res = stats_impl(file, layout, !no_rotate, layer_csv.as_deref(), bbox)?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
         fs::create_dir_all(d).map_err(|e| format!("Failed creating csv_dir: {e}"))?;
@@ -1296,7 +1303,12 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         }
     }
 
-    let outcome = render_file_with_options(
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
+    let outcome = render_file_with_layers(
         file,
         out,
         layout,
@@ -1310,6 +1322,7 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         grid,
         &revclouds,
         shx_dir,
+        layers_opt,
     )?;
 
     let mut val = serde_json::to_value(&outcome)
@@ -1360,8 +1373,23 @@ fn tool_cad_svg(args: &Value) -> Result<Value, String> {
     let max_px = opt_u32(args, "max_px", 1600).clamp(8, 4096);
     let ctb = opt_str(args, "ctb");
     let resolved_bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
-    let res = export_svg_rs(file, out, layout, !no_rotate, theme, resolved_bbox, max_px, ctb)?;
+    let res = export_svg_with_layers(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        resolved_bbox,
+        max_px,
+        ctb,
+        layers_opt,
+    )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
 }
 
@@ -1375,6 +1403,11 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     let grid = opt_bool(args, "grid", false);
     let font = opt_str(args, "font");
     let split_frames = opt_bool(args, "split_frames", false);
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
     if split_frames {
         let res = split_frames_export_rs(
@@ -1385,7 +1418,9 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     }
 
     let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
-    let res = export_pdf_impl(file, out, layout, !no_rotate, theme, bbox, font, ctb, grid)?;
+    let res = export_pdf_impl_with_layers(
+        file, out, layout, !no_rotate, theme, bbox, font, ctb, grid, layers_opt,
+    )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
 }
 
@@ -1481,9 +1516,14 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let domain = opt_str(args, "domain").unwrap_or("core");
     let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
-    let _ = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
+    let bbox_filter = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?
+        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
 
-    let res = audit_impl(file, layout, !no_rotate)?;
+    let res = audit_impl_opts(file, layout, !no_rotate, bbox_filter, &layers)?;
     let health = compute_health_rs(file, layout, !no_rotate)?;
     let health_val = serde_json::to_value(&health)
         .map_err(|e| format!("Failed serializing health result: {e}"))?;
@@ -1590,7 +1630,10 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let file_b = req_str(args, "file_b")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let tol = opt_f64(args, "tol", 5.0);
+    let tol = args
+        .get("tol")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
     let auto_align = opt_bool(args, "auto_align", false);
     let with_axes = opt_bool(args, "with_axes", false);
     let out = opt_str(args, "out");
@@ -1601,7 +1644,7 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let jpg = opt_str(args, "jpg").or_else(|| if !out_is_pdf { out } else { None });
     let pdf = opt_str(args, "pdf").or_else(|| if out_is_pdf { out } else { None });
 
-    let res = diff_impl_with_opts(file_a, file_b, layout, !no_rotate, tol, pdf, jpg, auto_align)?;
+    let res = diff_impl_opts(file_a, file_b, layout, !no_rotate, tol, pdf, jpg, auto_align)?;
     let mut val =
         serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))?;
     if with_axes {
@@ -1642,8 +1685,13 @@ fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> 
     let ctb = opt_str(args, "ctb");
     let font = opt_str(args, "font");
     let shx_dir = opt_str(args, "shx_dir");
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
-    let res = generate_tiles_with_opts_rs(
+    let res = generate_tiles_with_opts_and_layers_rs(
         file,
         out_dir,
         layout,
@@ -1658,6 +1706,7 @@ fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> 
         ctb,
         shx_dir,
         &gcps,
+        layers_opt,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
 }
@@ -1966,7 +2015,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "file_b": { "type": "string", "description": "Revised (new) .dwg or .dxf path" },
                     "layout": { "type": "string", "default": "auto" },
                     "no_rotate": { "type": "boolean", "default": false },
-                    "tol": { "type": "number", "default": 5.0, "description": "Spatial matching tolerance in CAD world units" },
+                    "tol": { "type": "number", "description": "Spatial matching tolerance in CAD world units (default: adaptive from drawing scale)" },
                     "auto_align": { "type": "boolean", "default": false, "description": "Auto-align shifted, rotated, or rescaled drawings via 2D similarity RANSAC before diffing" },
                     "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates (from revised drawing B) to every diff change" },
                     "out": { "type": "string", "description": "Optional redline output path (auto-routed by .pdf or .jpg extension)" },
@@ -2234,7 +2283,7 @@ fn mcp_tool_definitions() -> Value {
                     "file_b": { "type": "string", "description": "Revised (new) .dwg or .dxf path" },
                     "layout": { "type": "string", "default": "auto" },
                     "no_rotate": { "type": "boolean", "default": false },
-                    "tol": { "type": "number", "default": 5.0, "description": "Spatial matching tolerance in CAD world units" },
+                    "tol": { "type": "number", "description": "Spatial matching tolerance in CAD world units (default: adaptive from drawing scale)" },
                     "jpg": { "type": "string", "description": "Optional redline JPEG output path" },
                     "pdf": { "type": "string", "description": "Optional redline vector PDF output path" }
                 },
