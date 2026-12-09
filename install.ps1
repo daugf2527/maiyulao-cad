@@ -6,7 +6,7 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "daugf2527/maiyulao-cad"
-$FallbackVersion = "v8.0.0"
+$FallbackVersion = "v8.0.1"
 
 function Resolve-LatestVersion {
     if ($env:MAIYULAO_CAD_VERSION -and $env:MAIYULAO_CAD_VERSION -ne "latest") {

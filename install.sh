@@ -7,7 +7,7 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
-FALLBACK_VERSION="v8.0.0"
+FALLBACK_VERSION="v8.0.1"
 PROXY="${GH_PROXY:-}"
 
 resolve_version() {

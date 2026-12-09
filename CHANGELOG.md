@@ -2,6 +2,13 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [8.0.1] — Memory & Allocator Optimization (-64% Peak RSS)
+
+- **CLI `mimalloc` Global Allocator**: Enabled `mimalloc` (`default-features = false`) on Linux/macOS/Windows standalone CLI binaries (Android keeps native Bionic Scudo; PyO3 `cdylib` stays on system allocator for ABI safety), reported in `maiyulao-cad doctor --json` (`"allocator": "mimalloc"`).
+- **Memory-Budgeted LRU Caches**: Added byte budgets to `CORE_DOC_CACHE` (`192 MB`, `CADPEEK_DOC_CACHE_MB`) and `SCENE_CACHE` (`128 MB`, `CADPEEK_SCENE_CACHE_MB`) with out-of-lock drop + `malloc_trim(0)` on large evictions.
+- **Streaming Zero-Cache `batch` + Mega-File Queue**: `batch` now parses without polluting `CORE_DOC_CACHE` and serializes `>= 10 MB` mega-drawings while keeping `< 10 MB` drawings parallel on `rayon` (cutting multi-mega-DWG peak RSS by **64.1%**, from 3.51 GB to 1.26 GB).
+- **Repo Hygiene**: Rewrote `Dockerfile` to an ~80 MB pure-Rust multi-stage image, updated `Formula/maiyulao-cad.rb`, removed legacy ODA scripts/roadmaps, and fixed zero-ODA CI mocking.
+
 ## [8.0.0] — Clean Scene-IR Architecture & Full Hardening
 
 ### Architecture & New Universal AI Primitives

@@ -1,4 +1,4 @@
-# Multi-stage Pure-Rust Docker image for 卖鱼佬看图王 (Maiyulao CAD) v8.0.0
+# Multi-stage Pure-Rust Docker image for 卖鱼佬看图王 (Maiyulao CAD) v8.0.1
 # Zero AutoCAD, zero ODAFileConverter, zero Xvfb, zero Python runtime required (~80 MB).
 #
 # Build:
