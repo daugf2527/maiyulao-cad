@@ -2,12 +2,15 @@
 
 # 🐟 卖鱼佬看图王 (Maiyulao CAD)
 
-**零依赖纯 Rust CAD（`.dwg` / `.dxf`）极速看图、矢量 PDF 导出、工程审图与 AI Agent 工具包**
+**零依赖纯 Rust CAD（`.dwg` / `.dxf`）极速看图、AI 算量 BOM、工程审图、矢量 PDF/SVG 与 MCP 工具引擎**
+**Zero-AutoCAD · Zero-ODA · Pure-Rust DWG/DXF Parser, Renderer, BOM Takeoff & AI Agent MCP Server**
 
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/内核-纯%20Rust%20~19MB-orange)](./rust/cadpeek_rs)
+[![MCP Ready](https://img.shields.io/badge/MCP-Claude%20%7C%20Cursor%20%7C%20Codex%20%7C%20Windsurf-6f42c1)](#claude-code-插件claude-plugin与原生纯-rust-mcp)
+[![Platforms](https://img.shields.io/badge/全平台-Win%20%7C%20Mac%20%7C%20Linux%20%7C%20Android-0969da)](#-全渠道安装方式)
 
 [English](./README.md) | **简体中文**
 
@@ -15,9 +18,32 @@
 
 ---
 
-**卖鱼佬看图王（`maiyulao-cad`）** 是一套**纯 Rust 原生驱动**的 CAD 图纸解析、渲染、矢量 PDF、工程算量审图与版本对比工具包。**无需 AutoCAD、无需 ODAFileConverter、无需 Xvfb 桌面环境、无需 500 MB 庞大的 Python/Qt 运行时**，直接原生读取二进制 `.dwg`（R12–R2018+ / AC1009–AC1032）与 `.dxf` 图纸。
+> ### 🤖 不会安装配置？直接把下面这句话发给你的 AI 工具！（One-Sentence Auto-Setup Prompt）
+>
+> 适用于 **Claude Code / Cursor / Codex / Windsurf / Cline / Roo Code / Trae / OpenCode / Antigravity / Cherry Studio** 等任意 AI 编程/办公工具：
+>
+> **中文（直接复制发送）：**
+> ```text
+> https://github.com/daugf2527/maiyulao-cad 帮我下载好，配置到当前 AI 工具内当成 MCP 工具或者 CLI 命令工具；配置完成后，你自己找一份（或生成一份）CAD 图纸文件自己测试一遍，后续要教我怎么使用。
+> ```
+>
+> **English (copy & paste straight into your AI tool):**
+> ```text
+> Download https://github.com/daugf2527/maiyulao-cad and configure it inside this AI tool as an MCP server or CLI tool. After setup, find (or generate) a sample CAD drawing file to test it yourself, and then teach me how to use it step by step.
+> ```
 
-既可以作为 **~19 MB 独立单文件命令行工具**直接拷到任意服务器（含内网离线环境）开箱即用，也同步提供 **Python（`pip` / SDK / MCP / FastAPI）**、**Node.js（`npm` / `npx`）**、**Rust（`cargo`）** 与 **Docker** 全渠道分发形态。版本更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
+---
+
+## 🔥 为什么需要「卖鱼佬看图王」？
+
+想让 AI 读真实工程 `.dwg` 图纸做 **BOM 算量、审图校核、自动报价或批量转 PDF**，几乎所有人都会踩进三个大坑：
+1. **商业 DWG SDK 动辄一年 $7,000+ 美金授权**，还绑定沉重的 Windows/C++ 环境。
+2. **传统开源拼装栈（~487 MB ODA + Qt + ezdxf + PyMuPDF）** 兼容性差、读新版 DWG 容易空白或中文乱码，20 MB+ 施工总图动辄卡死超时。
+3. **纯视觉大模型"肉眼看图"必出幻觉**——小字看不清、嵌套块/阵列漏数、房间面积靠猜、被篡改的假尺寸标注完全查不出来。
+
+**卖鱼佬看图王（`maiyulao-cad`）** 直接给 AI 装上一套**通用、确定性、零幻觉的 CAD「眼睛 + 卡尺 + 计算器」**：仅一个 **~19 MB 纯 Rust 单文件二进制**（只依赖 `libc/libm`），**免 AutoCAD、免 ODAFileConverter、免 Xvfb、免 500 MB Python/Qt 运行时**，原生直读二进制 `.dwg`（R12–R2018+ / AC1009–AC1032）与 `.dxf`！
+
+**核心适用场景：** 建筑 / 结构 / 弱电 / 机电 / 水电 / 市政 / 机械施工图 AI 审图 · BOM 工程量清单自动算量（块计数 / 管线长度 / 闭合房间净面积 `loops`）· 多图框自动拆图与批量建库检索 · 两版本图纸修订云线红线对比 · 无头服务器 DWG 批量转中文可搜索矢量 PDF/SVG · 工程总图叠加高德 / OSM 卫星地图瓦片金字塔。版本更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ![卖鱼佬看图王 公开 DWG 渲染实测展示](./docs/showcase_public.jpg)
 
@@ -263,6 +289,12 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 2. **PyPI (`pip`)**：在 PyPI 后台为 `daugf2527/maiyulao-cad` 绑定 Trusted Publisher（Workflow 填 `release.yml`，Environment 填 `pypi`），或在仓库 Secrets 配置 `PYPI_API_TOKEN`。
 3. **npm (`node`)**：在仓库 Secrets 添加 `NPM_TOKEN` 后推 tag 自动 `npm publish --access public`。
 4. **crates.io (`cargo`)**：在仓库 Secrets 添加 `CARGO_REGISTRY_TOKEN` 后推 tag 自动 `cargo publish`。
+
+---
+
+## 🔍 关键词与检索标签
+
+`卖鱼佬看图王` · `CAD AI Agent` · `AutoCAD MCP Server` · `DWG解析` · `免AutoCAD读DWG` · `免ODA转PDF` · `纯Rust CAD引擎` · `AI审图` · `CAD自动算量` · `BOM工程量清单` · `弱电施工图算量` · `闭合房间面积提取` · `CAD版本对比修订云线` · `DWG转矢量PDF` · `DWG转SVG` · `工程图纸GIS瓦片` · `Claude Code CAD插件` · `Cursor CAD MCP` · `Pure Rust DWG Parser` · `Zero ODA CAD Toolkit`
 
 ---
 

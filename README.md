@@ -2,12 +2,15 @@
 
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
-**Zero-dependency Pure-Rust CAD (`.dwg` / `.dxf`) Viewer, Renderer, Vector PDF Exporter, Engineering Audit & AI-Agent Toolkit**
+**Zero-AutoCAD · Zero-ODA · Pure-Rust CAD (`.dwg` / `.dxf`) Engine & MCP Server for AI Agents**
+**纯 Rust 免 AutoCAD / 免 ODA 看图、算量 BOM、审图、导出矢量 PDF/SVG、版本红线对比与 GIS 瓦片引擎**
 
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Pure%20Rust%20~19MB-orange)](./rust/cadpeek_rs)
+[![MCP Ready](https://img.shields.io/badge/MCP-Claude%20%7C%20Cursor%20%7C%20Codex%20%7C%20Windsurf-6f42c1)](#claude-code-plugin-claude-plugin--native-pure-rust-mcp)
+[![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-0969da)](#-installation)
 
 **English** | [简体中文](./README_ZH.md)
 
@@ -15,9 +18,32 @@
 
 ---
 
-**Maiyulao CAD (卖鱼佬看图王, `maiyulao-cad`)** reads binary AutoCAD `.dwg` (R12–R2018+ / AC1009–AC1032) and `.dxf` files **directly in pure Rust** — with **no AutoCAD, no ODA File Converter, no Xvfb, and no 500 MB Python/Qt/C++ runtime required**.
+> ### 🤖 不会配置？直接复制下面这句话发给你的 AI 工具！（Don't want to configure manually? Just copy & paste this to your AI!）
+>
+> 支持 **Claude Code / Cursor / Codex / Windsurf / Cline / Roo Code / Trae / OpenCode / Antigravity / Cherry Studio** 等任意支持终端或 MCP 的 AI 工具：
+>
+> **中文（直接复制发送）：**
+> ```text
+> https://github.com/daugf2527/maiyulao-cad 帮我下载好，配置到当前 AI 工具内当成 MCP 工具或者 CLI 命令工具；配置完成后，你自己找一份（或生成一份）CAD 图纸文件自己测试一遍，后续要教我怎么使用。
+> ```
+>
+> **English (copy & paste straight into your AI tool):**
+> ```text
+> Download https://github.com/daugf2527/maiyulao-cad and configure it inside this AI tool as an MCP server or CLI tool. After setup, find (or generate) a sample CAD drawing file to test it yourself, and then teach me how to use it step by step.
+> ```
 
-Whether you are building an **AI Agent / MCP tool** that needs to inspect engineering drawings, batch-converting thousands of DWGs into searchable vector PDFs on headless Linux servers, or auditing dimensions and drawing revisions in CI, `maiyulao-cad` ships as a **~19 MB single native binary** plus **Python (`pip`)**, **Node.js (`npm` / `npx`)**, **Rust (`cargo`)**, and **Docker** packages. See [CHANGELOG.md](./CHANGELOG.md) for release history.
+---
+
+## 🔥 Why Maiyulao CAD? (Stop Paying $7,000/yr or Letting LLMs Hallucinate Blueprints)
+
+Trying to make AI read real AutoCAD `.dwg` drawings for **BOM / Quantity Takeoff (算量)**, **Drawing Review (审图)**, or **PDF Conversion** usually hits three walls:
+1. **Commercial DWG SDKs cost $7,000+/yr** and lock you into heavy Windows/C++ runtimes.
+2. **Legacy open-source stacks (~487 MB ODA + Qt + ezdxf + PyMuPDF)** fail silently on modern DWG versions, output blank drawings, garble Chinese SHX/GBK text, or hang for minutes on 20 MB+ site plans.
+3. **Pure-vision VLM screenshots hallucinate numbers** — they guess room areas, misread tiny text, miss nested `INSERT`/`MINSERT` blocks, and cannot verify tampered dimensions.
+
+**Maiyulao CAD (卖鱼佬看图王, `maiyulao-cad`)** gives your AI Agent a **deterministic, zero-hallucination CAD "Eyes + Caliper + Calculator"** in a **~19 MB standalone Pure-Rust binary** (`libc`/`libm` only) — reading binary `.dwg` (R12–R2018+ / AC1009–AC1032) and `.dxf` directly with **no AutoCAD, no ODA File Converter, no Xvfb, and no Python/Qt bloat**.
+
+**Built for:** Architecture / Structural / MEP / Low-Voltage (弱电) / Civil / Hydropower / Mechanical CAD Review · AI BOM & Quantity Takeoff (自动算量 / 工程量清单) · Closed-Room Net Area Calculation (`loops`) · Multi-Frame Auto-Splitting (`frames`) · Revision Cloud Redline Diff (`diff`) · Headless DWG-to-Searchable-PDF/SVG · Engineering Site Plan GIS Tile Pyramids (`tile` + OSM / Gaode Satellite). See [CHANGELOG.md](./CHANGELOG.md) for release history.
 
 ![Maiyulao CAD Public DWG Showcase](./docs/showcase_public.jpg)
 
@@ -252,6 +278,12 @@ Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 
 | 23.6 MB Site Plan (486k entities) | Timeout (>4 min hung) | **~3.4 s** (full contours + 148 grounded labels + tables) |
 | 30-File Unseen Blind Comparison | 29 / 30 passed (`222.4 s`) | **30 / 30 passed (`25.6 s`, 8.7× faster)** |
 | Automated Test Suite | — | **80 Cargo + 221 Pytest passed** (`0` non-test `.unwrap()`) |
+
+---
+
+## 🔍 Keywords & Use Cases
+
+`CAD AI Agent` · `AutoCAD MCP Server` · `DWG MCP` · `Pure Rust DWG Parser` · `Read DWG without AutoCAD` · `Zero ODA DWG Converter` · `DWG to Vector PDF` · `DWG to SVG` · `CAD BOM Takeoff` · `Quantity Takeoff` · `Floor Plan Room Area` · `CAD Revision Diff` · `DWG GIS Tiles` · `Claude Code CAD Plugin` · `Cursor CAD MCP` · `卖鱼佬看图王` · `CAD看图` · `AI审图` · `CAD自动算量` · `DWG转PDF` · `免ODA解析DWG` · `弱电建筑施工图解析`
 
 ---
 
