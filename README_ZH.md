@@ -154,6 +154,30 @@ maiyulao-cad catalog-search ./catalog "C30" --json
 maiyulao-cad schema
 maiyulao-cad schema crop
 # Agent 读图标准作业规范见 skills/maiyulao-cad/SKILL.md
+
+# 14. v7.1.0: 原生纯 Rust MCP、Claude 插件、矢量 SVG、像素标签框、图纸体检与审图批注
+maiyulao-cad mcp                                                        # 原生纯 Rust JSON-RPC 2.0 stdio MCP（9 大工具）
+maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # 导出带像素坐标的标签 JSON
+maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # 按图层分组的纯矢量 SVG
+maiyulao-cad health drawing.dwg --json                                  # 0-100 工程图纸体检评分与分级
+maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,核对净距" --include-audit --json
+```
+
+### Claude Code 插件（`.claude-plugin`）与原生纯 Rust MCP
+
+一键安装 Claude Code 插件（内置 `skills/maiyulao-cad` 技能与原生 `maiyulao-cad mcp` 服务）：
+```bash
+claude plugin marketplace add daugf2527/maiyulao-cad
+claude plugin install maiyulao-cad@maiyulao-cad
+```
+
+或在任意 MCP 客户端中注册零 Python 依赖的原生 `stdio` MCP Server：
+```json
+{
+  "mcpServers": {
+    "maiyulao-cad": { "command": "maiyulao-cad", "args": ["mcp"] }
+  }
+}
 ```
 
 ### Python SDK 与 AI Agent / MCP

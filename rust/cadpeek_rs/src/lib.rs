@@ -10,9 +10,12 @@ pub mod cli_schema;
 pub mod ctb;
 pub mod fidelity_ext;
 pub(crate) mod hatch_table;
+pub mod health_annotate;
+pub mod mcp_stdio;
 pub mod pdf_export;
 pub mod render;
 pub mod shx_font;
+pub mod svg_labels;
 pub mod tiles;
 pub mod topology;
 
@@ -919,7 +922,7 @@ pub fn detect_ucs_deg(
 // ---------------------------------------------------------------------------
 // Block local bboxes & exact 2D entity bbox
 // ---------------------------------------------------------------------------
-fn is_finite_box(b: (f64, f64, f64, f64)) -> bool {
+pub(crate) fn is_finite_box(b: (f64, f64, f64, f64)) -> bool {
     b.0.is_finite()
         && b.1.is_finite()
         && b.2.is_finite()
@@ -1176,7 +1179,7 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
-fn compute_block_bboxes(
+pub(crate) fn compute_block_bboxes(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
@@ -1211,7 +1214,7 @@ fn compute_block_bboxes(
     out
 }
 
-fn resolve_insert_xclip_wcs(
+pub(crate) fn resolve_insert_xclip_wcs(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
 ) -> Option<(f64, f64, f64, f64)> {
@@ -1380,7 +1383,7 @@ fn expand_insert_boxes_rec(
     stack.pop();
 }
 
-fn expand_insert_boxes_for_smart_bbox(
+pub(crate) fn expand_insert_boxes_for_smart_bbox(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
@@ -1405,7 +1408,7 @@ fn expand_insert_boxes_for_smart_bbox(
     );
 }
 
-fn entity_bbox_rotated(
+pub(crate) fn entity_bbox_rotated(
     doc: &CadDocument,
     e: &EntityType,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
@@ -1568,7 +1571,7 @@ fn entity_bbox_rotated(
     box_of_pts(&[(raw.0, raw.1), (raw.2, raw.1), (raw.2, raw.3), (raw.0, raw.3)])
 }
 
-fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
+pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
     if boxes.is_empty() {
         return None;
     }
@@ -2076,7 +2079,7 @@ pub struct GridTableItem {
     pub cells: Vec<GridCellItem>,
 }
 
-fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
+pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
     let wf = if width_factor.is_finite() && width_factor > 0.1 {
         width_factor.clamp(0.35, 1.8)
     } else {
@@ -4960,6 +4963,144 @@ fn search_catalog_json(
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, out_path, layout="auto", auto_rotate=true, theme="color", bbox=None, max_px=1600, ctb_path=None))]
+#[allow(clippy::too_many_arguments)]
+fn export_svg_json(
+    py: Python<'_>,
+    path: String,
+    out_path: String,
+    layout: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    ctb_path: Option<String>,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let theme_owned = theme.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            svg_labels::export_svg_rs(
+                &path,
+                &out_path,
+                &layout_owned,
+                auto_rotate,
+                &theme_owned,
+                bbox,
+                max_px,
+                ctb_path.as_deref(),
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust export_svg panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, out_json_path, layout="auto", auto_rotate=true, bbox=None, rendered_width=1200, rendered_height=900, rendered_bbox=(0.0, 0.0, 100.0, 100.0)))]
+#[allow(clippy::too_many_arguments)]
+fn export_labels_json(
+    py: Python<'_>,
+    path: String,
+    out_json_path: String,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<(f64, f64, f64, f64)>,
+    rendered_width: u32,
+    rendered_height: u32,
+    rendered_bbox: (f64, f64, f64, f64),
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let rb = [rendered_bbox.0, rendered_bbox.1, rendered_bbox.2, rendered_bbox.3];
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            svg_labels::export_labels_json_rs(
+                &path,
+                &out_json_path,
+                &layout_owned,
+                auto_rotate,
+                bbox,
+                rendered_width,
+                rendered_height,
+                rb,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust export_labels panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn compute_health_json(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            health_annotate::compute_health_rs(&path, &layout_owned, auto_rotate)
+        }));
+        match res {
+            Err(_) => Err("Rust compute_health panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None))]
+fn annotate_review_dxf_json(
+    py: Python<'_>,
+    input_path: String,
+    out_dxf_path: String,
+    notes_json: &str,
+    include_audit_anomalies: bool,
+    layer_name: Option<String>,
+) -> PyResult<String> {
+    let trimmed = notes_json.trim();
+    let notes: Vec<health_annotate::ReviewAnnotation> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(trimmed)
+            .map_err(|e| PyValueError::new_err(format!("Invalid notes_json: {e}")))?
+    };
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            health_annotate::annotate_review_dxf_rs(
+                &input_path,
+                &out_dxf_path,
+                &notes,
+                include_audit_anomalies,
+                layer_name.as_deref(),
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust annotate_review_dxf panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
 #[pymodule]
 fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -4977,6 +5118,10 @@ fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(split_frames_json, m)?)?;
     m.add_function(wrap_pyfunction!(batch_catalog_json, m)?)?;
     m.add_function(wrap_pyfunction!(search_catalog_json, m)?)?;
+    m.add_function(wrap_pyfunction!(export_svg_json, m)?)?;
+    m.add_function(wrap_pyfunction!(export_labels_json, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_health_json, m)?)?;
+    m.add_function(wrap_pyfunction!(annotate_review_dxf_json, m)?)?;
     Ok(())
 }
 

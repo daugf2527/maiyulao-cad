@@ -154,7 +154,8 @@ def test_fix3_schema_and_skill_file():
     res = subprocess.run([str(BIN), "schema"], capture_output=True, text=True, check=True)
     top = json.loads(res.stdout)
     assert top["ok"] is True
-    assert top["version"].startswith("7.0.2")
+    semver = tuple(int(x) for x in top["version"].split("-")[0].split("."))
+    assert semver >= (7, 0, 2)
     names = {c["name"] for c in top["commands"]}
     assert {
         "doctor", "inspect", "search", "crop", "pdf",

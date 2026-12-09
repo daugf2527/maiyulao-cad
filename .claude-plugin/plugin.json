@@ -1,0 +1,18 @@
+{
+  "name": "maiyulao-cad",
+  "version": "7.1.0",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust binary DWG/DXF reading, inspection, VLM cropping, engineering auditing, revision diffing, and Slippy/Deep-Zoom tiling toolkit for AI Agents.",
+  "skills": [
+    "./skills/maiyulao-cad"
+  ],
+  "mcpServers": {
+    "maiyulao-cad": {
+      "command": "maiyulao-cad",
+      "args": [
+        "mcp"
+      ]
+    }
+  },
+  "repository": "https://github.com/daugf2527/maiyulao-cad",
+  "license": "MIT"
+}

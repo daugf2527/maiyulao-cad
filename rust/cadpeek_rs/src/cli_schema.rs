@@ -58,7 +58,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "crop",
                 "summary": "Render full drawing, cropped region (--bbox/--norm), or split frames (--split-frames) to JPEG",
-                "key_flags": ["-o/--out", "--bbox", "--norm", "--grid", "--max-px", "--max-kb", "--theme", "--split-frames", "--json"],
+                "key_flags": ["-o/--out", "--bbox", "--norm", "--grid", "--max-px", "--max-kb", "--theme", "--split-frames", "--labels-json", "--json"],
                 "output_kind": "jpeg+json"
             },
             {
@@ -114,6 +114,30 @@ pub fn build_top_schema() -> Value {
                 "summary": "Machine-readable command & parameter schema introspection for AI Agents",
                 "key_flags": ["[command]"],
                 "output_kind": "json"
+            },
+            {
+                "name": "mcp",
+                "summary": "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (9 consolidated tools, zero Python)",
+                "key_flags": [],
+                "output_kind": "jsonrpc-stdio"
+            },
+            {
+                "name": "svg",
+                "summary": "Export pure-Rust layer-grouped vector SVG (supports --bbox/--norm, themes & .ctb)",
+                "key_flags": ["-o/--out", "--bbox", "--norm", "--theme", "--max-px", "--ctb", "--json"],
+                "output_kind": "svg+json"
+            },
+            {
+                "name": "health",
+                "summary": "Compute 0-100 CAD drawing engineering hygiene score & A-F grade with diagnostics",
+                "key_flags": ["--layout", "--no-rotate", "--json"],
+                "output_kind": "json"
+            },
+            {
+                "name": "annotate",
+                "summary": "Non-destructively draw AI review revision clouds & callouts on a dedicated DXF layer",
+                "key_flags": ["-o/--out", "--note", "--notes-json", "--include-audit", "--layer", "--json"],
+                "output_kind": "dxf+json"
             }
         ],
         "agent_invariants": [
@@ -211,12 +235,13 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--font", None, "path", None, None, false, "Optional explicit TTF/TTC/OTF CJK font file path"),
                 flag("--split-frames", None, "bool", Some(json!(false)), None, false, "Auto-detect all drawing frames and export one JPEG per frame"),
                 flag("--shx-dir", None, "path", None, None, false, "Directory containing AutoCAD .shx fonts"),
+                flag("--labels-json", None, "path", None, None, false, "Export grounded pixel/world bounding boxes for visible text/labels to JSON"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON metadata")
             ],
-            "json_output_keys": ["ok", "out_path", "width", "height", "size_kb", "layout", "bbox", "drawn_primitives", "text_drawn"],
+            "json_output_keys": ["ok", "out_path", "width", "height", "size_kb", "layout", "bbox", "drawn_primitives", "text_drawn", "labels_json"],
             "examples": [
                 "maiyulao-cad crop drawing.dwg -o full.jpg --grid --max-px 1200 --max-kb 100 --json",
-                "maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --max-kb 100 --json",
+                "maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --max-kb 100 --json",
                 "maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100 --json"
             ]
         }),
@@ -362,6 +387,68 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             ],
             "json_output_keys": ["ok", "tool", "version", "commands", "agent_invariants", "exit_codes"],
             "examples": ["maiyulao-cad schema", "maiyulao-cad schema crop"]
+        }),
+        "mcp" => json!({
+            "command": "mcp",
+            "summary": "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (9 consolidated tools, zero Python)",
+            "args": [],
+            "flags": [],
+            "mcp_tools": [
+                "cad_inspect", "cad_search", "cad_crop", "cad_frames",
+                "cad_batch", "cad_audit", "cad_diff", "cad_tile", "cad_health"
+            ],
+            "examples": ["maiyulao-cad mcp"]
+        }),
+        "svg" => json!({
+            "command": "svg",
+            "summary": "Export pure-Rust layer-grouped vector SVG (supports --bbox/--norm, themes & .ctb)",
+            "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
+            "flags": [
+                flag("--out", Some("-o"), "path", None, None, true, "Output SVG file path"),
+                flag("--bbox", None, "string", None, None, false, "CAD world bbox: xmin,ymin,xmax,ymax"),
+                flag("--norm", None, "string", None, None, false, "Normalized bbox in [0..1]: u0,v0,u1,v1"),
+                flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
+                flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
+                flag("--theme", None, "string", Some(json!("color")), Some(&["color", "dark", "bw"]), false, "Color theme"),
+                flag("--max-px", None, "integer", Some(json!(1600)), None, false, "Max output viewport edge in SVG pixels (8..4096)"),
+                flag("--ctb", None, "path", None, None, false, "Optional AutoCAD .ctb plot-style file"),
+                flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON metadata")
+            ],
+            "json_output_keys": ["ok", "out_path", "layout", "width", "height", "size_kb", "elements_written", "text_elements", "bbox"],
+            "examples": [
+                "maiyulao-cad svg drawing.dwg -o drawing.svg --json",
+                "maiyulao-cad svg drawing.dwg -o detail.svg --bbox -1660,-560,-460,-100 --theme dark --json"
+            ]
+        }),
+        "health" => json!({
+            "command": "health",
+            "summary": "Compute 0-100 CAD drawing engineering hygiene score & A-F grade with diagnostics",
+            "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
+            "flags": [
+                flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
+                flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
+                flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON health report")
+            ],
+            "json_output_keys": ["ok", "file", "layout", "score", "grade", "visible_entities", "text_count", "table_count", "needs_oda_fallback", "findings", "summary"],
+            "examples": ["maiyulao-cad health drawing.dwg --json"]
+        }),
+        "annotate" => json!({
+            "command": "annotate",
+            "summary": "Non-destructively draw AI review revision clouds & callouts on a dedicated DXF layer",
+            "args": [arg_pos("file", "path", true, "Path to source .dwg or .dxf file")],
+            "flags": [
+                flag("--out", Some("-o"), "path", None, None, true, "Output .dxf file path (must differ from input file)"),
+                flag("--note", None, "string[]", None, None, false, "Repeatable review callout: \"x,y,message\" (commas allowed in message)"),
+                flag("--notes-json", None, "path", None, None, false, "Optional JSON file containing [{x,y,message,radius?,severity?}]"),
+                flag("--include-audit", None, "bool", Some(json!(false)), None, false, "Automatically include overridden dimension anomalies from audit"),
+                flag("--layer", None, "string", Some(json!("AI_REVIEW_NOTES")), None, false, "Target DXF layer for AI review annotations"),
+                flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON metadata")
+            ],
+            "json_output_keys": ["ok", "input_path", "out_dxf_path", "layer", "annotations_added", "audit_anomalies_added"],
+            "examples": [
+                "maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json",
+                "maiyulao-cad annotate drawing.dwg -o reviewed.dxf --notes-json notes.json --include-audit --json"
+            ]
         }),
         other => {
             return Err(format!(

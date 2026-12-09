@@ -1,6 +1,6 @@
 [package]
 name = "maiyulao-cad"
-version = "7.0.2"
+version = "7.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Maiyulao CAD Contributors <https://github.com/daugf2527/maiyulao-cad>"]

@@ -65,7 +65,7 @@ pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_fo
     reg
 }
 
-fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
+pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
     let mut m = HashMap::with_capacity(doc.text_styles.len());
     for ts in doc.text_styles.iter() {
         m.insert(
@@ -163,7 +163,7 @@ pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool
     Ok((arc_doc, probe, false))
 }
 
-fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
+pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
     let candidates: Vec<String> = if let Some(p) = font_path {
         vec![
             p.to_string(),
@@ -938,6 +938,50 @@ fn should_skip_proxy_stub_text(trimmed: &str, is_placeholder: bool, has_polyline
     !is_placeholder
         && has_polylines
         && (trimmed.contains("(Aec") || trimmed.contains("Proxy") || trimmed.contains("AcDb"))
+}
+
+/// Wrap MTEXT raw content into visual lines matching `render_file_ex` line-breaking.
+pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for part in raw.split("\\P").flat_map(|p| p.split(['\r', '\n'])) {
+        let clean = strip_mtext_formatting(part);
+        if clean.is_empty() {
+            continue;
+        }
+        // Wrap line when MTEXT rectangle_width is set (using inherited style wf, no double 1.12*1.05 bloat!)
+        if rect_w > 1e-3 && h_eff > 1e-6 {
+            let char_w = h_eff * wf;
+            let max_cols = ((rect_w / char_w.max(1e-6)).floor() as usize).max(2);
+            let chars: Vec<char> = clean.chars().collect();
+            if chars.len() > max_cols && chars.len() <= 4000 {
+                let mut cur = String::new();
+                let mut col_units = 0.0f64;
+                for ch in chars {
+                    let cw = if matches!(ch, '²' | '³' | '¹' | '⁰' | '⁴'..='⁹' | '⁺' | '⁻') {
+                        0.42
+                    } else if ch.is_ascii() {
+                        0.58
+                    } else {
+                        1.00
+                    };
+                    if !cur.is_empty() && (col_units + cw) * char_w > rect_w * 1.03 {
+                        lines.push(cur);
+                        cur = String::new();
+                        col_units = 0.0;
+                    }
+                    cur.push(ch);
+                    col_units += cw;
+                }
+                if !cur.is_empty() {
+                    lines.push(cur);
+                }
+                continue;
+            }
+        }
+        lines.push(clean);
+    }
+    lines.truncate(48);
+    lines
 }
 
 fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
@@ -2408,49 +2452,10 @@ impl<'a> RenderCtx<'a> {
                     rgb
                 };
 
-                let mut lines: Vec<String> = Vec::new();
-                let rect_w = m.rectangle_width;
-                for part in raw.split("\\P") {
-                    let clean = strip_mtext_formatting(part);
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    // Wrap line when MTEXT rectangle_width is set (using inherited style wf, no double 1.12*1.05 bloat!)
-                    if rect_w > 1e-3 && h_eff > 1e-6 {
-                        let char_w = h_eff * wf;
-                        let max_cols = ((rect_w / char_w.max(1e-6)).floor() as usize).max(2);
-                        let chars: Vec<char> = clean.chars().collect();
-                        if chars.len() > max_cols && chars.len() <= 4000 {
-                            let mut cur = String::new();
-                            let mut col_units = 0.0f64;
-                            for ch in chars {
-                                let cw = if matches!(ch, '²' | '³' | '¹' | '⁰' | '⁴'..='⁹' | '⁺' | '⁻') {
-                                    0.42
-                                } else if ch.is_ascii() {
-                                    0.58
-                                } else {
-                                    1.00
-                                };
-                                if !cur.is_empty() && (col_units + cw) * char_w > rect_w * 1.03 {
-                                    lines.push(cur);
-                                    cur = String::new();
-                                    col_units = 0.0;
-                                }
-                                cur.push(ch);
-                                col_units += cw;
-                            }
-                            if !cur.is_empty() {
-                                lines.push(cur);
-                            }
-                            continue;
-                        }
-                    }
-                    lines.push(clean);
-                }
+                let lines = wrap_mtext_lines(&raw, h_eff, wf, m.rectangle_width);
                 if lines.is_empty() {
                     return;
                 }
-                let lines: Vec<String> = lines.into_iter().take(48).collect();
                 let (align_x, v_mode) = match m.attachment_point {
                     AttachmentPoint::TopLeft => (0.0f32, 0u8),
                     AttachmentPoint::TopCenter => (0.5f32, 0u8),
@@ -2968,6 +2973,120 @@ fn collect_xref_insert_boxes(
         }
     }
     stack.pop();
+}
+
+/// Compute the outlier-trimmed robust viewport bounding box `(xmin, ymin, xmax, ymax)`
+/// using the exact same visible-entity, XREF, viewport, and `compute_smart_bbox_rs` logic
+/// as `render_file_ex`.
+pub(crate) fn compute_robust_bbox_for_doc(
+    doc: &CadDocument,
+    path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<(f64, f64, f64, f64), String> {
+    let layer_states = build_layer_states(doc);
+    let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+    let ucs_deg = if auto_rotate {
+        detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
+    } else {
+        0.0
+    };
+    let do_rot = ucs_deg.abs() > 1.0;
+    let rad = -ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let blk_bboxes = compute_block_bboxes(doc, &layer_states);
+    let resolved_xrefs = crate::fidelity_ext::resolve_xrefs_rs(doc, path, 4);
+    let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
+        .iter()
+        .map(|x| (x.block_name.to_ascii_lowercase(), x))
+        .collect();
+
+    let mut vis_count = 0usize;
+    let mut boxes = Vec::new();
+    let mut xref_boxes_all = Vec::new();
+    let mut ps_viewports: Vec<&acadrust::entities::Viewport> = Vec::new();
+    for &e in &ents {
+        if !entity_is_visible(e, &layer_states) {
+            continue;
+        }
+        vis_count += 1;
+        if let EntityType::Viewport(vpe) = e {
+            if is_renderable_ps_viewport(vpe) {
+                ps_viewports.push(vpe);
+            }
+        }
+        let eb_opt = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+        let mut pushed_xref = false;
+        if let EntityType::Insert(ins) = e {
+            let tiny_or_none = eb_opt
+                .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
+                .unwrap_or(true);
+            if tiny_or_none && xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                let mut xboxes = Vec::new();
+                let mut xstack = Vec::new();
+                collect_xref_insert_boxes(
+                    doc,
+                    ins,
+                    &xref_map,
+                    Mat2D::identity(),
+                    cos_a,
+                    sin_a,
+                    do_rot,
+                    0,
+                    &mut xstack,
+                    &mut xboxes,
+                );
+                if !xboxes.is_empty() {
+                    boxes.extend(xboxes.iter().copied());
+                    xref_boxes_all.extend(xboxes);
+                    pushed_xref = true;
+                }
+            }
+        }
+        if !pushed_xref {
+            if let Some(eb) = eb_opt {
+                boxes.push(eb);
+            }
+        }
+    }
+    if !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
+        for vpe in &ps_viewports {
+            let hw = vpe.width * 0.5;
+            let hh = vpe.height * 0.5;
+            boxes.push((vpe.center.x - hw, vpe.center.y - hh, vpe.center.x + hw, vpe.center.y + hh));
+        }
+    }
+    if vis_count <= 4 {
+        let mut expanded = Vec::new();
+        for &e in &ents {
+            if !entity_is_visible(e, &layer_states) {
+                continue;
+            }
+            if let EntityType::Insert(ins) = e {
+                if resolve_insert_xclip_wcs(doc, ins).is_none() {
+                    expand_insert_boxes_for_smart_bbox(
+                        doc,
+                        ins,
+                        &layer_states,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        0,
+                        &mut expanded,
+                    );
+                }
+            }
+        }
+        if expanded.len() >= 12 {
+            boxes = expanded;
+            boxes.extend(xref_boxes_all);
+        }
+    }
+    Ok(if let Some(sb) = compute_smart_bbox_rs(&boxes) {
+        (sb.xmin, sb.ymin, sb.xmax, sb.ymax)
+    } else {
+        (0.0, 0.0, 100.0, 100.0)
+    })
 }
 
 pub fn render_file_ex(

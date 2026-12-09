@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "maiyulao-cad"
-version = "7.0.2"
+version = "7.1.0"
 requires-python = ">=3.10"
 
 [tool.maturin]

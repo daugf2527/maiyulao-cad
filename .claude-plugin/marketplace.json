@@ -1,0 +1,33 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "maiyulao-cad",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust CAD (.dwg/.dxf) reading, rendering, auditing, diffing & GIS tiling plugin for Claude Code and AI Agents.",
+  "owner": {
+    "name": "Maiyulao CAD Contributors",
+    "url": "https://github.com/daugf2527/maiyulao-cad"
+  },
+  "plugins": [
+    {
+      "name": "maiyulao-cad",
+      "source": "./",
+      "description": "Pure-Rust binary DWG/DXF CAD inspection, VLM-safe cropping, engineering QA audit, revision diff, and Slippy/Deep-Zoom map tiling via native MCP + agent skill.",
+      "version": "7.1.0",
+      "author": {
+        "name": "Maiyulao CAD Contributors",
+        "url": "https://github.com/daugf2527/maiyulao-cad"
+      },
+      "repository": "https://github.com/daugf2527/maiyulao-cad",
+      "license": "MIT",
+      "keywords": [
+        "cad",
+        "dwg",
+        "dxf",
+        "engineering",
+        "mcp",
+        "rust",
+        "gis",
+        "vlm"
+      ]
+    }
+  ]
+}

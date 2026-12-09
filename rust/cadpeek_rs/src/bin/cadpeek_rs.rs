@@ -14,8 +14,11 @@ use _rust_core::cli_schema as schema;
 use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, search_catalog_rs, split_frames_export_rs,
 };
+use _rust_core::health_annotate::{annotate_review_dxf_rs, compute_health_rs, ReviewAnnotation};
+use _rust_core::mcp_stdio::run_mcp_stdio_server;
 use _rust_core::pdf_export::export_pdf_impl;
 use _rust_core::render::{load_font_bytes, render_file_ex, RenderOutcome};
+use _rust_core::svg_labels::{export_labels_json_rs, export_svg_rs};
 use _rust_core::tiles::generate_tiles_rs;
 use _rust_core::topology::{audit_impl, diff_impl, frames_impl};
 use _rust_core::{inspect_impl, stats_impl, InspectOutput, CORE_VERSION};
@@ -47,17 +50,21 @@ AI AGENT QUICKSTART (RECOMMENDED WORKFLOW):
        maiyulao-cad frames drawing.dwg --json
        maiyulao-cad crop drawing.dwg -o ./frames --split-frames --json
 
-  3. Render ONLY what you need to inspect visually (VLM token-friendly JPEG <=100KB):
+  3. Render ONLY what you need to inspect visually (VLM token-friendly JPEG <=100KB, SVG, or labels):
        maiyulao-cad crop drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100
-       maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --max-kb 100
+       maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --json
        maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
+       maiyulao-cad svg drawing.dwg -o drawing.svg --json
 
-  4. Multi-drawing folders (50+ DWGs), QA audit, revision diff, or GIS map tiles:
+  4. Multi-drawing folders (50+ DWGs), health/audit, review annotation, diff, GIS tiles & MCP:
        maiyulao-cad batch ./drawings -o ./catalog --recursive --json
        maiyulao-cad catalog-search ./catalog \"混凝土\" --json
+       maiyulao-cad health drawing.dwg --json
        maiyulao-cad audit drawing.dwg --json
+       maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
        maiyulao-cad diff rev1.dwg rev2.dwg --jpg redline.jpg --json
        maiyulao-cad tile map.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png --json
+       maiyulao-cad mcp   # native pure-Rust JSON-RPC 2.0 stdio MCP server (9 tools)
 
 CRITICAL RULES FOR AI AGENTS:
   * Always pass --json to get pure machine-readable JSON on stdout (errors go to stderr).
@@ -177,12 +184,13 @@ AI AGENT NOTES:
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad crop drawing.dwg -o full.jpg --grid --max-px 1200 --max-kb 100
-  maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --max-kb 100
+  maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --json
   maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
   maiyulao-cad crop multi.dwg -o ./frames_dir --split-frames --json
 AI AGENT NOTES:
   * --norm expects [0..1] fractions (u0,v0,u1,v1), NOT 0..1000.
   * --bbox accepts negative coordinates directly without extra flags.
+  * --labels-json exports exact pixel_bbox & norm_bbox for every visible label in the rendered crop.
   * When --split-frames is set, -o is treated as an output DIRECTORY and each detected
     drawing frame is rendered separately (ignoring stray draft terrain outside frames).")]
     Crop {
@@ -227,6 +235,9 @@ AI AGENT NOTES:
         /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
         #[arg(long)]
         shx_dir: Option<String>,
+        /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+        #[arg(long)]
+        labels_json: Option<String>,
         /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
@@ -498,9 +509,110 @@ EXAMPLES:
   maiyulao-cad schema
   maiyulao-cad schema crop")]
     Schema {
-        /// Optional subcommand name (e.g. inspect, search, crop, pdf, tile)
+        /// Optional subcommand name (e.g. inspect, search, crop, pdf, svg, health, annotate, mcp)
         command: Option<String>,
         /// Compatibility flag (schema always outputs JSON)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (9 consolidated tools, zero Python)
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad mcp
+AI AGENT NOTES:
+  Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout (protocolVersion 2024-11-05)
+  with 9 consolidated tools: cad_inspect, cad_search, cad_crop, cad_frames, cad_batch,
+  cad_audit, cad_diff, cad_tile, and cad_health. Zero Python or ODA required.")]
+    Mcp,
+    /// Export pure-Rust layer-grouped vector SVG (supports --bbox/--norm, themes & .ctb)
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad svg drawing.dwg -o drawing.svg --json
+  maiyulao-cad svg drawing.dwg -o detail.svg --bbox -1660,-560,-460,-100 --theme dark --json
+  maiyulao-cad svg drawing.dwg -o center.svg --norm 0.25,0.25,0.75,0.75 --max-px 1600 --json
+AI AGENT NOTES:
+  Produces clean <g data-layer=\"...\"> grouped vector SVG with XML-escaped text and
+  PaperSpace VIEWPORT clipping, matching `crop` viewport projection math 1:1.")]
+    Svg {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Output SVG file path
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
+        #[arg(long, allow_hyphen_values = true)]
+        norm: Option<String>,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Color theme: color | dark | bw
+        #[arg(long, default_value = "color")]
+        theme: String,
+        /// Max output viewport edge in SVG pixels (8..4096)
+        #[arg(long, default_value_t = 1600)]
+        max_px: u32,
+        /// Optional AutoCAD .ctb plot-style file
+        #[arg(long)]
+        ctb: Option<String>,
+        /// Output machine-readable JSON metadata
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute 0-100 CAD drawing engineering hygiene score & A-F grade with diagnostics
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad health drawing.dwg --json
+  maiyulao-cad health drawing.dwg --layout Model --json
+AI AGENT NOTES:
+  Evaluates empty layouts, overridden dimensions, missing XREFs/images, 3D/proprietary
+  ODA fallback risk, missing title block/design notes, and heavy layer-0 placement.")]
+    Health {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Output machine-readable JSON health report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Non-destructively draw AI review revision clouds & callouts on a dedicated DXF layer
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
+  maiyulao-cad annotate drawing.dwg -o reviewed.dxf --notes-json notes.json --include-audit --json
+AI AGENT NOTES:
+  * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf path).
+  * --note is repeatable; parses the first 2 commas (`x,y,message`) so messages can contain commas.
+  * --include-audit automatically adds overridden dimension anomalies from `audit`.")]
+    Annotate {
+        /// Path to source .dwg or .dxf file
+        file: String,
+        /// Output .dxf file path (must differ from input file)
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        /// Repeatable review callout: "x,y,message" (negative coords and commas in message supported)
+        #[arg(long = "note", allow_hyphen_values = true)]
+        note: Vec<String>,
+        /// Optional JSON file containing ReviewAnnotation items ([{x,y,message,radius?,severity?}])
+        #[arg(long = "notes-json")]
+        notes_json: Option<String>,
+        /// Automatically include overridden dimension anomalies from `audit`
+        #[arg(long)]
+        include_audit: bool,
+        /// Target DXF layer for AI review clouds, leaders, and callouts
+        #[arg(long, default_value = "AI_REVIEW_NOTES")]
+        layer: String,
+        /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
     },
@@ -519,6 +631,90 @@ fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
         return Err("BBox coordinates must be finite".to_string());
     }
     Ok((x0, y0, x1, y1))
+}
+
+fn resolve_bbox_or_norm(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<&str>,
+    norm: Option<&str>,
+) -> Result<Option<(f64, f64, f64, f64)>, String> {
+    if let Some(b) = bbox {
+        Ok(Some(parse_bbox4(b)?))
+    } else if let Some(n) = norm {
+        let (u0, v0, u1, v1) = parse_bbox4(n)?;
+        let ins = inspect_impl(file, layout, auto_rotate)?;
+        let bb = ins
+            .bbox
+            .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
+        Ok(Some((
+            bb.xmin + bb.width * u0.min(u1),
+            bb.ymin + bb.height * v0.min(v1),
+            bb.xmin + bb.width * u0.max(u1),
+            bb.ymin + bb.height * v0.max(v1),
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_review_note_arg(raw: &str) -> Result<ReviewAnnotation, String> {
+    let mut parts = raw.splitn(3, ',');
+    let x_s = parts
+        .next()
+        .ok_or_else(|| format!("Invalid --note '{raw}': expected 'x,y,message'"))?
+        .trim();
+    let y_s = parts
+        .next()
+        .ok_or_else(|| format!("Invalid --note '{raw}': expected 'x,y,message'"))?
+        .trim();
+    let msg_s = parts
+        .next()
+        .ok_or_else(|| format!("Invalid --note '{raw}': expected 'x,y,message'"))?
+        .trim();
+    if msg_s.is_empty() {
+        return Err(format!("Invalid --note '{raw}': message must not be empty"));
+    }
+    let x: f64 = x_s
+        .parse()
+        .map_err(|_| format!("Invalid --note '{raw}': invalid x coordinate '{x_s}'"))?;
+    let y: f64 = y_s
+        .parse()
+        .map_err(|_| format!("Invalid --note '{raw}': invalid y coordinate '{y_s}'"))?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("Invalid --note '{raw}': coordinates must be finite"));
+    }
+    Ok(ReviewAnnotation {
+        x,
+        y,
+        message: msg_s.to_string(),
+        radius: None,
+        severity: None,
+    })
+}
+
+fn parse_notes_json_file(path: &str) -> Result<Vec<ReviewAnnotation>, String> {
+    if !Path::new(path).exists() {
+        return Err(format!("FileNotFound: notes JSON file does not exist: {path}"));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("Failed reading notes JSON '{path}': {e}"))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid notes JSON '{path}': {e}"))?;
+    let arr_val = if val.is_array() {
+        val
+    } else if let Some(n) = val.get("notes").filter(|v| v.is_array()) {
+        n.clone()
+    } else if let Some(a) = val.get("annotations").filter(|v| v.is_array()) {
+        a.clone()
+    } else {
+        return Err(format!(
+            "Invalid notes JSON '{path}': expected JSON array or object with 'notes' array"
+        ));
+    };
+    serde_json::from_value::<Vec<ReviewAnnotation>>(arr_val)
+        .map_err(|e| format!("Invalid notes JSON schema '{path}': {e}"))
 }
 
 fn csv_escape(s: &str) -> String {
@@ -941,6 +1137,7 @@ fn run() -> Result<(), String> {
             font,
             split_frames,
             shx_dir,
+            labels_json,
             json,
         } => {
             if let Some(ref sd) = shx_dir {
@@ -978,23 +1175,13 @@ fn run() -> Result<(), String> {
                     }
                 }
             } else {
-                let resolved_bbox = if let Some(ref b) = bbox {
-                    Some(parse_bbox4(b)?)
-                } else if let Some(ref n) = norm {
-                    let (u0, v0, u1, v1) = parse_bbox4(n)?;
-                    let ins = inspect_impl(&file, &layout, !no_rotate)?;
-                    let bb = ins
-                        .bbox
-                        .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
-                    Some((
-                        bb.xmin + bb.width * u0.min(u1),
-                        bb.ymin + bb.height * v0.min(v1),
-                        bb.xmin + bb.width * u0.max(u1),
-                        bb.ymin + bb.height * v0.max(v1),
-                    ))
-                } else {
-                    None
-                };
+                let resolved_bbox = resolve_bbox_or_norm(
+                    &file,
+                    &layout,
+                    !no_rotate,
+                    bbox.as_deref(),
+                    norm.as_deref(),
+                )?;
                 let res = render_file_ex(
                     &file,
                     &out,
@@ -1008,8 +1195,37 @@ fn run() -> Result<(), String> {
                     ctb.as_deref(),
                     grid,
                 )?;
+                let labels_out = if let Some(ref lp) = labels_json {
+                    Some(export_labels_json_rs(
+                        &file,
+                        lp,
+                        &layout,
+                        !no_rotate,
+                        resolved_bbox,
+                        res.width,
+                        res.height,
+                        res.bbox,
+                    )?)
+                } else {
+                    None
+                };
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing crop result: {e}"))?;
+                    if let Some(ref lo) = labels_out {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "labels_json".into(),
+                                json!({
+                                    "out_json_path": lo.out_json_path,
+                                    "label_count": lo.label_count,
+                                    "image_width": lo.image_width,
+                                    "image_height": lo.image_height,
+                                }),
+                            );
+                        }
+                    }
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
                 } else {
                     println!(
                         "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
@@ -1021,6 +1237,12 @@ fn run() -> Result<(), String> {
                         res.text_drawn,
                         res.layout
                     );
+                    if let Some(ref lo) = labels_out {
+                        println!(
+                            "Labels JSON  : {} ({} labels)",
+                            lo.out_json_path, lo.label_count
+                        );
+                    }
                 }
             }
         }
@@ -1430,6 +1652,116 @@ fn run() -> Result<(), String> {
             };
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
         }
+        Commands::Mcp => {
+            run_mcp_stdio_server()?;
+        }
+        Commands::Svg {
+            file,
+            out,
+            bbox,
+            norm,
+            layout,
+            no_rotate,
+            theme,
+            max_px,
+            ctb,
+            json,
+        } => {
+            let resolved_bbox = resolve_bbox_or_norm(
+                &file,
+                &layout,
+                !no_rotate,
+                bbox.as_deref(),
+                norm.as_deref(),
+            )?;
+            let res = export_svg_rs(
+                &file,
+                &out,
+                &layout,
+                !no_rotate,
+                &theme,
+                resolved_bbox,
+                max_px,
+                ctb.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Exported SVG {} ({}x{}, {:.1} KB, elements={}, text={}, layout={})",
+                    res.out_path,
+                    res.width,
+                    res.height,
+                    res.size_kb,
+                    res.elements_written,
+                    res.text_elements,
+                    res.layout
+                );
+            }
+        }
+        Commands::Health {
+            file,
+            layout,
+            no_rotate,
+            json,
+        } => {
+            let res = compute_health_rs(&file, &layout, !no_rotate)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Health [{}]: {}/100 (Grade {}) | visible={}, texts={}, tables={}, oda_fallback={}",
+                    res.layout,
+                    res.score,
+                    res.grade,
+                    res.visible_entities,
+                    res.text_count,
+                    res.table_count,
+                    res.needs_oda_fallback
+                );
+                for f in &res.findings {
+                    println!(
+                        "  [{} | {} | -{}] {} -> {}",
+                        f.severity, f.code, f.deduction, f.message, f.recommendation
+                    );
+                }
+            }
+        }
+        Commands::Annotate {
+            file,
+            out,
+            note,
+            notes_json,
+            include_audit,
+            layer,
+            json,
+        } => {
+            let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
+            if let Some(ref np) = notes_json {
+                all_notes.extend(parse_notes_json_file(np)?);
+            }
+            for raw_note in &note {
+                all_notes.push(parse_review_note_arg(raw_note)?);
+            }
+            let res = annotate_review_dxf_rs(
+                &file,
+                &out,
+                &all_notes,
+                include_audit,
+                Some(&layer),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
+                    res.out_dxf_path,
+                    res.layer,
+                    res.annotations_added,
+                    res.audit_anomalies_added
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1475,9 +1807,46 @@ mod tests {
     fn test_schema_builders_cover_commands() {
         let top = schema::build_top_schema();
         let cmds = top["commands"].as_array().unwrap();
-        assert!(cmds.len() >= 13);
+        assert_eq!(cmds.len(), 17);
+        for name in [
+            "doctor",
+            "inspect",
+            "search",
+            "crop",
+            "pdf",
+            "frames",
+            "stats",
+            "audit",
+            "diff",
+            "tile",
+            "batch",
+            "catalog-search",
+            "schema",
+            "mcp",
+            "svg",
+            "health",
+            "annotate",
+        ] {
+            let s = schema::build_command_schema(name).unwrap();
+            assert_eq!(s["command"], name);
+        }
         let crop = schema::build_command_schema("crop").unwrap();
-        assert_eq!(crop["command"], "crop");
+        assert!(crop["flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == "--labels-json"));
         assert!(schema::build_command_schema("unknown_cmd").is_err());
+    }
+
+    #[test]
+    fn test_parse_review_note_arg_preserves_commas_and_negatives() {
+        let n = parse_review_note_arg("-125.5, 420.25, Check beam depth, verify stirrups").unwrap();
+        assert!((n.x + 125.5).abs() < 1e-9);
+        assert!((n.y - 420.25).abs() < 1e-9);
+        assert_eq!(n.message, "Check beam depth, verify stirrups");
+        assert!(parse_review_note_arg("100,200").is_err());
+        assert!(parse_review_note_arg("100,200,   ").is_err());
+        assert!(parse_review_note_arg("nan,200,msg").is_err());
     }
 }

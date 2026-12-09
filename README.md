@@ -154,6 +154,30 @@ maiyulao-cad catalog-search ./catalog "C30" --json
 maiyulao-cad schema
 maiyulao-cad schema crop
 # See skills/maiyulao-cad/SKILL.md for the Agent-first CAD blueprint reading SOP.
+
+# 14. v7.1.0: Native stdio MCP, Claude Plugin, SVG, Grounded Labels, Health & DXF Review Annotator
+maiyulao-cad mcp                                                        # Pure-Rust JSON-RPC 2.0 stdio MCP (9 tools)
+maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # Grounded pixel/norm label boxes
+maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # Layer-grouped vector SVG
+maiyulao-cad health drawing.dwg --json                                  # 0-100 engineering hygiene score & grade
+maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,Check clearance" --include-audit --json
+```
+
+### Claude Code Plugin (`.claude-plugin`) & Native Pure-Rust MCP
+
+Install directly as a Claude Code plugin (bundles `skills/maiyulao-cad` + native `maiyulao-cad mcp`):
+```bash
+claude plugin marketplace add daugf2527/maiyulao-cad
+claude plugin install maiyulao-cad@maiyulao-cad
+```
+
+Or register the zero-Python native `stdio` MCP server in any MCP client:
+```json
+{
+  "mcpServers": {
+    "maiyulao-cad": { "command": "maiyulao-cad", "args": ["mcp"] }
+  }
+}
 ```
 
 ### Python SDK & AI Agent / MCP
