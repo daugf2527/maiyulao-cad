@@ -2492,6 +2492,16 @@ fn encode_tile_bytes(pixmap: &Pixmap, format: &str) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize, Clone, Debug)]
+pub struct TileLabelEntry {
+    pub z: u32,
+    pub x: u32,
+    pub y: u32,
+    pub path: String,
+    pub label_count: usize,
+    pub labels: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct TilePyramidOutcome {
     pub ok: bool,
     pub out_dir: String,
@@ -2514,6 +2524,7 @@ pub struct TilePyramidOutcome {
     pub epsg: Option<u32>,
     pub geodata: Option<GeoDataInfo>,
     pub indexed_entities: usize,
+    pub indexed_labels: usize,
     pub elapsed_ms: u64,
 }
 
@@ -2727,6 +2738,100 @@ const TILE_META = {meta_json};
 "#,
         min_z = outcome.min_zoom
     )
+}
+
+fn collect_text_label_points(
+    raw_items: &[(TileSource<'_>, Mat2D, (u8, u8, u8), &str, (f64, f64, f64, f64), bool)],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Vec<(f64, f64, String)> {
+    let mut out = Vec::new();
+    for (src, mat, _, _, _, _) in raw_items {
+        match src {
+            TileSource::Entity(EntityType::Text(t)) => {
+                let clean: String = decode_cad_text_rs(&t.value)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if clean.is_empty() {
+                    continue;
+                }
+                let anchor = match t.horizontal_alignment {
+                    TextHorizontalAlignment::Center
+                    | TextHorizontalAlignment::Middle
+                    | TextHorizontalAlignment::Right => {
+                        t.alignment_point.unwrap_or(t.insertion_point)
+                    }
+                    _ => {
+                        if matches!(
+                            t.vertical_alignment,
+                            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+                        ) {
+                            t.alignment_point.unwrap_or(t.insertion_point)
+                        } else {
+                            t.insertion_point
+                        }
+                    }
+                };
+                let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+                let (wx, wy) = mat.apply(ox, oy);
+                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                if rx.is_finite() && ry.is_finite() {
+                    out.push((rx, ry, clean));
+                }
+            }
+            TileSource::Entity(EntityType::MText(m)) => {
+                let clean: String = strip_mtext_formatting(&m.value)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if clean.is_empty() {
+                    continue;
+                }
+                let (ox, oy) = ocs_xy(m.normal.z, m.insertion_point.x, m.insertion_point.y);
+                let (wx, wy) = mat.apply(ox, oy);
+                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                if rx.is_finite() && ry.is_finite() {
+                    out.push((rx, ry, clean));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn build_tiles_index(
+    label_points: &[(f64, f64, String)],
+    label_rtree: &RTree<GeomWithData<[f64; 2], usize>>,
+    generated_tiles: &[(u32, u32, u32, (f64, f64, f64, f64))],
+    fmt: &str,
+) -> Vec<TileLabelEntry> {
+    let mut index: Vec<TileLabelEntry> = Vec::with_capacity(generated_tiles.len());
+    for &(z, x, y, bounds) in generated_tiles {
+        let env = AABB::from_corners([bounds.0, bounds.1], [bounds.2, bounds.3]);
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut unique_labels: Vec<String> = Vec::new();
+        for node in label_rtree.locate_in_envelope_intersecting(env) {
+            let txt = label_points[node.data].2.as_str();
+            if seen.insert(txt) {
+                unique_labels.push(txt.to_string());
+            }
+        }
+        let label_count = unique_labels.len();
+        unique_labels.truncate(12);
+        index.push(TileLabelEntry {
+            z,
+            x,
+            y,
+            path: format!("{z}/{x}/{y}.{fmt}"),
+            label_count,
+            labels: unique_labels,
+        });
+    }
+    index.sort_by_key(|e| (e.z, e.x, e.y));
+    index
 }
 
 /// Generate a multi-zoom Slippy XYZ (`geo_xyz`) or Local Deep-Zoom (`local_deepzoom`) tile pyramid
@@ -2945,6 +3050,27 @@ pub fn generate_tiles_rs(
         raw_cad_bbox
     };
 
+    // Collect visible TEXT/MTEXT labels in rotated CAD coords once and build spatial RTree
+    let label_points = collect_text_label_points(&raw_items, do_rot, cos_a, sin_a);
+    let label_rtree_nodes: Vec<GeomWithData<[f64; 2], usize>> = label_points
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (rx, ry, _))| {
+            let pt = if let Some(ref m) = mapper {
+                let (mx, my) = m.cad_to_mercator(*rx, *ry);
+                [mx, my]
+            } else {
+                [*rx, *ry]
+            };
+            if pt[0].is_finite() && pt[1].is_finite() {
+                Some(GeomWithData::new(pt, i))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let label_rtree = RTree::bulk_load(label_rtree_nodes);
+
     // Build R*-Tree in target tile query space (Mercator for geo_xyz, square CAD world for local_deepzoom)
     let mut tile_items: Vec<TileItem<'_>> = Vec::with_capacity(raw_items.len());
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::with_capacity(raw_items.len());
@@ -3064,7 +3190,7 @@ pub fn generate_tiles_rs(
     let font = load_tile_font(font_path);
     let transparent_bg = is_geo && fmt == "png";
 
-    let results: Vec<Result<bool, String>> = jobs
+    let results: Vec<Result<Option<(u32, u32, u32, (f64, f64, f64, f64))>, String>> = jobs
         .par_iter()
         .map(|job| {
             let mut pixmap = Pixmap::new(tile_size, tile_size)
@@ -3194,7 +3320,7 @@ pub fn generate_tiles_rs(
             if ctx.drawn == 0
                 || (transparent_bg && !ctx.pixmap.data().chunks_exact(4).any(|px| px[3] > 0))
             {
-                return Ok(false);
+                return Ok(None);
             }
             let bytes = encode_tile_bytes(&ctx.pixmap, fmt)?;
             let tile_path = out_root
@@ -3202,19 +3328,21 @@ pub fn generate_tiles_rs(
                 .join(job.tx.to_string())
                 .join(format!("{}.{fmt}", job.ty));
             fs::write(&tile_path, &bytes).map_err(|e| format!("write tile {} failed: {e}", tile_path.display()))?;
-            Ok(true)
+            Ok(Some((job.z, job.tx, job.ty, job.bounds)))
         })
         .collect();
 
-    let mut tile_count = 0usize;
+    let mut generated_tiles = Vec::new();
     let mut skipped_after_render = 0usize;
     for r in results {
-        if r? {
-            tile_count += 1;
+        if let Some(tile_meta) = r? {
+            generated_tiles.push(tile_meta);
         } else {
             skipped_after_render += 1;
         }
     }
+    let tile_count = generated_tiles.len();
+    let tiles_index = build_tiles_index(&label_points, &label_rtree, &generated_tiles, fmt);
 
     let tilemap_path = out_root.join("tilemap.json");
     let index_html_path = out_root.join("index.html");
@@ -3242,10 +3370,20 @@ pub fn generate_tiles_rs(
         epsg: mapper.as_ref().and_then(|m| m.epsg),
         geodata,
         indexed_entities: tile_items.len(),
+        indexed_labels: label_points.len(),
         elapsed_ms,
     };
 
-    let json_text = serde_json::to_string_pretty(&outcome)
+    let mut tilemap_val = serde_json::to_value(&outcome)
+        .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
+    if let Some(obj) = tilemap_val.as_object_mut() {
+        obj.insert(
+            "tiles_index".to_string(),
+            serde_json::to_value(&tiles_index)
+                .map_err(|e| format!("serialize tiles_index failed: {e}"))?,
+        );
+    }
+    let json_text = serde_json::to_string_pretty(&tilemap_val)
         .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
     fs::write(&tilemap_path, json_text).map_err(|e| format!("write tilemap.json failed: {e}"))?;
     fs::write(&index_html_path, build_leaflet_html(&outcome))
@@ -3424,5 +3562,35 @@ mod tests {
         assert!(!empty_pm.data().chunks_exact(4).any(|px| px[3] > 0));
         empty_pm.fill(SkColor::from_rgba8(255, 0, 0, 128));
         assert!(empty_pm.data().chunks_exact(4).any(|px| px[3] > 0));
+    }
+
+    #[test]
+    fn test_build_tiles_index_dedup_and_cap() {
+        let mut pts = Vec::new();
+        for i in 0..15 {
+            pts.push((10.0, 90.0, format!("L_{i:02}")));
+        }
+        // Duplicate label in same quadrant
+        pts.push((12.0, 88.0, "L_00".to_string()));
+        pts.push((85.0, 15.0, "SOUTH_EAST".to_string()));
+
+        let nodes: Vec<GeomWithData<[f64; 2], usize>> = pts
+            .iter()
+            .enumerate()
+            .map(|(i, (x, y, _))| GeomWithData::new([*x, *y], i))
+            .collect();
+        let tree = RTree::bulk_load(nodes);
+        let tiles = vec![
+            (1u32, 0u32, 0u32, (0.0, 50.0, 50.0, 100.0)),
+            (1u32, 1u32, 1u32, (50.0, 0.0, 100.0, 50.0)),
+        ];
+        let idx = build_tiles_index(&pts, &tree, &tiles, "png");
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx[0].path, "1/0/0.png");
+        assert_eq!(idx[0].label_count, 15);
+        assert_eq!(idx[0].labels.len(), 12);
+        assert_eq!(idx[1].path, "1/1/1.png");
+        assert_eq!(idx[1].label_count, 1);
+        assert_eq!(idx[1].labels, vec!["SOUTH_EAST".to_string()]);
     }
 }

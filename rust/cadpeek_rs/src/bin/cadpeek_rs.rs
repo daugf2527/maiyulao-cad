@@ -9,17 +9,21 @@
 //! - Dimension/leader/topology area audit (`audit` via `rstar` + `i_overlay`)
 //! - 3-tier revision diff with redline vector PDF & JPEG (`diff`)
 
+use _rust_core::cli_schema as schema;
+
 use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, search_catalog_rs, split_frames_export_rs,
 };
 use _rust_core::pdf_export::export_pdf_impl;
-use _rust_core::render::{load_font_bytes, render_file_ex};
+use _rust_core::render::{load_font_bytes, render_file_ex, RenderOutcome};
 use _rust_core::tiles::generate_tiles_rs;
 use _rust_core::topology::{audit_impl, diff_impl, frames_impl};
-use _rust_core::{inspect_impl, stats_impl, CORE_VERSION};
+use _rust_core::{inspect_impl, stats_impl, InspectOutput, CORE_VERSION};
 use clap::{Parser, Subcommand};
 use regex::RegexBuilder;
 use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -127,6 +131,18 @@ AI AGENT NOTES:
         /// Target max JPEG file size in KB for --preview
         #[arg(long, default_value_t = 98)]
         max_kb: usize,
+        /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,bbox)
+        #[arg(long)]
+        fields: Option<String>,
+        /// Include full unfiltered entity_rows, texts, text_rows, and dims in --json output
+        #[arg(long)]
+        full: bool,
+        /// Include entity_rows in compact summary --json output (omitted by default)
+        #[arg(long)]
+        include_entities: bool,
+        /// Max items for texts, text_rows, and dims in default summary --json mode
+        #[arg(long, default_value_t = 150)]
+        max_texts: usize,
         /// Output machine-readable JSON (recommended for AI Agents)
         #[arg(long)]
         json: bool,
@@ -476,6 +492,18 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
+    /// Machine-readable command & parameter schema introspection for AI Agents
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad schema
+  maiyulao-cad schema crop")]
+    Schema {
+        /// Optional subcommand name (e.g. inspect, search, crop, pdf, tile)
+        command: Option<String>,
+        /// Compatibility flag (schema always outputs JSON)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
@@ -518,6 +546,164 @@ struct SearchOutput {
     active_layout: String,
     hit_count: usize,
     hits: Vec<SearchHit>,
+}
+
+fn truncate_json_array(val: Option<&mut Value>, cap: usize) -> (usize, bool) {
+    let Some(Value::Array(arr)) = val else {
+        return (0, false);
+    };
+    let total = arr.len();
+    if total > cap {
+        arr.truncate(cap);
+        (total, true)
+    } else {
+        (total, false)
+    }
+}
+
+fn cap_text_rows_byte_budget(val: Option<&mut Value>, max_bytes: usize) -> bool {
+    let Some(Value::Array(arr)) = val else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let current_bytes = serde_json::to_string_pretty(arr).map(|s| s.len()).unwrap_or(0);
+    if current_bytes <= max_bytes {
+        return false;
+    }
+    let mut kept = 0usize;
+    let mut acc_bytes = 4usize;
+    for item in arr.iter() {
+        let item_len = serde_json::to_string_pretty(item).map(|s| s.len() + 4).unwrap_or(64);
+        if kept > 0 && acc_bytes + item_len > max_bytes {
+            break;
+        }
+        acc_bytes += item_len;
+        kept += 1;
+    }
+    arr.truncate(kept.max(1));
+    true
+}
+
+fn format_inspect_json(
+    res: &InspectOutput,
+    preview_out: Option<&RenderOutcome>,
+    fields: Option<&str>,
+    full: bool,
+    include_entities: bool,
+    max_texts: usize,
+) -> Value {
+    if full && fields.is_none() {
+        return json!({
+            "inspect": res,
+            "preview": preview_out,
+        });
+    }
+
+    let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        if !full {
+            let entity_rows_total = res.entity_rows.len();
+            let entity_rows_omitted = !include_entities;
+            if entity_rows_omitted {
+                obj.remove("entity_rows");
+            }
+            let (texts_total, texts_truncated) =
+                truncate_json_array(obj.get_mut("texts"), max_texts);
+            let (_dims_total, _dims_truncated) =
+                truncate_json_array(obj.get_mut("dims"), max_texts);
+            let (text_rows_total, mut text_rows_truncated) =
+                truncate_json_array(obj.get_mut("text_rows"), max_texts);
+            if max_texts <= 150 && cap_text_rows_byte_budget(obj.get_mut("text_rows"), 24_000) {
+                text_rows_truncated = true;
+            }
+
+            obj.insert("summary_mode".into(), Value::Bool(true));
+            obj.insert("texts_total".into(), json!(texts_total));
+            obj.insert("texts_truncated".into(), json!(texts_truncated));
+            obj.insert("text_rows_total".into(), json!(text_rows_total));
+            obj.insert("text_rows_truncated".into(), json!(text_rows_truncated));
+            obj.insert("entity_rows_total".into(), json!(entity_rows_total));
+            obj.insert("entity_rows_omitted".into(), json!(entity_rows_omitted));
+            obj.insert(
+                "hint".into(),
+                json!("Use --full, --include-entities, --max-texts N, --fields ..., or `search` for targeted lookups."),
+            );
+        }
+
+        if let Some(csv) = fields {
+            let wanted: HashSet<&str> = csv
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            obj.retain(|k, _| wanted.contains(k.as_str()));
+        }
+    }
+
+    json!({
+        "inspect": val,
+        "preview": preview_out,
+    })
+}
+
+fn classify_error(msg: &str) -> (&'static str, &'static str) {
+    let low = msg.to_ascii_lowercase();
+    if msg.contains("FileNotFound")
+        || low.contains("does not exist")
+        || low.contains("no such file")
+        || low.contains("not found:")
+    {
+        (
+            "FILE_NOT_FOUND",
+            "Verify the input file or directory path exists and is readable.",
+        )
+    } else if msg.contains("InvalidBBox")
+        || msg.contains("Expected 4 comma-separated numbers")
+        || msg.contains("Invalid float:")
+        || msg.contains("BBox coordinates must be finite")
+    {
+        (
+            "INVALID_BBOX",
+            "Pass --bbox xmin,ymin,xmax,ymax or --norm u0,v0,u1,v1 in [0..1]",
+        )
+    } else if msg.contains("EmptyFile")
+        || low.contains("empty drawing")
+        || low.contains("no drawable bounding box")
+        || low.contains("no layouts found")
+        || low.contains("no non-empty layouts")
+    {
+        (
+            "EMPTY_DRAWING",
+            "The file is empty or contains no drawable entities/layouts; check --layout or file size.",
+        )
+    } else if msg.contains("Unsupported extension")
+        || msg.contains("UnsupportedTileFormat")
+        || msg.contains("UnsupportedEPSG")
+        || msg.contains("Unsupported SHX")
+        || low.contains("unsupported")
+    {
+        (
+            "UNSUPPORTED_FORMAT",
+            "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
+        )
+    } else if msg.contains("DwgReadError")
+        || msg.contains("DxfReadError")
+        || msg.contains("acadrust panicked")
+        || msg.contains("Invalid regex")
+        || low.contains("parse")
+    {
+        (
+            "PARSE_ERROR",
+            "Check file integrity, DWG/DXF header, or regex syntax; run `maiyulao-cad doctor --json` if needed.",
+        )
+    } else {
+        (
+            "RUNTIME_ERROR",
+            "Inspect the error message or run `maiyulao-cad schema` / `maiyulao-cad doctor --json` for valid options.",
+        )
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -563,6 +749,10 @@ fn run() -> Result<(), String> {
             grid,
             max_px,
             max_kb,
+            fields,
+            full,
+            include_entities,
+            max_texts,
             json,
         } => {
             let res = inspect_impl(&file, &layout, !no_rotate)?;
@@ -584,11 +774,19 @@ fn run() -> Result<(), String> {
                 None
             };
             if json {
-                let val = serde_json::json!({
-                    "inspect": res,
-                    "preview": preview_out
-                });
-                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                let val = format_inspect_json(
+                    &res,
+                    preview_out.as_ref(),
+                    fields.as_deref(),
+                    full,
+                    include_entities,
+                    max_texts,
+                );
+                if full || fields.is_some() {
+                    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                } else {
+                    println!("{}", serde_json::to_string(&val).unwrap());
+                }
             } else {
                 println!("File         : {}", file);
                 println!(
@@ -1225,16 +1423,61 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        Commands::Schema { command, json: _ } => {
+            let val = match command {
+                Some(ref cmd) => schema::build_command_schema(cmd)?,
+                None => schema::build_top_schema(),
+            };
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        }
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
+    let want_json = std::env::args().any(|a| a == "--json");
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
-            ExitCode::FAILURE
+            if want_json {
+                let (error_code, hint) = classify_error(&e);
+                let envelope = json!({
+                    "ok": false,
+                    "error_code": error_code,
+                    "message": e,
+                    "hint": hint,
+                });
+                println!("{}", serde_json::to_string_pretty(&envelope).unwrap());
+                eprintln!("error [{error_code}]: {e}");
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_error_codes() {
+        assert_eq!(classify_error("FileNotFound: /tmp/a.dwg").0, "FILE_NOT_FOUND");
+        assert_eq!(classify_error("Expected 4 comma-separated numbers, got: '1,2'").0, "INVALID_BBOX");
+        assert_eq!(classify_error("EmptyFile: /tmp/empty.dwg").0, "EMPTY_DRAWING");
+        assert_eq!(classify_error("Unsupported extension: .txt").0, "UNSUPPORTED_FORMAT");
+        assert_eq!(classify_error("Invalid regex: unclosed group").0, "PARSE_ERROR");
+        assert_eq!(classify_error("something unexpected").0, "RUNTIME_ERROR");
+    }
+
+    #[test]
+    fn test_schema_builders_cover_commands() {
+        let top = schema::build_top_schema();
+        let cmds = top["commands"].as_array().unwrap();
+        assert!(cmds.len() >= 13);
+        let crop = schema::build_command_schema("crop").unwrap();
+        assert_eq!(crop["command"], "crop");
+        assert!(schema::build_command_schema("unknown_cmd").is_err());
     }
 }

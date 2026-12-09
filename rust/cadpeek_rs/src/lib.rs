@@ -5,6 +5,8 @@
 
 pub mod advanced_tables;
 pub mod batch_frames;
+#[cfg(feature = "cli")]
+pub mod cli_schema;
 pub mod ctb;
 pub mod fidelity_ext;
 pub(crate) mod hatch_table;

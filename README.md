@@ -149,6 +149,11 @@ maiyulao-cad pdf drawing.dwg --split-frames -o ./split_pdfs
 # 12. v7.0.0: Parallel batch catalog & instant cross-drawing search
 maiyulao-cad batch ./drawings -o ./catalog --recursive
 maiyulao-cad catalog-search ./catalog "C30" --json
+
+# 13. v7.0.2: Agent-native machine schema introspection & standard Agent Skill
+maiyulao-cad schema
+maiyulao-cad schema crop
+# See skills/maiyulao-cad/SKILL.md for the Agent-first CAD blueprint reading SOP.
 ```
 
 ### Python SDK & AI Agent / MCP

@@ -149,6 +149,11 @@ maiyulao-cad pdf drawing.dwg --split-frames -o ./split_pdfs
 # 12. v7.0.0: 多核并行批量建库与跨图纸秒级检索
 maiyulao-cad batch ./drawings -o ./catalog --recursive
 maiyulao-cad catalog-search ./catalog "C30" --json
+
+# 13. v7.0.2: AI Agent 原生参数自省（schema）与标准 Skill 指南
+maiyulao-cad schema
+maiyulao-cad schema crop
+# Agent 读图标准作业规范见 skills/maiyulao-cad/SKILL.md
 ```
 
 ### Python SDK 与 AI Agent / MCP
