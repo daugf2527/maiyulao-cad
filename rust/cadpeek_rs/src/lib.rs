@@ -166,6 +166,12 @@ pub fn decode_cad_text_rs(raw: &str) -> String {
         .replace("%%D", "°")
         .replace("%%p", "±")
         .replace("%%P", "±")
+        .replace("%%176", "°")
+        .replace("%%177", "±")
+        .replace("%%178", "²")
+        .replace("%%179", "³")
+        .replace("%%216", "Ø")
+        .replace("%%248", "ø")
         .replace("%%%", "%")
         .replace("%%u", "")
         .replace("%%U", "")
@@ -227,6 +233,192 @@ pub fn decode_cad_text_rs(raw: &str) -> String {
     s
 }
 
+fn map_unicode_superscript(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for ch in s.chars() {
+        let mapped = match ch {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            '+' => '⁺',
+            '-' => '⁻',
+            '=' => '⁼',
+            '(' => '⁽',
+            ')' => '⁾',
+            'n' => 'ⁿ',
+            'i' => 'ⁱ',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+fn map_unicode_subscript(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for ch in s.chars() {
+        let mapped = match ch {
+            '0' => '₀',
+            '1' => '₁',
+            '2' => '₂',
+            '3' => '₃',
+            '4' => '₄',
+            '5' => '₅',
+            '6' => '₆',
+            '7' => '₇',
+            '8' => '₈',
+            '9' => '₉',
+            '+' => '₊',
+            '-' => '₋',
+            '=' => '₌',
+            '(' => '₍',
+            ')' => '₎',
+            _ => return None,
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
+/// Build lowercase TextStyle name -> (width_factor, fixed_height) lookup table.
+pub(crate) fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {
+    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    for st in doc.text_styles.iter() {
+        let wf = if st.width_factor.is_finite() && st.width_factor > 0.1 {
+            st.width_factor
+        } else {
+            1.0
+        };
+        let fh = if st.height.is_finite() && st.height > 0.0 {
+            st.height
+        } else {
+            0.0
+        };
+        map.insert(st.name.to_ascii_lowercase(), (wf, fh));
+    }
+    map
+}
+
+/// Resolve effective (width_factor, height) inheriting from TextStyle when entity uses default/zero.
+pub(crate) fn resolve_style_wf_h(
+    styles: &HashMap<String, (f64, f64)>,
+    style_name: &str,
+    ent_wf: Option<f64>,
+    ent_h: f64,
+    default_wf: f64,
+) -> (f64, f64) {
+    let (st_wf, st_h) = styles
+        .get(&style_name.to_ascii_lowercase())
+        .copied()
+        .unwrap_or((1.0, 0.0));
+    let h = if ent_h.is_finite() && ent_h.abs() > 1e-6 {
+        ent_h.abs()
+    } else if st_h > 1e-6 {
+        st_h
+    } else {
+        2.5
+    };
+    let wf = match ent_wf {
+        Some(w) if w.is_finite() && w > 0.1 => {
+            if (w - 1.0).abs() < 1e-3 && (st_wf - 1.0).abs() >= 1e-3 {
+                st_wf
+            } else if (w - 1.0).abs() < 1e-3 {
+                default_wf
+            } else {
+                w
+            }
+        }
+        _ => {
+            if (st_wf - 1.0).abs() >= 1e-3 {
+                st_wf
+            } else {
+                default_wf
+            }
+        }
+    };
+    (wf.clamp(0.30, 2.0), h)
+}
+
+/// Parse leading (pre-visible-text) MTEXT `\H` and `\W` overrides (supporting both absolute and `x` multipliers),
+/// ignoring mid-string scoped superscripts like `m\H0.7x;\S3^ ;`.
+pub(crate) fn parse_mtext_leading_hw(raw: &str, base_h: f64, base_wf: f64) -> (f64, f64) {
+    let mut h_eff = base_h;
+    let mut wf = base_wf;
+    let mut got_h = false;
+    let mut got_w = false;
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'{' || b == b'}' || b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            idx += 1;
+            continue;
+        }
+        if b == b'\\' && idx + 1 < bytes.len() {
+            let code = bytes[idx + 1];
+            match code {
+                b'L' | b'l' | b'O' | b'o' | b'K' | b'k' | b'P' => {
+                    idx += 2;
+                    continue;
+                }
+                b'H' | b'W' | b'f' | b'F' | b'C' | b'c' | b'T' | b'Q' | b'A' | b'p' | b'N' => {
+                    if let Some(semi_rel) = raw[idx + 2..].find(';') {
+                        let tok = raw[idx + 2..idx + 2 + semi_rel].trim();
+                        if code == b'H' && !got_h {
+                            if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
+                                if let Ok(mv) = mult_s.parse::<f64>() {
+                                    if mv > 0.35 && mv < 3.5 {
+                                        h_eff = base_h * mv;
+                                        got_h = true;
+                                    }
+                                }
+                            } else if let Ok(hv) = tok.parse::<f64>() {
+                                if hv > base_h * 0.35 && hv < base_h * 3.5 {
+                                    h_eff = hv;
+                                    got_h = true;
+                                }
+                            }
+                        } else if code == b'W' && !got_w {
+                            if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
+                                if let Ok(mv) = mult_s.parse::<f64>() {
+                                    if mv > 0.25 && mv < 2.5 {
+                                        wf = (base_wf * mv).clamp(0.30, 2.0);
+                                        got_w = true;
+                                    }
+                                }
+                            } else if let Ok(wv) = tok.parse::<f64>() {
+                                if wv > 0.25 && wv < 2.5 {
+                                    wf = wv.clamp(0.30, 2.0);
+                                    got_w = true;
+                                }
+                            }
+                        }
+                        idx += 2 + semi_rel + 1;
+                        continue;
+                    }
+                }
+                _ => break,
+            }
+        }
+        // Reached first visible character -> stop scanning for paragraph-level overrides!
+        break;
+    }
+    (h_eff, wf)
+}
+
 pub fn strip_mtext_formatting(raw: &str) -> String {
     let decoded = decode_cad_text_rs(raw);
     let chars: Vec<char> = decoded.chars().collect();
@@ -272,7 +464,7 @@ pub fn strip_mtext_formatting(raw: &str) -> String {
                     continue;
                 }
                 'S' => {
-                    // Stacked fraction \Snum/den; or superscript \S3^; or subscript \S^2;
+                    // Stacked fraction \Snum/den; or superscript \S3^ ; or subscript \S ^2; or tolerance \S+0.02^-0.02;
                     i += 2;
                     let start = i;
                     while i < chars.len() && chars[i] != ';' {
@@ -280,18 +472,28 @@ pub fn strip_mtext_formatting(raw: &str) -> String {
                     }
                     let frac: String = chars[start..i].iter().collect();
                     let cleaned = if let Some((num, den)) = frac.split_once('^') {
-                        if den.trim().is_empty() {
-                            num.trim().to_string()
-                        } else if num.trim().is_empty() {
-                            den.trim().to_string()
+                        let nt = num.trim();
+                        let dt = den.trim();
+                        if dt.is_empty() {
+                            map_unicode_superscript(nt).unwrap_or_else(|| nt.to_string())
+                        } else if nt.is_empty() {
+                            map_unicode_subscript(dt).unwrap_or_else(|| dt.to_string())
+                        } else if let (Some(pos), Some(neg)) = (nt.strip_prefix('+'), dt.strip_prefix('-')) {
+                            if !pos.is_empty() && pos == neg {
+                                format!("±{}", pos)
+                            } else {
+                                format!("{}/{}", nt, dt)
+                            }
                         } else {
-                            format!("{}/{}", num.trim(), den.trim())
+                            format!("{}/{}", nt, dt)
                         }
                     } else if let Some((num, den)) = frac.split_once('#') {
-                        if den.trim().is_empty() {
-                            num.trim().to_string()
+                        let nt = num.trim();
+                        let dt = den.trim();
+                        if dt.is_empty() {
+                            map_unicode_superscript(nt).unwrap_or_else(|| nt.to_string())
                         } else {
-                            format!("{}/{}", num.trim(), den.trim())
+                            format!("{}/{}", nt, dt)
                         }
                     } else {
                         frac.trim().to_string()
@@ -1767,8 +1969,12 @@ fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
     max_line_units.max(cur) * height.abs() * wf
 }
 
-fn text_entity_visual_center_ocs(t: &acadrust::entities::Text, txt: &str) -> (f64, f64) {
-    let h = t.height.abs();
+fn text_entity_visual_center_ocs(
+    t: &acadrust::entities::Text,
+    txt: &str,
+    text_styles: &HashMap<String, (f64, f64)>,
+) -> (f64, f64) {
+    let (eff_wf, h) = resolve_style_wf_h(text_styles, &t.style, Some(t.width_factor), t.height, 0.88);
     let v_align_default = match t.vertical_alignment {
         TextVerticalAlignment::Top => 1.0,
         TextVerticalAlignment::Middle => 0.5,
@@ -1779,19 +1985,19 @@ fn text_entity_visual_center_ocs(t: &acadrust::entities::Text, txt: &str) -> (f6
             0.5,
             v_align_default,
             t.alignment_point.unwrap_or(t.insertion_point),
-            estimate_cad_text_width(txt, h, t.width_factor),
+            estimate_cad_text_width(txt, h, eff_wf),
         ),
         TextHorizontalAlignment::Middle => (
             0.5,
             0.5,
             t.alignment_point.unwrap_or(t.insertion_point),
-            estimate_cad_text_width(txt, h, t.width_factor),
+            estimate_cad_text_width(txt, h, eff_wf),
         ),
         TextHorizontalAlignment::Right => (
             1.0,
             v_align_default,
             t.alignment_point.unwrap_or(t.insertion_point),
-            estimate_cad_text_width(txt, h, t.width_factor),
+            estimate_cad_text_width(txt, h, eff_wf),
         ),
         TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
             let p0 = t.insertion_point;
@@ -1800,7 +2006,7 @@ fn text_entity_visual_center_ocs(t: &acadrust::entities::Text, txt: &str) -> (f6
             let w = if span > 1e-3 {
                 span
             } else {
-                estimate_cad_text_width(txt, h, t.width_factor)
+                estimate_cad_text_width(txt, h, eff_wf)
             };
             (0.0, v_align_default, p0, w)
         }
@@ -1813,7 +2019,7 @@ fn text_entity_visual_center_ocs(t: &acadrust::entities::Text, txt: &str) -> (f6
             } else {
                 t.insertion_point
             };
-            (0.0, v_align_default, pt, estimate_cad_text_width(txt, h, t.width_factor))
+            (0.0, v_align_default, pt, estimate_cad_text_width(txt, h, eff_wf))
         }
     };
     let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
@@ -1824,8 +2030,13 @@ fn text_entity_visual_center_ocs(t: &acadrust::entities::Text, txt: &str) -> (f6
     (ox + dx * cr - dy * sr, oy + dx * sr + dy * cr)
 }
 
-fn mtext_entity_visual_center_wcs(m: &acadrust::entities::MText, txt: &str) -> (f64, f64) {
-    let h = m.height.abs();
+fn mtext_entity_visual_center_wcs(
+    m: &acadrust::entities::MText,
+    txt: &str,
+    text_styles: &HashMap<String, (f64, f64)>,
+) -> (f64, f64) {
+    let (base_wf, base_h) = resolve_style_wf_h(text_styles, &m.style, None, m.height, 0.78);
+    let (h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, base_wf);
     let (align_x, align_y) = match m.attachment_point {
         AttachmentPoint::TopLeft => (0.0, 1.0),
         AttachmentPoint::TopCenter => (0.5, 1.0),
@@ -1837,7 +2048,7 @@ fn mtext_entity_visual_center_wcs(m: &acadrust::entities::MText, txt: &str) -> (
         AttachmentPoint::BottomCenter => (0.5, 0.0),
         AttachmentPoint::BottomRight => (1.0, 0.0),
     };
-    let raw_w = estimate_cad_text_width(txt, h, 0.80);
+    let raw_w = estimate_cad_text_width(txt, h, eff_wf);
     let vis_w = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
         raw_w.min(m.rectangle_width)
     } else {
@@ -1972,6 +2183,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
     let path = Path::new(path_str);
     let (doc, probe) = load_cad_doc(path)?;
     let layer_states = build_layer_states(&doc);
+    let text_styles = build_text_style_map(&doc);
     let (raw_layout, _br_h, ents, layouts) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
         detect_ucs_deg(&doc, &raw_layout, &ents, &layer_states)
@@ -2005,6 +2217,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
         doc: &CadDocument,
         bname: &str,
         layer_states: &HashMap<String, LayerState>,
+        text_styles: &HashMap<String, (f64, f64)>,
         ix: f64,
         iy: f64,
         sx: f64,
@@ -2046,7 +2259,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         let wx = ix + lx * cr - ly_p * sr;
                         let wy = iy + lx * sr + ly_p * cr;
                         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                        let (cox, coy) = text_entity_visual_center_ocs(t, &txt);
+                        let (cox, coy) = text_entity_visual_center_ocs(t, &txt, text_styles);
                         let clx = cox * sx;
                         let cly = coy * sy;
                         let cwx = ix + clx * cr - cly * sr;
@@ -2073,7 +2286,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         let wx = ix + lx * cr - ly_p * sr;
                         let wy = iy + lx * sr + ly_p * cr;
                         let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                        let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt);
+                        let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, text_styles);
                         let clx = cox * sx;
                         let cly = coy * sy;
                         let cwx = ix + clx * cr - cly * sr;
@@ -2163,6 +2376,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                         doc,
                         &sub.block_name,
                         layer_states,
+                        text_styles,
                         wx,
                         wy,
                         sx * sub.x_scale(),
@@ -2205,7 +2419,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                 if !txt.is_empty() {
                     let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
                     let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
-                    let (cox, coy) = text_entity_visual_center_ocs(t, &txt);
+                    let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     texts.push(TextItem {
                         x: r2(rx),
@@ -2228,7 +2442,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     } else {
                         (m.insertion_point.x, m.insertion_point.y)
                     };
-                    let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt);
+                    let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     texts.push(TextItem {
                         x: r2(rx),
@@ -2543,6 +2757,9 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
             }
             EntityType::Insert(ins) => {
                 for att in &ins.attributes {
+                    if att.flags.invisible {
+                        continue;
+                    }
                     let txt = decode_cad_text_rs(&att.value).trim().to_string();
                     if !txt.is_empty() {
                         let (rx, ry) = if do_rot {
@@ -2559,7 +2776,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                             etype: "ATTRIB".to_string(),
                             layer: att.common.layer.clone(),
                             aci,
-                            height: 0.0,
+                            height: r2(att.height),
                         });
                     }
                 }
@@ -2568,6 +2785,7 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
                     &doc,
                     &ins.block_name,
                     &layer_states,
+                    &text_styles,
                     ix,
                     iy,
                     ins.x_scale(),

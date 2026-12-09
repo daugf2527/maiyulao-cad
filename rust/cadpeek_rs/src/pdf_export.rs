@@ -19,12 +19,13 @@ use crate::render::{
     viewport_model_to_paper_mat, Mat2D, PaletteLut, ThemeMode,
 };
 use crate::{
-    build_layer_states, cad_text_has_underline, collect_layouts, compute_block_bboxes,
-    compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg, entity_bbox_rotated,
-    entity_is_visible, expand_insert_boxes_for_smart_bbox, layout_entities, ocs_xy,
-    resolve_active_layout, resolve_insert_xclip_wcs, resolve_table_cell_text, rot_xy,
-    strip_mtext_formatting, LayerState,
+    build_layer_states, build_text_style_map, cad_text_has_underline, collect_layouts,
+    compute_block_bboxes, compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg,
+    entity_bbox_rotated, entity_is_visible, expand_insert_boxes_for_smart_bbox, layout_entities,
+    ocs_xy, parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
+    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState,
 };
+use acadrust::entities::attribute_definition::{HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign};
 use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
 use acadrust::entities::mtext::AttachmentPoint;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
@@ -225,6 +226,7 @@ fn append_bulge_arc_pdf(
 struct PdfCtx<'a, 'b> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
+    text_styles: HashMap<String, (f64, f64)>,
     lt_dashes: HashMap<String, Vec<f64>>,
     lt_by_handle: HashMap<Handle, String>,
     ltscale_global: f64,
@@ -1323,12 +1325,18 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     };
                     let (ox, oy) = ocs_xy(t.normal.z, pt.x, pt.y);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let wf = if t.width_factor > 0.1 { t.width_factor } else { 0.88 };
+                    let (wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &t.style,
+                        Some(t.width_factor),
+                        t.height,
+                        0.88,
+                    );
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
-                        t.height * mat_scale,
+                        eff_h * mat_scale,
                         t.rotation,
                         wf,
                         h_align,
@@ -1342,6 +1350,8 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
             EntityType::MText(m) => {
                 let underlined = cad_text_has_underline(&m.value);
                 let raw_dec = decode_cad_text_rs(&m.value);
+                let (base_wf, base_h) = resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
+                let (h_eff, wf) = parse_mtext_leading_hw(&raw_dec, base_h, base_wf);
                 let mtext_col = if let Some(aci) = extract_mtext_inline_aci(&raw_dec) {
                     let oc = match aci {
                         0 => acadrust::types::Color::ByBlock,
@@ -1381,9 +1391,9 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                         &txt,
                         wx,
                         wy,
-                        m.height * mat_scale,
+                        h_eff * mat_scale,
                         m.rotation,
-                        0.86,
+                        wf,
                         h_align,
                         v_align,
                         rect_w,
@@ -1393,20 +1403,43 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 }
             }
             EntityType::AttributeEntity(att) => {
+                if att.flags.invisible {
+                    return;
+                }
                 let underlined = cad_text_has_underline(&att.value);
                 let txt = decode_cad_text_rs(&att.value);
                 if !txt.trim().is_empty() {
-                    let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                    let (wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &att.text_style,
+                        Some(att.width_factor),
+                        att.height,
+                        0.88,
+                    );
+                    let v_align = match att.vertical_alignment {
+                        AttVAlign::Top => 1.0,
+                        AttVAlign::Middle => 0.5,
+                        _ => 0.0,
+                    };
+                    let (h_align, v_eff, use_ap) = match att.horizontal_alignment {
+                        AttHAlign::Center => (0.5, v_align, true),
+                        AttHAlign::Middle => (0.5, 0.5, true),
+                        AttHAlign::Right => (1.0, v_align, true),
+                        _ => (0.0, v_align, matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle)),
+                    };
+                    let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+                    let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
+                    let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                     let (wx, wy) = mat.apply(ox, oy);
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
-                        att.height * mat_scale,
+                        eff_h * mat_scale,
                         att.rotation,
-                        0.86,
-                        0.0,
-                        0.0,
+                        wf,
+                        h_align,
+                        v_eff,
                         None,
                         underlined,
                         col,
@@ -1604,22 +1637,52 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
 
                 // Draw block attributes
                 for att in &ins.attributes {
+                    if att.flags.invisible {
+                        continue;
+                    }
                     let underlined = cad_text_has_underline(&att.value);
                     let txt = decode_cad_text_rs(&att.value);
                     if !txt.trim().is_empty() {
-                        let (wx, wy) = mat.apply(att.insertion_point.x, att.insertion_point.y);
+                        let (wf, eff_h) = resolve_style_wf_h(
+                            &self.text_styles,
+                            &att.text_style,
+                            Some(att.width_factor),
+                            att.height,
+                            0.88,
+                        );
+                        let v_align = match att.vertical_alignment {
+                            AttVAlign::Top => 1.0,
+                            AttVAlign::Middle => 0.5,
+                            _ => 0.0,
+                        };
+                        let (h_align, v_eff, use_ap) = match att.horizontal_alignment {
+                            AttHAlign::Center => (0.5, v_align, true),
+                            AttHAlign::Middle => (0.5, 0.5, true),
+                            AttHAlign::Right => (1.0, v_align, true),
+                            _ => (0.0, v_align, matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle)),
+                        };
+                        let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+                        let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
+                        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+                        let (ar, ag, ab) = self.lut.resolve(
+                            att.common.color,
+                            &att.common.layer,
+                            self.layer_states,
+                            (col[0], col[1], col[2]),
+                        );
+                        let (wx, wy) = mat.apply(ox, oy);
                         self.draw_text_styled_u(
                             &txt,
                             wx,
                             wy,
-                            att.height * mat_scale,
+                            eff_h * mat_scale,
                             att.rotation,
-                            0.86,
-                            0.0,
-                            0.0,
+                            wf,
+                            h_align,
+                            v_eff,
                             None,
                             underlined,
-                            col,
+                            [ar, ag, ab],
                         );
                     }
                 }
@@ -1949,6 +2012,7 @@ fn render_layout_into_pdf_doc(
         let mut ctx = PdfCtx {
             doc,
             layer_states,
+            text_styles: build_text_style_map(doc),
             lt_dashes,
             lt_by_handle,
             ltscale_global,

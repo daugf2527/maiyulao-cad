@@ -10,12 +10,13 @@ use crate::hatch_table::{
     generate_hatch_pattern_segments, MergedTableLayout,
 };
 use crate::{
-    build_layer_states, cad_text_has_underline, compute_block_bboxes, compute_smart_bbox_rs,
-    decode_cad_text_rs, detect_ucs_deg, entity_bbox_rotated, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, load_cad_doc, ocs_xy, resolve_active_layout,
-    resolve_insert_xclip_wcs, resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState,
-    ProbeInfo,
+    build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
+    compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg, entity_bbox_rotated,
+    entity_is_visible, expand_insert_boxes_for_smart_bbox, load_cad_doc, ocs_xy,
+    parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs, resolve_style_wf_h,
+    resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState, ProbeInfo,
 };
+use acadrust::entities::attribute_definition::{HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign};
 use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
 use acadrust::entities::mtext::AttachmentPoint;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
@@ -745,6 +746,7 @@ pub(crate) fn append_bulge_arc(
 struct RenderCtx<'a> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
+    text_styles: HashMap<String, (f64, f64)>,
     linetypes: HashMap<String, Vec<f64>>,
     lt_by_handle: HashMap<Handle, String>,
     global_lt_scale: f64,
@@ -1997,21 +1999,28 @@ impl<'a> RenderCtx<'a> {
                         TextVerticalAlignment::Middle => 0.5f32,
                         _ => 0.0f32,
                     };
-                    let (mut wf, align_x, align_y, anchor) = match t.horizontal_alignment {
+                    let (base_wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &t.style,
+                        Some(t.width_factor),
+                        t.height,
+                        0.88,
+                    );
+                    let (wf, align_x, align_y, anchor) = match t.horizontal_alignment {
                         TextHorizontalAlignment::Center => (
-                            t.width_factor,
+                            base_wf,
                             0.5f32,
                             v_align_default,
                             t.alignment_point.unwrap_or(t.insertion_point),
                         ),
                         TextHorizontalAlignment::Middle => (
-                            t.width_factor,
+                            base_wf,
                             0.5f32,
                             0.5f32,
                             t.alignment_point.unwrap_or(t.insertion_point),
                         ),
                         TextHorizontalAlignment::Right => (
-                            t.width_factor,
+                            base_wf,
                             1.0f32,
                             v_align_default,
                             t.alignment_point.unwrap_or(t.insertion_point),
@@ -2021,10 +2030,10 @@ impl<'a> RenderCtx<'a> {
                             let p1 = t.alignment_point.unwrap_or(p0);
                             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
                             let n_ch = txt.chars().count().max(1) as f64;
-                            let fit_wf = if span > 1e-3 && t.height > 1e-6 {
-                                (span / (n_ch * t.height * 0.92)).clamp(0.4, 1.4)
+                            let fit_wf = if span > 1e-3 && eff_h > 1e-6 {
+                                (span / (n_ch * eff_h * 0.92)).clamp(0.4, 1.4)
                             } else {
-                                t.width_factor
+                                base_wf
                             };
                             (fit_wf, 0.0f32, v_align_default, p0)
                         }
@@ -2037,21 +2046,16 @@ impl<'a> RenderCtx<'a> {
                             } else {
                                 t.insertion_point
                             };
-                            (t.width_factor, 0.0f32, v_align_default, pt)
+                            (base_wf, 0.0f32, v_align_default, pt)
                         }
                     };
-                    if wf <= 1e-6 || !wf.is_finite() {
-                        wf = 0.85;
-                    } else if (wf - 1.0).abs() < 1e-3 {
-                        wf = 0.88;
-                    }
                     let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
                     let (wx, wy) = mat.apply(ox, oy);
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
-                        t.height * mat.scale_est(),
+                        eff_h * mat.scale_est(),
                         t.rotation,
                         wf,
                         align_x,
@@ -2064,59 +2068,9 @@ impl<'a> RenderCtx<'a> {
             EntityType::MText(m) => {
                 let underlined = cad_text_has_underline(&m.value);
                 let raw = decode_cad_text_rs(&m.value);
-                // Extract ONLY top-level (brace_depth == 0) \H or \W override; never compound
-                // scoped superscript tags like `{\H0.7x;\S\#^ ;}` which previously shrank notes to 0px!
-                let mut h_eff = m.height;
-                let mut wf = 0.78f64;
-                let mut idx = 0usize;
-                let mut brace_depth = 0usize;
-                let mut got_h = false;
-                let mut got_w = false;
-                let bytes = raw.as_bytes();
-                while idx < bytes.len() {
-                    let b = bytes[idx];
-                    if b == b'{' && (idx == 0 || bytes[idx - 1] != b'\\') {
-                        brace_depth += 1;
-                        idx += 1;
-                        continue;
-                    }
-                    if b == b'}' && (idx == 0 || bytes[idx - 1] != b'\\') {
-                        brace_depth = brace_depth.saturating_sub(1);
-                        idx += 1;
-                        continue;
-                    }
-                    if brace_depth == 0 && idx + 2 < bytes.len() && b == b'\\' && (bytes[idx + 1] == b'H' || bytes[idx + 1] == b'W') {
-                        let code = bytes[idx + 1];
-                        if let Some(semi_rel) = raw[idx + 2..].find(';') {
-                            let tok = &raw[idx + 2..idx + 2 + semi_rel];
-                            if code == b'H' && !got_h {
-                                if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
-                                    if let Ok(mv) = mult_s.parse::<f64>() {
-                                        if mv > 0.4 && mv < 3.0 {
-                                            h_eff = m.height * mv;
-                                            got_h = true;
-                                        }
-                                    }
-                                } else if let Ok(hv) = tok.parse::<f64>() {
-                                    if hv > m.height * 0.4 && hv < m.height * 3.0 {
-                                        h_eff = hv;
-                                        got_h = true;
-                                    }
-                                }
-                            } else if code == b'W' && !got_w {
-                                if let Ok(wv) = tok.parse::<f64>() {
-                                    if wv > 0.25 && wv < 2.5 {
-                                        wf = wv;
-                                        got_w = true;
-                                    }
-                                }
-                            }
-                            idx += 2 + semi_rel + 1;
-                            continue;
-                        }
-                    }
-                    idx += 1;
-                }
+                // Inherit TextStyle.width_factor & fixed_height, then apply leading \H/\W overrides
+                let (base_wf, base_h) = resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
+                let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
 
                 let mtext_rgb = if let Some(aci) = extract_mtext_inline_aci(&raw) {
                     let oc = match aci {
@@ -2136,17 +2090,23 @@ impl<'a> RenderCtx<'a> {
                     if clean.is_empty() {
                         continue;
                     }
-                    // Wrap line when MTEXT rectangle_width is set (crucial for ACAD_TABLE headers & notes)
+                    // Wrap line when MTEXT rectangle_width is set (using inherited style wf, no double 1.12*1.05 bloat!)
                     if rect_w > 1e-3 && h_eff > 1e-6 {
-                        let char_w = h_eff * wf * 1.12;
-                        let max_cols = ((rect_w / char_w).floor() as usize).max(2);
+                        let char_w = h_eff * wf;
+                        let max_cols = ((rect_w / char_w.max(1e-6)).floor() as usize).max(2);
                         let chars: Vec<char> = clean.chars().collect();
                         if chars.len() > max_cols && chars.len() <= 4000 {
                             let mut cur = String::new();
                             let mut col_units = 0.0f64;
                             for ch in chars {
-                                let cw = if ch.is_ascii() { 0.62 } else { 1.05 };
-                                if !cur.is_empty() && (col_units + cw) * char_w > rect_w * 1.02 {
+                                let cw = if matches!(ch, '²' | '³' | '¹' | '⁰' | '⁴'..='⁹' | '⁺' | '⁻') {
+                                    0.42
+                                } else if ch.is_ascii() {
+                                    0.58
+                                } else {
+                                    1.00
+                                };
+                                if !cur.is_empty() && (col_units + cw) * char_w > rect_w * 1.03 {
                                     lines.push(cur);
                                     cur = String::new();
                                     col_units = 0.0;
@@ -2195,20 +2155,43 @@ impl<'a> RenderCtx<'a> {
                 }
             }
             EntityType::AttributeEntity(att) => {
+                if att.flags.invisible {
+                    return;
+                }
                 let underlined = cad_text_has_underline(&att.value);
                 let txt = decode_cad_text_rs(&att.value).trim().to_string();
                 if !txt.is_empty() {
-                    let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                    let (wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &att.text_style,
+                        Some(att.width_factor),
+                        att.height,
+                        0.88,
+                    );
+                    let v_align = match att.vertical_alignment {
+                        AttVAlign::Top => 1.0f32,
+                        AttVAlign::Middle => 0.5f32,
+                        _ => 0.0f32,
+                    };
+                    let (align_x, align_y, use_ap) = match att.horizontal_alignment {
+                        AttHAlign::Center => (0.5f32, v_align, true),
+                        AttHAlign::Middle => (0.5f32, 0.5f32, true),
+                        AttHAlign::Right => (1.0f32, v_align, true),
+                        _ => (0.0f32, v_align, matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle)),
+                    };
+                    let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+                    let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
+                    let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                     let (wx, wy) = mat.apply(ox, oy);
                     self.draw_text_styled_u(
                         &txt,
                         wx,
                         wy,
-                        att.height * mat.scale_est(),
+                        eff_h * mat.scale_est(),
                         att.rotation,
-                        0.85,
-                        0.0,
-                        0.0,
+                        wf,
+                        align_x,
+                        align_y,
                         underlined,
                         rgb,
                     );
@@ -2282,20 +2265,44 @@ impl<'a> RenderCtx<'a> {
                     }
                 }
                 for att in &ins.attributes {
+                    if att.flags.invisible {
+                        continue;
+                    }
                     let underlined = cad_text_has_underline(&att.value);
                     let txt = decode_cad_text_rs(&att.value).trim().to_string();
                     if !txt.is_empty() {
+                        let (wf, eff_h) = resolve_style_wf_h(
+                            &self.text_styles,
+                            &att.text_style,
+                            Some(att.width_factor),
+                            att.height,
+                            0.88,
+                        );
+                        let v_align = match att.vertical_alignment {
+                            AttVAlign::Top => 1.0f32,
+                            AttVAlign::Middle => 0.5f32,
+                            _ => 0.0f32,
+                        };
+                        let (align_x, align_y, use_ap) = match att.horizontal_alignment {
+                            AttHAlign::Center => (0.5f32, v_align, true),
+                            AttHAlign::Middle => (0.5f32, 0.5f32, true),
+                            AttHAlign::Right => (1.0f32, v_align, true),
+                            _ => (0.0f32, v_align, matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle)),
+                        };
+                        let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+                        let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
+                        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                         let a_rgb = self.lut.resolve(att.common.color, &att.common.layer, self.layer_states, rgb);
-                        let (wx, wy) = mat.apply(att.insertion_point.x, att.insertion_point.y);
+                        let (wx, wy) = mat.apply(ox, oy);
                         self.draw_text_styled_u(
                             &txt,
                             wx,
                             wy,
-                            att.height * mat.scale_est(),
+                            eff_h * mat.scale_est(),
                             att.rotation,
-                            0.85,
-                            0.0,
-                            0.0,
+                            wf,
+                            align_x,
+                            align_y,
                             underlined,
                             a_rgb,
                         );
@@ -2660,6 +2667,7 @@ pub fn render_file_with_revclouds(
     let mut ctx = RenderCtx {
         doc: &doc,
         layer_states: &layer_states,
+        text_styles: build_text_style_map(&doc),
         linetypes,
         lt_by_handle,
         global_lt_scale,
