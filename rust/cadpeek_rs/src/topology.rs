@@ -608,6 +608,8 @@ pub struct AuditOutcome {
     pub insunits: i16,
     #[serde(default)]
     pub insunits_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
 }
 
 pub(crate) fn contour_signed_area(pts: &[[f64; 2]]) -> f64 {
@@ -2103,6 +2105,8 @@ pub(crate) fn audit_doc_ex(
         }
     }
 
+    let unit_mismatch_warning = crate::detect_unit_mismatch_for_doc(doc, &ents);
+
     Ok(AuditOutcome {
         ok: true,
         active_layout: decode_cad_text_rs(&raw_layout),
@@ -2127,6 +2131,7 @@ pub(crate) fn audit_doc_ex(
         noding_skipped,
         insunits,
         insunits_name,
+        unit_mismatch_warning,
     })
 }
 

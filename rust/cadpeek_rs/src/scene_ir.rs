@@ -1160,6 +1160,8 @@ pub struct ClosedLoopsResult {
     pub total_net_area: f64,
     pub total_net_area_m2: Option<f64>,
     pub loops: Vec<ClosedLoopRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
 }
 
 pub struct NormalizedScene {
@@ -4427,6 +4429,13 @@ pub fn extract_closed_loops_in_scene(
     let returned = loops.len();
     let total_net_area_m2 = scene.units.to_meters.map(|m| total_net_area * m * m);
 
+    let unit_mismatch_warning = crate::detect_unit_mismatch_from_texts(
+        scene.units.insunits_code,
+        scene
+            .entities
+            .iter()
+            .filter_map(|e| e.text.as_deref()),
+    );
     ClosedLoopsResult {
         ok: true,
         active_layout: scene.active_layout.clone(),
@@ -4437,6 +4446,7 @@ pub fn extract_closed_loops_in_scene(
         total_net_area,
         total_net_area_m2,
         loops,
+        unit_mismatch_warning,
     }
 }
 

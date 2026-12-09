@@ -199,11 +199,14 @@ maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # 按图
 maiyulao-cad health drawing.dwg --json                                  # 0-100 客观工程图纸体检评分与分级
 maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,核对净距" --include-audit --json  # UTF-8 与 PaperSpace 安全
 
-# 15. Clean Scene-IR AI 三大通用原语 (`query` / `stats --instances` / `loops`) 与 15 工具纯 Rust MCP
-maiyulao-cad mcp                                                        # 原生纯 Rust JSON-RPC 2.0 stdio MCP（15 大工具，双帧协议）
-maiyulao-cad query drawing.dwg --bbox 0,0,1000,800 --layer WALL --json  # R*-tree 空间实体查询（零静默截断）
-maiyulao-cad stats drawing.dwg --instances --block VALVE --json         # 展开后块/MINSERT 实例与 ATTRIB 属性清单
-maiyulao-cad loops drawing.dwg --min-area 1.0 --json                    # 闭合环提取、净面积 area_m2 与环内文本绑定
+# 15. v9.0.0 7 大正交核心原语、以例找同、行业套件与纯 Rust 原生 MCP
+maiyulao-cad mcp                                                        # 默认 7 工具纯 Rust stdio MCP（可选 --profile core|aec|mcad|full）
+maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json       # 炸碎散线图块以例找同计数（旋转/镜像/尺度不变）
+maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --json          # 工程量 BOM + 闭合房间净面积 area_m2 与环内文本绑定
+maiyulao-cad render drawing.dwg -o out.pdf --json                       # 按后缀自动路由光栅 JPG / OCG 图层 PDF / SVG / 瓦片 / GeoJSON
+maiyulao-cad audit drawing.dwg --domain aec --with-axes --json          # 可插拔 AEC（轴网/表图对账/天正）或 --domain mcad（GD&T/ISO 286）
+maiyulao-cad diff old.dwg new.dwg --auto-align -o redline.pdf --json    # RANSAC 自动配准对比 + 修订云线红线图
+maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "100,200,核对" --json  # 原生二进制 .dwg / .dxf 批注写回
 ```
 
 ### Claude Code 插件（`.claude-plugin`）与原生纯 Rust MCP
@@ -214,7 +217,7 @@ claude plugin marketplace add daugf2527/maiyulao-cad
 claude plugin install maiyulao-cad@maiyulao-cad
 ```
 
-或在任意 MCP 客户端中注册零 Python 依赖的原生 `stdio` MCP Server（15 大工具完整对齐）：
+或在任意 MCP 客户端中注册零 Python 依赖的原生 `stdio` MCP Server（默认 7 大正交核心工具，可传 `--profile aec` / `mcad` / `full` 按需启用行业与全量工具）：
 ```json
 {
   "mcpServers": {

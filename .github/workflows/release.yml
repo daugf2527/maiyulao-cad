@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v8.0.0)"
+        description: "Release tag (e.g. v9.0.0)"
         required: false
 
 permissions:
@@ -29,16 +29,6 @@ jobs:
           - os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             asset_target: linux-aarch64
-            ext: tar.gz
-            bin: maiyulao-cad
-          - os: macos-latest
-            rust_target: aarch64-apple-darwin
-            asset_target: darwin-arm64
-            ext: tar.gz
-            bin: maiyulao-cad
-          - os: macos-latest
-            rust_target: x86_64-apple-darwin
-            asset_target: darwin-x86_64
             ext: tar.gz
             bin: maiyulao-cad
           - os: windows-latest
@@ -82,6 +72,61 @@ jobs:
         with:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*.*
+
+  build-macos:
+    name: Build macOS CLI & Wheels (arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Build macOS arm64 & x86_64 CLI binaries
+        working-directory: rust/cadpeek_rs
+        shell: bash
+        run: |
+          cargo build --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-apple-darwin
+          cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-apple-darwin
+      - name: Package macOS CLI archives
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          for pair in "aarch64-apple-darwin:darwin-arm64" "x86_64-apple-darwin:darwin-x86_64"; do
+            RUST_T="${pair%%:*}"
+            ASSET_T="${pair##*:}"
+            rm -rf dist_bin && mkdir -p dist_bin
+            cp "rust/cadpeek_rs/target/${RUST_T}/release/maiyulao-cad" dist_bin/
+            cp README.md README_ZH.md LICENSE dist_bin/
+            tar -czf "maiyulao-cad-${TAG}-${ASSET_T}.tar.gz" -C dist_bin .
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-macos-all
+          path: maiyulao-cad-*.tar.gz
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        with:
+          target: aarch64
+          args: --release --out dist -i python3.12
+      - uses: PyO3/maturin-action@v1
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
+        with:
+          target: x86_64
+          args: --release --out dist -i python3.12
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-all
+          path: dist/*.whl
 
   build-android:
     name: Build CLI (android-aarch64)
@@ -137,14 +182,6 @@ jobs:
             target: aarch64
             manylinux: auto
             py: python3.12
-          - os: macos-latest
-            target: aarch64
-            manylinux: ""
-            py: python3.12
-          - os: macos-latest
-            target: x86_64
-            manylinux: ""
-            py: python3.12
           - os: windows-latest
             target: x64
             manylinux: ""
@@ -187,7 +224,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-binaries, build-android, build-wheels, build-sdist]
+    needs: [build-binaries, build-macos, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -207,7 +244,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist, publish-github-release]
+    needs: [build-macos, build-wheels, build-sdist, publish-github-release]
     if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     environment: pypi

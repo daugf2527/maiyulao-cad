@@ -1638,6 +1638,7 @@ pub fn export_frames_unified_with_cad_rs(
         }
 
         let write_res = if is_dwg {
+            crate::health_annotate::sanitize_doc_for_dwg_write(&mut sub_doc);
             DwgWriter::write_to_file(&out_file, &sub_doc).map_err(|e| format!("dwg: {e}"))
         } else {
             DxfWriter::new(&sub_doc)
@@ -1689,6 +1690,20 @@ pub fn export_frames_unified_with_cad_rs(
         .map_err(|e| format!("Failed writing frames.json: {e}"))?;
     if outcome.frames_json_path.is_none() {
         outcome.frames_json_path = Some(frames_json.to_string_lossy().into_owned());
+    }
+
+    // Never silently succeed (exit 0) when CAD export failed for all frames (or produced zero CAD files).
+    let cad_ok_cnt = outcome.items.iter().filter(|it| it.cad_path.is_some()).count();
+    let cad_err_msgs: Vec<String> = outcome
+        .items
+        .iter()
+        .filter_map(|it| it.error.as_ref().map(|e| format!("frame {}: {e}", it.index)))
+        .collect();
+    if !outcome.items.is_empty() && cad_ok_cnt == 0 && !cad_err_msgs.is_empty() {
+        return Err(format!(
+            "Failed to export any {fmt} frame to '{cad_dir_str}': {}",
+            cad_err_msgs.join("; ")
+        ));
     }
 
     Ok(outcome)

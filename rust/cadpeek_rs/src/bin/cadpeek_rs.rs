@@ -3586,6 +3586,7 @@ mod tests {
             ole_tables: Vec::new(),
             xref_status: Vec::new(),
             missing_shx_fonts: Vec::new(),
+            unit_mismatch_warning: None,
         };
 
         let val = format_inspect_json(&out, None, Some("bbox"), false, false, 2);

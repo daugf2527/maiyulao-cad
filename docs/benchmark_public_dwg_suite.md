@@ -1,6 +1,6 @@
 # Maiyulao CAD (`maiyulao-cad`) International Public Standard DWG Test Suite
 
-> **Note**: Timings below record the original v4.0.0 legacy baseline (`ODA + ezdxf + PyMuPDF`, Peak RSS 780.3 MB). Since `v6.0.0`–`v8.0.0`, the pure-Rust engine passes all 24 public DWGs natively with zero ODA dependency and 5×–25× faster execution (re-run via `python scripts/run_public_dwg_suite.py`).
+> **Note**: Timings below record the original v4.0.0 legacy baseline (`ODA + ezdxf + PyMuPDF`, Peak RSS 780.3 MB). Since `v6.0.0`–`v9.0.0`, the pure-Rust engine passes all 24 public DWGs natively with zero ODA dependency and 5×–25× faster execution (re-run via `python scripts/run_public_dwg_suite.py`).
 
 - **Suite Root**: `.cache_public_dwgs`
 - **Total Public DWGs**: 24 (**24/24 passed, 100.0%**)

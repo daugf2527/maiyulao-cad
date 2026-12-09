@@ -796,6 +796,157 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
 /// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
 ///
 /// Convenience wrapper using `layout = "auto"` and `auto_rotate = true`.
+/// Strip custom/architecture/unknown entities and objects that `acadrust::DwgWriter`
+/// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
+/// from an older DWG version after upgrading to `AC1027`), and purge their dangling handle
+/// references from parent `Dictionary` objects and `BlockRecord` entity lists.
+pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
+    use acadrust::entities::ExtendedEntityData;
+    use acadrust::objects::{BlockPropertiesTableValue, DynamicBlockData, ObjectType};
+    use std::collections::HashSet;
+
+    let ver = doc.version;
+    let mut bad_entities: Vec<(acadrust::Handle, String)> = Vec::new();
+    for e in doc.entities() {
+        let h = e.common().handle;
+        let bad_reason: Option<String> = match e {
+            EntityType::Unknown(u) => {
+                if u.raw_dwg_data.is_none()
+                    || u.dwg_source_version.is_some_and(|v| v != ver)
+                    || ver == DxfVersion::AC1009
+                {
+                    Some(format!("custom entity {} (handle {:X})", u.dxf_name, h.value()))
+                } else {
+                    None
+                }
+            }
+            EntityType::Extended(ext) => match &ext.data {
+                ExtendedEntityData::Arch(d) => {
+                    if d.raw_dwg_data.is_none()
+                        || d.dwg_source_version.is_some_and(|v| v != ver)
+                        || ver == DxfVersion::AC1009
+                    {
+                        Some(format!("Arch entity {} (handle {:X})", d.dxf_name, h.value()))
+                    } else {
+                        None
+                    }
+                }
+                ExtendedEntityData::Format(d) => {
+                    if d.raw_dwg_data.is_none()
+                        || d.raw_dwg_version.is_some_and(|v| v != ver)
+                        || ver == DxfVersion::AC1009
+                    {
+                        Some(format!("SPDS format entity (handle {:X})", h.value()))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(r) = bad_reason {
+            bad_entities.push((h, r));
+        }
+    }
+
+    let mut bad_objects: Vec<(acadrust::Handle, String)> = Vec::new();
+    for (&h, obj) in &doc.objects {
+        let bad_reason: Option<String> = match obj {
+            ObjectType::Unknown {
+                type_name,
+                raw_dwg_data,
+                raw_dwg_version,
+                ..
+            } => {
+                if raw_dwg_data.is_none()
+                    || raw_dwg_version.is_some_and(|v| v != ver)
+                    || ver == DxfVersion::AC1009
+                {
+                    Some(format!("custom object {} (handle {:X})", type_name, h.value()))
+                } else {
+                    None
+                }
+            }
+            ObjectType::Arch(a) => {
+                if a.raw_dwg_data.is_none()
+                    || a.raw_dwg_version.is_some_and(|v| v != ver)
+                    || ver == DxfVersion::AC1009
+                {
+                    Some(format!("Arch object {} (handle {:X})", a.dxf_name, h.value()))
+                } else {
+                    None
+                }
+            }
+            ObjectType::DynamicBlock(val) => {
+                if let DynamicBlockData::PropertiesTable(tbl) = &val.data {
+                    let supported = tbl.fields.iter().all(|field| {
+                        matches!(
+                            (field.code, &field.value),
+                            (90..=99, BlockPropertiesTableValue::Integer(_))
+                                | (170..=179, BlockPropertiesTableValue::Integer(_))
+                                | (290..=299, BlockPropertiesTableValue::Boolean(_))
+                                | (140..=149, BlockPropertiesTableValue::Real(_))
+                                | (300..=309, BlockPropertiesTableValue::Text(_))
+                                | (340..=349, BlockPropertiesTableValue::Handle(_))
+                        )
+                    });
+                    if !supported {
+                        Some(format!("DynamicBlock PropertiesTable (handle {:X})", h.value()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(r) = bad_reason {
+            bad_objects.push((h, r));
+        }
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let total_omitted = bad_entities.len() + bad_objects.len();
+
+    if !bad_entities.is_empty() {
+        let doomed: HashSet<acadrust::Handle> = bad_entities.iter().map(|(h, _)| *h).collect();
+        for (h, reason) in &bad_entities {
+            doc.remove_entity(*h);
+            if warnings.len() < 20 {
+                warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
+            }
+        }
+        for br in doc.block_records.iter_mut() {
+            br.entity_handles.retain(|h| !doomed.contains(h));
+        }
+    }
+
+    if !bad_objects.is_empty() {
+        let doomed_objs: HashSet<acadrust::Handle> = bad_objects.iter().map(|(h, _)| *h).collect();
+        for (h, reason) in &bad_objects {
+            doc.objects.remove(h);
+            if warnings.len() < 20 {
+                warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
+            }
+        }
+        for obj in doc.objects.values_mut() {
+            if let ObjectType::Dictionary(dict) = obj {
+                dict.entries.retain(|(_, target_h)| !doomed_objs.contains(target_h));
+            }
+        }
+    }
+
+    if total_omitted > 20 {
+        warnings.push(format!(
+            "... and {} more omitted custom/unknown record(s) for DWG {ver:?}",
+            total_omitted - 20
+        ));
+    }
+    (total_omitted, warnings)
+}
+
 pub fn annotate_review_dxf_rs(
     input_path: &str,
     out_dxf_path: &str,
@@ -988,9 +1139,10 @@ pub fn annotate_review_dxf_with_opts(
         .unwrap_or(false);
 
     let (omitted_arch_records, write_warnings) = if is_dwg_out {
+        let (omitted_cnt, warnings) = sanitize_doc_for_dwg_write(&mut doc);
         DwgWriter::write_to_file(out_p, &doc)
             .map_err(|e| format!("Failed to write annotated DWG '{}': {e}", out_p.display()))?;
-        (0usize, Vec::new())
+        (omitted_cnt, warnings)
     } else {
         let writer = DxfWriter::new(&doc);
         let omissions = writer.omitted_architecture_records();

@@ -994,17 +994,40 @@ pub fn extract_pmi_from_doc(
     static CHAMFER_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static ROUGH_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    // Use ASCII-identifier boundaries instead of Unicode `\b` because CJK characters are
-    // treated as `\w` by Rust's regex crate (e.g. `螺栓M10`, `端盖螺钉M8×20`, `未注倒角为C1.5`).
+    // Match tokens without consuming surrounding delimiter bytes (`/` `,` `;`) so adjacent
+    // callouts like `Ra1.6/Ra3.2,Ra0.8,Ra6.3` or `C1.5/C2,M8,M10` never swallow the next boundary.
+    // ASCII identifier boundaries are verified directly on `m.start()` / `m.end()` so CJK text
+    // (where Rust regex `\w` includes CJK) like `未注倒角为C1.5` still matches cleanly.
     let thread_re = THREAD_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])((?:M\d+(?:\.\d+)?(?:[x×]\d+(?:\.\d+)?)?(?:-[4-8][A-Za-z])?)|(?:Tr\d+[x×]\d+(?:\.\d+)?)|(?:G\s*\d+/\d+)|(?:NPT\s*\d+/\d+))(?:$|[^A-Za-z0-9_])").ok()
+        Regex::new(r"(?i)((?:M\d+(?:\.\d+)?(?:[x×]\d+(?:\.\d+)?)?(?:-[4-8][A-Za-z])?)|(?:Tr\d+[x×]\d+(?:\.\d+)?)|(?:G\s*\d+/\d+)|(?:NPT\s*\d+/\d+))").ok()
     });
     let chamfer_re = CHAMFER_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:^|[^A-Za-z0-9_])C(\d+(?:\.\d+)?)(?:$|[^A-Za-z0-9_])|(?:^|[^A-Za-z0-9_])(\d+(?:\.\d+)?)\s*[x×]\s*45\s*[°度]?)").ok()
+        Regex::new(r"(?i)(?:C(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*[x×]\s*45\s*[°度]?)").ok()
     });
     let rough_re = ROUGH_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])(Ra|Rz|Ry)\s*[=:]?\s*(\d+(?:\.\d+)?)(?:$|[^A-Za-z0-9_])").ok()
+        Regex::new(r"(?i)(Ra|Rz|Ry)\s*[=:]?\s*(\d+(?:\.\d+)?)").ok()
     });
+
+    let ascii_ident_bounds = |s: &str, start: usize, end: usize| -> bool {
+        let bytes = s.as_bytes();
+        let prev_ok = start == 0
+            || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let next_ok = end >= bytes.len()
+            || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+        prev_ok && next_ok
+    };
+
+    let is_material_grade_context = |s: &str, start: usize, end: usize| -> bool {
+        // Inspect nearby char window before & after C<N> to reject concrete (C20..C60) & steel (C45)
+        let prefix: String = s[..start].chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+        let suffix: String = s[end..].chars().take(10).collect();
+        let pre_u = prefix.to_ascii_uppercase();
+        let suf_u = suffix.to_ascii_uppercase();
+        let pre_kw = ["混凝土", "砼", "喷射", "喷砼", "材料", "材质", "钢", "标号", "强度", "CONCRETE", "STEEL", "GRADE", "MAT"];
+        let suf_kw = ["混凝土", "砼", "调质", "正火", "渗碳", "退火", "淬火", "钢", "CONCRETE", "STEEL"];
+        pre_kw.iter().any(|k| prefix.contains(k) || pre_u.contains(k))
+            || suf_kw.iter().any(|k| suffix.contains(k) || suf_u.contains(k))
+    };
 
     let mut iso286_fits = Vec::new();
     let mut threads = Vec::new();
@@ -1020,8 +1043,11 @@ pub fn extract_pmi_from_doc(
         if let Some(re) = thread_re {
             for caps in re.captures_iter(txt) {
                 if let Some(m) = caps.get(1) {
+                    if !ascii_ident_bounds(txt, m.start(), m.end()) {
+                        continue;
+                    }
                     let s = m.as_str();
-                    // Guard against room/door tags like M1021 (metric threads M1..M100)
+                    // Guard against room/door tags like M1021 (metric threads M1..M120)
                     let up = s.to_ascii_uppercase();
                     if up.starts_with('M') {
                         let digits: String = up[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1050,12 +1076,28 @@ pub fn extract_pmi_from_doc(
         }
         if let Some(re) = chamfer_re {
             for caps in re.captures_iter(txt) {
+                let Some(full_m) = caps.get(0) else {
+                    continue;
+                };
+                if !ascii_ident_bounds(txt, full_m.start(), full_m.end()) {
+                    continue;
+                }
+                let is_c_prefix = caps.get(1).is_some();
                 let sz_opt = caps
                     .get(1)
                     .or_else(|| caps.get(2))
                     .and_then(|m| m.as_str().parse::<f64>().ok())
-                    .filter(|v| *v > 0.0 && *v <= 100.0);
+                    .filter(|v| {
+                        if is_c_prefix {
+                            *v > 0.0 && *v <= 12.0
+                        } else {
+                            *v > 0.0 && *v <= 100.0
+                        }
+                    });
                 if let Some(size_mm) = sz_opt {
+                    if is_c_prefix && is_material_grade_context(txt, full_m.start(), full_m.end()) {
+                        continue;
+                    }
                     chamfers.push(ChamferCallout {
                         raw_text: txt.clone(),
                         size_mm,
@@ -1068,6 +1110,12 @@ pub fn extract_pmi_from_doc(
         }
         if let Some(re) = rough_re {
             for caps in re.captures_iter(txt) {
+                let Some(full_m) = caps.get(0) else {
+                    continue;
+                };
+                if !ascii_ident_bounds(txt, full_m.start(), full_m.end()) {
+                    continue;
+                }
                 if let (Some(p), Some(v)) = (caps.get(1), caps.get(2)) {
                     if let Ok(val) = v.as_str().parse::<f64>() {
                         if val > 0.0 && val <= 1000.0 {
@@ -1217,5 +1265,26 @@ mod tests {
         assert_eq!(pmi.thread_count, 1);
         assert_eq!(pmi.chamfer_count, 2);
         assert_eq!(pmi.roughness_count, 1);
+    }
+
+    #[test]
+    fn test_mcad_adjacent_delimiters_and_reject_steel_concrete_grades() {
+        let mut doc = CadDocument::new();
+        for (txt, y) in [
+            ("其余表面粗糙度Ra1.6/Ra3.2,局部Ra0.8,Ra6.3", 100.0),
+            ("倒角C1.5/C2,螺孔M8,M10,材料C45调质,基础混凝土C30", 80.0),
+        ] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(txt.to_string(), Vector3::new(0.0, y, 0.0)).with_height(3.5),
+            ))
+            .unwrap();
+        }
+        let pmi = extract_pmi_from_doc(&doc, "adj.dxf", "Model", false).unwrap();
+        let rough_vals: Vec<f64> = pmi.roughness.iter().map(|r| r.value_um).collect();
+        assert_eq!(rough_vals, vec![1.6, 3.2, 0.8, 6.3]);
+        let thread_des: Vec<&str> = pmi.threads.iter().map(|t| t.designation.as_str()).collect();
+        assert_eq!(thread_des, vec!["M8", "M10"]);
+        let chamfer_sz: Vec<f64> = pmi.chamfers.iter().map(|c| c.size_mm).collect();
+        assert_eq!(chamfer_sz, vec![1.5, 2.0]);
     }
 }

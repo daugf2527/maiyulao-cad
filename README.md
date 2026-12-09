@@ -199,11 +199,14 @@ maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # Layer-
 maiyulao-cad health drawing.dwg --json                                  # 0-100 objective engineering hygiene score & grade
 maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,Check clearance" --include-audit --json  # UTF-8 PaperSpace-safe
 
-# 15. Clean Scene-IR AI Primitives (`query`, `stats --instances`, `loops`) & 15-Tool Pure-Rust MCP
-maiyulao-cad mcp                                                        # Pure-Rust JSON-RPC 2.0 stdio MCP (15 tools, dual framing)
-maiyulao-cad query drawing.dwg --bbox 0,0,1000,800 --layer WALL --json  # R*-tree spatial entity query (zero silent truncation)
-maiyulao-cad stats drawing.dwg --instances --block VALVE --json         # Expanded block/MINSERT instances + ATTRIBs
-maiyulao-cad loops drawing.dwg --min-area 1.0 --json                    # Closed loops, net union area_m2 & contained texts
+# 15. v9.0.0 7 Orthogonal Core Primitives, Exploded-Symbol Takeoff, Domain Packs & Pure-Rust MCP
+maiyulao-cad mcp                                                        # Default 7-tool pure-Rust stdio MCP (--profile core|aec|mcad|full)
+maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json       # Exploded-symbol template matching (rotation/mirror/scale-invariant)
+maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --json          # BOM + closed-room net union area_m2 & contained texts
+maiyulao-cad render drawing.dwg -o out.pdf --json                       # Auto-routed JPG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split
+maiyulao-cad audit drawing.dwg --domain aec --with-axes --json          # Pluggable AEC (AxisGrid/schedules/TArch) or --domain mcad (GD&T/ISO 286)
+maiyulao-cad diff old.dwg new.dwg --auto-align -o redline.pdf --json    # RANSAC auto-aligned diff + redline PDF
+maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "100,200,Check" --json  # Native binary .dwg / .dxf markup write-back
 ```
 
 ### Claude Code Plugin (`.claude-plugin`) & Native Pure-Rust MCP
@@ -214,7 +217,7 @@ claude plugin marketplace add daugf2527/maiyulao-cad
 claude plugin install maiyulao-cad@maiyulao-cad
 ```
 
-Or register the zero-Python native `stdio` MCP server (15-tool complete parity) in any MCP client:
+Or register the zero-Python native `stdio` MCP server (7 orthogonal core tools by default; pass `--profile aec`, `mcad`, or `full` to add domain/legacy tools) in any MCP client:
 ```json
 {
   "mcpServers": {

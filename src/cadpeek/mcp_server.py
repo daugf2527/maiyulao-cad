@@ -64,7 +64,7 @@ def _coerce_box4(raw: list[float] | str | None, name: str) -> list[float] | None
 
 
 def create_mcp_server() -> Any:
-    """Create and configure the cadpeek MCPServer with full v8.0.0 CAD tool parity."""
+    """Create and configure the cadpeek MCPServer with full v9.0.0 CAD tool parity."""
     _require_mcp()
     mcp = MCPServer(
         name="maiyulao-cad",

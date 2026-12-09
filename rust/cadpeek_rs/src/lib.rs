@@ -1205,7 +1205,12 @@ pub fn resolve_active_layout<'a>(
         return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
     }
 
-    // Auto selection matching Python resolve_layout
+    // Auto selection:
+    // 1. If Model has zero annotations and a PaperSpace layout has >10 entities, pick the richest PaperSpace.
+    // 2. Hybrid draft-in-Model + plotted-sheet-in-PaperSpace heuristic: if Model has an extreme
+    //    aspect ratio (>3.5, e.g. scattered side-by-side drafts without a standard sheet border)
+    //    AND a PaperSpace layout has at least one active non-paper VIEWPORT plus >=10 visible
+    //    PaperSpace entities (title block / border) with >=4 annotations, prefer that PaperSpace sheet.
     let model_idx = cached_ents
         .iter()
         .position(|(n, _, _, _, _)| n.eq_ignore_ascii_case("Model"));
@@ -1220,6 +1225,50 @@ pub fn resolve_active_layout<'a>(
                 if cached_ents[best_i].2.len() > 10 {
                     let (n, h, ents, _, _) = cached_ents.swap_remove(best_i);
                     return Ok((n, h, ents, summaries));
+                }
+            }
+        } else {
+            let best_ps_sheet = cached_ents
+                .iter()
+                .enumerate()
+                .filter(|(i, (_, _, ents, vis, ann))| {
+                    if *i == mi || *vis < 10 || *ann < 4 {
+                        return false;
+                    }
+                    ents.iter().any(|e| match e {
+                        EntityType::Viewport(vp) => {
+                            vp.id != 1
+                                && vp.width.abs() > 1e-3
+                                && vp.height.abs() > 1e-3
+                                && vp.view_height.abs() > 1e-3
+                        }
+                        _ => false,
+                    })
+                })
+                .max_by_key(|(_, (_, _, _, vis, _))| *vis)
+                .map(|(i, _)| i);
+
+            if let Some(ps_i) = best_ps_sheet {
+                let blk_bboxes = compute_block_bboxes(doc, layer_states);
+                let mut m_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for &e in &cached_ents[mi].2 {
+                    if !entity_is_visible(e, layer_states) {
+                        continue;
+                    }
+                    if let Some(b) = entity_bbox_rotated(doc, e, &blk_bboxes, 1.0, 0.0, false) {
+                        m_boxes.push(b);
+                    }
+                }
+                if let Some(m_bb) = compute_smart_bbox_rs(&m_boxes) {
+                    let w = m_bb.width.abs();
+                    let h = m_bb.height.abs();
+                    if w > 1e-6 && h > 1e-6 {
+                        let ar = (w / h).max(h / w);
+                        if ar > 3.5 {
+                            let (n, bh, ents, _, _) = cached_ents.swap_remove(ps_i);
+                            return Ok((n, bh, ents, summaries));
+                        }
+                    }
                 }
             }
         }
@@ -2730,6 +2779,129 @@ fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option
     best.map(|(_, s)| s)
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct UnitMismatchWarning {
+    pub header_insunits: i16,
+    pub header_unit: String,
+    pub declared_unit: String,
+    pub suggested_length_scale_to_m: f64,
+    pub suggested_area_scale_to_m2: f64,
+    pub area_ratio_vs_header: f64,
+    pub evidence: String,
+    pub message: String,
+}
+
+/// Detect explicit drawing-unit declarations in design notes / text annotations
+/// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") that conflict
+/// with the CAD header `$INSUNITS` value (commonly left at template default `4 = mm`).
+pub fn detect_unit_mismatch_from_texts<'a>(
+    header_insunits: i16,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<UnitMismatchWarning> {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static M_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+    let cm_re = CM_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|尺寸|图中尺寸|本图尺寸|均)[^\n。；;]{0,12}(?:以|为)\s*(?:cm|厘米)\s*计?|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?))").ok()
+    });
+    let mm_re = MM_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|尺寸|图中尺寸|本图尺寸|均)[^\n。；;]{0,12}(?:以|为)\s*(?:mm|毫米)\s*计?|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?))").ok()
+    });
+    let m_re = M_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|尺寸|图中尺寸|本图尺寸|均)[^\n。；;]{0,12}(?:以|为)\s*(?:m|米)\s*计|单位\s*[：:为]\s*(?:m|米)(?:[^mA-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+meters?)").ok()
+    });
+
+    // Check cm & mm first because notes like "高程以m计，其余尺寸均以cm计" declare cm as the primary unit.
+    let mut detected: Option<(i16, &'static str, f64, f64, String)> = None;
+    for raw in texts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if cm_re.as_ref().is_some_and(|r| r.is_match(trimmed)) {
+            let ev: String = trimmed.chars().take(120).collect();
+            detected = Some((5, "centimeters", 1e-2, 1e-4, ev));
+            break;
+        }
+        if mm_re.as_ref().is_some_and(|r| r.is_match(trimmed)) {
+            let ev: String = trimmed.chars().take(120).collect();
+            detected = Some((4, "millimeters", 1e-3, 1e-6, ev));
+            break;
+        }
+        if detected.is_none() && m_re.as_ref().is_some_and(|r| r.is_match(trimmed)) {
+            // Skip elevation-only clauses like "高程以m计" when not followed by a global dimension statement
+            if !trimmed.contains("高程以") && !trimmed.contains("标高以") {
+                let ev: String = trimmed.chars().take(120).collect();
+                detected = Some((6, "meters", 1.0, 1.0, ev));
+            }
+        }
+    }
+
+    let (decl_code, decl_name, decl_len_m, decl_area_m2, evidence) = detected?;
+    if decl_code == header_insunits {
+        return None;
+    }
+    // Unitless (0) defaults to mm in area calculators; only warn when declared unit differs from mm.
+    if header_insunits == 0 && decl_code == 4 {
+        return None;
+    }
+    let (hdr_name, hdr_area_m2) = match header_insunits {
+        0 => ("unitless (default mm)", 1e-6),
+        1 => ("inches", 0.0254 * 0.0254),
+        2 => ("feet", 0.3048 * 0.3048),
+        4 => ("millimeters", 1e-6),
+        5 => ("centimeters", 1e-4),
+        6 => ("meters", 1.0),
+        _ => ("other", 1e-6),
+    };
+    let ratio = decl_area_m2 / hdr_area_m2;
+    let message = format!(
+        "Drawing notes declare unit '{decl_name}', conflicting with header $INSUNITS={header_insunits} ({hdr_name}). Reported m² values using $INSUNITS differ by {ratio:.4}x; multiply length by {decl_len_m} and area by {decl_area_m2} for true meters/m²."
+    );
+    Some(UnitMismatchWarning {
+        header_insunits,
+        header_unit: hdr_name.to_string(),
+        declared_unit: decl_name.to_string(),
+        suggested_length_scale_to_m: decl_len_m,
+        suggested_area_scale_to_m2: decl_area_m2,
+        area_ratio_vs_header: (ratio * 10000.0).round() / 10000.0,
+        evidence,
+        message,
+    })
+}
+
+pub fn detect_unit_mismatch_for_doc(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+) -> Option<UnitMismatchWarning> {
+    let mut snippets: Vec<String> = Vec::new();
+    for &e in ents {
+        match e {
+            EntityType::MText(m) => {
+                let s = strip_mtext_formatting(&m.value);
+                if !s.is_empty() {
+                    snippets.push(s);
+                }
+            }
+            EntityType::Text(t) => {
+                let s = decode_cad_text_rs(&t.value);
+                if !s.is_empty() {
+                    snippets.push(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    detect_unit_mismatch_from_texts(
+        doc.header.insertion_units,
+        snippets.iter().map(|s| s.as_str()),
+    )
+}
+
 #[derive(Serialize, Clone)]
 pub struct InspectOutput {
     pub probe: ProbeInfo,
@@ -2774,6 +2946,8 @@ pub struct InspectOutput {
     pub xref_status: Vec<fidelity_ext::XrefStatusItem>,
     #[serde(default)]
     pub missing_shx_fonts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_mismatch_warning: Option<UnitMismatchWarning>,
 }
 
 #[derive(Serialize, Clone)]
@@ -2805,6 +2979,8 @@ pub struct StatsOutput {
     pub total_closed_area: f64,
     pub by_block: Vec<BlockStatRow>,
     pub by_layer: Vec<LayerStatRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_mismatch_warning: Option<UnitMismatchWarning>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4271,6 +4447,13 @@ pub fn inspect_doc_rs(
         }
     }
     missing_shx_fonts.sort();
+    let unit_mismatch_warning = detect_unit_mismatch_from_texts(
+        doc.header.insertion_units,
+        design_notes
+            .iter()
+            .map(|n| n.text.as_str())
+            .chain(dedup_texts.iter().map(|t| t.text.as_str())),
+    );
 
     Ok(InspectOutput {
         probe,
@@ -4309,6 +4492,7 @@ pub fn inspect_doc_rs(
         ole_tables,
         xref_status,
         missing_shx_fonts,
+        unit_mismatch_warning,
     })
 }
 
@@ -5943,34 +6127,91 @@ fn extract_title_block_rs(
             })
             .map(String::from)
     });
-    let drawing_title = first_field(&["图名", "DRAWING TITLE", "TITLE"]).or_else(|| {
-        all_cells_iter()
-            .find(|s| {
-                s.ends_with("图")
-                    && s.chars().count() >= 4
-                    && !s.contains("见图")
-                    && !s.contains("制图")
-                    && !s.contains("图号")
-            })
-            .or_else(|| {
-                all_cells_iter()
-                    .filter(|s| {
-                        let cc = s.chars().count();
-                        cc >= 4
-                            && !is_any_key_label(s)
-                            && !s.contains("有限公司")
-                            && !s.contains("设计院")
-                            && !s.contains("工程局")
-                            && !s.starts_with("1:")
-                            && !is_plausible_date(s)
-                            && !s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '/')
-                            && Some(*s) != company.as_deref()
-                            && Some(*s) != project.as_deref()
-                    })
-                    .max_by_key(|s| s.chars().count())
-            })
-            .map(String::from)
-    });
+    let is_title_boilerplate = |s: &str| -> bool {
+        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let inner = compact.trim_matches(&['(', ')', '（', '）', '[', ']', '【', '】'][..]);
+        let cu = inner.to_ascii_uppercase();
+        (inner.contains('共') && inner.contains('张'))
+            || (inner.contains('第') && inner.contains('张'))
+            || (inner.contains('共') && inner.contains('页'))
+            || (inner.contains('第') && inner.contains('页'))
+            || inner.contains("见图")
+            || inner.contains("年月日")
+            || inner.contains("签名")
+            || (cu.contains("SHEET") && cu.contains("OF"))
+            || (cu.contains("PAGE") && cu.contains("OF"))
+            || matches!(
+                cu.as_str(),
+                "AUTOCAD"
+                    | "MODEL"
+                    | "LAYOUT"
+                    | "CAD"
+                    | "标记"
+                    | "图样标记"
+                    | "材料标记"
+                    | "重量"
+                    | "比例"
+                    | "阶段标记"
+                    | "分区"
+                    | "签名"
+                    | "文件号"
+                    | "更改文件号"
+                    | "处数"
+                    | "标准化"
+                    | "审核"
+                    | "工艺"
+                    | "批准"
+            )
+    };
+    let is_valid_title_candidate = |s: &str, min_chars: usize| -> bool {
+        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        let cc = compact.chars().count();
+        cc >= min_chars
+            && !is_any_key_label(s)
+            && !is_title_boilerplate(s)
+            && !s.contains("有限公司")
+            && !s.contains("设计院")
+            && !s.contains("工程局")
+            && !s.starts_with("1:")
+            && !s.starts_with("1：")
+            && !is_plausible_date(s)
+            && !compact
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '/' || c == ':')
+            && Some(s) != company.as_deref()
+            && Some(s) != project.as_deref()
+    };
+    let drawing_title = first_field(&["图名", "DRAWING TITLE", "TITLE"])
+        .filter(|s| !is_title_boilerplate(s))
+        .or_else(|| {
+            all_cells_iter()
+                .find(|s| {
+                    s.ends_with("图")
+                        && s.chars().count() >= 4
+                        && !s.contains("见图")
+                        && !s.contains("制图")
+                        && !s.contains("图号")
+                        && !is_title_boilerplate(s)
+                })
+                .or_else(|| {
+                    all_cells_iter()
+                        .filter(|s| is_valid_title_candidate(s, 4))
+                        .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+                })
+                .or_else(|| {
+                    // Fallback for concise GB/T 10609.1 mechanical part names (e.g. "低速轴", "大齿轮", "端盖")
+                    all_cells_iter()
+                        .filter(|s| {
+                            is_valid_title_candidate(s, 2)
+                                && s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                                && !s.ends_with("钢")
+                                && !s.starts_with("HT")
+                                && !s.starts_with("QT")
+                        })
+                        .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+                })
+                .map(String::from)
+        });
     let drawing_no = first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]);
     let scale = first_field(&["比例", "SCALE"]);
     let date = first_field(&["日期", "DATE"]);
@@ -6372,6 +6613,8 @@ pub fn stats_impl(
             .then_with(|| a.layer.cmp(&b.layer))
     });
 
+    let unit_mismatch_warning = detect_unit_mismatch_for_doc(doc, &ents);
+
     Ok(StatsOutput {
         probe,
         active_layout: decode_cad_text_rs(&raw_layout),
@@ -6382,6 +6625,7 @@ pub fn stats_impl(
         total_closed_area: r3(total_area),
         by_block,
         by_layer,
+        unit_mismatch_warning,
     })
 }
 
@@ -7826,6 +8070,7 @@ mod tests {
             ole_tables: Vec::new(),
             xref_status: Vec::new(),
             missing_shx_fonts: Vec::new(),
+            unit_mismatch_warning: None,
         };
 
         let full = search_inspect_output(&out, "M10", false, 100).unwrap();
@@ -8179,5 +8424,44 @@ mod tests {
         assert_eq!(clusters.len(), 2, "expected exactly 2 valid callout clusters, got {:?}", clusters.iter().map(|c| &c.text).collect::<Vec<_>>());
         assert!(clusters.iter().any(|c| c.text == "7#Unit (630KVA)" && !c.has_leader_bar && c.layers.len() == 2));
         assert!(clusters.iter().any(|c| c.text == "10#Unit 1000kVA" && c.has_leader_bar));
+    }
+
+    #[test]
+    fn test_gb_title_block_rejects_sheet_count_and_detects_unit_mismatch() {
+        let w = detect_unit_mismatch_from_texts(
+            4,
+            ["说明：1、图中高程以m计，其余尺寸均以cm计。"],
+        )
+        .expect("should detect cm vs mm mismatch");
+        assert_eq!(w.header_insunits, 4);
+        assert_eq!(w.declared_unit, "centimeters");
+        assert!((w.area_ratio_vs_header - 100.0).abs() < 1e-6);
+        assert!(detect_unit_mismatch_from_texts(5, ["图中尺寸均以cm计"]).is_none());
+
+        // GB/T 10609.1 title block with page-count cell "共   张     第   张" and part name "低速轴"
+        let gt = GridTableItem {
+            source: "line_grid",
+            bbox: [200.0, 0.0, 420.0, 60.0],
+            table_title: None,
+            row_count: 3,
+            col_count: 3,
+            cell_count: 9,
+            rows: vec![
+                "制图  |  张三  |  低速轴".to_string(),
+                "比例  |  1:1  |  45钢".to_string(),
+                "日期  |  2024.05  |  共   张     第   张".to_string(),
+            ],
+            grid: vec![
+                vec!["制图".into(), "张三".into(), "低速轴".into()],
+                vec!["比例".into(), "1:1".into(), "45钢".into()],
+                vec!["日期".into(), "2024.05".into(), "共   张     第   张".into()],
+            ],
+            cells: vec![],
+            handle: None,
+            space: None,
+        };
+        let bb = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.0);
+        let tb = extract_title_block_rs(&[], &[gt], Some(&bb)).expect("title block");
+        assert_eq!(tb.drawing_title.as_deref(), Some("低速轴"));
     }
 }
