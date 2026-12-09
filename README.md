@@ -44,7 +44,7 @@ Whether you are building an **AI Agent / MCP tool** that needs to inspect engine
 
 ### 1. Standalone Binary (Recommended — Zero Python / Zero Node)
 
-**Linux & macOS:**
+**Linux, macOS & Android (Termux):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
 ```
@@ -59,7 +59,12 @@ GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.github
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**Prebuilt archives:** Download directly from [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) (`linux-x86_64`, `linux-aarch64`, `darwin-arm64`, `darwin-x86_64`, `windows-x86_64`).
+**Prebuilt archives (4 OS / 6 targets, built-in native CJK font auto-detection on Windows / macOS / Linux / Android):**
+Download directly from [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases):
+- **Windows**: `windows-x86_64.zip` (auto-detects Microsoft YaHei / SimHei)
+- **macOS**: `darwin-arm64.tar.gz` (Apple Silicon) & `darwin-x86_64.tar.gz` (Intel, auto-detects PingFang / STHeiti)
+- **Linux**: `linux-x86_64.tar.gz` & `linux-aarch64.tar.gz` (auto-detects Noto CJK / WQY)
+- **Android**: `android-aarch64.tar.gz` (runs natively in Termux, Waydroid, `adb shell`, or embedded in Android apps; auto-detects `/system/fonts/NotoSansCJK-Regular.ttc`)
 
 ### 2. Node.js (`npm` / `npx`)
 
@@ -174,7 +179,7 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 41 MB / 486,000+ entities) and the [public open-source DWG benchmark suite](./docs/benchmark_public_dwg_suite.md) (Autodesk / LibreCAD / mlightcad):
 
-| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v6.3.1` Pure Rust)** |
+| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v6.3.2` Pure Rust)** |
 |---|---:|---:|
 | Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **14 MB** single binary (`libc/libm` only) |
 | 900-DWG Batch Success | Slow / hangs on 20 MB+ files | **901 / 901 passed** (median **31 ms / drawing**) |

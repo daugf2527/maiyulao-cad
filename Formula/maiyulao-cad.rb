@@ -1,22 +1,22 @@
 class MaiyulaoCad < Formula
   desc "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) viewer, renderer, vector PDF & audit CLI"
   homepage "https://github.com/daugf2527/maiyulao-cad"
-  version "6.3.1"
+  version "6.3.2"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.1/maiyulao-cad-v6.3.1-darwin-arm64.tar.gz"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.2/maiyulao-cad-v6.3.2-darwin-arm64.tar.gz"
     else
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.1/maiyulao-cad-v6.3.1-darwin-x86_64.tar.gz"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.2/maiyulao-cad-v6.3.2-darwin-x86_64.tar.gz"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.1/maiyulao-cad-v6.3.1-linux-aarch64.tar.gz"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.2/maiyulao-cad-v6.3.2-linux-aarch64.tar.gz"
     else
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.1/maiyulao-cad-v6.3.1-linux-x86_64.tar.gz"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v6.3.2/maiyulao-cad-v6.3.2-linux-x86_64.tar.gz"
     end
   end
 

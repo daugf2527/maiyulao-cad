@@ -44,7 +44,7 @@
 
 ### 1. 独立单文件二进制（强烈推荐 · 零 Python / 零 Node 依赖）
 
-**Linux / macOS 一键安装：**
+**Linux / macOS / Android（Termux）一键安装（自动识别平台与架构）：**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
 ```
@@ -59,7 +59,12 @@ GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.github
 irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 ```
 
-**手动下载预编译包**：前往 [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) 下载对应平台压缩包（`linux-x86_64`、`linux-aarch64`、`darwin-arm64`、`darwin-x86_64`、`windows-x86_64`）。
+**四端六架构预编译包（全平台自动识别系统中文字体，零配置开箱渲染中文）：**
+前往 [GitHub Releases](https://github.com/daugf2527/maiyulao-cad/releases) 直接下载：
+- **Windows**：`windows-x86_64.zip`（自动识别微软雅黑 `msyh.ttc` / 黑体）
+- **macOS**：`darwin-arm64.tar.gz`（Apple Silicon）& `darwin-x86_64.tar.gz`（Intel，自动识别苹方 `PingFang.ttc` / 华文黑体）
+- **Linux**：`linux-x86_64.tar.gz` & `linux-aarch64.tar.gz`（自动识别 Noto CJK / 文泉驿）
+- **Android**：`android-aarch64.tar.gz`（原生运行于 Termux / Waydroid / `adb shell` 或集成进安卓 App，自动识别 `/system/fonts/NotoSansCJK-Regular.ttc`）
 
 ### 2. Node.js（`npm` / `npx`）
 
@@ -174,7 +179,7 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 基于 **900+ 张真实工程 DWG/DXF 图纸**（R12–R2018+，最大 41 MB / 48.6 万实体）及 [公开开源 DWG 测试集](./docs/benchmark_public_dwg_suite.md)（Autodesk / LibreCAD / mlightcad）实测：
 
-| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v6.3.1` 纯 Rust）** |
+| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v6.3.2` 纯 Rust）** |
 |---|---:|---:|
 | 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **14 MB** 单文件（仅依赖 `libc/libm`） |
 | 900+ 真实 DWG 全量压力测试 | 20 MB+ 大图易超时卡死 | **901 / 901 全通**（中位 **31 ms / 图**） |

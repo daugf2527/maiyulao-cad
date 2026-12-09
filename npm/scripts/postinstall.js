@@ -13,6 +13,7 @@ const REPO = "daugf2527/maiyulao-cad";
 const TARGET_MAP = {
   "linux:x64": { target: "linux-x86_64", ext: "tar.gz", bin: "maiyulao-cad" },
   "linux:arm64": { target: "linux-aarch64", ext: "tar.gz", bin: "maiyulao-cad" },
+  "android:arm64": { target: "android-aarch64", ext: "tar.gz", bin: "maiyulao-cad" },
   "darwin:arm64": { target: "darwin-arm64", ext: "tar.gz", bin: "maiyulao-cad" },
   "darwin:x64": { target: "darwin-x86_64", ext: "tar.gz", bin: "maiyulao-cad" },
   "win32:x64": { target: "windows-x86_64", ext: "zip", bin: "maiyulao-cad.exe" },

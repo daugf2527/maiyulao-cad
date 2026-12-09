@@ -800,8 +800,12 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     return;
                 }
                 let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
-                let mut sweep = (a.end_angle - a.start_angle).rem_euclid(TAU);
+                let raw_diff = a.end_angle - a.start_angle;
+                let mut sweep = raw_diff.rem_euclid(TAU);
                 if sweep < 1e-6 {
+                    if raw_diff.abs() < 1e-4 {
+                        return;
+                    }
                     sweep = TAU;
                 }
                 let steps = ((sweep * 14.0).ceil() as usize).clamp(8, 64);

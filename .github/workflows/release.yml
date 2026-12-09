@@ -31,12 +31,12 @@ jobs:
             asset_target: linux-aarch64
             ext: tar.gz
             bin: maiyulao-cad
-          - os: macos-14
+          - os: macos-latest
             rust_target: aarch64-apple-darwin
             asset_target: darwin-arm64
             ext: tar.gz
             bin: maiyulao-cad
-          - os: macos-14
+          - os: macos-latest
             rust_target: x86_64-apple-darwin
             asset_target: darwin-x86_64
             ext: tar.gz
@@ -81,6 +81,44 @@ jobs:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*.*
 
+  build-android:
+    name: Build CLI (android-aarch64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Cross-compile Android ARM64 binary via pre-installed NDK
+        working-directory: rust/cadpeek_rs
+        shell: bash
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          echo "Using Android NDK: $NDK"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-linux-android
+      - name: Package Android archive
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          mkdir -p dist_bin
+          cp rust/cadpeek_rs/target/aarch64-linux-android/release/maiyulao-cad dist_bin/
+          cp README.md README_ZH.md LICENSE dist_bin/
+          tar -czf "maiyulao-cad-${TAG}-android-aarch64.tar.gz" -C dist_bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-android-aarch64
+          path: maiyulao-cad-*.tar.gz
+
   build-wheels:
     name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.target }})
     strategy:
@@ -90,18 +128,23 @@ jobs:
           - os: ubuntu-latest
             target: x86_64
             manylinux: auto
+            py: python3.12
           - os: ubuntu-24.04-arm
             target: aarch64
             manylinux: auto
-          - os: macos-14
+            py: python3.12
+          - os: macos-latest
             target: aarch64
             manylinux: ""
-          - os: macos-14
+            py: python3.12
+          - os: macos-latest
             target: x86_64
             manylinux: ""
+            py: python3.12
           - os: windows-latest
             target: x64
             manylinux: ""
+            py: python
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -109,9 +152,11 @@ jobs:
         with:
           python-version: "3.12"
       - uses: PyO3/maturin-action@v1
+        env:
+          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter
+          args: --release --out dist -i ${{ matrix.py }}
           manylinux: ${{ matrix.manylinux }}
       - uses: actions/upload-artifact@v4
         with:
@@ -134,7 +179,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-binaries, build-wheels, build-sdist]
+    needs: [build-binaries, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

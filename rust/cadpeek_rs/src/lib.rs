@@ -1261,11 +1261,39 @@ fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
     }
     pts_x.sort_by(|a, b| a.total_cmp(b));
     pts_y.sort_by(|a, b| a.total_cmp(b));
-    let n = pts_x.len();
-    let p10_x = pts_x[n / 10];
-    let p90_x = pts_x[((n * 9) / 10).min(n - 1)];
-    let p10_y = pts_y[n / 10];
-    let p90_y = pts_y[((n * 9) / 10).min(n - 1)];
+
+    // Spatially deduplicate 1D endpoint projections before P10..P90 so a dense cluster of
+    // 3,000 overlapping hatches/rebar polylines in one corner cannot outvote the rest of the sheet!
+    let dedup_1d = |sorted: &[f64]| -> Vec<f64> {
+        let len = sorted.len();
+        if len < 24 {
+            return sorted.to_vec();
+        }
+        let q02 = sorted[len / 50];
+        let q98 = sorted[((len * 49) / 50).min(len - 1)];
+        let tol = ((q98 - q02) * 0.004).max(1e-3);
+        let mut out = Vec::with_capacity(256);
+        let mut last = f64::NEG_INFINITY;
+        for &v in sorted {
+            if v - last >= tol {
+                out.push(v);
+                last = v;
+            }
+        }
+        if out.len() >= 10 {
+            out
+        } else {
+            sorted.to_vec()
+        }
+    };
+    let ux = dedup_1d(&pts_x);
+    let uy = dedup_1d(&pts_y);
+    let nx = ux.len();
+    let ny = uy.len();
+    let p10_x = ux[nx / 10];
+    let p90_x = ux[((nx * 9) / 10).min(nx - 1)];
+    let p10_y = uy[ny / 10];
+    let p90_y = uy[((ny * 9) / 10).min(ny - 1)];
     let span_x = (p90_x - p10_x).max(1.0);
     let span_y = (p90_y - p10_y).max(1.0);
     // Preserve standard drawing frames/title blocks around elongated horizontal/vertical diagrams

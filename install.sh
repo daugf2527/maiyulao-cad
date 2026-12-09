@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# 卖鱼佬看图王 (Maiyulao CAD) one-line installer for Linux & macOS
+# 卖鱼佬看图王 (Maiyulao CAD) one-line installer for Linux, macOS & Android (Termux)
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
 # China mirror:
@@ -7,33 +7,45 @@
 set -eu
 
 REPO="daugf2527/maiyulao-cad"
-VERSION="${MAIYULAO_CAD_VERSION:-v6.3.1}"
-INSTALL_DIR="${MAIYULAO_CAD_INSTALL_DIR:-$HOME/.local/bin}"
+VERSION="${MAIYULAO_CAD_VERSION:-v6.3.2}"
 PROXY="${GH_PROXY:-}"
 
 OS="$(uname -s)"
+OS_O="$(uname -o 2>/dev/null || true)"
 ARCH="$(uname -m)"
 
-case "$OS" in
-  Linux)  OS_TAG="linux" ;;
-  Darwin) OS_TAG="darwin" ;;
-  *)
-    echo "Unsupported OS: $OS (Windows users: use install.ps1)" >&2
-    exit 1
-    ;;
-esac
+IS_ANDROID=0
+if [ "$OS_O" = "Android" ] || [ -n "${TERMUX_VERSION:-}" ] || [ -d "/system/fonts" ]; then
+  IS_ANDROID=1
+fi
 
-case "$ARCH" in
-  x86_64|amd64)  ARCH_TAG="x86_64" ;;
-  aarch64|arm64)
-    if [ "$OS_TAG" = "darwin" ]; then ARCH_TAG="arm64"; else ARCH_TAG="aarch64"; fi
-    ;;
-  *)
-    echo "Unsupported architecture: $ARCH" >&2
-    exit 1
-    ;;
-esac
+if [ "$IS_ANDROID" = "1" ]; then
+  OS_TAG="android"
+  ARCH_TAG="aarch64"
+  DEFAULT_DIR="${PREFIX:-$HOME/.local}/bin"
+else
+  DEFAULT_DIR="$HOME/.local/bin"
+  case "$OS" in
+    Linux)  OS_TAG="linux" ;;
+    Darwin) OS_TAG="darwin" ;;
+    *)
+      echo "Unsupported OS: $OS (Windows users: use install.ps1)" >&2
+      exit 1
+      ;;
+  esac
+  case "$ARCH" in
+    x86_64|amd64)  ARCH_TAG="x86_64" ;;
+    aarch64|arm64)
+      if [ "$OS_TAG" = "darwin" ]; then ARCH_TAG="arm64"; else ARCH_TAG="aarch64"; fi
+      ;;
+    *)
+      echo "Unsupported architecture: $ARCH" >&2
+      exit 1
+      ;;
+  esac
+fi
 
+INSTALL_DIR="${MAIYULAO_CAD_INSTALL_DIR:-$DEFAULT_DIR}"
 ASSET="maiyulao-cad-${VERSION}-${OS_TAG}-${ARCH_TAG}.tar.gz"
 BASE="https://github.com/${REPO}/releases/download/${VERSION}"
 if [ -n "$PROXY" ]; then

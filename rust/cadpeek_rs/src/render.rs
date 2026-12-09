@@ -305,21 +305,53 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
 }
 
 pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
-    let candidates: Vec<String> = if let Some(p) = font_path {
-        vec![
-            p.to_string(),
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-            "/usr/share/fonts/truetype/arphic/uming.ttc".to_string(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
-        ]
-    } else {
-        vec![
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc".to_string(),
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc".to_string(),
-            "/usr/share/fonts/truetype/arphic/uming.ttc".to_string(),
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".to_string(),
-        ]
-    };
+    let mut candidates: Vec<String> = Vec::with_capacity(24);
+    if let Some(p) = font_path {
+        if !p.is_empty() {
+            candidates.push(p.to_string());
+        }
+    }
+    for env_k in ["MAIYULAO_CAD_FONT", "CADPEEK_CJK_FONT"] {
+        if let Ok(v) = std::env::var(env_k) {
+            if !v.is_empty() {
+                candidates.push(v);
+            }
+        }
+    }
+    // Cross-platform native CJK & Latin fallback font paths: Linux, macOS, Windows, Android
+    for p in [
+        // Linux (Ubuntu/Debian/Arch/Fedora/Alpine)
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        // macOS
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf",
+        // Windows
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+        "C:\\Windows\\Fonts\\Deng.ttf",
+        // Android
+        "/system/fonts/NotoSansCJK-Regular.ttc",
+        "/system/fonts/NotoSansSC-Regular.otf",
+        "/system/fonts/DroidSansFallback.ttf",
+        // Latin fallbacks
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+    ] {
+        candidates.push(p.to_string());
+    }
     for cand in candidates {
         let p = Path::new(&cand);
         if !p.is_file() {
@@ -1346,8 +1378,13 @@ impl<'a> RenderCtx<'a> {
             }
             EntityType::Arc(ar) => {
                 let r = ar.radius.abs();
-                let mut sweep = (ar.end_angle - ar.start_angle).rem_euclid(TAU);
-                if sweep < 1e-9 {
+                let raw_diff = ar.end_angle - ar.start_angle;
+                let mut sweep = raw_diff.rem_euclid(TAU);
+                if sweep < 1e-6 {
+                    // Degenerate zero-length ARC (start_angle == end_angle): skip instead of drawing a phantom 360° circle
+                    if raw_diff.abs() < 1e-4 {
+                        return;
+                    }
                     sweep = TAU;
                 }
                 let arc_px = r * sweep * px_scale;
