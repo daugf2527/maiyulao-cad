@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Run comprehensive cadpeek v4 verification across all 24 downloaded public standard DWGs."""
+"""Run comprehensive maiyulao-cad verification across all 24 downloaded public standard DWGs."""
 
 from __future__ import annotations
 
@@ -153,7 +153,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
 def _render_md(report: dict[str, Any]) -> str:
     s = report["summary"]
     lines = [
-        "# cadpeek v4.0.0 International Public Standard DWG Test Suite",
+        "# Maiyulao CAD (maiyulao-cad) International Public Standard DWG Test Suite",
         "",
         f"- **Suite Root**: `{report['root']}`",
         f"- **Total Public DWGs**: {s['total']} (**{s['passed']}/{s['total']} passed, {s['pass_rate_pct']}%**)",

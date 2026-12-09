@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/内核-纯%20Rust%2014MB-orange)](./rust/cadpeek_rs)
+[![Rust](https://img.shields.io/badge/内核-纯%20Rust%20~19MB-orange)](./rust/cadpeek_rs)
 
 [English](./README.md) | **简体中文**
 
@@ -17,7 +17,7 @@
 
 **卖鱼佬看图王（`maiyulao-cad`）** 是一套**纯 Rust 原生驱动**的 CAD 图纸解析、渲染、矢量 PDF、工程算量审图与版本对比工具包。**无需 AutoCAD、无需 ODAFileConverter、无需 Xvfb 桌面环境、无需 500 MB 庞大的 Python/Qt 运行时**，直接原生读取二进制 `.dwg`（R12–R2018+ / AC1009–AC1032）与 `.dxf` 图纸。
 
-既可以作为 **14 MB 独立单文件命令行工具**直接拷到任意服务器（含内网离线环境）开箱即用，也同步提供 **Python（`pip` / SDK / MCP / FastAPI）**、**Node.js（`npm` / `npx`）**、**Rust（`cargo`）** 与 **Docker** 全渠道分发形态。
+既可以作为 **~19 MB 独立单文件命令行工具**直接拷到任意服务器（含内网离线环境）开箱即用，也同步提供 **Python（`pip` / SDK / MCP / FastAPI）**、**Node.js（`npm` / `npx`）**、**Rust（`cargo`）** 与 **Docker** 全渠道分发形态。版本更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ![卖鱼佬看图王 公开 DWG 渲染实测展示](./docs/showcase_public.jpg)
 
@@ -33,7 +33,7 @@
     - `stats --instances`：展开后的块与 `MINSERT` 实例级坐标及 `ATTRIB` 属性清单（`maiyulao-cad stats --instances`）。
     - `loops`：闭合多边形环提取、基于 `i_overlay` 的精确净面积并集、`$INSUNITS` 自动换算 `area_m2` 及环内文本绑定（`maiyulao-cad loops`）。
   - **15 大工具纯 Rust MCP 完整对齐**：零 Python 原生 `maiyulao-cad mcp` 与轻量级 `pip install maiyulao-cad`（重型旧栈 `ezdxf`/`pymupdf`/`shapely` 移入可选 `[legacy]`）。
-- **14 MB 独立单文件二进制（仅依赖 `libc / libm`）**：彻底替代传统 ~487 MB 巨无霸依赖栈（`ODAFileConverter + Qt + ezdxf + PyMuPDF + Shapely + NumPy`），体积瘦身 **35×**、实测提速 **5×～25×**，20 MB+ 超大地形管网图 2–3 秒出图绝不卡死。
+- **~19 MB 独立单文件二进制（仅依赖 `libc / libm`）**：彻底替代传统 ~487 MB 巨无霸依赖栈（`ODAFileConverter + Qt + ezdxf + PyMuPDF + Shapely + NumPy`），体积瘦身 **25×**、实测提速 **5×～25×**，20 MB+ 超大地形管网图 2–4 秒出图绝不卡死。
 - **高保真无头 2D 渲染与可检索矢量 PDF**：
   - `acadrust` 原生直读二进制 DWG/DXF，`tiny-skia + fontdue` 无头光栅渲染，`krilla` 纯 Rust 导出矢量 PDF（自动中文字体子集化 + `ToUnicode` CMap，中文可直接复制检索）。
   - 完整支持 PaperSpace 多视口（`VIEWPORT`）裁剪、`.ctb` 打印样式表、虚线/点划线/中心线、`HATCH` 真矢量填充花纹（`ANSI31–38`、`AR-CONC`、`AR-SAND`、`GRAVEL`、`EARTH` 等）与纯色/渐变真彩填充、合并单元格 `ACAD_TABLE`（含 `FIELD` 公式字段还原）、`MULTILEADER` 引线箭头、`Wipeout` 白底遮罩、`XClip` 裁剪、镜像 OCS（`Z = -1`）与 `$UCSXDIR` 倒斜图自动旋正。
@@ -102,7 +102,15 @@ pip install "maiyulao-cad[server]"
 cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
 ```
 
-### 5. 源码编译
+### 5. Docker（零 ODA / 零 Xvfb，~80 MB 纯 Rust 极简镜像）
+
+```bash
+docker build -t maiyulao-cad .
+docker run --rm -v "$PWD:/work" maiyulao-cad inspect /work/drawing.dwg --json
+docker run --rm -i -v "$PWD:/work" maiyulao-cad mcp
+```
+
+### 6. 源码编译
 
 ```bash
 git clone https://github.com/daugf2527/maiyulao-cad.git
@@ -146,31 +154,31 @@ maiyulao-cad stats drawing.dwg --csv-dir ./csv --json
 # 9. 两版本对比 + CAD 修订云线红线图（PDF / JPG）
 maiyulao-cad diff v1.dwg v2.dwg --pdf redline.pdf --jpg redline.jpg
 
-# 10. v7.0.0: GIS 瓦片金字塔 + Leaflet 交互地图浏览（AcDbGeoData + R*-Tree）
+# 10. GIS 瓦片金字塔 + Leaflet 交互地图浏览（AcDbGeoData + R*-Tree）
 maiyulao-cad tile drawing.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png
 
-# 11. v7.0.0: 多图框识别与按图框批量拆图（JPG / 矢量 PDF）
+# 11. 多图框识别与按图框批量拆图（JPG / 矢量 PDF）
 maiyulao-cad frames drawing.dwg --json
 maiyulao-cad crop drawing.dwg --split-frames -o ./split_jpgs
 maiyulao-cad pdf drawing.dwg --split-frames -o ./split_pdfs
 
-# 12. v7.0.0: 多核并行批量建库与跨图纸秒级检索
+# 12. 多核并行批量建库与跨图纸秒级检索
 maiyulao-cad batch ./drawings -o ./catalog --recursive
 maiyulao-cad catalog-search ./catalog "C30" --json
 
-# 13. v7.0.2: AI Agent 原生参数自省（schema）与标准 Skill 指南
+# 13. AI Agent 原生参数自省（schema）与标准 Skill 指南
 maiyulao-cad schema
 maiyulao-cad schema crop
 # Agent 读图标准作业规范见 skills/maiyulao-cad/SKILL.md
 
-# 14. v7.1.0: 原生纯 Rust MCP、Claude 插件、矢量 SVG、像素标签框、图纸体检与审图批注
+# 14. 像素标签框、矢量 SVG、客观图纸体检与无损审图批注
 maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # 导出带像素坐标的标签 JSON
 maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # 按图层分组的纯矢量 SVG
 maiyulao-cad health drawing.dwg --json                                  # 0-100 客观工程图纸体检评分与分级
 maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,核对净距" --include-audit --json  # UTF-8 与 PaperSpace 安全
 
-# 15. v8.0.0: Clean Scene-IR AI 三大通用原语 (`query` / `stats --instances` / `loops`) 与 15 工具纯 Rust MCP
-maiyulao-cad mcp                                                        # 原生纯 Rust JSON-RPC 2.0 stdio MCP（15 大工具完整对齐）
+# 15. Clean Scene-IR AI 三大通用原语 (`query` / `stats --instances` / `loops`) 与 15 工具纯 Rust MCP
+maiyulao-cad mcp                                                        # 原生纯 Rust JSON-RPC 2.0 stdio MCP（15 大工具，双帧协议）
 maiyulao-cad query drawing.dwg --bbox 0,0,1000,800 --layer WALL --json  # R*-tree 空间实体查询（零静默截断）
 maiyulao-cad stats drawing.dwg --instances --block VALVE --json         # 展开后块/MINSERT 实例与 ATTRIB 属性清单
 maiyulao-cad loops drawing.dwg --min-area 1.0 --json                    # 闭合环提取、净面积 area_m2 与环内文本绑定
@@ -237,13 +245,13 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 基于 **900+ 张真实工程 DWG/DXF 图纸**（R12–R2018+，最大 41 MB / 48.6 万实体）及 [公开开源 DWG 测试集](./docs/benchmark_public_dwg_suite.md)（Autodesk / LibreCAD / mlightcad）实测：
 
-| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v6.3.3` 纯 Rust）** |
+| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v8.0.0` 纯 Rust）** |
 |---|---:|---:|
-| 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **14 MB** 单文件（仅依赖 `libc/libm`） |
+| 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **~19 MB** 单文件（仅依赖 `libc/libm`） |
 | 900+ 真实 DWG 全量压力测试 | 20 MB+ 大图易超时卡死 | **901 / 901 全通**（中位 **31 ms / 图**） |
-| 23.6 MB 地形总图（48.6 万实体） | 超时卡死（>4 分钟未出图） | **2.88 秒**（等高线 + 156 标注 + 一览表全出） |
+| 23.6 MB 地形总图（48.6 万实体） | 超时卡死（>4 分钟未出图） | **~3.4 秒**（等高线 + 148 像素标签 + 一览表全出） |
 | 30 张未知图纸随机盲测 | 29 / 30（`222.4 s`） | **30 / 30（`25.6 s`，快 8.7×）** |
-| 自动化回归测试 | — | **206 / 206 pytest 全绿** |
+| 自动化回归测试 | — | **80 Cargo + 221 Pytest 全绿**（`0` 处非测试 `.unwrap()`） |
 
 ---
 

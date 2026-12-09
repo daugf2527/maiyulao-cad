@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
+
+## [8.0.0] — Clean Scene-IR Architecture & Full Hardening
+
+### Architecture & New Universal AI Primitives
+- **Clean `scene_ir.rs` Single-Source-of-Truth Layer**: 8-slot LRU cache, O(N) `XClipIndex` (eliminating O(N_objects × N_inserts) scans), case-insensitive layers & `VPFROZEN`, `0`-layer inheritance from parent `INSERT`, `$INSUNITS` resolver, and `rstar::RTree` spatial index.
+- **3 New Zero-Domain-Coupling AI Primitives** (CLI + 15-tool Pure-Rust MCP + Python SDK):
+  - `maiyulao-cad query`: R*-tree spatial & layer/type/block entity query returning `handle`, exact `bbox`, and optional stroked vertices.
+  - `maiyulao-cad stats --instances`: Full per-`INSERT` & expanded `MINSERT` coordinates, rotation, scale, layer, and `ATTRIB` metadata.
+  - `maiyulao-cad loops`: Layer-filtered closed polygon extraction (`i_overlay` net union area, `$INSUNITS`-derived `area_m2`, vertex rings, and point-in-polygon `contained_texts`).
+- **15-Tool Pure-Rust MCP Parity**: Added `cad_query`, `cad_stats`, `cad_loops`, `cad_svg`, `cad_pdf`, `cad_annotate`; dual stdin/stdout framing (NDJSON + `Content-Length:` LSP headers).
+
+### Reliability, Geometry & Contract Hardening
+- **Zero Non-Test `.unwrap()` / `.expect()`**: Eliminated all 39 non-test panic sites across the Rust engine; hardened `.xlsx` sparse parsing (`MAX_XLSX_ROWS=5000, MAX_XLSX_COLS=200`), `parse_cell_ref` checked arithmetic, and ZIP local header bounds checks.
+- **Geometry Truth**: Fixed mirrored `Arc` bbox double-negation, mirrored `LwPolyline`/`Polyline2D` `bulge` inversion, rotated `INSERT` text angle, `XCLIP` clipping across renderers/labels/tiles, associative `"L=<>mm"` / `"Ø<>"` substitution, and hybrid ModelSpace + PaperSpace extraction.
+- **Zero Silent Truncation**: Explicit `total` / `returned` / `truncated` metadata across `inspect`, `search`, `query`, `stats --instances`, `loops`, `frames`, `audit`, `diff`; removed the 100-row table silent drop and standalone sparse-sheet table false discard.
+- **De-Domainized `health` & Hardened `annotate`**: Removed subjective title-block/design-notes score deductions; pinned revision clouds on exact defect coordinates while staggering only leader text endpoints; auto-upgrade pre-R2007 DXF to UTF-8 `AC1027` and route annotations into the active PaperSpace/ModelSpace layout.
+- **Python / Rust Unification & Installers**: Routed Python SDK unconditionally through `_rust_core`, unified `--norm` to `[0..1]`, moved `ezdxf`/`pymupdf`/`shapely` to optional `[legacy]`, fixed `\U+D800` surrogate, `\\M+5`, ACI `0` ByBlock, O(N) text dedup, 64-char SHA-256, and upgraded `install.ps1` / `install.sh` / `npm` postinstall to auto-resolve latest releases with `gh-proxy` fallback and `SHA256SUMS.txt` verification.
+
+## [7.1.0] — Embedded MCP, Plugin, SVG, Grounded Labels, Health & Annotate
+- Pure-Rust JSON-RPC 2.0 `stdio` MCP server (`maiyulao-cad mcp`), `.claude-plugin` marketplace manifest, `crop --labels-json` pixel-exact `fontdue` bounding boxes, layer-grouped vector `svg`, `health` scoring, and non-destructive `annotate` DXF writer.
+
+## [7.0.0 – 7.0.2] — Tile Pyramid, Multi-Frame Batch, SHX, Advanced Tables & Agent-Native CLI
+- Pure-Rust GIS tile pyramid (`tile` + `AcDbGeoData` + Leaflet preview + per-tile label index), `frames` / `--split-frames` / `batch` / `catalog-search`, recursive XREF & 3D mesh/AcGi proxy decoding, native `.shx` / BigFont bytecode decoder, diagonal headers / stitched long tables / OLE Excel extraction, compact `inspect --json`, `schema` introspection, and `skills/maiyulao-cad/SKILL.md`.
+
+## [6.0.0 – 6.3.6] — Pure-Rust Native Engine
+- Replaced the ~487 MB legacy ODA + Qt + Python stack with a standalone pure-Rust native engine (`acadrust` + `tiny-skia` + `fontdue` + `krilla` + `rstar` + `i_overlay`) supporting Windows, macOS, Linux, and Android.

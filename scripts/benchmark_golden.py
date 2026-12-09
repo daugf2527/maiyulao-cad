@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Stratified real-DWG golden benchmark harness for cadpeek v4.0.0.
+"""Stratified real-DWG golden benchmark harness for maiyulao-cad.
 
 Scans a directory tree of .dwg/.dxf files, stratifies a representative sample across
 DWG format versions (AC1014..AC1032) and file sizes (small/medium/large/mega), runs
@@ -211,7 +211,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
 def _render_markdown(report: dict[str, Any]) -> str:
     s = report["summary"]
     lines = [
-        "# cadpeek v4.0.0 Golden Real-DWG Benchmark",
+        "# Maiyulao CAD (maiyulao-cad) Golden Real-DWG Benchmark",
         "",
         f"- **Root**: `{report['root']}`",
         f"- **Sampled Drawings**: {s['total']} ({s['passed']}/{s['total']} passed, {s['pass_rate_pct']}%)",

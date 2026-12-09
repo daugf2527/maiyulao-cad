@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?label=CI)](https://github.com/daugf2527/maiyulao-cad/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Core-Pure%20Rust%2014MB-orange)](./rust/cadpeek_rs)
+[![Rust](https://img.shields.io/badge/Core-Pure%20Rust%20~19MB-orange)](./rust/cadpeek_rs)
 
 **English** | [简体中文](./README_ZH.md)
 
@@ -17,7 +17,7 @@
 
 **Maiyulao CAD (卖鱼佬看图王, `maiyulao-cad`)** reads binary AutoCAD `.dwg` (R12–R2018+ / AC1009–AC1032) and `.dxf` files **directly in pure Rust** — with **no AutoCAD, no ODA File Converter, no Xvfb, and no 500 MB Python/Qt/C++ runtime required**.
 
-Whether you are building an **AI Agent / MCP tool** that needs to inspect engineering drawings, batch-converting thousands of DWGs into searchable vector PDFs on headless Linux servers, or auditing dimensions and drawing revisions in CI, `maiyulao-cad` ships as a **14 MB single native binary** plus **Python (`pip`)**, **Node.js (`npm` / `npx`)**, **Rust (`cargo`)**, and **Docker** packages.
+Whether you are building an **AI Agent / MCP tool** that needs to inspect engineering drawings, batch-converting thousands of DWGs into searchable vector PDFs on headless Linux servers, or auditing dimensions and drawing revisions in CI, `maiyulao-cad` ships as a **~19 MB single native binary** plus **Python (`pip`)**, **Node.js (`npm` / `npx`)**, **Rust (`cargo`)**, and **Docker** packages. See [CHANGELOG.md](./CHANGELOG.md) for release history.
 
 ![Maiyulao CAD Public DWG Showcase](./docs/showcase_public.jpg)
 
@@ -33,7 +33,7 @@ Whether you are building an **AI Agent / MCP tool** that needs to inspect engine
     - `stats --instances`: Expanded block & `MINSERT` instance coordinates with `ATTRIB` metadata (`maiyulao-cad stats --instances`).
     - `loops`: Closed polygon loop extraction with `i_overlay` exact net union areas, `$INSUNITS`-derived `area_m2`, and `contained_texts` (`maiyulao-cad loops`).
   - **15-Tool Pure-Rust MCP Parity**: Zero-Python `maiyulao-cad mcp` JSON-RPC 2.0 `stdio` server + lightweight `pip install maiyulao-cad` Python wrapper routed unconditionally through `_rust_core` (legacy `ezdxf`/`pymupdf`/`shapely` moved to optional `[legacy]`).
-- **14 MB Standalone Native Binary (`libc` + `libm` only)**: Replaces the ~487 MB legacy stack (`ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF` + `Shapely` + `NumPy`), running **5×–25× faster** with zero crash/timeout hangs on 20 MB+ topographic site plans.
+- **~19 MB Standalone Native Binary (`libc` + `libm` only)**: Replaces the ~487 MB legacy stack (`ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF` + `Shapely` + `NumPy`), running **5×–25× faster** with zero crash/timeout hangs on 20 MB+ topographic site plans.
 - **High-Fidelity Headless 2D Raster & Vector PDF Rendering**:
   - Native binary DWG/DXF decoding via `acadrust`, rasterization via `tiny-skia` + `fontdue`, and searchable vector PDF with automatic CJK font subsetting (`ToUnicode` CMap) via `krilla`.
   - Native PaperSpace multi-`VIEWPORT` clipping, `.ctb` plot-style color/lineweight overrides, dashed/dotted/center/phantom linetypes, true vector `HATCH` patterns (`ANSI31–38`, `AR-CONC`, `AR-SAND`, `GRAVEL`, `EARTH`, etc.) + solid/gradient true colors, merged `ACAD_TABLE` cells with `FIELD` formula recovery, `MULTILEADER` arrows, `Wipeout`, `XClip`, mirrored OCS (`Z = -1`), and `$UCSXDIR` auto-straightening.
@@ -102,7 +102,15 @@ pip install "maiyulao-cad[server]"
 cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
 ```
 
-### 5. Build from Source
+### 5. Docker (Zero ODA / Zero Xvfb, ~80 MB Pure-Rust Image)
+
+```bash
+docker build -t maiyulao-cad .
+docker run --rm -v "$PWD:/work" maiyulao-cad inspect /work/drawing.dwg --json
+docker run --rm -i -v "$PWD:/work" maiyulao-cad mcp
+```
+
+### 6. Build from Source
 
 ```bash
 git clone https://github.com/daugf2527/maiyulao-cad.git
@@ -146,31 +154,31 @@ maiyulao-cad stats drawing.dwg --csv-dir ./csv --json
 # 9. Revision diff with CAD revision-cloud redline PDF & JPEG
 maiyulao-cad diff v1.dwg v2.dwg --pdf redline.pdf --jpg redline.jpg
 
-# 10. v7.0.0: Slippy / Deep-Zoom tile pyramid + Leaflet map viewer (AcDbGeoData & R*-Tree)
+# 10. Slippy / Deep-Zoom tile pyramid + Leaflet map viewer (AcDbGeoData & R*-Tree)
 maiyulao-cad tile drawing.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png
 
-# 11. v7.0.0: Detect multi-frame sheets & split into per-sheet JPG / PDF files
+# 11. Detect multi-frame sheets & split into per-sheet JPG / PDF files
 maiyulao-cad frames drawing.dwg --json
 maiyulao-cad crop drawing.dwg --split-frames -o ./split_jpgs
 maiyulao-cad pdf drawing.dwg --split-frames -o ./split_pdfs
 
-# 12. v7.0.0: Parallel batch catalog & instant cross-drawing search
+# 12. Parallel batch catalog & instant cross-drawing search
 maiyulao-cad batch ./drawings -o ./catalog --recursive
 maiyulao-cad catalog-search ./catalog "C30" --json
 
-# 13. v7.0.2: Agent-native machine schema introspection & standard Agent Skill
+# 13. Agent-native machine schema introspection & standard Agent Skill
 maiyulao-cad schema
 maiyulao-cad schema crop
 # See skills/maiyulao-cad/SKILL.md for the Agent-first CAD blueprint reading SOP.
 
-# 14. v7.1.0: Native stdio MCP, Claude Plugin, SVG, Grounded Labels, Health & DXF Review Annotator
+# 14. Grounded labels, vector SVG, objective health & non-destructive DXF review annotator
 maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # Grounded pixel/norm label boxes
 maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # Layer-grouped vector SVG
 maiyulao-cad health drawing.dwg --json                                  # 0-100 objective engineering hygiene score & grade
 maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,Check clearance" --include-audit --json  # UTF-8 PaperSpace-safe
 
-# 15. v8.0.0: Clean Scene-IR AI Primitives (`query`, `stats --instances`, `loops`) & 15-Tool Pure-Rust MCP
-maiyulao-cad mcp                                                        # Pure-Rust JSON-RPC 2.0 stdio MCP (15 tools)
+# 15. Clean Scene-IR AI Primitives (`query`, `stats --instances`, `loops`) & 15-Tool Pure-Rust MCP
+maiyulao-cad mcp                                                        # Pure-Rust JSON-RPC 2.0 stdio MCP (15 tools, dual framing)
 maiyulao-cad query drawing.dwg --bbox 0,0,1000,800 --layer WALL --json  # R*-tree spatial entity query (zero silent truncation)
 maiyulao-cad stats drawing.dwg --instances --block VALVE --json         # Expanded block/MINSERT instances + ATTRIBs
 maiyulao-cad loops drawing.dwg --min-area 1.0 --json                    # Closed loops, net union area_m2 & contained texts
@@ -237,13 +245,13 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 41 MB / 486,000+ entities) and the [public open-source DWG benchmark suite](./docs/benchmark_public_dwg_suite.md) (Autodesk / LibreCAD / mlightcad):
 
-| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v6.3.3` Pure Rust)** |
+| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v8.0.0` Pure Rust)** |
 |---|---:|---:|
-| Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **14 MB** single binary (`libc/libm` only) |
+| Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **~19 MB** single binary (`libc/libm` only) |
 | 900-DWG Batch Success | Slow / hangs on 20 MB+ files | **901 / 901 passed** (median **31 ms / drawing**) |
-| 23.6 MB Site Plan (486k entities) | Timeout (>4 min hung) | **2.88 s** (full contours + 156 labels + tables) |
+| 23.6 MB Site Plan (486k entities) | Timeout (>4 min hung) | **~3.4 s** (full contours + 148 grounded labels + tables) |
 | 30-File Unseen Blind Comparison | 29 / 30 passed (`222.4 s`) | **30 / 30 passed (`25.6 s`, 8.7× faster)** |
-| Automated Test Suite | — | **206 / 206 pytest passed** |
+| Automated Test Suite | — | **80 Cargo + 221 Pytest passed** (`0` non-test `.unwrap()`) |
 
 ---
 

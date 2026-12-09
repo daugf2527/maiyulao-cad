@@ -164,7 +164,11 @@ def test_t3_conv_bridge_and_ensure_dxf_wiring(tmp_path: Path, monkeypatch: pytes
             doc.saveas(str(out_dir / "input.dxf"))
             return mock.Mock(returncode=0, stdout="", stderr="")
 
-        with mock.patch("cadpeek.cache_store.subprocess.run", side_effect=_fake_subprocess_run):
+        with (
+            mock.patch("cadpeek.cache_store.find_oda_binary", return_value=Path("/usr/bin/ODAFileConverter")),
+            mock.patch("cadpeek.cache_store.shutil.which", return_value="/usr/bin/xvfb-run"),
+            mock.patch("cadpeek.cache_store.subprocess.run", side_effect=_fake_subprocess_run),
+        ):
             dxf_out, _sig = ensure_dxf(src_dwg, cache_dir=tmp_path / "cache")
             assert dxf_out.is_file()
             assert len(oda_seen_inputs) == 1
