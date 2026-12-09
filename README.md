@@ -137,6 +137,18 @@ maiyulao-cad stats drawing.dwg --csv-dir ./csv --json
 
 # 9. Revision diff with CAD revision-cloud redline PDF & JPEG
 maiyulao-cad diff v1.dwg v2.dwg --pdf redline.pdf --jpg redline.jpg
+
+# 10. v7.0.0: Slippy / Deep-Zoom tile pyramid + Leaflet map viewer (AcDbGeoData & R*-Tree)
+maiyulao-cad tile drawing.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png
+
+# 11. v7.0.0: Detect multi-frame sheets & split into per-sheet JPG / PDF files
+maiyulao-cad frames drawing.dwg --json
+maiyulao-cad crop drawing.dwg --split-frames -o ./split_jpgs
+maiyulao-cad pdf drawing.dwg --split-frames -o ./split_pdfs
+
+# 12. v7.0.0: Parallel batch catalog & instant cross-drawing search
+maiyulao-cad batch ./drawings -o ./catalog --recursive
+maiyulao-cad catalog-search ./catalog "C30" --json
 ```
 
 ### Python SDK & AI Agent / MCP

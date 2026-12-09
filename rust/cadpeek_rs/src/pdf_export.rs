@@ -924,21 +924,34 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     self.fill_path(&p, fcol, alpha, FillRule::EvenOdd);
                 }
             }
-            EntityType::Face3D(f) => {
-                let mut pb = PathBuilder::new();
-                let pts = [f.first_corner, f.second_corner, f.third_corner, f.fourth_corner];
-                for (i, pt) in pts.iter().enumerate() {
-                    let (wx, wy) = mat.apply(pt.x, pt.y);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    if i == 0 {
-                        pb.move_to(sx, sy);
-                    } else {
-                        pb.line_to(sx, sy);
+            EntityType::Mesh(_)
+            | EntityType::PolyfaceMesh(_)
+            | EntityType::PolygonMesh(_)
+            | EntityType::Face3D(_) => {
+                let edges = crate::fidelity_ext::collect_mesh_wireframe_edges(e);
+                for chunk in edges.chunks(4096) {
+                    let mut pb = PathBuilder::new();
+                    let mut any = false;
+                    for &(p0, p1) in chunk {
+                        let (wx0, wy0) = mat.apply(p0.0, p0.1);
+                        let (wx1, wy1) = mat.apply(p1.0, p1.1);
+                        let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
+                        let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
+                        if sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite() {
+                            pb.move_to(sx0, sy0);
+                            pb.line_to(sx1, sy1);
+                            any = true;
+                        }
                     }
-                }
-                pb.close();
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
+                    if any {
+                        if let Some(p) = pb.finish() {
+                            let d = dash.as_ref().map(|sd| StrokeDash {
+                                array: sd.array.clone(),
+                                offset: sd.offset,
+                            });
+                            self.stroke_path(&p, col, lw, d);
+                        }
+                    }
                 }
             }
             EntityType::Hatch(h) => {
@@ -1768,6 +1781,112 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                     self.stroke_path(&p, col, lw, None);
                 }
             }
+            EntityType::Extended(_) | EntityType::Unknown(_) => {
+                if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
+                    if !pf.polylines.is_empty() || !pf.texts.is_empty() {
+                        for poly in &pf.polylines {
+                            if poly.len() < 2 {
+                                continue;
+                            }
+                            let mut pb = PathBuilder::new();
+                            let mut moved = false;
+                            for &(px, py) in poly {
+                                let (wx, wy) = mat.apply(px, py);
+                                let (sx, sy) = self.vp.world_to_pt(wx, wy);
+                                if sx.is_finite() && sy.is_finite() {
+                                    if !moved {
+                                        pb.move_to(sx, sy);
+                                        moved = true;
+                                    } else {
+                                        pb.line_to(sx, sy);
+                                    }
+                                }
+                            }
+                            if moved {
+                                if let Some(p) = pb.finish() {
+                                    let d = dash.as_ref().map(|sd| StrokeDash {
+                                        array: sd.array.clone(),
+                                        offset: sd.offset,
+                                    });
+                                    self.stroke_path(&p, col, lw, d);
+                                }
+                            }
+                        }
+                        for (tx, ty, th, txt) in &pf.texts {
+                            let trimmed = txt.trim();
+                            if !trimmed.is_empty() {
+                                let (wx, wy) = mat.apply(*tx, *ty);
+                                self.draw_text_styled(
+                                    trimmed,
+                                    wx,
+                                    wy,
+                                    th.abs().max(1.0) * mat_scale,
+                                    0.0,
+                                    0.85,
+                                    0.0,
+                                    0.0,
+                                    None,
+                                    col,
+                                );
+                            }
+                        }
+                    } else if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                        let mut pb = PathBuilder::new();
+                        let mut moved = false;
+                        for &(bx, by) in &corners {
+                            let (wx, wy) = mat.apply(bx, by);
+                            let (sx, sy) = self.vp.world_to_pt(wx, wy);
+                            if sx.is_finite() && sy.is_finite() {
+                                if !moved {
+                                    pb.move_to(sx, sy);
+                                    moved = true;
+                                } else {
+                                    pb.line_to(sx, sy);
+                                }
+                            }
+                        }
+                        pb.close();
+                        if let Some(p) = pb.finish() {
+                            self.stroke_path(
+                                &p,
+                                [138, 152, 172],
+                                lw.min(0.45),
+                                Some(StrokeDash {
+                                    array: vec![3.0, 2.5],
+                                    offset: 0.0,
+                                }),
+                            );
+                        }
+                        let label = pf
+                            .placeholder_label
+                            .unwrap_or_else(|| format!("[PROXY: {}]", pf.class_name));
+                        let (cx, cy) = mat.apply(0.5 * (x0 + x1), 0.5 * (y0 + y1));
+                        let (p0x, p0y) = self.vp.world_to_pt(cx, cy);
+                        let (corner_x, corner_y) = {
+                            let (wx, wy) = mat.apply(x1, y1);
+                            self.vp.world_to_pt(wx, wy)
+                        };
+                        let box_w_pt = (corner_x - p0x).abs() * 2.0;
+                        let box_h_pt = (corner_y - p0y).abs() * 2.0;
+                        if box_w_pt >= 24.0 && box_h_pt >= 10.0 {
+                            let h_cad = ((box_h_pt * 0.35).clamp(4.0, 9.0) as f64) / self.vp.scale.max(1e-9);
+                            self.draw_text_styled(
+                                &label,
+                                cx,
+                                cy,
+                                h_cad,
+                                0.0,
+                                0.85,
+                                0.5,
+                                0.5,
+                                None,
+                                [110, 125, 145],
+                            );
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2021,7 +2140,7 @@ fn render_layout_into_pdf_doc(
             surface: &mut surface,
             font,
             base_lw: if vis_count > 60_000 { 0.26 } else { 0.36 },
-            skip_hatch: vis_count > 80_000,
+            skip_hatch: vis_count > 250_000,
             subpixel_cull: vis_count > 60_000,
             vp_frozen_layers: HashSet::new(),
             drawn: 0,

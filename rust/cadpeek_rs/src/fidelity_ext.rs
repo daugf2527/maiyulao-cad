@@ -1,0 +1,1698 @@
+//! P1 Fidelity Extensions:
+//! 1. Recursive External Reference (XREF) path resolution & cycle-guarded loader.
+//! 2. 3D `MESH` / `POLYFACE` / `POLYGONMESH` / `3DFACE` 2D wireframe projection.
+//! 3. `ACAD_PROXY_ENTITY` / `Extended` / `Unknown` AcGi stream & DXF fallback extractor.
+//! 4. Chunked unlimited-vertex polyline stroke helper (removes 8192-vertex cap).
+
+use crate::{build_layer_states, build_text_style_map, load_cad_doc, LayerState};
+use acadrust::entities::ExtendedEntityData;
+use acadrust::types::Vector3;
+use acadrust::{CadDocument, EntityType};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::TAU;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Default maximum recursion depth when resolving nested external references.
+pub const DEFAULT_XREF_MAX_DEPTH: usize = 4;
+
+/// Maximum number of deduplicated 2D wireframe edges emitted for a single mesh entity.
+pub const MAX_MESH_WIREFRAME_EDGES: usize = 200_000;
+
+/// Default overlapping vertex chunk size for unlimited polyline stroking.
+pub const DEFAULT_POLYLINE_CHUNK_SIZE: usize = 4096;
+
+// ============================================================================
+// 1. Recursive External Reference (XREF) Resolver
+// ============================================================================
+
+/// A resolved external reference drawing with precomputed layer/text-style tables
+/// and recursively resolved nested child XREFs.
+#[derive(Clone)]
+pub struct ResolvedXref {
+    pub block_name: String,
+    pub raw_xref_path: String,
+    pub resolved_path: PathBuf,
+    pub is_overlay: bool,
+    pub doc: Arc<CadDocument>,
+    pub layer_states: HashMap<String, LayerState>,
+    pub text_styles: HashMap<String, (f64, f64)>,
+    pub children: Vec<ResolvedXref>,
+}
+
+/// Resolution status report for a single XREF block record in a CAD document.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct XrefStatusItem {
+    pub block_name: String,
+    pub raw_xref_path: String,
+    pub resolved_path: Option<String>,
+    pub found: bool,
+    pub is_overlay: bool,
+}
+
+#[derive(Clone)]
+struct CachedXrefDoc {
+    doc: Arc<CadDocument>,
+    layer_states: HashMap<String, LayerState>,
+    text_styles: HashMap<String, (f64, f64)>,
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_windows_absolute(normalized: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        || normalized.starts_with("//")
+}
+
+fn parent_search_dir(parent_path: &Path) -> PathBuf {
+    if parent_path.is_dir() {
+        return parent_path.to_path_buf();
+    }
+    match parent_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
+    if filename.is_empty() || !dir.is_dir() {
+        return None;
+    }
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            if name.eq_ignore_ascii_case(filename) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an XREF path stored in a DWG/DXF `BlockRecord` against `parent_path`.
+///
+/// Search order:
+/// 1. Exact path (after normalizing `\` to `/`)
+/// 2. Relative to `parent_path`'s directory
+/// 3. Basename inside `parent_path`'s directory (exact, then case-insensitive)
+/// 4. Sibling `xref/`, `XREF/`, or `底图/` subfolders (exact, then case-insensitive)
+pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+
+    // (1) Exact path if it exists directly on this host.
+    let direct = Path::new(&normalized);
+    if direct.is_file() {
+        return Some(canonicalize_best_effort(direct));
+    }
+
+    let parent_dir = parent_search_dir(parent_path);
+
+    // (2) Relative to parent_path.parent().
+    if !normalized.starts_with('/') && !is_windows_absolute(&normalized) {
+        let rel = parent_dir.join(&normalized);
+        if rel.is_file() {
+            return Some(canonicalize_best_effort(&rel));
+        }
+    }
+
+    // Extract basename robustly even for Windows drive/UNC paths on POSIX.
+    let basename = normalized
+        .rsplit('/')
+        .find(|seg| !seg.is_empty())?;
+
+    // (3) Basename in parent directory (with case-insensitive fallback).
+    if let Some(found) = find_file_in_dir(&parent_dir, basename) {
+        return Some(canonicalize_best_effort(&found));
+    }
+
+    // (4) Sibling xref/ / XREF/ / 底图/ subfolders.
+    for sub in ["xref", "XREF", "底图"] {
+        let sub_dir = parent_dir.join(sub);
+        if let Some(found) = find_file_in_dir(&sub_dir, basename) {
+            return Some(canonicalize_best_effort(&found));
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&parent_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if name.eq_ignore_ascii_case("xref") || name == "底图" {
+                    if let Some(found) = find_file_in_dir(&path, basename) {
+                        return Some(canonicalize_best_effort(&found));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Report resolved vs missing XREFs for all external-reference block records in `doc`.
+pub fn collect_xref_status_rs(doc: &CadDocument, parent_path: &Path) -> Vec<XrefStatusItem> {
+    let mut items = Vec::new();
+    for br in doc.block_records.iter() {
+        let is_xref = br.flags.is_xref || br.flags.is_xref_overlay || !br.xref_path.trim().is_empty();
+        if !is_xref {
+            continue;
+        }
+        let resolved = resolve_xref_path(&br.xref_path, parent_path);
+        items.push(XrefStatusItem {
+            block_name: br.name.clone(),
+            raw_xref_path: br.xref_path.clone(),
+            resolved_path: resolved.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            found: resolved.is_some(),
+            is_overlay: br.flags.is_xref_overlay,
+        });
+    }
+    items
+}
+
+/// Recursively resolve and load external references (XREFs) from `doc`.
+///
+/// Guards against circular XREF graphs via a canonicalized ancestor `HashSet<PathBuf>`
+/// and caps recursion at `max_depth` (caller default: `DEFAULT_XREF_MAX_DEPTH = 4`).
+pub fn resolve_xrefs_rs(
+    doc: &CadDocument,
+    parent_path: &Path,
+    max_depth: usize,
+) -> Vec<ResolvedXref> {
+    if max_depth == 0 {
+        return Vec::new();
+    }
+    let mut active_stack = HashSet::new();
+    if !parent_path.as_os_str().is_empty() {
+        active_stack.insert(canonicalize_best_effort(parent_path));
+    }
+    let mut cache: HashMap<PathBuf, CachedXrefDoc> = HashMap::new();
+    resolve_xrefs_inner(doc, parent_path, 0, max_depth, &mut active_stack, &mut cache)
+}
+
+fn resolve_xrefs_inner(
+    doc: &CadDocument,
+    parent_path: &Path,
+    depth: usize,
+    max_depth: usize,
+    active_stack: &mut HashSet<PathBuf>,
+    cache: &mut HashMap<PathBuf, CachedXrefDoc>,
+) -> Vec<ResolvedXref> {
+    if depth >= max_depth {
+        return Vec::new();
+    }
+
+    let mut resolved_list = Vec::new();
+    for br in doc.block_records.iter() {
+        if br.xref_path.trim().is_empty() {
+            continue;
+        }
+        let Some(resolved_path) = resolve_xref_path(&br.xref_path, parent_path) else {
+            continue;
+        };
+        let canon = canonicalize_best_effort(&resolved_path);
+        if active_stack.contains(&canon) {
+            continue;
+        }
+
+        let cached = if let Some(hit) = cache.get(&canon) {
+            hit.clone()
+        } else {
+            let Ok((child_doc, _probe)) = load_cad_doc(&canon) else {
+                continue;
+            };
+            let entry = CachedXrefDoc {
+                layer_states: build_layer_states(&child_doc),
+                text_styles: build_text_style_map(&child_doc),
+                doc: Arc::new(child_doc),
+            };
+            cache.insert(canon.clone(), entry.clone());
+            entry
+        };
+
+        active_stack.insert(canon.clone());
+        let children = resolve_xrefs_inner(
+            &cached.doc,
+            &canon,
+            depth + 1,
+            max_depth,
+            active_stack,
+            cache,
+        );
+        active_stack.remove(&canon);
+
+        resolved_list.push(ResolvedXref {
+            block_name: br.name.clone(),
+            raw_xref_path: br.xref_path.clone(),
+            resolved_path: canon,
+            is_overlay: br.flags.is_xref_overlay,
+            doc: cached.doc,
+            layer_states: cached.layer_states,
+            text_styles: cached.text_styles,
+            children,
+        });
+    }
+
+    resolved_list
+}
+
+// ============================================================================
+// 2. 3D MESH / POLYFACE / POLYGONMESH / 3DFACE 2D Wireframe Projection
+// ============================================================================
+
+struct WireframeEdgeCollector {
+    seen: HashSet<((i64, i64), (i64, i64))>,
+    edges: Vec<((f64, f64), (f64, f64))>,
+    max_edges: usize,
+}
+
+impl WireframeEdgeCollector {
+    fn new(max_edges: usize) -> Self {
+        Self {
+            seen: HashSet::new(),
+            edges: Vec::new(),
+            max_edges,
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.edges.len() >= self.max_edges
+    }
+
+    #[inline]
+    fn quantize(x: f64, y: f64) -> Option<(i64, i64)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        const SCALE: f64 = 1_000_000.0;
+        const BOUND: f64 = (i64::MAX / 2) as f64;
+        let qx = (x * SCALE).round().clamp(-BOUND, BOUND) as i64;
+        let qy = (y * SCALE).round().clamp(-BOUND, BOUND) as i64;
+        Some((qx, qy))
+    }
+
+    fn push_edge(&mut self, a: Vector3, b: Vector3) {
+        if self.is_full() {
+            return;
+        }
+        let Some(ka) = Self::quantize(a.x, a.y) else {
+            return;
+        };
+        let Some(kb) = Self::quantize(b.x, b.y) else {
+            return;
+        };
+        if ka == kb {
+            return;
+        }
+        let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+        if self.seen.insert(key) {
+            self.edges.push(((a.x, a.y), (b.x, b.y)));
+        }
+    }
+}
+
+/// Project a 3D mesh/face entity (`Mesh`, `PolyfaceMesh`, `PolygonMesh`, `Face3D`)
+/// into deduplicated 2D `(x, y)` wireframe segments, capped at `MAX_MESH_WIREFRAME_EDGES` (200,000).
+pub fn collect_mesh_wireframe_edges(entity: &EntityType) -> Vec<((f64, f64), (f64, f64))> {
+    collect_mesh_wireframe_edges_capped(entity, MAX_MESH_WIREFRAME_EDGES)
+}
+
+/// Same as [`collect_mesh_wireframe_edges`] with an explicit edge cap.
+pub fn collect_mesh_wireframe_edges_capped(
+    entity: &EntityType,
+    max_edges: usize,
+) -> Vec<((f64, f64), (f64, f64))> {
+    if max_edges == 0 {
+        return Vec::new();
+    }
+    let mut collector = WireframeEdgeCollector::new(max_edges);
+    match entity {
+        EntityType::Face3D(face) => {
+            let corners = [
+                face.first_corner,
+                face.second_corner,
+                face.third_corner,
+                face.fourth_corner,
+            ];
+            let hidden = [
+                face.invisible_edges.is_first_invisible(),
+                face.invisible_edges.is_second_invisible(),
+                face.invisible_edges.is_third_invisible(),
+                face.invisible_edges.is_fourth_invisible(),
+            ];
+            for i in 0..4 {
+                if !hidden[i] {
+                    collector.push_edge(corners[i], corners[(i + 1) % 4]);
+                }
+            }
+        }
+        EntityType::PolyfaceMesh(mesh) => {
+            let vlen = mesh.vertices.len();
+            for face in &mesh.faces {
+                if collector.is_full() {
+                    break;
+                }
+                let raw = [
+                    face.index1,
+                    face.index2,
+                    face.index3,
+                    if face.is_quad() { face.index4 } else { 0 },
+                ];
+                let active: Vec<i16> = raw.into_iter().filter(|&idx| idx != 0).collect();
+                let count = active.len();
+                if count < 2 {
+                    continue;
+                }
+                for i in 0..count {
+                    let start_raw = active[i];
+                    if start_raw < 0 {
+                        // Negative index marks the edge starting at this vertex as invisible.
+                        continue;
+                    }
+                    let end_raw = active[(i + 1) % count];
+                    let s_idx = start_raw.unsigned_abs() as usize;
+                    let e_idx = end_raw.unsigned_abs() as usize;
+                    if s_idx >= 1 && s_idx <= vlen && e_idx >= 1 && e_idx <= vlen {
+                        collector.push_edge(
+                            mesh.vertices[s_idx - 1].location,
+                            mesh.vertices[e_idx - 1].location,
+                        );
+                    }
+                }
+            }
+        }
+        EntityType::PolygonMesh(mesh) => {
+            let m = mesh.m_vertex_count.max(0) as usize;
+            let n = mesh.n_vertex_count.max(0) as usize;
+            if m > 0 && n > 0 {
+                let closed_m = mesh.is_closed_m() && m >= 2;
+                let closed_n = mesh.is_closed_n() && n >= 2;
+                let n_edges = if closed_n { n } else { n.saturating_sub(1) };
+                let m_edges = if closed_m { m } else { m.saturating_sub(1) };
+
+                // Edges along N direction (within each M row)
+                for r in 0..m {
+                    if collector.is_full() {
+                        break;
+                    }
+                    for c in 0..n_edges {
+                        let next_c = (c + 1) % n;
+                        if let (Some(a), Some(b)) =
+                            (mesh.vertices.get(r * n + c), mesh.vertices.get(r * n + next_c))
+                        {
+                            collector.push_edge(a.location, b.location);
+                        }
+                    }
+                }
+
+                // Edges along M direction (within each N column)
+                for r in 0..m_edges {
+                    if collector.is_full() {
+                        break;
+                    }
+                    let next_r = (r + 1) % m;
+                    for c in 0..n {
+                        if let (Some(a), Some(b)) =
+                            (mesh.vertices.get(r * n + c), mesh.vertices.get(next_r * n + c))
+                        {
+                            collector.push_edge(a.location, b.location);
+                        }
+                    }
+                }
+            }
+        }
+        EntityType::Mesh(mesh) => {
+            let vlen = mesh.vertices.len();
+            for edge in &mesh.edges {
+                if collector.is_full() {
+                    break;
+                }
+                if edge.start < vlen && edge.end < vlen {
+                    collector.push_edge(mesh.vertices[edge.start], mesh.vertices[edge.end]);
+                }
+            }
+            for face in &mesh.faces {
+                if collector.is_full() {
+                    break;
+                }
+                let k = face.vertices.len();
+                if k < 2 {
+                    continue;
+                }
+                for i in 0..k {
+                    let s = face.vertices[i];
+                    let e = face.vertices[(i + 1) % k];
+                    if s < vlen && e < vlen {
+                        collector.push_edge(mesh.vertices[s], mesh.vertices[e]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    collector.edges
+}
+
+// ============================================================================
+// 3. Proxy Entity (ACAD_PROXY_ENTITY / Extended / Unknown) Fallback Extractor
+// ============================================================================
+
+/// Extracted 2D geometry, text, and fallback placeholder info for a proxy/extended/unknown entity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProxyFallback {
+    pub class_name: String,
+    pub polylines: Vec<Vec<(f64, f64)>>,
+    /// `(x, y, height, text)`
+    pub texts: Vec<(f64, f64, f64, String)>,
+    pub bounds: Option<((f64, f64), (f64, f64))>,
+    pub is_placeholder: bool,
+    pub placeholder_label: Option<String>,
+}
+
+/// Extract 2D geometry and text from `EntityType::Extended` (including `ACAD_PROXY_ENTITY`
+/// AcGi proxy graphics streams and structured extended variants) and `EntityType::Unknown`.
+///
+/// Returns `None` for standard non-proxy/non-extended entities.
+pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
+    let class_name = match e {
+        EntityType::Extended(ext) => match &ext.data {
+            ExtendedEntityData::Proxy(p) if !p.dxf_subclass.trim().is_empty() => {
+                p.dxf_subclass.trim().to_string()
+            }
+            ExtendedEntityData::RegisteredClass(r) if !r.dxf_name.trim().is_empty() => {
+                r.dxf_name.trim().to_string()
+            }
+            ExtendedEntityData::RegisteredClass(r) if !r.cpp_class_name.trim().is_empty() => {
+                r.cpp_class_name.trim().to_string()
+            }
+            _ => ext.class_name().to_string(),
+        },
+        EntityType::Unknown(u) => {
+            if u.dxf_name.trim().is_empty() {
+                "UNKNOWN".to_string()
+            } else {
+                u.dxf_name.trim().to_string()
+            }
+        }
+        _ => return None,
+    };
+
+    let mut polylines: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut texts: Vec<(f64, f64, f64, String)> = Vec::new();
+    let mut bounds: Option<((f64, f64), (f64, f64))> = None;
+
+    // 1. Try AcGi binary proxy graphics stream from ProxyEntityData::graphics or common.graphic_data.
+    if let EntityType::Extended(ext) = e {
+        if let ExtendedEntityData::Proxy(proxy) = &ext.data {
+            let proxy_bytes = proxy.graphics.data();
+            if !proxy_bytes.is_empty() {
+                parse_acgi_proxy_stream(&proxy_bytes, &mut polylines, &mut texts, &mut bounds);
+            }
+        }
+    }
+    if polylines.is_empty() && texts.is_empty() {
+        if let Some(raw_graphics) = e.common().graphic_data.as_deref() {
+            if !raw_graphics.is_empty() {
+                parse_acgi_proxy_stream(raw_graphics, &mut polylines, &mut texts, &mut bounds);
+            }
+        }
+    }
+
+    // 2. Fallback to structured ExtendedEntityData fields or raw DXF group codes.
+    match e {
+        EntityType::Extended(ext) => match &ext.data {
+            ExtendedEntityData::Arch(arch) => {
+                if polylines.is_empty() {
+                    for prof in &arch.profiles {
+                        let pts: Vec<(f64, f64)> = prof
+                            .iter()
+                            .filter(|v| v.x.is_finite() && v.y.is_finite())
+                            .map(|v| (v.x, v.y))
+                            .collect();
+                        if pts.len() >= 2 {
+                            polylines.push(pts);
+                        }
+                    }
+                }
+            }
+            ExtendedEntityData::SectionObject(sec) => {
+                for loop_pts in [&sec.vertices, &sec.back_line_vertices] {
+                    let pts: Vec<(f64, f64)> = loop_pts
+                        .iter()
+                        .filter(|v| v.x.is_finite() && v.y.is_finite())
+                        .map(|v| (v.x, v.y))
+                        .collect();
+                    if pts.len() >= 2 {
+                        polylines.push(pts);
+                    }
+                }
+            }
+            ExtendedEntityData::RemoteText(rt) => {
+                if rt.position.x.is_finite() && rt.position.y.is_finite() && !rt.text.is_empty() {
+                    texts.push((
+                        rt.position.x,
+                        rt.position.y,
+                        rt.height.abs().max(1.0),
+                        rt.text.clone(),
+                    ));
+                }
+            }
+            ExtendedEntityData::ArcAlignedText(at) => {
+                if at.center.x.is_finite() && at.center.y.is_finite() && !at.text.is_empty() {
+                    texts.push((
+                        at.center.x,
+                        at.center.y,
+                        at.text_size.abs().max(1.0),
+                        at.text.clone(),
+                    ));
+                }
+            }
+            ExtendedEntityData::GeoPositionMarker(gm) => {
+                if gm.position.x.is_finite() && gm.position.y.is_finite() {
+                    if let Some(m) = &gm.embedded_mtext {
+                        if !m.value.trim().is_empty() {
+                            texts.push((
+                                m.insertion_point.x,
+                                m.insertion_point.y,
+                                m.height.abs().max(1.0),
+                                m.value.clone(),
+                            ));
+                        }
+                    } else if !gm.notes.trim().is_empty() {
+                        texts.push((gm.position.x, gm.position.y, 2.5, gm.notes.clone()));
+                    }
+                }
+            }
+            ExtendedEntityData::PointCloud(pc) => {
+                extend_bounds_point(&mut bounds, pc.extents_min.x, pc.extents_min.y);
+                extend_bounds_point(&mut bounds, pc.extents_max.x, pc.extents_max.y);
+            }
+            ExtendedEntityData::PointCloudEx(pc) => {
+                extend_bounds_point(&mut bounds, pc.extents_min.x, pc.extents_min.y);
+                extend_bounds_point(&mut bounds, pc.extents_max.x, pc.extents_max.y);
+            }
+            ExtendedEntityData::Proxy(proxy) => {
+                if polylines.is_empty() && texts.is_empty() && !proxy.dxf_data.is_empty() {
+                    extract_from_dxf_codes(&proxy.dxf_data, &mut polylines, &mut texts, &mut bounds);
+                }
+            }
+            _ => {}
+        },
+        EntityType::Unknown(u) => {
+            if polylines.is_empty() && texts.is_empty() {
+                if let Some(codes) = u.raw_dxf_codes.as_deref() {
+                    extract_from_dxf_codes(codes, &mut polylines, &mut texts, &mut bounds);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // Recompute/expand bounds from extracted geometry when present.
+    for poly in &polylines {
+        for &(x, y) in poly {
+            extend_bounds_point(&mut bounds, x, y);
+        }
+    }
+    for &(x, y, _, _) in &texts {
+        extend_bounds_point(&mut bounds, x, y);
+    }
+
+    // Fallback to entity bounding_box() only when non-degenerate and finite.
+    if bounds.is_none() {
+        let bb = e.as_entity().bounding_box();
+        if bb.min.x.is_finite()
+            && bb.min.y.is_finite()
+            && bb.max.x.is_finite()
+            && bb.max.y.is_finite()
+            && ((bb.max.x - bb.min.x).abs() > 1e-9 || (bb.max.y - bb.min.y).abs() > 1e-9)
+        {
+            bounds = Some(((bb.min.x, bb.min.y), (bb.max.x, bb.max.y)));
+        }
+    }
+
+    // If no geometry or text was recovered, emit an honest labeled bounding box placeholder.
+    if polylines.is_empty() && texts.is_empty() {
+        let label = format!("[PROXY: {}]", class_name);
+        if let Some(((min_x, min_y), (max_x, max_y))) = bounds {
+            polylines.push(vec![
+                (min_x, min_y),
+                (max_x, min_y),
+                (max_x, max_y),
+                (min_x, max_y),
+                (min_x, min_y),
+            ]);
+            let cx = 0.5 * (min_x + max_x);
+            let cy = 0.5 * (min_y + max_y);
+            let span_h = (max_y - min_y).abs();
+            let h = if span_h > 1e-6 {
+                (span_h * 0.15).clamp(0.5, 500.0)
+            } else {
+                2.5
+            };
+            texts.push((cx, cy, h, label.clone()));
+        }
+        return Some(ProxyFallback {
+            class_name,
+            polylines,
+            texts,
+            bounds,
+            is_placeholder: true,
+            placeholder_label: Some(label),
+        });
+    }
+
+    Some(ProxyFallback {
+        class_name,
+        polylines,
+        texts,
+        bounds,
+        is_placeholder: false,
+        placeholder_label: None,
+    })
+}
+
+fn extend_bounds_point(bounds: &mut Option<((f64, f64), (f64, f64))>, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    match bounds {
+        Some(((min_x, min_y), (max_x, max_y))) => {
+            *min_x = min_x.min(x);
+            *min_y = min_y.min(y);
+            *max_x = max_x.max(x);
+            *max_y = max_y.max(y);
+        }
+        None => {
+            *bounds = Some(((x, y), (x, y)));
+        }
+    }
+}
+
+fn extract_from_dxf_codes(
+    codes: &[(i32, String)],
+    polylines: &mut Vec<Vec<(f64, f64)>>,
+    texts: &mut Vec<(f64, f64, f64, String)>,
+    bounds: &mut Option<((f64, f64), (f64, f64))>,
+) {
+    // Check for inline hex proxy graphics (group 310) if not already decoded into ProxyPayload.
+    let mut hex_bytes = Vec::new();
+    let mut primary_pts: Vec<(f64, f64)> = Vec::new();
+    let mut secondary_pts: Vec<(f64, f64)> = Vec::new();
+    let mut cur_x10: Option<f64> = None;
+    let mut cur_x11: Option<f64> = None;
+    let mut pending_text: Option<String> = None;
+    let mut text_height: f64 = 2.5;
+
+    for (code, val) in codes {
+        match *code {
+            310 => {
+                let s = val.trim();
+                let bytes = s.as_bytes();
+                let mut i = 0;
+                while i + 1 < bytes.len() {
+                    if let Ok(b) = u8::from_str_radix(&s[i..i + 2], 16) {
+                        hex_bytes.push(b);
+                    }
+                    i += 2;
+                }
+            }
+            10 => cur_x10 = val.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+            20 => {
+                if let (Some(x), Ok(y)) = (cur_x10.take(), val.trim().parse::<f64>()) {
+                    if y.is_finite() {
+                        primary_pts.push((x, y));
+                        extend_bounds_point(bounds, x, y);
+                    }
+                }
+            }
+            11 => cur_x11 = val.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+            21 => {
+                if let (Some(x), Ok(y)) = (cur_x11.take(), val.trim().parse::<f64>()) {
+                    if y.is_finite() {
+                        secondary_pts.push((x, y));
+                        extend_bounds_point(bounds, x, y);
+                    }
+                }
+            }
+            40 => {
+                if let Ok(h) = val.trim().parse::<f64>() {
+                    if h.is_finite() && h > 0.0 {
+                        text_height = h;
+                    }
+                }
+            }
+            1 | 300 | 302 => {
+                let t = val.trim();
+                if !t.is_empty() && pending_text.is_none() {
+                    pending_text = Some(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !hex_bytes.is_empty() {
+        parse_acgi_proxy_stream(&hex_bytes, polylines, texts, bounds);
+        if !polylines.is_empty() || !texts.is_empty() {
+            return;
+        }
+    }
+
+    if primary_pts.len() >= 2 {
+        polylines.push(primary_pts.clone());
+    } else if primary_pts.len() == 1 && !secondary_pts.is_empty() {
+        polylines.push(vec![primary_pts[0], secondary_pts[0]]);
+    }
+
+    if let Some(txt) = pending_text {
+        if let Some(&(x, y)) = primary_pts.first().or_else(|| secondary_pts.first()) {
+            texts.push((x, y, text_height, txt));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Binary AcGi Proxy Graphics Metafile Stream Parser
+// ----------------------------------------------------------------------------
+
+fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
+    let slice = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_i32_le(data: &[u8], offset: usize) -> Option<i32> {
+    let slice = data.get(offset..offset + 4)?;
+    Some(i32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn read_f64_le(data: &[u8], offset: usize) -> Option<f64> {
+    let slice = data.get(offset..offset + 8)?;
+    let v = f64::from_le_bytes(slice.try_into().ok()?);
+    v.is_finite().then_some(v)
+}
+
+fn read_vec3_le(data: &[u8], offset: usize) -> Option<Vector3> {
+    Some(Vector3::new(
+        read_f64_le(data, offset)?,
+        read_f64_le(data, offset + 8)?,
+        read_f64_le(data, offset + 16)?,
+    ))
+}
+
+fn read_utf16_cstr(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    let tail = data.get(offset..)?;
+    let term = tail.chunks_exact(2).position(|c| c == [0, 0])?;
+    let units: Vec<u16> = tail[..term * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    let mut next = offset + (term + 1) * 2;
+    while next % 4 != 0 {
+        next += 1;
+    }
+    Some((text, next))
+}
+
+fn read_byte_cstr(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    let tail = data.get(offset..)?;
+    let term = tail.iter().position(|&b| b == 0)?;
+    let raw = &tail[..term];
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            let (decoded, _) = encoding_rs::GB18030.decode_without_bom_handling(raw);
+            decoded.into_owned()
+        }
+    };
+    let mut next = offset + term + 1;
+    while next % 4 != 0 {
+        next += 1;
+    }
+    Some((text, next))
+}
+
+fn arbitrary_axis_basis(normal: Vector3) -> (Vector3, Vector3) {
+    let n = if normal.length_squared() > 1e-18 {
+        normal.normalize()
+    } else {
+        Vector3::UNIT_Z
+    };
+    let ref_axis = if n.x.abs() < (1.0 / 64.0) && n.y.abs() < (1.0 / 64.0) {
+        Vector3::UNIT_Y
+    } else {
+        Vector3::UNIT_Z
+    };
+    let u = ref_axis.cross(&n).normalize();
+    let v = n.cross(&u).normalize();
+    (u, v)
+}
+
+fn apply_xform_stack(stack: &[[f64; 16]], p: Vector3) -> (f64, f64) {
+    let mut cur = p;
+    for m in stack.iter().rev() {
+        let nx = m[0] * cur.x + m[1] * cur.y + m[2] * cur.z + m[3];
+        let ny = m[4] * cur.x + m[5] * cur.y + m[6] * cur.z + m[7];
+        let nz = m[8] * cur.x + m[9] * cur.y + m[10] * cur.z + m[11];
+        if nx.is_finite() && ny.is_finite() && nz.is_finite() {
+            cur = Vector3::new(nx, ny, nz);
+        }
+    }
+    (cur.x, cur.y)
+}
+
+fn tessellate_circle_pts(
+    center: Vector3,
+    radius: f64,
+    normal: Vector3,
+    stack: &[[f64; 16]],
+) -> Option<Vec<(f64, f64)>> {
+    if !radius.is_finite() || radius.abs() <= 1e-12 {
+        return None;
+    }
+    let (u, v) = arbitrary_axis_basis(normal);
+    let r = radius.abs();
+    const SEGS: usize = 32;
+    let mut pts = Vec::with_capacity(SEGS + 1);
+    for i in 0..=SEGS {
+        let a = (i as f64 / SEGS as f64) * TAU;
+        let p = Vector3::new(
+            center.x + (u.x * a.cos() + v.x * a.sin()) * r,
+            center.y + (u.y * a.cos() + v.y * a.sin()) * r,
+            center.z + (u.z * a.cos() + v.z * a.sin()) * r,
+        );
+        pts.push(apply_xform_stack(stack, p));
+    }
+    Some(pts)
+}
+
+fn circle_from_three_points(p1: Vector3, p2: Vector3, p3: Vector3) -> Option<(Vector3, f64, Vector3)> {
+    let a = Vector3::new(p2.x - p1.x, p2.y - p1.y, p2.z - p1.z);
+    let b = Vector3::new(p3.x - p1.x, p3.y - p1.y, p3.z - p1.z);
+    let cross = a.cross(&b);
+    let cross_sq = cross.length_squared();
+    if cross_sq <= 1e-18 {
+        return None;
+    }
+    let a_sq = a.length_squared();
+    let b_sq = b.length_squared();
+    let term1 = cross.cross(&a) * b_sq;
+    let term2 = b.cross(&cross) * a_sq;
+    let denom = 2.0 * cross_sq;
+    let offset = Vector3::new(
+        (term1.x + term2.x) / denom,
+        (term1.y + term2.y) / denom,
+        (term1.z + term2.z) / denom,
+    );
+    let center = Vector3::new(p1.x + offset.x, p1.y + offset.y, p1.z + offset.z);
+    let radius = offset.length();
+    Some((center, radius, cross.normalize()))
+}
+
+fn tessellate_arc_pts(
+    center: Vector3,
+    radius: f64,
+    normal: Vector3,
+    start_dir: Vector3,
+    sweep_angle: f64,
+    arc_type: i32,
+    stack: &[[f64; 16]],
+) -> Option<Vec<(f64, f64)>> {
+    if !radius.is_finite() || radius.abs() <= 1e-12 || !sweep_angle.is_finite() {
+        return None;
+    }
+    let n = if normal.length_squared() > 1e-18 {
+        normal.normalize()
+    } else {
+        Vector3::UNIT_Z
+    };
+    let u = if start_dir.length_squared() > 1e-18 {
+        start_dir.normalize()
+    } else {
+        arbitrary_axis_basis(n).0
+    };
+    let v = n.cross(&u).normalize();
+    let r = radius.abs();
+    let segs = ((sweep_angle.abs() / TAU) * 32.0).ceil().clamp(4.0, 64.0) as usize;
+    let mut pts = Vec::with_capacity(segs + 3);
+    if arc_type == 2 {
+        // Pie sector
+        pts.push(apply_xform_stack(stack, center));
+    }
+    for i in 0..=segs {
+        let a = (i as f64 / segs as f64) * sweep_angle;
+        let p = Vector3::new(
+            center.x + (u.x * a.cos() + v.x * a.sin()) * r,
+            center.y + (u.y * a.cos() + v.y * a.sin()) * r,
+            center.z + (u.z * a.cos() + v.z * a.sin()) * r,
+        );
+        pts.push(apply_xform_stack(stack, p));
+    }
+    if (arc_type == 1 || arc_type == 2) && !pts.is_empty() {
+        pts.push(pts[0]);
+    }
+    Some(pts)
+}
+
+/// Parse an AutoCAD binary AcGi proxy graphics metafile stream into 2D polylines, texts, and extents.
+pub fn parse_acgi_proxy_stream(
+    data: &[u8],
+    polylines: &mut Vec<Vec<(f64, f64)>>,
+    texts: &mut Vec<(f64, f64, f64, String)>,
+    bounds: &mut Option<((f64, f64), (f64, f64))>,
+) -> bool {
+    const HEADER_SIZE: usize = 8;
+    const REC_HEADER_SIZE: usize = 8;
+    const MAX_RECORDS: usize = 200_000;
+
+    let Some(total_size_u32) = read_u32_le(data, 0) else {
+        return false;
+    };
+    let Some(record_count_u32) = read_u32_le(data, 4) else {
+        return false;
+    };
+    let total_size = total_size_u32 as usize;
+    let record_count = (record_count_u32 as usize).min(MAX_RECORDS);
+    if total_size < HEADER_SIZE || total_size > data.len() {
+        return false;
+    }
+
+    let mut offset = HEADER_SIZE;
+    let mut xform_stack: Vec<[f64; 16]> = Vec::new();
+    let mut parsed_any_record = false;
+
+    for _ in 0..record_count {
+        if offset + REC_HEADER_SIZE > total_size {
+            break;
+        }
+        let Some(rec_size_u32) = read_u32_le(data, offset) else {
+            break;
+        };
+        let Some(rec_type) = read_u32_le(data, offset + 4) else {
+            break;
+        };
+        let rec_size = rec_size_u32 as usize;
+        let Some(rec_end) = offset.checked_add(rec_size) else {
+            break;
+        };
+        if rec_size < REC_HEADER_SIZE || rec_end > total_size {
+            break;
+        }
+        let payload = &data[offset + REC_HEADER_SIZE..rec_end];
+        parsed_any_record = true;
+
+        match rec_type {
+            // 1: Extents (min Vector3, max Vector3)
+            1 => {
+                if let (Some(min_p), Some(max_p)) = (read_vec3_le(payload, 0), read_vec3_le(payload, 24)) {
+                    let (ax, ay) = apply_xform_stack(&xform_stack, min_p);
+                    let (bx, by) = apply_xform_stack(&xform_stack, max_p);
+                    extend_bounds_point(bounds, ax, ay);
+                    extend_bounds_point(bounds, bx, by);
+                }
+            }
+            // 2: Circle (center, radius, normal)
+            2 => {
+                if let (Some(center), Some(radius), Some(normal)) = (
+                    read_vec3_le(payload, 0),
+                    read_f64_le(payload, 24),
+                    read_vec3_le(payload, 32),
+                ) {
+                    if let Some(pts) = tessellate_circle_pts(center, radius, normal, &xform_stack) {
+                        polylines.push(pts);
+                    }
+                }
+            }
+            // 3: Circle3 (3 points)
+            3 => {
+                if let (Some(p1), Some(p2), Some(p3)) = (
+                    read_vec3_le(payload, 0),
+                    read_vec3_le(payload, 24),
+                    read_vec3_le(payload, 48),
+                ) {
+                    if let Some((center, radius, normal)) = circle_from_three_points(p1, p2, p3) {
+                        if let Some(pts) = tessellate_circle_pts(center, radius, normal, &xform_stack) {
+                            polylines.push(pts);
+                        }
+                    } else {
+                        polylines.push(vec![
+                            apply_xform_stack(&xform_stack, p1),
+                            apply_xform_stack(&xform_stack, p2),
+                            apply_xform_stack(&xform_stack, p3),
+                        ]);
+                    }
+                }
+            }
+            // 4: CircularArc (center, radius, normal, start_dir, sweep_angle, arc_type)
+            4 => {
+                if let (
+                    Some(center),
+                    Some(radius),
+                    Some(normal),
+                    Some(start_dir),
+                    Some(sweep),
+                    Some(arc_type),
+                ) = (
+                    read_vec3_le(payload, 0),
+                    read_f64_le(payload, 24),
+                    read_vec3_le(payload, 32),
+                    read_vec3_le(payload, 56),
+                    read_f64_le(payload, 80),
+                    read_i32_le(payload, 88),
+                ) {
+                    if let Some(pts) = tessellate_arc_pts(
+                        center,
+                        radius,
+                        normal,
+                        start_dir,
+                        sweep,
+                        arc_type,
+                        &xform_stack,
+                    ) {
+                        polylines.push(pts);
+                    }
+                }
+            }
+            // 5: CircularArc3 (3 points, arc_type)
+            5 => {
+                if let (Some(p1), Some(p2), Some(p3), Some(arc_type)) = (
+                    read_vec3_le(payload, 0),
+                    read_vec3_le(payload, 24),
+                    read_vec3_le(payload, 48),
+                    read_i32_le(payload, 72),
+                ) {
+                    if let Some((center, radius, normal)) = circle_from_three_points(p1, p2, p3) {
+                        let u = (p1 - center).normalize();
+                        let v = normal.cross(&u).normalize();
+                        let mid = p2 - center;
+                        let end = p3 - center;
+                        let a_mid = (mid.x * v.x + mid.y * v.y + mid.z * v.z)
+                            .atan2(mid.x * u.x + mid.y * u.y + mid.z * u.z)
+                            .rem_euclid(TAU);
+                        let a_end = (end.x * v.x + end.y * v.y + end.z * v.z)
+                            .atan2(end.x * u.x + end.y * u.y + end.z * u.z)
+                            .rem_euclid(TAU);
+                        let sweep = if a_mid <= a_end { a_end } else { a_end - TAU };
+                        if let Some(pts) = tessellate_arc_pts(
+                            center,
+                            radius,
+                            normal,
+                            u,
+                            sweep,
+                            arc_type,
+                            &xform_stack,
+                        ) {
+                            polylines.push(pts);
+                        }
+                    } else {
+                        polylines.push(vec![
+                            apply_xform_stack(&xform_stack, p1),
+                            apply_xform_stack(&xform_stack, p2),
+                            apply_xform_stack(&xform_stack, p3),
+                        ]);
+                    }
+                }
+            }
+            // 6: Polyline, 7: Polygon, 32: PolylineWithNormal
+            6 | 7 | 32 => {
+                if let Some(count_u32) = read_u32_le(payload, 0) {
+                    let count = count_u32 as usize;
+                    let max_possible = payload.len().saturating_sub(4) / 24;
+                    if count >= 2 && count <= max_possible {
+                        let mut pts = Vec::with_capacity(count + usize::from(rec_type == 7));
+                        let mut ok = true;
+                        for i in 0..count {
+                            if let Some(v) = read_vec3_le(payload, 4 + i * 24) {
+                                pts.push(apply_xform_stack(&xform_stack, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && pts.len() >= 2 {
+                            if rec_type == 7 && pts.first() != pts.last() {
+                                pts.push(pts[0]);
+                            }
+                            polylines.push(pts);
+                        }
+                    }
+                }
+            }
+            // 8: Mesh (rows u32, cols u32, rows*cols Vector3 vertices)
+            8 => {
+                if let (Some(rows_u32), Some(cols_u32)) =
+                    (read_u32_le(payload, 0), read_u32_le(payload, 4))
+                {
+                    let rows = rows_u32 as usize;
+                    let cols = cols_u32 as usize;
+                    if let Some(total_verts) = rows.checked_mul(cols) {
+                        let max_verts = payload.len().saturating_sub(8) / 24;
+                        if rows > 0 && cols > 0 && total_verts <= max_verts && total_verts <= 100_000 {
+                            let mut grid = Vec::with_capacity(total_verts);
+                            let mut ok = true;
+                            for i in 0..total_verts {
+                                if let Some(v) = read_vec3_le(payload, 8 + i * 24) {
+                                    grid.push(apply_xform_stack(&xform_stack, v));
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                if cols >= 2 {
+                                    for r in 0..rows {
+                                        polylines.push(grid[r * cols..(r + 1) * cols].to_vec());
+                                    }
+                                }
+                                if rows >= 2 {
+                                    for c in 0..cols {
+                                        let col_pts: Vec<(f64, f64)> =
+                                            (0..rows).map(|r| grid[r * cols + c]).collect();
+                                        polylines.push(col_pts);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 9: Shell (vertex_count u32, vertices, face_list_size u32, face_list [i32])
+            9 => {
+                if let Some(vcount_u32) = read_u32_le(payload, 0) {
+                    let vcount = vcount_u32 as usize;
+                    let max_verts = payload.len().saturating_sub(8) / 24;
+                    if vcount > 0 && vcount <= max_verts && vcount <= 200_000 {
+                        let verts_end = 4 + vcount * 24;
+                        let mut verts = Vec::with_capacity(vcount);
+                        let mut ok = true;
+                        for i in 0..vcount {
+                            if let Some(v) = read_vec3_le(payload, 4 + i * 24) {
+                                verts.push(apply_xform_stack(&xform_stack, v));
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            if let Some(fl_size_u32) = read_u32_le(payload, verts_end) {
+                                let fl_size = fl_size_u32 as usize;
+                                let fl_start = verts_end + 4;
+                                let max_fl = payload.len().saturating_sub(fl_start) / 4;
+                                if fl_size > 0 && fl_size <= max_fl && fl_size <= 500_000 {
+                                    let mut idx = 0usize;
+                                    while idx < fl_size {
+                                        let Some(raw_cnt) = read_i32_le(payload, fl_start + idx * 4) else {
+                                            break;
+                                        };
+                                        idx += 1;
+                                        let cnt = raw_cnt.unsigned_abs() as usize;
+                                        if cnt < 2 || idx + cnt > fl_size {
+                                            break;
+                                        }
+                                        let mut loop_pts = Vec::with_capacity(cnt + 1);
+                                        for j in 0..cnt {
+                                            let Some(vi) = read_i32_le(payload, fl_start + (idx + j) * 4) else {
+                                                break;
+                                            };
+                                            if vi >= 0 && (vi as usize) < verts.len() {
+                                                loop_pts.push(verts[vi as usize]);
+                                            }
+                                        }
+                                        idx += cnt;
+                                        if loop_pts.len() >= 2 {
+                                            loop_pts.push(loop_pts[0]);
+                                            polylines.push(loop_pts);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 10: Legacy Text (no styling), 11: Legacy Text (with styling)
+            10 | 11 => {
+                if let Some(pos) = read_vec3_le(payload, 0) {
+                    let (px, py) = apply_xform_stack(&xform_stack, pos);
+                    if rec_type == 10 {
+                        if let (Some(h), Some((txt, _))) =
+                            (read_f64_le(payload, 72), read_byte_cstr(payload, 96))
+                        {
+                            if !txt.trim().is_empty() {
+                                texts.push((px, py, h.abs().max(0.5), txt));
+                            }
+                        }
+                    } else if let Some((txt, after_txt)) = read_byte_cstr(payload, 72) {
+                        // declared_len (4B), processing_mode (4B), then height (8B)
+                        if let Some(h) = read_f64_le(payload, after_txt + 8) {
+                            if !txt.trim().is_empty() {
+                                texts.push((px, py, h.abs().max(0.5), txt));
+                            }
+                        }
+                    }
+                }
+            }
+            // 36: UnicodeText
+            36 => {
+                if let (Some(pos), Some(h), Some((txt, _))) = (
+                    read_vec3_le(payload, 0),
+                    read_f64_le(payload, 72),
+                    read_utf16_cstr(payload, 96),
+                ) {
+                    if !txt.trim().is_empty() {
+                        let (px, py) = apply_xform_stack(&xform_stack, pos);
+                        texts.push((px, py, h.abs().max(0.5), txt));
+                    }
+                }
+            }
+            // 38: StyledUnicodeText
+            38 => {
+                if let Some(pos) = read_vec3_le(payload, 0) {
+                    if let Some((txt, after_txt)) = read_utf16_cstr(payload, 72) {
+                        // declared_len (4B), processing_mode (4B), then height (8B)
+                        if let Some(h) = read_f64_le(payload, after_txt + 8) {
+                            if !txt.trim().is_empty() {
+                                let (px, py) = apply_xform_stack(&xform_stack, pos);
+                                texts.push((px, py, h.abs().max(0.5), txt));
+                            }
+                        }
+                    }
+                }
+            }
+            // 29: PushTransform (4x4 row-major f64 matrix)
+            29 => {
+                if payload.len() >= 128 && xform_stack.len() < 32 {
+                    let mut m = [0.0; 16];
+                    let mut ok = true;
+                    for (i, slot) in m.iter_mut().enumerate() {
+                        if let Some(v) = read_f64_le(payload, i * 8) {
+                            *slot = v;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        xform_stack.push(m);
+                    }
+                }
+            }
+            // 31: PopTransform
+            31 => {
+                let _ = xform_stack.pop();
+            }
+            _ => {}
+        }
+
+        offset = rec_end;
+    }
+
+    parsed_any_record
+}
+
+// ============================================================================
+// 4. Chunked Unlimited Polyline Stroke Helper
+// ============================================================================
+
+/// Split an arbitrary-length polyline into overlapping chunks of at most `chunk_size`
+/// vertices (defaulting to `DEFAULT_POLYLINE_CHUNK_SIZE = 4096` when `chunk_size == 0`),
+/// repeating `pts[end - 1]` as the next chunk's start so strokes remain continuous.
+///
+/// When `pts.len() <= effective_chunk`, invokes `f(pts, closed)` directly once.
+/// When split and `closed == true`, invokes `f(&[pts[last], pts[0]], false)` at the end
+/// so the closing segment is never dropped.
+pub fn for_each_polyline_chunk<F>(
+    pts: &[(f64, f64)],
+    closed: bool,
+    chunk_size: usize,
+    mut f: F,
+) where
+    F: FnMut(&[(f64, f64)], bool),
+{
+    if pts.len() < 2 {
+        return;
+    }
+    let limit = if chunk_size == 0 {
+        DEFAULT_POLYLINE_CHUNK_SIZE
+    } else {
+        chunk_size.max(2)
+    };
+
+    if pts.len() <= limit {
+        f(pts, closed);
+        return;
+    }
+
+    let mut start = 0usize;
+    while start + 1 < pts.len() {
+        let end = (start + limit).min(pts.len());
+        f(&pts[start..end], false);
+        if end == pts.len() {
+            break;
+        }
+        start = end - 1;
+    }
+
+    if closed {
+        let closing = [pts[pts.len() - 1], pts[0]];
+        f(&closing, false);
+    }
+}
+
+// ============================================================================
+// 5. Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{
+        EntityCommon, ExtendedEntity, Face3D, InvisibleEdgeFlags, Mesh, PolyfaceFace,
+        PolyfaceMesh, PolyfaceVertex, PolygonMeshEntity, PolygonMeshFlags, PolygonMeshVertex,
+        ProxyEntityData,
+    };
+    use acadrust::objects::ProxyPayload;
+    use acadrust::tables::BlockRecord;
+    use acadrust::DxfWriter;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cadpeek_fidelity_{}_{}", tag, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_dxf_with_xref(path: &Path, block_name: &str, xref_path: &str) {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new(block_name);
+        br.flags.is_xref = true;
+        br.xref_path = xref_path.to_string();
+        doc.block_records.add(br).unwrap();
+        DxfWriter::new(&doc).write_to_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_xref_windows_normalization_and_cycle_guard() {
+        let root = make_temp_dir("xref_cycle");
+        let xref_dir = root.join("xref");
+        fs::create_dir_all(&xref_dir).unwrap();
+
+        let parent_file = root.join("main.dxf");
+        let child_file = xref_dir.join("Floor_Plan.dxf");
+
+        // Child references parent back using Windows-style backslash + different case -> cycle!
+        write_dxf_with_xref(&child_file, "MAIN_BACK", r"..\MAIN.DXF");
+
+        // Parent references child using Windows backslash path + case mismatch.
+        let mut parent_doc = CadDocument::new();
+        let mut br = BlockRecord::new("X_FLOOR");
+        br.flags.is_xref = true;
+        br.xref_path = r"C:\Work\CAD\XREF\floor_plan.dxf".to_string();
+        parent_doc.block_records.add(br).unwrap();
+
+        let mut missing_br = BlockRecord::new("X_MISSING");
+        missing_br.flags.is_xref = true;
+        missing_br.xref_path = r"D:\Missing\does_not_exist.dwg".to_string();
+        parent_doc.block_records.add(missing_br).unwrap();
+
+        DxfWriter::new(&parent_doc).write_to_file(&parent_file).unwrap();
+
+        let statuses = collect_xref_status_rs(&parent_doc, &parent_file);
+        assert_eq!(statuses.len(), 2);
+        assert!(statuses[0].found);
+        assert!(!statuses[1].found);
+
+        let resolved = resolve_xrefs_rs(&parent_doc, &parent_file, DEFAULT_XREF_MAX_DEPTH);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].block_name, "X_FLOOR");
+        // Cycle back to main.dxf must be blocked cleanly by visited stack!
+        assert!(resolved[0].children.is_empty());
+
+        // max_depth = 0 returns nothing
+        assert!(resolve_xrefs_rs(&parent_doc, &parent_file, 0).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_polyface_invisible_edge_and_dedup() {
+        let mut pf = PolyfaceMesh::new();
+        pf.add_vertex(PolyfaceVertex::from_xyz(0.0, 0.0, 0.0)); // 1
+        pf.add_vertex(PolyfaceVertex::from_xyz(10.0, 0.0, 0.0)); // 2
+        pf.add_vertex(PolyfaceVertex::from_xyz(10.0, 10.0, 0.0)); // 3
+        pf.add_vertex(PolyfaceVertex::from_xyz(0.0, 10.0, 0.0)); // 4
+
+        // Two triangles sharing diagonal (1-3), with diagonal marked invisible via negative index!
+        pf.add_face(PolyfaceFace::triangle(1, 2, -3)); // 1->2, 2->3 visible; 3->1 invisible
+        pf.add_face(PolyfaceFace::triangle(-1, 3, 4)); // 1->3 invisible; 3->4, 4->1 visible
+        // Duplicate visible edge 2->1 (same as 1->2) should be deduplicated:
+        pf.add_face(PolyfaceFace::triangle(2, -1, -3)); // only 2->1 visible
+
+        let edges = collect_mesh_wireframe_edges(&EntityType::PolyfaceMesh(pf));
+        // Only the 4 outer square edges should remain!
+        assert_eq!(edges.len(), 4);
+    }
+
+    #[test]
+    fn test_polygon_mesh_grid_and_closed_flags() {
+        let mut pm = PolygonMeshEntity::new();
+        pm.m_vertex_count = 3;
+        pm.n_vertex_count = 4;
+        for r in 0..3 {
+            for c in 0..4 {
+                pm.vertices
+                    .push(PolygonMeshVertex::at(Vector3::new(c as f64, r as f64, 0.0)));
+            }
+        }
+
+        // Open 3x4 grid: 3*3 + 2*4 = 17 edges
+        let open_edges = collect_mesh_wireframe_edges(&EntityType::PolygonMesh(pm.clone()));
+        assert_eq!(open_edges.len(), 17);
+
+        // Closed in N (each row wraps around): 3*4 + 2*4 = 20 edges
+        pm.flags |= PolygonMeshFlags::CLOSED_N;
+        let closed_n_edges = collect_mesh_wireframe_edges(&EntityType::PolygonMesh(pm.clone()));
+        assert_eq!(closed_n_edges.len(), 20);
+
+        // Closed in M and N: 3*4 + 3*4 = 24 edges
+        pm.flags |= PolygonMeshFlags::CLOSED_M;
+        let closed_mn_edges = collect_mesh_wireframe_edges(&EntityType::PolygonMesh(pm));
+        assert_eq!(closed_mn_edges.len(), 24);
+    }
+
+    #[test]
+    fn test_face3d_and_mesh_dedup() {
+        let mut f3d = Face3D::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(5.0, 0.0, 0.0),
+            Vector3::new(5.0, 5.0, 0.0),
+            Vector3::new(0.0, 5.0, 0.0),
+        );
+        let mut flags = InvisibleEdgeFlags::NONE;
+        flags.set_second_invisible(true);
+        f3d.invisible_edges = flags;
+        let f_edges = collect_mesh_wireframe_edges(&EntityType::Face3D(f3d));
+        assert_eq!(f_edges.len(), 3);
+
+        // Two adjacent quads in a Mesh sharing the middle edge -> 7 unique edges
+        let mesh = Mesh::from_quads(
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(2.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+                Vector3::new(1.0, 1.0, 0.0),
+                Vector3::new(2.0, 1.0, 0.0),
+            ],
+            &[(0, 1, 4, 3), (1, 2, 5, 4)],
+        );
+        let m_edges = collect_mesh_wireframe_edges(&EntityType::Mesh(mesh));
+        assert_eq!(m_edges.len(), 7);
+    }
+
+    #[test]
+    fn test_for_each_polyline_chunk_25k_closed() {
+        let n = 25_000usize;
+        let pts: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let a = (i as f64 / n as f64) * TAU;
+                (a.cos() * 100.0, a.sin() * 100.0)
+            })
+            .collect();
+
+        let mut chunks: Vec<(Vec<(f64, f64)>, bool)> = Vec::new();
+        for_each_polyline_chunk(&pts, true, DEFAULT_POLYLINE_CHUNK_SIZE, |slice, closed| {
+            assert!(slice.len() <= DEFAULT_POLYLINE_CHUNK_SIZE);
+            assert!(slice.len() >= 2);
+            chunks.push((slice.to_vec(), closed));
+        });
+
+        assert_eq!(chunks.len(), 8); // 7 open chunks + 1 closing 2-pt segment
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].0.last().unwrap(), pair[1].0.first().unwrap());
+            assert!(!pair[0].1);
+        }
+        assert_eq!(chunks.last().unwrap().0, vec![pts[n - 1], pts[0]]);
+
+        let total_segments: usize = chunks.iter().map(|(c, _)| c.len() - 1).sum();
+        assert_eq!(total_segments, n);
+    }
+
+    fn build_acgi_stream(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (rtype, payload) in records {
+            let rec_size = (8 + payload.len()) as u32;
+            body.extend_from_slice(&rec_size.to_le_bytes());
+            body.extend_from_slice(&rtype.to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let total_size = (8 + body.len()) as u32;
+        let rec_count = records.len() as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&rec_count.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn push_vec3(buf: &mut Vec<u8>, x: f64, y: f64, z: f64) {
+        buf.extend_from_slice(&x.to_le_bytes());
+        buf.extend_from_slice(&y.to_le_bytes());
+        buf.extend_from_slice(&z.to_le_bytes());
+    }
+
+    #[test]
+    fn test_acgi_proxy_stream_decoding_and_placeholder() {
+        // Record 1: Extents (0,0)-(100,50)
+        let mut ext_payload = Vec::new();
+        push_vec3(&mut ext_payload, 0.0, 0.0, 0.0);
+        push_vec3(&mut ext_payload, 100.0, 50.0, 0.0);
+
+        // Record 2: Circle at (50, 25) r=10 normal=(0,0,1)
+        let mut circ_payload = Vec::new();
+        push_vec3(&mut circ_payload, 50.0, 25.0, 0.0);
+        circ_payload.extend_from_slice(&10.0f64.to_le_bytes());
+        push_vec3(&mut circ_payload, 0.0, 0.0, 1.0);
+
+        // Record 7: Polygon (triangle)
+        let mut poly_payload = Vec::new();
+        poly_payload.extend_from_slice(&3u32.to_le_bytes());
+        push_vec3(&mut poly_payload, 0.0, 0.0, 0.0);
+        push_vec3(&mut poly_payload, 10.0, 0.0, 0.0);
+        push_vec3(&mut poly_payload, 5.0, 10.0, 0.0);
+
+        // Record 9: Shell (3 vertices, 1 triangle face)
+        let mut shell_payload = Vec::new();
+        shell_payload.extend_from_slice(&3u32.to_le_bytes());
+        push_vec3(&mut shell_payload, 20.0, 0.0, 0.0);
+        push_vec3(&mut shell_payload, 30.0, 0.0, 0.0);
+        push_vec3(&mut shell_payload, 25.0, 10.0, 0.0);
+        shell_payload.extend_from_slice(&4u32.to_le_bytes()); // face_list_size = 4 i32s
+        shell_payload.extend_from_slice(&3i32.to_le_bytes());
+        shell_payload.extend_from_slice(&0i32.to_le_bytes());
+        shell_payload.extend_from_slice(&1i32.to_le_bytes());
+        shell_payload.extend_from_slice(&2i32.to_le_bytes());
+
+        // Record 36: UnicodeText "TARCH_DOOR"
+        let mut txt_payload = Vec::new();
+        push_vec3(&mut txt_payload, 12.0, 34.0, 0.0);
+        push_vec3(&mut txt_payload, 0.0, 0.0, 1.0);
+        push_vec3(&mut txt_payload, 1.0, 0.0, 0.0);
+        txt_payload.extend_from_slice(&3.5f64.to_le_bytes()); // height
+        txt_payload.extend_from_slice(&1.0f64.to_le_bytes()); // width_factor
+        txt_payload.extend_from_slice(&0.0f64.to_le_bytes()); // oblique
+        for u in "TARCH_DOOR".encode_utf16().chain(std::iter::once(0)) {
+            txt_payload.extend_from_slice(&u.to_le_bytes());
+        }
+        while (8 + txt_payload.len()) % 4 != 0 {
+            txt_payload.push(0);
+        }
+
+        let stream = build_acgi_stream(&[
+            (1, ext_payload.clone()),
+            (2, circ_payload),
+            (7, poly_payload),
+            (9, shell_payload),
+            (36, txt_payload),
+        ]);
+
+        let proxy_ent = EntityType::Extended(Box::new(ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::Proxy(ProxyEntityData {
+                proxy_id: 498,
+                class_id: 500,
+                dxf_subclass: "TDbSym_Door".to_string(),
+                version: 0,
+                dwg_version: 0,
+                maintenance_version: 0,
+                from_dxf: false,
+                graphics: ProxyPayload::from_bytes(&stream),
+                payload: ProxyPayload::default(),
+                text_payload: ProxyPayload::default(),
+                object_ids: Vec::new(),
+                dxf_data: Vec::new(),
+            }),
+        }));
+
+        let fb = extract_proxy_fallback(&proxy_ent).expect("should extract proxy");
+        assert_eq!(fb.class_name, "TDbSym_Door");
+        assert!(!fb.is_placeholder);
+        assert_eq!(fb.polylines.len(), 3); // circle + polygon + shell face
+        assert_eq!(fb.polylines[0].len(), 33); // closed circle
+        assert_eq!(fb.polylines[1].len(), 4); // closed polygon
+        assert_eq!(fb.polylines[2].len(), 4); // closed shell triangle
+        assert_eq!(fb.texts, vec![(12.0, 34.0, 3.5, "TARCH_DOOR".to_string())]);
+        assert_eq!(fb.bounds, Some(((0.0, 0.0), (100.0, 50.0))));
+
+        // Stream with only Extents -> honest placeholder [PROXY: TDbWall]
+        let extents_only = build_acgi_stream(&[(1, ext_payload)]);
+        let placeholder_ent = EntityType::Extended(Box::new(ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::Proxy(ProxyEntityData {
+                proxy_id: 498,
+                class_id: 501,
+                dxf_subclass: "TDbWall".to_string(),
+                version: 0,
+                dwg_version: 0,
+                maintenance_version: 0,
+                from_dxf: false,
+                graphics: ProxyPayload::from_bytes(&extents_only),
+                payload: ProxyPayload::default(),
+                text_payload: ProxyPayload::default(),
+                object_ids: Vec::new(),
+                dxf_data: Vec::new(),
+            }),
+        }));
+
+        let fb2 = extract_proxy_fallback(&placeholder_ent).expect("should emit placeholder");
+        assert!(fb2.is_placeholder);
+        assert_eq!(fb2.placeholder_label.as_deref(), Some("[PROXY: TDbWall]"));
+        assert_eq!(fb2.polylines.len(), 1);
+        assert_eq!(fb2.polylines[0].len(), 5);
+        assert_eq!(fb2.texts[0].3, "[PROXY: TDbWall]");
+    }
+}

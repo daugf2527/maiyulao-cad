@@ -3,10 +3,15 @@
 //! Uses `acadrust` for native binary DWG (AC1009..AC1032) and ASCII/binary DXF parsing,
 //! and `mimalloc` as the global allocator so RSS returns cleanly after mega (>40MB) drawings.
 
+pub mod advanced_tables;
+pub mod batch_frames;
 pub mod ctb;
+pub mod fidelity_ext;
 pub(crate) mod hatch_table;
 pub mod pdf_export;
 pub mod render;
+pub mod shx_font;
+pub mod tiles;
 pub mod topology;
 
 use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
@@ -925,24 +930,139 @@ fn is_finite_box(b: (f64, f64, f64, f64)) -> bool {
         && b.3.abs() < 1e12
 }
 
+fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for &(x, y) in pts {
+        xmin = xmin.min(x);
+        ymin = ymin.min(y);
+        xmax = xmax.max(x);
+        ymax = ymax.max(y);
+    }
+    let b = (xmin, ymin, xmax, ymax);
+    if is_finite_box(b) { Some(b) } else { None }
+}
+
+fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4]> {
+    let txt = decode_cad_text_rs(&t.value);
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let h = t.height.abs().max(1.0);
+    let est_w = estimate_cad_text_width(trimmed, h, t.width_factor).max(h * 0.25);
+    let v_align_default = match t.vertical_alignment {
+        TextVerticalAlignment::Top => 1.0,
+        TextVerticalAlignment::Middle => 0.5,
+        _ => 0.0,
+    };
+    let (align_x, align_y, anchor, w) = match t.horizontal_alignment {
+        TextHorizontalAlignment::Center => (
+            0.5,
+            v_align_default,
+            t.alignment_point.unwrap_or(t.insertion_point),
+            est_w,
+        ),
+        TextHorizontalAlignment::Middle => (
+            0.5,
+            0.5,
+            t.alignment_point.unwrap_or(t.insertion_point),
+            est_w,
+        ),
+        TextHorizontalAlignment::Right => (
+            1.0,
+            v_align_default,
+            t.alignment_point.unwrap_or(t.insertion_point),
+            est_w,
+        ),
+        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
+            let p0 = t.insertion_point;
+            let p1 = t.alignment_point.unwrap_or(p0);
+            let span = (p1.x - p0.x).hypot(p1.y - p0.y);
+            (0.0, v_align_default, p0, if span > 1e-3 { span } else { est_w })
+        }
+        _ => {
+            let pt = if matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) {
+                t.alignment_point.unwrap_or(t.insertion_point)
+            } else {
+                t.insertion_point
+            };
+            (0.0, v_align_default, pt, est_w)
+        }
+    };
+    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+    let lx0 = -align_x * w;
+    let lx1 = (1.0 - align_x) * w;
+    let ly0 = -align_y * h;
+    let ly1 = (1.0 - align_y) * h;
+    let cr = t.rotation.cos();
+    let sr = t.rotation.sin();
+    Some([
+        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
+        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
+        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
+        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
+    ])
+}
+
+fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[(f64, f64); 4]> {
+    let txt = strip_mtext_formatting(&m.value);
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base_h = m.height.abs().max(1.0);
+    let (raw_h, eff_wf) = parse_mtext_leading_hw(&m.value, base_h, 0.85);
+    let h = raw_h.abs().max(1.0);
+    let (align_x, align_y) = match m.attachment_point {
+        AttachmentPoint::TopLeft => (0.0, 1.0),
+        AttachmentPoint::TopCenter => (0.5, 1.0),
+        AttachmentPoint::TopRight => (1.0, 1.0),
+        AttachmentPoint::MiddleLeft => (0.0, 0.5),
+        AttachmentPoint::MiddleCenter => (0.5, 0.5),
+        AttachmentPoint::MiddleRight => (1.0, 0.5),
+        AttachmentPoint::BottomLeft => (0.0, 0.0),
+        AttachmentPoint::BottomCenter => (0.5, 0.0),
+        AttachmentPoint::BottomRight => (1.0, 0.0),
+    };
+    let raw_w = estimate_cad_text_width(trimmed, h, eff_wf).max(h * 0.25);
+    let vis_w = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
+        raw_w.min(m.rectangle_width)
+    } else {
+        raw_w
+    };
+    let n_lines = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
+        ((raw_w / m.rectangle_width).ceil() as usize).max(trimmed.lines().count().max(1))
+    } else {
+        trimmed.lines().count().max(1)
+    };
+    let total_h = (n_lines as f64) * h * 1.25;
+    let lx0 = -align_x * vis_w;
+    let lx1 = (1.0 - align_x) * vis_w;
+    let ly0 = -align_y * total_h;
+    let ly1 = (1.0 - align_y) * total_h;
+    let cr = m.rotation.cos();
+    let sr = m.rotation.sin();
+    let ox = m.insertion_point.x;
+    let oy = m.insertion_point.y;
+    Some([
+        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
+        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
+        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
+        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
+    ])
+}
+
 fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     match e {
         EntityType::Ray(_) | EntityType::XLine(_) | EntityType::Viewport(_) => return None,
-        EntityType::Text(t) => {
-            if decode_cad_text_rs(&t.value).trim().is_empty() {
-                return None;
-            }
-            let (x, y) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
-            let b = (x, y, x, y);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
-        EntityType::MText(m) => {
-            if strip_mtext_formatting(&m.value).trim().is_empty() {
-                return None;
-            }
-            let b = (m.insertion_point.x, m.insertion_point.y, m.insertion_point.x, m.insertion_point.y);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
+        EntityType::Text(t) => return text_visual_corners_2d(t).and_then(|pts| aabb_of_4(&pts)),
+        EntityType::MText(m) => return mtext_visual_corners_2d(m).and_then(|pts| aabb_of_4(&pts)),
         EntityType::Circle(c) => {
             let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
             let r = c.radius.abs();
@@ -1318,6 +1438,12 @@ fn entity_bbox_rotated(
     };
 
     match e {
+        EntityType::Text(t) => {
+            return text_visual_corners_2d(t).and_then(|pts| box_of_pts(&pts));
+        }
+        EntityType::MText(m) => {
+            return mtext_visual_corners_2d(m).and_then(|pts| box_of_pts(&pts));
+        }
         EntityType::Insert(ins) => {
             let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
             let sx = mir * ins.x_scale();
@@ -2143,6 +2269,11 @@ pub struct InspectOutput {
     pub warning_samples: HashMap<String, Vec<String>>,
     /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
     pub entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)>,
+    pub geodata: Option<tiles::GeoDataInfo>,
+    pub diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo>,
+    pub stitched_tables: Vec<advanced_tables::StitchedTableItem>,
+    pub ole_tables: Vec<advanced_tables::OleTableItem>,
+    pub xref_status: Vec<fidelity_ext::XrefStatusItem>,
 }
 
 #[derive(Serialize, Clone)]
@@ -2964,6 +3095,24 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
         .cloned()
         .collect();
 
+    let geodata = tiles::extract_geodata_rs(&doc, Some(path));
+    let diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo> =
+        advanced_tables::detect_all_diagonal_headers_rs(
+            &doc,
+            &ents,
+            &grid_tables,
+            &dedup_texts,
+            do_rot,
+            cos_a,
+            sin_a,
+        )
+        .into_iter()
+        .map(|(_, info)| info)
+        .collect();
+    let stitched_tables = advanced_tables::stitch_split_tables_rs(&grid_tables, &native_tables);
+    let ole_tables = advanced_tables::extract_ole_tables_rs(&doc);
+    let xref_status = fidelity_ext::collect_xref_status_rs(&doc, path);
+
     Ok(InspectOutput {
         probe,
         active_layout: decode_cad_text_rs(&raw_layout),
@@ -2991,6 +3140,11 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
         warning_counts,
         warning_samples,
         entity_rows,
+        geodata,
+        diagonal_headers,
+        stitched_tables,
+        ole_tables,
+        xref_status,
     })
 }
 
@@ -4632,6 +4786,178 @@ fn diff_files(
 }
 
 #[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, out_dir, layout="auto", auto_rotate=true, theme="color", min_zoom=0, max_zoom=4, tile_size=256, format="png", epsg=None, font_path=None, ctb_path=None))]
+#[allow(clippy::too_many_arguments)]
+fn generate_tiles_json(
+    py: Python<'_>,
+    path: String,
+    out_dir: String,
+    layout: &str,
+    auto_rotate: bool,
+    theme: &str,
+    min_zoom: u32,
+    max_zoom: u32,
+    tile_size: u32,
+    format: &str,
+    epsg: Option<u32>,
+    font_path: Option<String>,
+    ctb_path: Option<String>,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let theme_owned = theme.to_string();
+    let format_owned = format.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            tiles::generate_tiles_rs(
+                &path,
+                &out_dir,
+                &layout_owned,
+                auto_rotate,
+                &theme_owned,
+                min_zoom,
+                max_zoom,
+                tile_size,
+                &format_owned,
+                epsg,
+                font_path.as_deref(),
+                ctb_path.as_deref(),
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust tile generator panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn detect_frames_json(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            batch_frames::detect_frames_rs(&path, &layout_owned, auto_rotate)
+        }));
+        match res {
+            Err(_) => Err("Rust detect_frames panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, out_dir, layout="auto", auto_rotate=true, theme="color", max_px=1200, max_kb=150, export_pdf=false, ctb_path=None, font_path=None, grid=false))]
+#[allow(clippy::too_many_arguments)]
+fn split_frames_json(
+    py: Python<'_>,
+    path: String,
+    out_dir: String,
+    layout: &str,
+    auto_rotate: bool,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    export_pdf: bool,
+    ctb_path: Option<String>,
+    font_path: Option<String>,
+    grid: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let theme_owned = theme.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            batch_frames::split_frames_export_rs(
+                &path,
+                &out_dir,
+                &layout_owned,
+                auto_rotate,
+                &theme_owned,
+                max_px,
+                max_kb,
+                export_pdf,
+                ctb_path.as_deref(),
+                font_path.as_deref(),
+                grid,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust split_frames panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (input_dir, out_dir, recursive=false, layout="auto", auto_rotate=true, max_files=None))]
+fn batch_catalog_json(
+    py: Python<'_>,
+    input_dir: String,
+    out_dir: String,
+    recursive: bool,
+    layout: &str,
+    auto_rotate: bool,
+    max_files: Option<usize>,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            batch_frames::batch_catalog_rs(
+                &input_dir,
+                &out_dir,
+                recursive,
+                &layout_owned,
+                auto_rotate,
+                max_files,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust batch_catalog panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (catalog_dir, query, is_regex=false, limit=50))]
+fn search_catalog_json(
+    py: Python<'_>,
+    catalog_dir: String,
+    query: String,
+    is_regex: bool,
+    limit: usize,
+) -> PyResult<String> {
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            batch_frames::search_catalog_rs(&catalog_dir, &query, is_regex, limit)
+        }));
+        match res {
+            Err(_) => Err("Rust search_catalog panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
 #[pymodule]
 fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -4644,5 +4970,54 @@ fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(frames_file, m)?)?;
     m.add_function(wrap_pyfunction!(audit_file, m)?)?;
     m.add_function(wrap_pyfunction!(diff_files, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_tiles_json, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_frames_json, m)?)?;
+    m.add_function(wrap_pyfunction!(split_frames_json, m)?)?;
+    m.add_function(wrap_pyfunction!(batch_catalog_json, m)?)?;
+    m.add_function(wrap_pyfunction!(search_catalog_json, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{MText, Text};
+    use acadrust::Vector3;
+
+    #[test]
+    fn test_single_text_and_mtext_visual_bbox() {
+        let doc = CadDocument::new();
+        let blk_bboxes = HashMap::new();
+
+        let mut t = Text::default();
+        t.value = "SHX_TITLE_123".to_string();
+        t.insertion_point = Vector3::new(100.0, 200.0, 0.0);
+        t.height = 10.0;
+        t.width_factor = 0.85;
+        t.rotation = 0.0;
+        let te = EntityType::Text(t.clone());
+        let tb = entity_bbox_rotated(&doc, &te, &blk_bboxes, 1.0, 0.0, false).unwrap();
+        assert!(tb.2 - tb.0 > 40.0, "expected non-zero text width, got {:?}", tb);
+        assert!((tb.3 - tb.1 - 10.0).abs() < 1e-6, "expected height 10, got {:?}", tb);
+
+        // Rotated 90 deg: width becomes Y span, height becomes X span
+        t.rotation = std::f64::consts::FRAC_PI_2;
+        let te_rot = EntityType::Text(t);
+        let tb_rot = entity_bbox_rotated(&doc, &te_rot, &blk_bboxes, 1.0, 0.0, false).unwrap();
+        assert!(tb_rot.3 - tb_rot.1 > 40.0, "expected rotated Y span > 40, got {:?}", tb_rot);
+        assert!((tb_rot.2 - tb_rot.0 - 10.0).abs() < 1e-6, "expected rotated X span == 10, got {:?}", tb_rot);
+
+        // Single-TEXT smart bbox must not collapse to zero area
+        let sb = compute_smart_bbox_rs(&[tb]).unwrap();
+        assert!(sb.width > 40.0 && sb.height >= 10.0);
+
+        let mut m = MText::default();
+        m.value = "LINE1\\PLINE2".to_string();
+        m.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+        m.height = 5.0;
+        m.rectangle_width = 0.0;
+        let me = EntityType::MText(Box::new(m));
+        let mb = entity_bbox_rotated(&doc, &me, &blk_bboxes, 1.0, 0.0, false).unwrap();
+        assert!(mb.2 - mb.0 > 10.0 && mb.3 - mb.1 >= 5.0, "expected non-zero mtext box, got {:?}", mb);
+    }
 }

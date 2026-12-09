@@ -1,0 +1,1655 @@
+//! Native pure-Rust AutoCAD `.shx` binary vector font decoder and text layout engine.
+//!
+//! Supports all three official AutoCAD `.shx` binary formats:
+//! - **Shapes 1.0 / 1.1** (`AutoCAD-86 shapes 1.0\r\n\x1a` / `1.1`)
+//! - **Unifont 1.0** (`AutoCAD-86 unifont 1.0\r\n\x1a`)
+//! - **BigFont 1.0** (`AutoCAD-86 bigfont 1.0\r\n\x1a` — GB2312/GBK/GB18030 CJK double-byte fonts)
+
+use acadrust::TextStyle;
+use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_4, PI};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const MAX_SUBSHAPE_DEPTH: usize = 8;
+const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
+
+/// Binary container variant of an AutoCAD `.shx` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShxFontKind {
+    Shapes,
+    Unifont,
+    Bigfont,
+}
+
+/// Decoded vector strokes and horizontal advance for a single glyph in target font units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShxGlyphStrokes {
+    pub polylines: Vec<Vec<(f64, f64)>>,
+    pub advance: f64,
+}
+
+/// Parsed AutoCAD `.shx` vector font or shape file.
+#[derive(Debug, Clone)]
+pub struct ShxFont {
+    pub name: String,
+    pub kind: ShxFontKind,
+    pub above: f64,
+    pub below: f64,
+    pub is_bigfont: bool,
+    pub is_extended: bool,
+    pub is_vertical_default: bool,
+    pub dual_orientation: bool,
+    pub vertical_dual_mode: bool,
+    pub info: String,
+    has_header_shape0: bool,
+    glyphs: HashMap<u16, Vec<u8>>,
+    names: HashMap<String, u16>,
+}
+
+impl ShxFont {
+    /// Parse an AutoCAD `.shx` binary buffer.
+    pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
+        let name = name.into();
+        let (kind, body_offset) = parse_shx_header(bytes)?;
+        let body = &bytes[body_offset..];
+        match kind {
+            ShxFontKind::Shapes => parse_shapes_body(name, body),
+            ShxFontKind::Unifont => parse_unifont_body(name, body),
+            ShxFontKind::Bigfont => parse_bigfont_body(name, bytes, body_offset),
+        }
+    }
+
+    /// Load and parse an AutoCAD `.shx` file from disk.
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Failed to read SHX file '{}': {e}", path.display()))?;
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+        Self::parse(name, &bytes)
+    }
+
+    /// Number of glyph/shape entries indexed in this font.
+    pub fn glyph_count(&self) -> usize {
+        self.glyphs.len()
+    }
+
+    /// Check whether a raw shape/character code is present.
+    pub fn has_code(&self, code: u16) -> bool {
+        self.glyphs.contains_key(&code)
+    }
+
+    /// Lookup a shape number by its compiled ASCII shape name (for Shapes files).
+    pub fn code_by_name(&self, shape_name: &str) -> Option<u16> {
+        self.names.get(&shape_name.to_ascii_uppercase()).copied()
+    }
+
+    /// Map a Unicode scalar `char` to the native 16-bit glyph code in this font.
+    ///
+    /// For BigFont files, non-ASCII characters are encoded via `encoding_rs::GB18030`
+    /// into big-endian 2-byte GBK/GB2312 codes (e.g. `'相'` -> `0xCFE0`).
+    pub fn encode_char(&self, ch: char) -> Option<u16> {
+        if self.is_bigfont {
+            if ch.is_ascii() {
+                let code = ch as u16;
+                return self.glyphs.contains_key(&code).then_some(code);
+            }
+            let mut utf8 = [0u8; 4];
+            let s = ch.encode_utf8(&mut utf8);
+            let (encoded, _, had_unmappable) = encoding_rs::GB18030.encode(s);
+            if had_unmappable {
+                return None;
+            }
+            let code = match encoded.as_ref() {
+                [b0] => *b0 as u16,
+                [b0, b1] => ((*b0 as u16) << 8) | (*b1 as u16),
+                _ => return None,
+            };
+            return self.glyphs.contains_key(&code).then_some(code);
+        }
+
+        let cp = ch as u32;
+        if cp <= u16::MAX as u32 {
+            let code = cp as u16;
+            if self.glyphs.contains_key(&code) {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    /// Decode a glyph by raw code into polylines scaled to `height` and `width_factor`.
+    ///
+    /// Coordinates use CAD +Y-up baseline space (`y = 0` baseline, `y = height` cap height).
+    pub fn decode_glyph(
+        &self,
+        code: u16,
+        height: f64,
+        width_factor: f64,
+    ) -> Option<ShxGlyphStrokes> {
+        if code == 0 || !height.is_finite() || height <= 0.0 {
+            return None;
+        }
+        let raw = self.glyphs.get(&code)?;
+        let wf = if width_factor.is_finite() && width_factor > 0.05 {
+            width_factor
+        } else {
+            1.0
+        };
+        let bytecode = self.prepare_glyph_bytecode(code, raw);
+        let raw_strokes = self.interpret_bytecode(bytecode, !self.is_bigfont, true, 0);
+
+        let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
+        let scale_y = if is_plain_shape {
+            height
+        } else {
+            height / self.above.max(1.0)
+        };
+        let scale_x = scale_y * wf;
+
+        let polylines = raw_strokes
+            .polylines
+            .into_iter()
+            .filter(|pl| pl.len() >= 2)
+            .map(|pl| {
+                pl.into_iter()
+                    .map(|(x, y)| (x * scale_x, y * scale_y))
+                    .collect()
+            })
+            .collect();
+
+        Some(ShxGlyphStrokes {
+            polylines,
+            advance: raw_strokes.advance * scale_x,
+        })
+    }
+
+    fn prepare_glyph_bytecode<'a>(&self, code: u16, data: &'a [u8]) -> &'a [u8] {
+        if self.is_bigfont && code > 0xFF && data.len() >= 2 {
+            let hi = (code >> 8) as u8;
+            let lo = (code & 0xFF) as u8;
+            if data[0] == hi && data[1] == lo {
+                let mut start = 2;
+                if data.get(start) == Some(&0) {
+                    start += 1;
+                }
+                return &data[start..];
+            }
+        }
+        data
+    }
+
+    fn interpret_bytecode(
+        &self,
+        data: &[u8],
+        initial_pen_down: bool,
+        flush_on_end: bool,
+        depth: usize,
+    ) -> ShxGlyphStrokes {
+        let mut st = InterpState::new(initial_pen_down, flush_on_end);
+        let mut i = 0usize;
+        while i < data.len() {
+            let cb = data[i];
+            if cb <= 0x0F {
+                i = self.exec_special(cb, data, i, &mut st, depth);
+            } else {
+                st.pending_terminal_advance = false;
+                let len = ((cb & 0xF0) >> 4) as f64;
+                let dir = cb & 0x0F;
+                let (vx, vy) = compass_direction_vec(dir);
+                st.cur_x += vx * len * st.scale;
+                st.cur_y += vy * len * st.scale;
+                st.push_cur_if_pen_down();
+            }
+            i += 1;
+        }
+        st.finalize_advance();
+        st.finish(self.above)
+    }
+
+    fn exec_special(
+        &self,
+        cmd: u8,
+        data: &[u8],
+        index: usize,
+        st: &mut InterpState,
+        depth: usize,
+    ) -> usize {
+        let mut i = index;
+        match cmd {
+            0x00 => {
+                // End of shape definition
+                st.finalize_advance();
+                if st.flush_on_end {
+                    st.flush_polyline();
+                } else {
+                    st.current_polyline.clear();
+                }
+                st.pen_down = false;
+                return data.len(); // terminate loop cleanly
+            }
+            0x01 => {
+                // Pen down
+                st.pending_terminal_advance = false;
+                if !st.pen_down {
+                    st.current_polyline.push((st.cur_x, st.cur_y));
+                    st.pen_down = true;
+                }
+            }
+            0x02 => {
+                // Pen up
+                st.pen_down = false;
+                st.flush_polyline();
+            }
+            0x03 => {
+                // Divide vector lengths by next byte
+                st.pending_terminal_advance = false;
+                if i + 1 < data.len() {
+                    i += 1;
+                    let denom = data[i] as f64;
+                    if denom > 0.0 {
+                        st.scale /= denom;
+                    }
+                }
+            }
+            0x04 => {
+                // Multiply vector lengths by next byte
+                st.pending_terminal_advance = false;
+                if i + 1 < data.len() {
+                    i += 1;
+                    let factor = data[i] as f64;
+                    if factor > 0.0 {
+                        st.scale *= factor;
+                    }
+                }
+            }
+            0x05 => {
+                // Push current location onto stack (max 4 entries in AutoCAD, allow up to 16 safely)
+                st.pending_terminal_advance = false;
+                if st.stack.len() < 16 {
+                    st.stack.push((st.cur_x, st.cur_y));
+                }
+            }
+            0x06 => {
+                // Pop current location from stack
+                st.pending_terminal_advance = false;
+                if let Some((px, py)) = st.stack.pop() {
+                    st.cur_x = px;
+                    st.cur_y = py;
+                    st.flush_polyline();
+                    if st.pen_down {
+                        st.current_polyline.push((st.cur_x, st.cur_y));
+                    }
+                }
+            }
+            0x07 => {
+                // Draw subshape
+                st.pending_terminal_advance = false;
+                i = self.exec_subshape(data, i, st, depth);
+            }
+            0x08 => {
+                // Single X-Y signed displacement
+                if i + 2 < data.len() {
+                    let dx = (data[i + 1] as i8) as f64 * st.scale;
+                    let dy = (data[i + 2] as i8) as f64 * st.scale;
+                    i += 2;
+                    st.cur_x += dx;
+                    st.cur_y += dy;
+                    if st.pen_down {
+                        st.current_polyline.push((st.cur_x, st.cur_y));
+                    } else {
+                        st.pending_terminal_advance = true;
+                    }
+                } else {
+                    i = data.len();
+                }
+            }
+            0x09 => {
+                // Multiple X-Y displacements terminated by (0, 0)
+                while i + 2 < data.len() {
+                    let dx_raw = data[i + 1] as i8;
+                    let dy_raw = data[i + 2] as i8;
+                    i += 2;
+                    if dx_raw == 0 && dy_raw == 0 {
+                        break;
+                    }
+                    st.cur_x += (dx_raw as f64) * st.scale;
+                    st.cur_y += (dy_raw as f64) * st.scale;
+                    if st.pen_down {
+                        st.current_polyline.push((st.cur_x, st.cur_y));
+                    } else {
+                        st.pending_terminal_advance = true;
+                    }
+                }
+            }
+            0x0A => {
+                // Octant arc: (radius: u8, octant_spec: i8)
+                st.pending_terminal_advance = false;
+                if i + 2 < data.len() {
+                    let radius = (data[i + 1] as f64) * st.scale;
+                    let flag = data[i + 2] as i8;
+                    i += 2;
+                    let start_oct = ((flag as u8 & 0x70) >> 4) as f64;
+                    let count_raw = (flag as u8 & 0x07) as usize;
+                    let oct_count = if count_raw == 0 { 8 } else { count_raw };
+                    let is_cw = flag < 0;
+
+                    let start_ang = start_oct * FRAC_PI_4;
+                    let span = (oct_count as f64) * FRAC_PI_4;
+                    let end_ang = if is_cw {
+                        start_ang - span
+                    } else {
+                        start_ang + span
+                    };
+                    let cx = st.cur_x - radius * start_ang.cos();
+                    let cy = st.cur_y - radius * start_ang.sin();
+                    let pts = tessellate_arc(cx, cy, radius, start_ang, end_ang, is_cw);
+                    if st.pen_down && !pts.is_empty() {
+                        if !st.current_polyline.is_empty() {
+                            st.current_polyline.pop();
+                        }
+                        st.current_polyline.extend_from_slice(&pts);
+                    }
+                    if let Some(&(ex, ey)) = pts.last() {
+                        st.cur_x = ex;
+                        st.cur_y = ey;
+                    }
+                } else {
+                    i = data.len();
+                }
+            }
+            0x0B => {
+                // Fractional arc: (start_off, end_off, high_r, low_r, octant_spec)
+                st.pending_terminal_advance = false;
+                if i + 5 < data.len() {
+                    let start_off = data[i + 1] as f64;
+                    let end_off = data[i + 2] as f64;
+                    let hr = data[i + 3] as f64;
+                    let lr = data[i + 4] as f64;
+                    let flag = data[i + 5] as i8;
+                    i += 5;
+
+                    let radius = (hr * 256.0 + lr) * st.scale;
+                    let n1 = ((flag as u8 & 0x70) >> 4) as f64;
+                    let mut n2 = (flag as u8 & 0x07) as i32;
+                    if n2 == 0 {
+                        n2 = 8;
+                    }
+                    if end_off != 0.0 {
+                        n2 -= 1;
+                    }
+                    let is_cw = flag < 0;
+                    let sign = if is_cw { -1.0 } else { 1.0 };
+                    let start_ang = FRAC_PI_4 * n1 + (FRAC_PI_4 * start_off / 256.0) * sign;
+                    let end_ang =
+                        FRAC_PI_4 * n1 + (FRAC_PI_4 * (n2 as f64) + FRAC_PI_4 * end_off / 256.0) * sign;
+
+                    let cx = st.cur_x - radius * start_ang.cos();
+                    let cy = st.cur_y - radius * start_ang.sin();
+                    let pts = tessellate_arc(cx, cy, radius, start_ang, end_ang, is_cw);
+                    if st.pen_down && !pts.is_empty() {
+                        if !st.current_polyline.is_empty() {
+                            st.current_polyline.pop();
+                        }
+                        st.current_polyline.extend_from_slice(&pts);
+                    }
+                    if let Some(&(ex, ey)) = pts.last() {
+                        st.cur_x = ex;
+                        st.cur_y = ey;
+                    }
+                } else {
+                    i = data.len();
+                }
+            }
+            0x0C => {
+                // Single bulge arc: (dx: i8, dy: i8, bulge: i8)
+                st.pending_terminal_advance = false;
+                if i + 3 < data.len() {
+                    let dx = (data[i + 1] as i8) as f64 * st.scale;
+                    let dy = (data[i + 2] as i8) as f64 * st.scale;
+                    let bulge_raw = (data[i + 3] as i8).max(-127);
+                    i += 3;
+                    apply_bulge_segment(st, dx, dy, (bulge_raw as f64) / 127.0);
+                } else {
+                    i = data.len();
+                }
+            }
+            0x0D => {
+                // Multiple bulge arcs terminated by (0, 0)
+                st.pending_terminal_advance = false;
+                while i + 2 < data.len() {
+                    let dx_raw = data[i + 1] as i8;
+                    let dy_raw = data[i + 2] as i8;
+                    if dx_raw == 0 && dy_raw == 0 {
+                        i += 2;
+                        break;
+                    }
+                    if i + 3 >= data.len() {
+                        i = data.len();
+                        break;
+                    }
+                    let bulge_raw = (data[i + 3] as i8).max(-127);
+                    i += 3;
+                    let dx = (dx_raw as f64) * st.scale;
+                    let dy = (dy_raw as f64) * st.scale;
+                    apply_bulge_segment(st, dx, dy, (bulge_raw as f64) / 127.0);
+                }
+            }
+            0x0E => {
+                // Vertical-only next command flag: skip next command in horizontal mode
+                st.pending_terminal_advance = false;
+                if self.should_skip_vertical_command() && i + 1 < data.len() {
+                    i = self.skip_command(data, i + 1);
+                }
+            }
+            _ => {}
+        }
+        i
+    }
+
+    fn exec_subshape(
+        &self,
+        data: &[u8],
+        index: usize,
+        st: &mut InterpState,
+        depth: usize,
+    ) -> usize {
+        let mut i = index;
+        st.flush_polyline();
+
+        let sub_code: u16;
+        let mut ox = st.cur_x;
+        let mut oy = st.cur_y;
+        let mut sub_w = st.scale * self.above;
+        let mut sub_h = sub_w;
+
+        match self.kind {
+            ShxFontKind::Shapes => {
+                if i + 1 < data.len() {
+                    i += 1;
+                    sub_code = data[i] as u16;
+                } else {
+                    return data.len();
+                }
+            }
+            ShxFontKind::Unifont => {
+                if i + 2 < data.len() {
+                    sub_code = ((data[i + 1] as u16) << 8) | (data[i + 2] as u16);
+                    i += 2;
+                } else {
+                    return data.len();
+                }
+            }
+            ShxFontKind::Bigfont => {
+                if i + 1 >= data.len() {
+                    return data.len();
+                }
+                i += 1;
+                if self.vertical_dual_mode && data[i] == 0x8E {
+                    return i;
+                }
+                if self.vertical_dual_mode && data[i] == 0x8F {
+                    return (i + 1).min(data.len().saturating_sub(1));
+                }
+                let first = data[i] as u16;
+                if first == 0 {
+                    // Extended BigFont primitive: 7, 0, code_hi, code_lo, ox, oy, [w], h
+                    let needed = if self.is_extended { 6 } else { 5 };
+                    if i + needed >= data.len() {
+                        return data.len();
+                    }
+                    sub_code = ((data[i + 1] as u16) << 8) | (data[i + 2] as u16);
+                    ox = ((data[i + 3] as i8) as f64) * st.scale;
+                    oy = ((data[i + 4] as i8) as f64) * st.scale;
+                    if self.is_extended {
+                        sub_w = (data[i + 5] as f64) * st.scale;
+                        sub_h = (data[i + 6] as f64) * st.scale;
+                        i += 6;
+                    } else {
+                        sub_h = (data[i + 5] as f64) * st.scale;
+                        sub_w = sub_h;
+                        i += 5;
+                    }
+                } else {
+                    sub_code = first;
+                }
+            }
+        }
+
+        if sub_code == 0 || depth >= MAX_SUBSHAPE_DEPTH {
+            return i;
+        }
+        let Some(sub_raw) = self.glyphs.get(&sub_code) else {
+            return i;
+        };
+        let sub_bytes = self.prepare_glyph_bytecode(sub_code, sub_raw);
+
+        match self.kind {
+            ShxFontKind::Unifont => {
+                let sub = self.interpret_bytecode(sub_bytes, st.pen_down, true, depth + 1);
+                let factor = sub_h / self.above.max(1.0);
+                let has_ink = sub.polylines.iter().any(|pl| pl.len() >= 2);
+                for pl in sub.polylines {
+                    if pl.len() >= 2 {
+                        st.polylines.push(
+                            pl.into_iter()
+                                .map(|(px, py)| (ox + px * factor, oy + py * factor))
+                                .collect(),
+                        );
+                    }
+                }
+                if has_ink {
+                    st.cur_x = ox + sub.advance * factor;
+                    st.cur_y = oy;
+                    st.current_polyline.clear();
+                    if st.pen_down {
+                        st.current_polyline.push((st.cur_x, st.cur_y));
+                    }
+                }
+            }
+            ShxFontKind::Shapes => {
+                let sub = self.interpret_bytecode(sub_bytes, true, true, depth + 1);
+                let factor = sub_h / self.above.max(1.0);
+                for pl in sub.polylines {
+                    if pl.len() >= 2 {
+                        st.polylines.push(
+                            pl.into_iter()
+                                .map(|(px, py)| (ox + px * factor, oy + py * factor))
+                                .collect(),
+                        );
+                    }
+                }
+                st.cur_x = ox + sub.advance * factor;
+                st.cur_y = oy;
+                st.current_polyline.clear();
+                if st.pen_down {
+                    st.current_polyline.push((st.cur_x, st.cur_y));
+                }
+            }
+            ShxFontKind::Bigfont => {
+                let sub = self.interpret_bytecode(sub_bytes, false, false, depth + 1);
+                let (min_x, min_y, max_x, max_y) = polylines_bbox(&sub.polylines);
+                let bw = (max_x - min_x).max(0.0);
+                let bh = (max_y - min_y).max(0.0);
+                let sx = if bw > 1e-9 { sub_w / bw } else { st.scale };
+                let sy = if bh > 1e-9 { sub_h / bh } else { st.scale };
+                let base_x = if bw > 1e-9 { min_x } else { 0.0 };
+                let base_y = if bh > 1e-9 { min_y } else { 0.0 };
+
+                for pl in sub.polylines {
+                    if pl.len() >= 2 {
+                        st.polylines.push(
+                            pl.into_iter()
+                                .map(|(px, py)| (ox + (px - base_x) * sx, oy + (py - base_y) * sy))
+                                .collect(),
+                        );
+                    }
+                }
+                // BigFont code #2 is the horizontal cell advance marker in hztxt/gbcbig.
+                if sub_code == 2 {
+                    let cell_adv = sub.advance * sx;
+                    if cell_adv > st.cur_x {
+                        st.cur_x = cell_adv;
+                    }
+                    st.has_explicit_advance = true;
+                }
+                st.current_polyline.clear();
+            }
+        }
+        i
+    }
+
+    fn should_skip_vertical_command(&self) -> bool {
+        match self.kind {
+            ShxFontKind::Bigfont => !self.vertical_dual_mode,
+            ShxFontKind::Shapes | ShxFontKind::Unifont => {
+                if self.dual_orientation {
+                    true
+                } else {
+                    !self.is_vertical_default
+                }
+            }
+        }
+    }
+
+    fn skip_command(&self, data: &[u8], index: usize) -> usize {
+        if index >= data.len() {
+            return index;
+        }
+        let cb = data[index];
+        match cb {
+            0x00 | 0x01 | 0x02 | 0x05 | 0x06 | 0x0E => index,
+            0x03 | 0x04 => (index + 1).min(data.len().saturating_sub(1)),
+            0x07 => match self.kind {
+                ShxFontKind::Shapes => (index + 1).min(data.len().saturating_sub(1)),
+                ShxFontKind::Unifont => (index + 2).min(data.len().saturating_sub(1)),
+                ShxFontKind::Bigfont => {
+                    let next = index + 1;
+                    if next >= data.len() {
+                        return data.len().saturating_sub(1);
+                    }
+                    if self.vertical_dual_mode && data[next] == 0x8E {
+                        return next;
+                    }
+                    if self.vertical_dual_mode && data[next] == 0x8F {
+                        return (next + 1).min(data.len().saturating_sub(1));
+                    }
+                    if data[next] == 0 {
+                        let extra = if self.is_extended { 6 } else { 5 };
+                        (next + extra).min(data.len().saturating_sub(1))
+                    } else {
+                        next
+                    }
+                }
+            },
+            0x08 => (index + 2).min(data.len().saturating_sub(1)),
+            0x09 => {
+                let mut i = index;
+                while i + 2 < data.len() {
+                    let x = data[i + 1];
+                    let y = data[i + 2];
+                    i += 2;
+                    if x == 0 && y == 0 {
+                        break;
+                    }
+                }
+                i
+            }
+            0x0A => (index + 2).min(data.len().saturating_sub(1)),
+            0x0B => (index + 5).min(data.len().saturating_sub(1)),
+            0x0C => (index + 3).min(data.len().saturating_sub(1)),
+            0x0D => {
+                let mut i = index;
+                while i + 2 < data.len() {
+                    let x = data[i + 1];
+                    let y = data[i + 2];
+                    if x == 0 && y == 0 {
+                        i += 2;
+                        break;
+                    }
+                    if i + 3 >= data.len() {
+                        return data.len().saturating_sub(1);
+                    }
+                    i += 3;
+                }
+                i
+            }
+            _ => index,
+        }
+    }
+}
+
+struct InterpState {
+    cur_x: f64,
+    cur_y: f64,
+    scale: f64,
+    pen_down: bool,
+    flush_on_end: bool,
+    current_polyline: Vec<(f64, f64)>,
+    polylines: Vec<Vec<(f64, f64)>>,
+    stack: Vec<(f64, f64)>,
+    has_explicit_advance: bool,
+    pending_terminal_advance: bool,
+}
+
+impl InterpState {
+    fn new(initial_pen_down: bool, flush_on_end: bool) -> Self {
+        let mut current_polyline = Vec::new();
+        if initial_pen_down {
+            current_polyline.push((0.0, 0.0));
+        }
+        Self {
+            cur_x: 0.0,
+            cur_y: 0.0,
+            scale: 1.0,
+            pen_down: initial_pen_down,
+            flush_on_end,
+            current_polyline,
+            polylines: Vec::new(),
+            stack: Vec::new(),
+            has_explicit_advance: false,
+            pending_terminal_advance: false,
+        }
+    }
+
+    fn push_cur_if_pen_down(&mut self) {
+        if self.pen_down {
+            self.current_polyline.push((self.cur_x, self.cur_y));
+        }
+    }
+
+    fn flush_polyline(&mut self) {
+        if self.current_polyline.len() >= 2 {
+            self.polylines.push(std::mem::take(&mut self.current_polyline));
+        } else {
+            self.current_polyline.clear();
+        }
+    }
+
+    fn has_ink(&self) -> bool {
+        self.current_polyline.len() >= 2 || self.polylines.iter().any(|pl| pl.len() >= 2)
+    }
+
+    fn finalize_advance(&mut self) {
+        if !self.pending_terminal_advance {
+            return;
+        }
+        if self.cur_x.abs() > 1e-6 || !self.has_ink() {
+            self.has_explicit_advance = true;
+        }
+    }
+
+    fn finish(mut self, above: f64) -> ShxGlyphStrokes {
+        self.flush_polyline();
+        let (_, _, max_x, _) = polylines_bbox(&self.polylines);
+        let advance = if self.has_explicit_advance || self.cur_x > 1e-6 {
+            self.cur_x.max(0.0)
+        } else if !self.polylines.is_empty() && max_x > 0.0 {
+            max_x + 0.2 * above.max(1.0)
+        } else {
+            0.5 * above.max(1.0)
+        };
+        ShxGlyphStrokes {
+            polylines: self.polylines,
+            advance,
+        }
+    }
+}
+
+/// AutoCAD 16-direction octant-box unit vector table (`dir = 0..15`).
+fn compass_direction_vec(dir: u8) -> (f64, f64) {
+    match dir & 0x0F {
+        0 => (1.0, 0.0),
+        1 => (1.0, 0.5),
+        2 => (1.0, 1.0),
+        3 => (0.5, 1.0),
+        4 => (0.0, 1.0),
+        5 => (-0.5, 1.0),
+        6 => (-1.0, 1.0),
+        7 => (-1.0, 0.5),
+        8 => (-1.0, 0.0),
+        9 => (-1.0, -0.5),
+        10 => (-1.0, -1.0),
+        11 => (-0.5, -1.0),
+        12 => (0.0, -1.0),
+        13 => (0.5, -1.0),
+        14 => (1.0, -1.0),
+        _ => (1.0, -0.5),
+    }
+}
+
+fn tessellate_arc(
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    start_ang: f64,
+    end_ang: f64,
+    is_cw: bool,
+) -> Vec<(f64, f64)> {
+    let start_pt = (cx + radius * start_ang.cos(), cy + radius * start_ang.sin());
+    let end_pt = (cx + radius * end_ang.cos(), cy + radius * end_ang.sin());
+    if radius.abs() < 1e-9 {
+        return vec![start_pt, end_pt];
+    }
+    let included = (end_ang - start_ang).abs();
+    let num_segs = ((included / ARC_CIRCLE_SPAN).floor() as usize).max(1);
+    let mut pts = Vec::with_capacity(num_segs + 1);
+    pts.push(start_pt);
+    for s in 1..num_segs {
+        let t = (s as f64) / (num_segs as f64);
+        let ang = if is_cw {
+            start_ang - t * included
+        } else {
+            start_ang + t * included
+        };
+        pts.push((cx + radius * ang.cos(), cy + radius * ang.sin()));
+    }
+    pts.push(end_pt);
+    pts
+}
+
+fn apply_bulge_segment(st: &mut InterpState, dx: f64, dy: f64, bulge_raw: f64) {
+    let bulge = bulge_raw.clamp(-1.0, 1.0);
+    let sx = st.cur_x;
+    let sy = st.cur_y;
+    let ex = sx + dx;
+    let ey = sy + dy;
+    st.cur_x = ex;
+    st.cur_y = ey;
+
+    if !st.pen_down {
+        return;
+    }
+    if bulge.abs() < 1e-6 {
+        st.current_polyline.push((ex, ey));
+        return;
+    }
+
+    let chord = dx.hypot(dy);
+    if chord < 1e-9 {
+        return;
+    }
+    let is_cw = bulge < 0.0;
+    let theta = 4.0 * bulge.abs().atan();
+    let half_sin = (theta / 2.0).sin();
+    if half_sin.abs() < 1e-9 {
+        st.current_polyline.push((ex, ey));
+        return;
+    }
+    let radius = chord / (2.0 * half_sin);
+    let mid_x = sx + 0.5 * dx;
+    let mid_y = sy + 0.5 * dy;
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let offset = (radius * (theta / 2.0).cos()).abs();
+    let (cx, cy) = if is_cw {
+        (mid_x - nx * offset, mid_y - ny * offset)
+    } else {
+        (mid_x + nx * offset, mid_y + ny * offset)
+    };
+
+    let start_ang = (sy - cy).atan2(sx - cx);
+    let mut end_ang = (ey - cy).atan2(ex - cx);
+    if is_cw {
+        if end_ang >= start_ang {
+            end_ang -= 2.0 * PI;
+        }
+    } else if end_ang <= start_ang {
+        end_ang += 2.0 * PI;
+    }
+    let pts = tessellate_arc(cx, cy, radius, start_ang, end_ang, is_cw);
+    if pts.len() > 1 {
+        st.current_polyline.extend_from_slice(&pts[1..]);
+    }
+}
+
+fn polylines_bbox(polylines: &[Vec<(f64, f64)>]) -> (f64, f64, f64, f64) {
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for pl in polylines {
+        for &(x, y) in pl {
+            xmin = xmin.min(x);
+            ymin = ymin.min(y);
+            xmax = xmax.max(x);
+            ymax = ymax.max(y);
+        }
+    }
+    if !xmin.is_finite() {
+        (0.0, 0.0, 0.0, 0.0)
+    } else {
+        (xmin, ymin, xmax, ymax)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary SHX Container Parsers (Shapes 1.0/1.1, Unifont 1.0, BigFont 1.0)
+// ---------------------------------------------------------------------------
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
+    let s = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| format!("Unexpected EOF reading u16 at {off}"))?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let s = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| format!("Unexpected EOF reading u32 at {off}"))?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
+    let limit = bytes.len().min(256);
+    let mut term_pos = None;
+    for idx in 0..limit {
+        if bytes[idx] == 0x1A {
+            term_pos = Some(idx);
+            break;
+        }
+    }
+    let end = term_pos.ok_or_else(|| "Missing 0x1A header terminator in SHX file".to_string())?;
+    let header_str = String::from_utf8_lossy(&bytes[..end]);
+    let lower = header_str.trim().to_ascii_lowercase();
+    let kind = if lower.contains("unifont") {
+        ShxFontKind::Unifont
+    } else if lower.contains("bigfont") {
+        ShxFontKind::Bigfont
+    } else if lower.contains("shapes") {
+        ShxFontKind::Shapes
+    } else {
+        return Err(format!("Unsupported SHX header: '{}'", header_str.trim()));
+    };
+    Ok((kind, end + 1))
+}
+
+fn split_shape_name_and_bytecode(bytes: &[u8]) -> (Option<String>, &[u8]) {
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        let name = if nul > 0 {
+            let s = String::from_utf8_lossy(&bytes[..nul]).trim().to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        };
+        (name, &bytes[nul + 1..])
+    } else {
+        (None, bytes)
+    }
+}
+
+fn apply_orientation_modes(
+    modes: u8,
+    is_vertical_default: &mut bool,
+    dual_orientation: &mut bool,
+) {
+    match modes {
+        0 => {
+            *is_vertical_default = false;
+            *dual_orientation = false;
+        }
+        2 => {
+            *is_vertical_default = false;
+            *dual_orientation = true;
+        }
+        _ => {
+            *is_vertical_default = true;
+            *dual_orientation = false;
+        }
+    }
+}
+
+fn parse_shapes_body(name: String, body: &[u8]) -> Result<ShxFont, String> {
+    if body.len() < 6 {
+        return Err("Shapes SHX body too short".to_string());
+    }
+    // Bytes 0..2 = start_code, 2..4 = end_code, 4..6 = count
+    let count = read_u16_le(body, 4)? as usize;
+    let mut off = 6usize;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + 4 > body.len() {
+            break;
+        }
+        let code = read_u16_le(body, off)?;
+        let len = read_u16_le(body, off + 2)? as usize;
+        off += 4;
+        if len > 0 {
+            items.push((code, len));
+        }
+    }
+
+    let mut glyphs = HashMap::new();
+    let mut names = HashMap::new();
+    let mut info = String::new();
+    let mut above = 8.0f64;
+    let mut below = 2.0f64;
+    let mut is_vertical_default = false;
+    let mut dual_orientation = false;
+    let mut has_header_shape0 = false;
+
+    for (code, len) in items {
+        let end = off.saturating_add(len);
+        if end > body.len() {
+            break;
+        }
+        let raw = &body[off..end];
+        off = end;
+
+        if code == 0 {
+            has_header_shape0 = true;
+            if let Some(term) = raw.iter().position(|&b| matches!(b, 0x00 | 0x0D | 0x0A)) {
+                info = String::from_utf8_lossy(&raw[..term]).to_string();
+                if term + 3 < raw.len() {
+                    above = (raw[term + 1] as f64).max(1.0);
+                    below = raw[term + 2] as f64;
+                    apply_orientation_modes(
+                        raw[term + 3],
+                        &mut is_vertical_default,
+                        &mut dual_orientation,
+                    );
+                }
+            }
+            continue;
+        }
+
+        let (shape_name, bytecode) = split_shape_name_and_bytecode(raw);
+        if let Some(sn) = shape_name {
+            names.insert(sn.to_ascii_uppercase(), code);
+        }
+        if !bytecode.is_empty() {
+            glyphs.insert(code, bytecode.to_vec());
+        }
+    }
+
+    Ok(ShxFont {
+        name,
+        kind: ShxFontKind::Shapes,
+        above,
+        below,
+        is_bigfont: false,
+        is_extended: false,
+        is_vertical_default,
+        dual_orientation,
+        vertical_dual_mode: false,
+        info,
+        has_header_shape0,
+        glyphs,
+        names,
+    })
+}
+
+fn parse_unifont_body(name: String, body: &[u8]) -> Result<ShxFont, String> {
+    if body.len() < 6 {
+        return Err("Unifont SHX body too short".to_string());
+    }
+    let count = read_u32_le(body, 0)? as usize;
+    let info_len = read_u16_le(body, 4)? as usize;
+    let mut off = 6usize;
+    if off + info_len > body.len() {
+        return Err("Unifont info header truncated".to_string());
+    }
+    let info_bytes = &body[off..off + info_len];
+    off += info_len;
+
+    let mut info = String::new();
+    let mut above = 8.0f64;
+    let mut below = 2.0f64;
+    let mut is_vertical_default = false;
+    let mut dual_orientation = false;
+    if let Some(nul) = info_bytes.iter().position(|&b| b == 0) {
+        info = String::from_utf8_lossy(&info_bytes[..nul]).to_string();
+        if nul + 3 < info_bytes.len() {
+            above = (info_bytes[nul + 1] as f64).max(1.0);
+            below = info_bytes[nul + 2] as f64;
+            apply_orientation_modes(
+                info_bytes[nul + 3],
+                &mut is_vertical_default,
+                &mut dual_orientation,
+            );
+        }
+    }
+
+    let mut glyphs = HashMap::new();
+    let mut names = HashMap::new();
+    let glyph_entries = count.saturating_sub(1);
+    for _ in 0..glyph_entries {
+        if off + 4 > body.len() {
+            break;
+        }
+        let code = read_u16_le(body, off)?;
+        let len = read_u16_le(body, off + 2)? as usize;
+        off += 4;
+        if off + len > body.len() {
+            break;
+        }
+        let raw = &body[off..off + len];
+        off += len;
+        if len > 0 {
+            let (shape_name, bytecode) = split_shape_name_and_bytecode(raw);
+            if let Some(sn) = shape_name {
+                names.insert(sn.to_ascii_uppercase(), code);
+            }
+            if !bytecode.is_empty() {
+                glyphs.insert(code, bytecode.to_vec());
+            }
+        }
+    }
+
+    Ok(ShxFont {
+        name,
+        kind: ShxFontKind::Unifont,
+        above,
+        below,
+        is_bigfont: false,
+        is_extended: false,
+        is_vertical_default,
+        dual_orientation,
+        vertical_dual_mode: false,
+        info,
+        has_header_shape0: true,
+        glyphs,
+        names,
+    })
+}
+
+fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Result<ShxFont, String> {
+    let body = &full_bytes[body_offset..];
+    if body.len() < 6 {
+        return Err("BigFont SHX body too short".to_string());
+    }
+    let _item_len = read_u16_le(body, 0)?;
+    let count = read_u16_le(body, 2)? as usize;
+    let change_number = read_u16_le(body, 4)? as usize;
+
+    let mut off = 6usize + change_number.saturating_mul(4);
+    if off > body.len() {
+        return Err("BigFont change table truncated".to_string());
+    }
+
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + 8 > body.len() {
+            break;
+        }
+        let code = read_u16_le(body, off)?;
+        let len = read_u16_le(body, off + 2)? as usize;
+        let abs_offset = read_u32_le(body, off + 4)? as usize;
+        off += 8;
+        if code != 0 || len != 0 || abs_offset != 0 {
+            items.push((code, len, abs_offset));
+        }
+    }
+
+    let mut glyphs = HashMap::new();
+    let mut info = String::new();
+    let mut above = 8.0f64;
+    let mut below = 2.0f64;
+    let mut is_extended = false;
+    let mut is_vertical_default = false;
+    let mut vertical_dual_mode = false;
+
+    for (code, len, abs_offset) in items {
+        let end = abs_offset.saturating_add(len);
+        if end > full_bytes.len() || len == 0 {
+            continue;
+        }
+        let raw = &full_bytes[abs_offset..end];
+        if code == 0 {
+            if let Some(nul) = raw.iter().position(|&b| b == 0) {
+                info = String::from_utf8_lossy(&raw[..nul]).to_string();
+                let mut m = nul + 1;
+                while m < raw.len() && raw[m] == 0 {
+                    m += 1;
+                }
+                let rem = raw.len().saturating_sub(m);
+                if rem >= 5
+                    || (rem == 4 && raw[m + 1] == 0 && raw[m + 3] > 0 && raw[m + 3] != raw[m])
+                {
+                    above = (raw[m] as f64).max(1.0);
+                    below = 0.0;
+                    is_vertical_default = raw[m + 2] != 0;
+                    is_extended = true;
+                } else if rem == 4 {
+                    above = (raw[m] as f64).max(1.0);
+                    below = raw[m + 1] as f64;
+                    is_vertical_default = raw[m + 2] != 0;
+                    is_extended = false;
+                } else if rem == 3 {
+                    above = (raw[m] as f64).max(1.0);
+                    below = 0.0;
+                    let modes = raw[m + 1];
+                    is_vertical_default = modes != 0;
+                    vertical_dual_mode = modes == 2;
+                    is_extended = vertical_dual_mode;
+                }
+            }
+            continue;
+        }
+        glyphs.insert(code, raw.to_vec());
+    }
+
+    Ok(ShxFont {
+        name,
+        kind: ShxFontKind::Bigfont,
+        above,
+        below,
+        is_bigfont: true,
+        is_extended,
+        is_vertical_default,
+        dual_orientation: false,
+        vertical_dual_mode,
+        info,
+        has_header_shape0: true,
+        glyphs,
+        names: HashMap::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SHX Font Registry & Text Layout
+// ---------------------------------------------------------------------------
+
+/// Registry and cache of `.shx` vector fonts keyed by lowercase basename.
+#[derive(Debug, Default)]
+pub struct ShxFontRegistry {
+    fonts: HashMap<String, ShxFont>,
+    search_dirs: Vec<PathBuf>,
+}
+
+impl ShxFontRegistry {
+    /// Create a registry populated from `CADPEEK_SHX_DIR` and standard OS AutoCAD SHX directories.
+    pub fn new() -> Self {
+        Self::with_dirs(Vec::<PathBuf>::new())
+    }
+
+    /// Create a registry checking `extra_dirs` first (e.g. CLI `--shx-dir`), then `CADPEEK_SHX_DIR`
+    /// and standard OS AutoCAD SHX directories.
+    pub fn with_dirs<I, P>(extra_dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        let mut reg = Self::default();
+        for d in extra_dirs {
+            reg.add_dir(d);
+        }
+        if let Ok(env_dirs) = std::env::var("CADPEEK_SHX_DIR") {
+            for part in env_dirs.split([':', ';']) {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    reg.add_dir(trimmed);
+                }
+            }
+        }
+        for d in standard_shx_dirs() {
+            reg.add_dir(d);
+        }
+        reg
+    }
+
+    /// Register and eagerly index all `.shx` files inside `dir`.
+    pub fn add_dir(&mut self, dir: impl AsRef<Path>) {
+        let p = dir.as_ref().to_path_buf();
+        if !p.is_dir() || self.search_dirs.contains(&p) {
+            return;
+        }
+        self.search_dirs.push(p.clone());
+        let Ok(entries) = fs::read_dir(&p) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let fp = entry.path();
+            let is_shx = fp
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("shx"))
+                .unwrap_or(false);
+            if !is_shx || !fp.is_file() {
+                continue;
+            }
+            if let Some(stem) = fp.file_stem().and_then(|s| s.to_str()) {
+                let key = stem.to_ascii_lowercase();
+                if self.fonts.contains_key(&key) {
+                    continue;
+                }
+                if let Ok(font) = ShxFont::from_file(&fp) {
+                    self.fonts.insert(key, font);
+                }
+            }
+        }
+    }
+
+    /// Insert a pre-parsed `ShxFont` directly (keyed by lowercase basename without `.shx`).
+    pub fn register_font(&mut self, font: ShxFont) {
+        let key = normalize_shx_key(&font.name);
+        if !key.is_empty() {
+            self.fonts.insert(key, font);
+        }
+    }
+
+    /// Look up a cached `ShxFont` by filename or basename (case-insensitive, strips Windows/POSIX dirs and `.shx`).
+    pub fn get(&self, font_name: &str) -> Option<&ShxFont> {
+        let key = normalize_shx_key(font_name);
+        if key.is_empty() {
+            return None;
+        }
+        self.fonts.get(&key)
+    }
+
+    /// Resolve `(primary_font, big_font)` from an `acadrust::TextStyle`.
+    pub fn resolve_text_style<'a>(
+        &'a self,
+        style: &TextStyle,
+    ) -> (Option<&'a ShxFont>, Option<&'a ShxFont>) {
+        let primary = self.get(&style.font_file);
+        let big = self.get(&style.big_font_file);
+        (primary, big)
+    }
+
+    /// Layout `text` into world-unit baseline polylines `(strokes, total_width)` using `.shx` fonts.
+    ///
+    /// Returns `None` when neither SHX font is installed OR when any non-whitespace character in `text`
+    /// is missing from the loaded SHX font(s), allowing `render.rs` to fall back cleanly to `fontdue`.
+    pub fn layout_shx_text(
+        &self,
+        text: &str,
+        primary_shx: &str,
+        bigfont_shx: &str,
+        height: f64,
+        width_factor: f64,
+    ) -> Option<(Vec<Vec<(f64, f64)>>, f64)> {
+        if text.is_empty() || !height.is_finite() || height <= 0.0 {
+            return None;
+        }
+        let wf = if width_factor.is_finite() && width_factor > 0.05 {
+            width_factor
+        } else {
+            1.0
+        };
+        let primary = self.get(primary_shx);
+        let bigfont = self.get(bigfont_shx);
+        if primary.is_none() && bigfont.is_none() {
+            return None;
+        }
+
+        let mut out_polylines = Vec::new();
+        let mut cursor_x = 0.0f64;
+
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            if ch == ' ' || ch == '\t' {
+                let mul = if ch == '\t' { 4.0 } else { 1.0 };
+                let space_adv = primary
+                    .and_then(|f| f.encode_char(' ').and_then(|c| f.decode_glyph(c, height, wf)))
+                    .or_else(|| {
+                        bigfont.and_then(|f| {
+                            f.encode_char(' ').and_then(|c| f.decode_glyph(c, height, wf))
+                        })
+                    })
+                    .map(|g| g.advance)
+                    .unwrap_or(0.5 * height * wf);
+                cursor_x += space_adv * mul;
+                continue;
+            }
+
+            let glyph = if ch.is_ascii() {
+                primary
+                    .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
+                    .or_else(|| {
+                        bigfont.and_then(|f| {
+                            f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf))
+                        })
+                    })
+            } else {
+                bigfont
+                    .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf)))
+                    .or_else(|| {
+                        primary.and_then(|f| {
+                            f.encode_char(ch).and_then(|c| f.decode_glyph(c, height, wf))
+                        })
+                    })
+            }?;
+
+            for pl in glyph.polylines {
+                if pl.len() >= 2 {
+                    out_polylines.push(
+                        pl.into_iter()
+                            .map(|(x, y)| (cursor_x + x, y))
+                            .collect(),
+                    );
+                }
+            }
+            cursor_x += glyph.advance;
+        }
+
+        Some((out_polylines, cursor_x))
+    }
+}
+
+fn normalize_shx_key(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".shx").unwrap_or(&lower).to_string()
+}
+
+fn standard_shx_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(&home).join(".local/share/cadpeek/shx"));
+        dirs.push(PathBuf::from(&home).join(".local/share/fonts/shx"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs.push(PathBuf::from("/usr/share/cadpeek/shx"));
+        dirs.push(PathBuf::from("/usr/local/share/cadpeek/shx"));
+        dirs.push(PathBuf::from("/usr/share/librecad/fonts"));
+        dirs.push(PathBuf::from("/opt/autodesk/autocad/Fonts"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from(
+            "/Applications/Autodesk/AutoCAD/AutoCAD.app/Contents/Resources/Fonts/shx",
+        ));
+        dirs.push(PathBuf::from("/Library/Fonts/shx"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for ver in ["AutoCAD 2025", "AutoCAD 2024", "AutoCAD 2023", "AutoCAD 2022", "AutoCAD 2020"] {
+            dirs.push(PathBuf::from(format!("C:\\Program Files\\Autodesk\\{ver}\\Fonts")));
+        }
+    }
+    dirs
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_unifont_shx(info: &str, above: u8, below: u8, modes: u8, glyphs: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut buf = b"AutoCAD-86 unifont 1.0\r\n\x1a".to_vec();
+        let count = (glyphs.len() + 1) as u32;
+        buf.extend_from_slice(&count.to_le_bytes());
+
+        let mut info_block = info.as_bytes().to_vec();
+        info_block.push(0);
+        info_block.push(above);
+        info_block.push(below);
+        info_block.push(modes);
+        info_block.push(0);
+        buf.extend_from_slice(&(info_block.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&info_block);
+
+        for &(code, raw) in glyphs {
+            buf.extend_from_slice(&code.to_le_bytes());
+            buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+            buf.extend_from_slice(raw);
+        }
+        buf
+    }
+
+    fn build_bigfont_shx(
+        info: &str,
+        above: u8,
+        below: u8,
+        modes: u8,
+        glyphs: &[(u16, &[u8])],
+    ) -> Vec<u8> {
+        let mut buf = b"AutoCAD-86 bigfont 1.0\r\n\x1a".to_vec();
+        let mut info_block = info.as_bytes().to_vec();
+        info_block.push(0);
+        info_block.push(above);
+        info_block.push(below);
+        info_block.push(modes);
+        info_block.push(0);
+
+        let all_count = glyphs.len() + 1;
+        buf.extend_from_slice(&8u16.to_le_bytes()); // item_len
+        buf.extend_from_slice(&(all_count as u16).to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // change_number = 1
+        buf.extend_from_slice(&0x8140u16.to_le_bytes());
+        buf.extend_from_slice(&0xFEFEu16.to_le_bytes());
+
+        let dir_start = buf.len();
+        let mut data_offset = dir_start + all_count * 8;
+        let mut data_blobs = Vec::new();
+
+        // Entry 0: info block
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(info_block.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(data_offset as u32).to_le_bytes());
+        data_offset += info_block.len();
+        data_blobs.extend_from_slice(&info_block);
+
+        for &(code, raw) in glyphs {
+            buf.extend_from_slice(&code.to_le_bytes());
+            buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&(data_offset as u32).to_le_bytes());
+            data_offset += raw.len();
+            data_blobs.extend_from_slice(raw);
+        }
+        buf.extend_from_slice(&data_blobs);
+        buf
+    }
+
+    fn build_shapes_shx(info: &str, above: u8, below: u8, modes: u8, shapes: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut buf = b"AutoCAD-86 shapes 1.1\r\n\x1a".to_vec();
+        let mut info_block = info.as_bytes().to_vec();
+        info_block.push(0);
+        info_block.push(above);
+        info_block.push(below);
+        info_block.push(modes);
+        info_block.push(0);
+
+        let count = (shapes.len() + 1) as u16;
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&255u16.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(info_block.len() as u16).to_le_bytes());
+        for &(code, raw) in shapes {
+            buf.extend_from_slice(&code.to_le_bytes());
+            buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        }
+        buf.extend_from_slice(&info_block);
+        for &(_, raw) in shapes {
+            buf.extend_from_slice(raw);
+        }
+        buf
+    }
+
+    #[test]
+    fn test_unifont_opcodes_01_to_0e_and_vectors() {
+        // Subshape 100: draw east 2 units (0x20), end
+        let sub100: &[u8] = &[0x00, 0x20, 0x00];
+        // Glyph 'A' (0x41):
+        // 0x0E + skipped 0x08(5,5), 0x04(2) scale*2, 0x05 push, 0x44 north 4*2=8,
+        // 0x06 pop, 0x03(2) scale/2=1, 0x08(2,0), 0x09(1,1, 1,-1, 0,0),
+        // 0x07(0x00, 0x64) subshape 100, 0x02 pen up, 0x08(2,0) terminal advance, 0x00
+        let glyph_a: &[u8] = &[
+            0x00, // empty shape name
+            0x0E, 0x08, 5, 5, // vertical-only skip in horizontal mode
+            0x04, 2, // scale = 2
+            0x05, // push (0,0)
+            0x44, // len=4, dir=4 (north) -> (0, 8)
+            0x06, // pop (0,0)
+            0x03, 2, // scale = 1
+            0x08, 2, 0, // (2, 0)
+            0x09, 1, 1, 1, (-1i8) as u8, 0, 0, // -> (3,1) -> (4,0)
+            0x07, 0x00, 100, // subshape 100 -> draws (4,0)->(6,0)
+            0x02, // pen up
+            0x08, 2, 0, // advance to x=8
+            0x00,
+        ];
+        // Glyph 'B' (0x42): octant arc (0x0A), fractional arc (0x0B), bulge arc (0x0C), multi bulge (0x0D)
+        let glyph_b: &[u8] = &[
+            0x00,
+            0x0A, 4, 0x02, // octant arc r=4, start=0, span=2 (90 deg CCW -> (0, 4) from (-4,0) center)
+            0x0B, 0, 0, 0, 2, 0x02, // fractional arc r=2, 90 deg CCW
+            0x0C, 4, 0, 127, // semicircle bulge=127
+            0x0D, 2, 0, 0, 2, 0, (-64i8) as u8, 0, 0, // two bulge arcs terminated by (0,0)
+            0x00,
+        ];
+
+        let bin = build_unifont_shx("Test Unifont", 10, 2, 0, &[(0x41, glyph_a), (0x42, glyph_b), (100, sub100)]);
+        let font = ShxFont::parse("romans", &bin).expect("parse unifont");
+        assert_eq!(font.kind, ShxFontKind::Unifont);
+        assert_eq!(font.above, 10.0);
+        assert_eq!(font.below, 2.0);
+        assert!(!font.is_bigfont);
+
+        let a = font.decode_glyph(0x41, 10.0, 1.0).expect("decode A");
+        assert!(a.polylines.len() >= 3);
+        assert!((a.advance - 8.0).abs() < 1e-6, "got advance {}", a.advance);
+        // First polyline went from (0,0) to (0,8)
+        assert_eq!(a.polylines[0], vec![(0.0, 0.0), (0.0, 8.0)]);
+
+        let b = font.decode_glyph(0x42, 10.0, 1.0).expect("decode B");
+        assert!(!b.polylines.is_empty());
+        assert!(b.polylines[0].len() > 10, "arcs should be finely tessellated");
+    }
+
+    #[test]
+    fn test_bigfont_gbk_lookup_and_registry_fallback() {
+        // '相' in GB18030/GBK is 0xCFE0
+        let (enc, _, unmap) = encoding_rs::GB18030.encode("相");
+        assert!(!unmap && enc.len() == 2);
+        let gbk_code = ((enc[0] as u16) << 8) | (enc[1] as u16);
+
+        // BigFont parent glyph: prefixed by [hi, lo, 0], pen down, draw box, pen up + advance
+        let xiang_bytes: Vec<u8> = vec![
+            enc[0], enc[1], 0x00, // bigfont header prefix
+            0x01, // pen down
+            0x80, // east 8
+            0x84, // north 8
+            0x88, // west 8
+            0x8C, // south 8
+            0x02, // pen up
+            0x08, 10, 0, // advance 10
+            0x00,
+        ];
+        let big_bin = build_bigfont_shx("Test BigFont", 10, 0, 0, &[(gbk_code, &xiang_bytes)]);
+        let big = ShxFont::parse("hztxt", &big_bin).expect("parse bigfont");
+        assert!(big.is_bigfont);
+        assert_eq!(big.encode_char('相'), Some(gbk_code));
+
+        // Primary unifont with only 'A'
+        let glyph_a: &[u8] = &[0x00, 0x01, 0x84, 0x02, 0x08, 6, 0, 0x00];
+        let uni_bin = build_unifont_shx("Test Romans", 10, 2, 0, &[(0x41, glyph_a)]);
+        let uni = ShxFont::parse("romans", &uni_bin).expect("parse unifont");
+
+        let mut reg = ShxFontRegistry::default();
+        reg.register_font(uni);
+        reg.register_font(big);
+
+        let mut style = TextStyle::new("HZ");
+        style.font_file = "C:\\AutoCAD\\Fonts\\ROMANS.SHX".to_string();
+        style.big_font_file = "hztxt.shx".to_string();
+        let (p, b) = reg.resolve_text_style(&style);
+        assert!(p.is_some() && b.is_some());
+
+        // Mixed ASCII + CJK covered across primary + bigfont
+        let (strokes, total_w) = reg
+            .layout_shx_text("A 相", "romans.shx", "hztxt.shx", 10.0, 0.8)
+            .expect("mixed SHX layout should succeed");
+        assert!(!strokes.is_empty());
+        assert!(total_w > 12.0);
+
+        // Uncovered character triggers clean None fallback to fontdue
+        assert!(reg
+            .layout_shx_text("A缺", "romans.shx", "hztxt.shx", 10.0, 1.0)
+            .is_none());
+
+        // Missing font triggers clean None fallback
+        assert!(reg
+            .layout_shx_text("A", "nonexistent.shx", "", 10.0, 1.0)
+            .is_none());
+    }
+
+    #[test]
+    fn test_shapes_1_1_and_subshape_depth_guard() {
+        // Recursive self-calling subshape 1 -> 1 should never overflow stack
+        let self_rec: &[u8] = &[b'R', b'E', b'C', 0x00, 0x07, 1, 0x20, 0x00];
+        let bin = build_shapes_shx("Shapes 1.1", 8, 2, 0, &[(1, self_rec)]);
+        let font = ShxFont::parse("ltypeshp", &bin).expect("parse shapes 1.1");
+        assert_eq!(font.kind, ShxFontKind::Shapes);
+        assert_eq!(font.code_by_name("rec"), Some(1));
+        let g = font.decode_glyph(1, 8.0, 1.0).expect("depth-guarded decode");
+        assert!(!g.polylines.is_empty());
+    }
+}

@@ -12,7 +12,7 @@ use crate::hatch_table::{
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
     compute_smart_bbox_rs, decode_cad_text_rs, detect_ucs_deg, entity_bbox_rotated,
-    entity_is_visible, expand_insert_boxes_for_smart_bbox, load_cad_doc, ocs_xy,
+    entity_is_visible, expand_insert_boxes_for_smart_bbox, is_finite_box, load_cad_doc, ocs_xy,
     parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs, resolve_style_wf_h,
     resolve_table_cell_text, rot_xy, strip_mtext_formatting, LayerState, ProbeInfo,
 };
@@ -40,6 +40,41 @@ use tiny_skia::{
 // Global CJK Font cache + Single-slot immutable CadDocument cache
 // ---------------------------------------------------------------------------
 static FONT_CACHE: OnceLock<Mutex<HashMap<String, Arc<Font>>>> = OnceLock::new();
+static SHX_REGISTRY_CACHE: OnceLock<Mutex<HashMap<String, Arc<crate::shx_font::ShxFontRegistry>>>> =
+    OnceLock::new();
+
+pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_font::ShxFontRegistry> {
+    let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
+    let extra_key = extra_dir
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cache_key = format!("{env_key}|{extra_key}");
+    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(reg) = guard.get(&cache_key) {
+            return Arc::clone(reg);
+        }
+    }
+    let reg = Arc::new(match extra_dir {
+        Some(dir) => crate::shx_font::ShxFontRegistry::with_dirs([dir]),
+        None => crate::shx_font::ShxFontRegistry::new(),
+    });
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(cache_key, Arc::clone(&reg));
+    }
+    reg
+}
+
+fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
+    let mut m = HashMap::with_capacity(doc.text_styles.len());
+    for ts in doc.text_styles.iter() {
+        m.insert(
+            ts.name.to_ascii_lowercase(),
+            (ts.font_file.clone(), ts.big_font_file.clone()),
+        );
+    }
+    m
+}
 
 struct CachedDoc {
     path: String,
@@ -747,6 +782,9 @@ struct RenderCtx<'a> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     text_styles: HashMap<String, (f64, f64)>,
+    text_style_fonts: HashMap<String, (String, String)>,
+    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+    xref_map: HashMap<String, &'a crate::fidelity_ext::ResolvedXref>,
     linetypes: HashMap<String, Vec<f64>>,
     lt_by_handle: HashMap<Handle, String>,
     global_lt_scale: f64,
@@ -896,6 +934,20 @@ fn elems_to_screen_dash(elems: &[f64], px_per_unit: f64) -> Option<StrokeDash> {
     elems_to_dash_vec(elems, px_per_unit).and_then(|arr| StrokeDash::new(arr, 0.0))
 }
 
+fn should_skip_proxy_stub_text(trimmed: &str, is_placeholder: bool, has_polylines: bool) -> bool {
+    !is_placeholder
+        && has_polylines
+        && (trimmed.contains("(Aec") || trimmed.contains("Proxy") || trimmed.contains("AcDb"))
+}
+
+fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
+    let max_h = match bbox_h {
+        Some(bh) if bh.is_finite() => (bh * 0.25).max(0.5),
+        _ => f64::INFINITY,
+    };
+    (th.abs().max(0.5) * scale_est).min(max_h)
+}
+
 impl<'a> RenderCtx<'a> {
     fn resolve_entity_linetype_name(&self, e: &EntityType, parent_lt: &str) -> String {
         let c = e.common();
@@ -1005,18 +1057,38 @@ impl<'a> RenderCtx<'a> {
         if pts.len() < 2 {
             return;
         }
-        let mut pb = PathBuilder::new();
-        let (x0, y0) = self.vp.to_px(pts[0].0, pts[0].1);
-        if !x0.is_finite() || !y0.is_finite() {
+        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            self.stroke_world_chunk_dashed(chunk, chunk_closed, rgb, width_mul, dash.as_ref());
+        });
+    }
+
+    fn stroke_world_chunk_dashed(
+        &mut self,
+        pts: &[(f64, f64)],
+        closed: bool,
+        rgb: (u8, u8, u8),
+        width_mul: f32,
+        dash: Option<&StrokeDash>,
+    ) {
+        if pts.len() < 2 {
             return;
         }
-        pb.move_to(x0, y0);
-        let limit = pts.len().min(8192);
-        for &(wx, wy) in &pts[1..limit] {
+        let mut pb = PathBuilder::new();
+        let mut moved = false;
+        for &(wx, wy) in pts {
             let (px, py) = self.vp.to_px(wx, wy);
-            if px.is_finite() && py.is_finite() {
+            if !px.is_finite() || !py.is_finite() {
+                continue;
+            }
+            if !moved {
+                pb.move_to(px, py);
+                moved = true;
+            } else {
                 pb.line_to(px, py);
             }
+        }
+        if !moved {
+            return;
         }
         if closed {
             pb.close();
@@ -1029,13 +1101,121 @@ impl<'a> RenderCtx<'a> {
                 width: (self.stroke_w * width_mul).max(0.55),
                 line_cap: if dash.is_some() { LineCap::Butt } else { LineCap::Round },
                 line_join: LineJoin::Round,
-                dash,
+                dash: dash.cloned(),
                 ..Stroke::default()
             };
             self.pixmap
                 .stroke_path(&path, &paint, &stroke, Transform::identity(), self.clip_mask.as_ref());
             self.drawn += 1;
         }
+    }
+
+    fn stroke_world_edges(
+        &mut self,
+        edges: &[((f64, f64), (f64, f64))],
+        mat: Mat2D,
+        rgb: (u8, u8, u8),
+        width_mul: f32,
+        dash: Option<StrokeDash>,
+    ) {
+        if edges.is_empty() {
+            return;
+        }
+        let mut paint = Paint::default();
+        paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: (self.stroke_w * width_mul).max(0.55),
+            line_cap: if dash.is_some() { LineCap::Butt } else { LineCap::Round },
+            line_join: LineJoin::Round,
+            dash,
+            ..Stroke::default()
+        };
+        for chunk in edges.chunks(4096) {
+            let mut pb = PathBuilder::new();
+            let mut any = false;
+            for &(p0, p1) in chunk {
+                let w0 = mat.apply(p0.0, p0.1);
+                let w1 = mat.apply(p1.0, p1.1);
+                let (s0x, s0y) = self.vp.to_px(w0.0, w0.1);
+                let (s1x, s1y) = self.vp.to_px(w1.0, w1.1);
+                if s0x.is_finite() && s0y.is_finite() && s1x.is_finite() && s1y.is_finite() {
+                    pb.move_to(s0x, s0y);
+                    pb.line_to(s1x, s1y);
+                    any = true;
+                }
+            }
+            if any {
+                if let Some(path) = pb.finish() {
+                    self.pixmap
+                        .stroke_path(&path, &paint, &stroke, Transform::identity(), self.clip_mask.as_ref());
+                    self.drawn += 1;
+                }
+            }
+        }
+    }
+
+    fn draw_proxy_fallback_entity(
+        &mut self,
+        e: &EntityType,
+        mat: Mat2D,
+        rgb: (u8, u8, u8),
+        lw_mul: f32,
+        dash: Option<StrokeDash>,
+    ) -> bool {
+        let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) else {
+            return false;
+        };
+        if !pf.polylines.is_empty() || !pf.texts.is_empty() {
+            for poly in &pf.polylines {
+                if poly.len() >= 2 {
+                    let wpts: Vec<(f64, f64)> = poly.iter().map(|&(x, y)| mat.apply(x, y)).collect();
+                    self.stroke_world_pts_dashed(&wpts, false, rgb, lw_mul, dash.clone());
+                }
+            }
+            let bbox_h = pf
+                .bounds
+                .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
+            let has_polylines = !pf.polylines.is_empty();
+            for (tx, ty, th, txt) in &pf.texts {
+                let trimmed = txt.trim();
+                if trimmed.is_empty()
+                    || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
+                {
+                    continue;
+                }
+                let (wx, wy) = mat.apply(*tx, *ty);
+                let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
+                self.draw_text_styled(trimmed, wx, wy, h, 0.0, 0.85, 0.0, 0.0, rgb);
+            }
+            return true;
+        }
+        if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+            let p0 = mat.apply(x0, y0);
+            let p1 = mat.apply(x1, y0);
+            let p2 = mat.apply(x1, y1);
+            let p3 = mat.apply(x0, y1);
+            let box_dash = StrokeDash::new(vec![5.0, 4.0], 0.0);
+            self.stroke_world_pts_dashed(&[p0, p1, p2, p3], true, (138, 152, 172), 0.9, box_dash);
+            let (s0x, s0y) = self.vp.to_px(p0.0, p0.1);
+            let (s1x, s1y) = self.vp.to_px(p1.0, p1.1);
+            let (s3x, s3y) = self.vp.to_px(p3.0, p3.1);
+            let sw = (s1x - s0x).hypot(s1y - s0y);
+            let sh = (s3x - s0x).hypot(s3y - s0y);
+            if sw >= 40.0 && sh >= 18.0 {
+                let label = pf
+                    .placeholder_label
+                    .unwrap_or_else(|| format!("[PROXY: {}]", pf.class_name));
+                let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
+                let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
+                let target_px = (sw / (label.chars().count().max(6) as f32 * 0.72))
+                    .clamp(7.5, 13.0)
+                    .min(sh * 0.38);
+                let h_world = (target_px as f64) / (self.vp.scale.max(1e-9) * 1.28);
+                self.draw_text_styled(&label, cx, cy, h_world, 0.0, 0.85, 0.5, 0.5, (110, 125, 145));
+            }
+        }
+        false
     }
 
     fn fill_world_polys(&mut self, loops: &[Vec<(f64, f64)>], rgb: (u8, u8, u8), alpha: u8) {
@@ -1349,6 +1529,89 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_style(
+        &mut self,
+        style_name: &str,
+        text: &str,
+        wx: f64,
+        wy: f64,
+        height_world: f64,
+        rot_rad: f64,
+        width_factor: f64,
+        align_x: f32,
+        align_y: f32,
+        underlined: bool,
+        rgb: (u8, u8, u8),
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let h_abs = height_world.abs();
+        let shx_pair = self
+            .text_style_fonts
+            .get(&style_name.to_ascii_lowercase())
+            .map(|(p, b)| (p.as_str(), b.as_str()));
+        if let Some((primary_shx, bigfont_shx)) = shx_pair {
+            if !primary_shx.is_empty() || !bigfont_shx.is_empty() {
+                if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
+                    text,
+                    primary_shx,
+                    bigfont_shx,
+                    h_abs,
+                    width_factor,
+                ) {
+                    if h_abs * self.vp.scale < 1.5 {
+                        return;
+                    }
+                    let dx = -total_w * (align_x as f64);
+                    let dy = -h_abs * (align_y as f64);
+                    let cr = rot_rad.cos();
+                    let sr = rot_rad.sin();
+                    let mut any = false;
+                    for poly in &polylines {
+                        if poly.len() < 2 {
+                            continue;
+                        }
+                        let wpts: Vec<(f64, f64)> = poly
+                            .iter()
+                            .map(|&(lx, ly)| {
+                                let rx = lx + dx;
+                                let ry = ly + dy;
+                                (wx + rx * cr - ry * sr, wy + rx * sr + ry * cr)
+                            })
+                            .collect();
+                        self.stroke_world_pts(&wpts, false, rgb, 0.72);
+                        any = true;
+                    }
+                    if underlined && total_w > 0.0 {
+                        let uy = dy - h_abs * 0.14;
+                        let u0 = (wx + dx * cr - uy * sr, wy + dx * sr + uy * cr);
+                        let ux1 = dx + total_w;
+                        let u1 = (wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr);
+                        self.stroke_world_pts(&[u0, u1], false, rgb, 0.72);
+                    }
+                    if any {
+                        self.text_drawn += 1;
+                    }
+                    return;
+                }
+            }
+        }
+        self.draw_text_styled_u(
+            text,
+            wx,
+            wy,
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            underlined,
+            rgb,
+        );
+    }
+
     fn draw_block(
         &mut self,
         bname: &str,
@@ -1358,10 +1621,73 @@ impl<'a> RenderCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if depth > 6 || bname.is_empty() || stack.iter().any(|s| s == bname) {
+        if depth >= 8 || bname.is_empty() || stack.iter().any(|s| s == bname) {
             return;
         }
-        let Some(br) = self.doc.block_records.get(bname) else {
+        let br_opt = self.doc.block_records.get(bname);
+        let is_xref_or_empty = br_opt
+            .map(|br| br.flags.is_xref || br.flags.is_xref_overlay || br.entity_handles.is_empty())
+            .unwrap_or(true);
+        if is_xref_or_empty {
+            if let Some(xref) = self.xref_map.get(&bname.to_ascii_lowercase()).copied() {
+                let eff_mat = if let Some(br) = br_opt {
+                    if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
+                        mat.mul(&Mat2D::from_insert(
+                            -br.base_point.x,
+                            -br.base_point.y,
+                            1.0,
+                            1.0,
+                            0.0,
+                        ))
+                    } else {
+                        mat
+                    }
+                } else {
+                    mat
+                };
+                let child_xref_map: HashMap<String, &'a crate::fidelity_ext::ResolvedXref> = xref
+                    .children
+                    .iter()
+                    .map(|c| (c.block_name.to_ascii_lowercase(), c))
+                    .collect();
+                let (child_lt, child_lt_h) = build_linetype_tables(&xref.doc);
+                let child_ts_fonts = build_text_style_font_map(&xref.doc);
+                let old_doc = self.doc;
+                let old_ls = self.layer_states;
+                let old_ts = std::mem::replace(&mut self.text_styles, xref.text_styles.clone());
+                let old_ts_fonts = std::mem::replace(&mut self.text_style_fonts, child_ts_fonts);
+                let old_lt = std::mem::replace(&mut self.linetypes, child_lt);
+                let old_lt_h = std::mem::replace(&mut self.lt_by_handle, child_lt_h);
+                let old_xref_map = std::mem::replace(&mut self.xref_map, child_xref_map);
+                let old_lt_scale = self.global_lt_scale;
+
+                self.doc = &xref.doc;
+                self.layer_states = &xref.layer_states;
+                self.global_lt_scale = xref.doc.header.linetype_scale.abs().max(1e-4);
+
+                stack.push(bname.to_string());
+                if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
+                    for h in &mbr.entity_handles {
+                        if let Some(xe) = xref.doc.get_entity(*h) {
+                            self.draw_entity(xe, eff_mat, parent_rgb, parent_lt, depth + 1, stack);
+                        }
+                    }
+                }
+                stack.pop();
+
+                self.doc = old_doc;
+                self.layer_states = old_ls;
+                self.text_styles = old_ts;
+                self.text_style_fonts = old_ts_fonts;
+                self.linetypes = old_lt;
+                self.lt_by_handle = old_lt_h;
+                self.xref_map = old_xref_map;
+                self.global_lt_scale = old_lt_scale;
+                return;
+            }
+        }
+
+        let Some(br) = br_opt else {
             return;
         };
         let eff_mat = if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
@@ -1617,14 +1943,12 @@ impl<'a> RenderCtx<'a> {
                 ];
                 self.fill_world_polys(&[quad], fill_rgb, alpha_u8);
             }
-            EntityType::Face3D(f) => {
-                let pts = vec![
-                    mat.apply(f.first_corner.x, f.first_corner.y),
-                    mat.apply(f.second_corner.x, f.second_corner.y),
-                    mat.apply(f.third_corner.x, f.third_corner.y),
-                    mat.apply(f.fourth_corner.x, f.fourth_corner.y),
-                ];
-                self.stroke_world_pts_dashed(&pts, true, rgb, lw_mul, dash);
+            EntityType::Mesh(_)
+            | EntityType::PolyfaceMesh(_)
+            | EntityType::PolygonMesh(_)
+            | EntityType::Face3D(_) => {
+                let edges = crate::fidelity_ext::collect_mesh_wireframe_edges(e);
+                self.stroke_world_edges(&edges, mat, rgb, lw_mul, dash);
             }
             EntityType::Hatch(h) => {
                 if self.subpixel_cull && h.paths.len() > 2048 {
@@ -2051,7 +2375,8 @@ impl<'a> RenderCtx<'a> {
                     };
                     let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
                     let (wx, wy) = mat.apply(ox, oy);
-                    self.draw_text_styled_u(
+                    self.draw_text_with_style(
+                        &t.style,
                         &txt,
                         wx,
                         wy,
@@ -2151,7 +2476,7 @@ impl<'a> RenderCtx<'a> {
                     let lx = m.insertion_point.x - local_dy * sr;
                     let ly = m.insertion_point.y + local_dy * cr;
                     let (wx, wy) = mat.apply(lx, ly);
-                    self.draw_text_styled_u(line, wx, wy, h_world, m.rotation, wf, align_x, 0.5, underlined, mtext_rgb);
+                    self.draw_text_with_style(&m.style, line, wx, wy, h_world, m.rotation, wf, align_x, 0.5, underlined, mtext_rgb);
                 }
             }
             EntityType::AttributeEntity(att) => {
@@ -2183,7 +2508,8 @@ impl<'a> RenderCtx<'a> {
                     let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
                     let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                     let (wx, wy) = mat.apply(ox, oy);
-                    self.draw_text_styled_u(
+                    self.draw_text_with_style(
+                        &att.text_style,
                         &txt,
                         wx,
                         wy,
@@ -2294,7 +2620,8 @@ impl<'a> RenderCtx<'a> {
                         let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
                         let a_rgb = self.lut.resolve(att.common.color, &att.common.layer, self.layer_states, rgb);
                         let (wx, wy) = mat.apply(ox, oy);
-                        self.draw_text_styled_u(
+                        self.draw_text_with_style(
+                            &att.text_style,
                             &txt,
                             wx,
                             wy,
@@ -2310,9 +2637,7 @@ impl<'a> RenderCtx<'a> {
                 }
             }
             EntityType::Solid3D(_)
-            | EntityType::Surface(_)
-            | EntityType::Mesh(_)
-            | EntityType::PolyfaceMesh(_) => self.note_unsupported("3DSOLID"),
+            | EntityType::Surface(_) => self.note_unsupported("3DSOLID"),
             EntityType::Viewport(_) => self.note_unsupported("VIEWPORT"),
             EntityType::RasterImage(img) => {
                 self.note_unsupported("IMAGE");
@@ -2320,7 +2645,14 @@ impl<'a> RenderCtx<'a> {
             }
             EntityType::Ole2Frame(_) => self.note_unsupported("OLE2FRAME"),
             EntityType::Underlay(_) => self.note_unsupported("UNDERLAY"),
-            EntityType::Unknown(_) => self.note_unsupported("UNKNOWN"),
+            EntityType::Extended(_) => {
+                self.draw_proxy_fallback_entity(e, mat, rgb, lw_mul, dash);
+            }
+            EntityType::Unknown(_) => {
+                if !self.draw_proxy_fallback_entity(e, mat, rgb, lw_mul, dash) {
+                    self.note_unsupported("UNKNOWN");
+                }
+            }
             _ => {}
         }
     }
@@ -2493,6 +2825,151 @@ pub(crate) fn scalloped_revcloud_pts(lx: f32, ty: f32, rx: f32, by: f32) -> Vec<
     out
 }
 
+fn collect_xref_insert_boxes(
+    parent_doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    xref_map: &HashMap<String, &crate::fidelity_ext::ResolvedXref>,
+    parent_mat: Mat2D,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    depth: usize,
+    stack: &mut Vec<String>,
+    out: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    if depth >= 8 || stack.iter().any(|s| s == &ins.block_name) {
+        return;
+    }
+    let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
+        return;
+    };
+    let br_opt = parent_doc.block_records.get(&ins.block_name);
+    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+    let cols = ins.column_count.max(1).min(100) as usize;
+    let rows = ins.row_count.max(1).min(100) as usize;
+    let cr = ins.rotation.cos();
+    let sr = ins.rotation.sin();
+    let eff_sx = mir * ins.x_scale();
+    let eff_rot = mir * ins.rotation;
+
+    let child_xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = xref
+        .children
+        .iter()
+        .map(|c| (c.block_name.to_ascii_lowercase(), c))
+        .collect();
+    let xref_blk_bboxes = compute_block_bboxes(&xref.doc, &xref.layer_states);
+    let xclip_box = if depth == 0 {
+        resolve_insert_xclip_wcs(parent_doc, ins)
+    } else {
+        None
+    };
+    let msp_ents: Vec<&EntityType> = xref
+        .doc
+        .block_records
+        .get("*Model_Space")
+        .map(|br| {
+            br.entity_handles
+                .iter()
+                .filter_map(|h| xref.doc.get_entity(*h))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let row_idxs: Vec<usize> = if rows > 1 { vec![0, rows - 1] } else { vec![0] };
+    let col_idxs: Vec<usize> = if cols > 1 { vec![0, cols - 1] } else { vec![0] };
+
+    stack.push(ins.block_name.clone());
+    for &r in &row_idxs {
+        for &c in &col_idxs {
+            let gx = (c as f64) * ins.column_spacing;
+            let gy = (r as f64) * ins.row_spacing;
+            let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
+            let oy = ins.insert_point.y + gx * sr + gy * cr;
+            let sub_mat = parent_mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
+            let eff_mat = if let Some(br) = br_opt {
+                if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
+                    sub_mat.mul(&Mat2D::from_insert(-br.base_point.x, -br.base_point.y, 1.0, 1.0, 0.0))
+                } else {
+                    sub_mat
+                }
+            } else {
+                sub_mat
+            };
+
+            for &xe in &msp_ents {
+                if !entity_is_visible(xe, &xref.layer_states) {
+                    continue;
+                }
+                if let EntityType::Insert(sub_ins) = xe {
+                    if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
+                        let mut sub_out = Vec::new();
+                        collect_xref_insert_boxes(
+                            &xref.doc,
+                            sub_ins,
+                            &child_xref_map,
+                            eff_mat,
+                            cos_a,
+                            sin_a,
+                            do_rot,
+                            depth + 1,
+                            stack,
+                            &mut sub_out,
+                        );
+                        if !sub_out.is_empty() {
+                            out.extend(sub_out);
+                            continue;
+                        }
+                    }
+                }
+                if let Some((bx0, by0, bx1, by1)) =
+                    entity_bbox_rotated(&xref.doc, xe, &xref_blk_bboxes, 1.0, 0.0, false)
+                {
+                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                    let mut xmin = f64::INFINITY;
+                    let mut ymin = f64::INFINITY;
+                    let mut xmax = f64::NEG_INFINITY;
+                    let mut ymax = f64::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        let (wx, wy) = eff_mat.apply(cx, cy);
+                        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                        xmin = xmin.min(rx);
+                        ymin = ymin.min(ry);
+                        xmax = xmax.max(rx);
+                        ymax = ymax.max(ry);
+                    }
+                    if is_finite_box((xmin, ymin, xmax, ymax)) {
+                        let mut wb = (xmin, ymin, xmax, ymax);
+                        if let Some((cx0, cy0, cx1, cy1)) = xclip_box {
+                            let cpts = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)];
+                            let mut cxmin = f64::INFINITY;
+                            let mut cymin = f64::INFINITY;
+                            let mut cxmax = f64::NEG_INFINITY;
+                            let mut cymax = f64::NEG_INFINITY;
+                            for (px, py) in cpts {
+                                let (rx, ry) = if do_rot { rot_xy(px, py, cos_a, sin_a) } else { (px, py) };
+                                cxmin = cxmin.min(rx);
+                                cymin = cymin.min(ry);
+                                cxmax = cxmax.max(rx);
+                                cymax = cymax.max(ry);
+                            }
+                            let ix0 = wb.0.max(cxmin);
+                            let iy0 = wb.1.max(cymin);
+                            let ix1 = wb.2.min(cxmax);
+                            let iy1 = wb.3.min(cymax);
+                            if ix1 < ix0 || iy1 < iy0 {
+                                continue;
+                            }
+                            wb = (ix0, iy0, ix1, iy1);
+                        }
+                        out.push(wb);
+                    }
+                }
+            }
+        }
+    }
+    stack.pop();
+}
+
 pub fn render_file_ex(
     path_str: &str,
     out_path_str: &str,
@@ -2555,10 +3032,16 @@ pub fn render_file_with_revclouds(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
+    let resolved_xrefs = crate::fidelity_ext::resolve_xrefs_rs(&doc, path, 4);
+    let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
+        .iter()
+        .map(|x| (x.block_name.to_ascii_lowercase(), x))
+        .collect();
 
     let mut vis_count = 0usize;
     let mut vis_text_count = 0usize;
     let mut boxes = Vec::new();
+    let mut xref_boxes_all = Vec::new();
     let mut ps_viewports: Vec<&acadrust::entities::Viewport> = Vec::new();
     let mut has_viewport = false;
     let mut has_image = false;
@@ -2581,8 +3064,38 @@ pub fn render_file_with_revclouds(
             _ => {}
         }
         if bbox_override.is_none() {
-            if let Some(eb) = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot) {
-                boxes.push(eb);
+            let eb_opt = entity_bbox_rotated(&doc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+            let mut pushed_xref = false;
+            if let EntityType::Insert(ins) = e {
+                let tiny_or_none = eb_opt
+                    .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
+                    .unwrap_or(true);
+                if tiny_or_none && xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                    let mut xboxes = Vec::new();
+                    let mut xstack = Vec::new();
+                    collect_xref_insert_boxes(
+                        &doc,
+                        ins,
+                        &xref_map,
+                        Mat2D::identity(),
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        0,
+                        &mut xstack,
+                        &mut xboxes,
+                    );
+                    if !xboxes.is_empty() {
+                        boxes.extend(xboxes.iter().copied());
+                        xref_boxes_all.extend(xboxes);
+                        pushed_xref = true;
+                    }
+                }
+            }
+            if !pushed_xref {
+                if let Some(eb) = eb_opt {
+                    boxes.push(eb);
+                }
             }
         }
     }
@@ -2617,6 +3130,7 @@ pub fn render_file_with_revclouds(
         }
         if expanded.len() >= 12 {
             boxes = expanded;
+            boxes.extend(xref_boxes_all);
         }
     }
 
@@ -2668,6 +3182,9 @@ pub fn render_file_with_revclouds(
         doc: &doc,
         layer_states: &layer_states,
         text_styles: build_text_style_map(&doc),
+        text_style_fonts: build_text_style_font_map(&doc),
+        shx_registry: cached_shx_registry(None),
+        xref_map,
         linetypes,
         lt_by_handle,
         global_lt_scale,
@@ -2865,4 +3382,78 @@ pub fn render_file_with_revclouds(
         recommend_fallback: fallback_reason.is_some(),
         fallback_reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Circle, Insert, Line};
+    use acadrust::tables::BlockRecord;
+    use acadrust::{DxfWriter, Vector3};
+
+    #[test]
+    fn test_proxy_stub_text_filter_and_height_cap() {
+        assert!(should_skip_proxy_stub_text("AecDbWall (AecArchBase70)", false, true));
+        assert!(should_skip_proxy_stub_text("AcDbProxyEntity", false, true));
+        assert!(should_skip_proxy_stub_text("Custom Proxy Label", false, true));
+        assert!(!should_skip_proxy_stub_text("Room 101", false, true));
+        assert!(!should_skip_proxy_stub_text("[PROXY: AcDbWall]", true, true));
+        assert!(!should_skip_proxy_stub_text("AecDbWall (AecArchBase70)", false, false));
+
+        assert!((cap_proxy_text_height(20.0, 1.0, Some(8.0)) - 2.0).abs() < 1e-6);
+        assert!((cap_proxy_text_height(5.0, 1.0, Some(0.2)) - 0.5).abs() < 1e-6);
+        assert!((cap_proxy_text_height(1.2, 1.0, Some(10.0)) - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_xref_auto_bbox_frames_child_geometry() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_rs_xref_bbox_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let child_dxf = dir.join("child.dxf");
+        let parent_dxf = dir.join("parent.dxf");
+        let out_jpg = dir.join("out.jpg");
+
+        let mut cdoc = CadDocument::new();
+        let mut circle = Circle::default();
+        circle.center = Vector3::new(200.0, 300.0, 0.0);
+        circle.radius = 40.0;
+        cdoc.add_entity(EntityType::Circle(circle)).unwrap();
+        DxfWriter::new(&cdoc).write_to_file(&child_dxf).unwrap();
+
+        let mut pdoc = CadDocument::new();
+        let mut br = BlockRecord::new("CHILD_XREF");
+        br.flags.is_xref = true;
+        br.xref_path = "child.dxf".to_string();
+        pdoc.block_records.add(br).unwrap();
+
+        let mut line = Line::default();
+        line.start = Vector3::new(0.0, 0.0, 0.0);
+        line.end = Vector3::new(10.0, 10.0, 0.0);
+        pdoc.add_entity(EntityType::Line(line)).unwrap();
+
+        let ins = Insert::new("CHILD_XREF", Vector3::new(0.0, 0.0, 0.0));
+        pdoc.add_entity(EntityType::Insert(ins)).unwrap();
+        DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
+
+        let outcome = render_file_ex(
+            parent_dxf.to_str().unwrap(),
+            out_jpg.to_str().unwrap(),
+            "Model",
+            true,
+            "light",
+            None,
+            800,
+            120,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert!(outcome.bbox[0] <= 0.0 && outcome.bbox[2] >= 240.0, "bbox={:?}", outcome.bbox);
+        assert!(outcome.bbox[1] <= 0.0 && outcome.bbox[3] >= 340.0, "bbox={:?}", outcome.bbox);
+        assert!(outcome.drawn_primitives >= 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

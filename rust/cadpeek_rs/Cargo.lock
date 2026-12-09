@@ -623,7 +623,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "maiyulao-cad"
-version = "6.3.6"
+version = "7.0.0"
 dependencies = [
  "acadrust",
  "clap",
@@ -634,6 +634,7 @@ dependencies = [
  "jpeg-encoder",
  "krilla",
  "pyo3",
+ "rayon",
  "regex",
  "rstar",
  "serde",

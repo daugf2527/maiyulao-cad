@@ -1,0 +1,2147 @@
+//! Pure-Rust multi-frame sheet detection, split export, and multi-core batch catalog.
+//!
+//! Provides:
+//! - [`detect_frames_rs`]: Detect independent engineering drawing sheet frames (ModelSpace or layout),
+//!   deduplicate concentric double borders, and extract per-frame title blocks & metadata.
+//! - [`split_frames_export_rs`]: Export each detected frame to compressed JPEG (and optional vector PDF)
+//!   plus a `frames.json` manifest.
+//! - [`batch_catalog_rs`]: Parallel multi-core DWG/DXF indexing (`catalog.json`, UTF-8 BOM
+//!   `catalog_summary.csv`, `catalog_search.jsonl`).
+//! - [`search_catalog_rs`]: Instant offline cross-drawing search over `catalog_search.jsonl`.
+
+use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
+use crate::render::{load_cached_doc, render_file_ex};
+use crate::{
+    build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
+    extract_title_block_rs, inspect_impl, load_cad_doc, maybe_trim_heap, ocs_xy,
+    resolve_active_layout, rot_xy, BBoxDict, InspectOutput, LayerState, TextItem, TitleBlockInfo,
+};
+use acadrust::{CadDocument, EntityType};
+use rayon::prelude::*;
+use regex::{Regex, RegexBuilder};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{RTree, AABB};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+// ===========================================================================
+// Public Output & Index Types
+// ===========================================================================
+
+#[derive(Serialize, Clone)]
+pub struct FrameInfo {
+    pub index: usize,
+    pub bbox: [f64; 4],
+    pub width: f64,
+    pub height: f64,
+    pub aspect_ratio: f64,
+    pub source: String,
+    pub layer: String,
+    pub drawing_no: Option<String>,
+    pub drawing_title: Option<String>,
+    pub text_count: usize,
+    pub table_count: usize,
+    pub matched_title_block: Option<TitleBlockInfo>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct FramesOutput {
+    pub ok: bool,
+    pub file: String,
+    pub active_layout: String,
+    pub ucs_deg: f64,
+    pub frame_count: usize,
+    pub frames: Vec<FrameInfo>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SplitFrameExportItem {
+    pub index: usize,
+    pub bbox: [f64; 4],
+    pub padded_bbox: [f64; 4],
+    pub drawing_no: Option<String>,
+    pub drawing_title: Option<String>,
+    pub text_count: usize,
+    pub table_count: usize,
+    pub jpg_path: Option<String>,
+    pub pdf_path: Option<String>,
+    pub error: Option<String>,
+    pub frame: FrameInfo,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SplitFramesOutcome {
+    pub ok: bool,
+    pub file: String,
+    pub out_dir: String,
+    pub active_layout: String,
+    pub ucs_deg: f64,
+    pub frame_count: usize,
+    pub frames_json_path: String,
+    pub combined_pdf_path: Option<String>,
+    pub items: Vec<SplitFrameExportItem>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct CatalogEntry {
+    pub index: usize,
+    pub file: String,
+    pub file_name: String,
+    pub rel_path: String,
+    pub size_kb: f64,
+    pub version: Option<String>,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub active_layout: String,
+    pub visible_entities: usize,
+    pub text_count: usize,
+    pub table_count: usize,
+    pub frame_count: usize,
+    pub design_note_count: usize,
+    pub title_block: Option<TitleBlockInfo>,
+    pub table_titles: Vec<String>,
+    pub design_notes_preview: Vec<String>,
+    pub needs_oda_fallback: bool,
+    pub elapsed_ms: u64,
+    pub keywords: Vec<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct CatalogIndexFile {
+    ok: bool,
+    generated_at_unix_s: u64,
+    input_dir: String,
+    total_files: usize,
+    succeeded: usize,
+    failed: usize,
+    elapsed_ms: u64,
+    entries: Vec<CatalogEntry>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct BatchCatalogOutcome {
+    pub ok: bool,
+    pub input_dir: String,
+    pub out_dir: String,
+    pub total_files: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub elapsed_ms: u64,
+    pub catalog_json_path: String,
+    pub catalog_csv_path: String,
+    pub catalog_jsonl_path: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SearchableTable {
+    pub title: Option<String>,
+    pub rows: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CatalogSearchRecord {
+    pub file: String,
+    pub rel_path: String,
+    pub drawing_no: Option<String>,
+    pub drawing_title: Option<String>,
+    pub ok: bool,
+    pub title_block_fields: Vec<(String, String)>,
+    pub tables: Vec<SearchableTable>,
+    pub design_notes: Vec<String>,
+    pub texts: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct CatalogFieldMatch {
+    pub source: String,
+    pub field: Option<String>,
+    pub snippet: String,
+    pub score: u32,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct CatalogSearchHit {
+    pub file: String,
+    pub rel_path: String,
+    pub drawing_no: Option<String>,
+    pub drawing_title: Option<String>,
+    pub source: String,
+    pub score: u32,
+    pub hit_count: usize,
+    pub matched_snippet: String,
+    pub matches: Vec<CatalogFieldMatch>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct CatalogSearchOutput {
+    pub ok: bool,
+    pub catalog_dir: String,
+    pub query: String,
+    pub is_regex: bool,
+    pub total_drawings_searched: usize,
+    pub matched_drawings: usize,
+    pub total_hits: usize,
+    pub results: Vec<CatalogSearchHit>,
+}
+
+// ===========================================================================
+// Geometry & Formatting Helpers
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+struct FrameCandidate {
+    bbox: (f64, f64, f64, f64),
+    source: String,
+    layer: String,
+}
+
+fn round_coord(v: f64, span: f64) -> f64 {
+    let factor = if span < 5.0 { 1_000_000.0 } else { 100.0 };
+    (v * factor).round() / factor
+}
+
+fn round_bbox_array(bb: (f64, f64, f64, f64)) -> [f64; 4] {
+    let span = (bb.2 - bb.0).abs().max((bb.3 - bb.1).abs());
+    [
+        round_coord(bb.0, span),
+        round_coord(bb.1, span),
+        round_coord(bb.2, span),
+        round_coord(bb.3, span),
+    ]
+}
+
+fn bbox_area(b: (f64, f64, f64, f64)) -> f64 {
+    (b.2 - b.0).max(0.0) * (b.3 - b.1).max(0.0)
+}
+
+fn intersection_area(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
+    let ix0 = a.0.max(b.0);
+    let iy0 = a.1.max(b.1);
+    let ix1 = a.2.min(b.2);
+    let iy1 = a.3.min(b.3);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        0.0
+    } else {
+        (ix1 - ix0) * (iy1 - iy0)
+    }
+}
+
+fn box_iou(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
+    let inter = intersection_area(a, b);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let uni = bbox_area(a) + bbox_area(b) - inter;
+    if uni <= 1e-12 {
+        0.0
+    } else {
+        inter / uni
+    }
+}
+
+fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    if pts.len() < 4 || pts.len() > 6 {
+        return None;
+    }
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for &(x, y) in pts {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        xmin = xmin.min(x);
+        ymin = ymin.min(y);
+        xmax = xmax.max(x);
+        ymax = ymax.max(y);
+    }
+    let w = xmax - xmin;
+    let h = ymax - ymin;
+    if w <= 1e-6 || h <= 1e-6 {
+        return None;
+    }
+    let tol = w.max(h) * 0.015;
+    let mut corner_hits = [false; 4];
+    for &(x, y) in pts {
+        let on_l = (x - xmin).abs() <= tol;
+        let on_r = (x - xmax).abs() <= tol;
+        let on_b = (y - ymin).abs() <= tol;
+        let on_t = (y - ymax).abs() <= tol;
+        if !(on_l || on_r) || !(on_b || on_t) {
+            return None;
+        }
+        if on_l && on_b {
+            corner_hits[0] = true;
+        } else if on_r && on_b {
+            corner_hits[1] = true;
+        } else if on_r && on_t {
+            corner_hits[2] = true;
+        } else if on_l && on_t {
+            corner_hits[3] = true;
+        }
+    }
+    if corner_hits.iter().all(|&b| b) {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    }
+}
+
+/// Check whether a block definition contains border-like lines/polylines along its bbox perimeter.
+fn block_looks_like_border(
+    doc: &CadDocument,
+    bname: &str,
+    local_bbox: (f64, f64, f64, f64),
+    layer_states: &HashMap<String, LayerState>,
+    depth: usize,
+) -> bool {
+    if depth > 2 {
+        return false;
+    }
+    let bname_l = bname.to_ascii_lowercase();
+    if bname_l.contains("tk")
+        || bname_l.contains("frame")
+        || bname_l.contains("border")
+        || bname_l.contains("title")
+        || bname_l.contains("a0")
+        || bname_l.contains("a1")
+        || bname_l.contains("a2")
+        || bname_l.contains("a3")
+        || bname_l.contains("a4")
+        || bname_l.contains("图框")
+        || bname_l.contains("标准框")
+    {
+        return true;
+    }
+    let Some(br) = doc.block_records.get(bname) else {
+        return false;
+    };
+    let (bx0, by0, bx1, by1) = local_bbox;
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    if bw <= 1e-6 || bh <= 1e-6 {
+        return false;
+    }
+    let tol_x = bw * 0.06;
+    let tol_y = bh * 0.06;
+    let mut hits = [false; 4]; // left, right, bottom, top
+
+    let mut check_seg = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        let len = (x2 - x1).hypot(y2 - y1);
+        if (y1 - y2).abs() <= tol_y * 0.5 && len >= bw * 0.5 {
+            let ym = 0.5 * (y1 + y2);
+            if (ym - by0).abs() <= tol_y {
+                hits[2] = true;
+            }
+            if (ym - by1).abs() <= tol_y {
+                hits[3] = true;
+            }
+        }
+        if (x1 - x2).abs() <= tol_x * 0.5 && len >= bh * 0.5 {
+            let xm = 0.5 * (x1 + x2);
+            if (xm - bx0).abs() <= tol_x {
+                hits[0] = true;
+            }
+            if (xm - bx1).abs() <= tol_x {
+                hits[1] = true;
+            }
+        }
+    };
+
+    for h in &br.entity_handles {
+        let Some(be) = doc.get_entity(*h) else {
+            continue;
+        };
+        if !entity_is_visible(be, layer_states) {
+            continue;
+        }
+        match be {
+            EntityType::LwPolyline(lp) if lp.vertices.len() >= 4 => {
+                let pts: Vec<(f64, f64)> = lp
+                    .vertices
+                    .iter()
+                    .map(|v| ocs_xy(lp.normal.z, v.location.x, v.location.y))
+                    .collect();
+                let mut xmin = f64::INFINITY;
+                let mut ymin = f64::INFINITY;
+                let mut xmax = f64::NEG_INFINITY;
+                let mut ymax = f64::NEG_INFINITY;
+                for &(x, y) in &pts {
+                    xmin = xmin.min(x);
+                    ymin = ymin.min(y);
+                    xmax = xmax.max(x);
+                    ymax = ymax.max(y);
+                }
+                if (xmax - xmin) >= bw * 0.85 && (ymax - ymin) >= bh * 0.85 {
+                    return true;
+                }
+                let seg_count = if lp.is_closed { pts.len() } else { pts.len() - 1 };
+                for i in 0..seg_count {
+                    let p0 = pts[i];
+                    let p1 = pts[(i + 1) % pts.len()];
+                    check_seg(p0.0, p0.1, p1.0, p1.1);
+                }
+            }
+            EntityType::Line(ln) => {
+                check_seg(ln.start.x, ln.start.y, ln.end.x, ln.end.y);
+            }
+            EntityType::Insert(sub) if depth < 2 => {
+                if block_looks_like_border(doc, &sub.block_name, local_bbox, layer_states, depth + 1) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    hits.iter().filter(|&&b| b).count() >= 3
+}
+
+/// Deduplicate concentric double-border frames (inner/outer ratio > 0.72 -> keep outer)
+/// and skip small inner sub-rectangles completely nested inside a larger frame.
+fn deduplicate_nested_frames(mut cands: Vec<FrameCandidate>) -> Vec<FrameCandidate> {
+    cands.sort_by(|a, b| bbox_area(b.bbox).total_cmp(&bbox_area(a.bbox)));
+    let mut kept: Vec<FrameCandidate> = Vec::new();
+    for cand in cands {
+        let ca = bbox_area(cand.bbox).max(1e-12);
+        let dominated = kept.iter().any(|outer| {
+            let oa = bbox_area(outer.bbox).max(1e-12);
+            let inter = intersection_area(outer.bbox, cand.bbox);
+            let iou = box_iou(outer.bbox, cand.bbox);
+            let contain_ratio = inter / ca;
+            let area_ratio = ca / oa;
+            // Double-border concentric frames (inner/outer > 0.72) or near-identical overlap
+            if iou > 0.72 || (contain_ratio > 0.85 && area_ratio > 0.72) {
+                return true;
+            }
+            // Inner title-block/detail box completely nested inside an already-kept outer frame
+            let pad = (outer.bbox.2 - outer.bbox.0).max(outer.bbox.3 - outer.bbox.1) * 0.01;
+            let inside_outer = cand.bbox.0 >= outer.bbox.0 - pad
+                && cand.bbox.1 >= outer.bbox.1 - pad
+                && cand.bbox.2 <= outer.bbox.2 + pad
+                && cand.bbox.3 <= outer.bbox.3 + pad;
+            inside_outer && contain_ratio > 0.88 && area_ratio < 0.72
+        });
+        if !dominated {
+            kept.push(cand);
+            if kept.len() >= 128 {
+                break;
+            }
+        }
+    }
+    kept
+}
+
+/// Sort frames in reading order: top-to-bottom rows, left-to-right within each row.
+fn sort_frames_reading_order<T>(items: &mut Vec<T>, get_bbox: impl Fn(&T) -> [f64; 4]) {
+    if items.len() <= 1 {
+        return;
+    }
+    let avg_h = items
+        .iter()
+        .map(|it| {
+            let b = get_bbox(it);
+            (b[3] - b[1]).abs()
+        })
+        .sum::<f64>()
+        / (items.len() as f64);
+    let row_tol = (avg_h * 0.45).max(1e-6);
+
+    // First sort strictly by ymax descending, then group into horizontal rows to guarantee strict weak ordering.
+    items.sort_by(|a, b| get_bbox(b)[3].total_cmp(&get_bbox(a)[3]));
+    let mut rows: Vec<Vec<T>> = Vec::new();
+    for it in items.drain(..) {
+        let ymax = get_bbox(&it)[3];
+        if let Some(last_row) = rows.last_mut() {
+            let anchor_ymax = get_bbox(&last_row[0])[3];
+            if (anchor_ymax - ymax).abs() <= row_tol {
+                last_row.push(it);
+                continue;
+            }
+        }
+        rows.push(vec![it]);
+    }
+    for mut row in rows {
+        row.sort_by(|a, b| get_bbox(a)[0].total_cmp(&get_bbox(b)[0]));
+        items.extend(row);
+    }
+}
+
+fn infer_frame_title(texts: &[TextItem], bb: (f64, f64, f64, f64)) -> Option<String> {
+    let w = bb.2 - bb.0;
+    let h = bb.3 - bb.1;
+    let mut best: Option<(f64, String)> = None;
+    for t in texts {
+        if t.etype == "ACAD_TABLE_CELL" {
+            continue;
+        }
+        let s = t.text.trim();
+        let cc = s.chars().count();
+        if cc < 2 || cc > 64 {
+            continue;
+        }
+        if s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '/') {
+            continue;
+        }
+        let in_br = t.cx >= bb.0 + w * 0.55 && t.cy <= bb.1 + h * 0.30;
+        let has_cjk = s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        let is_title_suffix = s.ends_with('图') && !s.contains("图号") && !s.contains("制图");
+        let score = t.height.abs()
+            + if in_br { 45.0 } else { 0.0 }
+            + if has_cjk { 25.0 } else { 0.0 }
+            + if is_title_suffix { 35.0 } else { 0.0 }
+            + (cc.min(24) as f64);
+        if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, s.to_string()));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn collect_raw_frame_candidates(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    min_side: f64,
+) -> Vec<FrameCandidate> {
+    let apply_r = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot {
+            rot_xy(x, y, cos_a, sin_a)
+        } else {
+            (x, y)
+        }
+    };
+
+    let mut raw_cands: Vec<FrameCandidate> = Vec::new();
+    let mut h_lines: Vec<(f64, f64, f64, String)> = Vec::new();
+    let mut v_lines: Vec<(f64, f64, f64, String)> = Vec::new();
+
+    for &e in ents {
+        if !entity_is_visible(e, layer_states) {
+            continue;
+        }
+        let ly = e.common().layer.clone();
+        match e {
+            EntityType::LwPolyline(lp) => {
+                if lp.vertices.len() < 4 || lp.vertices.len() > 6 {
+                    continue;
+                }
+                if lp.vertices.iter().any(|v| v.bulge.abs() > 0.05) {
+                    continue;
+                }
+                let pts: Vec<(f64, f64)> = lp
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                        apply_r(ox, oy)
+                    })
+                    .collect();
+                let is_closed = lp.is_closed
+                    || (pts.len() >= 5
+                        && (pts[0].0 - pts[pts.len() - 1].0)
+                            .hypot(pts[0].1 - pts[pts.len() - 1].1)
+                            <= min_side.max(1e-3) * 0.05);
+                if is_closed {
+                    if let Some(bb) = is_rect_vertices(&pts) {
+                        raw_cands.push(FrameCandidate {
+                            bbox: bb,
+                            source: "lwpolyline".to_string(),
+                            layer: ly,
+                        });
+                    }
+                }
+            }
+            EntityType::Polyline2D(p2) => {
+                if p2.vertices.len() < 4 || p2.vertices.len() > 6 {
+                    continue;
+                }
+                if p2.vertices.iter().any(|v| v.bulge.abs() > 0.05) {
+                    continue;
+                }
+                let pts: Vec<(f64, f64)> = p2
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
+                        apply_r(ox, oy)
+                    })
+                    .collect();
+                let is_closed = p2.flags.is_closed()
+                    || (pts.len() >= 5
+                        && (pts[0].0 - pts[pts.len() - 1].0)
+                            .hypot(pts[0].1 - pts[pts.len() - 1].1)
+                            <= min_side.max(1e-3) * 0.05);
+                if is_closed {
+                    if let Some(bb) = is_rect_vertices(&pts) {
+                        raw_cands.push(FrameCandidate {
+                            bbox: bb,
+                            source: "polyline2d".to_string(),
+                            layer: ly,
+                        });
+                    }
+                }
+            }
+            EntityType::Polyline(p) => {
+                if p.vertices.len() < 4 || p.vertices.len() > 6 {
+                    continue;
+                }
+                let pts: Vec<(f64, f64)> = p
+                    .vertices
+                    .iter()
+                    .map(|v| apply_r(v.location.x, v.location.y))
+                    .collect();
+                let is_closed = p.flags.is_closed()
+                    || (pts.len() >= 5
+                        && (pts[0].0 - pts[pts.len() - 1].0)
+                            .hypot(pts[0].1 - pts[pts.len() - 1].1)
+                            <= min_side.max(1e-3) * 0.05);
+                if is_closed {
+                    if let Some(bb) = is_rect_vertices(&pts) {
+                        raw_cands.push(FrameCandidate {
+                            bbox: bb,
+                            source: "polyline".to_string(),
+                            layer: ly,
+                        });
+                    }
+                }
+            }
+            EntityType::Line(ln) => {
+                let p0 = apply_r(ln.start.x, ln.start.y);
+                let p1 = apply_r(ln.end.x, ln.end.y);
+                let dx = (p1.0 - p0.0).abs();
+                let dy = (p1.1 - p0.1).abs();
+                let seg_min = (min_side * 0.4).max(1e-4);
+                if dx >= seg_min && dy <= dx * 0.008 {
+                    h_lines.push((0.5 * (p0.1 + p1.1), p0.0.min(p1.0), p0.0.max(p1.0), ly));
+                } else if dy >= seg_min && dx <= dy * 0.008 {
+                    v_lines.push((0.5 * (p0.0 + p1.0), p0.1.min(p1.1), p0.1.max(p1.1), ly));
+                }
+            }
+            EntityType::Insert(ins) => {
+                let Some(&local_bb) = blk_bboxes.get(&ins.block_name) else {
+                    continue;
+                };
+                if !block_looks_like_border(doc, &ins.block_name, local_bb, layer_states, 0) {
+                    continue;
+                }
+                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let sx = mir * ins.x_scale();
+                let sy = ins.y_scale();
+                let eff_rot = mir * ins.rotation;
+                let cr = eff_rot.cos();
+                let sr = eff_rot.sin();
+                let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                let corners_local = [
+                    (local_bb.0, local_bb.1),
+                    (local_bb.2, local_bb.1),
+                    (local_bb.2, local_bb.3),
+                    (local_bb.0, local_bb.3),
+                ];
+                let corners_world: Vec<(f64, f64)> = corners_local
+                    .iter()
+                    .map(|&(cx, cy)| {
+                        let tx = cx * sx;
+                        let ty = cy * sy;
+                        apply_r(ix + tx * cr - ty * sr, iy + tx * sr + ty * cr)
+                    })
+                    .collect();
+                if let Some(bb) = is_rect_vertices(&corners_world) {
+                    raw_cands.push(FrameCandidate {
+                        bbox: bb,
+                        source: format!("insert:{}", decode_cad_text_rs(&ins.block_name)),
+                        layer: ly,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Stitch closed rectangular frames from 4 independent LINE segments (top 240 longest per axis).
+    if h_lines.len() >= 2 && v_lines.len() >= 2 {
+        h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
+        h_lines.truncate(240);
+        v_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
+        v_lines.truncate(240);
+        for i in 0..h_lines.len() {
+            for j in (i + 1)..h_lines.len() {
+                let (y1, x1a, x1b, ref ly1) = h_lines[i];
+                let (y2, x2a, x2b, _) = h_lines[j];
+                let w1 = x1b - x1a;
+                let w2 = x2b - x2a;
+                let tol = w1.max(w2) * 0.025;
+                if (x1a - x2a).abs() <= tol && (x1b - x2b).abs() <= tol {
+                    let ymin = y1.min(y2);
+                    let ymax = y1.max(y2);
+                    let h = ymax - ymin;
+                    let w = 0.5 * (w1 + w2);
+                    if h < min_side || w < min_side {
+                        continue;
+                    }
+                    let asp = w.max(h) / w.min(h).max(1e-9);
+                    if !(1.0..=3.6).contains(&asp) {
+                        continue;
+                    }
+                    let xmin = 0.5 * (x1a + x2a);
+                    let xmax = 0.5 * (x1b + x2b);
+                    let has_l = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
+                        (vx - xmin).abs() <= tol
+                            && (vy0 - ymin).abs() <= tol
+                            && (vy1 - ymax).abs() <= tol
+                    });
+                    let has_r = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
+                        (vx - xmax).abs() <= tol
+                            && (vy0 - ymin).abs() <= tol
+                            && (vy1 - ymax).abs() <= tol
+                    });
+                    if has_l && has_r {
+                        raw_cands.push(FrameCandidate {
+                            bbox: (xmin, ymin, xmax, ymax),
+                            source: "line_rect".to_string(),
+                            layer: ly1.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    raw_cands
+}
+
+fn detect_frames_from_loaded(
+    path_str: &str,
+    doc: &CadDocument,
+    inspect: &InspectOutput,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<FramesOutput, String> {
+    let layer_states = build_layer_states(doc);
+    let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+    let ucs_deg = if auto_rotate {
+        detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
+    } else {
+        0.0
+    };
+    let do_rot = ucs_deg.abs() > 1.0;
+    let rad = -ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    let blk_bboxes = compute_block_bboxes(doc, &layer_states);
+
+    let (smart_area, smart_max_dim) = match &inspect.bbox {
+        Some(sb) => ((sb.width * sb.height).max(1e-9), sb.width.max(sb.height)),
+        None => (0.0, 0.0),
+    };
+    let min_side = if smart_max_dim > 0.0 {
+        smart_max_dim * 0.05
+    } else {
+        1e-3
+    };
+
+    let raw_cands = collect_raw_frame_candidates(
+        doc,
+        &ents,
+        &layer_states,
+        &blk_bboxes,
+        cos_a,
+        sin_a,
+        do_rot,
+        min_side,
+    );
+
+    // Filter geometric aspect ratio & minimum size (allow slightly smaller frames if they carry a full title block)
+    let geom_filtered: Vec<FrameCandidate> = raw_cands
+        .into_iter()
+        .filter(|c| {
+            let w = c.bbox.2 - c.bbox.0;
+            let h = c.bbox.3 - c.bbox.1;
+            if w < min_side || h < min_side {
+                return false;
+            }
+            let asp_long = w.max(h) / w.min(h).max(1e-9);
+            if !(1.0..=3.6).contains(&asp_long) {
+                return false;
+            }
+            let area = w * h;
+            smart_area <= 0.0 || area >= smart_area * 0.002
+        })
+        .collect();
+
+    let deduped = deduplicate_nested_frames(geom_filtered);
+
+    // Build R*-tree over inspect.texts for O(log N) per-frame text lookup
+    let text_rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = inspect
+        .texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| GeomWithData::new(Rectangle::from_corners([t.cx, t.cy], [t.cx, t.cy]), i))
+        .collect();
+    let text_tree = RTree::bulk_load(text_rtree_items);
+
+    let mut frames: Vec<FrameInfo> = Vec::new();
+    for cand in deduped {
+        let (xmin, ymin, xmax, ymax) = cand.bbox;
+        let w = xmax - xmin;
+        let h = ymax - ymin;
+        let area = w * h;
+        let pad = w.max(h) * 0.01;
+        let env = AABB::from_corners([xmin - pad, ymin - pad], [xmax + pad, ymax + pad]);
+
+        let mut frame_texts: Vec<TextItem> = Vec::new();
+        for item in text_tree.locate_in_envelope_intersecting(env) {
+            frame_texts.push(inspect.texts[item.data].clone());
+        }
+
+        let frame_grid_tables: Vec<_> = inspect
+            .grid_tables
+            .iter()
+            .filter(|gt| {
+                let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
+                let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
+                cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
+            })
+            .cloned()
+            .collect();
+
+        let native_table_count = inspect
+            .native_tables
+            .iter()
+            .filter(|nt| {
+                let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
+                let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
+                cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
+            })
+            .count();
+
+        let frame_bbox_dict = BBoxDict {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+            width: w,
+            height: h,
+        };
+        let matched_tb = extract_title_block_rs(&frame_texts, &frame_grid_tables, Some(&frame_bbox_dict));
+
+        // Require >= 1.5% extent for general frames, or a verified title block when raw terrain inflates smart_area
+        let passes_area = smart_area <= 0.0
+            || area >= smart_area * 0.015
+            || (matched_tb.is_some() && area >= smart_area * 0.002);
+        let passes_content = frame_texts.len() >= 3 || matched_tb.is_some();
+        if !passes_area || !passes_content {
+            continue;
+        }
+
+        let drawing_no = matched_tb
+            .as_ref()
+            .and_then(|tb| tb.drawing_no.clone().or_else(|| tb.fields.get("图号").cloned()));
+        let drawing_title = matched_tb
+            .as_ref()
+            .and_then(|tb| tb.drawing_title.clone().or_else(|| tb.fields.get("图名").cloned()))
+            .or_else(|| infer_frame_title(&frame_texts, cand.bbox));
+
+        let span = w.max(h);
+        frames.push(FrameInfo {
+            index: 0,
+            bbox: round_bbox_array(cand.bbox),
+            width: round_coord(w, span),
+            height: round_coord(h, span),
+            aspect_ratio: ((w / h.max(1e-9)) * 1000.0).round() / 1000.0,
+            source: cand.source,
+            layer: cand.layer,
+            drawing_no,
+            drawing_title,
+            text_count: frame_texts.len(),
+            table_count: frame_grid_tables.len() + native_table_count,
+            matched_title_block: matched_tb,
+        });
+    }
+
+    if frames.is_empty() {
+        if let Some(sb) = &inspect.bbox {
+            let span = sb.width.max(sb.height);
+            let tb = inspect.title_block.clone();
+            let drawing_no = tb
+                .as_ref()
+                .and_then(|t| t.drawing_no.clone().or_else(|| t.fields.get("图号").cloned()));
+            let drawing_title = tb
+                .as_ref()
+                .and_then(|t| t.drawing_title.clone().or_else(|| t.fields.get("图名").cloned()))
+                .or_else(|| infer_frame_title(&inspect.texts, (sb.xmin, sb.ymin, sb.xmax, sb.ymax)));
+            frames.push(FrameInfo {
+                index: 1,
+                bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
+                width: round_coord(sb.width, span),
+                height: round_coord(sb.height, span),
+                aspect_ratio: ((sb.width / sb.height.max(1e-9)) * 1000.0).round() / 1000.0,
+                source: "smart_bbox_fallback".to_string(),
+                layer: String::new(),
+                drawing_no,
+                drawing_title,
+                text_count: inspect.texts.len(),
+                table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
+                matched_title_block: tb,
+            });
+        }
+    } else {
+        sort_frames_reading_order(&mut frames, |f| f.bbox);
+        for (i, f) in frames.iter_mut().enumerate() {
+            f.index = i + 1;
+        }
+    }
+
+    Ok(FramesOutput {
+        ok: true,
+        file: path_str.to_string(),
+        active_layout: inspect.active_layout.clone(),
+        ucs_deg: inspect.ucs_deg,
+        frame_count: frames.len(),
+        frames,
+    })
+}
+
+/// Detect all independent engineering drawing sheet frames inside ModelSpace or active layout.
+pub fn detect_frames_rs(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<FramesOutput, String> {
+    let (doc, _probe, _hit) = load_cached_doc(Path::new(path_str))?;
+    let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
+    detect_frames_from_loaded(path_str, &doc, &inspect, layout_arg, auto_rotate)
+}
+
+// ===========================================================================
+// 2. Split-Frames Exporter
+// ===========================================================================
+
+pub fn sanitize_filename_part(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_underscore = false;
+    for ch in raw.trim().chars() {
+        let keep = ch.is_ascii_alphanumeric()
+            || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ch == '-'
+            || ch == '_'
+            || ch == '.';
+        if keep {
+            out.push(ch);
+            prev_underscore = ch == '_';
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '_' || c == '.');
+    let mut clipped = String::new();
+    for ch in trimmed.chars().take(48) {
+        clipped.push(ch);
+    }
+    let final_s = clipped.trim_matches(|c| c == '_' || c == '.');
+    if final_s.is_empty() {
+        "sheet".to_string()
+    } else {
+        final_s.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn split_frames_export_rs(
+    path_str: &str,
+    out_dir: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    export_pdf: bool,
+    ctb_path: Option<&str>,
+    font_path: Option<&str>,
+    grid: bool,
+) -> Result<SplitFramesOutcome, String> {
+    let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
+    let out_root = Path::new(out_dir);
+    fs::create_dir_all(out_root)
+        .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
+
+    let mut items: Vec<SplitFrameExportItem> = Vec::with_capacity(detected.frames.len());
+    let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
+
+    for frame in &detected.frames {
+        let [x0, y0, x1, y1] = frame.bbox;
+        let pad_x = (x1 - x0).abs() * 0.015;
+        let pad_y = (y1 - y0).abs() * 0.015;
+        let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
+
+        let name_hint = frame
+            .drawing_no
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("sheet");
+        let sanitized = sanitize_filename_part(name_hint);
+        let stem = format!("frame_{:02}_{}", frame.index, sanitized);
+
+        let jpg_target = out_root.join(format!("{stem}.jpg"));
+        let jpg_target_str = jpg_target.to_string_lossy().into_owned();
+        let mut errs: Vec<String> = Vec::new();
+
+        let jpg_path = match render_file_ex(
+            path_str,
+            &jpg_target_str,
+            layout_arg,
+            auto_rotate,
+            theme,
+            Some(padded),
+            max_px,
+            max_kb,
+            font_path,
+            ctb_path,
+            grid,
+        ) {
+            Ok(_) => Some(jpg_target_str),
+            Err(e) => {
+                errs.push(format!("jpg: {e}"));
+                None
+            }
+        };
+
+        let pdf_path = if export_pdf {
+            let pdf_target = out_root.join(format!("{stem}.pdf"));
+            let pdf_target_str = pdf_target.to_string_lossy().into_owned();
+            match export_pdf_impl(
+                path_str,
+                &pdf_target_str,
+                layout_arg,
+                auto_rotate,
+                theme,
+                Some(padded),
+                font_path,
+                ctb_path,
+                grid,
+            ) {
+                Ok(_) => Some(pdf_target_str),
+                Err(e) => {
+                    errs.push(format!("pdf: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let label = frame
+            .drawing_title
+            .clone()
+            .or_else(|| frame.drawing_no.clone())
+            .unwrap_or_else(|| format!("Frame_{}", frame.index));
+        pdf_frame_args.push((label, padded));
+
+        items.push(SplitFrameExportItem {
+            index: frame.index,
+            bbox: frame.bbox,
+            padded_bbox: round_bbox_array(padded),
+            drawing_no: frame.drawing_no.clone(),
+            drawing_title: frame.drawing_title.clone(),
+            text_count: frame.text_count,
+            table_count: frame.table_count,
+            jpg_path,
+            pdf_path,
+            error: if errs.is_empty() {
+                None
+            } else {
+                Some(errs.join("; "))
+            },
+            frame: frame.clone(),
+        });
+    }
+
+    let combined_pdf_path = if export_pdf && !pdf_frame_args.is_empty() {
+        let all_pdf = out_root.join("frames_all.pdf");
+        let all_pdf_str = all_pdf.to_string_lossy().into_owned();
+        if export_pdf_frames(
+            path_str,
+            &all_pdf_str,
+            layout_arg,
+            auto_rotate,
+            theme,
+            &pdf_frame_args,
+            font_path,
+            ctb_path,
+        )
+        .is_ok()
+        {
+            Some(all_pdf_str)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let frames_json = out_root.join("frames.json");
+    let frames_json_str = frames_json.to_string_lossy().into_owned();
+    let outcome = SplitFramesOutcome {
+        ok: true,
+        file: path_str.to_string(),
+        out_dir: out_dir.to_string(),
+        active_layout: detected.active_layout,
+        ucs_deg: detected.ucs_deg,
+        frame_count: items.len(),
+        frames_json_path: frames_json_str.clone(),
+        combined_pdf_path,
+        items,
+    };
+
+    let json_text = serde_json::to_string_pretty(&outcome)
+        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
+    fs::write(&frames_json, json_text)
+        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
+
+    Ok(outcome)
+}
+
+// ===========================================================================
+// 3. Multi-Core Batch Catalog Builder & Cross-Drawing Search
+// ===========================================================================
+
+fn should_skip_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case("__pycache__")
+}
+
+fn collect_cad_files_walk(
+    root: &Path,
+    cur: &Path,
+    recursive: bool,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur)
+        .map_err(|e| format!("Failed reading directory {}: {e}", cur.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            if recursive && !should_skip_dir_name(&name_str) {
+                collect_cad_files_walk(root, &path, recursive, out)?;
+            }
+            continue;
+        }
+        if !ft.is_file() || name_str.starts_with('.') {
+            continue;
+        }
+        let is_cad = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("dwg") || ext.eq_ignore_ascii_case("dxf"))
+            .unwrap_or(false);
+        if is_cad {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn discover_cad_files(
+    input_dir: &str,
+    recursive: bool,
+    max_files: Option<usize>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let root = Path::new(input_dir);
+    if !root.exists() || !root.is_dir() {
+        return Err(format!("Input directory does not exist: {input_dir}"));
+    }
+    let mut files = Vec::new();
+    collect_cad_files_walk(root, root, recursive, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(limit) = max_files {
+        files.truncate(limit);
+    }
+    Ok(files)
+}
+
+fn csv_escape(field: &str) -> String {
+    let cleaned = field.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if cleaned.contains(',') || cleaned.contains('"') {
+        format!("\"{}\"", cleaned.replace('"', "\"\""))
+    } else {
+        cleaned
+    }
+}
+
+fn format_csv_row(fields: &[String]) -> String {
+    fields
+        .iter()
+        .map(|f| csv_escape(f))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn render_catalog_csv(entries: &[CatalogEntry]) -> String {
+    let mut out = String::from("\u{FEFF}");
+    out.push_str(
+        "序号,文件名,相对路径,图号,图名,专业/项目,设计,校核,审查,核定,比例,日期,表格数,表标题汇总,设计说明条数,图元数,需ODA兜底,状态\r\n",
+    );
+    for e in entries {
+        let tb = e.title_block.as_ref();
+        let get_field = |k: &str| -> String {
+            tb.and_then(|t| t.fields.get(k))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let drawing_no = tb
+            .and_then(|t| t.drawing_no.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| get_field("图号"));
+        let drawing_title = tb
+            .and_then(|t| t.drawing_title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| get_field("图名"));
+        let specialty = get_field("专业");
+        let project = tb.and_then(|t| t.project.clone()).unwrap_or_default();
+        let spec_proj = match (specialty.is_empty(), project.is_empty()) {
+            (false, false) => format!("{specialty} / {project}"),
+            (false, true) => specialty,
+            (true, false) => project,
+            (true, true) => String::new(),
+        };
+        let scale = tb
+            .and_then(|t| t.scale.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| get_field("比例"));
+        let date = tb
+            .and_then(|t| t.date.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| get_field("日期"));
+        let status = if e.ok {
+            "OK".to_string()
+        } else {
+            format!("ERR: {}", e.error.as_deref().unwrap_or("failed"))
+        };
+        let row = [
+            e.index.to_string(),
+            e.file_name.clone(),
+            e.rel_path.clone(),
+            drawing_no,
+            drawing_title,
+            spec_proj,
+            get_field("设计"),
+            get_field("校核"),
+            get_field("审查"),
+            get_field("核定"),
+            scale,
+            date,
+            e.table_count.to_string(),
+            e.table_titles.join("; "),
+            e.design_note_count.to_string(),
+            e.visible_entities.to_string(),
+            if e.needs_oda_fallback { "是" } else { "否" }.to_string(),
+            status,
+        ];
+        out.push_str(&format_csv_row(&row));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn push_keyword_tokens(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+    if out.len() >= 120 {
+        return;
+    }
+    for part in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, '|' | '/' | ',' | '，' | ';' | '；' | ':' | '：')
+    }) {
+        let tok = part.trim();
+        let cc = tok.chars().count();
+        if cc >= 2 && cc <= 32 && seen.insert(tok.to_lowercase()) {
+            out.push(tok.to_string());
+            if out.len() >= 120 {
+                return;
+            }
+        }
+    }
+}
+
+fn build_keywords_for_inspect(inspect: &InspectOutput) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    if let Some(tb) = &inspect.title_block {
+        if let Some(v) = &tb.drawing_no {
+            push_keyword_tokens(v, &mut seen, &mut out);
+        }
+        if let Some(v) = &tb.drawing_title {
+            push_keyword_tokens(v, &mut seen, &mut out);
+        }
+        if let Some(v) = &tb.project {
+            push_keyword_tokens(v, &mut seen, &mut out);
+        }
+        if let Some(v) = &tb.company {
+            push_keyword_tokens(v, &mut seen, &mut out);
+        }
+        for v in tb.fields.values() {
+            push_keyword_tokens(v, &mut seen, &mut out);
+        }
+    }
+    for gt in &inspect.grid_tables {
+        if let Some(t) = &gt.table_title {
+            push_keyword_tokens(t, &mut seen, &mut out);
+        }
+    }
+    for nt in &inspect.native_tables {
+        if let Some(t) = &nt.table_title {
+            push_keyword_tokens(t, &mut seen, &mut out);
+        }
+    }
+    for dn in &inspect.design_notes {
+        push_keyword_tokens(&dn.header, &mut seen, &mut out);
+    }
+    for t in inspect.texts.iter().take(80) {
+        if out.len() >= 120 {
+            break;
+        }
+        push_keyword_tokens(&t.text, &mut seen, &mut out);
+    }
+    out
+}
+
+fn build_search_record(
+    file_str: &str,
+    rel_path: &str,
+    inspect: &InspectOutput,
+) -> CatalogSearchRecord {
+    let mut tb_fields: Vec<(String, String)> = Vec::new();
+    let mut drawing_no = None;
+    let mut drawing_title = None;
+    if let Some(tb) = &inspect.title_block {
+        drawing_no = tb
+            .drawing_no
+            .clone()
+            .or_else(|| tb.fields.get("图号").cloned());
+        drawing_title = tb
+            .drawing_title
+            .clone()
+            .or_else(|| tb.fields.get("图名").cloned());
+        if let Some(v) = &tb.company {
+            tb_fields.push(("company".to_string(), v.clone()));
+        }
+        if let Some(v) = &tb.project {
+            tb_fields.push(("project".to_string(), v.clone()));
+        }
+        if let Some(v) = &drawing_title {
+            tb_fields.push(("drawing_title".to_string(), v.clone()));
+        }
+        if let Some(v) = &drawing_no {
+            tb_fields.push(("drawing_no".to_string(), v.clone()));
+        }
+        if let Some(v) = &tb.scale {
+            tb_fields.push(("scale".to_string(), v.clone()));
+        }
+        if let Some(v) = &tb.date {
+            tb_fields.push(("date".to_string(), v.clone()));
+        }
+        let mut keys: Vec<_> = tb.fields.keys().cloned().collect();
+        keys.sort();
+        for k in keys {
+            if let Some(v) = tb.fields.get(&k) {
+                tb_fields.push((k, v.clone()));
+            }
+        }
+        for row in &tb.raw_rows {
+            if !row.trim().is_empty() {
+                tb_fields.push(("raw_row".to_string(), row.clone()));
+            }
+        }
+    }
+
+    let mut tables = Vec::new();
+    for gt in &inspect.grid_tables {
+        tables.push(SearchableTable {
+            title: gt.table_title.clone(),
+            rows: gt.rows.clone(),
+        });
+    }
+    for nt in &inspect.native_tables {
+        tables.push(SearchableTable {
+            title: nt.table_title.clone(),
+            rows: nt.rows.clone(),
+        });
+    }
+
+    let mut design_notes = Vec::new();
+    for dn in &inspect.design_notes {
+        if !dn.header.trim().is_empty() {
+            design_notes.push(dn.header.clone());
+        }
+        for line in &dn.lines {
+            if !line.trim().is_empty() {
+                design_notes.push(line.clone());
+            }
+        }
+    }
+
+    let mut seen_texts = HashSet::new();
+    let mut texts = Vec::new();
+    for t in &inspect.texts {
+        let s = t.text.trim();
+        if !s.is_empty() && seen_texts.insert(s.to_string()) {
+            texts.push(s.to_string());
+        }
+    }
+
+    CatalogSearchRecord {
+        file: file_str.to_string(),
+        rel_path: rel_path.to_string(),
+        drawing_no,
+        drawing_title,
+        ok: true,
+        title_block_fields: tb_fields,
+        tables,
+        design_notes,
+        texts,
+    }
+}
+
+fn process_single_catalog_file(
+    idx: usize,
+    rel_path: &str,
+    path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> (CatalogEntry, CatalogSearchRecord) {
+    let t0 = Instant::now();
+    let file_str = path.to_string_lossy().into_owned();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_path.to_string());
+    let size_kb = fs::metadata(path)
+        .map(|m| ((m.len() as f64 / 1024.0) * 100.0).round() / 100.0)
+        .unwrap_or(0.0);
+
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(InspectOutput, usize), String> {
+        let inspect = inspect_impl(&file_str, layout_arg, auto_rotate)?;
+        let frame_count = match load_cad_doc(path) {
+            Ok((doc, _)) => detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate)
+                .map(|f| f.frame_count)
+                .unwrap_or(if inspect.bbox.is_some() { 1 } else { 0 }),
+            Err(_) => if inspect.bbox.is_some() { 1 } else { 0 },
+        };
+        maybe_trim_heap(inspect.visible_entities);
+        Ok((inspect, frame_count))
+    }));
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    match res {
+        Ok(Ok((inspect, frame_count))) => {
+            let mut table_titles: Vec<String> = Vec::new();
+            for gt in &inspect.grid_tables {
+                if let Some(t) = &gt.table_title {
+                    table_titles.push(t.clone());
+                }
+            }
+            for nt in &inspect.native_tables {
+                if let Some(t) = &nt.table_title {
+                    table_titles.push(t.clone());
+                }
+            }
+            let design_note_count: usize = inspect
+                .design_notes
+                .iter()
+                .map(|d| d.line_count.max(1))
+                .sum();
+            let design_notes_preview: Vec<String> = inspect
+                .design_notes
+                .iter()
+                .flat_map(|d| {
+                    if d.lines.is_empty() {
+                        vec![truncate_chars(&d.header, 120)]
+                    } else {
+                        d.lines.iter().take(2).map(|l| truncate_chars(l, 120)).collect()
+                    }
+                })
+                .take(5)
+                .collect();
+
+            let search_rec = build_search_record(&file_str, rel_path, &inspect);
+            let entry = CatalogEntry {
+                index: idx + 1,
+                file: file_str,
+                file_name,
+                rel_path: rel_path.to_string(),
+                size_kb,
+                version: inspect.probe.version_code.clone(),
+                ok: true,
+                error: None,
+                active_layout: inspect.active_layout.clone(),
+                visible_entities: inspect.visible_entities,
+                text_count: inspect.texts.len(),
+                table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
+                frame_count,
+                design_note_count,
+                title_block: inspect.title_block.clone(),
+                table_titles,
+                design_notes_preview,
+                needs_oda_fallback: inspect.needs_oda_fallback,
+                elapsed_ms,
+                keywords: build_keywords_for_inspect(&inspect),
+            };
+            (entry, search_rec)
+        }
+        Ok(Err(err_msg)) => {
+            let entry = CatalogEntry {
+                index: idx + 1,
+                file: file_str.clone(),
+                file_name,
+                rel_path: rel_path.to_string(),
+                size_kb,
+                version: None,
+                ok: false,
+                error: Some(err_msg),
+                active_layout: String::new(),
+                visible_entities: 0,
+                text_count: 0,
+                table_count: 0,
+                frame_count: 0,
+                design_note_count: 0,
+                title_block: None,
+                table_titles: Vec::new(),
+                design_notes_preview: Vec::new(),
+                needs_oda_fallback: false,
+                elapsed_ms,
+                keywords: Vec::new(),
+            };
+            let rec = CatalogSearchRecord {
+                file: file_str,
+                rel_path: rel_path.to_string(),
+                drawing_no: None,
+                drawing_title: None,
+                ok: false,
+                title_block_fields: Vec::new(),
+                tables: Vec::new(),
+                design_notes: Vec::new(),
+                texts: Vec::new(),
+            };
+            (entry, rec)
+        }
+        Err(_) => {
+            let entry = CatalogEntry {
+                index: idx + 1,
+                file: file_str.clone(),
+                file_name,
+                rel_path: rel_path.to_string(),
+                size_kb,
+                version: None,
+                ok: false,
+                error: Some("Internal panic while parsing drawing".to_string()),
+                active_layout: String::new(),
+                visible_entities: 0,
+                text_count: 0,
+                table_count: 0,
+                frame_count: 0,
+                design_note_count: 0,
+                title_block: None,
+                table_titles: Vec::new(),
+                design_notes_preview: Vec::new(),
+                needs_oda_fallback: false,
+                elapsed_ms,
+                keywords: Vec::new(),
+            };
+            let rec = CatalogSearchRecord {
+                file: file_str,
+                rel_path: rel_path.to_string(),
+                drawing_no: None,
+                drawing_title: None,
+                ok: false,
+                title_block_fields: Vec::new(),
+                tables: Vec::new(),
+                design_notes: Vec::new(),
+                texts: Vec::new(),
+            };
+            (entry, rec)
+        }
+    }
+}
+
+/// Discover all `.dwg`/`.dxf` drawings in `input_dir`, inspect them in parallel with `rayon`,
+/// and write `catalog.json`, UTF-8 BOM `catalog_summary.csv`, and `catalog_search.jsonl` into `out_dir`.
+pub fn batch_catalog_rs(
+    input_dir: &str,
+    out_dir: &str,
+    recursive: bool,
+    layout_arg: &str,
+    auto_rotate: bool,
+    max_files: Option<usize>,
+) -> Result<BatchCatalogOutcome, String> {
+    let t0 = Instant::now();
+    let files = discover_cad_files(input_dir, recursive, max_files)?;
+    let out_root = Path::new(out_dir);
+    fs::create_dir_all(out_root)
+        .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
+
+    let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = files
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (rel, path))| {
+            process_single_catalog_file(idx, rel, path, layout_arg, auto_rotate)
+        })
+        .collect();
+
+    // Ensure deterministic order & sequential 1-based indices
+    pairs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+    for (i, (entry, _)) in pairs.iter_mut().enumerate() {
+        entry.index = i + 1;
+    }
+
+    let entries: Vec<CatalogEntry> = pairs.iter().map(|(e, _)| e.clone()).collect();
+    let succeeded = entries.iter().filter(|e| e.ok).count();
+    let failed = entries.len().saturating_sub(succeeded);
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+
+    let catalog_json_path = out_root.join("catalog.json");
+    let catalog_csv_path = out_root.join("catalog_summary.csv");
+    let catalog_jsonl_path = out_root.join("catalog_search.jsonl");
+
+    let unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let index_file = CatalogIndexFile {
+        ok: true,
+        generated_at_unix_s: unix_s,
+        input_dir: input_dir.to_string(),
+        total_files: entries.len(),
+        succeeded,
+        failed,
+        elapsed_ms,
+        entries: entries.clone(),
+    };
+    let json_bytes = serde_json::to_string_pretty(&index_file)
+        .map_err(|e| format!("Failed serializing catalog.json: {e}"))?;
+    fs::write(&catalog_json_path, json_bytes)
+        .map_err(|e| format!("Failed writing catalog.json: {e}"))?;
+
+    let csv_text = render_catalog_csv(&entries);
+    fs::write(&catalog_csv_path, csv_text.as_bytes())
+        .map_err(|e| format!("Failed writing catalog_summary.csv: {e}"))?;
+
+    {
+        let f = File::create(&catalog_jsonl_path)
+            .map_err(|e| format!("Failed creating catalog_search.jsonl: {e}"))?;
+        let mut bw = BufWriter::new(f);
+        for (_, rec) in &pairs {
+            let line = serde_json::to_string(rec)
+                .map_err(|e| format!("Failed serializing search record: {e}"))?;
+            bw.write_all(line.as_bytes())
+                .map_err(|e| format!("Failed writing catalog_search.jsonl: {e}"))?;
+            bw.write_all(b"\n")
+                .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
+        }
+        bw.flush()
+            .map_err(|e| format!("Failed flushing catalog_search.jsonl: {e}"))?;
+    }
+
+    Ok(BatchCatalogOutcome {
+        ok: true,
+        input_dir: input_dir.to_string(),
+        out_dir: out_dir.to_string(),
+        total_files: entries.len(),
+        succeeded,
+        failed,
+        elapsed_ms,
+        catalog_json_path: catalog_json_path.to_string_lossy().into_owned(),
+        catalog_csv_path: catalog_csv_path.to_string_lossy().into_owned(),
+        catalog_jsonl_path: catalog_jsonl_path.to_string_lossy().into_owned(),
+    })
+}
+
+// ===========================================================================
+// 4. Cross-Drawing Catalog Search
+// ===========================================================================
+
+enum QueryMatcher {
+    Substring(String),
+    Regex(Regex),
+}
+
+impl QueryMatcher {
+    fn find_range(&self, text: &str) -> Option<(usize, usize)> {
+        match self {
+            QueryMatcher::Substring(needle_lower) => {
+                // Match case-insensitively on char-safe lowercased text via byte search when lengths match,
+                // falling back to char-boundary scan for multi-byte Unicode case folding.
+                let hay_lower = text.to_lowercase();
+                if let Some(pos) = hay_lower.find(needle_lower.as_str()) {
+                    if hay_lower.len() == text.len() {
+                        return Some((pos, (pos + needle_lower.len()).min(text.len())));
+                    }
+                    return Some((0, text.len()));
+                }
+                None
+            }
+            QueryMatcher::Regex(re) => re.find(text).map(|m| (m.start(), m.end())),
+        }
+    }
+}
+
+fn make_snippet(text: &str, match_start: usize, match_end: usize, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let char_indices: Vec<(usize, char)> = text.char_indices().collect();
+    let total = char_indices.len();
+    let start_ci = char_indices
+        .partition_point(|&(b, _)| b < match_start)
+        .min(total.saturating_sub(1));
+    let end_ci = char_indices
+        .partition_point(|&(b, _)| b < match_end)
+        .clamp(start_ci, total);
+    let half = max_chars / 2;
+    let win_start = start_ci.saturating_sub(half / 2);
+    let win_end = (win_start + max_chars).max(end_ci).min(total);
+    let win_start = win_end.saturating_sub(max_chars);
+
+    let b0 = char_indices[win_start].0;
+    let b1 = if win_end < total {
+        char_indices[win_end].0
+    } else {
+        text.len()
+    };
+    let mut s = String::new();
+    if win_start > 0 {
+        s.push('…');
+    }
+    s.push_str(text[b0..b1].trim());
+    if win_end < total {
+        s.push('…');
+    }
+    s
+}
+
+/// Search across all drawings in `{catalog_dir}/catalog_search.jsonl` (case-insensitive substring or regex),
+/// ranking hits by engineering relevance (`title_block` > `table` > `design_note` > `text`).
+pub fn search_catalog_rs(
+    catalog_dir: &str,
+    query: &str,
+    is_regex: bool,
+    limit: usize,
+) -> Result<CatalogSearchOutput, String> {
+    let q_trimmed = query.trim();
+    if q_trimmed.is_empty() {
+        return Err("Search query cannot be empty".to_string());
+    }
+    let matcher = if is_regex {
+        let re = RegexBuilder::new(q_trimmed)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| format!("Invalid regex pattern: {e}"))?;
+        QueryMatcher::Regex(re)
+    } else {
+        QueryMatcher::Substring(q_trimmed.to_lowercase())
+    };
+
+    let cat_path = Path::new(catalog_dir);
+    let jsonl_path = if cat_path.is_file() {
+        cat_path.to_path_buf()
+    } else {
+        cat_path.join("catalog_search.jsonl")
+    };
+    if !jsonl_path.exists() {
+        return Err(format!(
+            "Catalog search index not found: {}",
+            jsonl_path.display()
+        ));
+    }
+
+    let f = File::open(&jsonl_path)
+        .map_err(|e| format!("Failed opening {}: {e}", jsonl_path.display()))?;
+    let reader = BufReader::new(f);
+
+    let mut total_drawings_searched = 0usize;
+    let mut total_hits = 0usize;
+    let mut results: Vec<CatalogSearchHit> = Vec::new();
+
+    for line_res in reader.lines() {
+        let line = line_res.map_err(|e| format!("Failed reading catalog_search.jsonl: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: CatalogSearchRecord = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Corrupt JSONL record in {}: {e}", jsonl_path.display()))?;
+        total_drawings_searched += 1;
+        if !rec.ok {
+            continue;
+        }
+
+        let mut matches: Vec<CatalogFieldMatch> = Vec::new();
+        let mut seen_snippets: HashSet<String> = HashSet::new();
+
+        // 1. Title block (highest relevance)
+        for (field, val) in &rec.title_block_fields {
+            if let Some((s, e)) = matcher.find_range(val) {
+                let snip = make_snippet(val, s, e, 160);
+                if seen_snippets.insert(format!("tb:{snip}")) {
+                    let bonus = if field == "drawing_no" || field == "drawing_title" {
+                        20
+                    } else {
+                        0
+                    };
+                    matches.push(CatalogFieldMatch {
+                        source: "title_block".to_string(),
+                        field: Some(field.clone()),
+                        snippet: snip,
+                        score: 100 + bonus,
+                    });
+                }
+            }
+        }
+
+        // 2. Tables (high relevance)
+        for tbl in &rec.tables {
+            if let Some(title) = &tbl.title {
+                if let Some((s, e)) = matcher.find_range(title) {
+                    let snip = make_snippet(title, s, e, 160);
+                    if seen_snippets.insert(format!("tbl:{snip}")) {
+                        matches.push(CatalogFieldMatch {
+                            source: "table".to_string(),
+                            field: Some("table_title".to_string()),
+                            snippet: snip,
+                            score: 90,
+                        });
+                    }
+                }
+            }
+            for row in &tbl.rows {
+                if let Some((s, e)) = matcher.find_range(row) {
+                    let snip = make_snippet(row, s, e, 160);
+                    if seen_snippets.insert(format!("tbl:{snip}")) {
+                        matches.push(CatalogFieldMatch {
+                            source: "table".to_string(),
+                            field: tbl.title.clone(),
+                            snippet: snip,
+                            score: 75,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Design notes (medium-high relevance)
+        for note in &rec.design_notes {
+            if let Some((s, e)) = matcher.find_range(note) {
+                let snip = make_snippet(note, s, e, 160);
+                if seen_snippets.insert(format!("dn:{snip}")) {
+                    matches.push(CatalogFieldMatch {
+                        source: "design_note".to_string(),
+                        field: None,
+                        snippet: snip,
+                        score: 50,
+                    });
+                }
+            }
+        }
+
+        // 4. General texts
+        for txt in &rec.texts {
+            if let Some((s, e)) = matcher.find_range(txt) {
+                let snip = make_snippet(txt, s, e, 160);
+                if seen_snippets.insert(format!("tx:{snip}")) {
+                    matches.push(CatalogFieldMatch {
+                        source: "text".to_string(),
+                        field: None,
+                        snippet: snip,
+                        score: 25,
+                    });
+                }
+            }
+        }
+
+        if matches.is_empty() {
+            continue;
+        }
+
+        matches.sort_by(|a, b| b.score.cmp(&a.score));
+        let hit_count = matches.len();
+        total_hits += hit_count;
+        let top = &matches[0];
+        let best_score = top.score + (hit_count.min(20) as u32);
+        let best_source = top.source.clone();
+        let matched_snippet = top.snippet.clone();
+        matches.truncate(12);
+
+        results.push(CatalogSearchHit {
+            file: rec.file,
+            rel_path: rec.rel_path,
+            drawing_no: rec.drawing_no,
+            drawing_title: rec.drawing_title,
+            source: best_source,
+            score: best_score,
+            hit_count,
+            matched_snippet,
+            matches,
+        });
+    }
+
+    results.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.hit_count.cmp(&a.hit_count))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    let matched_drawings = results.len();
+    if limit > 0 && results.len() > limit {
+        results.truncate(limit);
+    }
+
+    Ok(CatalogSearchOutput {
+        ok: true,
+        catalog_dir: catalog_dir.to_string(),
+        query: query.to_string(),
+        is_regex,
+        total_drawings_searched,
+        matched_drawings,
+        total_hits,
+        results,
+    })
+}
+
+// ===========================================================================
+// Unit Tests
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(idx: usize, no: &str, title: &str, table_titles: Vec<&str>) -> CatalogEntry {
+        let mut fields = HashMap::new();
+        fields.insert("设计".to_string(), "张三".to_string());
+        fields.insert("校核".to_string(), "李四".to_string());
+        CatalogEntry {
+            index: idx,
+            file: format!("/tmp/dwg/sheet_{idx}.dwg"),
+            file_name: format!("sheet_{idx}.dwg"),
+            rel_path: format!("sub/sheet_{idx}.dwg"),
+            size_kb: 123.45,
+            version: Some("AC1032".to_string()),
+            ok: true,
+            error: None,
+            active_layout: "Model".to_string(),
+            visible_entities: 420,
+            text_count: 30,
+            table_count: table_titles.len(),
+            frame_count: 1,
+            design_note_count: 4,
+            title_block: Some(TitleBlockInfo {
+                source: "grid_table",
+                bbox: [0.0, 0.0, 180.0, 60.0],
+                company: Some("测试设计院".to_string()),
+                project: Some("某水电站工程".to_string()),
+                drawing_title: Some(title.to_string()),
+                drawing_no: Some(no.to_string()),
+                scale: Some("1:100".to_string()),
+                date: Some("2026.10".to_string()),
+                fields,
+                raw_rows: vec![],
+            }),
+            table_titles: table_titles.into_iter().map(String::from).collect(),
+            design_notes_preview: vec!["1. 混凝土强度等级C30".to_string()],
+            needs_oda_fallback: false,
+            elapsed_ms: 15,
+            keywords: vec![no.to_string(), title.to_string()],
+        }
+    }
+
+    #[test]
+    fn test_nested_double_border_deduplication() {
+        let cands = vec![
+            // Sheet 1 outer border (841 x 594) + inner neatline border (inner/outer = 0.903 > 0.72)
+            FrameCandidate {
+                bbox: (0.0, 0.0, 841.0, 594.0),
+                source: "lwpolyline".to_string(),
+                layer: "TK".to_string(),
+            },
+            FrameCandidate {
+                bbox: (25.0, 10.0, 831.0, 584.0),
+                source: "lwpolyline".to_string(),
+                layer: "TK".to_string(),
+            },
+            // Small title-block box nested inside Sheet 1 (area ratio < 0.1)
+            FrameCandidate {
+                bbox: (650.0, 10.0, 831.0, 80.0),
+                source: "line_rect".to_string(),
+                layer: "TK".to_string(),
+            },
+            // Sheet 2 side-by-side to the right (disjoint)
+            FrameCandidate {
+                bbox: (1000.0, 0.0, 1841.0, 594.0),
+                source: "insert:A1".to_string(),
+                layer: "0".to_string(),
+            },
+        ];
+
+        let mut deduped = deduplicate_nested_frames(cands);
+        sort_frames_reading_order(&mut deduped, |c| [c.bbox.0, c.bbox.1, c.bbox.2, c.bbox.3]);
+
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].bbox, (0.0, 0.0, 841.0, 594.0));
+        assert_eq!(deduped[0].source, "lwpolyline");
+        assert_eq!(deduped[1].bbox, (1000.0, 0.0, 1841.0, 594.0));
+        assert_eq!(deduped[1].source, "insert:A1");
+    }
+
+    #[test]
+    fn test_csv_bom_and_escaping() {
+        let e = mk_entry(
+            1,
+            "JG-01",
+            "厂房 \"主厂房\", 剖面图\n第1页",
+            vec!["工程量表", "材料,汇总表"],
+        );
+        let csv = render_catalog_csv(&[e]);
+        assert!(csv.starts_with('\u{FEFF}'), "CSV must begin with UTF-8 BOM");
+        let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
+        assert_eq!(lines.len(), 2, "Newlines inside fields must be flattened");
+        assert!(lines[0].starts_with("序号,文件名,相对路径,图号,图名,专业/项目"));
+        assert!(lines[1].contains("\"厂房 \"\"主厂房\"\", 剖面图 第1页\""));
+        assert!(lines[1].contains("\"工程量表; 材料,汇总表\""));
+    }
+
+    #[test]
+    fn test_sanitize_filename_part() {
+        assert_eq!(sanitize_filename_part("JG/04: 主厂房 *图?"), "JG_04_主厂房_图");
+        assert_eq!(sanitize_filename_part("  ..//..  "), "sheet");
+        assert_eq!(sanitize_filename_part("S-01_A1"), "S-01_A1");
+        let long_cjk = "水电站地下厂房岩壁吊车梁配筋详图第一张超长图名测试编号一二三四五六七八九十";
+        let sanitized = sanitize_filename_part(long_cjk);
+        assert!(sanitized.chars().count() <= 48);
+    }
+
+    #[test]
+    fn test_catalog_search_ranking_and_regex() {
+        let unique = format!(
+            "cadpeek_batch_search_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let jsonl = tmp_dir.join("catalog_search.jsonl");
+
+        let recs = vec![
+            // Drawing A: only general text match (rank 4)
+            CatalogSearchRecord {
+                file: "/tmp/a.dwg".to_string(),
+                rel_path: "a.dwg".to_string(),
+                drawing_no: Some("A-01".to_string()),
+                drawing_title: Some("平面图".to_string()),
+                ok: true,
+                title_block_fields: vec![],
+                tables: vec![],
+                design_notes: vec![],
+                texts: vec!["此处采用C35混凝土".to_string()],
+            },
+            // Drawing B: design note match (rank 3)
+            CatalogSearchRecord {
+                file: "/tmp/b.dwg".to_string(),
+                rel_path: "b.dwg".to_string(),
+                drawing_no: Some("B-01".to_string()),
+                drawing_title: Some("配筋图".to_string()),
+                ok: true,
+                title_block_fields: vec![],
+                tables: vec![],
+                design_notes: vec!["2. 衬砌采用C35抗渗混凝土。".to_string()],
+                texts: vec![],
+            },
+            // Drawing C: table match (rank 2)
+            CatalogSearchRecord {
+                file: "/tmp/c.dwg".to_string(),
+                rel_path: "c.dwg".to_string(),
+                drawing_no: Some("C-01".to_string()),
+                drawing_title: Some("结构图".to_string()),
+                ok: true,
+                title_block_fields: vec![],
+                tables: vec![SearchableTable {
+                    title: Some("C35混凝土工程量表".to_string()),
+                    rows: vec!["C35 | 120 m3".to_string()],
+                }],
+                design_notes: vec![],
+                texts: vec![],
+            },
+            // Drawing D: title block match (rank 1)
+            CatalogSearchRecord {
+                file: "/tmp/d.dwg".to_string(),
+                rel_path: "d.dwg".to_string(),
+                drawing_no: Some("D-01".to_string()),
+                drawing_title: Some("C35混凝土大样图".to_string()),
+                ok: true,
+                title_block_fields: vec![("drawing_title".to_string(), "C35混凝土大样图".to_string())],
+                tables: vec![],
+                design_notes: vec![],
+                texts: vec![],
+            },
+        ];
+
+        {
+            let mut f = File::create(&jsonl).unwrap();
+            for r in &recs {
+                writeln!(f, "{}", serde_json::to_string(r).unwrap()).unwrap();
+            }
+        }
+
+        let out = search_catalog_rs(tmp_dir.to_str().unwrap(), "c35", false, 10).unwrap();
+        assert_eq!(out.total_drawings_searched, 4);
+        assert_eq!(out.matched_drawings, 4);
+        assert_eq!(out.results[0].rel_path, "d.dwg");
+        assert_eq!(out.results[0].source, "title_block");
+        assert_eq!(out.results[1].rel_path, "c.dwg");
+        assert_eq!(out.results[1].source, "table");
+        assert_eq!(out.results[2].rel_path, "b.dwg");
+        assert_eq!(out.results[2].source, "design_note");
+        assert_eq!(out.results[3].rel_path, "a.dwg");
+        assert_eq!(out.results[3].source, "text");
+
+        let re_out = search_catalog_rs(tmp_dir.to_str().unwrap(), r"C3\d.*表", true, 2).unwrap();
+        assert_eq!(re_out.matched_drawings, 1);
+        assert_eq!(re_out.results[0].rel_path, "c.dwg");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+}

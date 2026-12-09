@@ -137,6 +137,18 @@ maiyulao-cad stats drawing.dwg --csv-dir ./csv --json
 
 # 9. 两版本对比 + CAD 修订云线红线图（PDF / JPG）
 maiyulao-cad diff v1.dwg v2.dwg --pdf redline.pdf --jpg redline.jpg
+
+# 10. v7.0.0: GIS 瓦片金字塔 + Leaflet 交互地图浏览（AcDbGeoData + R*-Tree）
+maiyulao-cad tile drawing.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png
+
+# 11. v7.0.0: 多图框识别与按图框批量拆图（JPG / 矢量 PDF）
+maiyulao-cad frames drawing.dwg --json
+maiyulao-cad crop drawing.dwg --split-frames -o ./split_jpgs
+maiyulao-cad pdf drawing.dwg --split-frames -o ./split_pdfs
+
+# 12. v7.0.0: 多核并行批量建库与跨图纸秒级检索
+maiyulao-cad batch ./drawings -o ./catalog --recursive
+maiyulao-cad catalog-search ./catalog "C30" --json
 ```
 
 ### Python SDK 与 AI Agent / MCP

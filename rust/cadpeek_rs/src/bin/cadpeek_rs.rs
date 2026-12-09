@@ -9,8 +9,12 @@
 //! - Dimension/leader/topology area audit (`audit` via `rstar` + `i_overlay`)
 //! - 3-tier revision diff with redline vector PDF & JPEG (`diff`)
 
+use _rust_core::batch_frames::{
+    batch_catalog_rs, detect_frames_rs, search_catalog_rs, split_frames_export_rs,
+};
 use _rust_core::pdf_export::export_pdf_impl;
 use _rust_core::render::{load_font_bytes, render_file_ex};
+use _rust_core::tiles::generate_tiles_rs;
 use _rust_core::topology::{audit_impl, diff_impl, frames_impl};
 use _rust_core::{inspect_impl, stats_impl, CORE_VERSION};
 use clap::{Parser, Subcommand};
@@ -101,6 +105,10 @@ enum Commands {
         #[arg(long)]
         font: Option<String>,
         #[arg(long)]
+        split_frames: bool,
+        #[arg(long)]
+        shx_dir: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Export pure-Rust vector PDF (supports --layout all multi-page & CJK font subsetting)
@@ -122,6 +130,8 @@ enum Commands {
         grid: bool,
         #[arg(long)]
         font: Option<String>,
+        #[arg(long)]
+        split_frames: bool,
         #[arg(long)]
         json: bool,
     },
@@ -185,6 +195,63 @@ enum Commands {
         pdf: Option<String>,
         #[arg(long)]
         jpg: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid + Leaflet viewer
+    Tile {
+        file: String,
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long, default_value = "color")]
+        theme: String,
+        #[arg(long, default_value_t = 0)]
+        min_zoom: u32,
+        #[arg(long, default_value_t = 4)]
+        max_zoom: u32,
+        #[arg(long, default_value_t = 256)]
+        tile_size: u32,
+        #[arg(long, default_value = "png")]
+        format: String,
+        #[arg(long)]
+        epsg: Option<u32>,
+        #[arg(long)]
+        ctb: Option<String>,
+        #[arg(long)]
+        font: Option<String>,
+        #[arg(long)]
+        shx_dir: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Batch-inspect DWG/DXF directory in parallel and generate searchable catalog
+    Batch {
+        input_dir: String,
+        #[arg(short = 'o', long = "out")]
+        out: String,
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        #[arg(long)]
+        no_rotate: bool,
+        #[arg(long)]
+        max_files: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search across a batch-indexed CAD catalog directory
+    CatalogSearch {
+        catalog_dir: String,
+        query: String,
+        #[arg(long)]
+        regex: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -453,51 +520,89 @@ fn run() -> Result<(), String> {
             ctb,
             grid,
             font,
+            split_frames,
+            shx_dir,
             json,
         } => {
-            let resolved_bbox = if let Some(ref b) = bbox {
-                Some(parse_bbox4(b)?)
-            } else if let Some(ref n) = norm {
-                let (u0, v0, u1, v1) = parse_bbox4(n)?;
-                let ins = inspect_impl(&file, &layout, !no_rotate)?;
-                let bb = ins
-                    .bbox
-                    .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
-                Some((
-                    bb.xmin + bb.width * u0.min(u1),
-                    bb.ymin + bb.height * v0.min(v1),
-                    bb.xmin + bb.width * u0.max(u1),
-                    bb.ymin + bb.height * v0.max(v1),
-                ))
+            if let Some(ref sd) = shx_dir {
+                std::env::set_var("CADPEEK_SHX_DIR", sd);
+            }
+            if split_frames {
+                let res = split_frames_export_rs(
+                    &file,
+                    &out,
+                    &layout,
+                    !no_rotate,
+                    &theme,
+                    max_px,
+                    max_kb,
+                    false,
+                    ctb.as_deref(),
+                    font.as_deref(),
+                    grid,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!(
+                        "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
+                        res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
+                    );
+                    for it in &res.items {
+                        println!(
+                            "  #{:>2} {} {} -> {:?}",
+                            it.index,
+                            it.drawing_no.as_deref().unwrap_or("-"),
+                            it.drawing_title.as_deref().unwrap_or(""),
+                            it.jpg_path
+                        );
+                    }
+                }
             } else {
-                None
-            };
-            let res = render_file_ex(
-                &file,
-                &out,
-                &layout,
-                !no_rotate,
-                &theme,
-                resolved_bbox,
-                max_px,
-                max_kb,
-                font.as_deref(),
-                ctb.as_deref(),
-                grid,
-            )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                println!(
-                    "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
-                    res.out_path,
-                    res.width,
-                    res.height,
-                    res.size_kb,
-                    res.drawn_primitives,
-                    res.text_drawn,
-                    res.layout
-                );
+                let resolved_bbox = if let Some(ref b) = bbox {
+                    Some(parse_bbox4(b)?)
+                } else if let Some(ref n) = norm {
+                    let (u0, v0, u1, v1) = parse_bbox4(n)?;
+                    let ins = inspect_impl(&file, &layout, !no_rotate)?;
+                    let bb = ins
+                        .bbox
+                        .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
+                    Some((
+                        bb.xmin + bb.width * u0.min(u1),
+                        bb.ymin + bb.height * v0.min(v1),
+                        bb.xmin + bb.width * u0.max(u1),
+                        bb.ymin + bb.height * v0.max(v1),
+                    ))
+                } else {
+                    None
+                };
+                let res = render_file_ex(
+                    &file,
+                    &out,
+                    &layout,
+                    !no_rotate,
+                    &theme,
+                    resolved_bbox,
+                    max_px,
+                    max_kb,
+                    font.as_deref(),
+                    ctb.as_deref(),
+                    grid,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!(
+                        "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
+                        res.out_path,
+                        res.width,
+                        res.height,
+                        res.size_kb,
+                        res.drawn_primitives,
+                        res.text_drawn,
+                        res.layout
+                    );
+                }
             }
         }
         Commands::Pdf {
@@ -510,40 +615,73 @@ fn run() -> Result<(), String> {
             ctb,
             grid,
             font,
+            split_frames,
             json,
         } => {
-            let bb = match bbox {
-                Some(ref s) => Some(parse_bbox4(s)?),
-                None => None,
-            };
-            let res = export_pdf_impl(
-                &file,
-                &out,
-                &layout,
-                !no_rotate,
-                &theme,
-                bb,
-                font.as_deref(),
-                ctb.as_deref(),
-                grid,
-            )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                println!(
-                    "Exported Vector PDF {} ({} pages, {:.1} KB)",
-                    res.out_path, res.total_pages, res.size_kb
-                );
-                for (i, p) in res.pages.iter().enumerate() {
+            if split_frames {
+                let res = split_frames_export_rs(
+                    &file,
+                    &out,
+                    &layout,
+                    !no_rotate,
+                    &theme,
+                    1200,
+                    150,
+                    true,
+                    ctb.as_deref(),
+                    font.as_deref(),
+                    grid,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
                     println!(
-                        "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
-                        i + 1,
-                        p.label,
-                        p.width_pt,
-                        p.height_pt,
-                        p.drawn_primitives,
-                        p.text_drawn
+                        "Split Frames PDF -> {} ({} frames, combined={:?})",
+                        res.out_dir, res.frame_count, res.combined_pdf_path
                     );
+                    for it in &res.items {
+                        println!(
+                            "  #{:>2} {} -> {:?}",
+                            it.index,
+                            it.drawing_no.as_deref().unwrap_or("-"),
+                            it.pdf_path
+                        );
+                    }
+                }
+            } else {
+                let bb = match bbox {
+                    Some(ref s) => Some(parse_bbox4(s)?),
+                    None => None,
+                };
+                let res = export_pdf_impl(
+                    &file,
+                    &out,
+                    &layout,
+                    !no_rotate,
+                    &theme,
+                    bb,
+                    font.as_deref(),
+                    ctb.as_deref(),
+                    grid,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!(
+                        "Exported Vector PDF {} ({} pages, {:.1} KB)",
+                        res.out_path, res.total_pages, res.size_kb
+                    );
+                    for (i, p) in res.pages.iter().enumerate() {
+                        println!(
+                            "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
+                            i + 1,
+                            p.label,
+                            p.width_pt,
+                            p.height_pt,
+                            p.drawn_primitives,
+                            p.text_drawn
+                        );
+                    }
                 }
             }
         }
@@ -558,28 +696,52 @@ fn run() -> Result<(), String> {
             max_kb,
             json,
         } => {
-            let res = frames_impl(
-                &file,
-                &layout,
-                !no_rotate,
-                export_dir.as_deref(),
-                export_pdf.as_deref(),
-                &theme,
-                max_px,
-                max_kb,
-            )?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            } else {
-                println!("Layout: {} | Detected Frames: {}", res.active_layout, res.frame_count);
-                for f in &res.frames {
-                    println!(
-                        "  #{:>2} [{} | {}] {:.0}x{:.0} bbox={:?} title=\"{}\"",
-                        f.index, f.source, f.layer, f.width, f.height, f.bbox, f.title
-                    );
+            if export_dir.is_none() && export_pdf.is_none() {
+                let res = detect_frames_rs(&file, &layout, !no_rotate)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!("Layout: {} | Detected Frames: {}", res.active_layout, res.frame_count);
+                    for f in &res.frames {
+                        println!(
+                            "  #{:>2} [{} | {}] {:.0}x{:.0} bbox={:?} no={:?} title={:?} (texts={}, tables={})",
+                            f.index,
+                            f.source,
+                            f.layer,
+                            f.width,
+                            f.height,
+                            f.bbox,
+                            f.drawing_no,
+                            f.drawing_title,
+                            f.text_count,
+                            f.table_count
+                        );
+                    }
                 }
-                if let Some(ref p) = res.pdf_path {
-                    println!("Exported Multi-Page PDF: {}", p);
+            } else {
+                let res = frames_impl(
+                    &file,
+                    &layout,
+                    !no_rotate,
+                    export_dir.as_deref(),
+                    export_pdf.as_deref(),
+                    &theme,
+                    max_px,
+                    max_kb,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!("Layout: {} | Detected Frames: {}", res.active_layout, res.frame_count);
+                    for f in &res.frames {
+                        println!(
+                            "  #{:>2} [{} | {}] {:.0}x{:.0} bbox={:?} title=\"{}\"",
+                            f.index, f.source, f.layer, f.width, f.height, f.bbox, f.title
+                        );
+                    }
+                    if let Some(ref p) = res.pdf_path {
+                        println!("Exported Multi-Page PDF: {}", p);
+                    }
                 }
             }
         }
@@ -731,6 +893,114 @@ fn run() -> Result<(), String> {
                 }
                 if let Some(ref j) = res.redline_jpg {
                     println!("Redline JPG       : {}", j);
+                }
+            }
+        }
+        Commands::Tile {
+            file,
+            out,
+            layout,
+            no_rotate,
+            theme,
+            min_zoom,
+            max_zoom,
+            tile_size,
+            format,
+            epsg,
+            ctb,
+            font,
+            shx_dir,
+            json,
+        } => {
+            if let Some(ref sd) = shx_dir {
+                std::env::set_var("CADPEEK_SHX_DIR", sd);
+            }
+            let res = generate_tiles_rs(
+                &file,
+                &out,
+                &layout,
+                !no_rotate,
+                &theme,
+                min_zoom,
+                max_zoom,
+                tile_size,
+                &format,
+                epsg,
+                font.as_deref(),
+                ctb.as_deref(),
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Tiles [{}] -> {} (zoom {}-{}, tiles={}, skipped_empty={}, epsg={:?}, {} ms)",
+                    res.mode,
+                    res.out_dir,
+                    res.min_zoom,
+                    res.max_zoom,
+                    res.tile_count,
+                    res.skipped_empty_tiles,
+                    res.epsg,
+                    res.elapsed_ms
+                );
+                println!("Viewer: {}", res.index_html_path);
+            }
+        }
+        Commands::Batch {
+            input_dir,
+            out,
+            recursive,
+            layout,
+            no_rotate,
+            max_files,
+            json,
+        } => {
+            let res = batch_catalog_rs(
+                &input_dir,
+                &out,
+                recursive,
+                &layout,
+                !no_rotate,
+                max_files,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Batch Catalog -> {} (files={}, ok={}, err={}, {} ms)",
+                    res.out_dir, res.total_files, res.succeeded, res.failed, res.elapsed_ms
+                );
+                println!("  JSON  : {}", res.catalog_json_path);
+                println!("  CSV   : {}", res.catalog_csv_path);
+                println!("  JSONL : {}", res.catalog_jsonl_path);
+            }
+        }
+        Commands::CatalogSearch {
+            catalog_dir,
+            query,
+            regex,
+            limit,
+            json,
+        } => {
+            let res = search_catalog_rs(&catalog_dir, &query, regex, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                println!(
+                    "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
+                    res.query, res.total_hits, res.matched_drawings, res.total_drawings_searched
+                );
+                for (i, h) in res.results.iter().enumerate() {
+                    println!(
+                        "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
+                        i + 1,
+                        h.score,
+                        h.source,
+                        h.rel_path,
+                        h.drawing_no,
+                        h.drawing_title,
+                        h.matched_snippet
+                    );
                 }
             }
         }
