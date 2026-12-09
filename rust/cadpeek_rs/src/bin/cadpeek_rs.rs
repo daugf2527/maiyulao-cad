@@ -10,25 +10,28 @@
 //! - 3-tier revision diff with redline vector PDF & JPEG (`diff`)
 
 use _rust_core::cli_schema as schema;
+use _rust_core::domains::{aec, attach_axis_locations_to_json, enrich_audit_json_with_domain, mcad};
 
 use _rust_core::batch_frames::{
-    batch_catalog_rs, detect_frames_rs, export_frames_unified_rs, search_catalog_rs,
+    batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
     split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use _rust_core::health_annotate::{
     annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation,
 };
-use _rust_core::mcp_stdio::run_mcp_stdio_server;
+use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
 use _rust_core::pdf_export::export_pdf_impl;
 use _rust_core::render::{load_font_bytes, render_file_ex, render_file_with_options, RenderOutcome};
 use _rust_core::scene_ir::{
     extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
+    BlockInstancesResult,
 };
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_rs};
-use _rust_core::tiles::generate_tiles_with_shx_rs;
-use _rust_core::topology::{audit_impl, diff_impl};
+use _rust_core::symbol_match::match_symbol_file_rs;
+use _rust_core::tiles::{generate_tiles_with_opts_rs, parse_gcp_arg, GcpPoint};
+use _rust_core::topology::{audit_impl, diff_impl_with_opts};
 use _rust_core::{inspect_impl, search_file_rs, stats_impl, InspectOutput, CORE_VERSION};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 #[cfg(not(target_os = "android"))]
 #[global_allocator]
@@ -42,39 +45,38 @@ use std::process::ExitCode;
 const TOP_LONG_ABOUT: &str = "\
 卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) engine for humans & AI Agents.
 Zero Python, zero ODA, zero GUI required. Reads binary DWG (AC1009–AC1032) & DXF natively with
-deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error) and structured --json.";
+7 orthogonal core primitives (inspect, query, measure, render, audit, diff, annotate),
+deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error), and structured --json.";
 
 const AGENT_AFTER_HELP: &str = "\
-AI AGENT QUICKSTART (RECOMMENDED WORKFLOW):
-  1. Triage & extract structured data FIRST (fast, zero image tokens):
+AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
+  1. inspect <path> — File triage (title_block, design_notes, tables, frames) OR directory catalog:
        maiyulao-cad inspect drawing.dwg --json
-     Returns: title_block, design_notes, native_tables, grid_tables (with table_title),
-              stitched_tables, ole_tables, diagonal_headers, dims, geodata, xref_status,
-              bbox, and needs_oda_fallback.
+       maiyulao-cad inspect drawing.dwg --preview overview.jpg --grid --max-kb 98 --json
+       maiyulao-cad inspect ./drawings -o ./catalog --json   # folder -> parallel catalog
 
-  2. Locate keywords, query geometry, or isolate finished sheets in multi-frame drawings:
-       maiyulao-cad search drawing.dwg \"M10|DN100|DOOR\" --regex --json
-         -> returns exact (x, y), handle, and suggested_bbox for each hit!
-       maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json
-       maiyulao-cad loops drawing.dwg --layer A-WALL --min-area 10 --json
-       maiyulao-cad frames drawing.dwg --json
-       maiyulao-cad crop drawing.dwg -o ./frames --split-frames --json
+  2. query <path> — Unified text/regex search (file or catalog dir), spatial RTree filter, or --instances:
+       maiyulao-cad query drawing.dwg --text \"M10|DN100|DOOR\" --regex --json
+       maiyulao-cad query ./drawings --text \"TITLE\" --json
+       maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --bbox -100,-100,500,500 --json
+       maiyulao-cad query drawing.dwg --instances --layer A-DOOR --json
 
-  3. Render ONLY what you need to inspect visually (VLM token-friendly JPEG <=100KB, SVG, or labels):
-       maiyulao-cad crop drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100
-       maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --json
-       maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
-       maiyulao-cad svg drawing.dwg -o drawing.svg --json
+  3. measure <file> — Unified engineering takeoff (BOM stats, --csv-dir, --instances, or --loops):
+       maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
+       maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10 --json
 
-  4. Multi-drawing folders (50+ DWGs), health/audit, review annotation, diff, GIS tiles & MCP:
-       maiyulao-cad batch ./drawings -o ./catalog --json
-       maiyulao-cad catalog-search ./catalog \"TITLE\" --json
-       maiyulao-cad health drawing.dwg --json
+  4. render <file> -o <out> — Output-polymorphic renderer (.jpg/.png, .pdf, .svg, --split-frames, --tiles):
+       maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json
+       maiyulao-cad render drawing.dwg -o detail.jpg --norm 0.35,0.35,0.65,0.65 --labels-json labels.json --json
+       maiyulao-cad render drawing.dwg -o drawing.pdf --layout all --json
+       maiyulao-cad render drawing.dwg -o drawing.svg --theme dark --json
+       maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
+
+  5. audit / diff / annotate — QA audit (with embedded health score), revision diff & review markup:
        maiyulao-cad audit drawing.dwg --json
+       maiyulao-cad diff rev1.dwg rev2.dwg -o redline.jpg --json
        maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
-       maiyulao-cad diff rev1.dwg rev2.dwg --jpg redline.jpg --json
-       maiyulao-cad tile map.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png --json
-       maiyulao-cad mcp   # native pure-Rust JSON-RPC 2.0 stdio MCP server (15 tools)
+       maiyulao-cad mcp   # pure-Rust stdio MCP server (7 core tools by default; --profile full for 15 legacy)
 
 CRITICAL RULES FOR AI AGENTS:
   * Always pass --json to get pure machine-readable JSON on stdout (errors go to stderr).
@@ -84,7 +86,7 @@ CRITICAL RULES FOR AI AGENTS:
     custom objects), inform the user that full 3D/proprietary geometry requires AutoCAD/ODA.
   * For VLM context efficiency, keep --max-kb <= 100 and --max-px <= 1200.
   * Set CADPEEK_SHX_DIR or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
-  * Run `maiyulao-cad <SUBCOMMAND> --help` for exact flags, JSON fields, and examples.";
+  * Run `maiyulao-cad schema` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
 
 #[derive(Parser)]
 #[command(
@@ -97,6 +99,186 @@ CRITICAL RULES FOR AI AGENTS:
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    /// Path to .dwg or .dxf file
+    file: String,
+    /// Output path (.jpg/.png/.pdf/.svg, or directory when --split-frames or --tiles is set)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
+    /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
+    #[arg(long, allow_hyphen_values = true)]
+    norm: Option<String>,
+    /// Optional layer filter
+    #[arg(long)]
+    layer: Vec<String>,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Color theme: color | dark | bw
+    #[arg(long, default_value = "color")]
+    theme: String,
+    /// Max output edge in pixels (8..4096)
+    #[arg(long, default_value_t = 1200)]
+    max_px: u32,
+    /// Target max JPEG size in KB (use <=100 for VLM context windows)
+    #[arg(long, default_value_t = 100)]
+    max_kb: usize,
+    /// Optional AutoCAD .ctb plot-style file
+    #[arg(long)]
+    ctb: Option<String>,
+    /// Overlay CAD world coordinate ruler grid
+    #[arg(long)]
+    grid: bool,
+    /// Optional explicit TTF/TTC/OTF CJK font file path
+    #[arg(long)]
+    font: Option<String>,
+    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    #[arg(long)]
+    shx_dir: Option<String>,
+    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+    #[arg(long)]
+    labels_json: Option<String>,
+    /// Auto-detect all drawing frames and export one JPEG, PDF, or CAD sheet per frame
+    #[arg(long)]
+    split_frames: bool,
+    /// Optional directory to physically split detected frames into standalone .dwg or .dxf files
+    #[arg(long)]
+    export_cad_dir: Option<String>,
+    /// Format for --export-cad-dir: dwg (native binary) | dxf
+    #[arg(long, default_value = "dwg")]
+    cad_format: String,
+    /// Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid into -o directory
+    #[arg(long)]
+    tiles: bool,
+    /// Minimum zoom level (when --tiles is set)
+    #[arg(long, default_value_t = 0)]
+    min_zoom: u32,
+    /// Maximum zoom level (when --tiles is set)
+    #[arg(long, default_value_t = 4)]
+    max_zoom: u32,
+    /// Tile width/height in pixels (when --tiles is set)
+    #[arg(long, default_value_t = 256)]
+    tile_size: u32,
+    /// Tile output format: png | jpg | geojson (when --tiles is set)
+    #[arg(long, default_value = "png")]
+    format: String,
+    /// Optional EPSG code override (when --tiles is set)
+    #[arg(long)]
+    epsg: Option<u32>,
+    /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
+    #[arg(long, allow_hyphen_values = true)]
+    gcp: Vec<String>,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CropArgs {
+    /// Path to .dwg or .dxf file
+    file: String,
+    /// Output JPEG path (or output directory when --split-frames is set)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
+    /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
+    #[arg(long, allow_hyphen_values = true)]
+    norm: Option<String>,
+    /// Layout name (default: auto)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Color theme: color | dark | bw
+    #[arg(long, default_value = "color")]
+    theme: String,
+    /// Max output edge in pixels (8..4096)
+    #[arg(long, default_value_t = 1200)]
+    max_px: u32,
+    /// Target max JPEG size in KB (use <=100 for VLM context windows)
+    #[arg(long, default_value_t = 100)]
+    max_kb: usize,
+    /// Optional AutoCAD .ctb plot-style file
+    #[arg(long)]
+    ctb: Option<String>,
+    /// Overlay CAD world coordinate ruler grid
+    #[arg(long)]
+    grid: bool,
+    /// Optional explicit TTF/TTC/OTF CJK font file path
+    #[arg(long)]
+    font: Option<String>,
+    /// Auto-detect all drawing frames and export one clean JPEG per frame into -o dir
+    #[arg(long)]
+    split_frames: bool,
+    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    #[arg(long)]
+    shx_dir: Option<String>,
+    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+    #[arg(long)]
+    labels_json: Option<String>,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct TileArgs {
+    /// Path to .dwg or .dxf file
+    file: String,
+    /// Output directory for tile pyramid, tilemap.json & index.html
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// Layout name (default: auto)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Color theme: color | dark | bw
+    #[arg(long, default_value = "color")]
+    theme: String,
+    /// Minimum zoom level (inclusive)
+    #[arg(long, default_value_t = 0)]
+    min_zoom: u32,
+    /// Maximum zoom level (inclusive; auto-capped safely at 4096 total tiles)
+    #[arg(long, default_value_t = 4)]
+    max_zoom: u32,
+    /// Tile width/height in pixels (typically 256 or 512)
+    #[arg(long, default_value_t = 256)]
+    tile_size: u32,
+    /// Tile output format: png (transparent for geo overlays) | jpg | geojson
+    #[arg(long, default_value = "png")]
+    format: String,
+    /// Optional EPSG code override (e.g. 4490, 4326, 3857, 3301, 27700, 4525..4554)
+    #[arg(long)]
+    epsg: Option<u32>,
+    /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
+    #[arg(long, allow_hyphen_values = true)]
+    gcp: Vec<String>,
+    /// Optional AutoCAD .ctb plot-style file
+    #[arg(long)]
+    ctb: Option<String>,
+    /// Optional explicit TTF/TTC/OTF CJK font file path
+    #[arg(long)]
+    font: Option<String>,
+    /// Directory containing AutoCAD .shx fonts
+    #[arg(long)]
+    shx_dir: Option<String>,
+    /// Output machine-readable JSON summary
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -112,17 +294,20 @@ JSON OUTPUT:
         #[arg(long)]
         json: bool,
     },
-    /// Inspect CAD structure, texts, dims, tables, title_block, design_notes, geodata & xrefs
+    /// Inspect CAD file (structure, title_block, tables, frames) OR batch-index a directory into a catalog
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad inspect drawing.dwg --json
   maiyulao-cad inspect drawing.dwg --preview overview.jpg --grid --max-kb 98 --json
+  maiyulao-cad inspect ./drawings -o ./catalog --json
 AI AGENT NOTES:
-  Start here on any unseen drawing. Inspects title_block, design_notes, native_tables,
-  grid_tables (with table_title & merged cells), stitched_tables, ole_tables, diagonal_headers,
-  dims, geodata (AcDbGeoData EPSG), xref_status, bbox, and needs_oda_fallback.")]
+  Start here on any unseen drawing or directory. On a file, inspects title_block, design_notes,
+  native_tables, grid_tables, stitched_tables, ole_tables, diagonal_headers, frames summary,
+  dims, geodata (AcDbGeoData EPSG), xref_status, bbox, and needs_oda_fallback.
+  On a directory, routes to parallel batch catalog indexing (default -o <dir>/.cadpeek_catalog).")]
     Inspect {
-        /// Path to .dwg or .dxf file
+        /// Path to .dwg/.dxf file or directory of drawings
+        #[arg(value_name = "PATH")]
         file: String,
         /// Layout name ('auto' picks richest layout, or 'Model' / PaperSpace name)
         #[arg(long, default_value = "auto")]
@@ -130,7 +315,7 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
-        /// Optional path to simultaneously render an overview JPEG
+        /// Optional path to simultaneously render an overview JPEG (file mode)
         #[arg(long)]
         preview: Option<String>,
         /// Color theme for --preview: color | dark | bw
@@ -148,7 +333,7 @@ AI AGENT NOTES:
         /// Target max JPEG file size in KB for --preview
         #[arg(long, default_value_t = 98)]
         max_kb: usize,
-        /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,bbox)
+        /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)
         #[arg(long)]
         fields: Option<String>,
         /// Include full unfiltered entity_rows, texts, text_rows, and dims in --json output
@@ -160,18 +345,29 @@ AI AGENT NOTES:
         /// Max items for texts, text_rows, and dims in default summary --json mode
         #[arg(long, default_value_t = 150)]
         max_texts: usize,
+        /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
+        #[arg(short = 'o', long = "out")]
+        out: Option<String>,
+        /// Recursively scan subdirectories in directory mode (default: true; pass --no-recursive to disable)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+        recursive: bool,
+        /// Disable recursive subdirectory scanning in directory mode
+        #[arg(long)]
+        no_recursive: bool,
+        /// Optional max number of files to process in directory mode
+        #[arg(long)]
+        max_files: Option<usize>,
         /// Output machine-readable JSON (recommended for AI Agents)
         #[arg(long)]
         json: bool,
     },
     /// Search text, MTEXT, MULTILEADER, DIMENSION, tables & design notes with CAD coordinates
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad search drawing.dwg \"TITLE\" --json
   maiyulao-cad search drawing.dwg \"M10|DN100|DOOR\" --regex --json
 AI AGENT NOTES:
-  Each hit includes `handle` (when available) and `suggested_bbox: [xmin, ymin, xmax, ymax]`
-  which you can pass directly to `maiyulao-cad crop drawing.dwg -o hit.jpg --bbox xmin,ymin,xmax,ymax`!")]
+  Legacy alias; prefer `maiyulao-cad query drawing.dwg --text ...`!")]
     Search {
         /// Path to .dwg or .dxf file
         file: String,
@@ -193,16 +389,22 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Spatial RTree query for normalized CAD entities by bbox, layer, entity type & block name
+    /// Unified search & spatial RTree query (text/regex search, geometry filtering, or --instances)
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json
   maiyulao-cad query drawing.dwg --bbox -100,-100,500,500 --include-points --json
+  maiyulao-cad query drawing.dwg --text \"M10|DN100|DOOR\" --regex --json
+  maiyulao-cad query ./drawings --text \"TITLE\" --json
+  maiyulao-cad query drawing.dwg --instances --layer A-DOOR --json
 AI AGENT NOTES:
-  Queries the normalized 2D scene IR using an R*-Tree spatial index. Accepts negative --bbox
-  coordinates directly and returns exact lengths, areas, handles, and optional vertex points.")]
+  * Pass --text <pattern> on a file to search texts/tables/notes with suggested_bbox, or on a
+    directory/catalog to search across all indexed drawings.
+  * Pass --instances to expand INSERT/MINSERT block instances and ATTRIBs.
+  * Otherwise queries the normalized 2D scene IR using an R*-Tree spatial index.")]
     Query {
-        /// Path to .dwg or .dxf file
+        /// Path to .dwg/.dxf file (or catalog/drawing directory when --text is set)
+        #[arg(value_name = "PATH")]
         file: String,
         /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
@@ -213,33 +415,162 @@ AI AGENT NOTES:
         /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
         #[arg(long, allow_hyphen_values = true)]
         bbox: Option<String>,
+        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
+        #[arg(long, allow_hyphen_values = true)]
+        norm: Option<String>,
         /// Comma-separated layer filter (e.g. A-WALL,A-DOOR)
         #[arg(long)]
         layer: Vec<String>,
         /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT)
         #[arg(long = "type")]
         entity_type: Vec<String>,
-        /// Filter entities inside a named block reference
+        /// Filter entities or block instances by block name
         #[arg(long)]
         block: Option<String>,
         /// Include full vertex coordinates on each returned entity
         #[arg(long)]
         include_points: bool,
-        /// Maximum number of entities to return (0 = unlimited)
+        /// Text substring or regex pattern to search (file or catalog directory)
+        #[arg(long)]
+        text: Option<String>,
+        /// Interpret --text pattern as a regular expression
+        #[arg(long)]
+        regex: bool,
+        /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
+        #[arg(long)]
+        instances: bool,
+        /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
+        #[arg(long, allow_hyphen_values = true)]
+        like_bbox: Option<String>,
+        /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
+        #[arg(long, default_value_t = 0.85)]
+        min_score: f64,
+        /// Allow scaled copies (0.5x..2.0x) when matching --like-bbox
+        #[arg(long)]
+        allow_scale: bool,
+        /// Allow mirrored copies when matching --like-bbox
+        #[arg(long)]
+        allow_mirror: bool,
+        /// Automatically attach human-readable structural axis grid coordinates (e.g. "2-3轴交B-C轴") to every result
+        #[arg(long)]
+        with_axes: bool,
+        /// Maximum number of items to return (0 = unlimited for geometry/instances)
         #[arg(long, default_value_t = 200)]
         limit: usize,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
-    /// Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text
+    /// Legacy alias for `query --like-bbox`: find all rotated/mirrored/scaled copies of an exploded symbol
+    #[command(hide = true, name = "match-symbol")]
+    MatchSymbol {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Example symbol bbox: xmin,ymin,xmax,ymax (negative values supported)
+        #[arg(long, allow_hyphen_values = true)]
+        sample_bbox: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Comma-separated layer filter
+        #[arg(long)]
+        layer: Vec<String>,
+        /// Minimum geometric similarity score in [0..1] (default: 0.85)
+        #[arg(long, default_value_t = 0.85)]
+        min_score: f64,
+        /// Allow scaled copies (0.5x..2.0x)
+        #[arg(long)]
+        allow_scale: bool,
+        /// Allow mirrored copies
+        #[arg(long)]
+        allow_mirror: bool,
+        /// Maximum matches to return (0 = unlimited)
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unified engineering takeoff: BOM stats, per-layer lengths/areas (--csv-dir), --instances, or --loops
     #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad measure drawing.dwg --json
+  maiyulao-cad measure drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
+  maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
+  maiyulao-cad measure drawing.dwg --instances --block DOOR --json
+AI AGENT NOTES:
+  * Default: computes block BOM counts and per-layer lengths/closed areas (optional --csv-dir).
+  * With --loops: extracts individual closed planar polygon loops with area_m2 and contained_texts.
+  * With --instances: emits per-INSERT/MINSERT coordinates, rotation, scale, handle & ATTRIBs.")]
+    Measure {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Optional CAD world bbox filter: xmin,ymin,xmax,ymax (negative values supported)
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Optional normalized bbox in [0..1]: u0,v0,u1,v1
+        #[arg(long, allow_hyphen_values = true)]
+        norm: Option<String>,
+        /// Comma-separated layer filter (e.g. A-WALL,A-AREA)
+        #[arg(long)]
+        layer: Vec<String>,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Filter --instances output by block name substring
+        #[arg(long)]
+        block: Option<String>,
+        /// Extract individual closed planar polygon loops with area_m2 & contained_texts
+        #[arg(long)]
+        loops: bool,
+        /// Minimum polygon area in CAD squared units (when --loops is set)
+        #[arg(long, default_value_t = 0.0)]
+        min_area: f64,
+        /// Omit polygon vertex coordinates from --loops output
+        #[arg(long)]
+        no_vertices: bool,
+        /// Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes
+        #[arg(long)]
+        instances: bool,
+        /// Optional directory to export blocks.csv & layers.csv
+        #[arg(long)]
+        csv_dir: Option<String>,
+        /// Maximum number of loops or instances to return (0 = unlimited)
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unified output-polymorphic CAD renderer (.jpg/.png, .pdf, .svg, --split-frames, or --tiles)
+    #[command(after_long_help = "\
+EXAMPLES:
+  maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json
+  maiyulao-cad render drawing.dwg -o detail.jpg --norm 0.35,0.35,0.65,0.65 --labels-json labels.json --json
+  maiyulao-cad render drawing.dwg -o drawing.pdf --layout all --json
+  maiyulao-cad render drawing.dwg -o drawing.svg --theme dark --json
+  maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
+  maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
+AI AGENT NOTES:
+  Routes automatically by --tiles or -o file extension:
+    * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
+    * -o *.pdf       -> searchable vector PDF (supports --layout all & --split-frames)
+    * -o *.svg       -> layer-grouped vector SVG
+    * -o *.jpg/.png  -> VLM-optimized raster crop (or per-frame JPEGs when --split-frames)")]
+    Render(Box<RenderArgs>),
+    /// Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad loops drawing.dwg --layer A-WALL --min-area 10.0 --json
   maiyulao-cad loops drawing.dwg --bbox 0,0,1000,1000 --no-vertices --json
 AI AGENT NOTES:
-  Uses i_overlay + noded open-segment cycle extraction with exact point-in-polygon
-  text containment and $INSUNITS-derived square-meter conversion.")]
+  Legacy alias; prefer `maiyulao-cad measure drawing.dwg --loops`!")]
     Loops {
         /// Path to .dwg or .dxf file
         file: String,
@@ -269,75 +600,22 @@ AI AGENT NOTES:
         json: bool,
     },
     /// Render full drawing, cropped region (--bbox/--norm), or split frames (--split-frames) to JPEG
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad crop drawing.dwg -o full.jpg --grid --max-px 1200 --max-kb 100
   maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --json
   maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
   maiyulao-cad crop multi.dwg -o ./frames_dir --split-frames --json
 AI AGENT NOTES:
-  * --norm expects [0..1] fractions (u0,v0,u1,v1), NOT 0..1000.
-  * --bbox accepts negative coordinates directly without extra flags.
-  * --labels-json exports exact pixel_bbox & norm_bbox for every visible label in the rendered crop.
-  * When --split-frames is set, -o is treated as an output DIRECTORY and each detected
-    drawing frame is rendered separately (ignoring stray draft terrain outside frames).")]
-    Crop {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Output JPEG path (or output directory when --split-frames is set)
-        #[arg(short = 'o', long = "out")]
-        out: String,
-        /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
-        #[arg(long, allow_hyphen_values = true)]
-        norm: Option<String>,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Color theme: color | dark | bw
-        #[arg(long, default_value = "color")]
-        theme: String,
-        /// Max output edge in pixels (8..4096)
-        #[arg(long, default_value_t = 1200)]
-        max_px: u32,
-        /// Target max JPEG size in KB (use <=100 for VLM context windows)
-        #[arg(long, default_value_t = 100)]
-        max_kb: usize,
-        /// Optional AutoCAD .ctb plot-style file
-        #[arg(long)]
-        ctb: Option<String>,
-        /// Overlay CAD world coordinate ruler grid
-        #[arg(long)]
-        grid: bool,
-        /// Optional explicit TTF/TTC/OTF CJK font file path
-        #[arg(long)]
-        font: Option<String>,
-        /// Auto-detect all drawing frames and export one clean JPEG per frame into -o dir
-        #[arg(long)]
-        split_frames: bool,
-        /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
-        #[arg(long)]
-        shx_dir: Option<String>,
-        /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
-        #[arg(long)]
-        labels_json: Option<String>,
-        /// Output machine-readable JSON metadata
-        #[arg(long)]
-        json: bool,
-    },
+  Legacy alias; prefer `maiyulao-cad render`!")]
+    Crop(Box<CropArgs>),
     /// Export pure-Rust vector PDF (supports --layout all, --split-frames & CJK font subsetting)
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad pdf drawing.dwg -o drawing.pdf --layout all --json
   maiyulao-cad pdf multi.dwg -o ./frames_pdf --split-frames --json
 AI AGENT NOTES:
-  Produces searchable vector PDF with embedded CJK font subsetting (no ODA/LibreOffice).
-  When --split-frames is set, -o is treated as an output DIRECTORY.")]
+  Legacy alias; prefer `maiyulao-cad render drawing.dwg -o drawing.pdf`!")]
     Pdf {
         /// Path to .dwg or .dxf file
         file: String,
@@ -373,13 +651,12 @@ AI AGENT NOTES:
         json: bool,
     },
     /// Detect multi-frame drawing sheets and optionally batch-export JPGs / multi-page PDF
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad frames drawing.dwg --json
   maiyulao-cad frames drawing.dwg --export-dir ./sheets --export-pdf sheets.pdf --json
 AI AGENT NOTES:
-  Use before `crop` on ModelSpace drawings that pack multiple sheets side-by-side or mix
-  draft terrain with a finished framed drawing. Returns each frame's exact bbox & title_block.")]
+  Legacy alias; prefer `maiyulao-cad inspect` (frames summary) or `maiyulao-cad render --split-frames`!")]
     Frames {
         /// Path to .dwg or .dxf file
         file: String,
@@ -395,6 +672,12 @@ AI AGENT NOTES:
         /// Optional path to export a multi-page vector PDF (one page per frame)
         #[arg(long)]
         export_pdf: Option<String>,
+        /// Optional directory to physically split detected frames into standalone .dwg or .dxf files
+        #[arg(long)]
+        export_cad_dir: Option<String>,
+        /// Format for --export-cad-dir: dwg (native binary) | dxf
+        #[arg(long, default_value = "dwg")]
+        cad_format: String,
         /// Color theme: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
@@ -409,7 +692,7 @@ AI AGENT NOTES:
         json: bool,
     },
     /// Compute block BOM counts, per-layer lengths & closed areas, or per-INSERT/MINSERT instances
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad stats drawing.dwg --json
   maiyulao-cad stats drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
@@ -445,22 +728,38 @@ EXAMPLES:
         #[arg(long)]
         json: bool,
     },
-    /// Engineering audit: dimension override anomalies, rstar leader binding & i_overlay closed-loop areas
+    /// Unified engineering QA audit (with embedded 0-100 health score & grade)
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad audit drawing.dwg --json
 AI AGENT NOTES:
   Flags tampered/overridden dimensions (where displayed text disagrees with true CAD geometry),
-  binds callout leaders to nearby geometry, and computes closed-loop polygon areas.")]
+  binds callout leaders to nearby geometry, computes closed-loop polygon areas, and embeds
+  the 0-100 `health` score/grade/findings object directly in --json output.")]
     Audit {
         /// Path to .dwg or .dxf file
         file: String,
         /// Layout name (default: auto)
         #[arg(long, default_value = "auto")]
         layout: String,
+        /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        /// Optional normalized bbox in [0..1]: u0,v0,u1,v1
+        #[arg(long, allow_hyphen_values = true)]
+        norm: Option<String>,
+        /// Optional comma-separated layer filter
+        #[arg(long)]
+        layer: Vec<String>,
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Audit rule domain profile: core | aec | mcad
+        #[arg(long, default_value = "core")]
+        domain: String,
+        /// Automatically attach structural axis grid coordinates to every anomaly & area check
+        #[arg(long)]
+        with_axes: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -468,10 +767,11 @@ AI AGENT NOTES:
     /// 3-tier spatial/semantic revision diff between two CAD files with optional redline PDF/JPG
     #[command(after_long_help = "\
 EXAMPLES:
+  maiyulao-cad diff rev_old.dwg rev_new.dwg -o redline.jpg --json
   maiyulao-cad diff rev_old.dwg rev_new.dwg --jpg redline.jpg --pdf redline.pdf --json
 AI AGENT NOTES:
   Compares geometry, text/notes, and dimensions between two revisions and draws revcloud
-  highlights directly onto --jpg / --pdf.")]
+  highlights onto -o (.pdf or .jpg) or --jpg / --pdf.")]
     Diff {
         /// Baseline (old) .dwg or .dxf file
         file_a: String,
@@ -486,76 +786,41 @@ AI AGENT NOTES:
         /// Spatial matching tolerance in CAD world units
         #[arg(long, default_value_t = 5.0)]
         tol: f64,
+        /// Auto-align shifted, rotated, or rescaled drawings via 2D similarity RANSAC before diffing
+        #[arg(long)]
+        auto_align: bool,
+        /// Automatically attach structural axis grid coordinates (from revised drawing B) to every diff change
+        #[arg(long)]
+        with_axes: bool,
+        /// Optional redline output path (auto-routed by .pdf or .jpg/.jpeg extension)
+        #[arg(short = 'o', long = "out")]
+        out: Option<String>,
         /// Optional redline vector PDF output path
         #[arg(long)]
         pdf: Option<String>,
         /// Optional redline JPEG output path
         #[arg(long)]
         jpg: Option<String>,
+        /// Color theme: color | dark | bw
+        #[arg(long, default_value = "color")]
+        theme: String,
         /// Output machine-readable JSON diff summary
         #[arg(long)]
         json: bool,
     },
     /// Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid + self-contained Leaflet viewer
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
-  # Local Deep-Zoom pyramid for giant city/engineering DWG:
   maiyulao-cad tile shanghai.dwg -o ./tiles_sh --min-zoom 0 --max-zoom 4 --format png --json
-  # Geo-referenced Slippy XYZ overlay (auto-reads AcDbGeoData or accepts --epsg 3301/4490/4526):
-  maiyulao-cad tile map.dwg -o ./tiles_geo --epsg 3301 --min-zoom 6 --max-zoom 10 --format png --json
-OUTPUT FILES:
-  <OUT>/{z}/{x}/{y}.{png|jpg}, <OUT>/tilemap.json, and <OUT>/index.html (Leaflet viewer).")]
-    Tile {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Output directory for tile pyramid, tilemap.json & index.html
-        #[arg(short = 'o', long = "out")]
-        out: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Color theme: color | dark | bw
-        #[arg(long, default_value = "color")]
-        theme: String,
-        /// Minimum zoom level (inclusive)
-        #[arg(long, default_value_t = 0)]
-        min_zoom: u32,
-        /// Maximum zoom level (inclusive; auto-capped safely at 4096 total tiles)
-        #[arg(long, default_value_t = 4)]
-        max_zoom: u32,
-        /// Tile width/height in pixels (typically 256 or 512)
-        #[arg(long, default_value_t = 256)]
-        tile_size: u32,
-        /// Tile image format: png (transparent for geo overlays) | jpg
-        #[arg(long, default_value = "png")]
-        format: String,
-        /// Optional EPSG code override (e.g. 4490, 4326, 3857, 3301, 27700, 4525..4554)
-        #[arg(long)]
-        epsg: Option<u32>,
-        /// Optional AutoCAD .ctb plot-style file
-        #[arg(long)]
-        ctb: Option<String>,
-        /// Optional explicit TTF/TTC/OTF CJK font file path
-        #[arg(long)]
-        font: Option<String>,
-        /// Directory containing AutoCAD .shx fonts
-        #[arg(long)]
-        shx_dir: Option<String>,
-        /// Output machine-readable JSON summary
-        #[arg(long)]
-        json: bool,
-    },
+AI AGENT NOTES:
+  Legacy alias; prefer `maiyulao-cad render map.dwg -o ./tiles --tiles`!")]
+    Tile(Box<TileArgs>),
     /// Batch-inspect a folder of DWG/DXF drawings in parallel and build a searchable catalog
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad batch ./project_drawings -o ./catalog --recursive --json
-OUTPUT FILES:
-  * <OUT>/catalog.json         — Full structured metadata per drawing
-  * <OUT>/catalog_summary.csv  — UTF-8 BOM Excel-ready drawing register (图号/图名/签审/表数)
-  * <OUT>/catalog_search.jsonl — Full-text corpus for instant `catalog-search`")]
+AI AGENT NOTES:
+  Legacy alias; prefer `maiyulao-cad inspect ./project_drawings -o ./catalog`!")]
     Batch {
         /// Input directory containing .dwg / .dxf files
         input_dir: String,
@@ -582,13 +847,11 @@ OUTPUT FILES:
         json: bool,
     },
     /// Search across a batch-indexed CAD catalog directory (title blocks, tables, notes, texts)
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad catalog-search ./catalog \"TITLE\" --json
-  maiyulao-cad catalog-search ./catalog \"M10|DN100|DOOR\" --regex --limit 30 --json
 AI AGENT NOTES:
-  Run after `maiyulao-cad batch` to find which drawing(s) in a 50-drawing folder define a
-  specific spec, material grade, or table parameter before zooming into that single file.")]
+  Legacy alias; prefer `maiyulao-cad query ./catalog --text \"TITLE\"`!")]
     CatalogSearch {
         /// Catalog directory previously generated by `maiyulao-cad batch`
         catalog_dir: String,
@@ -608,33 +871,111 @@ AI AGENT NOTES:
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad schema
-  maiyulao-cad schema crop")]
+  maiyulao-cad schema render")]
     Schema {
-        /// Optional subcommand name (e.g. inspect, search, crop, pdf, svg, health, annotate, mcp)
+        /// Optional subcommand name (core primitive or legacy alias)
         command: Option<String>,
         /// Compatibility flag (schema always outputs JSON)
         #[arg(long)]
         json: bool,
     },
-    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (15 consolidated tools, zero Python)
+    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (7 core tools by default; --profile full for 15 legacy tools)
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad mcp
+  maiyulao-cad mcp --profile full
 AI AGENT NOTES:
   Speaks newline-delimited JSON-RPC 2.0 or Content-Length LSP framing over stdin/stdout
-  (protocolVersion 2024-11-05) with 15 consolidated tools: cad_inspect, cad_search, cad_query,
-  cad_stats, cad_loops, cad_crop, cad_svg, cad_pdf, cad_frames, cad_audit, cad_health,
-  cad_annotate, cad_diff, cad_tile, and cad_batch. Zero Python or ODA required.")]
-    Mcp,
+  (protocolVersion 2024-11-05). Default `core` profile exposes 7 orthogonal tools:
+  cad_inspect, cad_query, cad_measure, cad_render, cad_audit, cad_diff, cad_annotate.
+  All 15 legacy tool names remain callable regardless of profile.")]
+    Mcp {
+        /// MCP tool exposure profile: core | full | aec | mcad
+        #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad"])]
+        profile: String,
+    },
+    /// [AEC Domain] Extract structural axis grid (1..N, A..Z) and optionally locate a CAD point
+    #[command(hide = true, name = "axes")]
+    Axes {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Optional CAD point "x,y" to locate on the extracted axis grid
+        #[arg(long, allow_hyphen_values = true)]
+        locate: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// [AEC Domain] Reconcile door/window/equipment schedules against plan occurrences
+    #[command(hide = true, name = "cross-check")]
+    CrossCheck {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// [AEC Domain] Align 2..N discipline drawings by shared axis grid and detect spatial clashes
+    #[command(hide = true, name = "overlay-check")]
+    OverlayCheck {
+        /// Two or more .dwg/.dxf files (first file is master reference frame)
+        #[arg(required = true, num_args = 2..)]
+        files: Vec<String>,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Comma-separated layer filter for base drawing (first file)
+        #[arg(long)]
+        base_layer: Vec<String>,
+        /// Comma-separated layer filter for secondary drawings
+        #[arg(long)]
+        other_layer: Vec<String>,
+        /// Spatial clash tolerance in base CAD units
+        #[arg(long, default_value_t = 0.0)]
+        clash_tol: f64,
+        /// Max clash items to return (0 = default 500)
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// [MCAD Domain] Extract GD&T frames, ISO 286 tolerance bands/fits, threads, chamfers & roughness
+    #[command(hide = true, name = "pmi")]
+    Pmi {
+        /// Path to .dwg or .dxf file
+        file: String,
+        /// Layout name (default: auto)
+        #[arg(long, default_value = "auto")]
+        layout: String,
+        /// Disable automatic UCS rotation normalization
+        #[arg(long)]
+        no_rotate: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Export pure-Rust layer-grouped vector SVG (supports --bbox/--norm, themes & .ctb)
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad svg drawing.dwg -o drawing.svg --json
-  maiyulao-cad svg drawing.dwg -o detail.svg --bbox -1660,-560,-460,-100 --theme dark --json
-  maiyulao-cad svg drawing.dwg -o center.svg --norm 0.25,0.25,0.75,0.75 --max-px 1600 --json
 AI AGENT NOTES:
-  Produces clean <g data-layer=\"...\"> grouped vector SVG with XML-escaped text and
-  PaperSpace VIEWPORT clipping, matching `crop` viewport projection math 1:1.")]
+  Legacy alias; prefer `maiyulao-cad render drawing.dwg -o drawing.svg`!")]
     Svg {
         /// Path to .dwg or .dxf file
         file: String,
@@ -667,13 +1008,11 @@ AI AGENT NOTES:
         json: bool,
     },
     /// Compute 0-100 CAD drawing engineering hygiene score & A-F grade with diagnostics
-    #[command(after_long_help = "\
+    #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad health drawing.dwg --json
-  maiyulao-cad health drawing.dwg --layout Model --json
 AI AGENT NOTES:
-  Evaluates empty layouts, overridden dimensions, missing XREFs/images, 3D/proprietary
-  ODA fallback risk, missing title block/design notes, and heavy layer-0 placement.")]
+  Legacy alias; health is automatically embedded in `maiyulao-cad audit --json`!")]
     Health {
         /// Path to .dwg or .dxf file
         file: String,
@@ -687,19 +1026,20 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Non-destructively draw AI review revision clouds & callouts on a dedicated DXF layer
+    /// Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
-  maiyulao-cad annotate drawing.dwg -o reviewed.dxf --notes-json notes.json --include-audit --json
+  maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
 AI AGENT NOTES:
-  * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf path).
+  * Supports both .dxf and .dwg output paths (via DxfWriter / DwgWriter).
+  * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf/.dwg path).
   * --note is repeatable; parses the first 2 commas (`x,y,message`) so messages can contain commas.
   * --include-audit automatically adds overridden dimension anomalies from `audit`.")]
     Annotate {
         /// Path to source .dwg or .dxf file
         file: String,
-        /// Output .dxf file path (must differ from input file)
+        /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
         out: String,
         /// Repeatable review callout: "x,y,message" (negative coords and commas in message supported)
@@ -711,7 +1051,7 @@ AI AGENT NOTES:
         /// Automatically include overridden dimension anomalies from `audit`
         #[arg(long)]
         include_audit: bool,
-        /// Target DXF layer for AI review clouds, leaders, and callouts
+        /// Target DXF/DWG layer for AI review clouds, leaders, and callouts
         #[arg(long, default_value = "AI_REVIEW_NOTES")]
         layer: String,
         /// Layout name (default: auto)
@@ -933,6 +1273,8 @@ fn format_inspect_json(
             if max_texts <= 150 && cap_text_rows_byte_budget(obj.get_mut("text_rows"), 24_000) {
                 text_rows_truncated = true;
             }
+            let (callout_clusters_total, callout_clusters_truncated) =
+                truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
 
             obj.insert("summary_mode".into(), Value::Bool(true));
             obj.insert("texts_total".into(), json!(texts_total));
@@ -941,6 +1283,8 @@ fn format_inspect_json(
             obj.insert("dims_truncated".into(), json!(dims_truncated));
             obj.insert("text_rows_total".into(), json!(text_rows_total));
             obj.insert("text_rows_truncated".into(), json!(text_rows_truncated));
+            obj.insert("callout_clusters_total".into(), json!(callout_clusters_total));
+            obj.insert("callout_clusters_truncated".into(), json!(callout_clusters_truncated));
             obj.insert("entity_rows_total".into(), json!(entity_rows_total));
             obj.insert("entity_rows_omitted".into(), json!(entity_rows_omitted));
             obj.insert(
@@ -1069,6 +1413,653 @@ fn build_doctor_json() -> Value {
     })
 }
 
+fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
+    let p = Path::new(dir_str);
+    if p.join("catalog_search.jsonl").is_file() || p.join("catalog.json").is_file() {
+        return dir_str.to_string();
+    }
+    let nested = p.join(".cadpeek_catalog");
+    if nested.join("catalog_search.jsonl").is_file() || nested.join("catalog.json").is_file() {
+        return nested.to_string_lossy().into_owned();
+    }
+    dir_str.to_string()
+}
+
+fn list_block_instances_multi_layer(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    limit: usize,
+) -> Result<BlockInstancesResult, String> {
+    if layers.len() <= 1 {
+        return list_block_instances_rs_opts(
+            file,
+            layout,
+            auto_rotate,
+            block_filter,
+            bbox,
+            layers.first().map(|s| s.as_str()),
+            limit,
+        );
+    }
+    let mut res = list_block_instances_rs_opts(file, layout, auto_rotate, block_filter, bbox, None, 0)?;
+    let wanted: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    res.instances
+        .retain(|inst| wanted.contains(&inst.layer.to_ascii_lowercase()));
+    res.total = res.instances.len();
+    if limit > 0 && res.instances.len() > limit {
+        res.instances.truncate(limit);
+        res.truncated = true;
+    } else {
+        res.truncated = false;
+    }
+    res.returned = res.instances.len();
+    Ok(res)
+}
+
+fn execute_batch_cmd(
+    input_dir: &str,
+    out: &str,
+    effective_recursive: bool,
+    layout: &str,
+    no_rotate: bool,
+    max_files: Option<usize>,
+    json: bool,
+) -> Result<(), String> {
+    let res = batch_catalog_rs(
+        input_dir,
+        out,
+        effective_recursive,
+        layout,
+        !no_rotate,
+        max_files,
+    )?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Batch Catalog -> {} (files={}, ok={}, err={}, {} ms)",
+            res.out_dir, res.total_files, res.succeeded, res.failed, res.elapsed_ms
+        );
+        println!("  JSON  : {}", res.catalog_json_path);
+        println!("  CSV   : {}", res.catalog_csv_path);
+        println!("  JSONL : {}", res.catalog_jsonl_path);
+    }
+    Ok(())
+}
+
+fn execute_search_file_cmd(
+    file: &str,
+    pattern: &str,
+    regex: bool,
+    layout: &str,
+    no_rotate: bool,
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    let out = search_file_rs(file, pattern, regex, layout, !no_rotate, limit)?;
+    if json {
+        print_json_pretty(&out)?;
+    } else {
+        println!(
+            "Layout: {} | Hits: {} (returned {}, truncated={})",
+            out.active_layout, out.hit_count, out.returned_hits, out.truncated
+        );
+        for (i, h) in out.hits.iter().take(50).enumerate() {
+            println!(
+                "  {:>2}. [{} | {} | {}] ({:.1}, {:.1}) {}",
+                i + 1,
+                h.source,
+                h.layer,
+                h.handle.as_deref().unwrap_or("-"),
+                h.x,
+                h.y,
+                h.text
+            );
+        }
+    }
+    Ok(())
+}
+
+fn execute_catalog_search_cmd(
+    catalog_dir: &str,
+    query: &str,
+    regex: bool,
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    let res = search_catalog_rs(catalog_dir, query, regex, limit)?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
+            res.query, res.total_hits, res.matched_drawings, res.total_drawings_searched
+        );
+        for (i, h) in res.results.iter().enumerate() {
+            println!(
+                "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
+                i + 1,
+                h.score,
+                h.source,
+                h.rel_path,
+                h.drawing_no,
+                h.drawing_title,
+                h.matched_snippet
+            );
+        }
+    }
+    Ok(())
+}
+
+fn execute_instances_cmd(
+    file: &str,
+    layout: &str,
+    no_rotate: bool,
+    block: Option<&str>,
+    bb: Option<[f64; 4]>,
+    layers: &[String],
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    let res = list_block_instances_multi_layer(
+        file,
+        layout,
+        !no_rotate,
+        block,
+        bb,
+        layers,
+        limit,
+    )?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Layout: {} | Instances: {} (returned={}, truncated={})",
+            res.active_layout, res.total, res.returned, res.truncated
+        );
+        for (i, inst) in res.instances.iter().take(50).enumerate() {
+            println!(
+                "  {:>2}. [{} | {} | {}] ({:.2}, {:.2}) rot={:.1}deg scale=({:.2},{:.2}) attrs={}",
+                i + 1,
+                inst.block_name,
+                inst.layer,
+                inst.handle_hex,
+                inst.x,
+                inst.y,
+                inst.rotation_deg,
+                inst.scale_x,
+                inst.scale_y,
+                inst.attribs.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn execute_stats_cmd(
+    file: &str,
+    layout: &str,
+    no_rotate: bool,
+    layer: Option<&str>,
+    bb: Option<(f64, f64, f64, f64)>,
+    csv_dir: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let res = stats_impl(file, layout, !no_rotate, layer, bb)?;
+    if let Some(dir) = csv_dir {
+        let d = Path::new(dir);
+        fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
+        let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
+        for b in &res.by_block {
+            b_csv.push_str(&format!(
+                "{},{},{},{}\n",
+                csv_escape(&b.block),
+                b.count,
+                b.dynamic_count,
+                csv_escape(&b.layers.join(";"))
+            ));
+        }
+        fs::write(d.join("blocks.csv"), b_csv)
+            .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
+
+        let mut l_csv = String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
+        for l in &res.by_layer {
+            l_csv.push_str(&format!(
+                "{},{},{:.3},{:.3}\n",
+                csv_escape(&l.layer),
+                l.entity_count,
+                l.total_length,
+                l.closed_area
+            ));
+        }
+        fs::write(d.join("layers.csv"), l_csv)
+            .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
+    }
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:.2}",
+            res.active_layout,
+            res.total_visible_entities,
+            res.total_inserts,
+            res.total_linear_length,
+            res.total_closed_area
+        );
+        println!("Top Blocks:");
+        for b in res.by_block.iter().take(10) {
+            println!("  {:30} x{}", b.block, b.count);
+        }
+        println!("Top Layers:");
+        for l in res.by_layer.iter().take(10) {
+            println!(
+                "  {:30} ents={:<6} len={:<12.2} area={:.2}",
+                l.layer, l.entity_count, l.total_length, l.closed_area
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_loops_cmd(
+    file: &str,
+    layout: &str,
+    no_rotate: bool,
+    layers: &[String],
+    bb: Option<[f64; 4]>,
+    min_area: f64,
+    no_vertices: bool,
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    let res = extract_closed_loops_rs_opts(
+        file,
+        layout,
+        !no_rotate,
+        layers,
+        bb,
+        min_area,
+        !no_vertices,
+        limit,
+    )?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Layout: {} | Loops: {} (returned={}, truncated={}) | Net Area: {:.2} ({:?} m2)",
+            res.active_layout,
+            res.total,
+            res.returned,
+            res.truncated,
+            res.total_net_area,
+            res.total_net_area_m2
+        );
+        for (i, lp) in res.loops.iter().take(30).enumerate() {
+            println!(
+                "  {:>2}. [{} | {}] area={:.2} ({:?} m2) texts={:?}",
+                i + 1,
+                lp.source,
+                lp.layer,
+                lp.area,
+                lp.area_m2,
+                lp.contained_texts
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_crop_cmd(
+    file: &str,
+    out: &str,
+    bbox: Option<&str>,
+    norm: Option<&str>,
+    layout: &str,
+    no_rotate: bool,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    ctb: Option<&str>,
+    grid: bool,
+    font: Option<&str>,
+    split_frames: bool,
+    shx_dir: Option<&str>,
+    labels_json: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    if split_frames {
+        let res = split_frames_export_with_shx_rs(
+            file,
+            out,
+            layout,
+            !no_rotate,
+            theme,
+            max_px,
+            max_kb,
+            false,
+            ctb,
+            font,
+            grid,
+            shx_dir,
+        )?;
+        if json {
+            print_json_pretty(&res)?;
+        } else {
+            println!(
+                "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
+                res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
+            );
+            for it in &res.items {
+                println!(
+                    "  #{:>2} {} {} -> {:?}",
+                    it.index,
+                    it.drawing_no.as_deref().unwrap_or("-"),
+                    it.drawing_title.as_deref().unwrap_or(""),
+                    it.jpg_path
+                );
+            }
+        }
+        return Ok(());
+    }
+    let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
+    let res = render_file_with_options(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        resolved_bbox,
+        max_px,
+        max_kb,
+        font,
+        ctb,
+        grid,
+        &[],
+        shx_dir,
+    )?;
+    let labels_out = if let Some(lp) = labels_json {
+        Some(export_labels_json_rs(
+            file,
+            lp,
+            layout,
+            !no_rotate,
+            resolved_bbox,
+            res.width,
+            res.height,
+            res.bbox,
+        )?)
+    } else {
+        None
+    };
+    if json {
+        let mut val = serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing crop result: {e}"))?;
+        if let Some(ref lo) = labels_out {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "labels_json".into(),
+                    json!({
+                        "out_json_path": lo.out_json_path,
+                        "label_count": lo.label_count,
+                        "image_width": lo.image_width,
+                        "image_height": lo.image_height,
+                    }),
+                );
+            }
+        }
+        print_json_pretty(&val)?;
+    } else {
+        println!(
+            "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
+            res.out_path,
+            res.width,
+            res.height,
+            res.size_kb,
+            res.drawn_primitives,
+            res.text_drawn,
+            res.layout
+        );
+        if let Some(ref lo) = labels_out {
+            println!("Labels JSON  : {} ({} labels)", lo.out_json_path, lo.label_count);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_pdf_cmd(
+    file: &str,
+    out: &str,
+    layout: &str,
+    no_rotate: bool,
+    theme: &str,
+    bbox: Option<&str>,
+    norm: Option<&str>,
+    ctb: Option<&str>,
+    grid: bool,
+    font: Option<&str>,
+    split_frames: bool,
+    json: bool,
+) -> Result<(), String> {
+    if split_frames {
+        let res = split_frames_export_rs(
+            file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
+        )?;
+        if json {
+            print_json_pretty(&res)?;
+        } else {
+            println!(
+                "Split Frames PDF -> {} ({} frames, combined={:?})",
+                res.out_dir, res.frame_count, res.combined_pdf_path
+            );
+            for it in &res.items {
+                println!(
+                    "  #{:>2} {} -> {:?}",
+                    it.index,
+                    it.drawing_no.as_deref().unwrap_or("-"),
+                    it.pdf_path
+                );
+            }
+        }
+        return Ok(());
+    }
+    let bb = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
+    let res = export_pdf_impl(file, out, layout, !no_rotate, theme, bb, font, ctb, grid)?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Exported Vector PDF {} ({} pages, {:.1} KB)",
+            res.out_path, res.total_pages, res.size_kb
+        );
+        for (i, p) in res.pages.iter().enumerate() {
+            println!(
+                "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
+                i + 1,
+                p.label,
+                p.width_pt,
+                p.height_pt,
+                p.drawn_primitives,
+                p.text_drawn
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_svg_cmd(
+    file: &str,
+    out: &str,
+    bbox: Option<&str>,
+    norm: Option<&str>,
+    layout: &str,
+    no_rotate: bool,
+    theme: &str,
+    max_px: u32,
+    ctb: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
+    let res = export_svg_rs(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        resolved_bbox,
+        max_px,
+        ctb,
+    )?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "Exported SVG {} ({}x{}, {:.1} KB, elements={}, text={}, layout={})",
+            res.out_path,
+            res.width,
+            res.height,
+            res.size_kb,
+            res.elements_written,
+            res.text_elements,
+            res.layout
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_match_symbol_cmd(
+    file: &str,
+    sample_bbox_str: &str,
+    layout: &str,
+    no_rotate: bool,
+    layers: &[String],
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    let (x0, y0, x1, y1) = parse_bbox4(sample_bbox_str)?;
+    let res = match_symbol_file_rs(
+        file,
+        [x0, y0, x1, y1],
+        layout,
+        !no_rotate,
+        min_score,
+        allow_scale,
+        allow_mirror,
+        layers,
+        limit,
+    )?;
+    if json {
+        print_json_pretty(&res)?;
+    } else {
+        println!(
+            "SymbolMatch [{}]: {} matches (returned={}, template segs={}, circles={}, truncated={})",
+            res.layout,
+            res.total_matches,
+            res.returned,
+            res.template.segment_count,
+            res.template.circle_count,
+            res.truncated
+        );
+        for m in res.matches.iter().take(30) {
+            println!(
+                "  #{:>2} center=({:.2}, {:.2}) rot={:.1}deg scale={:.2}x mirror={} score={:.3}{}",
+                m.index,
+                m.center[0],
+                m.center[1],
+                m.rotation_deg,
+                m.scale,
+                m.mirrored,
+                m.score,
+                if m.is_sample { " [SAMPLE]" } else { "" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_tile_cmd(
+    file: &str,
+    out: &str,
+    layout: &str,
+    no_rotate: bool,
+    theme: &str,
+    min_zoom: u32,
+    max_zoom: u32,
+    tile_size: u32,
+    format: &str,
+    epsg: Option<u32>,
+    gcp_args: &[String],
+    ctb: Option<&str>,
+    font: Option<&str>,
+    shx_dir: Option<&str>,
+    json: bool,
+) -> Result<(), String> {
+    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp_args.len());
+    for raw in gcp_args {
+        gcps.push(parse_gcp_arg(raw)?);
+    }
+    let res = generate_tiles_with_opts_rs(
+        file,
+        out,
+        layout,
+        !no_rotate,
+        theme,
+        min_zoom,
+        max_zoom,
+        tile_size,
+        format,
+        epsg,
+        font,
+        ctb,
+        shx_dir,
+        &gcps,
+    )?;
+    if json {
+        print_json_pretty(&res)?;
+    } else if let Some(ref gj) = res.geojson_path {
+        println!(
+            "GeoJSON [{}] -> {} (features={}, epsg={:?}, {} ms)",
+            res.mode,
+            gj,
+            res.feature_count.unwrap_or(0),
+            res.epsg,
+            res.elapsed_ms
+        );
+    } else {
+        println!(
+            "Tiles [{}] -> {} (zoom {}-{}, tiles={}, skipped_empty={}, epsg={:?}, {} ms)",
+            res.mode,
+            res.out_dir,
+            res.min_zoom,
+            res.max_zoom,
+            res.tile_count,
+            res.skipped_empty_tiles,
+            res.epsg,
+            res.elapsed_ms
+        );
+        if let Some(ref fit) = res.gcp_fit {
+            println!(
+                "GCP Fit: n={}, rms={:.3}m, scale={:.5} m/unit, rot={:.2}deg",
+                fit.count, fit.rms_m, fit.scale_m_per_unit, fit.rotation_deg
+            );
+        }
+        println!("Viewer: {}", res.index_html_path);
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
@@ -1128,82 +2119,133 @@ fn run() -> Result<(), String> {
             full,
             include_entities,
             max_texts,
+            out,
+            recursive,
+            no_recursive,
+            max_files,
             json,
         } => {
-            let res = inspect_impl(&file, &layout, !no_rotate)?;
-            let preview_out = if let Some(ref p) = preview {
-                Some(render_file_ex(
+            if Path::new(&file).is_dir() {
+                let effective_recursive = recursive && !no_recursive;
+                let default_out = Path::new(&file)
+                    .join(".cadpeek_catalog")
+                    .to_string_lossy()
+                    .into_owned();
+                let out_dir = out.as_deref().unwrap_or(&default_out);
+                execute_batch_cmd(
                     &file,
-                    p,
+                    out_dir,
+                    effective_recursive,
                     &layout,
-                    !no_rotate,
-                    &theme,
-                    None,
-                    max_px,
-                    max_kb,
-                    None,
-                    ctb.as_deref(),
-                    grid,
-                )?)
+                    no_rotate,
+                    max_files,
+                    json,
+                )?;
             } else {
-                None
-            };
-            if json {
-                let val = format_inspect_json(
-                    &res,
-                    preview_out.as_ref(),
-                    fields.as_deref(),
-                    full,
-                    include_entities,
-                    max_texts,
-                );
-                if full || fields.is_some() {
-                    print_json_pretty(&val)?;
+                let res = inspect_impl(&file, &layout, !no_rotate)?;
+                let preview_out = if let Some(ref p) = preview {
+                    Some(render_file_ex(
+                        &file,
+                        p,
+                        &layout,
+                        !no_rotate,
+                        &theme,
+                        None,
+                        max_px,
+                        max_kb,
+                        None,
+                        ctb.as_deref(),
+                        grid,
+                    )?)
                 } else {
-                    print_json_compact(&val)?;
-                }
-            } else {
-                println!("File         : {}", file);
-                println!(
-                    "Version      : {} ({:.1} KB)",
-                    res.probe.version_code.as_deref().unwrap_or("DXF/unknown"),
-                    res.probe.file_size_bytes as f64 / 1024.0
-                );
-                println!("Active Layout: {} (UCS={:.1} deg)", res.active_layout, res.ucs_deg);
-                println!("Visible Ents : {}", res.visible_entities);
-                if let Some(ref bb) = res.bbox {
-                    println!(
-                        "Smart BBox   : [{:.1}, {:.1}] -> [{:.1}, {:.1}] ({:.1} x {:.1})",
-                        bb.xmin, bb.ymin, bb.xmax, bb.ymax, bb.width, bb.height
+                    None
+                };
+                let wants_frames = match fields.as_deref() {
+                    None => true,
+                    Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
+                };
+                let frames_out = if wants_frames && res.visible_entities > 0 {
+                    detect_frames_rs(&file, &layout, !no_rotate).ok()
+                } else {
+                    None
+                };
+                if json {
+                    let mut val = format_inspect_json(
+                        &res,
+                        preview_out.as_ref(),
+                        fields.as_deref(),
+                        full,
+                        include_entities,
+                        max_texts,
                     );
-                }
-                println!(
-                    "Extracted    : {} texts ({} rows, {} vertical), {} dims, {} tables ({} native + {} grid), {} xrefs",
-                    res.texts.len(),
-                    res.text_rows.len(),
-                    res.vertical_labels.len(),
-                    res.dims.len(),
-                    res.native_tables.len() + res.grid_tables.len(),
-                    res.native_tables.len(),
-                    res.grid_tables.len(),
-                    res.xrefs.len()
-                );
-                if res.layouts.len() > 1 {
-                    let names: Vec<String> = res
-                        .layouts
-                        .iter()
-                        .map(|l| format!("{}({})", l.name, l.entities))
-                        .collect();
-                    println!("Layouts      : {}", names.join(", "));
-                }
-                if res.probe.tianzheng_suspected {
-                    println!("WARNING      : Tianzheng markers detected: {:?}", res.probe.tianzheng_markers);
-                }
-                if let Some(po) = preview_out {
+                    if let Some(ref fr) = frames_out {
+                        if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
+                        {
+                            ins_obj.insert(
+                                "frames".into(),
+                                json!({
+                                    "frame_count": fr.frame_count,
+                                    "total_frames_detected": fr.total_frames_detected,
+                                    "frames_truncated": fr.frames_truncated,
+                                    "frames": fr.frames,
+                                }),
+                            );
+                        }
+                    }
+                    if full || fields.is_some() {
+                        print_json_pretty(&val)?;
+                    } else {
+                        print_json_compact(&val)?;
+                    }
+                } else {
+                    println!("File         : {}", file);
                     println!(
-                        "Preview JPG  : {} ({}x{}, {:.1} KB, drawn={})",
-                        po.out_path, po.width, po.height, po.size_kb, po.drawn_primitives
+                        "Version      : {} ({:.1} KB)",
+                        res.probe.version_code.as_deref().unwrap_or("DXF/unknown"),
+                        res.probe.file_size_bytes as f64 / 1024.0
                     );
+                    println!("Active Layout: {} (UCS={:.1} deg)", res.active_layout, res.ucs_deg);
+                    println!("Visible Ents : {}", res.visible_entities);
+                    if let Some(ref bb) = res.bbox {
+                        println!(
+                            "Smart BBox   : [{:.1}, {:.1}] -> [{:.1}, {:.1}] ({:.1} x {:.1})",
+                            bb.xmin, bb.ymin, bb.xmax, bb.ymax, bb.width, bb.height
+                        );
+                    }
+                    println!(
+                        "Extracted    : {} texts ({} rows, {} vertical), {} dims, {} tables ({} native + {} grid), {} xrefs",
+                        res.texts.len(),
+                        res.text_rows.len(),
+                        res.vertical_labels.len(),
+                        res.dims.len(),
+                        res.native_tables.len() + res.grid_tables.len(),
+                        res.native_tables.len(),
+                        res.grid_tables.len(),
+                        res.xrefs.len()
+                    );
+                    if let Some(ref fr) = frames_out {
+                        println!("Frames       : {}", fr.frame_count);
+                    }
+                    if res.layouts.len() > 1 {
+                        let names: Vec<String> = res
+                            .layouts
+                            .iter()
+                            .map(|l| format!("{}({})", l.name, l.entities))
+                            .collect();
+                        println!("Layouts      : {}", names.join(", "));
+                    }
+                    if res.probe.tianzheng_suspected {
+                        println!(
+                            "WARNING      : Tianzheng markers detected: {:?}",
+                            res.probe.tianzheng_markers
+                        );
+                    }
+                    if let Some(po) = preview_out {
+                        println!(
+                            "Preview JPG  : {} ({}x{}, {:.1} KB, drawn={})",
+                            po.out_path, po.width, po.height, po.size_kb, po.drawn_primitives
+                        );
+                    }
                 }
             }
         }
@@ -1216,79 +2258,383 @@ fn run() -> Result<(), String> {
             limit,
             json,
         } => {
-            let out = search_file_rs(&file, &pattern, regex, &layout, !no_rotate, limit)?;
-            if json {
-                print_json_pretty(&out)?;
-            } else {
-                println!(
-                    "Layout: {} | Hits: {} (returned {}, truncated={})",
-                    out.active_layout, out.hit_count, out.returned_hits, out.truncated
-                );
-                for (i, h) in out.hits.iter().take(50).enumerate() {
-                    println!(
-                        "  {:>2}. [{} | {} | {}] ({:.1}, {:.1}) {}",
-                        i + 1,
-                        h.source,
-                        h.layer,
-                        h.handle.as_deref().unwrap_or("-"),
-                        h.x,
-                        h.y,
-                        h.text
-                    );
-                }
-            }
+            execute_search_file_cmd(&file, &pattern, regex, &layout, no_rotate, limit, json)?;
         }
         Commands::Query {
             file,
             layout,
             no_rotate,
             bbox,
+            norm,
             layer,
             entity_type,
             block,
             include_points,
+            text,
+            regex,
+            instances,
+            like_bbox,
+            min_score,
+            allow_scale,
+            allow_mirror,
+            with_axes,
             limit,
             json,
         } => {
-            let bb = match bbox {
-                Some(ref s) => {
-                    let (x0, y0, x1, y1) = parse_bbox4(s)?;
-                    Some([x0, y0, x1, y1])
+            if let Some(ref sample_bb) = like_bbox {
+                let layers = parse_csv_list(&layer);
+                if json && with_axes {
+                    let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
+                    let res = match_symbol_file_rs(
+                        &file,
+                        [x0, y0, x1, y1],
+                        &layout,
+                        !no_rotate,
+                        min_score,
+                        allow_scale,
+                        allow_mirror,
+                        &layers,
+                        limit,
+                    )?;
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing symbol match: {e}"))?;
+                    attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                    print_json_pretty(&val)?;
+                } else {
+                    execute_match_symbol_cmd(
+                        &file,
+                        sample_bb,
+                        &layout,
+                        no_rotate,
+                        &layers,
+                        min_score,
+                        allow_scale,
+                        allow_mirror,
+                        limit,
+                        json,
+                    )?;
                 }
-                None => None,
-            };
+            } else if let Some(ref pattern) = text {
+                if Path::new(&file).is_dir() {
+                    let cat_dir = resolve_catalog_dir_for_query(&file);
+                    execute_catalog_search_cmd(&cat_dir, pattern, regex, limit.max(1), json)?;
+                } else if json && with_axes {
+                    let res = search_file_rs(&file, pattern, regex, &layout, !no_rotate, limit.max(1))?;
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing search result: {e}"))?;
+                    attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                    print_json_pretty(&val)?;
+                } else {
+                    execute_search_file_cmd(
+                        &file,
+                        pattern,
+                        regex,
+                        &layout,
+                        no_rotate,
+                        limit.max(1),
+                        json,
+                    )?;
+                }
+            } else {
+                let bb = resolve_bbox_or_norm(
+                    &file,
+                    &layout,
+                    !no_rotate,
+                    bbox.as_deref(),
+                    norm.as_deref(),
+                )?
+                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                let layers = parse_csv_list(&layer);
+                if instances {
+                    if json && with_axes {
+                        let layer_single = layers.first().map(|s| s.as_str());
+                        let res = list_block_instances_rs_opts(
+                            &file,
+                            &layout,
+                            !no_rotate,
+                            block.as_deref(),
+                            bb,
+                            layer_single,
+                            limit,
+                        )?;
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing instances: {e}"))?;
+                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        print_json_pretty(&val)?;
+                    } else {
+                        execute_instances_cmd(
+                            &file,
+                            &layout,
+                            no_rotate,
+                            block.as_deref(),
+                            bb,
+                            &layers,
+                            limit,
+                            json,
+                        )?;
+                    }
+                } else {
+                    let etypes = parse_csv_list(&entity_type);
+                    let res = query_scene_entities_rs_opts(
+                        &file,
+                        &layout,
+                        !no_rotate,
+                        bb,
+                        &layers,
+                        &etypes,
+                        block.as_deref(),
+                        include_points,
+                        limit,
+                    )?;
+                    if json {
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing query result: {e}"))?;
+                        if with_axes {
+                            attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        }
+                        print_json_pretty(&val)?;
+                    } else {
+                        println!(
+                            "Layout: {} | Units: {} | Matched: {} (returned={}, truncated={})",
+                            res.active_layout, res.units.name, res.total, res.returned, res.truncated
+                        );
+                        for (i, ent) in res.entities.iter().take(50).enumerate() {
+                            println!(
+                                "  {:>2}. [{} | {} | {}] bbox={:?} len={:.2} area={:.2} {}",
+                                i + 1,
+                                ent.etype,
+                                ent.layer,
+                                ent.handle_hex,
+                                ent.bbox,
+                                ent.length,
+                                ent.area,
+                                ent.text.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Commands::MatchSymbol {
+            file,
+            sample_bbox,
+            layout,
+            no_rotate,
+            layer,
+            min_score,
+            allow_scale,
+            allow_mirror,
+            limit,
+            json,
+        } => {
             let layers = parse_csv_list(&layer);
-            let etypes = parse_csv_list(&entity_type);
-            let res = query_scene_entities_rs_opts(
+            execute_match_symbol_cmd(
+                &file,
+                &sample_bbox,
+                &layout,
+                no_rotate,
+                &layers,
+                min_score,
+                allow_scale,
+                allow_mirror,
+                limit,
+                json,
+            )?;
+        }
+        Commands::Measure {
+            file,
+            layout,
+            bbox,
+            norm,
+            layer,
+            no_rotate,
+            block,
+            loops,
+            min_area,
+            no_vertices,
+            instances,
+            csv_dir,
+            limit,
+            json,
+        } => {
+            let bb = resolve_bbox_or_norm(
                 &file,
                 &layout,
                 !no_rotate,
-                bb,
-                &layers,
-                &etypes,
-                block.as_deref(),
-                include_points,
-                limit,
+                bbox.as_deref(),
+                norm.as_deref(),
             )?;
-            if json {
-                print_json_pretty(&res)?;
+            let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+            let layers = parse_csv_list(&layer);
+            if loops {
+                execute_loops_cmd(
+                    &file,
+                    &layout,
+                    no_rotate,
+                    &layers,
+                    bb_arr,
+                    min_area,
+                    no_vertices,
+                    limit,
+                    json,
+                )?;
+            } else if instances {
+                execute_instances_cmd(
+                    &file,
+                    &layout,
+                    no_rotate,
+                    block.as_deref(),
+                    bb_arr,
+                    &layers,
+                    limit,
+                    json,
+                )?;
             } else {
-                println!(
-                    "Layout: {} | Units: {} | Matched: {} (returned={}, truncated={})",
-                    res.active_layout, res.units.name, res.total, res.returned, res.truncated
-                );
-                for (i, ent) in res.entities.iter().take(50).enumerate() {
+                let layer_single = layers.first().map(|s| s.as_str());
+                execute_stats_cmd(
+                    &file,
+                    &layout,
+                    no_rotate,
+                    layer_single,
+                    bb,
+                    csv_dir.as_deref(),
+                    json,
+                )?;
+            }
+        }
+        Commands::Render(boxed) => {
+            let RenderArgs {
+                file,
+                out,
+                layout,
+                bbox,
+                norm,
+                layer,
+                no_rotate,
+                theme,
+                max_px,
+                max_kb,
+                ctb,
+                grid,
+                font,
+                shx_dir,
+                labels_json,
+                split_frames,
+                export_cad_dir,
+                cad_format,
+                tiles,
+                min_zoom,
+                max_zoom,
+                tile_size,
+                format,
+                epsg,
+                gcp,
+                json,
+            } = *boxed;
+            let _ = &layer;
+            if tiles {
+                execute_tile_cmd(
+                    &file,
+                    &out,
+                    &layout,
+                    no_rotate,
+                    &theme,
+                    min_zoom,
+                    max_zoom,
+                    tile_size,
+                    &format,
+                    epsg,
+                    &gcp,
+                    ctb.as_deref(),
+                    font.as_deref(),
+                    shx_dir.as_deref(),
+                    json,
+                )?;
+            } else if export_cad_dir.is_some() {
+                let out_is_pdf = Path::new(&out)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false);
+                let exp_dir = if split_frames && !out_is_pdf {
+                    Some(out.as_str())
+                } else {
+                    None
+                };
+                let exp_pdf = if out_is_pdf { Some(out.as_str()) } else { None };
+                let res = export_frames_unified_with_cad_rs(
+                    &file,
+                    &layout,
+                    !no_rotate,
+                    exp_dir,
+                    exp_pdf,
+                    export_cad_dir.as_deref(),
+                    &cad_format,
+                    &theme,
+                    max_px,
+                    max_kb,
+                    ctb.as_deref(),
+                    font.as_deref(),
+                    grid,
+                )?;
+                if json {
+                    print_json_pretty(&res)?;
+                } else {
                     println!(
-                        "  {:>2}. [{} | {} | {}] bbox={:?} len={:.2} area={:.2} {}",
-                        i + 1,
-                        ent.etype,
-                        ent.layer,
-                        ent.handle_hex,
-                        ent.bbox,
-                        ent.length,
-                        ent.area,
-                        ent.text.as_deref().unwrap_or("")
+                        "SplitFrames CAD [{}]: {} frames -> {:?}",
+                        res.active_layout, res.frame_count, export_cad_dir
                     );
+                }
+            } else {
+                let ext = Path::new(&out)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                match ext.as_deref() {
+                    Some("pdf") => execute_pdf_cmd(
+                        &file,
+                        &out,
+                        &layout,
+                        no_rotate,
+                        &theme,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        ctb.as_deref(),
+                        grid,
+                        font.as_deref(),
+                        split_frames,
+                        json,
+                    )?,
+                    Some("svg") => execute_svg_cmd(
+                        &file,
+                        &out,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        &layout,
+                        no_rotate,
+                        &theme,
+                        max_px,
+                        ctb.as_deref(),
+                        json,
+                    )?,
+                    _ => execute_crop_cmd(
+                        &file,
+                        &out,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        &layout,
+                        no_rotate,
+                        &theme,
+                        max_px,
+                        max_kb,
+                        ctb.as_deref(),
+                        grid,
+                        font.as_deref(),
+                        split_frames,
+                        shx_dir.as_deref(),
+                        labels_json.as_deref(),
+                        json,
+                    )?,
                 }
             }
         }
@@ -1311,164 +2657,55 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let layers = parse_csv_list(&layer);
-            let res = extract_closed_loops_rs_opts(
+            execute_loops_cmd(
                 &file,
                 &layout,
-                !no_rotate,
+                no_rotate,
                 &layers,
                 bb,
                 min_area,
-                !no_vertices,
+                no_vertices,
                 limit,
+                json,
             )?;
-            if json {
-                print_json_pretty(&res)?;
-            } else {
-                println!(
-                    "Layout: {} | Loops: {} (returned={}, truncated={}) | Net Area: {:.2} ({:?} m2)",
-                    res.active_layout,
-                    res.total,
-                    res.returned,
-                    res.truncated,
-                    res.total_net_area,
-                    res.total_net_area_m2
-                );
-                for (i, lp) in res.loops.iter().take(30).enumerate() {
-                    println!(
-                        "  {:>2}. [{} | {}] area={:.2} ({:?} m2) texts={:?}",
-                        i + 1,
-                        lp.source,
-                        lp.layer,
-                        lp.area,
-                        lp.area_m2,
-                        lp.contained_texts
-                    );
-                }
-            }
         }
-        Commands::Crop {
-            file,
-            out,
-            bbox,
-            norm,
-            layout,
-            no_rotate,
-            theme,
-            max_px,
-            max_kb,
-            ctb,
-            grid,
-            font,
-            split_frames,
-            shx_dir,
-            labels_json,
-            json,
-        } => {
-            if split_frames {
-                let res = split_frames_export_with_shx_rs(
-                    &file,
-                    &out,
-                    &layout,
-                    !no_rotate,
-                    &theme,
-                    max_px,
-                    max_kb,
-                    false,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    grid,
-                    shx_dir.as_deref(),
-                )?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!(
-                        "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
-                        res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
-                    );
-                    for it in &res.items {
-                        println!(
-                            "  #{:>2} {} {} -> {:?}",
-                            it.index,
-                            it.drawing_no.as_deref().unwrap_or("-"),
-                            it.drawing_title.as_deref().unwrap_or(""),
-                            it.jpg_path
-                        );
-                    }
-                }
-            } else {
-                let resolved_bbox = resolve_bbox_or_norm(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    bbox.as_deref(),
-                    norm.as_deref(),
-                )?;
-                let res = render_file_with_options(
-                    &file,
-                    &out,
-                    &layout,
-                    !no_rotate,
-                    &theme,
-                    resolved_bbox,
-                    max_px,
-                    max_kb,
-                    font.as_deref(),
-                    ctb.as_deref(),
-                    grid,
-                    &[],
-                    shx_dir.as_deref(),
-                )?;
-                let labels_out = if let Some(ref lp) = labels_json {
-                    Some(export_labels_json_rs(
-                        &file,
-                        lp,
-                        &layout,
-                        !no_rotate,
-                        resolved_bbox,
-                        res.width,
-                        res.height,
-                        res.bbox,
-                    )?)
-                } else {
-                    None
-                };
-                if json {
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing crop result: {e}"))?;
-                    if let Some(ref lo) = labels_out {
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert(
-                                "labels_json".into(),
-                                json!({
-                                    "out_json_path": lo.out_json_path,
-                                    "label_count": lo.label_count,
-                                    "image_width": lo.image_width,
-                                    "image_height": lo.image_height,
-                                }),
-                            );
-                        }
-                    }
-                    print_json_pretty(&val)?;
-                } else {
-                    println!(
-                        "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
-                        res.out_path,
-                        res.width,
-                        res.height,
-                        res.size_kb,
-                        res.drawn_primitives,
-                        res.text_drawn,
-                        res.layout
-                    );
-                    if let Some(ref lo) = labels_out {
-                        println!(
-                            "Labels JSON  : {} ({} labels)",
-                            lo.out_json_path, lo.label_count
-                        );
-                    }
-                }
-            }
+        Commands::Crop(boxed) => {
+            let CropArgs {
+                file,
+                out,
+                bbox,
+                norm,
+                layout,
+                no_rotate,
+                theme,
+                max_px,
+                max_kb,
+                ctb,
+                grid,
+                font,
+                split_frames,
+                shx_dir,
+                labels_json,
+                json,
+            } = *boxed;
+            execute_crop_cmd(
+                &file,
+                &out,
+                bbox.as_deref(),
+                norm.as_deref(),
+                &layout,
+                no_rotate,
+                &theme,
+                max_px,
+                max_kb,
+                ctb.as_deref(),
+                grid,
+                font.as_deref(),
+                split_frames,
+                shx_dir.as_deref(),
+                labels_json.as_deref(),
+                json,
+            )?;
         }
         Commands::Pdf {
             file,
@@ -1483,72 +2720,20 @@ fn run() -> Result<(), String> {
             split_frames,
             json,
         } => {
-            if split_frames {
-                let res = split_frames_export_rs(
-                    &file,
-                    &out,
-                    &layout,
-                    !no_rotate,
-                    &theme,
-                    1200,
-                    150,
-                    true,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    grid,
-                )?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!(
-                        "Split Frames PDF -> {} ({} frames, combined={:?})",
-                        res.out_dir, res.frame_count, res.combined_pdf_path
-                    );
-                    for it in &res.items {
-                        println!(
-                            "  #{:>2} {} -> {:?}",
-                            it.index,
-                            it.drawing_no.as_deref().unwrap_or("-"),
-                            it.pdf_path
-                        );
-                    }
-                }
-            } else {
-                let bb = match bbox {
-                    Some(ref s) => Some(parse_bbox4(s)?),
-                    None => None,
-                };
-                let res = export_pdf_impl(
-                    &file,
-                    &out,
-                    &layout,
-                    !no_rotate,
-                    &theme,
-                    bb,
-                    font.as_deref(),
-                    ctb.as_deref(),
-                    grid,
-                )?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!(
-                        "Exported Vector PDF {} ({} pages, {:.1} KB)",
-                        res.out_path, res.total_pages, res.size_kb
-                    );
-                    for (i, p) in res.pages.iter().enumerate() {
-                        println!(
-                            "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
-                            i + 1,
-                            p.label,
-                            p.width_pt,
-                            p.height_pt,
-                            p.drawn_primitives,
-                            p.text_drawn
-                        );
-                    }
-                }
-            }
+            execute_pdf_cmd(
+                &file,
+                &out,
+                &layout,
+                no_rotate,
+                &theme,
+                bbox.as_deref(),
+                None,
+                ctb.as_deref(),
+                grid,
+                font.as_deref(),
+                split_frames,
+                json,
+            )?;
         }
         Commands::Frames {
             file,
@@ -1556,12 +2741,14 @@ fn run() -> Result<(), String> {
             no_rotate,
             export_dir,
             export_pdf,
+            export_cad_dir,
+            cad_format,
             theme,
             max_px,
             max_kb,
             json,
         } => {
-            if export_dir.is_none() && export_pdf.is_none() {
+            if export_dir.is_none() && export_pdf.is_none() && export_cad_dir.is_none() {
                 let res = detect_frames_rs(&file, &layout, !no_rotate)?;
                 if json {
                     print_json_pretty(&res)?;
@@ -1584,12 +2771,14 @@ fn run() -> Result<(), String> {
                     }
                 }
             } else {
-                let res = export_frames_unified_rs(
+                let res = export_frames_unified_with_cad_rs(
                     &file,
                     &layout,
                     !no_rotate,
                     export_dir.as_deref(),
                     export_pdf.as_deref(),
+                    export_cad_dir.as_deref(),
+                    &cad_format,
                     &theme,
                     max_px,
                     max_kb,
@@ -1638,108 +2827,71 @@ fn run() -> Result<(), String> {
             };
             if instances {
                 let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let res = list_block_instances_rs_opts(
+                let layers: Vec<String> = layer.into_iter().collect();
+                execute_instances_cmd(
                     &file,
                     &layout,
-                    !no_rotate,
+                    no_rotate,
                     block.as_deref(),
                     bb_arr,
-                    layer.as_deref(),
+                    &layers,
                     limit,
+                    json,
                 )?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!(
-                        "Layout: {} | Instances: {} (returned={}, truncated={})",
-                        res.active_layout, res.total, res.returned, res.truncated
-                    );
-                    for (i, inst) in res.instances.iter().take(50).enumerate() {
-                        println!(
-                            "  {:>2}. [{} | {} | {}] ({:.2}, {:.2}) rot={:.1}deg scale=({:.2},{:.2}) attrs={}",
-                            i + 1,
-                            inst.block_name,
-                            inst.layer,
-                            inst.handle_hex,
-                            inst.x,
-                            inst.y,
-                            inst.rotation_deg,
-                            inst.scale_x,
-                            inst.scale_y,
-                            inst.attribs.len()
-                        );
-                    }
-                }
             } else {
-                let res = stats_impl(&file, &layout, !no_rotate, layer.as_deref(), bb)?;
-                if let Some(ref dir) = csv_dir {
-                    let d = Path::new(dir);
-                    fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
-                    let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
-                    for b in &res.by_block {
-                        b_csv.push_str(&format!(
-                            "{},{},{},{}\n",
-                            csv_escape(&b.block),
-                            b.count,
-                            b.dynamic_count,
-                            csv_escape(&b.layers.join(";"))
-                        ));
-                    }
-                    fs::write(d.join("blocks.csv"), b_csv)
-                        .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
-
-                    let mut l_csv =
-                        String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
-                    for l in &res.by_layer {
-                        l_csv.push_str(&format!(
-                            "{},{},{:.3},{:.3}\n",
-                            csv_escape(&l.layer),
-                            l.entity_count,
-                            l.total_length,
-                            l.closed_area
-                        ));
-                    }
-                    fs::write(d.join("layers.csv"), l_csv)
-                        .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
-                }
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!(
-                        "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:.2}",
-                        res.active_layout,
-                        res.total_visible_entities,
-                        res.total_inserts,
-                        res.total_linear_length,
-                        res.total_closed_area
-                    );
-                    println!("Top Blocks:");
-                    for b in res.by_block.iter().take(10) {
-                        println!("  {:30} x{}", b.block, b.count);
-                    }
-                    println!("Top Layers:");
-                    for l in res.by_layer.iter().take(10) {
-                        println!(
-                            "  {:30} ents={:<6} len={:<12.2} area={:.2}",
-                            l.layer, l.entity_count, l.total_length, l.closed_area
-                        );
-                    }
-                }
+                execute_stats_cmd(
+                    &file,
+                    &layout,
+                    no_rotate,
+                    layer.as_deref(),
+                    bb,
+                    csv_dir.as_deref(),
+                    json,
+                )?;
             }
         }
         Commands::Audit {
             file,
             layout,
+            bbox,
+            norm,
+            layer,
             no_rotate,
+            domain,
+            with_axes,
             json,
         } => {
+            let _ = &layer;
+            let _ = resolve_bbox_or_norm(
+                &file,
+                &layout,
+                !no_rotate,
+                bbox.as_deref(),
+                norm.as_deref(),
+            )?;
             let res = audit_impl(&file, &layout, !no_rotate)?;
+            let health = compute_health_rs(&file, &layout, !no_rotate)?;
             if json {
-                print_json_pretty(&res)?;
+                let health_val = serde_json::to_value(&health)
+                    .map_err(|e| format!("Failed serializing health result: {e}"))?;
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("domain".into(), json!(domain));
+                    obj.insert("health".into(), health_val);
+                    enrich_audit_json_with_domain(obj, &file, &layout, !no_rotate, &domain)?;
+                }
+                if with_axes {
+                    attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                }
+                print_json_pretty(&val)?;
             } else {
                 println!(
-                    "Audit Layout: {} | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                    "Audit Layout: {} [domain={}] | Health: {}/100 (Grade {}) | Dims: {} (anomalies: {}) | Leaders bound: {}",
                     res.active_layout,
+                    domain,
+                    health.score,
+                    health.grade,
                     res.total_dims,
                     res.dim_anomalies.len(),
                     res.leader_bindings.len()
@@ -1771,21 +2923,39 @@ fn run() -> Result<(), String> {
             layout,
             no_rotate,
             tol,
+            auto_align,
+            with_axes,
+            out,
             pdf,
             jpg,
+            theme,
             json,
         } => {
-            let res = diff_impl(
+            let _ = &theme;
+            let out_is_pdf = out
+                .as_deref()
+                .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            let eff_pdf = pdf.as_deref().or_else(|| if out_is_pdf { out.as_deref() } else { None });
+            let eff_jpg = jpg.as_deref().or_else(|| if !out_is_pdf { out.as_deref() } else { None });
+            let res = diff_impl_with_opts(
                 &file_a,
                 &file_b,
                 &layout,
                 !no_rotate,
                 tol,
-                pdf.as_deref(),
-                jpg.as_deref(),
+                eff_pdf,
+                eff_jpg,
+                auto_align,
             )?;
             if json {
-                print_json_pretty(&res)?;
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing diff result: {e}"))?;
+                if with_axes {
+                    attach_axis_locations_to_json(&mut val, &file_b, &layout, !no_rotate)?;
+                }
+                print_json_pretty(&val)?;
             } else {
                 println!(
                     "Diff [{}] A({}) vs B({}): unchanged={}, added={}, removed={}, modified={}",
@@ -1797,6 +2967,12 @@ fn run() -> Result<(), String> {
                     res.removed,
                     res.modified
                 );
+                if let Some(ref al) = res.alignment {
+                    println!(
+                        "Alignment [{}]: applied={}, scale={:.4}, rot={:.2}deg, trans=({:.2}, {:.2}), inliers={}/{}, rms={:.4}",
+                        al.method, al.applied, al.scale, al.rotation_deg, al.translation[0], al.translation[1], al.inliers, al.total_landmarks, al.rms_error
+                    );
+                }
                 for c in res.changes.iter().take(20) {
                     println!(
                         "  [{:>8}] {} @ {} ({})",
@@ -1811,53 +2987,41 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        Commands::Tile {
-            file,
-            out,
-            layout,
-            no_rotate,
-            theme,
-            min_zoom,
-            max_zoom,
-            tile_size,
-            format,
-            epsg,
-            ctb,
-            font,
-            shx_dir,
-            json,
-        } => {
-            let res = generate_tiles_with_shx_rs(
+        Commands::Tile(boxed) => {
+            let TileArgs {
+                file,
+                out,
+                layout,
+                no_rotate,
+                theme,
+                min_zoom,
+                max_zoom,
+                tile_size,
+                format,
+                epsg,
+                gcp,
+                ctb,
+                font,
+                shx_dir,
+                json,
+            } = *boxed;
+            execute_tile_cmd(
                 &file,
                 &out,
                 &layout,
-                !no_rotate,
+                no_rotate,
                 &theme,
                 min_zoom,
                 max_zoom,
                 tile_size,
                 &format,
                 epsg,
-                font.as_deref(),
+                &gcp,
                 ctb.as_deref(),
+                font.as_deref(),
                 shx_dir.as_deref(),
+                json,
             )?;
-            if json {
-                print_json_pretty(&res)?;
-            } else {
-                println!(
-                    "Tiles [{}] -> {} (zoom {}-{}, tiles={}, skipped_empty={}, epsg={:?}, {} ms)",
-                    res.mode,
-                    res.out_dir,
-                    res.min_zoom,
-                    res.max_zoom,
-                    res.tile_count,
-                    res.skipped_empty_tiles,
-                    res.epsg,
-                    res.elapsed_ms
-                );
-                println!("Viewer: {}", res.index_html_path);
-            }
         }
         Commands::Batch {
             input_dir,
@@ -1870,25 +3034,15 @@ fn run() -> Result<(), String> {
             json,
         } => {
             let effective_recursive = recursive && !no_recursive;
-            let res = batch_catalog_rs(
+            execute_batch_cmd(
                 &input_dir,
                 &out,
                 effective_recursive,
                 &layout,
-                !no_rotate,
+                no_rotate,
                 max_files,
+                json,
             )?;
-            if json {
-                print_json_pretty(&res)?;
-            } else {
-                println!(
-                    "Batch Catalog -> {} (files={}, ok={}, err={}, {} ms)",
-                    res.out_dir, res.total_files, res.succeeded, res.failed, res.elapsed_ms
-                );
-                println!("  JSON  : {}", res.catalog_json_path);
-                println!("  CSV   : {}", res.catalog_csv_path);
-                println!("  JSONL : {}", res.catalog_jsonl_path);
-            }
         }
         Commands::CatalogSearch {
             catalog_dir,
@@ -1897,27 +3051,7 @@ fn run() -> Result<(), String> {
             limit,
             json,
         } => {
-            let res = search_catalog_rs(&catalog_dir, &query, regex, limit)?;
-            if json {
-                print_json_pretty(&res)?;
-            } else {
-                println!(
-                    "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
-                    res.query, res.total_hits, res.matched_drawings, res.total_drawings_searched
-                );
-                for (i, h) in res.results.iter().enumerate() {
-                    println!(
-                        "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
-                        i + 1,
-                        h.score,
-                        h.source,
-                        h.rel_path,
-                        h.drawing_no,
-                        h.drawing_title,
-                        h.matched_snippet
-                    );
-                }
-            }
+            execute_catalog_search_cmd(&catalog_dir, &query, regex, limit, json)?;
         }
         Commands::Schema { command, json: _ } => {
             let val = match command {
@@ -1926,8 +3060,132 @@ fn run() -> Result<(), String> {
             };
             print_json_pretty(&val)?;
         }
-        Commands::Mcp => {
-            run_mcp_stdio_server()?;
+        Commands::Mcp { profile } => {
+            run_mcp_stdio_with_profile(&profile)?;
+        }
+        Commands::Axes {
+            file,
+            layout,
+            no_rotate,
+            locate,
+            json,
+        } => {
+            let grid = aec::extract_axis_grid_rs(&file, &layout, !no_rotate)?;
+            let located = if let Some(ref pt_str) = locate {
+                let parts: Vec<&str> = pt_str
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() != 2 {
+                    return Err(format!("InvalidPoint: expected 'x,y', got '{pt_str}'"));
+                }
+                let x: f64 = parts[0]
+                    .parse()
+                    .map_err(|_| format!("InvalidPoint: non-numeric x in '{pt_str}'"))?;
+                let y: f64 = parts[1]
+                    .parse()
+                    .map_err(|_| format!("InvalidPoint: non-numeric y in '{pt_str}'"))?;
+                grid.locate_point(x, y)
+            } else {
+                None
+            };
+            if json {
+                let mut val = serde_json::to_value(&grid)
+                    .map_err(|e| format!("Failed serializing axis grid: {e}"))?;
+                if let Some(loc) = located {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("located".into(), serde_json::to_value(&loc).unwrap_or(json!(null)));
+                    }
+                }
+                print_json_pretty(&val)?;
+            } else {
+                println!(
+                    "Axes [{}]: {} X-axes, {} Y-axes, {} intersections",
+                    grid.layout,
+                    grid.x_axes.len(),
+                    grid.y_axes.len(),
+                    grid.intersections.len()
+                );
+                if let Some(loc) = located {
+                    println!("Located: {}", loc.description);
+                }
+            }
+        }
+        Commands::CrossCheck {
+            file,
+            layout,
+            no_rotate,
+            json,
+        } => {
+            let rep = aec::cross_check_schedule_rs(&file, &layout, !no_rotate)?;
+            if json {
+                print_json_pretty(&rep)?;
+            } else {
+                println!(
+                    "CrossCheck [{}]: tables={} items={} match={} missing={} extra={}",
+                    rep.layout,
+                    rep.schedule_tables_found,
+                    rep.items_checked,
+                    rep.matched,
+                    rep.plan_missing,
+                    rep.plan_extra
+                );
+                for it in rep.items.iter().take(30) {
+                    println!(
+                        "  [{}] {} table={} plan={} delta={:+}",
+                        it.status, it.code, it.table_qty, it.plan_qty, it.delta
+                    );
+                }
+            }
+        }
+        Commands::OverlayCheck {
+            files,
+            layout,
+            no_rotate,
+            base_layer,
+            other_layer,
+            clash_tol,
+            limit,
+            json,
+        } => {
+            let bl = parse_csv_list(&base_layer);
+            let ol = parse_csv_list(&other_layer);
+            let rep = aec::overlay_check_rs(&files, &layout, !no_rotate, &bl, &ol, clash_tol, limit)?;
+            if json {
+                print_json_pretty(&rep)?;
+            } else {
+                println!(
+                    "OverlayCheck base={} axes={}x{} clashes={}",
+                    rep.base_file, rep.base_axes[0], rep.base_axes[1], rep.total_clashes
+                );
+                for al in &rep.alignments {
+                    println!(
+                        "  Align {}: aligned={} matches={} scale={:.4} rot={:.2}deg rms={:.4}",
+                        al.file, al.aligned, al.matched_intersections, al.scale, al.rotation_deg, al.rms_error
+                    );
+                }
+            }
+        }
+        Commands::Pmi {
+            file,
+            layout,
+            no_rotate,
+            json,
+        } => {
+            let rep = mcad::extract_pmi_rs(&file, &layout, !no_rotate)?;
+            if json {
+                print_json_pretty(&rep)?;
+            } else {
+                println!(
+                    "PMI [{}]: GD&T={} ISO286={} Threads={} Chamfers={} Roughness={}",
+                    rep.layout,
+                    rep.gdt_count,
+                    rep.iso286_count,
+                    rep.thread_count,
+                    rep.chamfer_count,
+                    rep.roughness_count
+                );
+            }
         }
         Commands::Svg {
             file,
@@ -1941,37 +3199,18 @@ fn run() -> Result<(), String> {
             ctb,
             json,
         } => {
-            let resolved_bbox = resolve_bbox_or_norm(
-                &file,
-                &layout,
-                !no_rotate,
-                bbox.as_deref(),
-                norm.as_deref(),
-            )?;
-            let res = export_svg_rs(
+            execute_svg_cmd(
                 &file,
                 &out,
+                bbox.as_deref(),
+                norm.as_deref(),
                 &layout,
-                !no_rotate,
+                no_rotate,
                 &theme,
-                resolved_bbox,
                 max_px,
                 ctb.as_deref(),
+                json,
             )?;
-            if json {
-                print_json_pretty(&res)?;
-            } else {
-                println!(
-                    "Exported SVG {} ({}x{}, {:.1} KB, elements={}, text={}, layout={})",
-                    res.out_path,
-                    res.width,
-                    res.height,
-                    res.size_kb,
-                    res.elements_written,
-                    res.text_elements,
-                    res.layout
-                );
-            }
         }
         Commands::Health {
             file,
@@ -2077,6 +3316,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn test_classify_error_codes() {
@@ -2092,12 +3332,30 @@ mod tests {
     fn test_schema_builders_cover_commands() {
         let top = schema::build_top_schema();
         let cmds = top["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 19);
+        assert_eq!(cmds.len(), 10);
+        let top_names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(
+            top_names,
+            vec![
+                "inspect", "query", "measure", "render", "audit", "diff", "annotate", "doctor",
+                "schema", "mcp",
+            ]
+        );
+        let legacy = top["legacy_aliases"].as_array().unwrap();
+        assert_eq!(legacy.len(), 16);
+
         for name in [
             "doctor",
             "inspect",
             "search",
             "query",
+            "match-symbol",
+            "axes",
+            "cross-check",
+            "overlay-check",
+            "pmi",
+            "measure",
+            "render",
             "loops",
             "crop",
             "pdf",
@@ -2254,7 +3512,7 @@ mod tests {
 
         let cr = Cli::try_parse_from(["maiyulao-cad", "crop", "a.dwg", "-o", "a.jpg"]).unwrap();
         match cr.command {
-            Commands::Crop { max_kb, .. } => assert_eq!(max_kb, 100),
+            Commands::Crop(ref a) => assert_eq!(a.max_kb, 100),
             _ => panic!("expected Crop"),
         }
     }
@@ -2295,6 +3553,7 @@ mod tests {
             texts: Vec::new(),
             text_rows: Vec::new(),
             vertical_labels: Vec::new(),
+            callout_clusters: Vec::new(),
             dims: (0..5)
                 .map(|i| DimItem {
                     x: i as f64,
@@ -2415,5 +3674,332 @@ mod tests {
                 command: Commands::Annotate { layout, no_rotate: true, .. }
             }) if layout == "Layout1"
         ));
+    }
+
+    #[test]
+    fn test_v9_seven_orthogonal_primitives_and_hidden_aliases() {
+        let cmd = Cli::command();
+        let mut visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|sc| !sc.is_hide_set())
+            .map(|sc| sc.get_name())
+            .collect();
+        visible.sort_unstable();
+        assert_eq!(
+            visible,
+            vec![
+                "annotate", "audit", "diff", "doctor", "inspect", "mcp", "measure", "query",
+                "render", "schema",
+            ]
+        );
+
+        let mut hidden: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|sc| sc.is_hide_set())
+            .map(|sc| sc.get_name())
+            .collect();
+        hidden.sort_unstable();
+        assert_eq!(
+            hidden,
+            vec![
+                "axes",
+                "batch",
+                "catalog-search",
+                "crop",
+                "cross-check",
+                "frames",
+                "health",
+                "loops",
+                "match-symbol",
+                "overlay-check",
+                "pdf",
+                "pmi",
+                "search",
+                "stats",
+                "svg",
+                "tile",
+            ]
+        );
+
+        // M3 CLI flags parse cleanly on core verbs
+        let q_sym = Cli::try_parse_from([
+            "maiyulao-cad",
+            "query",
+            "a.dwg",
+            "--like-bbox",
+            "-10,-20,30,40",
+            "--min-score",
+            "0.88",
+            "--allow-scale",
+            "--allow-mirror",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            q_sym.command,
+            Commands::Query {
+                like_bbox: Some(_),
+                allow_scale: true,
+                allow_mirror: true,
+                ..
+            }
+        ));
+
+        let d_align = Cli::try_parse_from([
+            "maiyulao-cad",
+            "diff",
+            "old.dwg",
+            "new.dwg",
+            "--auto-align",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            d_align.command,
+            Commands::Diff {
+                auto_align: true,
+                ..
+            }
+        ));
+
+        let r_gcp = Cli::try_parse_from([
+            "maiyulao-cad",
+            "render",
+            "site.dwg",
+            "-o",
+            "./tiles",
+            "--tiles",
+            "--format",
+            "geojson",
+            "--gcp",
+            "0,0,114.05,22.54",
+            "--gcp",
+            "100,0,114.06,22.54",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            r_gcp.command,
+            Commands::Render(ref a) if a.tiles && a.gcp.len() == 2
+        ));
+
+        let f_cad = Cli::try_parse_from([
+            "maiyulao-cad",
+            "frames",
+            "multi.dwg",
+            "--export-cad-dir",
+            "./sheets",
+            "--cad-format",
+            "dwg",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            f_cad.command,
+            Commands::Frames {
+                export_cad_dir: Some(_),
+                ref cad_format,
+                ..
+            } if cad_format == "dwg"
+        ));
+
+        // New measure primitive
+        let ms_loops = Cli::try_parse_from([
+            "maiyulao-cad",
+            "measure",
+            "a.dwg",
+            "--loops",
+            "--min-area",
+            "15.5",
+            "--no-vertices",
+            "--norm",
+            "0.1,0.1,0.9,0.9",
+            "--layer",
+            "A-AREA",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ms_loops.command,
+            Commands::Measure {
+                loops: true,
+                no_vertices: true,
+                ..
+            }
+        ));
+
+        let ms_bom = Cli::try_parse_from([
+            "maiyulao-cad",
+            "measure",
+            "a.dwg",
+            "--csv-dir",
+            "./bom",
+            "--instances",
+            "--block",
+            "VALVE",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ms_bom.command,
+            Commands::Measure {
+                instances: true,
+                csv_dir: Some(_),
+                block: Some(_),
+                ..
+            }
+        ));
+
+        // New render primitive
+        let rn_tiles = Cli::try_parse_from([
+            "maiyulao-cad",
+            "render",
+            "map.dwg",
+            "-o",
+            "./tiles",
+            "--tiles",
+            "--min-zoom",
+            "1",
+            "--max-zoom",
+            "3",
+            "--format",
+            "jpg",
+            "--epsg",
+            "3857",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rn_tiles.command,
+            Commands::Render(ref a) if a.tiles && a.min_zoom == 1 && a.max_zoom == 3 && a.epsg == Some(3857)
+        ));
+
+        let rn_pdf = Cli::try_parse_from([
+            "maiyulao-cad",
+            "render",
+            "a.dwg",
+            "-o",
+            "out.pdf",
+            "--split-frames",
+            "--norm",
+            "0.2,0.2,0.8,0.8",
+            "--layer",
+            "A-WALL",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rn_pdf.command,
+            Commands::Render(ref a) if a.split_frames
+        ));
+
+        // Polymorphic inspect & query
+        let ins_dir = Cli::try_parse_from([
+            "maiyulao-cad",
+            "inspect",
+            "./drawings",
+            "-o",
+            "./cat",
+            "--no-recursive",
+            "--max-files",
+            "10",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ins_dir.command,
+            Commands::Inspect {
+                no_recursive: true,
+                max_files: Some(10),
+                out: Some(_),
+                ..
+            }
+        ));
+
+        let q_text = Cli::try_parse_from([
+            "maiyulao-cad",
+            "query",
+            "a.dwg",
+            "--text",
+            "M10|DN100",
+            "--regex",
+            "--instances",
+            "--norm",
+            "0.0,0.0,1.0,1.0",
+        ])
+        .unwrap();
+        assert!(matches!(
+            q_text.command,
+            Commands::Query {
+                text: Some(_),
+                regex: true,
+                instances: true,
+                norm: Some(_),
+                ..
+            }
+        ));
+
+        // Audit with domain & 5-piece filters, diff with -o/--theme, mcp with --profile
+        let au = Cli::try_parse_from([
+            "maiyulao-cad",
+            "audit",
+            "a.dwg",
+            "--domain",
+            "aec",
+            "--bbox",
+            "-10,-10,100,100",
+            "--layer",
+            "A-DIM",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            au.command,
+            Commands::Audit { domain, .. } if domain == "aec"
+        ));
+
+        let df = Cli::try_parse_from([
+            "maiyulao-cad",
+            "diff",
+            "v1.dwg",
+            "v2.dwg",
+            "-o",
+            "redline.pdf",
+            "--theme",
+            "dark",
+        ])
+        .unwrap();
+        assert!(matches!(
+            df.command,
+            Commands::Diff { out: Some(_), theme, .. } if theme == "dark"
+        ));
+
+        let mcp_default = Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap();
+        assert!(matches!(
+            mcp_default.command,
+            Commands::Mcp { profile } if profile == "core"
+        ));
+        let mcp_full = Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap();
+        assert!(matches!(
+            mcp_full.command,
+            Commands::Mcp { profile } if profile == "full"
+        ));
+
+        // All 11 hidden legacy aliases continue parsing
+        for args in [
+            vec!["maiyulao-cad", "crop", "a.dwg", "-o", "a.jpg"],
+            vec!["maiyulao-cad", "pdf", "a.dwg", "-o", "a.pdf"],
+            vec!["maiyulao-cad", "svg", "a.dwg", "-o", "a.svg"],
+            vec!["maiyulao-cad", "tile", "a.dwg", "-o", "./tiles"],
+            vec!["maiyulao-cad", "search", "a.dwg", "DOOR"],
+            vec!["maiyulao-cad", "loops", "a.dwg"],
+            vec!["maiyulao-cad", "stats", "a.dwg"],
+            vec!["maiyulao-cad", "frames", "a.dwg"],
+            vec!["maiyulao-cad", "health", "a.dwg"],
+            vec!["maiyulao-cad", "batch", "./in", "-o", "./out"],
+            vec!["maiyulao-cad", "catalog-search", "./cat", "TITLE"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "failed to parse legacy alias: {args:?}");
+        }
     }
 }

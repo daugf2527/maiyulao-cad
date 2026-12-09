@@ -1,0 +1,747 @@
+//! Block-less `Dimension` synthesis, 3D ACIS / `MLine` wireframe `explode()` bridge,
+//! and 3D-to-2D orthographic camera projection (`OrthoCamera3D`) for non-top-view viewports.
+
+use acadrust::entities::{
+    EntityCommon, Polyline3D, Spline, SurfaceKind, Viewport, Wire,
+};
+use acadrust::types::{Handle, Matrix3, Vector3};
+use acadrust::{CadDocument, EntityType};
+use std::f64::consts::{PI, TAU};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+/// Maximum primitives returned by `explode_blockless_dimension`.
+pub const MAX_DIM_EXPLODE_ENTITIES: usize = 512;
+
+/// Maximum wireframe/boundary primitives returned by `explode_acis_or_mline` for DoS safety.
+pub const MAX_EXPLODE_PRIMITIVES: usize = 10_000;
+
+/// 3D-to-2D orthographic projection camera for non-top-view 3D viewports.
+#[derive(Debug, Clone, Copy)]
+pub struct OrthoCamera3D {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub view_dir: [f64; 3],
+    pub is_top_down: bool,
+}
+
+impl OrthoCamera3D {
+    /// Canonical XY top-down camera (`+Z` view direction).
+    pub fn top_down() -> Self {
+        Self {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            view_dir: [0.0, 0.0, 1.0],
+            is_top_down: true,
+        }
+    }
+
+    /// Build an orthographic camera from a PaperSpace `Viewport`'s `view_direction`
+    /// using AutoCAD's `Matrix3::arbitrary_axis` DCS basis.
+    ///
+    /// Note: `vp.twist_angle` is applied in the 2D paper-space transform matrix, so it is
+    /// intentionally not baked into `right`/`up` here to avoid double rotation.
+    pub fn from_viewport(vp: &Viewport) -> Self {
+        let dir = vp.view_direction;
+        if !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() {
+            return Self::top_down();
+        }
+        let len_sq = dir.length_squared();
+        if !len_sq.is_finite() || len_sq <= 1e-18 {
+            return Self::top_down();
+        }
+        let d = dir / len_sq.sqrt();
+        if d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z > 0.999_999 {
+            return Self::top_down();
+        }
+
+        let basis = Matrix3::arbitrary_axis(d);
+        Self {
+            right: [basis.m[0][0], basis.m[1][0], basis.m[2][0]],
+            up: [basis.m[0][1], basis.m[1][1], basis.m[2][1]],
+            view_dir: [d.x, d.y, d.z],
+            is_top_down: false,
+        }
+    }
+
+    /// Orthographically project a 3D world point `(x, y, z)` onto the 2D view plane.
+    #[inline]
+    pub fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+        if self.is_top_down {
+            return (x, y);
+        }
+        (
+            x * self.right[0] + y * self.right[1] + z * self.right[2],
+            x * self.up[0] + y * self.up[1] + z * self.up[2],
+        )
+    }
+}
+
+/// Returns true if `dim_ent` is a `Dimension` whose anonymous `*D` block name is empty
+/// or absent from `doc.block_records`.
+///
+/// Explicitly empty block records (authored by AutoCAD for hidden parametric constraint
+/// dimensions) are treated as present so hidden constraint formulas are not forced visible.
+pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
+    let EntityType::Dimension(dim) = dim_ent else {
+        return false;
+    };
+    // AutoCAD internal parametric/dynamic constraint dimensions live on hidden
+    // `*LayerNameForDynamicConstraint` / `*ADSK_CONSTRAINTS` layers without a `*D` block
+    // and must NOT be force-exploded onto the printed drawing.
+    let layer_low = dim.base().common.layer.trim().to_ascii_lowercase();
+    if layer_low.starts_with("*layernamefordynamicconstraint")
+        || layer_low.starts_with("*adsk_constraints")
+    {
+        return false;
+    }
+    let bname = dim.base().block_name.trim();
+    if bname.is_empty() {
+        return true;
+    }
+    doc.block_records.get(bname).is_none()
+}
+
+/// Synthesize primitive geometry (`Line`, `Solid`, `Arc`, `Text`, `MText`, etc.) for a block-less
+/// `Dimension` via `acadrust::EntityType::explode()`, capped at `MAX_DIM_EXPLODE_ENTITIES` (512).
+pub fn explode_blockless_dimension(
+    doc: &CadDocument,
+    dim_ent: &EntityType,
+) -> Vec<EntityType> {
+    if !is_blockless_dimension(doc, dim_ent) {
+        return Vec::new();
+    }
+    match catch_unwind(AssertUnwindSafe(|| dim_ent.explode())) {
+        Ok(mut parts) => {
+            parts.truncate(MAX_DIM_EXPLODE_ENTITIES);
+            parts
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn wire_point_transformed(wire: &Wire, p: Vector3) -> Vector3 {
+    if !wire.has_transform {
+        return p;
+    }
+    let sx = p.x * wire.scale.x;
+    let sy = p.y * wire.scale.y;
+    let sz = p.z * wire.scale.z;
+    wire.translation + wire.x_axis * sx + wire.y_axis * sy + wire.z_axis * sz
+}
+
+fn wire_to_polyline3d(wire: &Wire, common: &EntityCommon) -> Option<EntityType> {
+    let pts: Vec<Vector3> = wire
+        .points
+        .iter()
+        .map(|&p| wire_point_transformed(wire, p))
+        .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .collect();
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut pl = Polyline3D::from_points(pts);
+    pl.common = common.clone();
+    pl.common.handle = Handle::NULL;
+    Some(EntityType::Polyline3D(pl))
+}
+
+fn push_wires_capped(wires: &[Wire], common: &EntityCommon, out: &mut Vec<EntityType>) {
+    for wire in wires {
+        if out.len() >= MAX_EXPLODE_PRIMITIVES {
+            break;
+        }
+        if let Some(pl) = wire_to_polyline3d(wire, common) {
+            out.push(pl);
+        }
+    }
+}
+
+fn push_capped(items: Vec<EntityType>, out: &mut Vec<EntityType>) {
+    let rem = MAX_EXPLODE_PRIMITIVES.saturating_sub(out.len());
+    if rem > 0 {
+        out.extend(items.into_iter().take(rem));
+    }
+}
+
+/// Extract 2D/3D wireframe/boundary primitives from ACIS 3D entities (`Solid3D`, `Region`,
+/// `Surface`, `Body`) or `MLine` via `acadrust::EntityType::explode()`, wrapped in
+/// `std::panic::catch_unwind` and capped at `MAX_EXPLODE_PRIMITIVES = 10_000` for DoS safety.
+pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
+    if !matches!(
+        ent,
+        EntityType::Solid3D(_)
+            | EntityType::Region(_)
+            | EntityType::Surface(_)
+            | EntityType::Body(_)
+            | EntityType::MLine(_)
+    ) {
+        return Vec::new();
+    }
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut out: Vec<EntityType> = Vec::new();
+        let top = ent.explode();
+
+        for sub in top {
+            if out.len() >= MAX_EXPLODE_PRIMITIVES {
+                break;
+            }
+            match sub {
+                EntityType::Region(ref reg) => {
+                    let sub_parts = sub.explode();
+                    if !sub_parts.is_empty() {
+                        push_capped(sub_parts, &mut out);
+                    } else if !reg.wires.is_empty() {
+                        push_wires_capped(&reg.wires, &reg.common, &mut out);
+                    }
+                }
+                EntityType::Surface(ref surf) => {
+                    if !surf.wires.is_empty() {
+                        push_wires_capped(&surf.wires, &surf.common, &mut out);
+                    } else if matches!(surf.kind, SurfaceKind::Plane) {
+                        let sub_parts = sub.explode();
+                        push_capped(sub_parts, &mut out);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+
+        // Fallback to cached DWG/DXF display wires or silhouette wires when ACIS SAT/SAB
+        // data is absent or yields no primitives.
+        if out.is_empty() {
+            match ent {
+                EntityType::Solid3D(s) => {
+                    push_wires_capped(&s.wires, &s.common, &mut out);
+                    if out.is_empty() {
+                        for sil in &s.silhouettes {
+                            push_wires_capped(&sil.wires, &s.common, &mut out);
+                        }
+                    }
+                }
+                EntityType::Body(b) => {
+                    push_wires_capped(&b.wires, &b.common, &mut out);
+                    if out.is_empty() {
+                        for sil in &b.silhouettes {
+                            push_wires_capped(&sil.wires, &b.common, &mut out);
+                        }
+                    }
+                }
+                EntityType::Surface(s) => {
+                    push_wires_capped(&s.wires, &s.common, &mut out);
+                    if out.is_empty() {
+                        for sil in &s.silhouettes {
+                            push_wires_capped(&sil.wires, &s.common, &mut out);
+                        }
+                    }
+                }
+                EntityType::Region(r) => {
+                    push_wires_capped(&r.wires, &r.common, &mut out);
+                }
+                _ => {}
+            }
+        }
+
+        out.truncate(MAX_EXPLODE_PRIMITIVES);
+        out
+    }));
+
+    res.unwrap_or_default()
+}
+
+#[inline]
+fn project_vec3(cam: &OrthoCamera3D, v: Vector3) -> Option<[f64; 2]> {
+    if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+        return None;
+    }
+    let (px, py) = cam.project(v.x, v.y, v.z);
+    (px.is_finite() && py.is_finite()).then_some([px, py])
+}
+
+fn sample_spline_3d(sp: &Spline) -> Vec<Vector3> {
+    let n_ctrl = sp.control_points.len();
+    let deg = sp.degree.max(1) as usize;
+    if n_ctrl >= 2 && deg < n_ctrl && sp.knots.len() >= n_ctrl + deg + 1 {
+        let k0 = sp.knots[deg];
+        let k1 = sp.knots[n_ctrl];
+        if k0.is_finite() && k1.is_finite() && (k1 - k0).abs() > 1e-9 {
+            let steps = (n_ctrl * 6).clamp(16, 128);
+            let mut out = Vec::with_capacity(steps + 1);
+            let has_w = sp.weights.len() == n_ctrl;
+            let mut d = vec![[0.0f64; 4]; deg + 1];
+            for step in 0..=steps {
+                let mut u = k0 + (k1 - k0) * (step as f64) / (steps as f64);
+                if step == steps {
+                    u = k1 - 1e-11 * (k1 - k0).abs().max(1.0);
+                }
+                let mut span = deg;
+                for i in deg..n_ctrl {
+                    if u >= sp.knots[i] && u < sp.knots[i + 1] {
+                        span = i;
+                        break;
+                    }
+                    if step == steps && u <= sp.knots[i + 1] {
+                        span = i;
+                    }
+                }
+                for j in 0..=deg {
+                    let idx = span - deg + j;
+                    let cp = sp.control_points[idx];
+                    let w = if has_w && sp.weights[idx] > 0.0 {
+                        sp.weights[idx]
+                    } else {
+                        1.0
+                    };
+                    d[j] = [cp.x * w, cp.y * w, cp.z * w, w];
+                }
+                for r in 1..=deg {
+                    for j in (r..=deg).rev() {
+                        let i_k = span - deg + j;
+                        let denom = sp.knots[i_k + 1 + deg - r] - sp.knots[i_k];
+                        let alpha = if denom.abs() > 1e-12 {
+                            (u - sp.knots[i_k]) / denom
+                        } else {
+                            0.0
+                        };
+                        d[j][0] = (1.0 - alpha) * d[j - 1][0] + alpha * d[j][0];
+                        d[j][1] = (1.0 - alpha) * d[j - 1][1] + alpha * d[j][1];
+                        d[j][2] = (1.0 - alpha) * d[j - 1][2] + alpha * d[j][2];
+                        d[j][3] = (1.0 - alpha) * d[j - 1][3] + alpha * d[j][3];
+                    }
+                }
+                let w_sum = d[deg][3];
+                if w_sum.abs() > 1e-12 {
+                    let pt = Vector3::new(
+                        d[deg][0] / w_sum,
+                        d[deg][1] / w_sum,
+                        d[deg][2] / w_sum,
+                    );
+                    if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                        out.push(pt);
+                    }
+                }
+            }
+            if out.len() >= 2 {
+                return out;
+            }
+        }
+    }
+
+    let src = if !sp.fit_points.is_empty() {
+        &sp.fit_points
+    } else {
+        &sp.control_points
+    };
+    src.iter()
+        .copied()
+        .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .collect()
+}
+
+fn project_ocs_bulge_poly(
+    verts: &[([f64; 2], f64)],
+    closed: bool,
+    elevation: f64,
+    normal: Vector3,
+    cam: &OrthoCamera3D,
+) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let n = verts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let to_wcs = if normal.length_squared() > 1e-20 {
+        Matrix3::arbitrary_axis(normal)
+    } else {
+        Matrix3::identity()
+    };
+
+    let mut ocs_pts = Vec::with_capacity(n + 8);
+    ocs_pts.push(verts[0].0);
+    let segs = if closed { n } else { n - 1 };
+    for i in 0..segs {
+        let (p0, bulge) = verts[i];
+        let (p1, _) = verts[(i + 1) % n];
+        if bulge.abs() < 1e-6 || !bulge.is_finite() {
+            ocs_pts.push(p1);
+            continue;
+        }
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let chord = dx.hypot(dy);
+        if chord < 1e-9 {
+            ocs_pts.push(p1);
+            continue;
+        }
+        let theta = 4.0 * bulge.atan();
+        let half = 0.5 * theta;
+        let sin_h = half.sin();
+        if sin_h.abs() < 1e-9 {
+            ocs_pts.push(p1);
+            continue;
+        }
+        let r = (chord / (2.0 * sin_h)).abs();
+        let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
+        let mx = 0.5 * (p0[0] + p1[0]);
+        let my = 0.5 * (p0[1] + p1[1]);
+        let nx = -dy / chord;
+        let ny = dx / chord;
+        let cx = mx + nx * d_perp;
+        let cy = my + ny * d_perp;
+        let a0 = (p0[1] - cy).atan2(p0[0] - cx);
+        let steps = ((theta.abs() / (PI / 18.0)).ceil() as usize).clamp(4, 36);
+        for s in 1..=steps {
+            let a = a0 + theta * (s as f64) / (steps as f64);
+            ocs_pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+    }
+
+    if closed && ocs_pts.len() > 2 {
+        if let (Some(first), Some(last)) = (ocs_pts.first().copied(), ocs_pts.last().copied()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+                ocs_pts.pop();
+            }
+        }
+    }
+
+    let pts2d: Vec<[f64; 2]> = ocs_pts
+        .into_iter()
+        .filter_map(|[x, y]| {
+            let w = to_wcs * Vector3::new(x, y, elevation);
+            project_vec3(cam, w)
+        })
+        .collect();
+    if pts2d.len() >= 2 {
+        vec![(pts2d, closed)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Project a 3D wireframe entity (`Line`, `Arc`, `Circle`, `Ellipse`, `Spline`, `Polyline`, `Polyline3D`)
+/// through `cam` into 2D polylines (`Vec<(Vec<[f64; 2]>, bool)>` where `bool = closed`).
+pub fn project_exploded_entity_2d(
+    ent: &EntityType,
+    cam: &OrthoCamera3D,
+) -> Vec<(Vec<[f64; 2]>, bool)> {
+    match ent {
+        EntityType::Line(ln) => {
+            match (project_vec3(cam, ln.start), project_vec3(cam, ln.end)) {
+                (Some(p0), Some(p1)) => vec![(vec![p0, p1], false)],
+                _ => Vec::new(),
+            }
+        }
+        EntityType::Arc(ar) => {
+            if !ar.radius.is_finite() || ar.radius <= 1e-12 {
+                return Vec::new();
+            }
+            let sweep = ar.sweep_angle();
+            if !sweep.is_finite() || sweep <= 1e-9 {
+                return Vec::new();
+            }
+            let steps = ((sweep / (PI / 24.0)).ceil() as usize).clamp(8, 72);
+            let pts: Vec<[f64; 2]> = (0..=steps)
+                .filter_map(|i| {
+                    let ang = ar.start_angle + sweep * (i as f64) / (steps as f64);
+                    project_vec3(cam, ar.point_at_angle_wcs(ang))
+                })
+                .collect();
+            if pts.len() >= 2 {
+                vec![(pts, false)]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::Circle(ci) => {
+            if !ci.radius.is_finite() || ci.radius <= 1e-12 {
+                return Vec::new();
+            }
+            let steps = 48usize;
+            let pts: Vec<[f64; 2]> = (0..steps)
+                .filter_map(|i| {
+                    let ang = TAU * (i as f64) / (steps as f64);
+                    project_vec3(cam, ci.point_at_angle_wcs(ang))
+                })
+                .collect();
+            if pts.len() >= 3 {
+                vec![(pts, true)]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::Ellipse(el) => {
+            let a = el.major_axis_length();
+            let b = el.minor_axis_length();
+            if !a.is_finite() || !b.is_finite() || a <= 1e-12 {
+                return Vec::new();
+            }
+            let major_dir = el.major_axis.normalize();
+            let normal = if el.normal.length_squared() > 1e-20 {
+                el.normal.normalize()
+            } else {
+                Vector3::UNIT_Z
+            };
+            let minor_dir = normal.cross(&major_dir).normalize();
+            let is_full = el.is_full();
+            let mut sweep = if is_full {
+                TAU
+            } else {
+                el.end_parameter - el.start_parameter
+            };
+            if !is_full && sweep <= 1e-9 {
+                sweep += TAU;
+            }
+            if !sweep.is_finite() {
+                return Vec::new();
+            }
+            let steps = if is_full {
+                48usize
+            } else {
+                ((sweep.abs() / (PI / 24.0)).ceil() as usize).clamp(12, 64)
+            };
+            let limit = if is_full { steps } else { steps + 1 };
+            let pts: Vec<[f64; 2]> = (0..limit)
+                .filter_map(|i| {
+                    let t = el.start_parameter + sweep * (i as f64) / (steps as f64);
+                    let pt3 = el.center + major_dir * (a * t.cos()) + minor_dir * (b * t.sin());
+                    project_vec3(cam, pt3)
+                })
+                .collect();
+            if pts.len() >= 2 {
+                vec![(pts, is_full)]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::Spline(sp) => {
+            let pts3 = sample_spline_3d(sp);
+            let pts: Vec<[f64; 2]> = pts3
+                .into_iter()
+                .filter_map(|p| project_vec3(cam, p))
+                .collect();
+            if pts.len() >= 2 {
+                vec![(pts, sp.flags.closed)]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::Polyline(pl) => {
+            let pts: Vec<[f64; 2]> = pl
+                .vertices
+                .iter()
+                .filter_map(|v| project_vec3(cam, v.location))
+                .collect();
+            if pts.len() >= 2 {
+                vec![(pts, pl.flags.is_closed())]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::Polyline3D(pl) => {
+            let pts: Vec<[f64; 2]> = pl
+                .vertices
+                .iter()
+                .filter_map(|v| project_vec3(cam, v.position))
+                .collect();
+            if pts.len() >= 2 {
+                vec![(pts, pl.flags.closed)]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::LwPolyline(lp) => {
+            let raw: Vec<([f64; 2], f64)> = lp
+                .vertices
+                .iter()
+                .map(|v| ([v.location.x, v.location.y], v.bulge))
+                .collect();
+            project_ocs_bulge_poly(&raw, lp.is_closed, lp.elevation, lp.normal, cam)
+        }
+        EntityType::Polyline2D(pl) => {
+            let raw: Vec<([f64; 2], f64)> = pl
+                .vertices
+                .iter()
+                .map(|v| ([v.location.x, v.location.y], v.bulge))
+                .collect();
+            project_ocs_bulge_poly(&raw, pl.flags.is_closed(), pl.elevation, pl.normal, cam)
+        }
+        EntityType::Face3D(face) => {
+            let corners = [
+                face.first_corner,
+                face.second_corner,
+                face.third_corner,
+                face.fourth_corner,
+            ];
+            let invisible = [
+                face.invisible_edges.is_first_invisible(),
+                face.invisible_edges.is_second_invisible(),
+                face.invisible_edges.is_third_invisible(),
+                face.invisible_edges.is_fourth_invisible(),
+            ];
+            let mut out = Vec::new();
+            for i in 0..4 {
+                if !invisible[i] && (corners[i] - corners[(i + 1) % 4]).length() >= 1e-10 {
+                    if let (Some(p0), Some(p1)) = (
+                        project_vec3(cam, corners[i]),
+                        project_vec3(cam, corners[(i + 1) % 4]),
+                    ) {
+                        out.push((vec![p0, p1], false));
+                    }
+                }
+            }
+            out
+        }
+        EntityType::Solid(so) => {
+            let to_wcs = if so.normal.length_squared() > 1e-20 {
+                Matrix3::arbitrary_axis(so.normal)
+            } else {
+                Matrix3::identity()
+            };
+            let corners = so.boundary_corners();
+            let pts: Vec<[f64; 2]> = corners
+                .into_iter()
+                .filter_map(|c| project_vec3(cam, to_wcs * c))
+                .collect();
+            if pts.len() >= 3 {
+                vec![(pts, true)]
+            } else {
+                Vec::new()
+            }
+        }
+        EntityType::Region(reg) => {
+            let mut out = Vec::new();
+            for wire in &reg.wires {
+                let pts: Vec<[f64; 2]> = wire
+                    .points
+                    .iter()
+                    .filter_map(|&p| project_vec3(cam, wire_point_transformed(wire, p)))
+                    .collect();
+                if pts.len() >= 2 {
+                    out.push((pts, true));
+                }
+            }
+            out
+        }
+        EntityType::Surface(surf) => {
+            let mut out = Vec::new();
+            for wire in &surf.wires {
+                let pts: Vec<[f64; 2]> = wire
+                    .points
+                    .iter()
+                    .filter_map(|&p| project_vec3(cam, wire_point_transformed(wire, p)))
+                    .collect();
+                if pts.len() >= 2 {
+                    out.push((pts, false));
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{
+        acis::primitives::build_box, Dimension, DimensionLinear, Line, MLine, Solid3D,
+    };
+    use acadrust::tables::BlockRecord;
+
+    #[test]
+    fn test_explode_blockless_linear_dimension_produces_lines_and_text() {
+        let mut doc = CadDocument::new();
+        let mut dim = DimensionLinear::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(25.0, 0.0, 0.0),
+        );
+        dim.definition_point = Vector3::new(25.0, 10.0, 0.0);
+        dim.base.block_name = "*D_MISSING".to_string();
+        let dim_ent = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+
+        assert!(is_blockless_dimension(&doc, &dim_ent));
+        let parts = explode_blockless_dimension(&doc, &dim_ent);
+        assert!(!parts.is_empty());
+        assert!(parts.iter().any(|p| matches!(p, EntityType::Line(_))));
+        assert!(
+            parts
+                .iter()
+                .any(|p| matches!(p, EntityType::MText(_) | EntityType::Text(_)))
+        );
+
+        // When block record exists and is non-empty, it is NOT blockless.
+        let line_h = doc
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            )))
+            .unwrap();
+        let mut br = BlockRecord::new("*D_PRESENT");
+        br.entity_handles.push(line_h);
+        doc.block_records.add(br).unwrap();
+        let mut dim_with_blk = DimensionLinear::new(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
+        dim_with_blk.base.block_name = "*D_PRESENT".to_string();
+        let dim_with_blk_ent = EntityType::Dimension(Box::new(Dimension::Linear(dim_with_blk)));
+        assert!(!is_blockless_dimension(&doc, &dim_with_blk_ent));
+        assert!(explode_blockless_dimension(&doc, &dim_with_blk_ent).is_empty());
+    }
+
+    #[test]
+    fn test_ortho_camera_3d_isometric_1_1_1_projection() {
+        let mut vp = Viewport::new();
+        vp.view_direction = Vector3::new(1.0, 1.0, 1.0);
+        let cam = OrthoCamera3D::from_viewport(&vp);
+        assert!(!cam.is_top_down);
+
+        // Unit basis vectors must be orthonormal
+        let dot_ru = cam.right[0] * cam.up[0] + cam.right[1] * cam.up[1] + cam.right[2] * cam.up[2];
+        let dot_rv =
+            cam.right[0] * cam.view_dir[0] + cam.right[1] * cam.view_dir[1] + cam.right[2] * cam.view_dir[2];
+        let dot_uv =
+            cam.up[0] * cam.view_dir[0] + cam.up[1] * cam.view_dir[1] + cam.up[2] * cam.view_dir[2];
+        assert!(dot_ru.abs() < 1e-12);
+        assert!(dot_rv.abs() < 1e-12);
+        assert!(dot_uv.abs() < 1e-12);
+
+        // Isometric view looks along (1,1,1), so (1,1,1) projects to (0,0) and +Z points straight up.
+        let (px, py) = cam.project(1.0, 1.0, 1.0);
+        assert!(px.abs() < 1e-12 && py.abs() < 1e-12);
+        let (zx, zy) = cam.project(0.0, 0.0, 1.0);
+        assert!(zx.abs() < 1e-12);
+        assert!((zy - (2.0f64 / 6.0f64.sqrt())).abs() < 1e-12);
+
+        // Top-down camera fast path
+        let top = OrthoCamera3D::top_down();
+        assert!(top.is_top_down);
+        assert_eq!(top.project(3.0, 4.0, 99.0), (3.0, 4.0));
+    }
+
+    #[test]
+    fn test_explode_acis_or_mline_safe_and_wireframe_projection() {
+        // Non-ACIS / non-MLine returns empty safely
+        let line = EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0));
+        assert!(explode_acis_or_mline(&line).is_empty());
+
+        // Malformed Solid3D with garbage SAT does not panic
+        let bad_solid = EntityType::Solid3D(Solid3D::from_sat("NOT_VALID_ACIS_GARBAGE\n\0\x01"));
+        let _ = explode_acis_or_mline(&bad_solid);
+
+        // Valid ACIS box Solid3D explodes to wireframe lines & projects in isometric 3D
+        let sat = build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0);
+        let solid = EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string()));
+        let exploded = explode_acis_or_mline(&solid);
+        assert!(!exploded.is_empty());
+        assert!(exploded.len() <= MAX_EXPLODE_PRIMITIVES);
+
+        let mut vp = Viewport::new();
+        vp.view_direction = Vector3::new(1.0, 1.0, 1.0);
+        let cam = OrthoCamera3D::from_viewport(&vp);
+        let mut total_polys = 0usize;
+        for sub in &exploded {
+            total_polys += project_exploded_entity_2d(sub, &cam).len();
+        }
+        assert!(total_polys > 0);
+
+        // MLine also safely explodes
+        let mline = EntityType::MLine(MLine::new());
+        assert!(explode_acis_or_mline(&mline).is_empty());
+    }
+}

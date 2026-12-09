@@ -1,49 +1,47 @@
-//! Pure-Rust Vector PDF exporter powered by `krilla 0.8`.
+//! Pure-Rust Vector PDF exporter powered by `krilla 0.8` + unified `RichSceneIR`.
 //!
-//! Exports CAD drawings directly from `acadrust::CadDocument` to crisp vector PDFs
-//! with zero Python / PyMuPDF / ODA / Cairo dependencies:
-//! - True vector strokes, arcs, splines, dashed/center/phantom linetypes, EvenOdd hatch fills
+//! Exports CAD drawings directly from the single lossless `RichSceneIR` frontend to crisp
+//! vector PDFs with zero Python / PyMuPDF / ODA / Cairo dependencies:
+//! - Exact `SORTENTSTABLE` draw order, XREF, nested XCLIP & non-rectangular PaperSpace `VPCLIP`
+//! - True vector strokes, arcs, splines, dashed/center/phantom & complex text/shape linetypes
+//! - EvenOdd/Winding solid hatches & clipped vector hatch patterns + embedded `RasterImage`s
 //! - Automatic CJK OpenType/TTC font subsetting + `ToUnicode` CMap (searchable Chinese text)
-//! - Native PaperSpace `VIEWPORT` clipping via PDF clip paths
-//! - Multi-page `--layout all` and multi-frame batch PDF export
+//! - Multi-page `--layout all` & multi-frame batch PDF export with PDF Outline bookmarks
 //! - Optional `.ctb` plot-style color & lineweight overrides + CAD coordinate ruler
 
 use crate::ctb::{parse_ctb_file, CtbMap};
-use crate::hatch_table::{
-    build_var_width_quads, extract_mtext_inline_aci, fit_table_cell_lines,
-    generate_hatch_pattern_segments, MergedTableLayout,
-};
 use crate::render::{
-    build_linetype_tables, build_text_style_font_map, effective_text_rot, elems_to_dash_vec,
-    is_renderable_ps_viewport, load_cached_doc, load_font_bytes, name_fallback_dash_px,
-    transparency_to_alpha_f32, viewport_model_to_paper_mat, Mat2D, PaletteLut, ThemeMode,
+    elems_to_dash_vec, load_cached_doc, load_font_bytes, name_fallback_dash_px,
+    scalloped_revcloud_pts, PaletteLut, ThemeMode,
+};
+use crate::rich_ir::{
+    build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, build_text_style_map, cad_text_has_underline, collect_layouts,
-    compute_block_bboxes, compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs,
-    detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, format_dim_override_text, layout_entities, ocs_xy,
-    parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs_indexed,
-    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting,
-    strip_mtext_formatting_with_font, text_anchor_ocs, LayerState, XClipMap,
+    build_layer_states, collect_layouts, decode_cad_text_rs, entity_is_visible, layout_entities,
+    resolve_active_layout, rot_xy,
 };
-use acadrust::entities::attribute_definition::{HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign};
-use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
-use acadrust::entities::mtext::AttachmentPoint;
-use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
-use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
+use acadrust::CadDocument;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use krilla::color::rgb;
-use krilla::geom::{PathBuilder, Point, Rect, Transform};
+use krilla::destination::XyzDestination;
+use krilla::geom::{PathBuilder, Point, Rect, Size, Transform};
+use krilla::image::Image as KrillaImage;
 use krilla::num::NormalizedF32;
+use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font as KrillaFont, TextDirection};
 use krilla::Document;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -100,8 +98,6 @@ pub struct PdfExportOutcome {
 struct PdfViewport {
     xmin: f64,
     ymin: f64,
-    xmax: f64,
-    ymax: f64,
     scale: f64,
     pad: f64,
     width_pt: f32,
@@ -112,12 +108,7 @@ struct PdfViewport {
 }
 
 impl PdfViewport {
-    fn from_bbox(
-        bbox: (f64, f64, f64, f64),
-        do_rot: bool,
-        cos_a: f64,
-        sin_a: f64,
-    ) -> Self {
+    fn from_bbox(bbox: (f64, f64, f64, f64), ucs_deg: f64) -> Self {
         let mut dx = (bbox.2 - bbox.0).abs();
         let mut dy = (bbox.3 - bbox.1).abs();
         if dx < 1e-6 {
@@ -136,23 +127,22 @@ impl PdfViewport {
         let inner_w = (page_w as f64 - 2.0 * pad).max(100.0);
         let inner_h = (page_h as f64 - 2.0 * pad).max(100.0);
         let scale = (inner_w / dx).min(inner_h / dy);
-        // Center drawing on page
         let used_w = dx * scale;
         let used_h = dy * scale;
         let eff_pad_x = (page_w as f64 - used_w) * 0.5;
         let eff_pad_y = (page_h as f64 - used_h) * 0.5;
+        let do_rot = ucs_deg.abs() > 1.0;
+        let rad = -ucs_deg.to_radians();
         Self {
             xmin: bbox.0 - (eff_pad_x - pad) / scale,
             ymin: bbox.1 - (eff_pad_y - pad) / scale,
-            xmax: bbox.2 + (eff_pad_x - pad) / scale,
-            ymax: bbox.3 + (eff_pad_y - pad) / scale,
             scale,
             pad,
             width_pt: page_w,
             height_pt: page_h,
             do_rot,
-            cos_a,
-            sin_a,
+            cos_a: rad.cos(),
+            sin_a: rad.sin(),
         }
     }
 
@@ -168,200 +158,171 @@ impl PdfViewport {
         (px.clamp(-5000.0, 15000.0) as f32, py.clamp(-5000.0, 15000.0) as f32)
     }
 
-    #[inline]
-    fn box_intersects(&self, b: (f64, f64, f64, f64)) -> bool {
-        let margin = 8.0 / self.scale.max(1e-9);
-        !(b.2 < self.xmin - margin
-            || b.0 > self.xmax + margin
-            || b.3 < self.ymin - margin
-            || b.1 > self.ymax + margin)
+    fn build_clip_path(&self, reg: &ClipRegion) -> Option<krilla::geom::Path> {
+        if reg.inverted || reg.polygon_world.len() < 3 {
+            return None;
+        }
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = self.world_to_pt(reg.polygon_world[0][0], reg.polygon_world[0][1]);
+        pb.move_to(x0, y0);
+        for pt in &reg.polygon_world[1..] {
+            let (px, py) = self.world_to_pt(pt[0], pt[1]);
+            pb.line_to(px, py);
+        }
+        pb.close();
+        pb.finish()
     }
 }
 
-fn strip_mtext_multiline(raw: &str, font_name: &str) -> String {
-    let sentinel = "\x1F";
-    let with_mark = raw.replace("\\P", sentinel).replace("\\p", sentinel);
-    with_mark
-        .split(sentinel)
-        .map(|seg| strip_mtext_formatting_with_font(seg, font_name))
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn append_bulge_arc_pdf(
-    pb: &mut PathBuilder,
-    vp: &PdfViewport,
-    mat: Mat2D,
-    p0: (f64, f64),
-    p1: (f64, f64),
-    bulge: f64,
-) {
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
-    let chord = dx.hypot(dy);
-    if chord < 1e-9 || bulge.abs() < 1e-6 {
-        let (wx, wy) = mat.apply(p1.0, p1.1);
-        let (x, y) = vp.world_to_pt(wx, wy);
-        pb.line_to(x, y);
-        return;
-    }
-    let theta = 4.0 * bulge.atan();
-    let half_theta = theta * 0.5;
-    let sin_half = half_theta.sin();
-    if sin_half.abs() < 1e-9 {
-        let (wx, wy) = mat.apply(p1.0, p1.1);
-        let (x, y) = vp.world_to_pt(wx, wy);
-        pb.line_to(x, y);
-        return;
-    }
-    let r = (chord * 0.5) / sin_half.abs();
-    let d = (chord * 0.5) / half_theta.tan();
-    let mx = 0.5 * (p0.0 + p1.0);
-    let my = 0.5 * (p0.1 + p1.1);
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let cx = mx + nx * d;
-    let cy = my + ny * d;
-    let a0 = (p0.1 - cy).atan2(p0.0 - cx);
-    let steps = ((theta.abs() * 14.0).ceil() as usize).clamp(4, 48);
-    for i in 1..=steps {
-        let a = a0 + theta * (i as f64 / steps as f64);
-        let (wx, wy) = mat.apply(cx + r * a.cos(), cy + r * a.sin());
-        let (x, y) = vp.world_to_pt(wx, wy);
-        pb.line_to(x, y);
-    }
-}
-
-struct PdfCtx<'a, 'b> {
-    doc: &'a CadDocument,
-    layer_states: &'a HashMap<String, LayerState>,
-    text_styles: HashMap<String, (f64, f64)>,
-    text_style_fonts: HashMap<String, (String, String)>,
-    xclip_map: &'a XClipMap,
-    lt_dashes: HashMap<String, Vec<f64>>,
-    lt_by_handle: HashMap<Handle, String>,
-    ltscale_global: f64,
-    lut: PaletteLut,
+struct PdfEmitter<'a, 'b> {
+    ir: &'a RichSceneIR,
+    lut: &'a PaletteLut,
     vp: PdfViewport,
     surface: &'b mut Surface<'a>,
     font: Option<KrillaFont>,
     base_lw: f32,
-    skip_hatch: bool,
-    subpixel_cull: bool,
-    vp_frozen_layers: HashSet<String>,
+    clip_paths: Vec<Option<krilla::geom::Path>>,
     drawn: usize,
     text_drawn: usize,
+    layer_names: &'b mut Vec<String>,
+    layer_map: &'b mut HashMap<String, usize>,
+    current_ocg: Option<usize>,
 }
 
-impl<'a, 'b> PdfCtx<'a, 'b> {
-    #[inline]
-    fn style_font_name<'s>(&'s self, style_name: &str) -> &'s str {
-        self.text_style_fonts
-            .get(&style_name.to_ascii_lowercase())
-            .map(|(ff, _)| ff.as_str())
-            .unwrap_or("")
+impl<'a, 'b> PdfEmitter<'a, 'b> {
+    fn new(
+        ir: &'a RichSceneIR,
+        lut: &'a PaletteLut,
+        vp: PdfViewport,
+        surface: &'b mut Surface<'a>,
+        font: Option<KrillaFont>,
+        base_lw: f32,
+        layer_names: &'b mut Vec<String>,
+        layer_map: &'b mut HashMap<String, usize>,
+    ) -> Self {
+        let clip_paths = ir
+            .clips
+            .iter()
+            .map(|reg| vp.build_clip_path(reg))
+            .collect();
+        Self {
+            ir,
+            lut,
+            vp,
+            surface,
+            font,
+            base_lw,
+            clip_paths,
+            drawn: 0,
+            text_drawn: 0,
+            layer_names,
+            layer_map,
+            current_ocg: None,
+        }
     }
 
-    #[inline]
-    fn effective_layer<'s>(&self, raw_layer: &'s str, parent_layer: &'s str) -> &'s str {
-        if raw_layer == "0" && !parent_layer.is_empty() {
-            parent_layer
+    fn emit_ocg_sentinel(&mut self, x1: f32) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(-912_345.0, -912_345.0);
+        pb.line_to(x1, -912_345.0);
+        if let Some(p) = pb.finish() {
+            self.surface.set_fill(None);
+            self.surface.set_stroke(Some(Stroke {
+                paint: rgb::Color::new(0, 0, 0).into(),
+                width: 0.01,
+                opacity: NormalizedF32::new(0.01).unwrap_or(NormalizedF32::ONE),
+                ..Default::default()
+            }));
+            self.surface.draw_path(&p);
+        }
+    }
+
+    fn switch_ocg_layer(&mut self, layer_name: &str) {
+        const MAX_OCG_LAYERS: usize = 512;
+        let clean = if layer_name.trim().is_empty() {
+            "0"
         } else {
-            raw_layer
-        }
-    }
-
-    #[inline]
-    fn resolve_color(&self, e: &EntityType, eff_layer: &str, parent_rgb: [u8; 3]) -> [u8; 3] {
-        let c = e.common();
-        let (r, g, b) = self.lut.resolve(
-            c.color,
-            eff_layer,
-            self.layer_states,
-            (parent_rgb[0], parent_rgb[1], parent_rgb[2]),
-        );
-        [r, g, b]
-    }
-
-    #[inline]
-    fn resolve_fill_color(&self, color: Color, eff_layer: &str, parent_rgb: [u8; 3]) -> [u8; 3] {
-        let (r, g, b) = self.lut.resolve_fill(
-            color,
-            eff_layer,
-            self.layer_states,
-            (parent_rgb[0], parent_rgb[1], parent_rgb[2]),
-        );
-        [r, g, b]
-    }
-
-    #[inline]
-    fn resolve_lw(&self, e: &EntityType, eff_layer: &str) -> f32 {
-        let c = e.common();
-        let ctb_mul = self.lut.lw_mul(c.color, eff_layer, self.layer_states);
-        if (ctb_mul - 1.0).abs() > 0.02 {
-            return (self.base_lw * ctb_mul).clamp(0.16, 3.0);
-        }
-        // Native DWG entity/layer lineweight hierarchy (thin 0.05..0.15mm lighter than structural >=0.30mm)
-        let mm = match c.line_weight {
-            LineWeight::ByLayer => self
-                .layer_states
-                .get(&eff_layer.to_ascii_lowercase())
-                .and_then(|ls| ls.lineweight_mm),
-            LineWeight::Value(_) => c.line_weight.millimeters(),
-            _ => None,
+            layer_name.trim()
         };
-        if let Some(m) = mm.filter(|&v| v > 0.0) {
-            let nat_mul = (m / 0.25).clamp(0.50, 2.8) as f32;
-            (self.base_lw * nat_mul).clamp(0.16, 2.4)
+        let idx = if let Some(&existing) = self.layer_map.get(clean) {
+            existing
+        } else if self.layer_names.len() < MAX_OCG_LAYERS {
+            let new_idx = self.layer_names.len();
+            self.layer_names.push(clean.to_string());
+            self.layer_map.insert(clean.to_string(), new_idx);
+            new_idx
         } else {
-            self.base_lw
+            self.close_ocg_layer();
+            return;
+        };
+        if self.current_ocg != Some(idx) {
+            self.current_ocg = Some(idx);
+            self.emit_ocg_sentinel(-912_345.0 - (idx as f32) - 1.0);
         }
     }
 
-    fn resolve_linetype_name(&self, e: &EntityType, eff_layer: &str, parent_lt: &str) -> String {
-        let c = e.common();
-        let raw = c.linetype.trim();
-        let mut lower = raw.to_ascii_lowercase();
-        if lower.is_empty() {
-            if let Some(lh) = c.linetype_handle {
-                if let Some(n) = self.lt_by_handle.get(&lh) {
-                    lower = n.clone();
-                }
+    fn close_ocg_layer(&mut self) {
+        if self.current_ocg.take().is_some() {
+            self.emit_ocg_sentinel(-912_344.0);
+        }
+    }
+
+    fn push_clip_chain(&mut self, clip_id: Option<u32>) -> usize {
+        let mut chain = Vec::new();
+        let mut cur = clip_id;
+        let mut guard = 0usize;
+        while let Some(id) = cur {
+            if guard >= 16 {
+                break;
+            }
+            guard += 1;
+            chain.push(id);
+            cur = self.ir.clips.get(id as usize).and_then(|c| c.parent_clip);
+        }
+        chain.reverse();
+        let mut pushed = 0usize;
+        for id in chain {
+            if let Some(Some(ref path)) = self.clip_paths.get(id as usize) {
+                self.surface.push_clip_path(path, &FillRule::NonZero);
+                pushed += 1;
             }
         }
-        if lower.is_empty() || lower == "bylayer" {
-            self.layer_states
-                .get(&eff_layer.to_ascii_lowercase())
-                .map(|ls| ls.linetype.to_ascii_lowercase())
-                .unwrap_or_else(|| "continuous".to_string())
-        } else if lower == "byblock" {
-            parent_lt.to_string()
-        } else {
-            lower
+        pushed
+    }
+
+    fn pop_clips(&mut self, count: usize) {
+        for _ in 0..count {
+            self.surface.pop();
         }
     }
 
-    fn resolve_dash_pt(&self, e: &EntityType, eff_layer: &str, parent_lt: &str, mat_scale: f64) -> Option<StrokeDash> {
-        let lt_name = self.resolve_linetype_name(e, eff_layer, parent_lt);
-        if lt_name.is_empty() || lt_name == "continuous" || lt_name == "solid" {
+    fn resolve_dash(&self, style: &StyleEntry, force_solid: bool, explicit_dash_px: Option<[f32; 2]>) -> Option<StrokeDash> {
+        if let Some([a, b]) = explicit_dash_px {
+            return Some(StrokeDash {
+                array: vec![(a * 0.68).max(0.5), (b * 0.68).max(0.5)],
+                offset: 0.0,
+            });
+        }
+        if force_solid {
             return None;
         }
-        let e_scale = e.common().linetype_scale;
-        let eff_ltscale = self.ltscale_global
-            * if e_scale.is_finite() && e_scale > 1e-6 {
-                e_scale
-            } else {
-                1.0
-            };
-        let scale_pt = self.vp.scale * mat_scale.max(1e-6) * eff_ltscale;
+        let lt_name = style.linetype_name.as_str();
+        if lt_name.is_empty()
+            || lt_name == "continuous"
+            || lt_name == "solid"
+            || lt_name == "bylayer"
+            || lt_name == "byblock"
+        {
+            return None;
+        }
+        let scale_pt = style.world_lt_scale() * self.vp.scale;
         let arr = self
-            .lt_dashes
-            .get(&lt_name)
+            .ir
+            .linetypes
+            .get(lt_name)
             .and_then(|elems| elems_to_dash_vec(elems, scale_pt))
             .or_else(|| {
-                name_fallback_dash_px(&lt_name)
-                    .map(|v| v.into_iter().map(|x| x * 0.68).collect())
+                name_fallback_dash_px(lt_name).map(|v| v.into_iter().map(|x| x * 0.68).collect())
             })?;
         if arr.len() < 2 || arr.iter().any(|&v| !v.is_finite() || v <= 0.0) {
             return None;
@@ -375,8 +336,9 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
     fn stroke_path(
         &mut self,
         path: &krilla::geom::Path,
-        rgb_col: [u8; 3],
+        rgb_col: (u8, u8, u8),
         width: f32,
+        alpha: f32,
         dash: Option<StrokeDash>,
     ) {
         let cap = if dash.is_some() {
@@ -386,22 +348,22 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         };
         self.surface.set_fill(None);
         self.surface.set_stroke(Some(Stroke {
-            paint: rgb::Color::new(rgb_col[0], rgb_col[1], rgb_col[2]).into(),
+            paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
             width: width.max(0.15),
             miter_limit: 4.0,
             line_cap: cap,
             line_join: LineJoin::Round,
-            opacity: NormalizedF32::ONE,
+            opacity: NormalizedF32::new(alpha.clamp(0.02, 1.0)).unwrap_or(NormalizedF32::ONE),
             dash,
         }));
         self.surface.draw_path(path);
         self.drawn += 1;
     }
 
-    fn fill_path(&mut self, path: &krilla::geom::Path, rgb_col: [u8; 3], alpha: f32, rule: FillRule) {
+    fn fill_path(&mut self, path: &krilla::geom::Path, rgb_col: (u8, u8, u8), alpha: f32, rule: FillRule) {
         self.surface.set_stroke(None);
         self.surface.set_fill(Some(Fill {
-            paint: rgb::Color::new(rgb_col[0], rgb_col[1], rgb_col[2]).into(),
+            paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
             opacity: NormalizedF32::new(alpha.clamp(0.02, 1.0)).unwrap_or(NormalizedF32::ONE),
             rule,
         }));
@@ -421,78 +383,18 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         w
     }
 
-    fn wrap_text_lines(text: &str, font_pt: f32, max_w_pt: Option<f32>) -> Vec<String> {
-        let mut out = Vec::new();
-        for raw_line in text.split('\n') {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some(limit) = max_w_pt else {
-                out.push(trimmed.to_string());
-                continue;
-            };
-            if limit < font_pt * 0.9 || Self::estimate_line_width_pt(trimmed, font_pt) <= limit * 1.08 {
-                out.push(trimmed.to_string());
-                continue;
-            }
-            let mut cur = String::new();
-            let mut cur_w = 0.0_f32;
-            for ch in trimmed.chars() {
-                let cw = if ch.is_ascii() { font_pt * 0.56 } else { font_pt * 1.02 };
-                if !cur.is_empty() && cur_w + cw > limit * 1.05 {
-                    out.push(cur);
-                    cur = String::new();
-                    cur_w = 0.0;
-                    if ch == ' ' {
-                        continue;
-                    }
-                }
-                cur.push(ch);
-                cur_w += cw;
-            }
-            if !cur.is_empty() {
-                out.push(cur);
-            }
-        }
-        out.truncate(12);
-        out
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn draw_text_styled(
+    fn draw_text_line(
         &mut self,
         text: &str,
-        wx: f64,
-        wy: f64,
-        height_cad: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        h_align: f32, // 0.0 = left, 0.5 = center, 1.0 = right
-        v_align: f32, // 0.0 = bottom/baseline, 0.5 = middle, 1.0 = top
-        rect_w_cad: Option<f64>,
-        rgb_col: [u8; 3],
-    ) {
-        self.draw_text_styled_u(
-            text, wx, wy, height_cad, rot_rad, width_factor, h_align, v_align, rect_w_cad, false,
-            rgb_col,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_styled_u(
-        &mut self,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_cad: f64,
+        anchor_world: [f64; 2],
+        height_world: f64,
         rot_rad: f64,
         width_factor: f64,
         h_align: f32,
         v_align: f32,
-        rect_w_cad: Option<f64>,
         underlined: bool,
-        rgb_col: [u8; 3],
+        rgb_col: (u8, u8, u8),
     ) {
         let Some(ref font) = self.font else {
             return;
@@ -501,43 +403,29 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         if cleaned.is_empty() {
             return;
         }
-        let wf = (if width_factor.is_finite() && width_factor > 0.15 {
+        // Compensate the 1.26x em-box cap-height inflation on fallback TrueType fonts so horizontal
+        // glyph advance matches AutoCAD engineering typography and respects tight Fit/Aligned compression.
+        let wf = ((if width_factor.is_finite() && width_factor > 0.15 {
             width_factor
         } else {
             1.0
         } as f32)
-            .clamp(0.45, 1.4);
-        // CAD text height is cap height (~0.75 of TTF em-square) -> scale by 1.26x to match AutoCAD/ezdxf
-        let mut font_pt = (height_cad.abs() * self.vp.scale * 1.26) as f32;
+            * 0.79)
+            .clamp(0.25, 1.4);
+        let mut font_pt = (height_world.abs() * self.vp.scale * 1.26) as f32;
         if font_pt < 1.2 || !font_pt.is_finite() {
             return;
         }
         font_pt = font_pt.min(84.0);
-        let max_w_pt = rect_w_cad
-            .filter(|&w| w.is_finite() && w > 1e-4)
-            .map(|w| (w * self.vp.scale) as f32 / wf.max(0.45));
-        // If wrapped inside a very narrow table cell, gently tighten font size so CJK fits cleanly
-        if let Some(mw) = max_w_pt {
-            if mw > 2.0 && font_pt > mw * 0.72 {
-                font_pt = (mw * 0.62).max(2.6).min(font_pt);
-            }
-        }
-        let lines = Self::wrap_text_lines(cleaned, font_pt, max_w_pt);
-        if lines.is_empty() {
+        let (x, y) = self.vp.world_to_pt(anchor_world[0], anchor_world[1]);
+        if x < -50.0 || y < -50.0 || x > self.vp.width_pt + 50.0 || y > self.vp.height_pt + 50.0 {
             return;
         }
-        let (x, y) = self.vp.world_to_pt(wx, wy);
-        if x < -50.0
-            || y < -50.0
-            || x > self.vp.width_pt + 50.0
-            || y > self.vp.height_pt + 50.0
-        {
-            return;
-        }
-        let mut total_rot = rot_rad;
-        if self.vp.do_rot {
-            total_rot = rot_rad + self.vp.sin_a.atan2(self.vp.cos_a);
-        }
+        let total_rot = if self.vp.do_rot {
+            rot_rad + self.vp.sin_a.atan2(self.vp.cos_a)
+        } else {
+            rot_rad
+        };
         let deg_y_down = -(total_rot.to_degrees() as f32);
         let needs_rot = deg_y_down.abs() > 0.5;
         let needs_scale = (wf - 1.0).abs() > 0.04;
@@ -546,75 +434,53 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 .push_transform(&Transform::from_rotate_at(deg_y_down, x, y));
         }
         if needs_scale {
-            // Scale horizontally around anchor x: x' = wf * x + x * (1 - wf)
-            self.surface.push_transform(&Transform::from_row(
-                wf,
-                0.0,
-                0.0,
-                1.0,
-                x * (1.0 - wf),
-                0.0,
-            ));
+            self.surface
+                .push_transform(&Transform::from_row(wf, 0.0, 0.0, 1.0, x * (1.0 - wf), 0.0));
         }
         self.surface.set_stroke(None);
         self.surface.set_fill(Some(Fill {
-            paint: rgb::Color::new(rgb_col[0], rgb_col[1], rgb_col[2]).into(),
+            paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
             opacity: NormalizedF32::ONE,
             rule: FillRule::NonZero,
         }));
         let line_h = font_pt * 1.18;
-        let total_h = (lines.len() as f32) * line_h;
-        // Baseline of line 0 relative to anchor y:
-        // v_align=0.0 (baseline): y0 = y - (lines.len()-1)*line_h
-        // v_align=0.5 (middle):   y0 = y - 0.5*total_h + font_pt*0.82
-        // v_align=1.0 (top):      y0 = y + font_pt*0.86
-        let y0 = if v_align > 0.75 {
+        let ly = if v_align > 0.75 {
             y + font_pt * 0.86
         } else if v_align > 0.25 {
-            y - 0.5 * total_h + font_pt * 0.82
+            y - 0.5 * line_h + font_pt * 0.82
         } else {
-            y - ((lines.len().saturating_sub(1)) as f32) * line_h
+            y
         };
-        for (idx, line) in lines.iter().enumerate() {
-            let lw_est = Self::estimate_line_width_pt(line, font_pt);
-            let lx = x - lw_est * h_align;
-            let ly = y0 + (idx as f32) * line_h;
-            self.surface.draw_text(
-                Point::from_xy(lx, ly),
-                font.clone(),
-                font_pt,
-                line,
-                false,
-                TextDirection::Auto,
-            );
-            if underlined && lw_est > 1.0 {
-                let uy = ly + (font_pt * 0.14).max(0.8);
-                let mut upb = PathBuilder::new();
-                upb.move_to(lx, uy);
-                upb.line_to(lx + lw_est, uy);
-                if let Some(up) = upb.finish() {
-                    self.surface.set_fill(None);
-                    self.surface.set_stroke(Some(Stroke {
-                        paint: rgb::Color::new(rgb_col[0], rgb_col[1], rgb_col[2]).into(),
-                        width: (font_pt * 0.065).clamp(0.35, 1.8),
-                        miter_limit: 4.0,
-                        line_cap: LineCap::Butt,
-                        line_join: LineJoin::Miter,
-                        opacity: NormalizedF32::ONE,
-                        dash: None,
-                    }));
-                    self.surface.draw_path(&up);
-                    // Restore text fill state for subsequent lines
-                    self.surface.set_stroke(None);
-                    self.surface.set_fill(Some(Fill {
-                        paint: rgb::Color::new(rgb_col[0], rgb_col[1], rgb_col[2]).into(),
-                        opacity: NormalizedF32::ONE,
-                        rule: FillRule::NonZero,
-                    }));
-                }
+        let lw_est = Self::estimate_line_width_pt(cleaned, font_pt);
+        let lx = x - lw_est * h_align;
+        self.surface.draw_text(
+            Point::from_xy(lx, ly),
+            font.clone(),
+            font_pt,
+            cleaned,
+            false,
+            TextDirection::Auto,
+        );
+        if underlined && lw_est > 1.0 {
+            let uy = ly + (font_pt * 0.14).max(0.8);
+            let mut upb = PathBuilder::new();
+            upb.move_to(lx, uy);
+            upb.line_to(lx + lw_est, uy);
+            if let Some(up) = upb.finish() {
+                self.surface.set_fill(None);
+                self.surface.set_stroke(Some(Stroke {
+                    paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
+                    width: (font_pt * 0.065).clamp(0.35, 1.8),
+                    miter_limit: 4.0,
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Miter,
+                    opacity: NormalizedF32::ONE,
+                    dash: None,
+                }));
+                self.surface.draw_path(&up);
             }
-            self.text_drawn += 1;
         }
+        self.text_drawn += 1;
         if needs_scale {
             self.surface.pop();
         }
@@ -623,1347 +489,353 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         }
     }
 
-    fn draw_text_str(
+    fn emit_polyline(
         &mut self,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_cad: f64,
-        rot_rad: f64,
-        rgb_col: [u8; 3],
+        pts: &[[f64; 2]],
+        closed: bool,
+        rgb_col: (u8, u8, u8),
+        width: f32,
+        alpha: f32,
+        dash: Option<StrokeDash>,
     ) {
-        self.draw_text_styled(text, wx, wy, height_cad, rot_rad, 0.82, 0.0, 0.0, None, rgb_col);
+        if pts.len() < 2 {
+            return;
+        }
+        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            let mut pb = PathBuilder::new();
+            let mut moved = false;
+            for p in chunk {
+                let (px, py) = self.vp.world_to_pt(p[0], p[1]);
+                if !px.is_finite() || !py.is_finite() {
+                    continue;
+                }
+                if !moved {
+                    pb.move_to(px, py);
+                    moved = true;
+                } else {
+                    pb.line_to(px, py);
+                }
+            }
+            if moved {
+                if chunk_closed {
+                    pb.close();
+                }
+                if let Some(path) = pb.finish() {
+                    self.stroke_path(&path, rgb_col, width, alpha, dash.clone());
+                }
+            }
+        });
     }
 
-    fn draw_entity(
+    fn emit_raster_quad(
         &mut self,
-        e: &EntityType,
-        mat: Mat2D,
-        parent_rgb: [u8; 3],
-        parent_lt: &str,
-        parent_layer: &str,
-        depth: usize,
-        stack: &mut HashSet<String>,
+        spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
+        decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
     ) {
-        if depth > 8 || !entity_is_visible(e, self.layer_states) {
-            return;
-        }
-        let eff_layer = self.effective_layer(&e.common().layer, parent_layer);
-        if !self
-            .layer_states
-            .get(&eff_layer.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            return;
-        }
-        if !self.vp_frozen_layers.is_empty()
-            && self
-                .vp_frozen_layers
-                .contains(&eff_layer.to_ascii_lowercase())
-        {
-            return;
-        }
-        let col = self.resolve_color(e, eff_layer, parent_rgb);
-        let mat_scale = mat.scale_est();
-        let lw = self.resolve_lw(e, eff_layer);
-        let dash = self.resolve_dash_pt(e, eff_layer, parent_lt, mat_scale);
-        let cur_lt = self.resolve_linetype_name(e, eff_layer, parent_lt);
+        let img_w = decoded.width.max(1) as f64;
+        let img_h = decoded.height.max(1) as f64;
+        let spec_w = spec.pixel_size[0].max(1) as f64;
+        let spec_h = spec.pixel_size[1].max(1) as f64;
+        let sx = spec_w / img_w;
+        let sy = spec_h / img_h;
+        let u_wx = spec.u_vec[0] * sx;
+        let u_wy = spec.u_vec[1] * sx;
+        let v_wx = spec.v_vec[0] * sy;
+        let v_wy = spec.v_vec[1] * sy;
 
-        match e {
-            EntityType::Line(ln) => {
-                let (x0, y0) = mat.apply(ln.start.x, ln.start.y);
-                let (x1, y1) = mat.apply(ln.end.x, ln.end.y);
-                let (px0, py0) = self.vp.world_to_pt(x0, y0);
-                let (px1, py1) = self.vp.world_to_pt(x1, y1);
-                if self.subpixel_cull && (px1 - px0).hypot(py1 - py0) < 0.25 {
-                    return;
-                }
+        let tl_wx = spec.origin[0] + v_wx * img_h;
+        let tl_wy = spec.origin[1] + v_wy * img_h;
+        let tr_wx = tl_wx + u_wx * img_w;
+        let tr_wy = tl_wy + u_wy * img_w;
+        let bl_wx = spec.origin[0];
+        let bl_wy = spec.origin[1];
+
+        let (tl_px, tl_py) = self.vp.world_to_pt(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.vp.world_to_pt(tr_wx, tr_wy);
+        let (bl_px, bl_py) = self.vp.world_to_pt(bl_wx, bl_wy);
+
+        let a = (tr_px - tl_px) / (img_w as f32);
+        let ky = (tr_py - tl_py) / (img_w as f32);
+        let kx = (bl_px - tl_px) / (img_h as f32);
+        let d = (bl_py - tl_py) / (img_h as f32);
+        if !(a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
+            return;
+        }
+        let Some(size) = Size::from_wh(img_w as f32, img_h as f32) else {
+            return;
+        };
+
+        // Un-premultiply RGBA8 and fold spec.alpha for krilla::Image::from_rgba8
+        let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
+        let alpha_mul = (spec.alpha as u32) * 255 / 255;
+        for px in decoded.rgba_premul.chunks_exact(4) {
+            let pa = px[3] as u32;
+            if pa == 0 {
+                straight.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let r = ((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                let g = ((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                let b = ((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                let eff_a = ((pa * alpha_mul) / 255).min(255) as u8;
+                straight.extend_from_slice(&[r, g, b, eff_a]);
+            }
+        }
+        let kimg = KrillaImage::from_rgba8(straight, decoded.width, decoded.height);
+
+        let mut pushed_local_clip = false;
+        if let Some(ref poly) = spec.clip_polygon {
+            if !spec.clip_inverted && poly.len() >= 3 {
                 let mut pb = PathBuilder::new();
-                pb.move_to(px0, py0);
-                pb.line_to(px1, py1);
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
+                let (x0, y0) = self.vp.world_to_pt(poly[0][0], poly[0][1]);
+                pb.move_to(x0, y0);
+                for pt in &poly[1..] {
+                    let (px, py) = self.vp.world_to_pt(pt[0], pt[1]);
+                    pb.line_to(px, py);
+                }
+                pb.close();
+                if let Some(cpath) = pb.finish() {
+                    self.surface.push_clip_path(&cpath, &FillRule::NonZero);
+                    pushed_local_clip = true;
                 }
             }
-            EntityType::LwPolyline(lp) => {
-                if lp.vertices.len() < 2 {
-                    return;
+        }
+
+        self.surface
+            .push_transform(&Transform::from_row(a, ky, kx, d, tl_px, tl_py));
+        self.surface.draw_image(kimg, size);
+        self.surface.pop();
+        if pushed_local_clip {
+            self.surface.pop();
+        }
+        self.drawn += 1;
+    }
+
+    fn emit_all(&mut self) {
+        let bg_rgb = match self.lut.theme {
+            ThemeMode::Dark => (20, 24, 30),
+            ThemeMode::Light | ThemeMode::Bw => (255, 255, 255),
+        };
+        for prim in &self.ir.primitives {
+            let Some(style) = self.ir.styles.get(prim.style_id()) else {
+                continue;
+            };
+            self.switch_ocg_layer(&style.layer_name);
+            let base_lw_mul = self.lut.effective_lw_mul(style);
+            let alpha_f = (style.alpha as f32) / 255.0;
+            let clips_pushed = self.push_clip_chain(prim.clip_id());
+
+            match prim {
+                RichPrimitive::StrokePolyline {
+                    pts,
+                    closed,
+                    width_mul,
+                    constant_width_world,
+                    force_solid,
+                    explicit_dash_px,
+                    ..
+                } => {
+                    let rgb_col = self.lut.resolve_resolved(style.color);
+                    let w = if *constant_width_world > 1e-6 {
+                        ((*constant_width_world * self.vp.scale) as f32)
+                            .clamp(self.base_lw * base_lw_mul, 4.0)
+                    } else {
+                        (self.base_lw * base_lw_mul * *width_mul).max(0.15)
+                    };
+                    let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
+                    self.emit_polyline(pts, *closed, rgb_col, w, alpha_f, dash);
                 }
-                let has_var_w = lp
-                    .vertices
-                    .iter()
-                    .any(|v| v.start_width > 1e-6 || v.end_width > 1e-6);
-                let has_bulge = lp.vertices.iter().any(|v| v.bulge.abs() > 1e-6);
-                if has_var_w && !has_bulge && lp.constant_width <= 1e-6 {
-                    let wverts: Vec<(f64, f64, f64, f64)> = lp
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
-                            let (wx, wy) = mat.apply(ox, oy);
-                            (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
-                        })
-                        .collect();
-                    let quads = build_var_width_quads(&wverts, lp.is_closed);
-                    if !quads.is_empty() {
-                        let mut qpb = PathBuilder::new();
-                        for q in &quads {
-                            if q.len() >= 3 {
-                                let (sx0, sy0) = self.vp.world_to_pt(q[0].0, q[0].1);
-                                qpb.move_to(sx0, sy0);
-                                for &(wx, wy) in &q[1..] {
-                                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                                    qpb.line_to(sx, sy);
-                                }
-                                qpb.close();
+                RichPrimitive::Circle {
+                    center,
+                    radius,
+                    width_mul,
+                    force_solid,
+                    ..
+                } => {
+                    let r = radius.abs();
+                    let r_pt = r * self.vp.scale;
+                    if r_pt >= 0.12 {
+                        let steps = ((r_pt * TAU / 2.5).ceil() as usize).clamp(16, 72);
+                        let mut pts = Vec::with_capacity(steps);
+                        for s in 0..steps {
+                            let a = TAU * (s as f64) / (steps as f64);
+                            pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+                        }
+                        let rgb_col = self.lut.resolve_resolved(style.color);
+                        let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
+                        let dash = self.resolve_dash(style, *force_solid, None);
+                        self.emit_polyline(&pts, true, rgb_col, w, alpha_f, dash);
+                    }
+                }
+                RichPrimitive::StrokeSegments {
+                    segments,
+                    width_mul,
+                    force_solid,
+                    hatch_clip_loops,
+                    ..
+                } => {
+                    let rgb_col = self.lut.resolve_resolved(style.color);
+                    let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
+                    let dash = self.resolve_dash(style, *force_solid, None);
+                    let mut pushed_hatch_clip = false;
+                    if let Some((loops, rule)) = hatch_clip_loops {
+                        let mut bpb = PathBuilder::new();
+                        let mut any_b = false;
+                        for ring in loops {
+                            if ring.len() < 3 {
+                                continue;
+                            }
+                            let (x0, y0) = self.vp.world_to_pt(ring[0][0], ring[0][1]);
+                            bpb.move_to(x0, y0);
+                            for p in ring.iter().skip(1).take(65535) {
+                                let (px, py) = self.vp.world_to_pt(p[0], p[1]);
+                                bpb.line_to(px, py);
+                            }
+                            bpb.close();
+                            any_b = true;
+                        }
+                        if any_b {
+                            if let Some(bpath) = bpb.finish() {
+                                let kr = match rule {
+                                    RichFillRule::EvenOdd => FillRule::EvenOdd,
+                                    RichFillRule::Winding => FillRule::NonZero,
+                                };
+                                self.surface.push_clip_path(&bpath, &kr);
+                                pushed_hatch_clip = true;
                             }
                         }
-                        if let Some(qp) = qpb.finish() {
-                            self.fill_path(&qp, col, 1.0, FillRule::NonZero);
+                    }
+                    for chunk in segments.chunks(4096) {
+                        let mut pb = PathBuilder::new();
+                        let mut any = false;
+                        for &(a, b) in chunk {
+                            let (x0, y0) = self.vp.world_to_pt(a[0], a[1]);
+                            let (x1, y1) = self.vp.world_to_pt(b[0], b[1]);
+                            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+                                pb.move_to(x0, y0);
+                                pb.line_to(x1, y1);
+                                any = true;
+                            }
+                        }
+                        if any {
+                            if let Some(path) = pb.finish() {
+                                self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
+                            }
                         }
                     }
-                }
-                let mut pb = PathBuilder::new();
-                let mut prev = ocs_xy(lp.normal.z, lp.vertices[0].location.x, lp.vertices[0].location.y);
-                let (wx0, wy0) = mat.apply(prev.0, prev.1);
-                let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                pb.move_to(sx0, sy0);
-                let b_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
-                for i in 1..lp.vertices.len() {
-                    let cur = ocs_xy(lp.normal.z, lp.vertices[i].location.x, lp.vertices[i].location.y);
-                    append_bulge_arc_pdf(
-                        &mut pb,
-                        &self.vp,
-                        mat,
-                        prev,
-                        cur,
-                        lp.vertices[i - 1].bulge * b_sign,
-                    );
-                    prev = cur;
-                }
-                if lp.is_closed && lp.vertices.len() >= 3 {
-                    let first = ocs_xy(lp.normal.z, lp.vertices[0].location.x, lp.vertices[0].location.y);
-                    let last_b = lp.vertices[lp.vertices.len() - 1].bulge * b_sign;
-                    if last_b.abs() > 1e-6 {
-                        append_bulge_arc_pdf(&mut pb, &self.vp, mat, prev, first, last_b);
+                    if pushed_hatch_clip {
+                        self.surface.pop();
                     }
-                    pb.close();
                 }
-                if let Some(p) = pb.finish() {
-                    let eff_lw = if lp.constant_width > 0.0 {
-                        ((lp.constant_width * mat_scale * self.vp.scale) as f32).clamp(lw, 4.5)
+                RichPrimitive::FilledContours {
+                    contours,
+                    fill_rule,
+                    use_fill_palette,
+                    alpha_override,
+                    ..
+                } => {
+                    let rgb_col = if *use_fill_palette {
+                        self.lut.resolve_fill_resolved(style.color)
                     } else {
-                        lw
+                        self.lut.resolve_resolved(style.color)
                     };
-                    self.stroke_path(&p, col, eff_lw, dash);
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                if p2.vertices.len() < 2 {
-                    return;
-                }
-                let mut pb = PathBuilder::new();
-                let b_sign = if p2.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let mut prev = ocs_xy(p2.normal.z, p2.vertices[0].location.x, p2.vertices[0].location.y);
-                let (wx0, wy0) = mat.apply(prev.0, prev.1);
-                let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                pb.move_to(sx0, sy0);
-                for i in 1..p2.vertices.len() {
-                    let cur = ocs_xy(p2.normal.z, p2.vertices[i].location.x, p2.vertices[i].location.y);
-                    append_bulge_arc_pdf(
-                        &mut pb,
-                        &self.vp,
-                        mat,
-                        prev,
-                        cur,
-                        p2.vertices[i - 1].bulge * b_sign,
-                    );
-                    prev = cur;
-                }
-                if p2.flags.is_closed() {
-                    if p2.vertices.len() >= 3 {
-                        let first = ocs_xy(p2.normal.z, p2.vertices[0].location.x, p2.vertices[0].location.y);
-                        let last_b = p2.vertices[p2.vertices.len() - 1].bulge * b_sign;
-                        if last_b.abs() > 1e-6 {
-                            append_bulge_arc_pdf(&mut pb, &self.vp, mat, prev, first, last_b);
-                        }
-                    }
-                    pb.close();
-                }
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::Polyline3D(p3) => {
-                if p3.vertices.len() < 2 {
-                    return;
-                }
-                let mut pb = PathBuilder::new();
-                let (wx0, wy0) = mat.apply(p3.vertices[0].position.x, p3.vertices[0].position.y);
-                let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                pb.move_to(sx0, sy0);
-                for v in &p3.vertices[1..] {
-                    let (wx, wy) = mat.apply(v.position.x, v.position.y);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    pb.line_to(sx, sy);
-                }
-                if p3.flags.closed {
-                    pb.close();
-                }
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::Polyline(pl) => {
-                if pl.vertices.len() < 2 {
-                    return;
-                }
-                let mut pb = PathBuilder::new();
-                let (wx0, wy0) = mat.apply(pl.vertices[0].location.x, pl.vertices[0].location.y);
-                let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                pb.move_to(sx0, sy0);
-                for v in &pl.vertices[1..] {
-                    let (wx, wy) = mat.apply(v.location.x, v.location.y);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    pb.line_to(sx, sy);
-                }
-                if pl.flags.is_closed() {
-                    pb.close();
-                }
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::Circle(c) => {
-                let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-                let r = c.radius.abs();
-                if r < 1e-9 || (self.subpixel_cull && r * mat_scale * self.vp.scale < 0.25) {
-                    return;
-                }
-                let steps = ((r * mat_scale * self.vp.scale * 0.9).ceil() as usize).clamp(16, 72);
-                let mut pb = PathBuilder::new();
-                for i in 0..steps {
-                    let a = TAU * (i as f64 / steps as f64);
-                    let (wx, wy) = mat.apply(cx + r * a.cos(), cy + r * a.sin());
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    if i == 0 {
-                        pb.move_to(sx, sy);
-                    } else {
-                        pb.line_to(sx, sy);
-                    }
-                }
-                pb.close();
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::Arc(a) => {
-                let r = a.radius.abs();
-                if r < 1e-9 || (self.subpixel_cull && r * mat_scale * self.vp.scale < 0.25) {
-                    return;
-                }
-                let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
-                let raw_diff = a.end_angle - a.start_angle;
-                let mut sweep = raw_diff.rem_euclid(TAU);
-                if sweep < 1e-6 {
-                    if raw_diff.abs() < 1e-4 {
-                        return;
-                    }
-                    sweep = TAU;
-                }
-                let steps = ((sweep * 14.0).ceil() as usize).clamp(8, 64);
-                let mut pb = PathBuilder::new();
-                for i in 0..=steps {
-                    let ang = a.start_angle + sweep * (i as f64 / steps as f64);
-                    let lx = cx + r * ang.cos();
-                    let ly = cy + r * ang.sin();
-                    let (ox, oy) = if a.normal.z < -0.999 {
-                        (cx - r * ang.cos(), ly)
-                    } else {
-                        (lx, ly)
+                    let eff_alpha = alpha_override
+                        .map(|a| (a as f32) / 255.0)
+                        .unwrap_or(alpha_f);
+                    let kr = match fill_rule {
+                        RichFillRule::EvenOdd => FillRule::EvenOdd,
+                        RichFillRule::Winding => FillRule::NonZero,
                     };
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    if i == 0 {
-                        pb.move_to(sx, sy);
-                    } else {
-                        pb.line_to(sx, sy);
-                    }
-                }
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::Ellipse(el) => {
-                let maj_x = el.major_axis.x;
-                let maj_y = el.major_axis.y;
-                let ratio = el.minor_axis_ratio.abs();
-                let min_x = -maj_y * ratio;
-                let min_y = maj_x * ratio;
-                let mut sweep = (el.end_parameter - el.start_parameter).rem_euclid(TAU);
-                if sweep < 1e-6 {
-                    sweep = TAU;
-                }
-                let steps = ((sweep * 14.0).ceil() as usize).clamp(12, 64);
-                let mut pb = PathBuilder::new();
-                for i in 0..=steps {
-                    let t = el.start_parameter + sweep * (i as f64 / steps as f64);
-                    let lx = el.center.x + maj_x * t.cos() + min_x * t.sin();
-                    let ly = el.center.y + maj_y * t.cos() + min_y * t.sin();
-                    let (wx, wy) = mat.apply(lx, ly);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    if i == 0 {
-                        pb.move_to(sx, sy);
-                    } else {
-                        pb.line_to(sx, sy);
-                    }
-                }
-                if (sweep - TAU).abs() < 1e-3 {
-                    pb.close();
-                }
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::Spline(sp) => {
-                let eval_pts = crate::eval_spline_2d(sp);
-                if eval_pts.len() < 2 {
-                    return;
-                }
-                let mut pb = PathBuilder::new();
-                for (i, (x, y)) in eval_pts.into_iter().enumerate() {
-                    let (wx, wy) = mat.apply(x, y);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    if i == 0 {
-                        pb.move_to(sx, sy);
-                    } else {
-                        pb.line_to(sx, sy);
-                    }
-                }
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, dash);
-                }
-            }
-            EntityType::MLine(ml) => {
-                if ml.vertices.len() >= 2 {
-                    let mut pb = PathBuilder::new();
-                    for (i, v) in ml.vertices.iter().enumerate() {
-                        let (wx, wy) = mat.apply(v.position.x, v.position.y);
-                        let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                        if i == 0 {
-                            pb.move_to(sx, sy);
-                        } else {
-                            pb.line_to(sx, sy);
-                        }
-                    }
-                    if (ml.flags.bits() & 2) != 0 {
-                        pb.close();
-                    }
-                    if let Some(p) = pb.finish() {
-                        self.stroke_path(&p, col, lw, dash);
-                    }
-                }
-            }
-            EntityType::Solid(s) => {
-                let c = e.common();
-                let fcol = self.resolve_fill_color(c.color, eff_layer, parent_rgb);
-                let alpha = transparency_to_alpha_f32(c.transparency);
-                let mut pb = PathBuilder::new();
-                let pts = [s.first_corner, s.second_corner, s.fourth_corner, s.third_corner];
-                for (i, pt) in pts.iter().enumerate() {
-                    let (ox, oy) = ocs_xy(s.normal.z, pt.x, pt.y);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                    if i == 0 {
-                        pb.move_to(sx, sy);
-                    } else {
-                        pb.line_to(sx, sy);
-                    }
-                }
-                pb.close();
-                if let Some(p) = pb.finish() {
-                    self.fill_path(&p, fcol, alpha, FillRule::EvenOdd);
-                }
-            }
-            EntityType::Mesh(_)
-            | EntityType::PolyfaceMesh(_)
-            | EntityType::PolygonMesh(_)
-            | EntityType::Face3D(_) => {
-                let edges = crate::fidelity_ext::collect_mesh_wireframe_edges(e);
-                for chunk in edges.chunks(4096) {
                     let mut pb = PathBuilder::new();
                     let mut any = false;
-                    for &(p0, p1) in chunk {
-                        let (wx0, wy0) = mat.apply(p0.0, p0.1);
-                        let (wx1, wy1) = mat.apply(p1.0, p1.1);
-                        let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                        let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                        if sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite() {
-                            pb.move_to(sx0, sy0);
-                            pb.line_to(sx1, sy1);
-                            any = true;
+                    for ring in contours {
+                        if ring.len() < 3 {
+                            continue;
                         }
+                        let (x0, y0) = self.vp.world_to_pt(ring[0][0], ring[0][1]);
+                        pb.move_to(x0, y0);
+                        for p in ring.iter().skip(1).take(65535) {
+                            let (px, py) = self.vp.world_to_pt(p[0], p[1]);
+                            pb.line_to(px, py);
+                        }
+                        pb.close();
+                        any = true;
                     }
                     if any {
-                        if let Some(p) = pb.finish() {
-                            let d = dash.as_ref().map(|sd| StrokeDash {
-                                array: sd.array.clone(),
-                                offset: sd.offset,
-                            });
-                            self.stroke_path(&p, col, lw, d);
+                        if let Some(path) = pb.finish() {
+                            self.fill_path(&path, rgb_col, eff_alpha, kr);
                         }
                     }
                 }
-            }
-            EntityType::Hatch(h) => {
-                if self.skip_hatch || h.paths.is_empty() {
-                    return;
-                }
-                let mut pb = PathBuilder::new();
-                let mut has_any = false;
-                let mut ocs_xmin = f64::INFINITY;
-                let mut ocs_ymin = f64::INFINITY;
-                let mut ocs_xmax = f64::NEG_INFINITY;
-                let mut ocs_ymax = f64::NEG_INFINITY;
-                let mut track_ocs = |lx: f64, ly: f64| {
-                    ocs_xmin = ocs_xmin.min(lx);
-                    ocs_ymin = ocs_ymin.min(ly);
-                    ocs_xmax = ocs_xmax.max(lx);
-                    ocs_ymax = ocs_ymax.max(ly);
-                };
-                for bp in &h.paths {
-                    if bp.edges.is_empty() {
-                        continue;
-                    }
-                    let mut started = false;
-                    for edge in &bp.edges {
-                        match edge {
-                            BoundaryEdge::Polyline(pe) => {
-                                if pe.vertices.len() >= 2 {
-                                    let mut prev = (pe.vertices[0].x, pe.vertices[0].y);
-                                    track_ocs(prev.0, prev.1);
-                                    let (ox0, oy0) = ocs_xy(h.normal.z, prev.0, prev.1);
-                                    let (wx0, wy0) = mat.apply(ox0, oy0);
-                                    let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                                    pb.move_to(sx0, sy0);
-                                    for i in 1..pe.vertices.len() {
-                                        let cur = (pe.vertices[i].x, pe.vertices[i].y);
-                                        track_ocs(cur.0, cur.1);
-                                        let p0 = ocs_xy(h.normal.z, prev.0, prev.1);
-                                        let p1 = ocs_xy(h.normal.z, cur.0, cur.1);
-                                        let bulge = if h.normal.z < -0.999 {
-                                            -pe.vertices[i - 1].z
-                                        } else {
-                                            pe.vertices[i - 1].z
-                                        };
-                                        append_bulge_arc_pdf(&mut pb, &self.vp, mat, p0, p1, bulge);
-                                        prev = cur;
-                                    }
-                                    if pe.is_closed {
-                                        let first = (pe.vertices[0].x, pe.vertices[0].y);
-                                        let last_b = pe.vertices[pe.vertices.len() - 1].z;
-                                        if last_b.abs() > 1e-6 {
-                                            let p0 = ocs_xy(h.normal.z, prev.0, prev.1);
-                                            let p1 = ocs_xy(h.normal.z, first.0, first.1);
-                                            let bulge = if h.normal.z < -0.999 { -last_b } else { last_b };
-                                            append_bulge_arc_pdf(&mut pb, &self.vp, mat, p0, p1, bulge);
-                                        }
-                                        pb.close();
-                                    }
-                                    has_any = true;
-                                }
-                            }
-                            BoundaryEdge::Line(le) => {
-                                track_ocs(le.start.x, le.start.y);
-                                track_ocs(le.end.x, le.end.y);
-                                let (ox0, oy0) = ocs_xy(h.normal.z, le.start.x, le.start.y);
-                                let (ox1, oy1) = ocs_xy(h.normal.z, le.end.x, le.end.y);
-                                let (x0, y0) = mat.apply(ox0, oy0);
-                                let (x1, y1) = mat.apply(ox1, oy1);
-                                let (sx0, sy0) = self.vp.world_to_pt(x0, y0);
-                                let (sx1, sy1) = self.vp.world_to_pt(x1, y1);
-                                if !started {
-                                    pb.move_to(sx0, sy0);
-                                    started = true;
-                                }
-                                pb.line_to(sx1, sy1);
-                                has_any = true;
-                            }
-                            BoundaryEdge::CircularArc(ae) => {
-                                let r = ae.radius.abs();
-                                let mut sweep = (ae.end_angle - ae.start_angle).rem_euclid(TAU);
-                                if sweep < 1e-6 {
-                                    sweep = TAU;
-                                }
-                                let steps = ((sweep * 10.0).ceil() as usize).clamp(6, 36);
-                                for i in 0..=steps {
-                                    let ang = if ae.counter_clockwise {
-                                        ae.start_angle + sweep * (i as f64 / steps as f64)
-                                    } else {
-                                        -ae.start_angle - sweep * (i as f64 / steps as f64)
-                                    };
-                                    let lx = ae.center.x + r * ang.cos();
-                                    let ly = ae.center.y + r * ang.sin();
-                                    track_ocs(lx, ly);
-                                    let (ox, oy) = ocs_xy(h.normal.z, lx, ly);
-                                    let (wx, wy) = mat.apply(ox, oy);
-                                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                                    if i == 0 && !started {
-                                        pb.move_to(sx, sy);
-                                        started = true;
-                                    } else {
-                                        pb.line_to(sx, sy);
-                                    }
-                                }
-                                has_any = true;
-                            }
-                            BoundaryEdge::EllipticArc(ea) => {
-                                let a_len = ea.major_axis_endpoint.x.hypot(ea.major_axis_endpoint.y);
-                                if a_len > 1e-9 {
-                                    let b_len = a_len * ea.minor_axis_ratio.abs();
-                                    let rot = ea.major_axis_endpoint.y.atan2(ea.major_axis_endpoint.x);
-                                    let (cr, sr) = (rot.cos(), rot.sin());
-                                    let mut sweep = (ea.end_angle - ea.start_angle).rem_euclid(TAU);
-                                    if sweep < 1e-6 {
-                                        sweep = TAU;
-                                    }
-                                    let steps = ((sweep * 10.0).ceil() as usize).clamp(8, 36);
-                                    for i in 0..=steps {
-                                        let t = if ea.counter_clockwise {
-                                            ea.start_angle + sweep * (i as f64 / steps as f64)
-                                        } else {
-                                            -ea.start_angle - sweep * (i as f64 / steps as f64)
-                                        };
-                                        let ex = a_len * t.cos();
-                                        let ey = b_len * t.sin();
-                                        let lx = ea.center.x + ex * cr - ey * sr;
-                                        let ly = ea.center.y + ex * sr + ey * cr;
-                                        track_ocs(lx, ly);
-                                        let (ox, oy) = ocs_xy(h.normal.z, lx, ly);
-                                        let (wx, wy) = mat.apply(ox, oy);
-                                        let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                                        if i == 0 && !started {
-                                            pb.move_to(sx, sy);
-                                            started = true;
-                                        } else {
-                                            pb.line_to(sx, sy);
-                                        }
-                                    }
-                                    has_any = true;
-                                }
-                            }
-                            BoundaryEdge::Spline(se) => {
-                                for (i, cp) in se.control_points.iter().enumerate() {
-                                    track_ocs(cp.x, cp.y);
-                                    let (ox, oy) = ocs_xy(h.normal.z, cp.x, cp.y);
-                                    let (wx, wy) = mat.apply(ox, oy);
-                                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                                    if i == 0 && !started {
-                                        pb.move_to(sx, sy);
-                                        started = true;
-                                    } else {
-                                        pb.line_to(sx, sy);
-                                    }
-                                    has_any = true;
-                                }
-                            }
-                        }
-                    }
-                    if started {
-                        pb.close();
-                    }
-                }
-                if has_any {
-                    if let Some(p) = pb.finish() {
-                        let c = e.common();
-                        let alpha = transparency_to_alpha_f32(c.transparency);
-                        let fill_rule = match h.style {
-                            HatchStyleType::Ignore => FillRule::NonZero,
-                            _ => FillRule::EvenOdd,
-                        };
-                        if h.is_solid || h.gradient_color.enabled {
-                            let fcol = if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-                                self.resolve_fill_color(
-                                    h.gradient_color.colors[0].color,
-                                    eff_layer,
-                                    parent_rgb,
-                                )
-                            } else {
-                                self.resolve_fill_color(c.color, eff_layer, parent_rgb)
-                            };
-                            self.fill_path(&p, fcol, alpha, fill_rule);
-                        } else if let Some(pat_segs) = generate_hatch_pattern_segments(
-                            h,
-                            (ocs_xmin, ocs_ymin, ocs_xmax, ocs_ymax),
-                            self.vp.scale * mat_scale,
-                            3500,
-                        ) {
-                            // True vector PDF hatch pattern clipped cleanly via PDF clip path!
-                            let mut lpb = PathBuilder::new();
-                            let mut any_l = false;
-                            for ((x0, y0), (x1, y1)) in pat_segs {
-                                let (ox0, oy0) = ocs_xy(h.normal.z, x0, y0);
-                                let (ox1, oy1) = ocs_xy(h.normal.z, x1, y1);
-                                let (wx0, wy0) = mat.apply(ox0, oy0);
-                                let (wx1, wy1) = mat.apply(ox1, oy1);
-                                let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                                let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                                if sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite() {
-                                    lpb.move_to(sx0, sy0);
-                                    lpb.line_to(sx1, sy1);
-                                    any_l = true;
-                                }
-                            }
-                            if any_l {
-                                if let Some(lp_path) = lpb.finish() {
-                                    self.surface.push_clip_path(&p, &fill_rule);
-                                    self.surface.set_fill(None);
-                                    self.surface.set_stroke(Some(Stroke {
-                                        paint: rgb::Color::new(col[0], col[1], col[2]).into(),
-                                        width: (lw * 0.58).max(0.16),
-                                        miter_limit: 4.0,
-                                        line_cap: LineCap::Butt,
-                                        line_join: LineJoin::Miter,
-                                        opacity: NormalizedF32::new(alpha.clamp(0.05, 1.0))
-                                            .unwrap_or(NormalizedF32::ONE),
-                                        dash: None,
-                                    }));
-                                    self.surface.draw_path(&lp_path);
-                                    self.surface.pop();
-                                    self.drawn += 1;
-                                }
-                            }
-                        } else {
-                            // Sub-pixel dense pattern fallback: subtle tint
-                            self.fill_path(&p, col, (0.12 * alpha).max(0.04), FillRule::EvenOdd);
-                        }
-                    }
-                }
-            }
-            EntityType::Leader(ld) => {
-                if ld.vertices.len() >= 2 {
-                    let mut pb = PathBuilder::new();
-                    let wpts: Vec<(f64, f64)> =
-                        ld.vertices.iter().map(|v| mat.apply(v.x, v.y)).collect();
-                    for (i, &(wx, wy)) in wpts.iter().enumerate() {
-                        let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                        if i == 0 {
-                            pb.move_to(sx, sy);
-                        } else {
-                            pb.line_to(sx, sy);
-                        }
-                    }
-                    if let Some(p) = pb.finish() {
-                        self.stroke_path(&p, col, lw, dash);
-                    }
-                    // Solid arrowhead at leader tip
-                    let tip = wpts[0];
-                    let nxt = wpts[1];
-                    let dx = nxt.0 - tip.0;
-                    let dy = nxt.1 - tip.1;
-                    let d = dx.hypot(dy);
-                    if d > 1e-6 {
-                        let alen = (4.5 / self.vp.scale.max(1e-9)).min(d * 0.35);
-                        let (ux, uy) = (dx / d, dy / d);
-                        let (px, py) = (-uy, ux);
-                        let (bx, by) = (tip.0 + ux * alen, tip.1 + uy * alen);
-                        let aw = alen * 0.32;
-                        let (t0, t1) = self.vp.world_to_pt(tip.0, tip.1);
-                        let (a0, a1) = self.vp.world_to_pt(bx + px * aw, by + py * aw);
-                        let (b0, b1) = self.vp.world_to_pt(bx - px * aw, by - py * aw);
-                        let mut apb = PathBuilder::new();
-                        apb.move_to(t0, t1);
-                        apb.line_to(a0, a1);
-                        apb.line_to(b0, b1);
-                        apb.close();
-                        if let Some(ap) = apb.finish() {
-                            self.fill_path(&ap, col, 1.0, FillRule::NonZero);
-                        }
-                    }
-                }
-            }
-            EntityType::MultiLeader(ml) => {
-                for root in &ml.context.leader_roots {
-                    let conn = mat.apply(root.connection_point.x, root.connection_point.y);
-                    for line in &root.lines {
-                        let mut wpts: Vec<(f64, f64)> =
-                            line.points.iter().map(|p| mat.apply(p.x, p.y)).collect();
-                        if !wpts.is_empty() {
-                            let last = wpts[wpts.len() - 1];
-                            if (last.0 - conn.0).hypot(last.1 - conn.1) > 1e-6 {
-                                wpts.push(conn);
-                            }
-                            if wpts.len() >= 2 {
-                                let mut pb = PathBuilder::new();
-                                for (i, &(wx, wy)) in wpts.iter().enumerate() {
-                                    let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                                    if i == 0 {
-                                        pb.move_to(sx, sy);
-                                    } else {
-                                        pb.line_to(sx, sy);
-                                    }
-                                }
-                                if let Some(p) = pb.finish() {
-                                    self.stroke_path(&p, col, lw, None);
-                                }
-                                let tip = wpts[0];
-                                let nxt = wpts[1];
-                                let dx = nxt.0 - tip.0;
-                                let dy = nxt.1 - tip.1;
-                                let d = dx.hypot(dy);
-                                if d > 1e-6 {
-                                    let alen = (4.5 / self.vp.scale.max(1e-9)).min(d * 0.35);
-                                    let (ux, uy) = (dx / d, dy / d);
-                                    let (px, py) = (-uy, ux);
-                                    let (bx, by) = (tip.0 + ux * alen, tip.1 + uy * alen);
-                                    let aw = alen * 0.32;
-                                    let (t0, t1) = self.vp.world_to_pt(tip.0, tip.1);
-                                    let (a0, a1) = self.vp.world_to_pt(bx + px * aw, by + py * aw);
-                                    let (b0, b1) = self.vp.world_to_pt(bx - px * aw, by - py * aw);
-                                    let mut apb = PathBuilder::new();
-                                    apb.move_to(t0, t1);
-                                    apb.line_to(a0, a1);
-                                    apb.line_to(b0, b1);
-                                    apb.close();
-                                    if let Some(ap) = apb.finish() {
-                                        self.fill_path(&ap, col, 1.0, FillRule::NonZero);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let ld = root.landing_distance.abs();
-                    if ld > 1e-6 {
-                        let end = mat.apply(
-                            root.connection_point.x + root.direction.x * ld,
-                            root.connection_point.y + root.direction.y * ld,
-                        );
-                        let (sx0, sy0) = self.vp.world_to_pt(conn.0, conn.1);
-                        let (sx1, sy1) = self.vp.world_to_pt(end.0, end.1);
-                        let mut dpb = PathBuilder::new();
-                        dpb.move_to(sx0, sy0);
-                        dpb.line_to(sx1, sy1);
-                        if let Some(dp) = dpb.finish() {
-                            self.stroke_path(&dp, col, lw, None);
-                        }
-                    }
-                }
-                let txt = strip_mtext_multiline(&ml.context.text_string, "");
-                if !txt.is_empty() {
-                    let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
-                    self.draw_text_str(
-                        &txt,
-                        wx,
-                        wy,
-                        ml.context.text_height * mat_scale,
-                        ml.context.text_rotation,
-                        col,
-                    );
-                }
-            }
-            EntityType::Text(t) => {
-                let underlined = cad_text_has_underline(&t.value);
-                let font_name = self.style_font_name(&t.style);
-                let txt = decode_cad_text_with_font_rs(&t.value, font_name);
-                if !txt.trim().is_empty() {
-                    let h_align = match t.horizontal_alignment {
-                        TextHorizontalAlignment::Center
-                        | TextHorizontalAlignment::Middle
-                        | TextHorizontalAlignment::Fit
-                        | TextHorizontalAlignment::Aligned => 0.5,
-                        TextHorizontalAlignment::Right => 1.0,
-                        _ => 0.0,
-                    };
-                    let v_align = match t.vertical_alignment {
-                        TextVerticalAlignment::Top => 1.0,
-                        TextVerticalAlignment::Middle => 0.5,
-                        _ => {
-                            if t.horizontal_alignment == TextHorizontalAlignment::Middle {
-                                0.5
-                            } else {
-                                0.0
-                            }
-                        }
-                    };
-                    let (ox, oy) = text_anchor_ocs(t);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let (wf, eff_h) = resolve_style_wf_h(
-                        &self.text_styles,
-                        &t.style,
-                        Some(t.width_factor),
-                        t.height,
-                        0.88,
-                    );
-                    let eff_rot = effective_text_rot(t.rotation, t.normal.z, &mat);
-                    self.draw_text_styled_u(
-                        &txt,
-                        wx,
-                        wy,
-                        eff_h * mat_scale,
-                        eff_rot,
-                        wf,
-                        h_align,
-                        v_align,
-                        None,
-                        underlined,
-                        col,
-                    );
-                }
-            }
-            EntityType::MText(m) => {
-                let underlined = cad_text_has_underline(&m.value);
-                let font_name = self.style_font_name(&m.style);
-                let raw_dec = decode_cad_text_with_font_rs(&m.value, font_name);
-                let (base_wf, base_h) = resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
-                let (h_eff, wf) = parse_mtext_leading_hw(&raw_dec, base_h, base_wf);
-                let mtext_col = if let Some(aci) = extract_mtext_inline_aci(&raw_dec) {
-                    let oc = match aci {
-                        0 => acadrust::types::Color::ByBlock,
-                        256 => acadrust::types::Color::ByLayer,
-                        idx => acadrust::types::Color::from_index(idx),
-                    };
-                    let (r, g, b) = self.lut.resolve(
-                        oc,
-                        eff_layer,
-                        self.layer_states,
-                        (parent_rgb[0], parent_rgb[1], parent_rgb[2]),
-                    );
-                    [r, g, b]
-                } else {
-                    col
-                };
-                let txt = strip_mtext_multiline(&m.value, font_name);
-                if !txt.is_empty() {
-                    let (wx, wy) = mat.apply(m.insertion_point.x, m.insertion_point.y);
-                    let (h_align, v_align) = match m.attachment_point {
-                        AttachmentPoint::TopLeft => (0.0, 1.0),
-                        AttachmentPoint::TopCenter => (0.5, 1.0),
-                        AttachmentPoint::TopRight => (1.0, 1.0),
-                        AttachmentPoint::MiddleLeft => (0.0, 0.5),
-                        AttachmentPoint::MiddleCenter => (0.5, 0.5),
-                        AttachmentPoint::MiddleRight => (1.0, 0.5),
-                        AttachmentPoint::BottomLeft => (0.0, 0.0),
-                        AttachmentPoint::BottomCenter => (0.5, 0.0),
-                        AttachmentPoint::BottomRight => (1.0, 0.0),
-                    };
-                    let rect_w = if m.rectangle_width > 1e-4 {
-                        Some(m.rectangle_width * mat_scale)
-                    } else {
-                        None
-                    };
-                    let eff_rot = effective_text_rot(m.rotation, m.normal.z, &mat);
-                    self.draw_text_styled_u(
-                        &txt,
-                        wx,
-                        wy,
-                        h_eff * mat_scale,
-                        eff_rot,
-                        wf,
-                        h_align,
-                        v_align,
-                        rect_w,
-                        underlined,
-                        mtext_col,
-                    );
-                }
-            }
-            EntityType::AttributeEntity(att) => {
-                if att.flags.invisible {
-                    return;
-                }
-                let underlined = cad_text_has_underline(&att.value);
-                let font_name = self.style_font_name(&att.text_style);
-                let txt = decode_cad_text_with_font_rs(&att.value, font_name);
-                if !txt.trim().is_empty() {
-                    let (wf, eff_h) = resolve_style_wf_h(
-                        &self.text_styles,
-                        &att.text_style,
-                        Some(att.width_factor),
-                        att.height,
-                        0.88,
-                    );
-                    let v_align = match att.vertical_alignment {
-                        AttVAlign::Top => 1.0,
-                        AttVAlign::Middle => 0.5,
-                        _ => 0.0,
-                    };
-                    let (h_align, v_eff, use_ap) = match att.horizontal_alignment {
-                        AttHAlign::Center => (0.5, v_align, true),
-                        AttHAlign::Middle => (0.5, 0.5, true),
-                        AttHAlign::Right => (1.0, v_align, true),
-                        _ => (0.0, v_align, matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle)),
-                    };
-                    let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
-                    let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
-                    let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let eff_rot = effective_text_rot(att.rotation, att.normal.z, &mat);
-                    self.draw_text_styled_u(
-                        &txt,
-                        wx,
-                        wy,
-                        eff_h * mat_scale,
-                        eff_rot,
-                        wf,
-                        h_align,
-                        v_eff,
-                        None,
-                        underlined,
-                        col,
-                    );
-                }
-            }
-            EntityType::Dimension(d) => {
-                let base = d.base();
-                if !base.block_name.is_empty() && !stack.contains(&base.block_name) {
-                    if let Some(br) = self.doc.block_records.get(&base.block_name) {
-                        if !br.entity_handles.is_empty() {
-                            stack.insert(base.block_name.clone());
-                            let handles = br.entity_handles.clone();
-                            for h in handles {
-                                if let Some(be) = self.doc.get_entity(h) {
-                                    self.draw_entity(be, mat, col, &cur_lt, eff_layer, depth + 1, stack);
-                                }
-                            }
-                            stack.remove(&base.block_name);
-                            return;
-                        }
-                    }
-                }
-                let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                let m = d.measurement();
-                let shown = if m.is_finite() {
-                    format_dim_override_text(&ov, m)
-                } else if !ov.is_empty() && ov != "<>" {
-                    ov
-                } else {
-                    String::new()
-                };
-                if !shown.is_empty() {
-                    let (wx, wy) = mat.apply(base.text_middle_point.x, base.text_middle_point.y);
-                    let h = if self.doc.header.text_height > 0.0 {
-                        self.doc.header.text_height
-                    } else {
-                        (self.vp.xmax - self.vp.xmin) * 0.008
-                    };
-                    let eff_rot = effective_text_rot(0.0, base.normal.z, &mat);
-                    self.draw_text_str(&shown, wx, wy, h * mat_scale, eff_rot, col);
-                }
-            }
-            EntityType::Table(tb) => {
-                if !tb.block_name.is_empty() && !stack.contains(&tb.block_name) {
-                    if let Some(br) = self.doc.block_records.get(&tb.block_name) {
-                        if !br.entity_handles.is_empty() {
-                            stack.insert(tb.block_name.clone());
-                            let tmat = mat.mul(&Mat2D::from_insert(
-                                tb.insertion_point.x,
-                                tb.insertion_point.y,
-                                1.0,
-                                1.0,
-                                0.0,
-                            ));
-                            let handles = br.entity_handles.clone();
-                            for h in handles {
-                                if let Some(be) = self.doc.get_entity(h) {
-                                    self.draw_entity(be, tmat, col, &cur_lt, eff_layer, depth + 1, stack);
-                                }
-                            }
-                            stack.remove(&tb.block_name);
-                            return;
-                        }
-                    }
-                }
-                // Merged-cell-aware direct ACAD_TABLE grid + FIELD-resolved cells
-                if let Some(layout) = MergedTableLayout::from_table(tb) {
-                    let mut pb = PathBuilder::new();
-                    for (x0, x1, y) in layout.horiz_segments() {
-                        let (wx0, wy0) = mat.apply(x0, y);
-                        let (wx1, wy1) = mat.apply(x1, y);
-                        let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                        let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                        pb.move_to(sx0, sy0);
-                        pb.line_to(sx1, sy1);
-                    }
-                    for (x, y0, y1) in layout.vert_segments() {
-                        let (wx0, wy0) = mat.apply(x, y0);
-                        let (wx1, wy1) = mat.apply(x, y1);
-                        let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                        let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                        pb.move_to(sx0, sy0);
-                        pb.line_to(sx1, sy1);
-                    }
-                    if let Some(p) = pb.finish() {
-                        self.stroke_path(&p, col, lw, None);
-                    }
-                    let base_ch = layout.base_text_height(tb);
-                    for (ri, row) in tb.rows.iter().enumerate() {
-                        for (ci, cell) in row.cells.iter().enumerate() {
-                            let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
-                                continue;
-                            };
-                            let txt = resolve_table_cell_text(self.doc, cell);
-                            if !txt.is_empty() {
-                                let cw = (rx1 - rx0).abs().max(1.0);
-                                let rh = (ry_top - ry_bot).abs().max(1.0);
-                                let wf = 0.80f64;
-                                let (eff_ch, wrapped) = fit_table_cell_lines(&txt, cw, rh, base_ch, wf);
-                                let joined = wrapped.join("\n");
-                                let (wx, wy) = mat.apply(0.5 * (rx0 + rx1), 0.5 * (ry_top + ry_bot));
-                                self.draw_text_styled(
-                                    &joined,
-                                    wx,
-                                    wy,
-                                    eff_ch * mat_scale,
-                                    0.0,
-                                    wf,
-                                    0.5,
-                                    0.5,
-                                    None,
-                                    col,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            EntityType::Insert(ins) => {
-                if depth >= 8 || stack.contains(&ins.block_name) {
-                    return;
-                }
-                let Some(br) = self.doc.block_records.get(&ins.block_name) else {
-                    return;
-                };
-                if br.entity_handles.is_empty() {
-                    return;
-                }
-                let clip_pushed = if let Some((cx0, cy0, cx1, cy1)) =
-                    resolve_insert_xclip_wcs_indexed(self.doc, self.xclip_map, ins)
-                {
-                    let (wx0, wy0) = mat.apply(cx0, cy0);
-                    let (wx1, wy1) = mat.apply(cx1, cy1);
-                    let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                    let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                    let mut cpb = PathBuilder::new();
-                    if let Some(r) = Rect::from_ltrb(
-                        sx0.min(sx1),
-                        sy0.min(sy1),
-                        sx0.max(sx1),
-                        sy0.max(sy1),
-                    ) {
-                        cpb.push_rect(r);
-                        if let Some(cp) = cpb.finish() {
-                            self.surface.push_clip_path(&cp, &FillRule::NonZero);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                let cr = ins.rotation.cos();
-                let sr = ins.rotation.sin();
-                let eff_sx = mir * ins.x_scale();
-                let eff_rot = mir * ins.rotation;
-                let bp = br.base_point;
-                let bp_mat = if bp.x.abs() > 1e-9 || bp.y.abs() > 1e-9 {
-                    Some(Mat2D::from_insert(-bp.x, -bp.y, 1.0, 1.0, 0.0))
-                } else {
-                    None
-                };
-                let handles = br.entity_handles.clone();
-                stack.insert(ins.block_name.clone());
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let ox_loc = (c as f64) * ins.column_spacing;
-                        let oy_loc = (r as f64) * ins.row_spacing;
-                        let tx = mir * (ins.insert_point.x + ox_loc * cr - oy_loc * sr);
-                        let ty = ins.insert_point.y + ox_loc * sr + oy_loc * cr;
-                        let local = Mat2D::from_insert(tx, ty, eff_sx, ins.y_scale(), eff_rot);
-                        let mut combined = mat.mul(&local);
-                        if let Some(ref bpm) = bp_mat {
-                            combined = combined.mul(bpm);
-                        }
-                        for &h in &handles {
-                            if let Some(be) = self.doc.get_entity(h) {
-                                self.draw_entity(be, combined, col, &cur_lt, eff_layer, depth + 1, stack);
-                            }
-                        }
-                    }
-                }
-                stack.remove(&ins.block_name);
-
-                if clip_pushed {
-                    self.surface.pop();
-                }
-
-                // Draw block attributes
-                for att in &ins.attributes {
-                    if att.flags.invisible {
-                        continue;
-                    }
-                    let underlined = cad_text_has_underline(&att.value);
-                    let font_name = self.style_font_name(&att.text_style);
-                    let txt = decode_cad_text_with_font_rs(&att.value, font_name);
-                    if !txt.trim().is_empty() {
-                        let (wf, eff_h) = resolve_style_wf_h(
-                            &self.text_styles,
-                            &att.text_style,
-                            Some(att.width_factor),
-                            att.height,
-                            0.88,
-                        );
-                        let v_align = match att.vertical_alignment {
-                            AttVAlign::Top => 1.0,
-                            AttVAlign::Middle => 0.5,
-                            _ => 0.0,
-                        };
-                        let (h_align, v_eff, use_ap) = match att.horizontal_alignment {
-                            AttHAlign::Center => (0.5, v_align, true),
-                            AttHAlign::Middle => (0.5, 0.5, true),
-                            AttHAlign::Right => (1.0, v_align, true),
-                            _ => (0.0, v_align, matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle)),
-                        };
-                        let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
-                        let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
-                        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
-                        let att_layer = self.effective_layer(&att.common.layer, eff_layer);
-                        let (ar, ag, ab) = self.lut.resolve(
-                            att.common.color,
-                            att_layer,
-                            self.layer_states,
-                            (col[0], col[1], col[2]),
-                        );
-                        let (wx, wy) = mat.apply(ox, oy);
-                        let eff_rot = effective_text_rot(att.rotation, att.normal.z, &mat);
-                        self.draw_text_styled_u(
-                            &txt,
-                            wx,
-                            wy,
-                            eff_h * mat_scale,
-                            eff_rot,
-                            wf,
-                            h_align,
-                            v_eff,
-                            None,
-                            underlined,
-                            [ar, ag, ab],
-                        );
-                    }
-                }
-            }
-            EntityType::Wipeout(w) => {
-                let verts = w.world_boundary_vertices();
-                if verts.len() >= 3 {
-                    let mut pb = PathBuilder::new();
-                    for (i, v) in verts.iter().enumerate() {
-                        let (wx, wy) = mat.apply(v.x, v.y);
-                        let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                        if i == 0 {
-                            pb.move_to(sx, sy);
-                        } else {
-                            pb.line_to(sx, sy);
-                        }
-                    }
-                    pb.close();
-                    if let Some(p) = pb.finish() {
-                        let bg = if self.lut.theme == ThemeMode::Dark {
-                            [0, 0, 0]
-                        } else {
-                            [255, 255, 255]
-                        };
-                        self.fill_path(&p, bg, 1.0, FillRule::EvenOdd);
-                    }
-                }
-            }
-            EntityType::Ray(r) => {
-                let dlen = r.direction.x.hypot(r.direction.y);
-                if dlen > 1e-9 {
-                    let span = ((self.vp.xmax - self.vp.xmin).max(self.vp.ymax - self.vp.ymin)).max(1e-6) * 2.0;
-                    let (wx0, wy0) = mat.apply(r.base_point.x, r.base_point.y);
-                    let (wx1, wy1) = mat.apply(
-                        r.base_point.x + (r.direction.x / dlen) * span,
-                        r.base_point.y + (r.direction.y / dlen) * span,
-                    );
-                    let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                    let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(sx0, sy0);
-                    pb.line_to(sx1, sy1);
-                    if let Some(p) = pb.finish() {
-                        self.stroke_path(&p, col, lw * 0.75, dash);
-                    }
-                }
-            }
-            EntityType::XLine(xl) => {
-                let dlen = xl.direction.x.hypot(xl.direction.y);
-                if dlen > 1e-9 {
-                    let span = ((self.vp.xmax - self.vp.xmin).max(self.vp.ymax - self.vp.ymin)).max(1e-6) * 2.0;
-                    let ux = xl.direction.x / dlen;
-                    let uy = xl.direction.y / dlen;
-                    let (wx0, wy0) = mat.apply(xl.base_point.x - ux * span, xl.base_point.y - uy * span);
-                    let (wx1, wy1) = mat.apply(xl.base_point.x + ux * span, xl.base_point.y + uy * span);
-                    let (sx0, sy0) = self.vp.world_to_pt(wx0, wy0);
-                    let (sx1, sy1) = self.vp.world_to_pt(wx1, wy1);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(sx0, sy0);
-                    pb.line_to(sx1, sy1);
-                    if let Some(p) = pb.finish() {
-                        self.stroke_path(&p, col, lw * 0.75, dash);
-                    }
-                }
-            }
-            EntityType::Tolerance(tol) => {
-                let txt = strip_mtext_formatting(&tol.text);
-                if !txt.is_empty() {
-                    let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-                    let rot = effective_text_rot(
-                        tol.direction.y.atan2(tol.direction.x),
-                        tol.normal.z,
-                        &mat,
-                    );
-                    self.draw_text_styled(&txt, wx, wy, 3.0 * mat_scale, rot, 0.85, 0.0, 0.5, None, col);
-                }
-            }
-            EntityType::Point(pt) => {
-                let (wx, wy) = mat.apply(pt.location.x, pt.location.y);
-                let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                let mut pb = PathBuilder::new();
-                pb.move_to(sx - 1.5, sy);
-                pb.line_to(sx + 1.5, sy);
-                pb.move_to(sx, sy - 1.5);
-                pb.line_to(sx, sy + 1.5);
-                if let Some(p) = pb.finish() {
-                    self.stroke_path(&p, col, lw, None);
-                }
-            }
-            EntityType::Extended(_) | EntityType::Unknown(_) => {
-                if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
-                    if !pf.polylines.is_empty() || !pf.texts.is_empty() {
-                        for poly in &pf.polylines {
-                            if poly.len() < 2 {
-                                continue;
-                            }
-                            let mut pb = PathBuilder::new();
-                            let mut moved = false;
-                            for &(px, py) in poly {
-                                let (wx, wy) = mat.apply(px, py);
-                                let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                                if sx.is_finite() && sy.is_finite() {
-                                    if !moved {
-                                        pb.move_to(sx, sy);
-                                        moved = true;
-                                    } else {
-                                        pb.line_to(sx, sy);
-                                    }
-                                }
-                            }
-                            if moved {
-                                if let Some(p) = pb.finish() {
-                                    let d = dash.as_ref().map(|sd| StrokeDash {
-                                        array: sd.array.clone(),
-                                        offset: sd.offset,
-                                    });
-                                    self.stroke_path(&p, col, lw, d);
-                                }
-                            }
-                        }
-                        for (tx, ty, th, txt) in &pf.texts {
-                            let trimmed = txt.trim();
-                            if !trimmed.is_empty() {
-                                let (wx, wy) = mat.apply(*tx, *ty);
-                                let rot = effective_text_rot(0.0, 1.0, &mat);
-                                self.draw_text_styled(
-                                    trimmed,
-                                    wx,
-                                    wy,
-                                    th.abs().max(1.0) * mat_scale,
-                                    rot,
-                                    0.85,
-                                    0.0,
-                                    0.0,
-                                    None,
-                                    col,
-                                );
-                            }
-                        }
-                    } else if let Some(((x0, y0), (x1, y1))) = pf.bounds {
-                        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                RichPrimitive::WipeoutMask { polygon, .. } => {
+                    if polygon.len() >= 3 {
                         let mut pb = PathBuilder::new();
-                        let mut moved = false;
-                        for &(bx, by) in &corners {
-                            let (wx, wy) = mat.apply(bx, by);
-                            let (sx, sy) = self.vp.world_to_pt(wx, wy);
-                            if sx.is_finite() && sy.is_finite() {
-                                if !moved {
-                                    pb.move_to(sx, sy);
-                                    moved = true;
-                                } else {
-                                    pb.line_to(sx, sy);
-                                }
-                            }
+                        let (x0, y0) = self.vp.world_to_pt(polygon[0][0], polygon[0][1]);
+                        pb.move_to(x0, y0);
+                        for p in &polygon[1..] {
+                            let (px, py) = self.vp.world_to_pt(p[0], p[1]);
+                            pb.line_to(px, py);
                         }
                         pb.close();
-                        if let Some(p) = pb.finish() {
-                            self.stroke_path(
-                                &p,
-                                [138, 152, 172],
-                                lw.min(0.45),
-                                Some(StrokeDash {
-                                    array: vec![3.0, 2.5],
-                                    offset: 0.0,
-                                }),
-                            );
-                        }
-                        let label = pf
-                            .placeholder_label
-                            .unwrap_or_else(|| format!("[PROXY: {}]", pf.class_name));
-                        let (cx, cy) = mat.apply(0.5 * (x0 + x1), 0.5 * (y0 + y1));
-                        let (p0x, p0y) = self.vp.world_to_pt(cx, cy);
-                        let (corner_x, corner_y) = {
-                            let (wx, wy) = mat.apply(x1, y1);
-                            self.vp.world_to_pt(wx, wy)
-                        };
-                        let box_w_pt = (corner_x - p0x).abs() * 2.0;
-                        let box_h_pt = (corner_y - p0y).abs() * 2.0;
-                        if box_w_pt >= 24.0 && box_h_pt >= 10.0 {
-                            let h_cad = ((box_h_pt * 0.35).clamp(4.0, 9.0) as f64) / self.vp.scale.max(1e-9);
-                            self.draw_text_styled(
-                                &label,
-                                cx,
-                                cy,
-                                h_cad,
-                                0.0,
-                                0.85,
-                                0.5,
-                                0.5,
-                                None,
-                                [110, 125, 145],
-                            );
+                        if let Some(path) = pb.finish() {
+                            self.fill_path(&path, bg_rgb, 1.0, FillRule::NonZero);
                         }
                     }
                 }
+                RichPrimitive::RasterQuad { spec, decoded, .. } => {
+                    self.emit_raster_quad(spec, decoded);
+                }
+                RichPrimitive::PointMarker { pos, .. } => {
+                    let rgb_col = self.lut.resolve_resolved(style.color);
+                    let (cx, cy) = self.vp.world_to_pt(pos[0], pos[1]);
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(cx - 1.2, cy);
+                    pb.line_to(cx + 1.2, cy);
+                    pb.move_to(cx, cy - 1.2);
+                    pb.line_to(cx, cy + 1.2);
+                    if let Some(path) = pb.finish() {
+                        self.stroke_path(&path, rgb_col, 0.35, alpha_f, None);
+                    }
+                }
+                RichPrimitive::PositionedText {
+                    text,
+                    anchor_world,
+                    height_world,
+                    width_factor,
+                    rotation_rad,
+                    align_x,
+                    align_y,
+                    underlined,
+                    ..
+                } => {
+                    let rgb_col = self.lut.resolve_resolved(style.color);
+                    self.draw_text_line(
+                        text,
+                        *anchor_world,
+                        *height_world,
+                        *rotation_rad,
+                        *width_factor,
+                        *align_x,
+                        *align_y,
+                        *underlined,
+                        rgb_col,
+                    );
+                }
             }
-            _ => {}
+
+            self.pop_clips(clips_pushed);
         }
+        self.close_ocg_layer();
     }
 
     fn draw_coord_grid(&mut self, target_bbox: (f64, f64, f64, f64), divisions: usize) {
         let divs = divisions.clamp(2, 8);
         let grid_col = match self.lut.theme {
-            ThemeMode::Dark => [95, 115, 140],
-            _ => [180, 192, 206],
+            ThemeMode::Dark => (95, 115, 140),
+            _ => (180, 192, 206),
         };
         let label_col = match self.lut.theme {
-            ThemeMode::Dark => [215, 225, 238],
-            _ => [60, 72, 88],
+            ThemeMode::Dark => (215, 225, 238),
+            _ => (60, 72, 88),
         };
         let (x0, y0, x1, y1) = target_bbox;
         let dx = (x1 - x0).max(1e-6);
@@ -1987,6 +859,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
                 &p,
                 grid_col,
                 0.35,
+                1.0,
                 Some(StrokeDash {
                     array: vec![2.5, 2.5],
                     offset: 0.0,
@@ -1996,7 +869,7 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
         if let Some(font) = self.font.clone() {
             self.surface.set_stroke(None);
             self.surface.set_fill(Some(Fill {
-                paint: rgb::Color::new(label_col[0], label_col[1], label_col[2]).into(),
+                paint: rgb::Color::new(label_col.0, label_col.1, label_col.2).into(),
                 opacity: NormalizedF32::ONE,
                 rule: FillRule::NonZero,
             }));
@@ -2029,138 +902,54 @@ impl<'a, 'b> PdfCtx<'a, 'b> {
     }
 }
 
-fn compute_layout_target_bbox(
-    doc: &CadDocument,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_map: &XClipMap,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
-    bbox_opt: Option<(f64, f64, f64, f64)>,
-) -> Result<(f64, f64, f64, f64), String> {
-    if let Some((x0, y0, x1, y1)) = bbox_opt {
-        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
-        }
-        return Ok((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
-    }
-    let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
-    let mut vis_count = 0usize;
-    for &e in ents {
-        if !entity_is_visible(e, layer_states) {
-            continue;
-        }
-        vis_count += 1;
-        if let Some(eb) =
-            entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_map), cos_a, sin_a, do_rot)
-        {
-            boxes.push(eb);
-        }
-    }
-    if vis_count <= 4 {
-        let mut expanded = Vec::new();
-        for &e in ents {
-            if !entity_is_visible(e, layer_states) {
-                continue;
-            }
-            if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs_indexed(doc, xclip_map, ins).is_none() {
-                    expand_insert_boxes_for_smart_bbox(
-                        doc,
-                        ins,
-                        layer_states,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                        0,
-                        &mut expanded,
-                    );
-                }
-            }
-        }
-        if expanded.len() >= 12 {
-            boxes = expanded;
-        }
-    }
-    let Some(b) = compute_smart_bbox_rs(&boxes) else {
-        return Err("Empty drawing: no drawable bounding box".to_string());
-    };
-    Ok((b.xmin, b.ymin, b.xmax, b.ymax))
-}
-
 #[allow(clippy::too_many_arguments)]
-fn render_layout_into_pdf_doc(
+fn render_prepared_into_pdf_doc<'a>(
     pdf_doc: &mut Document,
-    doc: &CadDocument,
-    raw_layout: &str,
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
     label: &str,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    auto_rotate: bool,
     theme: ThemeMode,
     ctb: Option<&CtbMap>,
     bbox_opt: Option<(f64, f64, f64, f64)>,
     font: Option<KrillaFont>,
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    layer_names: &mut Vec<String>,
+    layer_map: &mut HashMap<String, usize>,
 ) -> Result<PdfPageInfo, String> {
-    let ucs_deg = if auto_rotate {
-        detect_ucs_deg(doc, raw_layout, ents, layer_states)
+    let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
+        }
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+    } else if let Some(sb) = prepared.smart_bbox {
+        sb
     } else {
-        0.0
+        return Err("Empty drawing: no drawable bounding box".to_string());
     };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
-    let mut vis_count = 0usize;
-    let mut ps_viewports: Vec<&acadrust::entities::Viewport> = Vec::new();
-    let is_paperspace = !raw_layout.eq_ignore_ascii_case("Model");
-    for &e in ents {
-        if !entity_is_visible(e, layer_states) {
-            continue;
-        }
-        vis_count += 1;
-        if is_paperspace {
-            if let EntityType::Viewport(vpe) = e {
-                if is_renderable_ps_viewport(vpe) {
-                    ps_viewports.push(vpe);
-                }
-            }
-        }
-    }
+    let vp = PdfViewport::from_bbox(target_bbox, prepared.ucs_deg);
+    let margin = 8.0 / vp.scale.max(1e-9);
+    let opts = RichBuildOptions {
+        px_per_unit: vp.scale,
+        cull_bbox: Some([
+            target_bbox.0 - margin,
+            target_bbox.1 - margin,
+            target_bbox.2 + margin,
+            target_bbox.3 + margin,
+        ]),
+        view_span_world: ((vp.width_pt.max(vp.height_pt) as f64) / vp.scale.max(1e-9)) * 2.0,
+        allow_subpixel_cull: true,
+        allow_mega_guard: true,
+        text_only: false,
+        expand_complex_linetypes: true,
+        generate_hatch_patterns: true,
+        decode_rasters: true,
+        shx_dir: None,
+    };
+    let ir = build_rich_scene_ir_prepared(doc, parent_path, prepared, &opts);
 
-    let xclip_map = XClipMap::from_doc(doc);
-    let mut target_bbox = compute_layout_target_bbox(
-        doc,
-        ents,
-        layer_states,
-        blk_bboxes,
-        &xclip_map,
-        cos_a,
-        sin_a,
-        do_rot,
-        bbox_opt,
-    )?;
-
-    // Expand bbox with PaperSpace viewport frames when uncropped
-    if bbox_opt.is_none() && !ps_viewports.is_empty() {
-        for vpe in &ps_viewports {
-            let vx0 = vpe.center.x - vpe.width * 0.5;
-            let vy0 = vpe.center.y - vpe.height * 0.5;
-            let vx1 = vpe.center.x + vpe.width * 0.5;
-            let vy1 = vpe.center.y + vpe.height * 0.5;
-            target_bbox.0 = target_bbox.0.min(vx0);
-            target_bbox.1 = target_bbox.1.min(vy0);
-            target_bbox.2 = target_bbox.2.max(vx1);
-            target_bbox.3 = target_bbox.3.max(vy1);
-        }
-    }
-
-    let vp = PdfViewport::from_bbox(target_bbox, do_rot, cos_a, sin_a);
     let mut page = pdf_doc.start_page_with(
         PageSettings::from_wh(vp.width_pt, vp.height_pt)
             .ok_or_else(|| "Invalid PDF page size".to_string())?,
@@ -2186,131 +975,33 @@ fn render_layout_into_pdf_doc(
     }
 
     let lut = PaletteLut::new_with_ctb(theme, ctb);
-    let def_t = lut.resolve(Color::Index(7), "0", layer_states, (22, 27, 34));
-    let default_rgb = [def_t.0, def_t.1, def_t.2];
-    let (lt_dashes, lt_by_handle) = build_linetype_tables(doc);
-    let ltscale_global = if doc.header.linetype_scale.is_finite() && doc.header.linetype_scale > 1e-6 {
-        doc.header.linetype_scale
+    let base_lw = if prepared.visible_entities > 60_000 {
+        0.26
     } else {
-        1.0
+        0.36
     };
-    let mut stack = HashSet::new();
 
     let (drawn, text_drawn) = {
-        let mut ctx = PdfCtx {
-            doc,
-            layer_states,
-            text_styles: build_text_style_map(doc),
-            text_style_fonts: build_text_style_font_map(doc),
-            xclip_map: &xclip_map,
-            lt_dashes,
-            lt_by_handle,
-            ltscale_global,
-            lut,
+        let mut emitter = PdfEmitter::new(
+            &ir,
+            &lut,
             vp,
-            surface: &mut surface,
+            &mut surface,
             font,
-            base_lw: if vis_count > 60_000 { 0.26 } else { 0.36 },
-            skip_hatch: vis_count > 250_000,
-            subpixel_cull: vis_count > 60_000,
-            vp_frozen_layers: HashSet::new(),
-            drawn: 0,
-            text_drawn: 0,
-        };
+            base_lw,
+            layer_names,
+            layer_map,
+        );
+        emitter.emit_all();
 
-        // 1. Render PaperSpace VIEWPORTs first (clipped to each viewport paper rect)
-        if !ps_viewports.is_empty() {
-            if let Some(msp_br) = doc.block_records.get("*Model_Space") {
-                let msp_ents = layout_entities(doc, msp_br.handle);
-                for vpe in &ps_viewports {
-                    let vx0 = vpe.center.x - vpe.width * 0.5;
-                    let vy0 = vpe.center.y - vpe.height * 0.5;
-                    let vx1 = vpe.center.x + vpe.width * 0.5;
-                    let vy1 = vpe.center.y + vpe.height * 0.5;
-                    let (px0, py0) = ctx.vp.world_to_pt(vx0, vy0);
-                    let (px1, py1) = ctx.vp.world_to_pt(vx1, vy1);
-                    let Some(clip_rect) = Rect::from_ltrb(
-                        px0.min(px1),
-                        py0.min(py1),
-                        px0.max(px1),
-                        py0.max(py1),
-                    ) else {
-                        continue;
-                    };
-                    let mut cpb = PathBuilder::new();
-                    cpb.push_rect(clip_rect);
-                    let Some(clip_path) = cpb.finish() else {
-                        continue;
-                    };
-                    ctx.vp_frozen_layers.clear();
-                    for fh in &vpe.frozen_layers {
-                        if let Some(ly) = doc.layers.iter().find(|l| l.handle == *fh) {
-                            ctx.vp_frozen_layers.insert(ly.name.to_ascii_lowercase());
-                        }
-                    }
-                    ctx.surface.push_clip_path(&clip_path, &FillRule::NonZero);
-                    let vp_mat = viewport_model_to_paper_mat(vpe);
-                    let old_cull = ctx.subpixel_cull;
-                    ctx.subpixel_cull = msp_ents.len() > 60_000;
-                    for &me in &msp_ents {
-                        ctx.draw_entity(me, vp_mat, default_rgb, "continuous", "", 0, &mut stack);
-                    }
-                    ctx.subpixel_cull = old_cull;
-                    ctx.surface.pop();
-                    ctx.vp_frozen_layers.clear();
-                }
-            }
-        }
-
-        // 2. Render active layout entities
-        for &e in ents {
-            if !entity_is_visible(e, layer_states) {
-                continue;
-            }
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                doc,
-                e,
-                blk_bboxes,
-                Some(&xclip_map),
-                cos_a,
-                sin_a,
-                do_rot,
-            ) {
-                if !vp.box_intersects(eb) {
-                    continue;
-                }
-                if ctx.subpixel_cull
-                    && !matches!(
-                        e,
-                        EntityType::Text(_)
-                            | EntityType::MText(_)
-                            | EntityType::AttributeEntity(_)
-                            | EntityType::Tolerance(_)
-                            | EntityType::Table(_)
-                            | EntityType::Dimension(_)
-                            | EntityType::MultiLeader(_)
-                            | EntityType::Point(_)
-                            | EntityType::Ray(_)
-                            | EntityType::XLine(_)
-                    )
-                    && (eb.2 - eb.0) * vp.scale < 0.25
-                    && (eb.3 - eb.1) * vp.scale < 0.25
-                {
-                    continue;
-                }
-            }
-            ctx.draw_entity(e, Mat2D::identity(), default_rgb, "continuous", "", 0, &mut stack);
-        }
-
-        // 3. Optional wavy scalloped revision cloud overlays (for `diff --pdf`)
         for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
-            let (px0, py0) = ctx.vp.world_to_pt(rx0, ry0);
-            let (px1, py1) = ctx.vp.world_to_pt(rx1, ry1);
+            let (px0, py0) = emitter.vp.world_to_pt(rx0, ry0);
+            let (px1, py1) = emitter.vp.world_to_pt(rx1, ry1);
             let lx = px0.min(px1) - 5.0;
             let rx = px0.max(px1) + 5.0;
             let ty = py0.min(py1) - 5.0;
             let by = py0.max(py1) + 5.0;
-            let cloud_pts = crate::render::scalloped_revcloud_pts(lx, ty, rx, by);
+            let cloud_pts = scalloped_revcloud_pts(lx, ty, rx, by);
             if cloud_pts.len() >= 3 {
                 let mut pb = PathBuilder::new();
                 pb.move_to(cloud_pts[0].0, cloud_pts[0].1);
@@ -2319,33 +1010,50 @@ fn render_layout_into_pdf_doc(
                 }
                 pb.close();
                 if let Some(p) = pb.finish() {
-                    ctx.fill_path(&p, rgb_col, 0.12, FillRule::NonZero);
-                    ctx.stroke_path(&p, rgb_col, 1.35, None);
+                    let col = (rgb_col[0], rgb_col[1], rgb_col[2]);
+                    emitter.fill_path(&p, col, 0.12, FillRule::NonZero);
+                    emitter.stroke_path(&p, col, 1.35, 1.0, None);
                 }
             }
         }
 
-        // 4. Optional CAD coordinate grid
         if coord_grid {
-            ctx.draw_coord_grid(target_bbox, 4);
+            emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (ctx.drawn, ctx.text_drawn)
+        (emitter.drawn, emitter.text_drawn)
     };
 
     surface.finish();
     page.finish();
 
     Ok(PdfPageInfo {
-        layout: decode_cad_text_rs(raw_layout),
+        layout: prepared.decoded_layout.clone(),
         label: label.to_string(),
         width_pt: vp.width_pt,
         height_pt: vp.height_pt,
         bbox: [target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3],
-        visible_entities: vis_count,
+        visible_entities: prepared.visible_entities,
         drawn_primitives: drawn,
         text_drawn,
     })
+}
+
+fn attach_page_outlines(pdf_doc: &mut Document, pages: &[PdfPageInfo]) {
+    if pages.len() <= 1 {
+        return;
+    }
+    let mut outline = Outline::new();
+    for (idx, info) in pages.iter().enumerate() {
+        let title = if info.label.is_empty() {
+            info.layout.clone()
+        } else {
+            info.label.clone()
+        };
+        let dest = XyzDestination::new(idx, Point::from_xy(0.0, 0.0));
+        outline.push_child(OutlineNode::new(title, dest));
+    }
+    pdf_doc.set_outline(outline);
 }
 
 fn parse_theme(s: &str) -> ThemeMode {
@@ -2368,9 +1076,8 @@ pub fn export_pdf_impl(
     ctb_path: Option<&str>,
     coord_grid: bool,
 ) -> Result<PdfExportOutcome, String> {
-    let (doc, _probe, doc_hit) = load_cached_doc(Path::new(path_str))?;
-    let layer_states = build_layer_states(&doc);
-    let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
+    let path = Path::new(path_str);
+    let (doc, _probe, doc_hit) = load_cached_doc(path)?;
     let theme = parse_theme(theme_str);
     let ctb = match ctb_path {
         Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
@@ -2379,8 +1086,11 @@ pub fn export_pdf_impl(
     let font = load_krilla_font(font_path);
     let mut pdf_doc = Document::new();
     let mut pages = Vec::new();
+    let mut layer_names: Vec<String> = Vec::new();
+    let mut layer_map: HashMap<String, usize> = HashMap::new();
 
     if layout_arg.eq_ignore_ascii_case("all") {
+        let layer_states = build_layer_states(&doc);
         let all_layouts = collect_layouts(&doc);
         for (raw_name, br_h) in all_layouts {
             let ents = layout_entities(&doc, br_h);
@@ -2389,21 +1099,30 @@ pub fn export_pdf_impl(
                 continue;
             }
             let decoded = decode_cad_text_rs(&raw_name);
-            if let Ok(info) = render_layout_into_pdf_doc(
+            let prepared = PreparedLayout::prepare_for_block(
+                &doc,
+                path,
+                raw_name,
+                br_h,
+                ents,
+                layer_states.clone(),
+                auto_rotate,
+                true,
+            );
+            if let Ok(info) = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
                 &doc,
-                &raw_name,
+                path,
+                &prepared,
                 &decoded,
-                &ents,
-                &layer_states,
-                &blk_bboxes,
-                auto_rotate,
                 theme,
                 ctb.as_ref(),
                 None,
                 font.clone(),
                 coord_grid,
                 &[],
+                &mut layer_names,
+                &mut layer_map,
             ) {
                 pages.push(info);
             }
@@ -2412,31 +1131,31 @@ pub fn export_pdf_impl(
             return Err("No non-empty layouts found for --layout all".to_string());
         }
     } else {
-        let (raw_layout, _br_h, ents, _summaries) =
-            resolve_active_layout(&doc, layout_arg, &layer_states)?;
-        let decoded = decode_cad_text_rs(&raw_layout);
-        let info = render_layout_into_pdf_doc(
+        let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_opt.is_none())?;
+        let label = prepared.decoded_layout.clone();
+        let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
             &doc,
-            &raw_layout,
-            &decoded,
-            &ents,
-            &layer_states,
-            &blk_bboxes,
-            auto_rotate,
+            path,
+            &prepared,
+            &label,
             theme,
             ctb.as_ref(),
             bbox_opt,
             font,
             coord_grid,
             &[],
+            &mut layer_names,
+            &mut layer_map,
         )?;
         pages.push(info);
     }
 
-    let pdf_bytes = pdf_doc
+    attach_page_outlines(&mut pdf_doc, &pages);
+    let raw_pdf_bytes = pdf_doc
         .finish()
         .map_err(|e| format!("krilla PDF finalize failed: {e:?}"))?;
+    let pdf_bytes = inject_pdf_ocg_layers(raw_pdf_bytes, &layer_names);
     let out_p = Path::new(out_path_str);
     if let Some(parent) = out_p.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2468,11 +1187,21 @@ pub fn export_pdf_frames(
     font_path: Option<&str>,
     ctb_path: Option<&str>,
 ) -> Result<PdfExportOutcome, String> {
-    let (doc, _probe, doc_hit) = load_cached_doc(Path::new(path_str))?;
+    let path = Path::new(path_str);
+    let (doc, _probe, doc_hit) = load_cached_doc(path)?;
     let layer_states = build_layer_states(&doc);
-    let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
-    let (raw_layout, _br_h, ents, _summaries) =
+    let (raw_layout, br_h, ents, _summaries) =
         resolve_active_layout(&doc, layout_arg, &layer_states)?;
+    let prepared = PreparedLayout::prepare_for_block(
+        &doc,
+        path,
+        raw_layout,
+        br_h,
+        ents,
+        layer_states,
+        auto_rotate,
+        false,
+    );
     let theme = parse_theme(theme_str);
     let ctb = match ctb_path {
         Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
@@ -2481,30 +1210,33 @@ pub fn export_pdf_frames(
     let font = load_krilla_font(font_path);
     let mut pdf_doc = Document::new();
     let mut pages = Vec::with_capacity(frames.len());
+    let mut layer_names: Vec<String> = Vec::new();
+    let mut layer_map: HashMap<String, usize> = HashMap::new();
 
     for (label, bbox) in frames {
-        let info = render_layout_into_pdf_doc(
+        let info = render_prepared_into_pdf_doc(
             &mut pdf_doc,
             &doc,
-            &raw_layout,
+            path,
+            &prepared,
             label,
-            &ents,
-            &layer_states,
-            &blk_bboxes,
-            auto_rotate,
             theme,
             ctb.as_ref(),
             Some(*bbox),
             font.clone(),
             false,
             &[],
+            &mut layer_names,
+            &mut layer_map,
         )?;
         pages.push(info);
     }
 
-    let pdf_bytes = pdf_doc
+    attach_page_outlines(&mut pdf_doc, &pages);
+    let raw_pdf_bytes = pdf_doc
         .finish()
         .map_err(|e| format!("krilla PDF finalize failed: {e:?}"))?;
+    let pdf_bytes = inject_pdf_ocg_layers(raw_pdf_bytes, &layer_names);
     let out_p = Path::new(out_path_str);
     if let Some(parent) = out_p.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2535,33 +1267,33 @@ pub fn export_diff_redline_pdf(
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     font_path: Option<&str>,
 ) -> Result<PdfExportOutcome, String> {
-    let (doc, _probe, doc_hit) = load_cached_doc(Path::new(path_b))?;
-    let layer_states = build_layer_states(&doc);
-    let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
-    let (raw_layout, _br_h, ents, _summaries) =
-        resolve_active_layout(&doc, layout_arg, &layer_states)?;
+    let path = Path::new(path_b);
+    let (doc, _probe, doc_hit) = load_cached_doc(path)?;
+    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
     let theme = parse_theme(theme_str);
     let font = load_krilla_font(font_path);
     let mut pdf_doc = Document::new();
-    let info = render_layout_into_pdf_doc(
+    let mut layer_names: Vec<String> = Vec::new();
+    let mut layer_map: HashMap<String, usize> = HashMap::new();
+    let info = render_prepared_into_pdf_doc(
         &mut pdf_doc,
         &doc,
-        &raw_layout,
+        path,
+        &prepared,
         "DIFF_REDLINE",
-        &ents,
-        &layer_states,
-        &blk_bboxes,
-        auto_rotate,
         theme,
         None,
         None,
         font,
         false,
         revcloud_boxes,
+        &mut layer_names,
+        &mut layer_map,
     )?;
-    let pdf_bytes = pdf_doc
+    let raw_pdf_bytes = pdf_doc
         .finish()
         .map_err(|e| format!("krilla diff PDF finalize failed: {e:?}"))?;
+    let pdf_bytes = inject_pdf_ocg_layers(raw_pdf_bytes, &layer_names);
     let out_p = Path::new(out_path_str);
     if let Some(parent) = out_p.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2578,4 +1310,441 @@ pub fn export_diff_redline_pdf(
         size_kb,
         doc_cache_hit: doc_hit,
     })
+}
+
+// ============================================================================
+// PDF 1.5 Optional Content Groups (/OCProperties & /OC BDC..EMC) Incremental Injector
+// ============================================================================
+
+fn encode_pdf_utf16be_hex(s: &str) -> String {
+    let mut out = String::with_capacity(6 + s.len() * 4);
+    out.push_str("<FEFF");
+    for u in s.encode_utf16() {
+        out.push_str(&format!("{u:04X}"));
+    }
+    out.push('>');
+    out
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_subslice_rev(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn parse_u32_after(haystack: &[u8], key: &[u8]) -> Option<u32> {
+    let pos = find_subslice(haystack, key)?;
+    let mut i = pos + key.len();
+    while i < haystack.len() && haystack[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < haystack.len() && haystack[i].is_ascii_digit() {
+        i += 1;
+    }
+    std::str::from_utf8(&haystack[start..i]).ok()?.parse::<u32>().ok()
+}
+
+fn parse_xref_offsets(pdf: &[u8], xref_pos: usize) -> HashMap<u32, usize> {
+    let mut map = HashMap::new();
+    let Some(slice) = pdf.get(xref_pos..) else {
+        return map;
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return map;
+    };
+    if first.trim() != "xref" {
+        return map;
+    }
+    while let Some(hdr) = lines.next() {
+        let ht = hdr.trim();
+        if ht.starts_with("trailer") {
+            break;
+        }
+        let mut parts = ht.split_whitespace();
+        let (Some(start_s), Some(cnt_s)) = (parts.next(), parts.next()) else {
+            break;
+        };
+        let (Ok(start_id), Ok(cnt)) = (start_s.parse::<u32>(), cnt_s.parse::<u32>()) else {
+            break;
+        };
+        for idx in 0..cnt {
+            let Some(entry) = lines.next() else {
+                break;
+            };
+            let mut ep = entry.split_whitespace();
+            if let (Some(off_s), Some(_gen_s), Some("n")) = (ep.next(), ep.next(), ep.next()) {
+                if let Ok(off) = off_s.parse::<usize>() {
+                    map.insert(start_id + idx, off);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn extract_obj_body<'a>(pdf: &'a [u8], off: usize) -> Option<&'a [u8]> {
+    let slice = pdf.get(off..)?;
+    let obj_kw = find_subslice(slice, b"obj")?;
+    let body_start = obj_kw + 3;
+    let end_kw = find_subslice(&slice[body_start..], b"endobj")?;
+    Some(&slice[body_start..body_start + end_kw])
+}
+
+/// Replace our off-canvas `-912345 -912345 m <x1> -912345 l` sentinel draws with true
+/// PDF Optional Content marked-content sequences (`/OC /OC<idx> BDC ... EMC`).
+fn rewrite_stream_with_ocg_markers(stream_bytes: &[u8], max_layers: usize) -> (Vec<u8>, bool) {
+    let text = String::from_utf8_lossy(stream_bytes);
+    if !text.contains("-912345 -912345 m") {
+        return (stream_bytes.to_vec(), false);
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(stream_bytes.len() + 256);
+    let mut ocg_open = false;
+    let mut touched = false;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        // Check if current line starts a sentinel draw block:
+        // krilla emits either a standalone line or `q ... -912345 -912345 m <x1> -912345 l S Q`
+        let line = lines[i];
+        let trimmed = line.trim();
+        let is_q_sentinel = (trimmed == "q" || trimmed.starts_with("q "))
+            && (0..=6).any(|k| {
+                lines
+                    .get(i + k)
+                    .is_some_and(|l| l.contains("-912345 -912345 m"))
+            });
+        if is_q_sentinel || trimmed.contains("-912345 -912345 m") {
+            let mut end_idx = i;
+            let mut sentinel_x1: Option<f64> = None;
+            let scan_limit = (i + 12).min(lines.len());
+            for j in i..scan_limit {
+                let lj = lines[j].trim();
+                if let Some(pos) = lj.find("-912345 -912345 m") {
+                    let after = &lj[pos + "-912345 -912345 m".len()..];
+                    if let Some(tok) = after.split_whitespace().next() {
+                        sentinel_x1 = tok.parse::<f64>().ok();
+                    }
+                }
+                end_idx = j;
+                if is_q_sentinel && (lj == "Q" || lj.ends_with(" Q")) {
+                    break;
+                }
+                if !is_q_sentinel && (lj.ends_with(" S") || lj == "S" || lj.ends_with(" Q")) {
+                    break;
+                }
+            }
+            if let Some(x1) = sentinel_x1 {
+                touched = true;
+                if x1 < -912_345.5 {
+                    let layer_idx = ((-912_345.0 - x1).round() as isize - 1).max(0) as usize;
+                    if layer_idx < max_layers {
+                        if ocg_open {
+                            out.push_str("EMC\n");
+                        }
+                        out.push_str(&format!("/OC /OC{layer_idx} BDC\n"));
+                        ocg_open = true;
+                    }
+                } else if x1 > -912_344.5 && ocg_open {
+                    out.push_str("EMC\n");
+                    ocg_open = false;
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+        i += 1;
+    }
+
+    if ocg_open {
+        out.push_str("EMC\n");
+    }
+    (out.into_bytes(), touched)
+}
+
+/// Append a standards-compliant PDF 1.5 incremental update adding `/OCProperties`, `/Type /OCG`
+/// layer objects, page `/Resources /Properties`, and per-layer `/OC /OCn BDC ... EMC` streams.
+fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
+    if layer_names.is_empty() {
+        return pdf;
+    }
+    let Some(startxref_pos) = find_subslice_rev(&pdf, b"startxref") else {
+        return pdf;
+    };
+    let tail = &pdf[startxref_pos..];
+    let Some(prev_xref) = parse_u32_after(tail, b"startxref") else {
+        return pdf;
+    };
+    let Some(trailer_pos) = find_subslice_rev(&pdf[..startxref_pos], b"trailer") else {
+        return pdf;
+    };
+    let trailer_slice = &pdf[trailer_pos..startxref_pos];
+    let Some(orig_size) = parse_u32_after(trailer_slice, b"/Size") else {
+        return pdf;
+    };
+    let Some(root_id) = parse_u32_after(trailer_slice, b"/Root") else {
+        return pdf;
+    };
+
+    let xref_map = parse_xref_offsets(&pdf, prev_xref as usize);
+    let Some(&root_off) = xref_map.get(&root_id) else {
+        return pdf;
+    };
+    let Some(root_body) = extract_obj_body(&pdf, root_off) else {
+        return pdf;
+    };
+    let root_body_vec = root_body.to_vec();
+
+    // Find all /Type/Page objects and collect their (resources_id, contents_id)
+    let mut page_res_ids: Vec<u32> = Vec::new();
+    let mut page_cnt_ids: Vec<u32> = Vec::new();
+    let mut sorted_ids: Vec<u32> = xref_map.keys().copied().collect();
+    sorted_ids.sort_unstable();
+    for oid in sorted_ids {
+        let Some(&off) = xref_map.get(&oid) else {
+            continue;
+        };
+        let Some(body) = extract_obj_body(&pdf, off) else {
+            continue;
+        };
+        let is_page = (find_subslice(body, b"/Type/Page").is_some()
+            || find_subslice(body, b"/Type /Page").is_some())
+            && find_subslice(body, b"/Type/Pages").is_none()
+            && find_subslice(body, b"/Type /Pages").is_none();
+        if !is_page {
+            continue;
+        }
+        if let Some(rid) = parse_u32_after(body, b"/Resources") {
+            if !page_res_ids.contains(&rid) {
+                page_res_ids.push(rid);
+            }
+        }
+        if let Some(cid) = parse_u32_after(body, b"/Contents") {
+            if !page_cnt_ids.contains(&cid) {
+                page_cnt_ids.push(cid);
+            }
+        }
+    }
+
+    // Prepare updated objects: (obj_id, raw_body_bytes)
+    let mut updates: Vec<(u32, Vec<u8>)> = Vec::new();
+
+    // 1. Allocate one /Type /OCG indirect object per CAD layer
+    let ocg_base_id = orig_size;
+    let mut ocg_refs = String::new();
+    let mut props_entries = String::new();
+    for (idx, name) in layer_names.iter().enumerate() {
+        let oid = ocg_base_id + (idx as u32);
+        let hex_name = encode_pdf_utf16be_hex(name);
+        let ocg_dict = format!("<</Type/OCG/Name{hex_name}>>");
+        updates.push((oid, ocg_dict.into_bytes()));
+        if !ocg_refs.is_empty() {
+            ocg_refs.push(' ');
+        }
+        ocg_refs.push_str(&format!("{oid} 0 R"));
+        props_entries.push_str(&format!("/OC{idx} {oid} 0 R"));
+    }
+
+    // 2. Update Catalog (/Root) with /OCProperties
+    let Some(root_close) = find_subslice_rev(&root_body_vec, b">>") else {
+        return pdf;
+    };
+    let oc_props = format!(
+        "/OCProperties<</OCGs[{ocg_refs}]/D<</Name(CAD Layers)/BaseState/ON/Order[{ocg_refs}]/ON[{ocg_refs}]>>>>"
+    );
+    let mut new_root = Vec::with_capacity(root_body_vec.len() + oc_props.len());
+    new_root.extend_from_slice(&root_body_vec[..root_close]);
+    new_root.extend_from_slice(oc_props.as_bytes());
+    new_root.extend_from_slice(&root_body_vec[root_close..]);
+    updates.push((root_id, new_root));
+
+    // 3. Update each page's /Resources dict with /Properties << /OC0 .. >>
+    for rid in page_res_ids {
+        let Some(&roff) = xref_map.get(&rid) else {
+            continue;
+        };
+        let Some(rbody) = extract_obj_body(&pdf, roff) else {
+            continue;
+        };
+        let Some(rclose) = find_subslice_rev(rbody, b">>") else {
+            continue;
+        };
+        let prop_str = format!("/Properties<<{props_entries}>>");
+        let mut new_res = Vec::with_capacity(rbody.len() + prop_str.len());
+        new_res.extend_from_slice(&rbody[..rclose]);
+        new_res.extend_from_slice(prop_str.as_bytes());
+        new_res.extend_from_slice(&rbody[rclose..]);
+        updates.push((rid, new_res));
+    }
+
+    // 4. Rewrite each page's /Contents stream replacing sentinels with /OC /OCk BDC..EMC
+    for cid in page_cnt_ids {
+        let Some(&coff) = xref_map.get(&cid) else {
+            continue;
+        };
+        let Some(cbody) = extract_obj_body(&pdf, coff) else {
+            continue;
+        };
+        let Some(st_pos) = find_subslice(cbody, b"stream") else {
+            continue;
+        };
+        let mut data_start = st_pos + 6;
+        if cbody.get(data_start) == Some(&b'\r') {
+            data_start += 1;
+        }
+        if cbody.get(data_start) == Some(&b'\n') {
+            data_start += 1;
+        }
+        let Some(end_st) = find_subslice_rev(cbody, b"endstream") else {
+            continue;
+        };
+        if end_st <= data_start {
+            continue;
+        }
+        let mut raw_stream = &cbody[data_start..end_st];
+        while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
+            raw_stream = &raw_stream[..raw_stream.len() - 1];
+        }
+        let is_flate = find_subslice(&cbody[..st_pos], b"/FlateDecode").is_some();
+        let inflated = if is_flate {
+            let mut dec = ZlibDecoder::new(raw_stream);
+            let mut buf = Vec::new();
+            if dec.read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            buf
+        } else {
+            raw_stream.to_vec()
+        };
+        let (rewritten, touched) = rewrite_stream_with_ocg_markers(&inflated, layer_names.len());
+        if !touched {
+            continue;
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        if enc.write_all(&rewritten).is_err() {
+            continue;
+        }
+        let Ok(compressed) = enc.finish() else {
+            continue;
+        };
+        let mut new_cnt = Vec::with_capacity(compressed.len() + 64);
+        new_cnt.extend_from_slice(
+            format!("<</Length {}/Filter/FlateDecode>>\nstream\n", compressed.len()).as_bytes(),
+        );
+        new_cnt.extend_from_slice(&compressed);
+        new_cnt.extend_from_slice(b"\nendstream");
+        updates.push((cid, new_cnt));
+    }
+
+    // Ensure clean newline before incremental update
+    if !pdf.ends_with(b"\n") {
+        pdf.push(b'\n');
+    }
+
+    // Write all updated/new indirect objects and record exact offsets
+    updates.sort_by_key(|(id, _)| *id);
+    let mut written_offsets: Vec<(u32, usize)> = Vec::with_capacity(updates.len());
+    for (oid, body) in updates {
+        let off = pdf.len();
+        written_offsets.push((oid, off));
+        pdf.extend_from_slice(format!("{oid} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(&body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+
+    // Write incremental xref table grouped into contiguous subsections
+    let new_xref_pos = pdf.len();
+    pdf.extend_from_slice(b"xref\n");
+    let mut idx = 0usize;
+    while idx < written_offsets.len() {
+        let start_id = written_offsets[idx].0;
+        let mut end_idx = idx + 1;
+        while end_idx < written_offsets.len()
+            && written_offsets[end_idx].0 == written_offsets[end_idx - 1].0 + 1
+        {
+            end_idx += 1;
+        }
+        let count = end_idx - idx;
+        pdf.extend_from_slice(format!("{start_id} {count}\n").as_bytes());
+        for &(_, off) in &written_offsets[idx..end_idx] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        idx = end_idx;
+    }
+
+    let new_size = orig_size + (layer_names.len() as u32);
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<</Size {new_size}/Prev {prev_xref}/Root {root_id} 0 R>>\nstartxref\n{new_xref_pos}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::Line;
+    use acadrust::{DxfWriter, EntityType, Layer};
+
+    #[test]
+    fn test_pdf_export_injects_ocg_layer_tree() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dxf_p = std::env::temp_dir().join(format!("cadpeek_ocg_{ts}.dxf"));
+        let pdf_p = std::env::temp_dir().join(format!("cadpeek_ocg_{ts}.pdf"));
+
+        let mut doc = CadDocument::new();
+        let _ = doc.layers.add(Layer::new("A-WALL"));
+        let _ = doc.layers.add(Layer::new("A-AXIS"));
+
+        let mut l1 = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        l1.common.layer = "A-WALL".to_string();
+        doc.add_entity(EntityType::Line(l1)).unwrap();
+
+        let mut l2 = Line::from_coords(0.0, 50.0, 0.0, 100.0, 50.0, 0.0);
+        l2.common.layer = "A-AXIS".to_string();
+        doc.add_entity(EntityType::Line(l2)).unwrap();
+        DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
+
+        let res = export_pdf_impl(
+            dxf_p.to_str().unwrap(),
+            pdf_p.to_str().unwrap(),
+            "Model",
+            false,
+            "color",
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(res.ok && res.total_pages == 1);
+
+        let bytes = fs::read(&pdf_p).unwrap();
+        assert!(find_subslice(&bytes, b"/OCProperties").is_some(), "missing /OCProperties");
+        assert!(find_subslice(&bytes, b"/Type/OCG").is_some(), "missing /Type/OCG");
+        assert!(find_subslice(&bytes, b"/Properties<<").is_some(), "missing /Properties");
+        assert!(find_subslice(&bytes, b"/Prev ").is_some(), "missing incremental /Prev");
+
+        let _ = fs::remove_file(&dxf_p);
+        let _ = fs::remove_file(&pdf_p);
+    }
 }

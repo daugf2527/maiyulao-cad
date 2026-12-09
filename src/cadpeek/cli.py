@@ -293,8 +293,11 @@ def cmd_search(args):
 def cmd_crop(args):
     from .core import crop_cad
 
-    bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
-    norm_bbox = _parse_box4(args.norm, "--norm") if args.norm else None
+    bbox = _parse_box4(args.bbox, "--bbox") if getattr(args, "bbox", None) else None
+    norm_bbox = _parse_box4(args.norm, "--norm") if getattr(args, "norm", None) else None
+    if bbox is None and norm_bbox is None and getattr(args, "_allow_full_sheet", False):
+        norm_bbox = (0.0, 0.0, 1.0, 1.0)
+    theme = getattr(args, "theme", "color")
     out = crop_cad(
         args.file,
         bbox=bbox,
@@ -302,15 +305,20 @@ def cmd_crop(args):
         out=args.out,
         layout=args.layout,
         auto_rotate=not args.no_auto_rotate,
-        theme=args.theme,
-        engine=args.engine,
-        full_hatch=args.full_hatch,
-        max_px=args.max_px,
-        font_dirs=_parse_font_dirs(args.font_dirs),
-        ctb=args.ctb,
-        grid=args.grid,
+        theme=theme,
+        engine=getattr(args, "engine", "auto"),
+        full_hatch=getattr(args, "full_hatch", False),
+        max_px=getattr(args, "max_px", 1200),
+        max_kb=getattr(args, "max_kb", 150),
+        font_dirs=_parse_font_dirs(getattr(args, "font_dirs", None)),
+        ctb=getattr(args, "ctb", None),
+        grid=getattr(args, "grid", False),
     )
-    print(f"Saved crop -> {out} ({out.stat().st_size / 1024:.1f} KB, theme={args.theme})")
+    size_kb = round(out.stat().st_size / 1024.0, 2)
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "out_path": str(out), "size_kb": size_kb, "theme": theme}, ensure_ascii=False))
+    else:
+        print(f"Saved crop -> {out} ({size_kb:.1f} KB, theme={theme})")
 
 
 def cmd_frames(args):
@@ -357,12 +365,12 @@ def cmd_pdf(args):
         out=args.out,
         layout=args.layout,
         auto_rotate=not args.no_auto_rotate,
-        theme=args.theme,
-        engine=args.engine,
-        full_hatch=args.full_hatch,
-        use_cache=args.use_cache,
-        font_dirs=_parse_font_dirs(args.font_dirs),
-        ctb=args.ctb,
+        theme=getattr(args, "theme", "color"),
+        engine=getattr(args, "engine", "auto"),
+        full_hatch=getattr(args, "full_hatch", False),
+        use_cache=getattr(args, "use_cache", False),
+        font_dirs=_parse_font_dirs(getattr(args, "font_dirs", None)),
+        ctb=getattr(args, "ctb", None),
         bbox=bbox,
         norm_bbox=norm_bbox,
         coord_grid=getattr(args, "grid", False),
@@ -422,7 +430,9 @@ def cmd_audit(args):
 
 
 def cmd_stats(args):
-    region_bbox = _parse_box4(args.bbox, "--bbox") if args.bbox else None
+    region_bbox = _parse_box4(args.bbox, "--bbox") if getattr(args, "bbox", None) else None
+    layers_arg = getattr(args, "layers", None)
+    layer_filter = getattr(args, "layer_filter", None) or (layers_arg[0] if layers_arg else None)
     if getattr(args, "instances", False):
         from .core import list_block_instances
 
@@ -432,7 +442,7 @@ def cmd_stats(args):
             auto_rotate=not args.no_auto_rotate,
             block_filter=getattr(args, "block", None),
             bbox=region_bbox,
-            layer_filter=args.layer_filter,
+            layer_filter=layer_filter,
             limit=getattr(args, "limit", 500),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -444,12 +454,12 @@ def cmd_stats(args):
         args.file,
         layout=args.layout,
         auto_rotate=not args.no_auto_rotate,
-        layer_filter=args.layer_filter,
+        layer_filter=layer_filter,
         region_bbox=region_bbox,
-        csv_dir=args.csv_dir,
-        csv_prefix=args.csv_prefix,
-        font_dirs=_parse_font_dirs(args.font_dirs),
-        engine=args.engine,
+        csv_dir=getattr(args, "csv_dir", None),
+        csv_prefix=getattr(args, "csv_prefix", "stats"),
+        font_dirs=_parse_font_dirs(getattr(args, "font_dirs", None)),
+        engine=getattr(args, "engine", "auto"),
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -480,6 +490,79 @@ def cmd_stats(args):
         print(f"\n[CSV Exported] blocks={res['csv_files']['blocks_csv']} | layers={res['csv_files']['layers_csv']}")
 
 
+def cmd_measure(args):
+    if getattr(args, "loops", False):
+        return cmd_loops(args)
+    return cmd_stats(args)
+
+
+def cmd_render(args):
+    out = getattr(args, "out", "") or ""
+    ext = Path(out).suffix.lower()
+    if ext == ".pdf":
+        return cmd_pdf(args)
+    if ext == ".svg":
+        return cmd_svg(args)
+    setattr(args, "_allow_full_sheet", True)
+    return cmd_crop(args)
+
+
+def cmd_axes(args):
+    from .core import extract_axes
+
+    res = extract_axes(args.file, layout=args.layout, auto_rotate=not args.no_auto_rotate)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_cross_check(args):
+    from .core import cross_check_schedule
+
+    res = cross_check_schedule(args.file, layout=args.layout, auto_rotate=not args.no_auto_rotate)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_overlay_check(args):
+    from .core import overlay_check
+
+    res = overlay_check(
+        args.files,
+        layout=args.layout,
+        auto_rotate=not args.no_auto_rotate,
+        base_layers=args.base_layers,
+        other_layers=args.other_layers,
+        clash_tol=args.clash_tol,
+        limit=args.limit,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_pmi(args):
+    from .core import extract_pmi
+
+    res = extract_pmi(args.file, layout=args.layout, auto_rotate=not args.no_auto_rotate)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_match_symbol(args):
+    from .core import match_symbol
+
+    vals = [float(x) for x in args.sample_bbox.split(",")]
+    if len(vals) != 4:
+        raise ValueError("sample_bbox must have 4 numbers: xmin,ymin,xmax,ymax")
+    res = match_symbol(
+        args.file,
+        (vals[0], vals[1], vals[2], vals[3]),
+        layout=args.layout,
+        auto_rotate=not args.no_auto_rotate,
+        min_score=args.min_score,
+        allow_scale=args.allow_scale,
+        allow_mirror=args.allow_mirror,
+        layers=args.layers,
+        limit=args.limit,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
 def cmd_diff(args):
     from .core import diff_drawings
 
@@ -489,6 +572,7 @@ def cmd_diff(args):
         layout=args.layout,
         auto_rotate=not args.no_auto_rotate,
         tol=args.tol,
+        auto_align=getattr(args, "auto_align", False),
         ignore_layers=set(args.ignore_layers) if args.ignore_layers else None,
         out_dxf=args.out_dxf,
         out_pdf=args.out_pdf,
@@ -747,7 +831,9 @@ def main(argv: list[str] | None = None):
     p_c.add_argument("--engine", choices=["auto", "rust", "ezdxf", "pymupdf", "mpl"], default="auto")
     p_c.add_argument("--full-hatch", action="store_true")
     p_c.add_argument("--max-px", type=int, default=980)
+    p_c.add_argument("--max-kb", type=int, default=150)
     p_c.add_argument("--grid", action="store_true", help="Overlay CAD coordinate ruler grid on cropped JPEG")
+    p_c.add_argument("--json", action="store_true")
     p_c.set_defaults(func=cmd_crop)
 
     p_f = sub.add_parser("frames", help="Auto-detect multi-frame sheets and optionally split into JPEGs / multi-page PDF")
@@ -805,6 +891,7 @@ def main(argv: list[str] | None = None):
     p_df.add_argument("--layout", default="auto", help="Layout name (default: auto)")
     p_df.add_argument("--no-auto-rotate", action="store_true", help="Disable automatic $UCSXDIR sheet straightening")
     p_df.add_argument("--tol", type=float, default=None, help="Geometric matching tolerance in CAD units")
+    p_df.add_argument("--auto-align", action="store_true", help="Auto-align shifted/rotated/scaled drawings via RANSAC before diffing")
     p_df.add_argument("--ignore-layer", action="append", dest="ignore_layers", default=None, help="Ignore layer during diff (repeatable)")
     p_df.add_argument("--dxf", dest="out_dxf", default=None, help="Output 5-layer revcloud redline DXF path")
     p_df.add_argument("--pdf", dest="out_pdf", default=None, help="Output OCG redline PDF path")
@@ -862,6 +949,77 @@ def main(argv: list[str] | None = None):
     p_an.add_argument("--layer", default=None, help="Target DXF annotation layer")
     p_an.add_argument("--json", action="store_true")
     p_an.set_defaults(func=cmd_annotate)
+
+    p_ms = sub.add_parser("measure", help="Unified takeoff: BOM/layer lengths or --loops closed areas")
+    add_common(p_ms)
+    p_ms.add_argument("--loops", action="store_true")
+    p_ms.add_argument("--instances", action="store_true")
+    p_ms.add_argument("--block", default=None)
+    p_ms.add_argument("--bbox", default=None)
+    p_ms.add_argument("--norm", default=None)
+    p_ms.add_argument("--layer", action="append", dest="layers", default=None)
+    p_ms.add_argument("--min-area", type=float, default=0.0)
+    p_ms.add_argument("--include-vertices", action="store_true")
+    p_ms.add_argument("--csv-dir", default=None)
+    p_ms.add_argument("--csv-prefix", default="stats")
+    p_ms.add_argument("--font-dir", action="append", dest="font_dirs", default=None)
+    p_ms.add_argument("--limit", type=int, default=200)
+    p_ms.add_argument("--engine", choices=["auto", "rust", "ezdxf"], default="auto")
+    p_ms.add_argument("--json", action="store_true")
+    p_ms.set_defaults(func=cmd_measure)
+
+    p_rn = sub.add_parser("render", help="Unified renderer: routes by -o extension (.jpg/.pdf/.svg)")
+    add_common(p_rn)
+    add_render_opts(p_rn)
+    p_rn.add_argument("-o", "--out", required=True)
+    p_rn.add_argument("--bbox", default=None)
+    p_rn.add_argument("--norm", default=None)
+    p_rn.add_argument("--theme", choices=["color", "dark", "bw"], default="color")
+    p_rn.add_argument("--max-px", type=int, default=1200)
+    p_rn.add_argument("--max-kb", type=int, default=100)
+    p_rn.add_argument("--grid", action="store_true")
+    p_rn.add_argument("--full-hatch", action="store_true")
+    p_rn.add_argument("--use-cache", action="store_true")
+    p_rn.add_argument("--engine", choices=["auto", "rust", "ezdxf"], default="auto")
+    p_rn.add_argument("--json", action="store_true")
+    p_rn.set_defaults(func=cmd_render)
+
+    p_ax = sub.add_parser("axes", help="[AEC] Extract structural axis grid (1..N, A..Z)")
+    add_common(p_ax)
+    p_ax.add_argument("--json", action="store_true")
+    p_ax.set_defaults(func=cmd_axes)
+
+    p_cc = sub.add_parser("cross-check", help="[AEC] Reconcile door/window/equipment schedules against plan")
+    add_common(p_cc)
+    p_cc.add_argument("--json", action="store_true")
+    p_cc.set_defaults(func=cmd_cross_check)
+
+    p_ov = sub.add_parser("overlay-check", help="[AEC] Multi-discipline axis-aligned overlay clash check")
+    p_ov.add_argument("files", nargs="+")
+    p_ov.add_argument("--layout", default="auto")
+    p_ov.add_argument("--no-auto-rotate", action="store_true")
+    p_ov.add_argument("--base-layer", action="append", dest="base_layers", default=None)
+    p_ov.add_argument("--other-layer", action="append", dest="other_layers", default=None)
+    p_ov.add_argument("--clash-tol", type=float, default=0.0)
+    p_ov.add_argument("--limit", type=int, default=200)
+    p_ov.add_argument("--json", action="store_true")
+    p_ov.set_defaults(func=cmd_overlay_check)
+
+    p_pmi = sub.add_parser("pmi", help="[MCAD] Extract GD&T frames, ISO 286 fits, threads, chamfers & roughness")
+    add_common(p_pmi)
+    p_pmi.add_argument("--json", action="store_true")
+    p_pmi.set_defaults(func=cmd_pmi)
+
+    p_sym = sub.add_parser("match-symbol", help="Find rotated/mirrored/scaled copies of an exploded symbol")
+    add_common(p_sym)
+    p_sym.add_argument("--sample-bbox", required=True)
+    p_sym.add_argument("--min-score", type=float, default=0.85)
+    p_sym.add_argument("--allow-scale", action="store_true")
+    p_sym.add_argument("--allow-mirror", action="store_true")
+    p_sym.add_argument("--layer", action="append", dest="layers", default=None)
+    p_sym.add_argument("--limit", type=int, default=200)
+    p_sym.add_argument("--json", action="store_true")
+    p_sym.set_defaults(func=cmd_match_symbol)
 
     p_d = sub.add_parser("doctor", help="Verify pure-Rust core, SQLite R*Tree, CJK fonts, cache & optional legacy tools")
     p_d.add_argument("--json", action="store_true")

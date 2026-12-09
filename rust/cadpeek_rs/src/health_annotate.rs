@@ -14,8 +14,8 @@ use crate::{
 use acadrust::entities::ExtendedEntityData;
 use acadrust::objects::ObjectType;
 use acadrust::{
-    CadDocument, Color, DxfVersion, DxfWriter, EntityType, Layer, Line, LwPolyline, Text, Vector2,
-    Vector3,
+    CadDocument, Color, DwgWriter, DxfVersion, DxfWriter, EntityType, Layer, Line, LwPolyline,
+    Text, Vector2, Vector3,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -981,23 +981,36 @@ pub fn annotate_review_dxf_with_opts(
         }
     }
 
-    let writer = DxfWriter::new(&doc);
-    let omissions = writer.omitted_architecture_records();
-    let omitted_arch_records = omissions.len();
-    let mut write_warnings: Vec<String> = omissions
-        .iter()
-        .take(20)
-        .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
-        .collect();
-    if omitted_arch_records > 20 {
-        write_warnings.push(format!(
-            "... and {} more omitted architecture/custom record(s)",
-            omitted_arch_records - 20
-        ));
-    }
-    writer
-        .write_to_file(out_p)
-        .map_err(|e| format!("Failed to write annotated DXF '{}': {e}", out_p.display()))?;
+    let is_dwg_out = out_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("dwg"))
+        .unwrap_or(false);
+
+    let (omitted_arch_records, write_warnings) = if is_dwg_out {
+        DwgWriter::write_to_file(out_p, &doc)
+            .map_err(|e| format!("Failed to write annotated DWG '{}': {e}", out_p.display()))?;
+        (0usize, Vec::new())
+    } else {
+        let writer = DxfWriter::new(&doc);
+        let omissions = writer.omitted_architecture_records();
+        let omitted_count = omissions.len();
+        let mut warnings: Vec<String> = omissions
+            .iter()
+            .take(20)
+            .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
+            .collect();
+        if omitted_count > 20 {
+            warnings.push(format!(
+                "... and {} more omitted architecture/custom record(s)",
+                omitted_count - 20
+            ));
+        }
+        writer
+            .write_to_file(out_p)
+            .map_err(|e| format!("Failed to write annotated DXF '{}': {e}", out_p.display()))?;
+        (omitted_count, warnings)
+    };
 
     Ok(AnnotateReviewOutcome {
         ok: true,

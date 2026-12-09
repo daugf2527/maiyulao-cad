@@ -51,14 +51,10 @@
 
 ## ✨ 核心特性
 
-- **v8.0.0 全新 Clean Scene-IR 架构 —— 通用、确定性、零领域耦合的 CAD "眼睛 + 卡尺 + 计算器"**：
-  - 完整还原 `OCS`（`normal.z = -1`）、`bulge` 圆弧插值、`XCLIP` 空间裁剪、`MINSERT` 阵列展开及 `0` 图层继承，彻底消除 Python 与 Rust 双引擎口径分裂。
-  - **ModelSpace + PaperSpace 混合提取**，所有查询接口均提供显式 `total` / `returned` / `truncated` 字段，杜绝静默截断。
-  - **三大通用 AI 原语**：
-    - `query`：基于 R*-tree 空间索引与图层/图元类型/块名的结构化实体查询（`maiyulao-cad query`）。
-    - `stats --instances`：展开后的块与 `MINSERT` 实例级坐标及 `ATTRIB` 属性清单（`maiyulao-cad stats --instances`）。
-    - `loops`：闭合多边形环提取、基于 `i_overlay` 的精确净面积并集、`$INSUNITS` 自动换算 `area_m2` 及环内文本绑定（`maiyulao-cad loops`）。
-  - **15 大工具纯 Rust MCP 完整对齐**：零 Python 原生 `maiyulao-cad mcp` 与轻量级 `pip install maiyulao-cad`（重型旧栈 `ezdxf`/`pymupdf`/`shapely` 移入可选 `[legacy]`）。
+- **v9.0.0 全新统一 `RichSceneIR` 架构 + 7 大正交 AI 原语**：
+  - 单一真源 **`RichSceneIR`** 统一驱动光栅图、矢量 PDF、SVG 与瓦片四大后端（净删 9,447+ 行重复代码），新增 `SORTENTSTABLE`（`DRAWORDER` 叠放顺序）、嵌字/嵌形复杂线型、多边形裁剪 `RasterImage` 贴图、异形 PaperSpace `VPCLIP`、`OLE2FRAME` 嵌入表渲染兜底、`MTEXT` 内联 `\H` 与自动折行、14 种全纯矢量 GD&T 形位公差框，以及 **PDF 1.5 OCG 可开关图层树**。
+  - **面向 AI Agent 收敛为 7 大正交核心动词**（`inspect` / `query` / `measure` / `render` / `audit` / `diff` / `annotate`，保留全部旧命令向后兼容），内置动态 MCP 协议协商与零领域耦合的 **上下双行/引线标注聚类（`callout_clusters`）**。
+  - **通用算量、配准与可插拔行业套件**：支持炸碎散线图块“以例找同”计数（`query --like-bbox`）、异位/异比例 RANSAC 自动对齐对比（`diff --auto-align`）、无坐标施工图控制点四参数套合卫星图与 GeoJSON 导出（`render --tiles --gcp`）、原生二进制 `.dwg` 批注写回与拆图，以及按需启用的 `--profile aec`（轴网/表图对账/叠合碰撞/天正 `TCH_*`）与 `--profile mcad`（GD&T/GB/T 1800/ISO 286 孔轴配合/粗糙度/倒角/螺纹）。
 - **~19 MB 独立单文件二进制（仅依赖 `libc / libm`）**：彻底替代传统 ~487 MB 巨无霸依赖栈（`ODAFileConverter + Qt + ezdxf + PyMuPDF + Shapely + NumPy`），体积瘦身 **25×**、实测提速 **5×～25×**，20 MB+ 超大地形管网图 2–4 秒出图绝不卡死。
 - **高保真无头 2D 渲染与可检索矢量 PDF**：
   - `acadrust` 原生直读二进制 DWG/DXF，`tiny-skia + fontdue` 无头光栅渲染，`krilla` 纯 Rust 导出矢量 PDF（自动中文字体子集化 + `ToUnicode` CMap，中文可直接复制检索）。
@@ -271,13 +267,13 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 基于 **900+ 张真实工程 DWG/DXF 图纸**（R12–R2018+，最大 41 MB / 48.6 万实体）及 [公开开源 DWG 测试集](./docs/benchmark_public_dwg_suite.md)（Autodesk / LibreCAD / mlightcad）实测：
 
-| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v8.0.0` 纯 Rust）** |
+| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v9.0.0` 纯 Rust）** |
 |---|---:|---:|
 | 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **~19 MB** 单文件（仅依赖 `libc/libm`） |
 | 900+ 真实 DWG 全量压力测试 | 20 MB+ 大图易超时卡死 | **901 / 901 全通**（中位 **31 ms / 图**） |
 | 23.6 MB 地形总图（48.6 万实体） | 超时卡死（>4 分钟未出图） | **~3.4 秒**（等高线 + 148 像素标签 + 一览表全出） |
 | 30 张未知图纸随机盲测 | 29 / 30（`222.4 s`） | **30 / 30（`25.6 s`，快 8.7×）** |
-| 自动化回归测试 | — | **80 Cargo + 221 Pytest 全绿**（`0` 处非测试 `.unwrap()`） |
+| 自动化回归测试 | — | **123 Cargo + 177 Pytest 全绿**（`0` 处非测试 `.unwrap()`） |
 
 ---
 

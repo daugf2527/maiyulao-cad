@@ -1451,6 +1451,28 @@ impl ShxFontRegistry {
             missing_chars,
         })
     }
+
+    /// Decode a glyph from a loaded `.shx` font if available, falling back to the built-in
+    /// single-stroke engineering font when `font_name` is a known single-stroke SHX font.
+    pub fn decode_glyph_with_builtin(
+        &self,
+        font_name: &str,
+        ch: char,
+        height: f64,
+        width_factor: f64,
+    ) -> Option<ShxGlyphStrokes> {
+        if let Some(font) = self.get(font_name) {
+            if let Some(code) = font.encode_char(ch) {
+                if let Some(strokes) = font.decode_glyph(code, height, width_factor) {
+                    return Some(strokes);
+                }
+            }
+        }
+        if crate::rich_ir::builtin_shx::is_builtin_single_stroke_font(font_name) {
+            return crate::rich_ir::builtin_shx::decode_builtin_char(ch, height, width_factor);
+        }
+        None
+    }
 }
 
 fn is_known_shx_stem(stem: &str) -> bool {
@@ -1861,5 +1883,22 @@ mod tests {
         assert_eq!(font.code_by_name("rec"), Some(1));
         let g = font.decode_glyph(1, 8.0, 1.0).expect("depth-guarded decode");
         assert!(!g.polylines.is_empty());
+    }
+
+    #[test]
+    fn test_decode_glyph_with_builtin_fallback() {
+        let reg = ShxFontRegistry::default();
+        let g = reg
+            .decode_glyph_with_builtin("romans.shx", 'A', 2.0, 1.0)
+            .expect("romans.shx should fall back to builtin");
+        assert!(!g.polylines.is_empty());
+        assert!(g.advance > 0.0);
+
+        assert!(reg
+            .decode_glyph_with_builtin("romans.shx", '中', 2.0, 1.0)
+            .is_none());
+        assert!(reg
+            .decode_glyph_with_builtin("arial.ttf", 'A', 2.0, 1.0)
+            .is_none());
     }
 }

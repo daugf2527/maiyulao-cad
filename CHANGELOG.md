@@ -2,6 +2,30 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [9.0.0] - 2026-12-09
+
+### Major Architecture & Fidelity (`M1` + `M2`)
+- **Unified `RichSceneIR` Frontend**: Consolidated all four visual/export backends (`render.rs`, `pdf_export.rs`, `svg_labels.rs`, `tiles.rs`) onto a single `RichSceneIR` primitive stream, deleting **9,447+ lines** of duplicated entity traversal code.
+- **Engineering Fidelity Upgrades**: Added `SORTENTSTABLE` (`DRAWORDER`) draw order, complex text/shape linetypes (`GAS_LINE`/`BATTING`/SHX shapes), `RasterImage` polygonal clipping & embedding, non-rectangular PaperSpace `VPCLIP`, block-less `DIMENSION` & ACIS `3DSOLID`/`REGION` `explode()` wireframe projection, built-in royalty-free single-line `.shx` fallback fonts, and **PDF 1.5 Optional Content Groups (`/OCProperties` + `/Type /OCG` toggleable CAD layers)**.
+- **Agent-Native 7 Orthogonal Core Primitives**: Converged the primary CLI & default MCP surface from 19 → 7 orthogonal verbs (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) with 100% backward-compatible hidden aliases, unified 5-piece spatial filters, and dynamic MCP `protocolVersion` negotiation (`2024-*` / `2025-*` / `2026-*`).
+
+### Takeoff, Georeferencing & Native DWG Output (`M3`)
+- **Exploded-Symbol Matching (`query --like-bbox`)**: Rotation-, mirror-, and scale-invariant geometric template matcher over `RichSceneIR`.
+- **RANSAC Auto-Align Diff (`diff --auto-align`)**: 2D similarity RANSAC + Umeyama refinement eliminates false positives on shifted/rotated/rescaled revisions.
+- **GCP Satellite Overlay & GeoJSON (`render --tiles --gcp` / `--format geojson`)**: 4-parameter Helmert least-squares georeferencing onto Leaflet satellite basemaps plus RFC 7946 `features.geojson` export.
+- **Native Binary `.dwg` Write & Multi-Frame Physical Split**: `annotate -o reviewed.dwg` and `frames --export-cad-dir ./sheets --cad-format dwg|dxf`.
+
+### Pluggable Vertical Domain Packs (`M4`)
+- **AEC (`domains/aec.rs`)**: Structural `AxisGrid` extraction & `--with-axes` coordinate tagging across `query`/`diff`/`audit`, Door/Window/Equipment `cross-check` reconciliation, and multi-discipline `overlay-check` clash detection (`--profile aec`).
+- **TianZheng Fallback (`domains/tarch.rs`)**: Deterministic DXF group-code decoding for `PROXYGRAPHICS=0` `TCH_AXIS`/`TCH_WALL`/`TCH_OPENING`/`TCH_COLUMN`/`TCH_ELEVATION` injected directly into `RichSceneIR` rendering.
+- **MCAD PMI (`domains/mcad.rs`)**: Native `TOLERANCE` GD&T feature control frames with leader binding, exact GB/T 1800 / ISO 286-1 tolerance zone & fit solver, threads, chamfers, and surface roughness (`--profile mcad`).
+
+### Real-World Corpus Fidelity & Kernel Hardening (`v9.0.0` Pre-Release)
+- **Generic Stacked / Leader Callout Clustering (`inspect.callout_clusters` + `query --text`)**: Pure geometric spatial clustering (zero domain regex) merges vertically stacked annotations and leader-bar pairs (including cross-layer `TEXT` + `TEXT` and left/right-pointing `MULTILEADER` + `TEXT`) while excluding tables, title blocks, design notes, and long legends.
+- **AutoCAD `.ctb` Protocol Fix (`ctb.rs`)**: Fixed `0xC3000000` pure-black decoding, out-of-order `plot_style` `Color_<N>` slot mapping, keyed `custom_lineweight_table`, and `screen=` parsing.
+- **Visual Parity & Mechanical PMI**: Added `OLE2FRAME` table fallback rendering, `MTEXT` inline `\H` height scaling & `rectangle_width` word-wrapping, PaperSpace `VIEWPORT` projection across turned-off border layers, pure-vector rendering for all 14 ASME Y14.5 / ISO 1101 GD&T symbols (eliminating missing-font tofu boxes), `\S` stacked-tolerance digit spacing, and recursive `INSERT`/`ATTRIB` traversal in `domains/mcad.rs`.
+- **AEC & TArch Robustness**: Filtered non-axis layers (`DOOR`/`WINDOW`/`FURN`) from structural axis detection, added English `DOOR SCHEDULE`/`WINDOW SCHEDULE` (`SYM.`/`REF#`) matching, and disabled unaligned binary blind scans on `AC1032` `PROXYGRAPHICS=0` entities.
+
 ## [8.0.2] - 2026-12-09
 
 ### Release & Installer Closed-Loop Fixes

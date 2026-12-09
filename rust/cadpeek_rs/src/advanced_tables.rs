@@ -960,6 +960,22 @@ pub fn extract_spreadsheet_from_bytes(
         .map(|(kind, sheet_name, grid, _)| (kind, sheet_name, grid))
 }
 
+/// Extract the primary (active/visible) compacted & number-formatted grid from a single `Ole2Frame`
+/// for deterministic visual rendering fallback inside `RichSceneIR`.
+pub(crate) fn extract_primary_ole_grid(
+    ole: &acadrust::entities::Ole2Frame,
+) -> Option<Vec<Vec<String>>> {
+    if ole.ole_object_type == OleObjectType::Link {
+        return None;
+    }
+    let raw_payload = ole.encoded_payload();
+    let payload = unwrap_ole_frame_payload(&raw_payload);
+    extract_spreadsheets_from_bytes(payload)
+        .into_iter()
+        .map(|(_, _, grid, _)| grid)
+        .find(|g| !g.is_empty() && g.iter().any(|r| r.iter().any(|c| !c.trim().is_empty())))
+}
+
 /// Extract ALL non-empty spreadsheets `(kind, sheet_name, grid, truncated)` from raw `.xlsx` ZIP or OLE2 CFB bytes.
 pub fn extract_spreadsheets_from_bytes(
     data: &[u8],
@@ -1000,6 +1016,18 @@ fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
         .map(|(_, bytes)| parse_shared_strings_xml(&String::from_utf8_lossy(bytes)))
         .unwrap_or_default();
 
+    let xf_fmts = files
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("xl/styles.xml"))
+        .map(|(_, bytes)| parse_xlsx_styles_fmts(&String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
+
+    let (active_tab, wb_sheet_meta) = files
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("xl/workbook.xml"))
+        .map(|(_, bytes)| parse_xlsx_workbook_meta(&String::from_utf8_lossy(bytes)))
+        .unwrap_or((0usize, Vec::new()));
+
     let mut sheets: Vec<(&str, &[u8])> = files
         .iter()
         .filter(|(name, _)| {
@@ -1010,20 +1038,115 @@ fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
         .collect();
     sheets.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
 
-    let mut out = Vec::new();
-    for (path, xml_bytes) in sheets {
-        let (grid, trunc) =
-            parse_worksheet_xml_bounded(&String::from_utf8_lossy(xml_bytes), &shared_strings);
+    let mut parsed: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, bool)> = Vec::new();
+    for (idx, (path, xml_bytes)) in sheets.into_iter().enumerate() {
+        let (grid, trunc) = parse_worksheet_xml_bounded_styled(
+            &String::from_utf8_lossy(xml_bytes),
+            &shared_strings,
+            &xf_fmts,
+        );
         if !grid.is_empty() {
-            let name = path
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.strip_suffix(".xml"))
-                .map(|s| s.to_string());
-            out.push((name, grid, trunc));
+            let (wb_name, is_hidden) = wb_sheet_meta
+                .get(idx)
+                .map(|(n, h)| (Some(n.clone()), *h))
+                .unwrap_or((None, false));
+            let name = wb_name.or_else(|| {
+                path.rsplit('/')
+                    .next()
+                    .and_then(|s| s.strip_suffix(".xml"))
+                    .map(|s| s.to_string())
+            });
+            let is_active = idx == active_tab && !is_hidden;
+            parsed.push((idx, is_active, is_hidden, name, grid, trunc));
         }
     }
-    out
+    // Place the active visible worksheet first, then other visible sheets, then hidden sheets.
+    parsed.sort_by_key(|(idx, is_active, is_hidden, _, _, _)| (!*is_active, *is_hidden, *idx));
+    parsed
+        .into_iter()
+        .map(|(_, _, _, name, grid, trunc)| (name, grid, trunc))
+        .collect()
+}
+
+fn parse_xlsx_workbook_meta(xml: &str) -> (usize, Vec<(String, bool)>) {
+    let mut active_tab = 0usize;
+    if let Some(wv) = find_xml_open_tag(xml, "workbookView", 0) {
+        if let Some(gt) = xml[wv..].find('>') {
+            let attrs = &xml[wv + 13..wv + gt];
+            if let Some(at) = extract_xml_attr(attrs, "activeTab") {
+                if let Ok(v) = at.trim().parse::<usize>() {
+                    active_tab = v;
+                }
+            }
+        }
+    }
+    let mut meta = Vec::new();
+    let mut pos = 0usize;
+    while let Some(s_pos) = find_xml_open_tag(xml, "sheet", pos) {
+        let Some(gt) = xml[s_pos..].find('>') else {
+            break;
+        };
+        let attrs = &xml[s_pos + 6..s_pos + gt];
+        if let Some(name) = extract_xml_attr(attrs, "name") {
+            let state = extract_xml_attr(attrs, "state").unwrap_or("");
+            let hidden = state.eq_ignore_ascii_case("hidden")
+                || state.eq_ignore_ascii_case("veryHidden");
+            meta.push((unescape_xml(name), hidden));
+        }
+        pos = s_pos + gt + 1;
+    }
+    (active_tab, meta)
+}
+
+fn parse_xlsx_styles_fmts(xml: &str) -> Vec<ExcelNumFmt> {
+    let mut custom_fmts: HashMap<u16, ExcelNumFmt> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some(nf) = find_xml_open_tag(xml, "numFmt", pos) {
+        let Some(gt) = xml[nf..].find('>') else {
+            break;
+        };
+        let attrs = &xml[nf + 7..nf + gt];
+        if let (Some(id_s), Some(code)) = (
+            extract_xml_attr(attrs, "numFmtId"),
+            extract_xml_attr(attrs, "formatCode"),
+        ) {
+            if let Ok(id) = id_s.trim().parse::<u16>() {
+                custom_fmts.insert(id, classify_excel_format_code(&unescape_xml(code)));
+            }
+        }
+        pos = nf + gt + 1;
+    }
+
+    let mut xf_fmts = Vec::new();
+    if let Some(cx_start) = find_xml_open_tag(xml, "cellXfs", 0) {
+        if let Some(cx_gt) = xml[cx_start..].find('>') {
+            let body_start = cx_start + cx_gt + 1;
+            let body_end = xml[body_start..]
+                .find("</cellXfs>")
+                .map(|r| body_start + r)
+                .unwrap_or(xml.len());
+            let body = &xml[body_start..body_end];
+            let mut xp = 0usize;
+            while let Some(xf) = find_xml_open_tag(body, "xf", xp) {
+                let Some(gt) = body[xf..].find('>') else {
+                    break;
+                };
+                let attrs = &body[xf + 3..xf + gt];
+                let fmt = extract_xml_attr(attrs, "numFmtId")
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .map(|id| {
+                        custom_fmts
+                            .get(&id)
+                            .copied()
+                            .unwrap_or_else(|| builtin_excel_num_fmt(id))
+                    })
+                    .unwrap_or(ExcelNumFmt::General);
+                xf_fmts.push(fmt);
+                xp = xf + gt + 1;
+            }
+        }
+    }
+    xf_fmts
 }
 
 fn read_zip_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -1233,20 +1356,55 @@ fn build_bounded_grid(cells: Vec<(usize, usize, String)>) -> (Vec<Vec<String>>, 
     for (r, c, v) in kept {
         grid[r][c] = v;
     }
-    while grid.last().is_some_and(|r| r.iter().all(|c| c.is_empty())) {
+    // Trim leading & trailing completely empty rows
+    while grid.last().is_some_and(|r| r.iter().all(|c| c.trim().is_empty())) {
         grid.pop();
+    }
+    let first_non_empty_row = grid
+        .iter()
+        .position(|r| r.iter().any(|c| !c.trim().is_empty()))
+        .unwrap_or(grid.len());
+    if first_non_empty_row > 0 {
+        grid.drain(0..first_non_empty_row);
+    }
+    // Collapse completely empty columns so wide sparse Excel sheets never emit 100+ ghost empty cols
+    if let Some(first_row) = grid.first() {
+        let n_cols = first_row.len();
+        let active_cols: Vec<usize> = (0..n_cols)
+            .filter(|&c| grid.iter().any(|r| r.get(c).is_some_and(|s| !s.trim().is_empty())))
+            .collect();
+        if active_cols.len() < n_cols {
+            grid = grid
+                .into_iter()
+                .map(|r| {
+                    active_cols
+                        .iter()
+                        .map(|&c| r.get(c).cloned().unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+        }
     }
     (grid, truncated)
 }
 
 #[allow(dead_code)]
 fn parse_worksheet_xml(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
-    parse_worksheet_xml_bounded(xml, shared_strings).0
+    parse_worksheet_xml_bounded_styled(xml, shared_strings, &[]).0
 }
 
+#[allow(dead_code)]
 fn parse_worksheet_xml_bounded(
     xml: &str,
     shared_strings: &[String],
+) -> (Vec<Vec<String>>, bool) {
+    parse_worksheet_xml_bounded_styled(xml, shared_strings, &[])
+}
+
+fn parse_worksheet_xml_bounded_styled(
+    xml: &str,
+    shared_strings: &[String],
+    xf_fmts: &[ExcelNumFmt],
 ) -> (Vec<Vec<String>>, bool) {
     let mut cells: Vec<(usize, usize, String)> = Vec::new();
     let mut truncated = false;
@@ -1299,6 +1457,10 @@ fn parse_worksheet_xml_bounded(
             c_pos = c_body_start + c_end_rel + 4;
 
             let c_type = extract_xml_attr(c_attrs, "t").unwrap_or("");
+            let style_idx = extract_xml_attr(c_attrs, "s").and_then(|s| s.trim().parse::<usize>().ok());
+            let num_fmt = style_idx
+                .and_then(|i| xf_fmts.get(i).copied())
+                .unwrap_or(ExcelNumFmt::General);
             let val = match c_type {
                 "s" => extract_xml_tag_text(c_body, "v")
                     .and_then(|v| v.trim().parse::<usize>().ok())
@@ -1306,13 +1468,22 @@ fn parse_worksheet_xml_bounded(
                     .cloned()
                     .unwrap_or_default(),
                 "inlineStr" => extract_xml_t_runs(c_body),
+                "str" | "e" => extract_xml_tag_text(c_body, "v").unwrap_or_default(),
                 "b" => match extract_xml_tag_text(c_body, "v").as_deref() {
                     Some("1") => "TRUE".to_string(),
                     Some("0") => "FALSE".to_string(),
                     Some(other) => other.to_string(),
                     None => String::new(),
                 },
-                _ => extract_xml_tag_text(c_body, "v").unwrap_or_default(),
+                _ => {
+                    let raw_v = extract_xml_tag_text(c_body, "v").unwrap_or_default();
+                    let trimmed = raw_v.trim();
+                    if let Ok(num) = trimmed.parse::<f64>() {
+                        format_excel_num_with_fmt(num, num_fmt)
+                    } else {
+                        trimmed.to_string()
+                    }
+                }
             };
             let val = val.trim().to_string();
             if !val.is_empty() {
@@ -1744,8 +1915,11 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
     }
 
     let mut sst: Vec<String> = Vec::new();
-    let mut sheet_names: Vec<String> = Vec::new();
-    let mut sheets_out: Vec<(Option<String>, Vec<Vec<String>>, bool)> = Vec::new();
+    let mut sheet_meta: Vec<(String, bool)> = Vec::new(); // (name, is_hidden)
+    let mut active_tab: usize = 0;
+    let mut custom_fmts: HashMap<u16, ExcelNumFmt> = HashMap::new();
+    let mut xf_fmts: Vec<ExcelNumFmt> = Vec::new();
+    let mut sheets_out: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, bool)> = Vec::new();
     let mut cells: Vec<(usize, usize, String)> = Vec::new();
     let mut in_worksheet = false;
     let mut ws_index = 0usize;
@@ -1753,35 +1927,62 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
 
     let flush_sheet = |cells: &mut Vec<(usize, usize, String)>,
                        ws_idx: usize,
-                       sheet_names: &[String],
-                       sheets_out: &mut Vec<(Option<String>, Vec<Vec<String>>, bool)>| {
+                       active_tab: usize,
+                       sheet_meta: &[(String, bool)],
+                       sheets_out: &mut Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, bool)>| {
         if cells.is_empty() {
             return;
         }
         let taken = std::mem::take(cells);
         let (grid, trunc) = build_bounded_grid(taken);
         if !grid.is_empty() {
-            let name = sheet_names.get(ws_idx).cloned();
-            sheets_out.push((name, grid, trunc));
+            let (name, is_hidden) = sheet_meta
+                .get(ws_idx)
+                .map(|(n, h)| (Some(n.clone()), *h))
+                .unwrap_or((None, false));
+            let is_active = ws_idx == active_tab && !is_hidden;
+            sheets_out.push((ws_idx, is_active, is_hidden, name, grid, trunc));
         }
     };
 
     for (op, chunks) in records {
         let p = chunks[0];
         match op {
+            0x003D if p.len() >= 12 => {
+                // WINDOW1: itabCur (selected worksheet index) at bytes 10..12
+                active_tab = u16::from_le_bytes([p[10], p[11]]) as usize;
+            }
+            0x041E if p.len() >= 5 => {
+                // FORMAT: ifmt (u16) + cch (u16) + flags (u8) + string
+                let ifmt = u16::from_le_bytes([p[0], p[1]]);
+                let cch = u16::from_le_bytes([p[2], p[3]]) as usize;
+                let flags = p[4];
+                let code = decode_biff8_inline_str(&p[5..], cch, (flags & 1) != 0);
+                custom_fmts.insert(ifmt, classify_excel_format_code(&code));
+            }
+            0x00E0 if p.len() >= 4 => {
+                // XF: ifmt at bytes 2..4
+                let ifmt = u16::from_le_bytes([p[2], p[3]]);
+                let fmt = custom_fmts
+                    .get(&ifmt)
+                    .copied()
+                    .unwrap_or_else(|| builtin_excel_num_fmt(ifmt));
+                xf_fmts.push(fmt);
+            }
             0x0085 if p.len() >= 8 => {
-                // BOUNDSHEET: sheet name (cch at byte 6, flags at byte 7)
+                // BOUNDSHEET: hsState (visibility) at p[4] & 0x03 (0=visible, 1=hidden, 2=veryHidden)
+                let is_hidden = (p[4] & 0x03) != 0;
                 let cch = p[6] as usize;
                 let flags = p[7];
                 let name = decode_biff8_inline_str(&p[8..], cch, (flags & 1) != 0);
-                sheet_names.push(name.trim().to_string());
+                sheet_meta.push((name.trim().to_string(), is_hidden));
             }
             0x0809 if p.len() >= 4 => {
                 // BOF: substream type 0x0010 = worksheet
                 let dt = u16::from_le_bytes([p[2], p[3]]);
                 if dt == 0x0010 {
                     if in_worksheet {
-                        flush_sheet(&mut cells, ws_index, &sheet_names, &mut sheets_out);
+                        flush_sheet(&mut cells, ws_index, active_tab, &sheet_meta, &mut sheets_out);
                         ws_index += 1;
                     }
                     in_worksheet = true;
@@ -1793,7 +1994,7 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
             0x000A => {
                 // EOF
                 if in_worksheet {
-                    flush_sheet(&mut cells, ws_index, &sheet_names, &mut sheets_out);
+                    flush_sheet(&mut cells, ws_index, active_tab, &sheet_meta, &mut sheets_out);
                     ws_index += 1;
                 }
                 in_worksheet = false;
@@ -1817,35 +2018,45 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
                 last_formula_rc = None;
             }
             0x0203 if in_worksheet && p.len() >= 14 => {
-                // NUMBER
+                // NUMBER (ixfe at 4..6)
                 let r = u16::from_le_bytes([p[0], p[1]]) as usize;
                 let c = u16::from_le_bytes([p[2], p[3]]) as usize;
+                let ixfe = u16::from_le_bytes([p[4], p[5]]) as usize;
+                let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
                 if let Some(arr) = p.get(6..14).and_then(|s| s.try_into().ok()) {
                     let val = f64::from_le_bytes(arr);
                     if val.is_finite() {
-                        cells.push((r, c, format_excel_num(val)));
+                        cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
                     }
                 }
                 last_formula_rc = None;
             }
             0x027E if in_worksheet && p.len() >= 10 => {
-                // RK
+                // RK (ixfe at 4..6)
                 let r = u16::from_le_bytes([p[0], p[1]]) as usize;
                 let c = u16::from_le_bytes([p[2], p[3]]) as usize;
+                let ixfe = u16::from_le_bytes([p[4], p[5]]) as usize;
+                let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
                 let rk = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
                 let val = decode_biff8_rk(rk);
                 if val.is_finite() {
-                    cells.push((r, c, format_excel_num(val)));
+                    cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
                 }
                 last_formula_rc = None;
             }
             0x00BD if in_worksheet && p.len() >= 6 => {
-                // MULRK
+                // MULRK (each entry: ixfe u16 + rk u32)
                 let r = u16::from_le_bytes([p[0], p[1]]) as usize;
                 let c_first = u16::from_le_bytes([p[2], p[3]]) as usize;
                 let n_rks = (p.len() - 6) / 6;
                 for k in 0..n_rks {
                     let base = 4 + k * 6;
+                    let ixfe = p
+                        .get(base..base + 2)
+                        .and_then(|s| s.try_into().ok())
+                        .map(u16::from_le_bytes)
+                        .unwrap_or(0) as usize;
+                    let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
                     let Some(rk_bytes) = p.get(base + 2..base + 6).and_then(|s| s.try_into().ok()) else {
                         break;
                     };
@@ -1853,7 +2064,7 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
                     let val = decode_biff8_rk(rk);
                     if val.is_finite() {
                         let c = c_first + k;
-                        cells.push((r, c, format_excel_num(val)));
+                        cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
                     }
                 }
                 last_formula_rc = None;
@@ -1872,15 +2083,17 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
                 last_formula_rc = None;
             }
             0x0006 if in_worksheet && p.len() >= 14 => {
-                // FORMULA cached value
+                // FORMULA cached value (ixfe at 4..6)
                 let r = u16::from_le_bytes([p[0], p[1]]) as usize;
                 let c = u16::from_le_bytes([p[2], p[3]]) as usize;
+                let ixfe = u16::from_le_bytes([p[4], p[5]]) as usize;
+                let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
                 let res = &p[6..14];
                 if res[6] != 0xFF || res[7] != 0xFF {
                     if let Ok(arr) = res.try_into() {
                         let val = f64::from_le_bytes(arr);
                         if val.is_finite() {
-                            cells.push((r, c, format_excel_num(val)));
+                            cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
                         }
                     }
                     last_formula_rc = None;
@@ -1907,9 +2120,13 @@ fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
     }
 
     if in_worksheet {
-        flush_sheet(&mut cells, ws_index, &sheet_names, &mut sheets_out);
+        flush_sheet(&mut cells, ws_index, active_tab, &sheet_meta, &mut sheets_out);
     }
+    sheets_out.sort_by_key(|(idx, is_active, is_hidden, _, _, _)| (!*is_active, *is_hidden, *idx));
     sheets_out
+        .into_iter()
+        .map(|(_, _, _, name, grid, trunc)| (name, grid, trunc))
+        .collect()
 }
 
 struct ChunkCursor<'a> {
@@ -2071,6 +2288,121 @@ fn decode_biff8_rk(rk: u32) -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExcelNumFmt {
+    General,
+    Fixed(u8),
+    Percent(u8),
+}
+
+fn builtin_excel_num_fmt(id: u16) -> ExcelNumFmt {
+    match id {
+        1 | 3 | 5 | 6 | 37 | 38 => ExcelNumFmt::Fixed(0),
+        2 | 4 | 7 | 8 | 39 | 40 => ExcelNumFmt::Fixed(2),
+        9 => ExcelNumFmt::Percent(0),
+        10 => ExcelNumFmt::Percent(2),
+        _ => ExcelNumFmt::General,
+    }
+}
+
+fn classify_excel_format_code(code: &str) -> ExcelNumFmt {
+    // Only inspect the positive-number section (before the first ';')
+    let pos_sec = code.split(';').next().unwrap_or(code);
+    // Strip quoted literals and bracketed color/locale tokens
+    let mut cleaned = String::with_capacity(pos_sec.len());
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    let mut escaped = false;
+    for ch in pos_sec.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            continue;
+        }
+        if ch == '[' {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' {
+            in_bracket = false;
+            continue;
+        }
+        if !in_bracket {
+            cleaned.push(ch);
+        }
+    }
+    if cleaned.eq_ignore_ascii_case("general") || cleaned.trim().is_empty() {
+        return ExcelNumFmt::General;
+    }
+    // Skip date/time formats so we don't misformat serial dates
+    if cleaned.chars().any(|c| matches!(c, 'y' | 'Y' | 'd' | 'D' | 'h' | 'H' | 's' | 'S')) {
+        return ExcelNumFmt::General;
+    }
+    let is_pct = cleaned.contains('%');
+    if let Some(dot) = cleaned.find('.') {
+        let decs = cleaned[dot + 1..]
+            .chars()
+            .take_while(|c| matches!(c, '0' | '#' | '?'))
+            .count()
+            .min(6) as u8;
+        if is_pct {
+            ExcelNumFmt::Percent(decs)
+        } else {
+            ExcelNumFmt::Fixed(decs)
+        }
+    } else if is_pct {
+        ExcelNumFmt::Percent(0)
+    } else if cleaned.contains('0') || cleaned.contains('#') {
+        ExcelNumFmt::Fixed(0)
+    } else {
+        ExcelNumFmt::General
+    }
+}
+
+fn format_excel_num_with_fmt(v: f64, fmt: ExcelNumFmt) -> String {
+    if !v.is_finite() {
+        return String::new();
+    }
+    match fmt {
+        ExcelNumFmt::Percent(dp) => {
+            let pct = v * 100.0;
+            let s = format!("{pct:.*}", dp as usize);
+            let trimmed = if dp > 0 {
+                s.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                s.as_str()
+            };
+            format!("{trimmed}%")
+        }
+        ExcelNumFmt::Fixed(dp) => {
+            let s = format!("{v:.*}", dp as usize);
+            if dp > 0 && s.contains('.') {
+                let t = s.trim_end_matches('0').trim_end_matches('.');
+                if t == "-0" {
+                    "0".to_string()
+                } else {
+                    t.to_string()
+                }
+            } else if s == "-0" {
+                "0".to_string()
+            } else {
+                s
+            }
+        }
+        ExcelNumFmt::General => format_excel_num(v),
+    }
+}
+
 fn format_excel_num(v: f64) -> String {
     if !v.is_finite() {
         return String::new();
@@ -2078,8 +2410,14 @@ fn format_excel_num(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
         format!("{}", v.round() as i64)
     } else {
+        // Round to 6 decimals first to eliminate IEEE-754 noise like 295.78500000000003
         let s = format!("{v:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let t = s.trim_end_matches('0').trim_end_matches('.');
+        if t == "-0" {
+            "0".to_string()
+        } else {
+            t.to_string()
+        }
     }
 }
 

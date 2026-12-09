@@ -164,10 +164,14 @@ def test_fix3_schema_and_skill_file():
     assert semver >= (7, 0, 2)
     names = {c["name"] for c in top["commands"]}
     assert {
-        "doctor", "inspect", "search", "crop", "pdf",
-        "frames", "stats", "audit", "diff", "tile",
-        "batch", "catalog-search", "schema",
+        "inspect", "query", "measure", "render", "audit", "diff", "annotate",
+        "doctor", "schema", "mcp",
     }.issubset(names)
+    aliases = set(top.get("legacy_aliases", []))
+    assert {
+        "search", "crop", "pdf", "svg", "tile",
+        "frames", "stats", "loops", "health", "batch", "catalog-search",
+    }.issubset(aliases)
     assert top["agent_invariants"]
     assert top["exit_codes"]["0"]
 

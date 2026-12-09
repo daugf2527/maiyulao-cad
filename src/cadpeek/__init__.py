@@ -6,7 +6,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-__version__ = "8.0.2"
+__version__ = "9.0.0"
 __all__ = [
     "__version__",
     "inspect_cad",
@@ -19,6 +19,11 @@ __all__ = [
     "stats_drawing",
     "diff_drawings",
     "query_entities",
+    "match_symbol",
+    "extract_axes",
+    "cross_check_schedule",
+    "overlay_check",
+    "extract_pmi",
     "list_block_instances",
     "extract_loops",
     "compute_health",
@@ -52,10 +57,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "export_frames": (".core", "export_frames"),
     "export_pdf": (".core", "export_pdf"),
     "export_svg": (".core", "export_svg"),
+    "cross_check_schedule": (".core", "cross_check_schedule"),
+    "extract_axes": (".core", "extract_axes"),
     "extract_loops": (".core", "extract_loops"),
+    "extract_pmi": (".core", "extract_pmi"),
+    "overlay_check": (".core", "overlay_check"),
     "get_trace_events": (".telemetry", "get_trace_events"),
     "inspect_cad": (".core", "inspect_cad"),
     "list_block_instances": (".core", "list_block_instances"),
+    "match_symbol": (".core", "match_symbol"),
     "query_entities": (".core", "query_entities"),
     "rust_core_available": (".rust_bridge", "rust_core_available"),
     "rust_core_version": (".rust_bridge", "rust_core_version"),

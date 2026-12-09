@@ -51,14 +51,10 @@ Trying to make AI read real AutoCAD `.dwg` drawings for **BOM / Quantity Takeoff
 
 ## ✨ Key Capabilities
 
-- **v8.0.0 Clean Scene-IR Architecture — General-Purpose, Deterministic, Zero-Domain-Coupling Eyes + Caliper + Calculator for CAD**:
-  - True `OCS` (`normal.z = -1`), `bulge` arc stroking, `XCLIP` spatial clipping, `MINSERT` grid expansion, and `0`-layer inheritance fidelity across every extraction and rendering pipeline.
-  - Hybrid **ModelSpace + PaperSpace** extraction with zero silent truncation (`total`, `returned`, and `truncated` guarantees across all query/audit/diff endpoints).
-  - **3 New Universal AI Primitives**:
-    - `query`: R*-tree spatial & layer/type/block entity queries with optional stroked points (`maiyulao-cad query`).
-    - `stats --instances`: Expanded block & `MINSERT` instance coordinates with `ATTRIB` metadata (`maiyulao-cad stats --instances`).
-    - `loops`: Closed polygon loop extraction with `i_overlay` exact net union areas, `$INSUNITS`-derived `area_m2`, and `contained_texts` (`maiyulao-cad loops`).
-  - **15-Tool Pure-Rust MCP Parity**: Zero-Python `maiyulao-cad mcp` JSON-RPC 2.0 `stdio` server + lightweight `pip install maiyulao-cad` Python wrapper routed unconditionally through `_rust_core` (legacy `ezdxf`/`pymupdf`/`shapely` moved to optional `[legacy]`).
+- **v9.0.0 Unified `RichSceneIR` Architecture & 7 Orthogonal Agent Primitives**:
+  - Single-source-of-truth **`RichSceneIR`** drives all visual/export backends (`render`, `pdf`, `svg`, `tiles`) — cutting 9,447+ duplicated LOC while adding `SORTENTSTABLE` (`DRAWORDER`), complex text/shape linetypes, clipped `RasterImage` embedding, non-rectangular PaperSpace `VPCLIP`, block-less `DIMENSION`/ACIS `3DSOLID` `explode()` wireframes, `OLE2FRAME` table fallback rendering, `MTEXT` inline `\H` + word-wrap, pure-vector GD&T feature control frames, and **PDF 1.5 OCG toggleable CAD layers**.
+  - **7 Orthogonal CLI & Default MCP Verbs** (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) with 100% backward-compatible hidden aliases, dynamic MCP `protocolVersion` negotiation, and zero-domain **`callout_clusters`** for stacked/leader-bar annotations.
+  - **Takeoff, Georeferencing & Pluggable Domain Packs**: Rotation/mirror/scale-invariant `query --like-bbox` exploded-symbol counting, RANSAC `diff --auto-align`, `render --tiles --gcp` satellite overlay + GeoJSON, native binary `.dwg` output (`annotate -o out.dwg` / `frames --cad-format dwg`), plus opt-in `--profile aec` (axis grids, schedule cross-check, overlay clash, TianZheng `TCH_*`) and `--profile mcad` (GD&T, ISO 286 / GB/T 1800 fits, threads, chamfers, roughness).
 - **~19 MB Standalone Native Binary (`libc` + `libm` only)**: Replaces the ~487 MB legacy stack (`ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF` + `Shapely` + `NumPy`), running **5×–25× faster** with zero crash/timeout hangs on 20 MB+ topographic site plans.
 - **High-Fidelity Headless 2D Raster & Vector PDF Rendering**:
   - Native binary DWG/DXF decoding via `acadrust`, rasterization via `tiny-skia` + `fontdue`, and searchable vector PDF with automatic CJK font subsetting (`ToUnicode` CMap) via `krilla`.
@@ -271,7 +267,7 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 41 MB / 486,000+ entities) and the [public open-source DWG benchmark suite](./docs/benchmark_public_dwg_suite.md) (Autodesk / LibreCAD / mlightcad):
 
-| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v8.0.0` Pure Rust)** |
+| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v9.0.0` Pure Rust)** |
 |---|---:|---:|
 | Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **~19 MB** single binary (`libc/libm` only) |
 | 900-DWG Batch Success | Slow / hangs on 20 MB+ files | **901 / 901 passed** (median **31 ms / drawing**) |

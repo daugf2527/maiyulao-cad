@@ -1,0 +1,3517 @@
+//! Single lossless `RichSceneIR` frontend normalizer.
+//!
+//! Replaces the duplicated `CadDocument` entity walkers previously copied across
+//! `svg_labels.rs`, `pdf_export.rs`, `render.rs`, and `tiles.rs` with ONE unified
+//! traversal that handles:
+//! - `SORTENTSTABLE` (`DRAWORDER`)
+//! - `XREF` recursive resolution + child table/linetype/text-style/xclip isolation
+//! - Nested `XCLIP` + PaperSpace `Viewport` (`VPCLIP` non-rectangular & rectangular + `VPFROZEN`)
+//! - `ByBlock` / `ByLayer` color, lineweight, linetype & transparency inheritance
+//! - Complex linetypes (`LineTypeComplexData` text & shape steppers)
+//! - `LWPOLYLINE` variable-width quads, constant width, bulge arcs & OCS mirroring
+//! - `HATCH` solid/gradient fills, clipped vector pattern segments & sub-pixel wash
+//! - `ACAD_TABLE` `*T` blocks & `MergedTableLayout` + `FIELD` resolution
+//! - `DIMENSION` `*D` blocks & `EntityType::explode()` fallback (skipping hidden constraint layers)
+//! - `Solid3D`/`Region`/`Surface`/`Body` ACIS wireframes & `Mesh`/`Polyface`/`3DFace`
+//! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
+//! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
+
+use super::{
+    explode_bridge, linetype, raster_vpclip, ClipRegion, ResolvedColor, RichBuildOptions,
+    RichFillRule, RichPrimitive, RichSceneIR, SortOrderIndex, StyleEntry, StyleId, StyleTable,
+};
+use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
+use crate::hatch_table::{
+    build_var_width_quads, extract_mtext_inline_aci, fit_table_cell_lines,
+    generate_hatch_pattern_segments, MergedTableLayout,
+};
+use crate::render::{
+    append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
+    effective_text_rot, is_renderable_ps_viewport, transparency_to_alpha_u8,
+    viewport_model_to_paper_mat, wrap_mtext_lines, Mat2D,
+};
+use crate::{
+    build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
+    compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs, detect_ucs_deg,
+    entity_bbox_rotated_indexed, entity_is_visible, expand_insert_boxes_for_smart_bbox,
+    format_dim_override_text, is_finite_box, ocs_xy, parse_mtext_leading_hw,
+    resolve_active_layout, resolve_insert_xclip_wcs, resolve_insert_xclip_wcs_indexed,
+    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting, text_anchor_ocs,
+    LayerState, XClipMap,
+};
+use acadrust::entities::attribute_definition::{
+    HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
+};
+use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
+use acadrust::entities::mtext::AttachmentPoint;
+use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::tables::LineType;
+use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::TAU;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+// ============================================================================
+// Shared Layout Preparation & Framing (eliminates 4x duplicate framing passes)
+// ============================================================================
+
+/// Precomputed layout metadata, XREFs, draw-order index, and outlier-trimmed bbox
+/// shared by `render`, `svg_labels`, `pdf_export`, and `tiles`.
+pub struct PreparedLayout<'a> {
+    pub raw_layout: String,
+    pub decoded_layout: String,
+    pub block_record_handle: Handle,
+    pub ucs_deg: f64,
+    pub layer_states: HashMap<String, LayerState>,
+    pub blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
+    pub xclip_map: XClipMap,
+    pub resolved_xrefs: Vec<ResolvedXref>,
+    pub sort_index: SortOrderIndex<'a>,
+    pub ordered_ents: Vec<&'a EntityType>,
+    pub ps_viewports: Vec<&'a acadrust::entities::Viewport>,
+    pub visible_entities: usize,
+    pub visible_texts: usize,
+    pub has_image: bool,
+    pub has_underlay: bool,
+    /// Unpadded robust smart bounding box `(xmin, ymin, xmax, ymax)` in UCS-rotated space.
+    pub smart_bbox: Option<(f64, f64, f64, f64)>,
+}
+
+impl<'a> PreparedLayout<'a> {
+    /// Prepare the active layout resolved from `layout_arg`.
+    pub fn prepare(
+        doc: &'a CadDocument,
+        path: &Path,
+        layout_arg: &str,
+        auto_rotate: bool,
+        need_bbox: bool,
+    ) -> Result<Self, String> {
+        let layer_states = build_layer_states(doc);
+        let (raw_layout, br_h, ents, _layouts) =
+            resolve_active_layout(doc, layout_arg, &layer_states)?;
+        Ok(Self::prepare_for_block(
+            doc,
+            path,
+            raw_layout,
+            br_h,
+            ents,
+            layer_states,
+            auto_rotate,
+            need_bbox,
+        ))
+    }
+
+    /// Prepare an explicitly chosen layout block (used by multi-layout `pdf --layout all`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_for_block(
+        doc: &'a CadDocument,
+        path: &Path,
+        raw_layout: String,
+        block_record_handle: Handle,
+        ents: Vec<&'a EntityType>,
+        layer_states: HashMap<String, LayerState>,
+        auto_rotate: bool,
+        need_bbox: bool,
+    ) -> Self {
+        let sort_index = SortOrderIndex::build(doc);
+        let ordered_ents = sort_index.ordered_entities(block_record_handle, &ents);
+        let ucs_deg = if auto_rotate {
+            detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
+        } else {
+            0.0
+        };
+        let do_rot = ucs_deg.abs() > 1.0;
+        let rad = -ucs_deg.to_radians();
+        let (cos_a, sin_a) = (rad.cos(), rad.sin());
+        let blk_bboxes = compute_block_bboxes(doc, &layer_states);
+        let xclip_map = XClipMap::from_doc(doc);
+        let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
+        let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
+            .iter()
+            .map(|x| (x.block_name.to_ascii_lowercase(), x))
+            .collect();
+
+        let mut visible_entities = 0usize;
+        let mut visible_texts = 0usize;
+        let mut boxes = Vec::new();
+        let mut xref_boxes_all = Vec::new();
+        let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+        let mut has_image = false;
+        let mut has_underlay = false;
+
+        for &e in &ordered_ents {
+            // In AutoCAD, turning OFF a PaperSpace VIEWPORT's layer hides only the viewport border
+            // frame — the ModelSpace contents projected through the viewport MUST still render!
+            if let EntityType::Viewport(vpe) = e {
+                if is_renderable_ps_viewport(vpe) {
+                    ps_viewports.push(vpe);
+                }
+            }
+            if !entity_is_visible(e, &layer_states) {
+                continue;
+            }
+            visible_entities += 1;
+            match e {
+                EntityType::Text(_) | EntityType::MText(_) => visible_texts += 1,
+                EntityType::RasterImage(_) => has_image = true,
+                EntityType::Underlay(_) => has_underlay = true,
+                _ => {}
+            }
+            if need_bbox {
+                let eb_opt = entity_bbox_rotated_indexed(
+                    doc,
+                    e,
+                    &blk_bboxes,
+                    Some(&xclip_map),
+                    cos_a,
+                    sin_a,
+                    do_rot,
+                );
+                let mut pushed_xref = false;
+                if let EntityType::Insert(ins) = e {
+                    let tiny_or_none = eb_opt
+                        .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
+                        .unwrap_or(true);
+                    if tiny_or_none && xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                        let mut xboxes = Vec::new();
+                        let mut xstack = Vec::new();
+                        collect_xref_insert_boxes(
+                            doc,
+                            ins,
+                            &xref_map,
+                            Mat2D::identity(),
+                            cos_a,
+                            sin_a,
+                            do_rot,
+                            0,
+                            &mut xstack,
+                            &mut xboxes,
+                        );
+                        if !xboxes.is_empty() {
+                            boxes.extend(xboxes.iter().copied());
+                            xref_boxes_all.extend(xboxes);
+                            pushed_xref = true;
+                        }
+                    }
+                }
+                if !pushed_xref {
+                    if let Some(eb) = eb_opt {
+                        boxes.push(eb);
+                    }
+                }
+            }
+        }
+
+        if need_bbox && !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
+            for vpe in &ps_viewports {
+                let hw = vpe.width * 0.5;
+                let hh = vpe.height * 0.5;
+                boxes.push((
+                    vpe.center.x - hw,
+                    vpe.center.y - hh,
+                    vpe.center.x + hw,
+                    vpe.center.y + hh,
+                ));
+            }
+        }
+        if need_bbox && visible_entities <= 4 {
+            let mut expanded = Vec::new();
+            for &e in &ordered_ents {
+                if !entity_is_visible(e, &layer_states) {
+                    continue;
+                }
+                if let EntityType::Insert(ins) = e {
+                    if resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins).is_none() {
+                        expand_insert_boxes_for_smart_bbox(
+                            doc,
+                            ins,
+                            &layer_states,
+                            cos_a,
+                            sin_a,
+                            do_rot,
+                            0,
+                            &mut expanded,
+                        );
+                    }
+                }
+            }
+            if expanded.len() >= 12 {
+                boxes = expanded;
+                boxes.extend(xref_boxes_all);
+            }
+        }
+
+        let smart_bbox = if need_bbox {
+            let mut sb_opt =
+                compute_smart_bbox_rs(&boxes).map(|sb| (sb.xmin, sb.ymin, sb.xmax, sb.ymax));
+            // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
+            // discard a renderable VIEWPORT just because a dense title block has more small boxes.
+            if !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
+                for vpe in &ps_viewports {
+                    let hw = vpe.width * 0.5;
+                    let hh = vpe.height * 0.5;
+                    let (vx0, vy0, vx1, vy1) = (
+                        vpe.center.x - hw,
+                        vpe.center.y - hh,
+                        vpe.center.x + hw,
+                        vpe.center.y + hh,
+                    );
+                    sb_opt = Some(match sb_opt {
+                        Some((x0, y0, x1, y1)) => {
+                            (x0.min(vx0), y0.min(vy0), x1.max(vx1), y1.max(vy1))
+                        }
+                        None => (vx0, vy0, vx1, vy1),
+                    });
+                }
+            } else if raw_layout.eq_ignore_ascii_case("Model") {
+                if let Some(sb) = sb_opt {
+                    if let Some(frame_bb) = crate::batch_frames::detect_single_authoritative_frame(
+                        doc,
+                        &ordered_ents,
+                        &layer_states,
+                        &blk_bboxes,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        sb,
+                    ) {
+                        sb_opt = Some(frame_bb);
+                    }
+                }
+            }
+            sb_opt
+        } else {
+            None
+        };
+        let decoded_layout = decode_cad_text_rs(&raw_layout);
+
+        Self {
+            raw_layout,
+            decoded_layout,
+            block_record_handle,
+            ucs_deg,
+            layer_states,
+            blk_bboxes,
+            xclip_map,
+            resolved_xrefs,
+            sort_index,
+            ordered_ents,
+            ps_viewports,
+            visible_entities,
+            visible_texts,
+            has_image,
+            has_underlay,
+            smart_bbox,
+        }
+    }
+
+    /// Return the framed target bbox matching `render_file_with_options` (2.5% padding or explicit override).
+    pub fn framed_bbox(&self, bbox_override: Option<(f64, f64, f64, f64)>) -> (f64, f64, f64, f64) {
+        if let Some(b) = bbox_override {
+            (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
+        } else if let Some((xmin, ymin, xmax, ymax)) = self.smart_bbox {
+            let bw = (xmax - xmin).abs();
+            let bh = (ymax - ymin).abs();
+            let max_dim = bw.max(bh).max(1e-9);
+            let px = (bw * 0.025).max(max_dim * 0.005);
+            let py = (bh * 0.025).max(max_dim * 0.005);
+            (xmin - px, ymin - py, xmax + px, ymax + py)
+        } else {
+            (0.0, 0.0, 100.0, 100.0)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_xref_insert_boxes(
+    parent_doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    xref_map: &HashMap<String, &ResolvedXref>,
+    parent_mat: Mat2D,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    depth: usize,
+    stack: &mut Vec<String>,
+    out: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    if depth >= 8 || stack.iter().any(|s| s == &ins.block_name) {
+        return;
+    }
+    let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
+        return;
+    };
+    let br_opt = parent_doc.block_records.get(&ins.block_name);
+    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+    let cr = ins.rotation.cos();
+    let sr = ins.rotation.sin();
+    let eff_sx = mir * ins.x_scale();
+    let eff_rot = mir * ins.rotation;
+
+    let child_xref_map: HashMap<String, &ResolvedXref> = xref
+        .children
+        .iter()
+        .map(|c| (c.block_name.to_ascii_lowercase(), c))
+        .collect();
+    let xref_blk_bboxes = compute_block_bboxes(&xref.doc, &xref.layer_states);
+    let xref_xclip = XClipMap::from_doc(&xref.doc);
+    let xclip_box = if depth == 0 {
+        resolve_insert_xclip_wcs(parent_doc, ins)
+    } else {
+        None
+    };
+    let msp_ents: Vec<&EntityType> = xref
+        .doc
+        .block_records
+        .get("*Model_Space")
+        .map(|br| {
+            br.entity_handles
+                .iter()
+                .filter_map(|h| xref.doc.get_entity(*h))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let row_idxs: Vec<usize> = if rows > 1 { vec![0, rows - 1] } else { vec![0] };
+    let col_idxs: Vec<usize> = if cols > 1 { vec![0, cols - 1] } else { vec![0] };
+
+    stack.push(ins.block_name.clone());
+    for &r in &row_idxs {
+        for &c in &col_idxs {
+            let gx = (c as f64) * ins.column_spacing;
+            let gy = (r as f64) * ins.row_spacing;
+            let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
+            let oy = ins.insert_point.y + gx * sr + gy * cr;
+            let sub_mat = parent_mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
+            let eff_mat = if let Some(br) = br_opt {
+                if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
+                    sub_mat.mul(&Mat2D::from_insert(
+                        -br.base_point.x,
+                        -br.base_point.y,
+                        1.0,
+                        1.0,
+                        0.0,
+                    ))
+                } else {
+                    sub_mat
+                }
+            } else {
+                sub_mat
+            };
+
+            for &xe in &msp_ents {
+                if !entity_is_visible(xe, &xref.layer_states) {
+                    continue;
+                }
+                if let EntityType::Insert(sub_ins) = xe {
+                    if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
+                        let mut sub_out = Vec::new();
+                        collect_xref_insert_boxes(
+                            &xref.doc,
+                            sub_ins,
+                            &child_xref_map,
+                            eff_mat,
+                            cos_a,
+                            sin_a,
+                            do_rot,
+                            depth + 1,
+                            stack,
+                            &mut sub_out,
+                        );
+                        if !sub_out.is_empty() {
+                            out.extend(sub_out);
+                            continue;
+                        }
+                    }
+                }
+                if let Some((bx0, by0, bx1, by1)) = entity_bbox_rotated_indexed(
+                    &xref.doc,
+                    xe,
+                    &xref_blk_bboxes,
+                    Some(&xref_xclip),
+                    1.0,
+                    0.0,
+                    false,
+                ) {
+                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                    let mut xmin = f64::INFINITY;
+                    let mut ymin = f64::INFINITY;
+                    let mut xmax = f64::NEG_INFINITY;
+                    let mut ymax = f64::NEG_INFINITY;
+                    for (cx, cy) in corners {
+                        let (wx, wy) = eff_mat.apply(cx, cy);
+                        let (rx, ry) = if do_rot {
+                            rot_xy(wx, wy, cos_a, sin_a)
+                        } else {
+                            (wx, wy)
+                        };
+                        xmin = xmin.min(rx);
+                        ymin = ymin.min(ry);
+                        xmax = xmax.max(rx);
+                        ymax = ymax.max(ry);
+                    }
+                    if is_finite_box((xmin, ymin, xmax, ymax)) {
+                        let mut wb = (xmin, ymin, xmax, ymax);
+                        if let Some((cx0, cy0, cx1, cy1)) = xclip_box {
+                            let cpts = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)];
+                            let mut cxmin = f64::INFINITY;
+                            let mut cymin = f64::INFINITY;
+                            let mut cxmax = f64::NEG_INFINITY;
+                            let mut cymax = f64::NEG_INFINITY;
+                            for (px, py) in cpts {
+                                let (rx, ry) = if do_rot {
+                                    rot_xy(px, py, cos_a, sin_a)
+                                } else {
+                                    (px, py)
+                                };
+                                cxmin = cxmin.min(rx);
+                                cymin = cymin.min(ry);
+                                cxmax = cxmax.max(rx);
+                                cymax = cymax.max(ry);
+                            }
+                            let ix0 = wb.0.max(cxmin);
+                            let iy0 = wb.1.max(cymin);
+                            let ix1 = wb.2.min(cxmax);
+                            let iy1 = wb.3.min(cymax);
+                            if ix1 < ix0 || iy1 < iy0 {
+                                continue;
+                            }
+                            wb = (ix0, iy0, ix1, iy1);
+                        }
+                        out.push(wb);
+                    }
+                }
+            }
+        }
+    }
+    stack.pop();
+}
+
+// ============================================================================
+// Helper Filters
+// ============================================================================
+
+pub(crate) fn should_skip_proxy_stub_text(
+    trimmed: &str,
+    is_placeholder: bool,
+    has_polylines: bool,
+) -> bool {
+    !is_placeholder
+        && has_polylines
+        && (trimmed.contains("(Aec") || trimmed.contains("Proxy") || trimmed.contains("AcDb"))
+}
+
+pub(crate) fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
+    let max_h = match bbox_h {
+        Some(bh) if bh.is_finite() => (bh * 0.25).max(0.5),
+        _ => f64::INFINITY,
+    };
+    (th.abs().max(0.5) * scale_est).min(max_h)
+}
+
+fn resolve_entity_color(
+    color: Color,
+    eff_layer_lower: &str,
+    layer_states: &HashMap<String, LayerState>,
+    parent_color: ResolvedColor,
+) -> ResolvedColor {
+    match color {
+        Color::ByBlock => parent_color,
+        Color::Index(0) => parent_color,
+        Color::ByLayer | Color::None => {
+            let aci = layer_states
+                .get(eff_layer_lower)
+                .map(|ls| ls.aci)
+                .unwrap_or(7)
+                .clamp(1, 255) as u8;
+            ResolvedColor::Aci(aci)
+        }
+        Color::Index(idx) => ResolvedColor::Aci(idx),
+        Color::Rgb { r, g, b } => ResolvedColor::Rgb([r, g, b]),
+    }
+}
+
+fn resolve_lineweight_mm_x100(
+    lw: LineWeight,
+    eff_layer_lower: &str,
+    layer_states: &HashMap<String, LayerState>,
+) -> Option<u16> {
+    let mm = match lw {
+        LineWeight::ByLayer => layer_states
+            .get(eff_layer_lower)
+            .and_then(|ls| ls.lineweight_mm),
+        LineWeight::Value(_) => lw.millimeters(),
+        _ => None,
+    };
+    mm.filter(|&v| v.is_finite() && v > 0.0)
+        .map(|v| (v * 100.0).round().clamp(1.0, 2110.0) as u16)
+}
+
+// ============================================================================
+// Core Normalizer Context
+// ============================================================================
+
+struct RichBuildCtx<'a> {
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    layer_states: &'a HashMap<String, LayerState>,
+    sort_index: SortOrderIndex<'a>,
+    text_styles: HashMap<String, (f64, f64)>,
+    text_style_fonts: HashMap<String, (String, String)>,
+    xref_map: HashMap<String, &'a ResolvedXref>,
+    xclip_map: XClipMap,
+    lt_by_handle: HashMap<Handle, String>,
+    complex_linetypes: HashMap<String, &'a LineType>,
+    merged_linetypes: HashMap<String, Vec<f64>>,
+    shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
+    global_lt_scale: f64,
+    vp_frozen_layers: HashSet<String>,
+    raster_cache: HashMap<PathBuf, Option<Arc<raster_vpclip::DecodedRasterImage>>>,
+
+    // Build configuration
+    px_per_unit: f64,
+    view_span_world: f64,
+    subpixel_cull: bool,
+    mega_guard: bool,
+    text_only: bool,
+    expand_complex_linetypes: bool,
+    generate_hatch_patterns: bool,
+    decode_rasters: bool,
+
+    // Accumulated IR outputs
+    styles: StyleTable,
+    clips: Vec<ClipRegion>,
+    primitives: Vec<RichPrimitive>,
+    next_label_group: u32,
+    viewport_rendered: bool,
+    unsupported_count: usize,
+    unsupported_kinds: Vec<&'static str>,
+    complex_linetype_texts: usize,
+    exploded_fallbacks: usize,
+    raster_quads: usize,
+    nonrect_vpclips: usize,
+}
+
+impl<'a> RichBuildCtx<'a> {
+    fn note_unsupported(&mut self, kind: &'static str) {
+        self.unsupported_count += 1;
+        if !self.unsupported_kinds.contains(&kind) {
+            self.unsupported_kinds.push(kind);
+        }
+    }
+
+    fn style_font_pair(&self, style: &str) -> (String, String) {
+        self.text_style_fonts
+            .get(&style.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn style_font_name(&self, style: &str) -> &str {
+        self.text_style_fonts
+            .get(&style.to_ascii_lowercase())
+            .map(|(p, b)| if !p.is_empty() { p.as_str() } else { b.as_str() })
+            .unwrap_or("")
+    }
+
+    fn resolve_entity_linetype_name(&self, e: &EntityType, eff_layer_lower: &str, parent_lt: &str) -> String {
+        let c = e.common();
+        let raw = if !c.linetype.is_empty() {
+            c.linetype.to_ascii_lowercase()
+        } else if let Some(h) = c.linetype_handle {
+            self.lt_by_handle.get(&h).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if raw == "byblock" {
+            return parent_lt.to_string();
+        }
+        if raw.is_empty() || raw == "bylayer" {
+            return self
+                .layer_states
+                .get(eff_layer_lower)
+                .map(|ls| ls.linetype.to_ascii_lowercase())
+                .unwrap_or_else(|| "continuous".to_string());
+        }
+        raw
+    }
+
+    fn intern_fixed_style(&mut self, layer: &str, rgb: [u8; 3]) -> StyleId {
+        self.styles.intern(StyleEntry {
+            layer_name: layer.to_string(),
+            color: ResolvedColor::FixedRgb(rgb),
+            alpha: 255,
+            lineweight_mm_x100: None,
+            linetype_name: "continuous".to_string(),
+            linetype_scale_x1000: 1000,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_polyline_with_linetype(
+        &mut self,
+        pts: Vec<[f64; 2]>,
+        closed: bool,
+        style_id: StyleId,
+        lt_name: &str,
+        ent_ltscale: f64,
+        width_mul: f32,
+        constant_width_world: f64,
+        clip_id: Option<u32>,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        if self.expand_complex_linetypes {
+            let key = lt_name.to_ascii_lowercase();
+            if let Some(&lt) = self.complex_linetypes.get(&key) {
+                if linetype::is_complex_linetype(lt) {
+                    let eff_scale = (ent_ltscale.abs().max(1e-6) * self.global_lt_scale).clamp(1e-4, 1e6);
+                    let expanded = linetype::expand_complex_linetype(
+                        &pts,
+                        closed,
+                        lt,
+                        eff_scale,
+                        self.shx_reg.as_deref(),
+                    );
+                    let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(
+                        expanded.dashes.len() + expanded.shape_strokes.len(),
+                    );
+                    for seg in expanded.dashes {
+                        for w in seg.windows(2) {
+                            segs.push((w[0], w[1]));
+                        }
+                    }
+                    for sh in expanded.shape_strokes {
+                        for w in sh.windows(2) {
+                            segs.push((w[0], w[1]));
+                        }
+                    }
+                    if !segs.is_empty() {
+                        self.primitives.push(RichPrimitive::StrokeSegments {
+                            segments: segs,
+                            style: style_id,
+                            width_mul,
+                            force_solid: true,
+                            hatch_clip_loops: None,
+                            clip_id,
+                        });
+                    }
+                    for txt in expanded.texts {
+                        self.complex_linetype_texts += 1;
+                        self.primitives.push(RichPrimitive::PositionedText {
+                            text: txt.text,
+                            anchor_world: txt.anchor,
+                            height_world: txt.height,
+                            width_factor: 0.85,
+                            rotation_rad: txt.rotation_rad,
+                            align_x: 0.5,
+                            align_y: 0.5,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "LINETYPE",
+                            handle: None,
+                            is_label: false,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                    return;
+                }
+            }
+        }
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts,
+            closed,
+            style: style_id,
+            width_mul,
+            constant_width_world,
+            force_solid: false,
+            explicit_dash_px: None,
+            clip_id,
+        });
+    }
+
+    fn emit_raster_image_or_placeholder(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: Mat2D,
+        alpha_u8: u8,
+        eff_layer: &str,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) {
+        if self.decode_rasters {
+            let m6 = [mat.a, mat.b, mat.c, mat.d, mat.tx, mat.ty];
+            if let Some(spec) =
+                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, m6, alpha_u8)
+            {
+                let decoded_opt = self
+                    .raster_cache
+                    .entry(spec.resolved_path.clone())
+                    .or_insert_with(|| {
+                        raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
+                            .ok()
+                            .map(Arc::new)
+                    })
+                    .clone();
+                if let Some(decoded) = decoded_opt {
+                    self.raster_quads += 1;
+                    self.primitives.push(RichPrimitive::RasterQuad {
+                        spec,
+                        decoded,
+                        style: style_id,
+                        clip_id,
+                    });
+                    return;
+                }
+            }
+        }
+
+        self.note_unsupported("IMAGE");
+        let w_px = img.size.x;
+        let h_px = img.size.y;
+        if !(w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0) {
+            return;
+        }
+        let ux = img.u_vector.x * w_px;
+        let uy = img.u_vector.y * w_px;
+        let vx = img.v_vector.x * h_px;
+        let vy = img.v_vector.y * h_px;
+        let p0 = mat.apply(img.insertion_point.x, img.insertion_point.y);
+        let p1 = mat.apply(img.insertion_point.x + ux, img.insertion_point.y + uy);
+        let p2 = mat.apply(
+            img.insertion_point.x + ux + vx,
+            img.insertion_point.y + uy + vy,
+        );
+        let p3 = mat.apply(img.insertion_point.x + vx, img.insertion_point.y + vy);
+
+        let border_style = self.intern_fixed_style(eff_layer, [138, 152, 172]);
+        let cross_style = self.intern_fixed_style(eff_layer, [206, 214, 224]);
+        let label_style = self.intern_fixed_style(eff_layer, [110, 125, 145]);
+
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: vec![[p0.0, p0.1], [p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1]],
+            closed: true,
+            style: border_style,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            force_solid: false,
+            explicit_dash_px: Some([6.0, 4.0]),
+            clip_id,
+        });
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: vec![[p0.0, p0.1], [p2.0, p2.1]],
+            closed: false,
+            style: cross_style,
+            width_mul: 0.7,
+            constant_width_world: 0.0,
+            force_solid: true,
+            explicit_dash_px: None,
+            clip_id,
+        });
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: vec![[p1.0, p1.1], [p3.0, p3.1]],
+            closed: false,
+            style: cross_style,
+            width_mul: 0.7,
+            constant_width_world: 0.0,
+            force_solid: true,
+            explicit_dash_px: None,
+            clip_id,
+        });
+
+        let sw = ((p1.0 - p0.0).hypot(p1.1 - p0.1) * self.px_per_unit) as f32;
+        let sh = ((p3.0 - p0.0).hypot(p3.1 - p0.1) * self.px_per_unit) as f32;
+        if sw >= 44.0 && sh >= 22.0 {
+            let mut fname = img.file_path.trim().to_string();
+            if fname.is_empty() {
+                if let Some(dh) = img.definition_handle {
+                    if let Some(acadrust::objects::ObjectType::ImageDefinition(def)) =
+                        self.doc.objects.get(&dh)
+                    {
+                        fname = def.file_name.trim().to_string();
+                    }
+                }
+            }
+            let base = fname
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("IMAGE");
+            let label = format!("[IMAGE: {}]", base);
+            let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
+            let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
+            let target_px = (sw / (label.chars().count().max(6) as f32 * 0.72))
+                .clamp(8.0, 14.0)
+                .min(sh * 0.35);
+            let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
+            self.primitives.push(RichPrimitive::PositionedText {
+                text: label,
+                anchor_world: [cx, cy],
+                height_world: h_world,
+                width_factor: 0.85,
+                rotation_rad: 0.0,
+                align_x: 0.5,
+                align_y: 0.5,
+                underlined: false,
+                primary_font: String::new(),
+                big_font: String::new(),
+                etype: "PLACEHOLDER",
+                handle: None,
+                is_label: false,
+                label_group: None,
+                group_full_text: None,
+                group_anchor_world: None,
+                style: label_style,
+                clip_id,
+            });
+        }
+    }
+
+    fn emit_ole2frame_fallback(
+        &mut self,
+        ole: &acadrust::entities::Ole2Frame,
+        mat: Mat2D,
+        eff_layer: &str,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let Some(grid) = crate::advanced_tables::extract_primary_ole_grid(ole) else {
+            return false;
+        };
+        let n_rows = grid.len();
+        let n_cols = grid.iter().map(|r| r.len()).max().unwrap_or(0);
+        if n_rows == 0 || n_cols == 0 {
+            return false;
+        }
+        use acadrust::Entity;
+        let bb = ole.bounding_box();
+        let (x0, y0, x1, y1) = (bb.min.x, bb.min.y, bb.max.x, bb.max.y);
+        let w = (x1 - x0).abs();
+        let h = (y1 - y0).abs();
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && w > 1e-6 && h > 1e-6) {
+            return false;
+        }
+
+        // Compute proportional column widths based on max visual character width per column
+        let mut col_weights = vec![2.5f64; n_cols];
+        for row in &grid {
+            for (c, cell) in row.iter().enumerate() {
+                let max_line_units = cell
+                    .split('\n')
+                    .map(|ln| {
+                        ln.trim()
+                            .chars()
+                            .map(|ch| if ch.is_ascii() { 0.60 } else { 1.05 })
+                            .sum::<f64>()
+                    })
+                    .fold(0.0f64, f64::max);
+                col_weights[c] = col_weights[c].max(max_line_units.clamp(2.5, 24.0));
+            }
+        }
+        let weight_sum: f64 = col_weights.iter().sum::<f64>().max(1.0);
+        let mut col_x = Vec::with_capacity(n_cols + 1);
+        let mut acc = 0.0f64;
+        col_x.push(x0);
+        for &cw in &col_weights {
+            acc += cw / weight_sum;
+            col_x.push(x0 + w * acc);
+        }
+        if let Some(last) = col_x.last_mut() {
+            *last = x1;
+        }
+
+        let row_h = h / (n_rows as f64);
+        let border_style = self.intern_fixed_style(eff_layer, [40, 48, 60]);
+        let grid_style = self.intern_fixed_style(eff_layer, [110, 120, 134]);
+
+        // 1. Outer frame & grid dividers
+        if !self.text_only {
+            let p0 = mat.apply(x0, y0);
+            let p1 = mat.apply(x1, y0);
+            let p2 = mat.apply(x1, y1);
+            let p3 = mat.apply(x0, y1);
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts: vec![[p0.0, p0.1], [p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1]],
+                closed: true,
+                style: border_style,
+                width_mul: 1.05,
+                constant_width_world: 0.0,
+                force_solid: true,
+                explicit_dash_px: None,
+                clip_id,
+            });
+
+            let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(n_rows + n_cols);
+            for r in 1..n_rows {
+                let ry = y1 - (r as f64) * row_h;
+                let a = mat.apply(x0, ry);
+                let b = mat.apply(x1, ry);
+                segs.push(([a.0, a.1], [b.0, b.1]));
+            }
+            for &cx in col_x.iter().take(n_cols).skip(1) {
+                let a = mat.apply(cx, y0);
+                let b = mat.apply(cx, y1);
+                segs.push(([a.0, a.1], [b.0, b.1]));
+            }
+            if !segs.is_empty() {
+                self.primitives.push(RichPrimitive::StrokeSegments {
+                    segments: segs,
+                    style: grid_style,
+                    width_mul: 0.65,
+                    force_solid: true,
+                    hatch_clip_loops: None,
+                    clip_id,
+                });
+            }
+        }
+
+        // 2. Cell texts (centered inside each cell, auto-fit to both row height & column width)
+        let mat_scale = mat.scale_est();
+        for (r, row) in grid.iter().enumerate() {
+            let cy = y1 - ((r as f64) + 0.5) * row_h;
+            for (c, cell) in row.iter().enumerate() {
+                let txt = cell.split_whitespace().collect::<Vec<_>>().join(" ");
+                if txt.is_empty() {
+                    continue;
+                }
+                let cell_w = (col_x[c + 1] - col_x[c]).max(1e-6);
+                let cx = 0.5 * (col_x[c] + col_x[c + 1]);
+                let vis_units: f64 = txt
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 0.58 } else { 1.00 })
+                    .sum::<f64>()
+                    .max(0.8);
+                let h_by_row = row_h * 0.56;
+                let h_by_col = (cell_w * 0.88) / (vis_units * 0.78);
+                let eff_h = h_by_row.min(h_by_col).max(row_h * 0.22);
+                let (wx, wy) = mat.apply(cx, cy);
+                self.primitives.push(RichPrimitive::PositionedText {
+                    text: txt,
+                    anchor_world: [wx, wy],
+                    height_world: eff_h * mat_scale,
+                    width_factor: 0.78,
+                    rotation_rad: 0.0,
+                    align_x: 0.5,
+                    align_y: 0.5,
+                    underlined: false,
+                    primary_font: String::new(),
+                    big_font: String::new(),
+                    etype: "OLE2TABLE",
+                    handle: None,
+                    is_label: true,
+                    label_group: None,
+                    group_full_text: None,
+                    group_anchor_world: None,
+                    style: style_id,
+                    clip_id,
+                });
+            }
+        }
+        true
+    }
+
+    fn emit_tarch_dxf_fallback(
+        &mut self,
+        e: &EntityType,
+        mat: &Mat2D,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        use crate::domains::tarch::{decode_single_tarch_dxf_entity, TarchEntityKind};
+        let Some(dec) = decode_single_tarch_dxf_entity(e) else {
+            return false;
+        };
+        let mut emitted = false;
+        let mut push_poly = |pts: Vec<[f64; 2]>, closed: bool, width_mul: f32| {
+            let wpts: Vec<[f64; 2]> = pts
+                .into_iter()
+                .map(|p| {
+                    let (wx, wy) = mat.apply(p[0], p[1]);
+                    [wx, wy]
+                })
+                .collect();
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts: wpts,
+                closed,
+                style: style_id,
+                width_mul,
+                constant_width_world: 0.0,
+                force_solid: false,
+                explicit_dash_px: None,
+                clip_id,
+            });
+            emitted = true;
+        };
+
+        match dec.kind {
+            TarchEntityKind::Wall => {
+                if let (Some(a), Some(b)) = (dec.start, dec.end) {
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let len = dx.hypot(dy);
+                    if len > 1e-6 {
+                        let half_t = dec.thickness.unwrap_or(200.0).max(1.0) * 0.5;
+                        let nx = -dy / len * half_t;
+                        let ny = dx / len * half_t;
+                        push_poly(
+                            vec![
+                                [a[0] + nx, a[1] + ny],
+                                [b[0] + nx, b[1] + ny],
+                                [b[0] - nx, b[1] - ny],
+                                [a[0] - nx, a[1] - ny],
+                            ],
+                            true,
+                            1.0,
+                        );
+                    }
+                }
+            }
+            TarchEntityKind::Axis => {
+                if let (Some(a), Some(b)) = (dec.start, dec.end) {
+                    push_poly(vec![a, b], false, 0.75);
+                }
+            }
+            TarchEntityKind::Column => {
+                if let Some(c) = dec.center {
+                    let hw = dec.width.unwrap_or(400.0).max(1.0) * 0.5;
+                    let hh = dec.height.unwrap_or(hw * 2.0).max(1.0) * 0.5;
+                    let rad = dec.rotation_deg.unwrap_or(0.0).to_radians();
+                    let (cr, sr) = (rad.cos(), rad.sin());
+                    let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+                        .into_iter()
+                        .map(|(lx, ly)| [c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr])
+                        .collect();
+                    push_poly(corners, true, 1.0);
+                }
+            }
+            TarchEntityKind::Opening => {
+                if let Some(c) = dec.center {
+                    let hw = dec.width.unwrap_or(900.0).max(1.0) * 0.5;
+                    let rad = dec.rotation_deg.unwrap_or(0.0).to_radians();
+                    let (cr, sr) = (rad.cos(), rad.sin());
+                    push_poly(
+                        vec![
+                            [c[0] - hw * cr, c[1] - hw * sr],
+                            [c[0] + hw * cr, c[1] + hw * sr],
+                        ],
+                        false,
+                        1.0,
+                    );
+                }
+            }
+            TarchEntityKind::Elevation => {
+                if let Some(c) = dec.center {
+                    let sz = dec.height.unwrap_or(300.0).max(1.0);
+                    push_poly(
+                        vec![
+                            c,
+                            [c[0] - sz * 0.6, c[1] + sz],
+                            [c[0] + sz * 0.6, c[1] + sz],
+                        ],
+                        true,
+                        0.9,
+                    );
+                }
+            }
+            TarchEntityKind::Other => {}
+        }
+        emitted
+    }
+
+    fn emit_proxy_fallback(
+        &mut self,
+        e: &EntityType,
+        mat: Mat2D,
+        eff_layer: &str,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) else {
+            return false;
+        };
+        if !pf.polylines.is_empty() || !pf.texts.is_empty() {
+            if !self.text_only {
+                for poly in &pf.polylines {
+                    if poly.len() >= 2 {
+                        let wpts: Vec<[f64; 2]> = poly
+                            .iter()
+                            .map(|&(x, y)| {
+                                let (wx, wy) = mat.apply(x, y);
+                                [wx, wy]
+                            })
+                            .collect();
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts: wpts,
+                            closed: false,
+                            style: style_id,
+                            width_mul: 1.0,
+                            constant_width_world: 0.0,
+                            force_solid: false,
+                            explicit_dash_px: None,
+                            clip_id,
+                        });
+                    }
+                }
+            }
+            let bbox_h = pf
+                .bounds
+                .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
+            let has_polylines = !pf.polylines.is_empty();
+            for (tx, ty, th, txt) in &pf.texts {
+                let trimmed = txt.trim();
+                if trimmed.is_empty()
+                    || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
+                {
+                    continue;
+                }
+                let (wx, wy) = mat.apply(*tx, *ty);
+                let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
+                self.primitives.push(RichPrimitive::PositionedText {
+                    text: trimmed.to_string(),
+                    anchor_world: [wx, wy],
+                    height_world: h,
+                    width_factor: 0.85,
+                    rotation_rad: 0.0,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: false,
+                    primary_font: String::new(),
+                    big_font: String::new(),
+                    etype: "PROXY",
+                    handle: None,
+                    is_label: false,
+                    label_group: None,
+                    group_full_text: None,
+                    group_anchor_world: None,
+                    style: style_id,
+                    clip_id,
+                });
+            }
+            return true;
+        }
+        if !self.text_only {
+            if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                let p0 = mat.apply(x0, y0);
+                let p1 = mat.apply(x1, y0);
+                let p2 = mat.apply(x1, y1);
+                let p3 = mat.apply(x0, y1);
+                let box_style = self.intern_fixed_style(eff_layer, [138, 152, 172]);
+                let label_style = self.intern_fixed_style(eff_layer, [110, 125, 145]);
+                self.primitives.push(RichPrimitive::StrokePolyline {
+                    pts: vec![[p0.0, p0.1], [p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1]],
+                    closed: true,
+                    style: box_style,
+                    width_mul: 0.9,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                    explicit_dash_px: Some([5.0, 4.0]),
+                    clip_id,
+                });
+                let sw = ((p1.0 - p0.0).hypot(p1.1 - p0.1) * self.px_per_unit) as f32;
+                let sh = ((p3.0 - p0.0).hypot(p3.1 - p0.1) * self.px_per_unit) as f32;
+                if sw >= 40.0 && sh >= 18.0 {
+                    let label = pf
+                        .placeholder_label
+                        .unwrap_or_else(|| format!("[PROXY: {}]", pf.class_name));
+                    let cx = 0.25 * (p0.0 + p1.0 + p2.0 + p3.0);
+                    let cy = 0.25 * (p0.1 + p1.1 + p2.1 + p3.1);
+                    let target_px = (sw / (label.chars().count().max(6) as f32 * 0.72))
+                        .clamp(7.5, 13.0)
+                        .min(sh * 0.38);
+                    let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
+                    self.primitives.push(RichPrimitive::PositionedText {
+                        text: label,
+                        anchor_world: [cx, cy],
+                        height_world: h_world,
+                        width_factor: 0.85,
+                        rotation_rad: 0.0,
+                        align_x: 0.5,
+                        align_y: 0.5,
+                        underlined: false,
+                        primary_font: String::new(),
+                        big_font: String::new(),
+                        etype: "PLACEHOLDER",
+                        handle: None,
+                        is_label: false,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: label_style,
+                        clip_id,
+                    });
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_block(
+        &mut self,
+        bname: &str,
+        mat: Mat2D,
+        parent_color: ResolvedColor,
+        parent_lt: &str,
+        parent_layer: &str,
+        clip_id: Option<u32>,
+        cam: &explode_bridge::OrthoCamera3D,
+        depth: usize,
+        stack: &mut Vec<String>,
+    ) {
+        if depth >= 8 || bname.is_empty() || stack.iter().any(|s| s == bname) {
+            return;
+        }
+        let br_opt = self.doc.block_records.get(bname);
+        let is_xref_or_empty = br_opt
+            .map(|br| br.flags.is_xref || br.flags.is_xref_overlay || br.entity_handles.is_empty())
+            .unwrap_or(true);
+        if is_xref_or_empty {
+            if let Some(xref) = self.xref_map.get(&bname.to_ascii_lowercase()).copied() {
+                let eff_mat = if let Some(br) = br_opt {
+                    if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
+                        mat.mul(&Mat2D::from_insert(
+                            -br.base_point.x,
+                            -br.base_point.y,
+                            1.0,
+                            1.0,
+                            0.0,
+                        ))
+                    } else {
+                        mat
+                    }
+                } else {
+                    mat
+                };
+                let child_xref_map: HashMap<String, &'a ResolvedXref> = xref
+                    .children
+                    .iter()
+                    .map(|c| (c.block_name.to_ascii_lowercase(), c))
+                    .collect();
+                let (child_lt, child_lt_h) = build_linetype_tables(&xref.doc);
+                for (k, v) in child_lt {
+                    self.merged_linetypes.entry(k).or_insert(v);
+                }
+                let child_complex_lt: HashMap<String, &'a LineType> = xref
+                    .doc
+                    .line_types
+                    .iter()
+                    .filter(|lt| linetype::is_complex_linetype(lt))
+                    .map(|lt| (lt.name.to_ascii_lowercase(), lt))
+                    .collect();
+                let child_ts_fonts = build_text_style_font_map(&xref.doc);
+                let child_sort = SortOrderIndex::build(&xref.doc);
+
+                let old_doc = self.doc;
+                let old_ls = self.layer_states;
+                let old_sort = std::mem::replace(&mut self.sort_index, child_sort);
+                let old_ts = std::mem::replace(&mut self.text_styles, xref.text_styles.clone());
+                let old_ts_fonts = std::mem::replace(&mut self.text_style_fonts, child_ts_fonts);
+                let old_lt_h = std::mem::replace(&mut self.lt_by_handle, child_lt_h);
+                let old_complex_lt = std::mem::replace(&mut self.complex_linetypes, child_complex_lt);
+                let old_xref_map = std::mem::replace(&mut self.xref_map, child_xref_map);
+                let old_xclip_map =
+                    std::mem::replace(&mut self.xclip_map, XClipMap::from_doc(&xref.doc));
+                let old_lt_scale = self.global_lt_scale;
+
+                self.doc = &xref.doc;
+                self.layer_states = &xref.layer_states;
+                self.global_lt_scale = xref.doc.header.linetype_scale.abs().max(1e-4);
+
+                stack.push(bname.to_string());
+                if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
+                    let ordered = self.sort_index.ordered_handles(mbr.handle, &mbr.entity_handles);
+                    for h in ordered {
+                        if let Some(xe) = xref.doc.get_entity(h) {
+                            self.visit_entity(
+                                xe,
+                                eff_mat,
+                                parent_color,
+                                parent_lt,
+                                parent_layer,
+                                clip_id,
+                                cam,
+                                depth + 1,
+                                stack,
+                            );
+                        }
+                    }
+                }
+                stack.pop();
+
+                self.doc = old_doc;
+                self.layer_states = old_ls;
+                self.sort_index = old_sort;
+                self.text_styles = old_ts;
+                self.text_style_fonts = old_ts_fonts;
+                self.lt_by_handle = old_lt_h;
+                self.complex_linetypes = old_complex_lt;
+                self.xref_map = old_xref_map;
+                self.xclip_map = old_xclip_map;
+                self.global_lt_scale = old_lt_scale;
+                return;
+            }
+        }
+
+        let Some(br) = br_opt else {
+            return;
+        };
+        let eff_mat = if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
+            mat.mul(&Mat2D::from_insert(
+                -br.base_point.x,
+                -br.base_point.y,
+                1.0,
+                1.0,
+                0.0,
+            ))
+        } else {
+            mat
+        };
+        let ordered = self.sort_index.ordered_handles(br.handle, &br.entity_handles);
+        stack.push(bname.to_string());
+        for h in ordered {
+            if let Some(be) = self.doc.get_entity(h) {
+                self.visit_entity(
+                    be,
+                    eff_mat,
+                    parent_color,
+                    parent_lt,
+                    parent_layer,
+                    clip_id,
+                    cam,
+                    depth + 1,
+                    stack,
+                );
+            }
+        }
+        stack.pop();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_entity(
+        &mut self,
+        e: &EntityType,
+        mat: Mat2D,
+        parent_color: ResolvedColor,
+        parent_lt: &str,
+        parent_layer: &str,
+        clip_id: Option<u32>,
+        cam: &explode_bridge::OrthoCamera3D,
+        depth: usize,
+        stack: &mut Vec<String>,
+    ) {
+        if depth > 12 {
+            return;
+        }
+        let c = e.common();
+        if c.invisible {
+            return;
+        }
+        let eff_layer: String =
+            if depth > 0 && (c.layer.is_empty() || c.layer == "0") && !parent_layer.is_empty() {
+                parent_layer.to_string()
+            } else {
+                c.layer.clone()
+            };
+        let eff_layer_lower = eff_layer.to_ascii_lowercase();
+        if !self
+            .layer_states
+            .get(&eff_layer_lower)
+            .map(|ls| ls.visible)
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if !self.vp_frozen_layers.is_empty() && self.vp_frozen_layers.contains(&eff_layer_lower) {
+            return;
+        }
+
+        // Fast skip for `labels-json` text-only mode
+        if self.text_only
+            && !matches!(
+                e,
+                EntityType::Text(_)
+                    | EntityType::MText(_)
+                    | EntityType::AttributeEntity(_)
+                    | EntityType::Dimension(_)
+                    | EntityType::Table(_)
+                    | EntityType::MultiLeader(_)
+                    | EntityType::Tolerance(_)
+                    | EntityType::Insert(_)
+            )
+        {
+            return;
+        }
+
+        let eff_color = resolve_entity_color(c.color, &eff_layer_lower, self.layer_states, parent_color);
+        let lw_mm_x100 = resolve_lineweight_mm_x100(c.line_weight, &eff_layer_lower, self.layer_states);
+        let mat_scale = mat.scale_est().max(1e-9);
+        let px_scale = self.px_per_unit * mat_scale;
+        let lt_name = self.resolve_entity_linetype_name(e, &eff_layer_lower, parent_lt);
+        let alpha_u8 = transparency_to_alpha_u8(c.transparency);
+        let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * mat_scale)
+            .clamp(1e-4, 1e6);
+        let style_entry = StyleEntry {
+            layer_name: eff_layer.clone(),
+            color: eff_color,
+            alpha: alpha_u8,
+            lineweight_mm_x100: lw_mm_x100,
+            linetype_name: lt_name.clone(),
+            linetype_scale_x1000: (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
+        };
+        let style_id = self.styles.intern(style_entry);
+        let handle_hex = if c.handle.is_null() {
+            None
+        } else {
+            Some(format!("{:X}", c.handle.value()))
+        };
+
+        match e {
+            EntityType::Line(l) => {
+                let (x0, y0) = cam.project(l.start.x, l.start.y, l.start.z);
+                let (x1, y1) = cam.project(l.end.x, l.end.y, l.end.z);
+                let p0 = mat.apply(x0, y0);
+                let p1 = mat.apply(x1, y1);
+                if self.subpixel_cull
+                    && (p1.0 - p0.0).abs() * self.px_per_unit < 0.3
+                    && (p1.1 - p0.1).abs() * self.px_per_unit < 0.3
+                {
+                    return;
+                }
+                self.emit_polyline_with_linetype(
+                    vec![[p0.0, p0.1], [p1.0, p1.1]],
+                    false,
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::LwPolyline(lp) => {
+                if lp.vertices.len() < 2 {
+                    return;
+                }
+                let n = lp.vertices.len();
+                let segs = if lp.is_closed { n } else { n - 1 };
+                let has_var_w = lp
+                    .vertices
+                    .iter()
+                    .any(|v| v.start_width > 1e-6 || v.end_width > 1e-6);
+                let has_bulge = lp.vertices.iter().any(|v| v.bulge.abs() > 1e-6);
+                if has_var_w && !has_bulge && lp.constant_width <= 1e-6 {
+                    let wverts: Vec<(f64, f64, f64, f64)> = lp
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                            let (wx, wy) = mat.apply(ox, oy);
+                            (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
+                        })
+                        .collect();
+                    let quads = build_var_width_quads(&wverts, lp.is_closed);
+                    if !quads.is_empty() {
+                        let contours: Vec<Vec<[f64; 2]>> = quads
+                            .into_iter()
+                            .map(|q| q.into_iter().map(|(x, y)| [x, y]).collect())
+                            .collect();
+                        self.primitives.push(RichPrimitive::FilledContours {
+                            contours,
+                            fill_rule: RichFillRule::EvenOdd,
+                            use_fill_palette: false,
+                            alpha_override: None,
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                    let center_pts: Vec<[f64; 2]> = wverts.iter().map(|v| [v.0, v.1]).collect();
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: center_pts,
+                        closed: lp.is_closed,
+                        style: style_id,
+                        width_mul: 1.0,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                    return;
+                }
+                let mir_bulge = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+                local_pts.push(ocs_xy(
+                    lp.normal.z,
+                    lp.vertices[0].location.x,
+                    lp.vertices[0].location.y,
+                ));
+                for i in 0..segs {
+                    let v0 = &lp.vertices[i];
+                    let v1 = &lp.vertices[(i + 1) % n];
+                    let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
+                    let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * mir_bulge, px_scale);
+                }
+                let world_pts: Vec<[f64; 2]> = local_pts
+                    .into_iter()
+                    .map(|(x, y)| {
+                        let (wx, wy) = mat.apply(x, y);
+                        [wx, wy]
+                    })
+                    .collect();
+                let cw_world = if lp.constant_width > 1e-6 {
+                    lp.constant_width * mat_scale
+                } else {
+                    0.0
+                };
+                self.emit_polyline_with_linetype(
+                    world_pts,
+                    lp.is_closed,
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    cw_world,
+                    clip_id,
+                );
+            }
+            EntityType::Polyline2D(p) => {
+                if p.vertices.len() < 2 {
+                    return;
+                }
+                let n = p.vertices.len();
+                let closed = p.flags.is_closed();
+                let segs = if closed { n } else { n - 1 };
+                let mir_bulge = if p.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let mut pts = Vec::with_capacity(n + 8);
+                pts.push(ocs_xy(
+                    p.normal.z,
+                    p.vertices[0].location.x,
+                    p.vertices[0].location.y,
+                ));
+                for i in 0..segs {
+                    let v0 = &p.vertices[i];
+                    let v1 = &p.vertices[(i + 1) % n];
+                    let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
+                    let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
+                    append_bulge_arc(&mut pts, p0, p1, v0.bulge * mir_bulge, px_scale);
+                }
+                let wpts: Vec<[f64; 2]> = pts
+                    .into_iter()
+                    .map(|(x, y)| {
+                        let (wx, wy) = mat.apply(x, y);
+                        [wx, wy]
+                    })
+                    .collect();
+                self.emit_polyline_with_linetype(
+                    wpts,
+                    closed,
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::Polyline3D(p) => {
+                if p.vertices.len() < 2 {
+                    return;
+                }
+                let wpts: Vec<[f64; 2]> = p
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let (px, py) = cam.project(v.position.x, v.position.y, v.position.z);
+                        let (wx, wy) = mat.apply(px, py);
+                        [wx, wy]
+                    })
+                    .collect();
+                self.emit_polyline_with_linetype(
+                    wpts,
+                    p.flags.closed,
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::Polyline(p) => {
+                if p.vertices.len() < 2 {
+                    return;
+                }
+                let wpts: Vec<[f64; 2]> = p
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let (wx, wy) = mat.apply(v.location.x, v.location.y);
+                        [wx, wy]
+                    })
+                    .collect();
+                self.emit_polyline_with_linetype(
+                    wpts,
+                    p.flags.is_closed(),
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::Circle(ci) => {
+                let r = ci.radius.abs();
+                let r_px = r * px_scale;
+                if self.subpixel_cull && r_px < 0.25 {
+                    return;
+                }
+                let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
+                let sx = mat.a.hypot(mat.c);
+                let sy = mat.b.hypot(mat.d);
+                let uniform_scale = (sx - sy).abs() <= 1e-4 * sx.max(1e-9);
+                let is_complex_lt = self.expand_complex_linetypes
+                    && self
+                        .complex_linetypes
+                        .get(&lt_name.to_ascii_lowercase())
+                        .map(|lt| linetype::is_complex_linetype(lt))
+                        .unwrap_or(false);
+                if uniform_scale && !is_complex_lt {
+                    let (wcx, wcy) = mat.apply(cx, cy);
+                    self.primitives.push(RichPrimitive::Circle {
+                        center: [wcx, wcy],
+                        radius: r * sx,
+                        style: style_id,
+                        width_mul: 1.0,
+                        force_solid: false,
+                        clip_id,
+                    });
+                } else {
+                    let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
+                    let mut pts = Vec::with_capacity(steps);
+                    for s in 0..steps {
+                        let a = TAU * (s as f64) / (steps as f64);
+                        let (wx, wy) = mat.apply(cx + r * a.cos(), cy + r * a.sin());
+                        pts.push([wx, wy]);
+                    }
+                    self.emit_polyline_with_linetype(
+                        pts,
+                        true,
+                        style_id,
+                        &lt_name,
+                        c.linetype_scale,
+                        1.0,
+                        0.0,
+                        clip_id,
+                    );
+                }
+            }
+            EntityType::Arc(ar) => {
+                let r = ar.radius.abs();
+                let raw_diff = ar.end_angle - ar.start_angle;
+                let mut sweep = raw_diff.rem_euclid(TAU);
+                if sweep < 1e-6 {
+                    if raw_diff.abs() < 1e-4 {
+                        return;
+                    }
+                    sweep = TAU;
+                }
+                let arc_px = r * sweep * px_scale;
+                if self.subpixel_cull && arc_px < 0.3 {
+                    return;
+                }
+                let steps = ((arc_px / 3.0).ceil() as usize).clamp(6, 64);
+                let mut pts = Vec::with_capacity(steps + 1);
+                for s in 0..=steps {
+                    let a = ar.start_angle + sweep * (s as f64) / (steps as f64);
+                    let (ox, oy) = ocs_xy(
+                        ar.normal.z,
+                        ar.center.x + r * a.cos(),
+                        ar.center.y + r * a.sin(),
+                    );
+                    let (wx, wy) = mat.apply(ox, oy);
+                    pts.push([wx, wy]);
+                }
+                self.emit_polyline_with_linetype(
+                    pts,
+                    false,
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::Ellipse(el) => {
+                let a_len = el.major_axis.x.hypot(el.major_axis.y);
+                if a_len < 1e-9 {
+                    return;
+                }
+                let b_len = a_len * el.minor_axis_ratio.abs();
+                let rot = el.major_axis.y.atan2(el.major_axis.x);
+                let (cr, sr) = (rot.cos(), rot.sin());
+                let mut sweep = el.end_parameter - el.start_parameter;
+                if sweep <= 1e-9 {
+                    sweep += TAU;
+                }
+                let steps = (((a_len * sweep * px_scale) / 3.0).ceil() as usize).clamp(12, 72);
+                let minor_sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
+                let mut pts = Vec::with_capacity(steps + 1);
+                for s in 0..=steps {
+                    let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
+                    let lx = a_len * t.cos();
+                    let ly = minor_sign * b_len * t.sin();
+                    let wx = el.center.x + lx * cr - ly * sr;
+                    let wy = el.center.y + lx * sr + ly * cr;
+                    let (mx, my) = mat.apply(wx, wy);
+                    pts.push([mx, my]);
+                }
+                self.emit_polyline_with_linetype(
+                    pts,
+                    (sweep - TAU).abs() < 1e-3,
+                    style_id,
+                    &lt_name,
+                    c.linetype_scale,
+                    1.0,
+                    0.0,
+                    clip_id,
+                );
+            }
+            EntityType::Spline(sp) => {
+                let eval_pts = crate::eval_spline_2d(sp);
+                if eval_pts.len() >= 2 {
+                    let wpts: Vec<[f64; 2]> = eval_pts
+                        .into_iter()
+                        .map(|(x, y)| {
+                            let (wx, wy) = mat.apply(x, y);
+                            [wx, wy]
+                        })
+                        .collect();
+                    self.emit_polyline_with_linetype(
+                        wpts,
+                        false,
+                        style_id,
+                        &lt_name,
+                        c.linetype_scale,
+                        1.0,
+                        0.0,
+                        clip_id,
+                    );
+                }
+            }
+            EntityType::MLine(ml) => {
+                if ml.vertices.len() >= 2 {
+                    let wpts: Vec<[f64; 2]> = ml
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let (wx, wy) = mat.apply(v.position.x, v.position.y);
+                            [wx, wy]
+                        })
+                        .collect();
+                    self.emit_polyline_with_linetype(
+                        wpts,
+                        (ml.flags.bits() & 2) != 0,
+                        style_id,
+                        &lt_name,
+                        c.linetype_scale,
+                        1.0,
+                        0.0,
+                        clip_id,
+                    );
+                }
+            }
+            EntityType::Solid(so) => {
+                // AutoCAD SOLID uses bow-tie order: 1, 2, 4, 3
+                let p0 = ocs_xy(so.normal.z, so.first_corner.x, so.first_corner.y);
+                let p1 = ocs_xy(so.normal.z, so.second_corner.x, so.second_corner.y);
+                let p2 = ocs_xy(so.normal.z, so.fourth_corner.x, so.fourth_corner.y);
+                let p3 = ocs_xy(so.normal.z, so.third_corner.x, so.third_corner.y);
+                let w0 = mat.apply(p0.0, p0.1);
+                let w1 = mat.apply(p1.0, p1.1);
+                let w2 = mat.apply(p2.0, p2.1);
+                let w3 = mat.apply(p3.0, p3.1);
+                self.primitives.push(RichPrimitive::FilledContours {
+                    contours: vec![vec![[w0.0, w0.1], [w1.0, w1.1], [w2.0, w2.1], [w3.0, w3.1]]],
+                    fill_rule: RichFillRule::EvenOdd,
+                    use_fill_palette: true,
+                    alpha_override: None,
+                    style: style_id,
+                    clip_id,
+                });
+            }
+            EntityType::Mesh(_)
+            | EntityType::PolyfaceMesh(_)
+            | EntityType::PolygonMesh(_)
+            | EntityType::Face3D(_) => {
+                let edges = crate::fidelity_ext::collect_mesh_wireframe_edges(e);
+                if !edges.is_empty() {
+                    let segments: Vec<([f64; 2], [f64; 2])> = edges
+                        .into_iter()
+                        .map(|(a, b)| {
+                            let wa = mat.apply(a.0, a.1);
+                            let wb = mat.apply(b.0, b.1);
+                            ([wa.0, wa.1], [wb.0, wb.1])
+                        })
+                        .collect();
+                    self.primitives.push(RichPrimitive::StrokeSegments {
+                        segments,
+                        style: style_id,
+                        width_mul: 1.0,
+                        force_solid: false,
+                        hatch_clip_loops: None,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::Hatch(h) => {
+                if self.subpixel_cull && h.paths.len() > 2048 {
+                    return;
+                }
+                let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
+                let mut ocs_xmin = f64::INFINITY;
+                let mut ocs_ymin = f64::INFINITY;
+                let mut ocs_xmax = f64::NEG_INFINITY;
+                let mut ocs_ymax = f64::NEG_INFINITY;
+                let mut push_ocs = |lx: f64, ly: f64, pts: &mut Vec<[f64; 2]>| {
+                    ocs_xmin = ocs_xmin.min(lx);
+                    ocs_ymin = ocs_ymin.min(ly);
+                    ocs_xmax = ocs_xmax.max(lx);
+                    ocs_ymax = ocs_ymax.max(ly);
+                    let (ox, oy) = ocs_xy(h.normal.z, lx, ly);
+                    let (wx, wy) = mat.apply(ox, oy);
+                    pts.push([wx, wy]);
+                };
+                for path in h.paths.iter().take(2048) {
+                    let mut pts: Vec<[f64; 2]> = Vec::new();
+                    for edge in &path.edges {
+                        match edge {
+                            BoundaryEdge::Line(le) => {
+                                if pts.is_empty() {
+                                    push_ocs(le.start.x, le.start.y, &mut pts);
+                                }
+                                push_ocs(le.end.x, le.end.y, &mut pts);
+                            }
+                            BoundaryEdge::Polyline(pe) => {
+                                let n = pe.vertices.len();
+                                if n >= 2 {
+                                    let segs = if pe.is_closed { n } else { n - 1 };
+                                    let mut local = Vec::with_capacity(n + 4);
+                                    local.push((pe.vertices[0].x, pe.vertices[0].y));
+                                    for i in 0..segs {
+                                        let v0 = &pe.vertices[i];
+                                        let v1 = &pe.vertices[(i + 1) % n];
+                                        append_bulge_arc(
+                                            &mut local,
+                                            (v0.x, v0.y),
+                                            (v1.x, v1.y),
+                                            v0.z,
+                                            px_scale,
+                                        );
+                                    }
+                                    for (lx, ly) in local {
+                                        push_ocs(lx, ly, &mut pts);
+                                    }
+                                }
+                            }
+                            BoundaryEdge::CircularArc(ca) => {
+                                let mut sweep = (ca.end_angle - ca.start_angle).rem_euclid(TAU);
+                                if sweep < 1e-6 {
+                                    sweep = TAU;
+                                }
+                                let steps = ((sweep * 8.0).ceil() as usize).clamp(3, 24);
+                                for s in 0..=steps {
+                                    let a = if ca.counter_clockwise {
+                                        ca.start_angle + sweep * (s as f64) / (steps as f64)
+                                    } else {
+                                        -ca.start_angle - sweep * (s as f64) / (steps as f64)
+                                    };
+                                    push_ocs(
+                                        ca.center.x + ca.radius * a.cos(),
+                                        ca.center.y + ca.radius * a.sin(),
+                                        &mut pts,
+                                    );
+                                }
+                            }
+                            BoundaryEdge::EllipticArc(ea) => {
+                                let a_len =
+                                    ea.major_axis_endpoint.x.hypot(ea.major_axis_endpoint.y);
+                                if a_len > 1e-9 {
+                                    let b_len = a_len * ea.minor_axis_ratio.abs();
+                                    let rot =
+                                        ea.major_axis_endpoint.y.atan2(ea.major_axis_endpoint.x);
+                                    let (cr, sr) = (rot.cos(), rot.sin());
+                                    let mut sweep = (ea.end_angle - ea.start_angle).rem_euclid(TAU);
+                                    if sweep < 1e-6 {
+                                        sweep = TAU;
+                                    }
+                                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 24);
+                                    for s in 0..=steps {
+                                        let t = if ea.counter_clockwise {
+                                            ea.start_angle + sweep * (s as f64) / (steps as f64)
+                                        } else {
+                                            -ea.start_angle - sweep * (s as f64) / (steps as f64)
+                                        };
+                                        let ex = a_len * t.cos();
+                                        let ey = b_len * t.sin();
+                                        push_ocs(
+                                            ea.center.x + ex * cr - ey * sr,
+                                            ea.center.y + ex * sr + ey * cr,
+                                            &mut pts,
+                                        );
+                                    }
+                                }
+                            }
+                            BoundaryEdge::Spline(se) => {
+                                for cp in &se.control_points {
+                                    push_ocs(cp.x, cp.y, &mut pts);
+                                }
+                            }
+                        }
+                    }
+                    if pts.len() >= 3 {
+                        loops.push(pts);
+                    }
+                }
+                if !loops.is_empty() {
+                    let fill_rule = match h.style {
+                        HatchStyleType::Ignore => RichFillRule::Winding,
+                        _ => RichFillRule::EvenOdd,
+                    };
+                    if h.is_solid || h.gradient_color.enabled {
+                        let fill_style =
+                            if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
+                                let gc = resolve_entity_color(
+                                    h.gradient_color.colors[0].color,
+                                    &eff_layer_lower,
+                                    self.layer_states,
+                                    parent_color,
+                                );
+                                self.styles.intern(StyleEntry {
+                                    layer_name: eff_layer.clone(),
+                                    color: gc,
+                                    alpha: alpha_u8,
+                                    lineweight_mm_x100: lw_mm_x100,
+                                    linetype_name: "continuous".to_string(),
+                                    linetype_scale_x1000: 1000,
+                                })
+                            } else {
+                                style_id
+                            };
+                        self.primitives.push(RichPrimitive::FilledContours {
+                            contours: loops,
+                            fill_rule,
+                            use_fill_palette: true,
+                            alpha_override: None,
+                            style: fill_style,
+                            clip_id,
+                        });
+                    } else if self.generate_hatch_patterns && !self.mega_guard {
+                        if let Some(pat_segs) = generate_hatch_pattern_segments(
+                            h,
+                            (ocs_xmin, ocs_ymin, ocs_xmax, ocs_ymax),
+                            px_scale,
+                            3500,
+                        ) {
+                            let segments: Vec<([f64; 2], [f64; 2])> = pat_segs
+                                .into_iter()
+                                .map(|((x0, y0), (x1, y1))| {
+                                    let (ox0, oy0) = ocs_xy(h.normal.z, x0, y0);
+                                    let (ox1, oy1) = ocs_xy(h.normal.z, x1, y1);
+                                    let w0 = mat.apply(ox0, oy0);
+                                    let w1 = mat.apply(ox1, oy1);
+                                    ([w0.0, w0.1], [w1.0, w1.1])
+                                })
+                                .collect();
+                            if !segments.is_empty() {
+                                self.primitives.push(RichPrimitive::StrokeSegments {
+                                    segments,
+                                    style: style_id,
+                                    width_mul: 0.62,
+                                    force_solid: true,
+                                    hatch_clip_loops: Some((loops, fill_rule)),
+                                    clip_id,
+                                });
+                            }
+                        } else {
+                            self.primitives.push(RichPrimitive::FilledContours {
+                                contours: loops,
+                                fill_rule: RichFillRule::EvenOdd,
+                                use_fill_palette: false,
+                                alpha_override: Some(36),
+                                style: style_id,
+                                clip_id,
+                            });
+                        }
+                    } else {
+                        self.primitives.push(RichPrimitive::FilledContours {
+                            contours: loops,
+                            fill_rule: RichFillRule::EvenOdd,
+                            use_fill_palette: false,
+                            alpha_override: Some(36),
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                }
+            }
+            EntityType::Leader(ld) => {
+                if ld.vertices.len() >= 2 {
+                    let wpts: Vec<[f64; 2]> = ld
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let (ox, oy) = ocs_xy(ld.normal.z, v.x, v.y);
+                            let (wx, wy) = mat.apply(ox, oy);
+                            [wx, wy]
+                        })
+                        .collect();
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: wpts,
+                        closed: false,
+                        style: style_id,
+                        width_mul: 1.0,
+                        constant_width_world: 0.0,
+                        force_solid: true,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::MultiLeader(ml) => {
+                if !self.text_only {
+                    for root in &ml.context.leader_roots {
+                        let conn = mat.apply(root.connection_point.x, root.connection_point.y);
+                        for line in &root.lines {
+                            let mut wpts: Vec<[f64; 2]> = line
+                                .points
+                                .iter()
+                                .map(|p| {
+                                    let (wx, wy) = mat.apply(p.x, p.y);
+                                    [wx, wy]
+                                })
+                                .collect();
+                            if !wpts.is_empty() {
+                                let last = wpts[wpts.len() - 1];
+                                if (last[0] - conn.0).hypot(last[1] - conn.1) > 1e-6 {
+                                    wpts.push([conn.0, conn.1]);
+                                }
+                                if wpts.len() >= 2 {
+                                    let tip = wpts[0];
+                                    let nxt = wpts[1];
+                                    self.primitives.push(RichPrimitive::StrokePolyline {
+                                        pts: wpts,
+                                        closed: false,
+                                        style: style_id,
+                                        width_mul: 1.0,
+                                        constant_width_world: 0.0,
+                                        force_solid: true,
+                                        explicit_dash_px: None,
+                                        clip_id,
+                                    });
+                                    let dx = nxt[0] - tip[0];
+                                    let dy = nxt[1] - tip[1];
+                                    let d = dx.hypot(dy);
+                                    if d > 1e-6 {
+                                        let alen = (5.0 / self.px_per_unit.max(1e-9)).min(d * 0.35);
+                                        let ux = dx / d;
+                                        let uy = dy / d;
+                                        let px = -uy;
+                                        let py = ux;
+                                        let bx = tip[0] + ux * alen;
+                                        let by = tip[1] + uy * alen;
+                                        let aw = alen * 0.32;
+                                        self.primitives.push(RichPrimitive::FilledContours {
+                                            contours: vec![vec![
+                                                tip,
+                                                [bx + px * aw, by + py * aw],
+                                                [bx - px * aw, by - py * aw],
+                                            ]],
+                                            fill_rule: RichFillRule::EvenOdd,
+                                            use_fill_palette: false,
+                                            alpha_override: Some(255),
+                                            style: style_id,
+                                            clip_id,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        let ld = root.landing_distance.abs();
+                        if ld > 1e-6 {
+                            let end = mat.apply(
+                                root.connection_point.x + root.direction.x * ld,
+                                root.connection_point.y + root.direction.y * ld,
+                            );
+                            self.primitives.push(RichPrimitive::StrokePolyline {
+                                pts: vec![[conn.0, conn.1], [end.0, end.1]],
+                                closed: false,
+                                style: style_id,
+                                width_mul: 1.0,
+                                constant_width_world: 0.0,
+                                force_solid: true,
+                                explicit_dash_px: None,
+                                clip_id,
+                            });
+                        }
+                    }
+                }
+                let txt = strip_mtext_formatting(&ml.context.text_string);
+                if !txt.is_empty() {
+                    let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
+                    self.primitives.push(RichPrimitive::PositionedText {
+                        text: txt,
+                        anchor_world: [wx, wy],
+                        height_world: ml.context.text_height * mat_scale,
+                        width_factor: 0.78,
+                        rotation_rad: 0.0,
+                        align_x: 0.0,
+                        align_y: 0.5,
+                        underlined: false,
+                        primary_font: String::new(),
+                        big_font: String::new(),
+                        etype: "MULTILEADER",
+                        handle: handle_hex,
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: style_id,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::Dimension(d) => {
+                let base = d.base();
+                let bname = base.block_name.trim();
+                if !bname.is_empty() && self.doc.block_records.get(bname).is_some() {
+                    self.visit_block(
+                        bname,
+                        mat,
+                        eff_color,
+                        &lt_name,
+                        &eff_layer,
+                        clip_id,
+                        cam,
+                        depth,
+                        stack,
+                    );
+                } else {
+                    let exploded = explode_bridge::explode_blockless_dimension(self.doc, e);
+                    if !exploded.is_empty() {
+                        self.exploded_fallbacks += 1;
+                        for sub in &exploded {
+                            self.visit_entity(
+                                sub,
+                                mat,
+                                eff_color,
+                                &lt_name,
+                                &eff_layer,
+                                clip_id,
+                                cam,
+                                depth + 1,
+                                stack,
+                            );
+                        }
+                    } else {
+                        let ov = decode_cad_text_rs(&base.text).trim().to_string();
+                        let m = d.measurement();
+                        let shown = if m.is_finite() {
+                            format_dim_override_text(&ov, m)
+                        } else if !ov.is_empty() && ov != "<>" {
+                            ov
+                        } else {
+                            String::new()
+                        };
+                        if !shown.is_empty() {
+                            let (wx, wy) =
+                                mat.apply(base.text_middle_point.x, base.text_middle_point.y);
+                            let trot = effective_text_rot(base.text_rotation, base.normal.z, &mat);
+                            let dim_h = if self.doc.header.text_height > 0.0 {
+                                self.doc.header.text_height
+                            } else {
+                                2.5
+                            };
+                            self.primitives.push(RichPrimitive::PositionedText {
+                                text: shown,
+                                anchor_world: [wx, wy],
+                                height_world: dim_h * mat_scale,
+                                width_factor: 0.8,
+                                rotation_rad: trot,
+                                align_x: 0.5,
+                                align_y: 0.5,
+                                underlined: false,
+                                primary_font: String::new(),
+                                big_font: String::new(),
+                                etype: "DIMENSION",
+                                handle: handle_hex,
+                                is_label: true,
+                                label_group: None,
+                                group_full_text: None,
+                                group_anchor_world: None,
+                                style: style_id,
+                                clip_id,
+                            });
+                        }
+                    }
+                }
+            }
+            EntityType::Table(tb) => {
+                let has_blk = !tb.block_name.is_empty()
+                    && self
+                        .doc
+                        .block_records
+                        .get(&tb.block_name)
+                        .map(|br| !br.entity_handles.is_empty())
+                        .unwrap_or(false);
+                if has_blk {
+                    let tmat = mat.mul(&Mat2D::from_insert(
+                        tb.insertion_point.x,
+                        tb.insertion_point.y,
+                        1.0,
+                        1.0,
+                        0.0,
+                    ));
+                    self.visit_block(
+                        &tb.block_name,
+                        tmat,
+                        eff_color,
+                        &lt_name,
+                        &eff_layer,
+                        clip_id,
+                        cam,
+                        depth,
+                        stack,
+                    );
+                } else if let Some(layout) = MergedTableLayout::from_table(tb) {
+                    if !self.text_only {
+                        for (x0, x1, y) in layout.horiz_segments() {
+                            let w0 = mat.apply(x0, y);
+                            let w1 = mat.apply(x1, y);
+                            self.primitives.push(RichPrimitive::StrokePolyline {
+                                pts: vec![[w0.0, w0.1], [w1.0, w1.1]],
+                                closed: false,
+                                style: style_id,
+                                width_mul: 0.85,
+                                constant_width_world: 0.0,
+                                force_solid: true,
+                                explicit_dash_px: None,
+                                clip_id,
+                            });
+                        }
+                        for (x, y0, y1) in layout.vert_segments() {
+                            let w0 = mat.apply(x, y0);
+                            let w1 = mat.apply(x, y1);
+                            self.primitives.push(RichPrimitive::StrokePolyline {
+                                pts: vec![[w0.0, w0.1], [w1.0, w1.1]],
+                                closed: false,
+                                style: style_id,
+                                width_mul: 0.85,
+                                constant_width_world: 0.0,
+                                force_solid: true,
+                                explicit_dash_px: None,
+                                clip_id,
+                            });
+                        }
+                    }
+                    let base_ch = layout.base_text_height(tb);
+                    for (ri, row) in tb.rows.iter().enumerate() {
+                        for (ci, cell) in row.cells.iter().enumerate() {
+                            let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
+                                continue;
+                            };
+                            let ctxt = resolve_table_cell_text(self.doc, cell);
+                            if !ctxt.is_empty() {
+                                let cw = (rx1 - rx0).abs().max(1.0);
+                                let rh = (ry_top - ry_bot).abs().max(1.0);
+                                let cx = 0.5 * (rx0 + rx1);
+                                let cy = 0.5 * (ry_top + ry_bot);
+                                let wf = 0.80f64;
+                                let (eff_ch, wrapped) =
+                                    fit_table_cell_lines(&ctxt, cw, rh, base_ch, wf);
+                                let line_step = eff_ch * 1.24;
+                                let n_l = wrapped.len() as f64;
+                                let grp = if wrapped.len() > 1 {
+                                    self.next_label_group = self.next_label_group.wrapping_add(1);
+                                    Some(self.next_label_group)
+                                } else {
+                                    None
+                                };
+                                let center_w = mat.apply(cx, cy);
+                                for (li, line) in wrapped.iter().enumerate() {
+                                    let dy = ((n_l - 1.0) * 0.5 - (li as f64)) * line_step;
+                                    let (wx, wy) = mat.apply(cx, cy + dy);
+                                    self.primitives.push(RichPrimitive::PositionedText {
+                                        text: line.clone(),
+                                        anchor_world: [wx, wy],
+                                        height_world: eff_ch * mat_scale,
+                                        width_factor: wf,
+                                        rotation_rad: 0.0,
+                                        align_x: 0.5,
+                                        align_y: 0.5,
+                                        underlined: false,
+                                        primary_font: String::new(),
+                                        big_font: String::new(),
+                                        etype: "TABLE",
+                                        handle: handle_hex.clone(),
+                                        is_label: true,
+                                        label_group: grp,
+                                        group_full_text: if li == 0 && grp.is_some() {
+                                            Some(ctxt.clone())
+                                        } else {
+                                            None
+                                        },
+                                        group_anchor_world: if li == 0 && grp.is_some() {
+                                            Some([center_w.0, center_w.1])
+                                        } else {
+                                            None
+                                        },
+                                        style: style_id,
+                                        clip_id,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.note_unsupported("ACAD_TABLE_EMPTY");
+                }
+            }
+            EntityType::Text(t) => {
+                let underlined = cad_text_has_underline(&t.value);
+                let txt = decode_cad_text_with_font_rs(&t.value, self.style_font_name(&t.style))
+                    .trim()
+                    .to_string();
+                if !txt.is_empty() {
+                    let v_align_default = match t.vertical_alignment {
+                        TextVerticalAlignment::Top => 1.0f32,
+                        TextVerticalAlignment::Middle => 0.5f32,
+                        _ => 0.0f32,
+                    };
+                    let (base_wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &t.style,
+                        Some(t.width_factor),
+                        t.height,
+                        0.88,
+                    );
+                    let (wf, eff_h_final, align_x, align_y) = match t.horizontal_alignment {
+                        TextHorizontalAlignment::Center => (base_wf, eff_h, 0.5f32, v_align_default),
+                        TextHorizontalAlignment::Middle => (base_wf, eff_h, 0.5f32, 0.5f32),
+                        TextHorizontalAlignment::Right => (base_wf, eff_h, 1.0f32, v_align_default),
+                        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
+                            let p0 = t.insertion_point;
+                            let p1 = t.alignment_point.unwrap_or(p0);
+                            let span = (p1.x - p0.x).hypot(p1.y - p0.y);
+                            let vis_units: f64 = txt
+                                .chars()
+                                .map(|ch| if ch.is_ascii() { 0.58 } else { 1.00 })
+                                .sum::<f64>()
+                                .max(0.5);
+                            if span > 1e-3 && eff_h > 1e-6 {
+                                let ratio = span / (vis_units * eff_h * 0.96);
+                                if t.horizontal_alignment == TextHorizontalAlignment::Aligned {
+                                    // Aligned scales both height and width proportionally to fit the baseline span
+                                    let scale = ratio.clamp(0.30, 1.35);
+                                    (base_wf.min(1.0), eff_h * scale, 0.0f32, v_align_default)
+                                } else {
+                                    // Fit preserves height and compresses/expands horizontal width_factor
+                                    let fit_wf = ratio.clamp(0.25, 1.40);
+                                    (fit_wf, eff_h, 0.0f32, v_align_default)
+                                }
+                            } else {
+                                (base_wf, eff_h, 0.0f32, v_align_default)
+                            }
+                        }
+                        _ => (base_wf, eff_h, 0.0f32, v_align_default),
+                    };
+                    let (ox, oy) = text_anchor_ocs(t);
+                    let (wx, wy) = mat.apply(ox, oy);
+                    let trot = effective_text_rot(t.rotation, t.normal.z, &mat);
+                    let (pf, bf) = self.style_font_pair(&t.style);
+                    self.primitives.push(RichPrimitive::PositionedText {
+                        text: txt,
+                        anchor_world: [wx, wy],
+                        height_world: eff_h_final * mat_scale,
+                        width_factor: wf,
+                        rotation_rad: trot,
+                        align_x,
+                        align_y,
+                        underlined,
+                        primary_font: pf,
+                        big_font: bf,
+                        etype: "TEXT",
+                        handle: handle_hex,
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: style_id,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::MText(m) => {
+                let underlined = cad_text_has_underline(&m.value);
+                let raw = decode_cad_text_with_font_rs(&m.value, self.style_font_name(&m.style));
+                let (base_wf, base_h) =
+                    resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
+                let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
+
+                let mtext_style = if let Some(aci) = extract_mtext_inline_aci(&raw) {
+                    let oc = match aci {
+                        0 => Color::ByBlock,
+                        256 => Color::ByLayer,
+                        idx => Color::from_index(idx),
+                    };
+                    let mc =
+                        resolve_entity_color(oc, &eff_layer_lower, self.layer_states, parent_color);
+                    self.styles.intern(StyleEntry {
+                        layer_name: eff_layer.clone(),
+                        color: mc,
+                        alpha: alpha_u8,
+                        lineweight_mm_x100: lw_mm_x100,
+                        linetype_name: "continuous".to_string(),
+                        linetype_scale_x1000: 1000,
+                    })
+                } else {
+                    style_id
+                };
+
+                let lines = wrap_mtext_lines(&raw, h_eff, wf, m.rectangle_width);
+                if lines.is_empty() {
+                    return;
+                }
+                let (align_x, v_mode) = match m.attachment_point {
+                    AttachmentPoint::TopLeft => (0.0f32, 0u8),
+                    AttachmentPoint::TopCenter => (0.5f32, 0u8),
+                    AttachmentPoint::TopRight => (1.0f32, 0u8),
+                    AttachmentPoint::MiddleLeft => (0.0f32, 1u8),
+                    AttachmentPoint::MiddleCenter => (0.5f32, 1u8),
+                    AttachmentPoint::MiddleRight => (1.0f32, 1u8),
+                    AttachmentPoint::BottomLeft => (0.0f32, 2u8),
+                    AttachmentPoint::BottomCenter => (0.5f32, 2u8),
+                    AttachmentPoint::BottomRight => (1.0f32, 2u8),
+                };
+                let h_world = h_eff * mat_scale;
+                let sp_fac = if m.line_spacing_factor.is_finite() && m.line_spacing_factor > 0.1 {
+                    m.line_spacing_factor.clamp(0.5, 3.0)
+                } else {
+                    1.0
+                };
+                let line_step = h_eff * 1.48 * sp_fac;
+                let n_lines = lines.len() as f64;
+                let cr = m.rotation.cos();
+                let sr = m.rotation.sin();
+                let mrot = effective_text_rot(m.rotation, m.normal.z, &mat);
+                let (pf, bf) = self.style_font_pair(&m.style);
+                let grp = if lines.len() > 1 {
+                    self.next_label_group = self.next_label_group.wrapping_add(1);
+                    Some(self.next_label_group)
+                } else {
+                    None
+                };
+                let full_text = if grp.is_some() {
+                    Some(strip_mtext_formatting(&raw).trim().to_string())
+                } else {
+                    None
+                };
+                let orig_anchor = mat.apply(m.insertion_point.x, m.insertion_point.y);
+                for (li, line) in lines.iter().enumerate() {
+                    let local_dy = match v_mode {
+                        0 => -((li as f64) + 0.5) * line_step,
+                        1 => ((n_lines - 1.0) * 0.5 - (li as f64)) * line_step,
+                        _ => ((n_lines - 1.0) - (li as f64) + 0.5) * line_step,
+                    };
+                    let lx = m.insertion_point.x - local_dy * sr;
+                    let ly = m.insertion_point.y + local_dy * cr;
+                    let (wx, wy) = mat.apply(lx, ly);
+                    self.primitives.push(RichPrimitive::PositionedText {
+                        text: line.clone(),
+                        anchor_world: [wx, wy],
+                        height_world: h_world,
+                        width_factor: wf,
+                        rotation_rad: mrot,
+                        align_x,
+                        align_y: 0.5,
+                        underlined,
+                        primary_font: pf.clone(),
+                        big_font: bf.clone(),
+                        etype: "MTEXT",
+                        handle: handle_hex.clone(),
+                        is_label: true,
+                        label_group: grp,
+                        group_full_text: if li == 0 { full_text.clone() } else { None },
+                        group_anchor_world: if li == 0 && grp.is_some() {
+                            Some([orig_anchor.0, orig_anchor.1])
+                        } else {
+                            None
+                        },
+                        style: mtext_style,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::AttributeEntity(att) => {
+                if att.flags.invisible {
+                    return;
+                }
+                let underlined = cad_text_has_underline(&att.value);
+                let txt = decode_cad_text_with_font_rs(
+                    &att.value,
+                    self.style_font_name(&att.text_style),
+                )
+                .trim()
+                .to_string();
+                if !txt.is_empty() {
+                    let (wf, eff_h) = resolve_style_wf_h(
+                        &self.text_styles,
+                        &att.text_style,
+                        Some(att.width_factor),
+                        att.height,
+                        0.88,
+                    );
+                    let v_align = match att.vertical_alignment {
+                        AttVAlign::Top => 1.0f32,
+                        AttVAlign::Middle => 0.5f32,
+                        _ => 0.0f32,
+                    };
+                    let (align_x, align_y, use_ap) = match att.horizontal_alignment {
+                        AttHAlign::Center => (0.5f32, v_align, true),
+                        AttHAlign::Middle => (0.5f32, 0.5f32, true),
+                        AttHAlign::Right => (1.0f32, v_align, true),
+                        _ => (
+                            0.0f32,
+                            v_align,
+                            matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
+                        ),
+                    };
+                    let ap_ok = use_ap
+                        && (att.alignment_point.x.abs() > 1e-6
+                            || att.alignment_point.y.abs() > 1e-6);
+                    let pt = if ap_ok {
+                        att.alignment_point
+                    } else {
+                        att.insertion_point
+                    };
+                    let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+                    let (wx, wy) = mat.apply(ox, oy);
+                    let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
+                    let (pf, bf) = self.style_font_pair(&att.text_style);
+                    self.primitives.push(RichPrimitive::PositionedText {
+                        text: txt,
+                        anchor_world: [wx, wy],
+                        height_world: eff_h * mat_scale,
+                        width_factor: wf,
+                        rotation_rad: arot,
+                        align_x,
+                        align_y,
+                        underlined,
+                        primary_font: pf,
+                        big_font: bf,
+                        etype: "ATTRIB",
+                        handle: handle_hex,
+                        is_label: true,
+                        label_group: None,
+                        group_full_text: None,
+                        group_anchor_world: None,
+                        style: style_id,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::Tolerance(tol) => {
+                let gdt_rows = crate::domains::mcad::parse_gdt_tolerance_text(&tol.text);
+                let base_rot = tol.direction.y.atan2(tol.direction.x);
+                let cr = base_rot.cos();
+                let sr = base_rot.sin();
+                let rot = effective_text_rot(base_rot, 1.0, &mat);
+                // Estimate FCF text height from dimstyle/header dim_text_height * dim_scale (default 3.5)
+                let dim_h = (self.doc.header.dim_text_height.abs()
+                    * self.doc.header.dim_scale.abs().max(1.0))
+                .clamp(1.8, 50.0);
+                let text_h = if dim_h.is_finite() && dim_h > 0.5 {
+                    dim_h
+                } else {
+                    3.5
+                };
+                if !gdt_rows.is_empty() {
+                    let box_h = text_h * 1.95;
+                    let ix = tol.insertion_point.x;
+                    let iy = tol.insertion_point.y;
+                    let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
+                        let gx = ix + lx * cr - ly * sr;
+                        let gy = iy + lx * sr + ly * cr;
+                        let (wx, wy) = mat.apply(gx, gy);
+                        [wx, wy]
+                    };
+                    for (ri, row) in gdt_rows.iter().enumerate() {
+                        let y_top = -(ri as f64) * box_h + 0.5 * box_h;
+                        let y_bot = y_top - box_h;
+                        let y_mid = 0.5 * (y_top + y_bot);
+
+                        let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
+                        cells.push(row.symbol.clone());
+                        let mut tol_str = String::new();
+                        if row.diameter_zone {
+                            tol_str.push('⌀');
+                        }
+                        if let Some(v) = row.tolerance_value {
+                            let s = format!("{v:.4}");
+                            tol_str.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+                        } else if !row.raw_tolerance.is_empty() {
+                            tol_str.push_str(&row.raw_tolerance);
+                        }
+                        if let Some(ref mmod) = row.material_modifier {
+                            match mmod.as_str() {
+                                "MMC" => tol_str.push('Ⓜ'),
+                                "LMC" => tol_str.push('Ⓛ'),
+                                "RFS" => tol_str.push('Ⓢ'),
+                                "P" => tol_str.push('Ⓟ'),
+                                _ => {}
+                            }
+                        }
+                        cells.push(tol_str);
+                        for d in &row.datums {
+                            cells.push(d.clone());
+                        }
+
+                        // Compute cell widths: symbol box is square (~box_h), others sized to content
+                        let mut xs = Vec::with_capacity(cells.len() + 1);
+                        xs.push(0.0f64);
+                        for (ci, cell) in cells.iter().enumerate() {
+                            let w = if ci == 0 {
+                                box_h * 1.05
+                            } else {
+                                let n = cell.chars().count().max(1) as f64;
+                                (n * text_h * 0.72 + text_h * 0.85).max(box_h * 0.95)
+                            };
+                            let prev = *xs.last().unwrap_or(&0.0);
+                            xs.push(prev + w);
+                        }
+                        let total_w = *xs.last().unwrap_or(&box_h);
+
+                        // Outer rectangle + vertical compartment dividers
+                        if !self.text_only {
+                            let p0 = local_to_world(0.0, y_bot);
+                            let p1 = local_to_world(total_w, y_bot);
+                            let p2 = local_to_world(total_w, y_top);
+                            let p3 = local_to_world(0.0, y_top);
+                            self.primitives.push(RichPrimitive::StrokePolyline {
+                                pts: vec![p0, p1, p2, p3],
+                                closed: true,
+                                style: style_id,
+                                width_mul: 0.95,
+                                constant_width_world: 0.0,
+                                force_solid: true,
+                                explicit_dash_px: None,
+                                clip_id,
+                            });
+                            let mut dividers = Vec::with_capacity(xs.len());
+                            for &vx in xs.iter().skip(1).take(xs.len().saturating_sub(2)) {
+                                dividers.push((
+                                    local_to_world(vx, y_bot),
+                                    local_to_world(vx, y_top),
+                                ));
+                            }
+                            if !dividers.is_empty() {
+                                self.primitives.push(RichPrimitive::StrokeSegments {
+                                    segments: dividers,
+                                    style: style_id,
+                                    width_mul: 0.85,
+                                    force_solid: true,
+                                    hatch_clip_loops: None,
+                                    clip_id,
+                                });
+                            }
+                        }
+
+                        // Render symbol (cell 0) as crisp font-independent vector strokes so rare
+                        // Unicode GD&T glyphs like ⌭ (cylindricity) / ⏥ (flatness) / ⌖ (position)
+                        // never show tofu missing-glyph boxes, and render text for tolerance/datums.
+                        for (ci, cell) in cells.iter().enumerate() {
+                            if cell.is_empty() {
+                                continue;
+                            }
+                            let cx = 0.5 * (xs[ci] + xs[ci + 1]);
+                            if ci == 0 && !self.text_only {
+                                let r = text_h * 0.50;
+                                let mut strokes: Vec<Vec<[f64; 2]>> = Vec::new();
+                                let mk_circle = |rad: f64, ox: f64, oy: f64| -> Vec<[f64; 2]> {
+                                    (0..=16)
+                                        .map(|k| {
+                                            let a = TAU * (k as f64) / 16.0;
+                                            local_to_world(
+                                                cx + ox + rad * a.cos(),
+                                                y_mid + oy + rad * a.sin(),
+                                            )
+                                        })
+                                        .collect()
+                                };
+                                match row.characteristic.as_str() {
+                                    "cylindricity" => {
+                                        strokes.push(mk_circle(r * 0.62, 0.0, 0.0));
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 1.05, y_mid - r * 0.85),
+                                            local_to_world(cx - r * 0.35, y_mid + r * 0.85),
+                                        ]);
+                                        strokes.push(vec![
+                                            local_to_world(cx + r * 0.35, y_mid - r * 0.85),
+                                            local_to_world(cx + r * 1.05, y_mid + r * 0.85),
+                                        ]);
+                                    }
+                                    "circularity" => {
+                                        strokes.push(mk_circle(r * 0.78, 0.0, 0.0));
+                                    }
+                                    "concentricity" => {
+                                        strokes.push(mk_circle(r * 0.85, 0.0, 0.0));
+                                        strokes.push(mk_circle(r * 0.45, 0.0, 0.0));
+                                    }
+                                    "position" => {
+                                        strokes.push(mk_circle(r * 0.58, 0.0, 0.0));
+                                        strokes.push(vec![
+                                            local_to_world(cx - r, y_mid),
+                                            local_to_world(cx + r, y_mid),
+                                        ]);
+                                        strokes.push(vec![
+                                            local_to_world(cx, y_mid - r),
+                                            local_to_world(cx, y_mid + r),
+                                        ]);
+                                    }
+                                    "perpendicularity" => {
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.85, y_mid - r * 0.75),
+                                            local_to_world(cx + r * 0.85, y_mid - r * 0.75),
+                                        ]);
+                                        strokes.push(vec![
+                                            local_to_world(cx, y_mid - r * 0.75),
+                                            local_to_world(cx, y_mid + r * 0.85),
+                                        ]);
+                                    }
+                                    "parallelism" => {
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.65, y_mid - r * 0.8),
+                                            local_to_world(cx - r * 0.15, y_mid + r * 0.8),
+                                        ]);
+                                        strokes.push(vec![
+                                            local_to_world(cx + r * 0.15, y_mid - r * 0.8),
+                                            local_to_world(cx + r * 0.65, y_mid + r * 0.8),
+                                        ]);
+                                    }
+                                    "angularity" => {
+                                        strokes.push(vec![
+                                            local_to_world(cx + r * 0.8, y_mid + r * 0.75),
+                                            local_to_world(cx - r * 0.8, y_mid - r * 0.7),
+                                            local_to_world(cx + r * 0.85, y_mid - r * 0.7),
+                                        ]);
+                                    }
+                                    "flatness" => {
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.9, y_mid - r * 0.5),
+                                            local_to_world(cx + r * 0.4, y_mid - r * 0.5),
+                                            local_to_world(cx + r * 0.9, y_mid + r * 0.5),
+                                            local_to_world(cx - r * 0.4, y_mid + r * 0.5),
+                                            local_to_world(cx - r * 0.9, y_mid - r * 0.5),
+                                        ]);
+                                    }
+                                    "straightness" => {
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.95, y_mid),
+                                            local_to_world(cx + r * 0.95, y_mid),
+                                        ]);
+                                    }
+                                    "symmetry" => {
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.55, y_mid + r * 0.55),
+                                            local_to_world(cx + r * 0.55, y_mid + r * 0.55),
+                                        ]);
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.9, y_mid),
+                                            local_to_world(cx + r * 0.9, y_mid),
+                                        ]);
+                                        strokes.push(vec![
+                                            local_to_world(cx - r * 0.55, y_mid - r * 0.55),
+                                            local_to_world(cx + r * 0.55, y_mid - r * 0.55),
+                                        ]);
+                                    }
+                                    "circular_runout" | "total_runout" => {
+                                        let is_total = row.characteristic == "total_runout";
+                                        let offsets: &[f64] = if is_total { &[-r * 0.35, r * 0.35] } else { &[0.0] };
+                                        for &ox in offsets {
+                                            strokes.push(vec![
+                                                local_to_world(cx + ox - r * 0.45, y_mid - r * 0.75),
+                                                local_to_world(cx + ox + r * 0.45, y_mid + r * 0.75),
+                                            ]);
+                                            strokes.push(vec![
+                                                local_to_world(cx + ox + r * 0.05, y_mid + r * 0.65),
+                                                local_to_world(cx + ox + r * 0.45, y_mid + r * 0.75),
+                                                local_to_world(cx + ox + r * 0.48, y_mid + r * 0.30),
+                                            ]);
+                                        }
+                                        if is_total {
+                                            strokes.push(vec![
+                                                local_to_world(cx - r * 0.80, y_mid - r * 0.75),
+                                                local_to_world(cx + r * 0.00, y_mid - r * 0.75),
+                                            ]);
+                                        }
+                                    }
+                                    "profile_of_a_line" | "profile_of_a_surface" => {
+                                        let mut arc: Vec<[f64; 2]> = (0..=12)
+                                            .map(|k| {
+                                                let a = std::f64::consts::PI * (k as f64) / 12.0;
+                                                local_to_world(
+                                                    cx + r * 0.8 * a.cos(),
+                                                    y_mid - r * 0.35 + r * 0.8 * a.sin(),
+                                                )
+                                            })
+                                            .collect();
+                                        if row.characteristic == "profile_of_a_surface" {
+                                            if let Some(&first) = arc.first() {
+                                                arc.push(first);
+                                            }
+                                        }
+                                        strokes.push(arc);
+                                    }
+                                    _ => {}
+                                }
+                                if !strokes.is_empty() {
+                                    for pts in strokes {
+                                        self.primitives.push(RichPrimitive::StrokePolyline {
+                                            pts,
+                                            closed: false,
+                                            style: style_id,
+                                            width_mul: 0.90,
+                                            constant_width_world: 0.0,
+                                            force_solid: true,
+                                            explicit_dash_px: None,
+                                            clip_id,
+                                        });
+                                    }
+                                    continue;
+                                }
+                            }
+                            let anchor = local_to_world(cx, y_mid);
+                            self.primitives.push(RichPrimitive::PositionedText {
+                                text: cell.clone(),
+                                anchor_world: anchor,
+                                height_world: text_h * mat_scale,
+                                width_factor: 0.82,
+                                rotation_rad: rot,
+                                align_x: 0.5,
+                                align_y: 0.5,
+                                underlined: false,
+                                primary_font: String::new(),
+                                big_font: String::new(),
+                                etype: "TOLERANCE",
+                                handle: if ri == 0 && ci == 0 {
+                                    handle_hex.clone()
+                                } else {
+                                    None
+                                },
+                                is_label: true,
+                                label_group: None,
+                                group_full_text: None,
+                                group_anchor_world: None,
+                                style: style_id,
+                                clip_id,
+                            });
+                        }
+                    }
+                } else {
+                    let txt = strip_mtext_formatting(&tol.text)
+                        .replace("%%v", " | ")
+                        .replace("%%V", " | ");
+                    if !txt.trim().is_empty() {
+                        let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
+                        self.primitives.push(RichPrimitive::PositionedText {
+                            text: txt.trim().to_string(),
+                            anchor_world: [wx, wy],
+                            height_world: text_h * mat_scale,
+                            width_factor: 0.85,
+                            rotation_rad: rot,
+                            align_x: 0.0,
+                            align_y: 0.5,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "TOLERANCE",
+                            handle: handle_hex,
+                            is_label: true,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                }
+            }
+            EntityType::Point(pt) => {
+                let (wx, wy) = mat.apply(pt.location.x, pt.location.y);
+                self.primitives.push(RichPrimitive::PointMarker {
+                    pos: [wx, wy],
+                    style: style_id,
+                    clip_id,
+                });
+            }
+            EntityType::Ray(r) => {
+                let dlen = r.direction.x.hypot(r.direction.y);
+                if dlen > 1e-9 {
+                    let span = self.view_span_world;
+                    let p0 = mat.apply(r.base_point.x, r.base_point.y);
+                    let p1 = mat.apply(
+                        r.base_point.x + (r.direction.x / dlen) * span,
+                        r.base_point.y + (r.direction.y / dlen) * span,
+                    );
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: vec![[p0.0, p0.1], [p1.0, p1.1]],
+                        closed: false,
+                        style: style_id,
+                        width_mul: 0.75,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::XLine(xl) => {
+                let dlen = xl.direction.x.hypot(xl.direction.y);
+                if dlen > 1e-9 {
+                    let span = self.view_span_world;
+                    let ux = xl.direction.x / dlen;
+                    let uy = xl.direction.y / dlen;
+                    let p0 = mat.apply(xl.base_point.x - ux * span, xl.base_point.y - uy * span);
+                    let p1 = mat.apply(xl.base_point.x + ux * span, xl.base_point.y + uy * span);
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: vec![[p0.0, p0.1], [p1.0, p1.1]],
+                        closed: false,
+                        style: style_id,
+                        width_mul: 0.75,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::Wipeout(w) => {
+                let verts = w.world_boundary_vertices();
+                if verts.len() >= 3 {
+                    let polygon: Vec<[f64; 2]> = verts
+                        .iter()
+                        .map(|v| {
+                            let (wx, wy) = mat.apply(v.x, v.y);
+                            [wx, wy]
+                        })
+                        .collect();
+                    self.primitives.push(RichPrimitive::WipeoutMask {
+                        polygon,
+                        style: style_id,
+                        clip_id,
+                    });
+                }
+            }
+            EntityType::Insert(ins) => {
+                let child_clip = if let Some((cx0, cy0, cx1, cy1)) =
+                    resolve_insert_xclip_wcs_indexed(self.doc, &self.xclip_map, ins)
+                {
+                    let c0 = mat.apply(cx0, cy0);
+                    let c1 = mat.apply(cx1, cy0);
+                    let c2 = mat.apply(cx1, cy1);
+                    let c3 = mat.apply(cx0, cy1);
+                    let id = self.clips.len() as u32;
+                    self.clips.push(ClipRegion {
+                        polygon_world: vec![[c0.0, c0.1], [c1.0, c1.1], [c2.0, c2.1], [c3.0, c3.1]],
+                        inverted: false,
+                        parent_clip: clip_id,
+                    });
+                    Some(id)
+                } else {
+                    clip_id
+                };
+
+                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+                let cr = ins.rotation.cos();
+                let sr = ins.rotation.sin();
+                let eff_sx = mir * ins.x_scale();
+                let eff_rot = mir * ins.rotation;
+                for r in 0..rows {
+                    for cc in 0..cols {
+                        let gx = (cc as f64) * ins.column_spacing;
+                        let gy = (r as f64) * ins.row_spacing;
+                        let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
+                        let oy = ins.insert_point.y + gx * sr + gy * cr;
+                        let sub_mat = mat.mul(&Mat2D::from_insert(
+                            ox,
+                            oy,
+                            eff_sx,
+                            ins.y_scale(),
+                            eff_rot,
+                        ));
+                        self.visit_block(
+                            &ins.block_name,
+                            sub_mat,
+                            eff_color,
+                            &lt_name,
+                            &eff_layer,
+                            child_clip,
+                            cam,
+                            depth,
+                            stack,
+                        );
+                    }
+                }
+
+                // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD & render.rs)
+                for att in &ins.attributes {
+                    if att.flags.invisible {
+                        continue;
+                    }
+                    let underlined = cad_text_has_underline(&att.value);
+                    let txt = decode_cad_text_with_font_rs(
+                        &att.value,
+                        self.style_font_name(&att.text_style),
+                    )
+                    .trim()
+                    .to_string();
+                    if !txt.is_empty() {
+                        let a_layer = if (att.common.layer.is_empty() || att.common.layer == "0")
+                            && !eff_layer.is_empty()
+                        {
+                            eff_layer.as_str()
+                        } else {
+                            att.common.layer.as_str()
+                        };
+                        let a_layer_lower = a_layer.to_ascii_lowercase();
+                        if !self
+                            .layer_states
+                            .get(&a_layer_lower)
+                            .map(|ls| ls.visible)
+                            .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        if !self.vp_frozen_layers.is_empty()
+                            && self.vp_frozen_layers.contains(&a_layer_lower)
+                        {
+                            continue;
+                        }
+                        let (wf, eff_h) = resolve_style_wf_h(
+                            &self.text_styles,
+                            &att.text_style,
+                            Some(att.width_factor),
+                            att.height,
+                            0.88,
+                        );
+                        let v_align = match att.vertical_alignment {
+                            AttVAlign::Top => 1.0f32,
+                            AttVAlign::Middle => 0.5f32,
+                            _ => 0.0f32,
+                        };
+                        let (align_x, align_y, use_ap) = match att.horizontal_alignment {
+                            AttHAlign::Center => (0.5f32, v_align, true),
+                            AttHAlign::Middle => (0.5f32, 0.5f32, true),
+                            AttHAlign::Right => (1.0f32, v_align, true),
+                            _ => (
+                                0.0f32,
+                                v_align,
+                                matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
+                            ),
+                        };
+                        let ap_ok = use_ap
+                            && (att.alignment_point.x.abs() > 1e-6
+                                || att.alignment_point.y.abs() > 1e-6);
+                        let pt = if ap_ok {
+                            att.alignment_point
+                        } else {
+                            att.insertion_point
+                        };
+                        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+                        let a_color = resolve_entity_color(
+                            att.common.color,
+                            &a_layer_lower,
+                            self.layer_states,
+                            eff_color,
+                        );
+                        let a_style = self.styles.intern(StyleEntry {
+                            layer_name: a_layer.to_string(),
+                            color: a_color,
+                            alpha: transparency_to_alpha_u8(att.common.transparency),
+                            lineweight_mm_x100: None,
+                            linetype_name: "continuous".to_string(),
+                            linetype_scale_x1000: 1000,
+                        });
+                        let (wx, wy) = mat.apply(ox, oy);
+                        let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
+                        let (pf, bf) = self.style_font_pair(&att.text_style);
+                        let a_handle = if att.common.handle.is_null() {
+                            None
+                        } else {
+                            Some(format!("{:X}", att.common.handle.value()))
+                        };
+                        self.primitives.push(RichPrimitive::PositionedText {
+                            text: txt,
+                            anchor_world: [wx, wy],
+                            height_world: eff_h * mat_scale,
+                            width_factor: wf,
+                            rotation_rad: arot,
+                            align_x,
+                            align_y,
+                            underlined,
+                            primary_font: pf,
+                            big_font: bf,
+                            etype: "ATTRIB",
+                            handle: a_handle,
+                            is_label: true,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: a_style,
+                            clip_id,
+                        });
+                    }
+                }
+            }
+            EntityType::Solid3D(_)
+            | EntityType::Region(_)
+            | EntityType::Surface(_)
+            | EntityType::Body(_) => {
+                let exploded = explode_bridge::explode_acis_or_mline(e);
+                if exploded.is_empty() {
+                    self.note_unsupported("3DSOLID");
+                } else {
+                    self.exploded_fallbacks += 1;
+                    for sub in &exploded {
+                        for (pts2d, closed) in explode_bridge::project_exploded_entity_2d(sub, cam) {
+                            let wpts: Vec<[f64; 2]> = pts2d
+                                .into_iter()
+                                .map(|p| {
+                                    let (wx, wy) = mat.apply(p[0], p[1]);
+                                    [wx, wy]
+                                })
+                                .collect();
+                            if wpts.len() >= 2 {
+                                self.primitives.push(RichPrimitive::StrokePolyline {
+                                    pts: wpts,
+                                    closed,
+                                    style: style_id,
+                                    width_mul: 1.0,
+                                    constant_width_world: 0.0,
+                                    force_solid: false,
+                                    explicit_dash_px: None,
+                                    clip_id,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            EntityType::Viewport(_) => {
+                if !self.viewport_rendered {
+                    self.note_unsupported("VIEWPORT");
+                }
+            }
+            EntityType::RasterImage(img) => {
+                self.emit_raster_image_or_placeholder(img, mat, alpha_u8, &eff_layer, style_id, clip_id);
+            }
+            EntityType::Ole2Frame(ole) => {
+                if !self.emit_ole2frame_fallback(ole, mat, &eff_layer, style_id, clip_id) {
+                    self.note_unsupported("OLE2FRAME");
+                }
+            }
+            EntityType::Underlay(_) => self.note_unsupported("UNDERLAY"),
+            EntityType::Extended(_) => {
+                // For PROXYGRAPHICS=0 TianZheng custom entities, prefer deterministic TArch
+                // architectural geometry (double-line walls/columns/openings) before generic
+                // proxy placeholders. Entities WITH real AcGi proxy graphics return `false`
+                // from `emit_tarch_dxf_fallback` and fall straight into `emit_proxy_fallback`.
+                if !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id) {
+                    self.emit_proxy_fallback(e, mat, &eff_layer, style_id, clip_id);
+                }
+            }
+            EntityType::Unknown(_) => {
+                if !self.emit_tarch_dxf_fallback(e, &mat, style_id, clip_id)
+                    && !self.emit_proxy_fallback(e, mat, &eff_layer, style_id, clip_id)
+                {
+                    self.note_unsupported("UNKNOWN");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Build a draw-order-sorted, style-aware [`RichSceneIR`] from an already-prepared layout.
+pub fn build_rich_scene_ir_prepared<'a>(
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
+    opts: &RichBuildOptions,
+) -> RichSceneIR {
+    let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
+    let (linetypes, lt_by_handle) = build_linetype_tables(doc);
+    let complex_linetypes: HashMap<String, &LineType> = doc
+        .line_types
+        .iter()
+        .filter(|lt| linetype::is_complex_linetype(lt))
+        .map(|lt| (lt.name.to_ascii_lowercase(), lt))
+        .collect();
+    let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
+    let xref_map: HashMap<String, &'a ResolvedXref> = prepared
+        .resolved_xrefs
+        .iter()
+        .map(|x| (x.block_name.to_ascii_lowercase(), x))
+        .collect();
+    let shx_reg = if opts.expand_complex_linetypes {
+        Some(cached_shx_registry(
+            opts.shx_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new),
+        ))
+    } else {
+        None
+    };
+
+    let mut ctx = RichBuildCtx {
+        doc,
+        parent_path,
+        layer_states: &prepared.layer_states,
+        sort_index: SortOrderIndex::build(doc),
+        text_styles: build_text_style_map(doc),
+        text_style_fonts: build_text_style_font_map(doc),
+        xref_map,
+        xclip_map: prepared.xclip_map.clone(),
+        lt_by_handle,
+        complex_linetypes,
+        merged_linetypes: linetypes,
+        shx_reg,
+        global_lt_scale,
+        vp_frozen_layers: HashSet::new(),
+        raster_cache: HashMap::new(),
+        px_per_unit: opts.px_per_unit.max(1e-9),
+        view_span_world: opts.view_span_world.max(1e-3),
+        subpixel_cull: opts.allow_subpixel_cull && prepared.visible_entities > 60_000,
+        mega_guard: opts.allow_mega_guard && prepared.visible_entities > 250_000,
+        text_only: opts.text_only,
+        expand_complex_linetypes: opts.expand_complex_linetypes,
+        generate_hatch_patterns: opts.generate_hatch_patterns,
+        decode_rasters: opts.decode_rasters,
+        styles: StyleTable::new(),
+        clips: Vec::new(),
+        primitives: Vec::with_capacity(if opts.text_only {
+            prepared.visible_texts.min(4096)
+        } else {
+            prepared.ordered_ents.len().min(65_536)
+        }),
+        next_label_group: 0,
+        viewport_rendered: false,
+        unsupported_count: 0,
+        unsupported_kinds: Vec::new(),
+        complex_linetype_texts: 0,
+        exploded_fallbacks: 0,
+        raster_quads: 0,
+        nonrect_vpclips: 0,
+    };
+
+    let mut stack = Vec::with_capacity(16);
+    let top_cam = explode_bridge::OrthoCamera3D::top_down();
+
+    // 1. PaperSpace Viewports (ModelSpace rendered through each active VPCLIP + VPFROZEN)
+    if !prepared.raw_layout.eq_ignore_ascii_case("Model") && !prepared.ps_viewports.is_empty() {
+        let layer_name_by_handle: HashMap<Handle, String> = doc
+            .layers
+            .iter()
+            .map(|ly| (ly.handle, ly.name.clone()))
+            .collect();
+        let msp_ents: Vec<&EntityType> = doc
+            .block_records
+            .get("*Model_Space")
+            .map(|br| {
+                let ordered_h = ctx.sort_index.ordered_handles(br.handle, &br.entity_handles);
+                ordered_h
+                    .into_iter()
+                    .filter_map(|h| doc.get_entity(h))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for &vpe in &prepared.ps_viewports {
+            let hw = vpe.width * 0.5;
+            let hh = vpe.height * 0.5;
+            if let Some(cb) = opts.cull_bbox {
+                if vpe.center.x + hw < cb[0]
+                    || vpe.center.x - hw > cb[2]
+                    || vpe.center.y + hh < cb[1]
+                    || vpe.center.y - hh > cb[3]
+                {
+                    continue;
+                }
+            }
+            let clip_id = if let Some(poly) =
+                raster_vpclip::extract_viewport_clip_polygon(doc, vpe).filter(|p| p.len() >= 3)
+            {
+                ctx.nonrect_vpclips += 1;
+                let id = ctx.clips.len() as u32;
+                ctx.clips.push(ClipRegion {
+                    polygon_world: poly,
+                    inverted: false,
+                    parent_clip: None,
+                });
+                Some(id)
+            } else {
+                let id = ctx.clips.len() as u32;
+                ctx.clips.push(ClipRegion {
+                    polygon_world: vec![
+                        [vpe.center.x - hw, vpe.center.y - hh],
+                        [vpe.center.x + hw, vpe.center.y - hh],
+                        [vpe.center.x + hw, vpe.center.y + hh],
+                        [vpe.center.x - hw, vpe.center.y + hh],
+                    ],
+                    inverted: false,
+                    parent_clip: None,
+                });
+                Some(id)
+            };
+
+            ctx.vp_frozen_layers.clear();
+            for fh in &vpe.frozen_layers {
+                if let Some(lname) = layer_name_by_handle.get(fh) {
+                    ctx.vp_frozen_layers.insert(lname.to_ascii_lowercase());
+                }
+            }
+            let vp_mat = viewport_model_to_paper_mat(vpe);
+            let vp_cam = explode_bridge::OrthoCamera3D::from_viewport(vpe);
+            let old_subpixel = ctx.subpixel_cull;
+            let old_mega = ctx.mega_guard;
+            ctx.subpixel_cull = opts.allow_subpixel_cull && msp_ents.len() > 60_000;
+            ctx.mega_guard = opts.allow_mega_guard && msp_ents.len() > 250_000;
+            let before = ctx.primitives.len();
+            for &me in &msp_ents {
+                ctx.visit_entity(
+                    me,
+                    vp_mat,
+                    ResolvedColor::Aci(7),
+                    "continuous",
+                    "",
+                    clip_id,
+                    &vp_cam,
+                    0,
+                    &mut stack,
+                );
+            }
+            if ctx.primitives.len() > before {
+                ctx.viewport_rendered = true;
+            }
+            ctx.subpixel_cull = old_subpixel;
+            ctx.mega_guard = old_mega;
+            ctx.vp_frozen_layers.clear();
+        }
+    }
+
+    // 2. Top-level layout entities (in SORTENTSTABLE draw order, with viewport & subpixel culling)
+    let do_rot = prepared.ucs_deg.abs() > 1.0;
+    let rad = -prepared.ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+    for &e in &prepared.ordered_ents {
+        if !entity_is_visible(e, &prepared.layer_states) {
+            continue;
+        }
+        if opts.cull_bbox.is_some() || ctx.subpixel_cull {
+            if let Some(eb) = entity_bbox_rotated_indexed(
+                doc,
+                e,
+                &prepared.blk_bboxes,
+                Some(&prepared.xclip_map),
+                cos_a,
+                sin_a,
+                do_rot,
+            ) {
+                if let Some(cb) = opts.cull_bbox {
+                    if eb.2 < cb[0] || eb.0 > cb[2] || eb.3 < cb[1] || eb.1 > cb[3] {
+                        continue;
+                    }
+                }
+                if ctx.subpixel_cull
+                    && !matches!(
+                        e,
+                        EntityType::Text(_)
+                            | EntityType::MText(_)
+                            | EntityType::AttributeEntity(_)
+                            | EntityType::Tolerance(_)
+                            | EntityType::Table(_)
+                            | EntityType::Dimension(_)
+                            | EntityType::MultiLeader(_)
+                            | EntityType::Point(_)
+                            | EntityType::Ray(_)
+                            | EntityType::XLine(_)
+                    )
+                    && (eb.2 - eb.0) * opts.px_per_unit < 0.35
+                    && (eb.3 - eb.1) * opts.px_per_unit < 0.35
+                {
+                    continue;
+                }
+            }
+        }
+        ctx.visit_entity(
+            e,
+            Mat2D::identity(),
+            ResolvedColor::Aci(7),
+            "continuous",
+            "",
+            None,
+            &top_cam,
+            0,
+            &mut stack,
+        );
+    }
+
+    RichSceneIR {
+        raw_layout: prepared.raw_layout.clone(),
+        active_layout: prepared.decoded_layout.clone(),
+        ucs_deg: prepared.ucs_deg,
+        styles: ctx.styles,
+        clips: ctx.clips,
+        linetypes: ctx.merged_linetypes,
+        primitives: ctx.primitives,
+        visible_entities: prepared.visible_entities,
+        visible_texts: prepared.visible_texts,
+        has_image: prepared.has_image,
+        has_underlay: prepared.has_underlay,
+        viewport_rendered: ctx.viewport_rendered,
+        unsupported_count: ctx.unsupported_count,
+        unsupported_kinds: ctx.unsupported_kinds,
+        used_draworder,
+        complex_linetype_texts: ctx.complex_linetype_texts,
+        exploded_fallbacks: ctx.exploded_fallbacks,
+        raster_quads: ctx.raster_quads,
+        nonrect_vpclips: ctx.nonrect_vpclips,
+    }
+}
+
+/// Convenience one-shot builder (preserves M1 signature for unit tests & direct callers).
+pub fn build_rich_scene_ir(
+    doc: &CadDocument,
+    parent_path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+    shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
+) -> Result<RichSceneIR, String> {
+    let _ = shx_reg;
+    let prepared = PreparedLayout::prepare(doc, parent_path, layout_arg, auto_rotate, false)?;
+    let opts = RichBuildOptions::default();
+    Ok(build_rich_scene_ir_prepared(doc, parent_path, &prepared, &opts))
+}

@@ -9,15 +9,18 @@ pub mod batch_frames;
 #[cfg(feature = "cli")]
 pub mod cli_schema;
 pub mod ctb;
+pub mod domains;
 pub mod fidelity_ext;
 pub(crate) mod hatch_table;
 pub mod health_annotate;
 pub mod mcp_stdio;
 pub mod pdf_export;
 pub mod render;
+pub mod rich_ir;
 pub mod scene_ir;
 pub mod shx_font;
 pub mod svg_labels;
+pub mod symbol_match;
 pub mod tiles;
 pub mod topology;
 
@@ -491,13 +494,13 @@ pub(crate) fn parse_mtext_leading_hw(raw: &str, base_h: f64, base_wf: f64) -> (f
                         if code == b'H' && !got_h {
                             if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
                                 if let Ok(mv) = mult_s.parse::<f64>() {
-                                    if mv > 0.35 && mv < 3.5 {
+                                    if mv > 0.15 && mv <= 60.0 {
                                         h_eff = base_h * mv;
                                         got_h = true;
                                     }
                                 }
                             } else if let Ok(hv) = tok.parse::<f64>() {
-                                if hv > base_h * 0.35 && hv < base_h * 3.5 {
+                                if hv > (base_h * 0.15).max(1e-6) && hv <= (base_h * 60.0).max(500.0) {
                                     h_eff = hv;
                                     got_h = true;
                                 }
@@ -505,14 +508,14 @@ pub(crate) fn parse_mtext_leading_hw(raw: &str, base_h: f64, base_wf: f64) -> (f
                         } else if code == b'W' && !got_w {
                             if let Some(mult_s) = tok.strip_suffix('x').or_else(|| tok.strip_suffix('X')) {
                                 if let Ok(mv) = mult_s.parse::<f64>() {
-                                    if mv > 0.25 && mv < 2.5 {
-                                        wf = (base_wf * mv).clamp(0.30, 2.0);
+                                    if mv > 0.20 && mv <= 3.0 {
+                                        wf = (base_wf * mv).clamp(0.25, 2.0);
                                         got_w = true;
                                     }
                                 }
                             } else if let Ok(wv) = tok.parse::<f64>() {
-                                if wv > 0.25 && wv < 2.5 {
-                                    wf = wv.clamp(0.30, 2.0);
+                                if wv > 0.20 && wv <= 3.0 {
+                                    wf = wv.clamp(0.25, 2.0);
                                     got_w = true;
                                 }
                             }
@@ -613,6 +616,12 @@ pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
                     } else {
                         frac.trim().to_string()
                     };
+                    // Prevent stacked tolerance gluing onto nominal diameter (e.g. `Ø201` + `0/-0.25` -> `Ø201 0/-0.25`, NOT `Ø2010/-0.25`!)
+                    if out.chars().last().is_some_and(|ch| ch.is_ascii_digit())
+                        && cleaned.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+                    {
+                        out.push(' ');
+                    }
                     out.push_str(&cleaned);
                     if i < chars.len() {
                         i += 1;
@@ -1516,6 +1525,15 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
             }
             let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Unknown(_) | EntityType::Extended(_) => {
+            if let Some(dec) = crate::domains::tarch::decode_single_tarch_dxf_entity(e) {
+                if let Some(b) = dec.bbox_2d() {
+                    if is_finite_box(b) {
+                        return Some(b);
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -2482,6 +2500,27 @@ pub struct VerticalLabelItem {
 }
 
 #[derive(Serialize, Clone)]
+pub struct CalloutClusterItem {
+    /// Combined top-to-bottom callout text joined with spaces (e.g. "7#Station (630KVA)")
+    pub text: String,
+    /// Individual stacked lines ordered top-to-bottom
+    pub lines: Vec<String>,
+    /// Visual center of the stacked callout
+    pub x: f64,
+    pub y: f64,
+    /// Tight world bounding box [xmin, ymin, xmax, ymax]
+    pub bbox: [f64; 4],
+    /// Entity handles of constituent text items (when available)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<String>,
+    /// Distinct layers involved across the stacked lines
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    /// True when a horizontal leader/landing bar separates or anchors the stacked lines
+    pub has_leader_bar: bool,
+}
+
+#[derive(Serialize, Clone)]
 pub struct TextRowItem {
     pub y: f64,
     pub x_min: f64,
@@ -2707,6 +2746,8 @@ pub struct InspectOutput {
     pub texts: Vec<TextItem>,
     pub text_rows: Vec<TextRowItem>,
     pub vertical_labels: Vec<VerticalLabelItem>,
+    #[serde(default)]
+    pub callout_clusters: Vec<CalloutClusterItem>,
     pub dims: Vec<DimItem>,
     pub native_tables: Vec<NativeTableItem>,
     pub grid_tables: Vec<GridTableItem>,
@@ -3322,12 +3363,23 @@ pub fn inspect_doc_rs(
                         let pt = ml.context.text_location;
                         let (wx, wy) = affine_apply(parent_mat, pt.x, pt.y);
                         if in_clip(wx, wy) {
+                            let h_w = ml.context.text_height.abs() * sc;
+                            let est_w = estimate_cad_text_width(&txt, h_w.max(1e-3), 0.78);
+                            let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
+                            let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
+                            let cx_ocs = if left_dir && !right_dir {
+                                pt.x - 0.5 * est_w / sc.max(1e-9)
+                            } else {
+                                pt.x + 0.5 * est_w / sc.max(1e-9)
+                            };
+                            let (cwx, cwy) = affine_apply(parent_mat, cx_ocs, pt.y);
                             let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                            let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
                             out_texts.push(TextItem {
                                 x: r2(rx),
                                 y: r2(ry),
-                                cx: rx,
-                                cy: ry,
+                                cx: rcx,
+                                cy: rcy,
                                 text: txt,
                                 etype: "MULTILEADER".to_string(),
                                 layer: ly,
@@ -3580,12 +3632,21 @@ pub fn inspect_doc_rs(
                 let txt = strip_mtext_formatting(&ml.context.text_string);
                 if !txt.is_empty() {
                     let pt = ml.context.text_location;
+                    let est_w = estimate_cad_text_width(&txt, ml.context.text_height.abs().max(1e-3), 0.78);
+                    let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
+                    let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
+                    let cx_ocs = if left_dir && !right_dir {
+                        pt.x - 0.5 * est_w
+                    } else {
+                        pt.x + 0.5 * est_w
+                    };
                     let (rx, ry) = if do_rot { rot_xy(pt.x, pt.y, cos_a, sin_a) } else { (pt.x, pt.y) };
+                    let (rcx, rcy) = if do_rot { rot_xy(cx_ocs, pt.y, cos_a, sin_a) } else { (cx_ocs, pt.y) };
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
-                        cx: rx,
-                        cy: ry,
+                        cx: rcx,
+                        cy: rcy,
                         text: txt,
                         etype: "MULTILEADER".to_string(),
                         layer: ly,
@@ -3876,6 +3937,18 @@ pub fn inspect_doc_rs(
     let mut title_block = extract_title_block_rs(&dedup_texts, &grid_tables, bbox.as_ref());
     let mut design_notes =
         extract_design_notes_rs(&dedup_texts, &grid_tables, &native_tables, title_block.as_ref());
+    let callout_clusters = extract_callout_clusters_rs(
+        &ents,
+        &layer_states,
+        &dedup_texts,
+        &native_tables,
+        &grid_tables,
+        title_block.as_ref(),
+        &design_notes,
+        do_rot,
+        cos_a,
+        sin_a,
+    );
 
     // Hybrid ModelSpace + PaperSpace Extraction:
     // When layout == "auto" resolves to Model and PaperSpace layouts contain title blocks / tables / notes,
@@ -4214,6 +4287,7 @@ pub fn inspect_doc_rs(
         texts: dedup_texts,
         text_rows,
         vertical_labels,
+        callout_clusters,
         dims,
         native_tables,
         grid_tables,
@@ -4375,6 +4449,352 @@ fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabelItem> {
             }
         }
         flush_run(&run, &mut used, &mut out);
+    }
+    out
+}
+
+/// Generic, zero-domain spatial callout clustering for vertically stacked / leader-bar annotations
+/// (e.g. two-line equipment callouts split across separate TEXT/MULTILEADER entities or layers).
+/// Strictly excludes table cells, title blocks, design notes, single-char vertical labels,
+/// and long vertical lists/legends (>= 5 unbarred rows).
+#[allow(clippy::too_many_arguments)]
+fn extract_callout_clusters_rs(
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    texts: &[TextItem],
+    native_tables: &[NativeTableItem],
+    grid_tables: &[GridTableItem],
+    title_block: Option<&TitleBlockInfo>,
+    design_notes: &[DesignNoteBlock],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Vec<CalloutClusterItem> {
+    if texts.len() < 2 {
+        return Vec::new();
+    }
+
+    // 1. Collect horizontal leader/separator segments: (y_mid, xmin, xmax)
+    let mut hsegs: Vec<(f64, f64, f64)> = Vec::new();
+    let mut push_seg = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return;
+        }
+        let (rx0, ry0) = if do_rot { rot_xy(x0, y0, cos_a, sin_a) } else { (x0, y0) };
+        let (rx1, ry1) = if do_rot { rot_xy(x1, y1, cos_a, sin_a) } else { (x1, y1) };
+        let dx = (rx1 - rx0).abs();
+        let dy = (ry1 - ry0).abs();
+        if dx > 1e-4 && dy <= dx * 0.12 {
+            hsegs.push((0.5 * (ry0 + ry1), rx0.min(rx1), rx0.max(rx1)));
+        }
+    };
+    for &e in ents {
+        if !entity_is_visible(e, layer_states) {
+            continue;
+        }
+        match e {
+            EntityType::Line(l) => push_seg(l.start.x, l.start.y, l.end.x, l.end.y),
+            EntityType::LwPolyline(lp) if lp.vertices.len() <= 32 => {
+                for w in lp.vertices.windows(2) {
+                    push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
+                }
+            }
+            EntityType::Polyline2D(p) if p.vertices.len() <= 32 => {
+                for w in p.vertices.windows(2) {
+                    push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
+                }
+            }
+            EntityType::Leader(ld) => {
+                for w in ld.vertices.windows(2) {
+                    push_seg(w[0].x, w[0].y, w[1].x, w[1].y);
+                }
+            }
+            EntityType::MultiLeader(ml) => {
+                for root in &ml.context.leader_roots {
+                    let ld = root.landing_distance.abs();
+                    if ld > 1e-6 {
+                        push_seg(
+                            root.connection_point.x,
+                            root.connection_point.y,
+                            root.connection_point.x + root.direction.x * ld,
+                            root.connection_point.y + root.direction.y * ld,
+                        );
+                    }
+                    for line in &root.lines {
+                        for w in line.points.windows(2) {
+                            push_seg(w[0].x, w[0].y, w[1].x, w[1].y);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    hsegs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    extract_callout_clusters_from_parts(
+        texts,
+        &hsegs,
+        native_tables,
+        grid_tables,
+        title_block,
+        design_notes,
+    )
+}
+
+fn extract_callout_clusters_from_parts(
+    texts: &[TextItem],
+    hsegs: &[(f64, f64, f64)],
+    native_tables: &[NativeTableItem],
+    grid_tables: &[GridTableItem],
+    title_block: Option<&TitleBlockInfo>,
+    design_notes: &[DesignNoteBlock],
+) -> Vec<CalloutClusterItem> {
+    // 1. Collect exclusion boxes (tables, title block, design notes)
+    let mut excl_boxes: Vec<[f64; 4]> = Vec::new();
+    for nt in native_tables {
+        excl_boxes.push(nt.bbox);
+    }
+    for gt in grid_tables {
+        excl_boxes.push(gt.bbox);
+    }
+    if let Some(tb) = title_block {
+        excl_boxes.push(tb.bbox);
+    }
+    for dn in design_notes {
+        excl_boxes.push(dn.bbox);
+    }
+
+    struct Cand<'a> {
+        item: &'a TextItem,
+        x0: f64,
+        x1: f64,
+        cx: f64,
+        cy: f64,
+        h: f64,
+    }
+
+    let mut cands: Vec<Cand<'_>> = Vec::new();
+    for t in texts {
+        if !matches!(t.etype.as_str(), "TEXT" | "MTEXT" | "MULTILEADER" | "ATTRIB") {
+            continue;
+        }
+        let trimmed = t.text.trim();
+        let char_len = trimmed.chars().count();
+        if char_len < 2 || char_len > 48 || trimmed.lines().count() > 2 {
+            continue;
+        }
+        let h = t.height.abs();
+        if !h.is_finite() || h <= 1e-6 {
+            continue;
+        }
+        let cx = if t.cx.is_finite() { t.cx } else { t.x };
+        let cy = if t.cy.is_finite() { t.cy } else { t.y };
+        let margin = 0.5 * h;
+        let excluded = excl_boxes.iter().any(|b| {
+            cx >= b[0] - margin
+                && cx <= b[2] + margin
+                && cy >= b[1] - margin
+                && cy <= b[3] + margin
+        });
+        if excluded {
+            continue;
+        }
+        let est_w = estimate_cad_text_width(trimmed, h, 0.78).max(h);
+        cands.push(Cand {
+            item: t,
+            x0: cx - 0.5 * est_w,
+            x1: cx + 0.5 * est_w,
+            cx,
+            cy,
+            h,
+        });
+    }
+    if cands.len() < 2 {
+        return Vec::new();
+    }
+
+    // Sort top-to-bottom (cy desc), then left-to-right (cx asc)
+    cands.sort_by(|a, b| b.cy.total_cmp(&a.cy).then_with(|| a.cx.total_cmp(&b.cx)));
+
+    let has_bar_between = |u: &Cand<'_>, l: &Cand<'_>, h: f64| -> bool {
+        if u.item.etype == "MULTILEADER" {
+            return true;
+        }
+        if hsegs.is_empty() {
+            return false;
+        }
+        let y_lo = l.cy - 0.25 * h;
+        let y_hi = u.cy + 0.25 * h;
+        let x_lo = u.x0.min(l.x0) - h;
+        let x_hi = u.x1.max(l.x1) + h;
+        let start = hsegs.partition_point(|s| s.0 < y_lo);
+        for &(sy, sx0, sx1) in &hsegs[start..] {
+            if sy > y_hi {
+                break;
+            }
+            let seg_len = sx1 - sx0;
+            if seg_len < 1.2 * h || seg_len > 35.0 * h {
+                continue;
+            }
+            let ov = sx1.min(x_hi) - sx0.max(x_lo);
+            if ov >= 0.8 * h {
+                return true;
+            }
+        }
+        false
+    };
+
+    let n = cands.len();
+    // For each upper candidate, find best single lower neighbor: (lower_idx, dy, has_bar)
+    let mut best_child: Vec<Option<(usize, f64, bool)>> = vec![None; n];
+    // For each lower candidate, track best single upper parent so chains never branch
+    let mut best_parent: Vec<Option<(usize, f64, bool)>> = vec![None; n];
+
+    for i in 0..n {
+        let u = &cands[i];
+        let max_scan_dy = 3.5 * (u.h * 1.85);
+        let mut chosen: Option<(usize, f64, f64, bool)> = None; // (j, dy, dx_center, has_bar)
+        for j in (i + 1)..n {
+            let l = &cands[j];
+            // A MULTILEADER carries its own leader arrow and starts a new callout;
+            // it must never be absorbed as a lower continuation line under an upper text.
+            if l.item.etype == "MULTILEADER" {
+                continue;
+            }
+            let dy = u.cy - l.cy;
+            if dy > max_scan_dy {
+                break;
+            }
+            let h_min = u.h.min(l.h);
+            let h_max = u.h.max(l.h);
+            if h_max > h_min * 1.85 {
+                continue;
+            }
+            let h = 0.5 * (u.h + l.h);
+            if dy < 0.85 * h || dy > 3.25 * h {
+                continue;
+            }
+
+            // Horizontal alignment / X-span overlap check
+            let overlap = u.x1.min(l.x1) - u.x0.max(l.x0);
+            let min_w = (u.x1 - u.x0).min(l.x1 - l.x0).max(h);
+            let overlap_ok = overlap >= 0.30 * min_w;
+            let left_ok = (u.item.x - l.item.x).abs() <= 1.2 * h;
+            let center_ok = (u.cx - l.cx).abs() <= 1.4 * h;
+            if !(overlap_ok || left_ok || center_ok) {
+                continue;
+            }
+
+            let bar = has_bar_between(u, l, h);
+            let max_dy = if bar { 3.25 * h } else { 1.95 * h };
+            if dy > max_dy {
+                continue;
+            }
+
+            let dx_c = (u.cx - l.cx).abs();
+            let replace = match chosen {
+                None => true,
+                Some((_, c_dy, c_dx, _)) => {
+                    dy < c_dy - 0.1 * h || ((dy - c_dy).abs() <= 0.1 * h && dx_c < c_dx)
+                }
+            };
+            if replace {
+                chosen = Some((j, dy, dx_c, bar));
+            }
+        }
+        if let Some((j, dy, _, bar)) = chosen {
+            // Ensure no third horizontally-overlapping candidate sits strictly between u and l
+            let blocked = ((i + 1)..j).any(|k| {
+                let m = &cands[k];
+                let ov_u = m.x1.min(u.x1) - m.x0.max(u.x0);
+                let ov_l = m.x1.min(cands[j].x1) - m.x0.max(cands[j].x0);
+                ov_u > 0.0 && ov_l > 0.0
+            });
+            if !blocked {
+                let accept_parent = match best_parent[j] {
+                    None => true,
+                    Some((_, p_dy, _)) => dy < p_dy,
+                };
+                if accept_parent {
+                    if let Some((old_i, _, _)) = best_parent[j] {
+                        best_child[old_i] = None;
+                    }
+                    best_parent[j] = Some((i, dy, bar));
+                    best_child[i] = Some((j, dy, bar));
+                }
+            }
+        }
+    }
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut visited = vec![false; n];
+    let mut out = Vec::new();
+    for i in 0..n {
+        if visited[i] || best_parent[i].is_some() || best_child[i].is_none() {
+            continue;
+        }
+        let mut chain = vec![i];
+        let mut cur = i;
+        let mut chain_has_bar = false;
+        while let Some((nxt, _, bar)) = best_child[cur] {
+            if visited[nxt] || chain.len() >= 16 {
+                break;
+            }
+            if bar {
+                chain_has_bar = true;
+            }
+            chain.push(nxt);
+            cur = nxt;
+        }
+        for &idx in &chain {
+            visited[idx] = true;
+        }
+        // Reject long vertical lists/legends (>= 5 unbarred rows)
+        if chain.len() < 2 || chain.len() > 4 {
+            continue;
+        }
+        // Skip duplicate identical 2-line stacks with no leader bar
+        if chain.len() == 2
+            && !chain_has_bar
+            && cands[chain[0]].item.text.trim() == cands[chain[1]].item.text.trim()
+        {
+            continue;
+        }
+
+        let mut lines = Vec::with_capacity(chain.len());
+        let mut handles = Vec::new();
+        let mut layers = Vec::new();
+        let mut xmin = f64::INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for &idx in &chain {
+            let c = &cands[idx];
+            let cleaned = c.item.text.trim().replace('\n', " ");
+            lines.push(cleaned);
+            if let Some(h) = &c.item.handle {
+                handles.push(h.clone());
+            }
+            if !layers.iter().any(|l: &String| l == &c.item.layer) {
+                layers.push(c.item.layer.clone());
+            }
+            xmin = xmin.min(c.x0);
+            xmax = xmax.max(c.x1);
+            ymin = ymin.min(c.cy - 0.5 * c.h);
+            ymax = ymax.max(c.cy + 0.5 * c.h);
+        }
+        let text = lines.join(" ");
+        out.push(CalloutClusterItem {
+            text,
+            lines,
+            x: r2(0.5 * (xmin + xmax)),
+            y: r2(0.5 * (ymin + ymax)),
+            bbox: [r2(xmin), r2(ymin), r2(xmax), r2(ymax)],
+            handles,
+            layers,
+            has_leader_bar: chain_has_bar,
+        });
     }
     out
 }
@@ -5064,6 +5484,38 @@ fn extract_grid_tables_rs(
         if cells_meta.len() < 2 {
             continue;
         }
+        // Collapse completely empty ghost columns (e.g. stray hatch/tick vertical lines inside a table)
+        let active_cols: Vec<usize> = (0..n_cols)
+            .filter(|&c| grid.iter().any(|r| r.get(c).is_some_and(|s| !s.trim().is_empty())))
+            .collect();
+        let (n_cols, grid, cells_meta) = if !active_cols.is_empty() && active_cols.len() < n_cols {
+            let mut old_to_new: Vec<Option<usize>> = vec![None; n_cols];
+            for (new_c, &old_c) in active_cols.iter().enumerate() {
+                old_to_new[old_c] = Some(new_c);
+            }
+            let new_grid: Vec<Vec<String>> = grid
+                .into_iter()
+                .map(|r| {
+                    active_cols
+                        .iter()
+                        .map(|&c| r.get(c).cloned().unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+            let mut new_cells: Vec<GridCellItem> = Vec::with_capacity(cells_meta.len());
+            for mut cm in cells_meta {
+                let c_end = (cm.c0 + cm.colspan).min(n_cols);
+                let mapped: Vec<usize> = (cm.c0..c_end).filter_map(|oc| old_to_new[oc]).collect();
+                if let (Some(&first_c), Some(&last_c)) = (mapped.first(), mapped.last()) {
+                    cm.c0 = first_c;
+                    cm.colspan = (last_c - first_c + 1).max(1);
+                    new_cells.push(cm);
+                }
+            }
+            (active_cols.len(), new_grid, new_cells)
+        } else {
+            (n_cols, grid, cells_meta)
+        };
         let rows_str: Vec<String> = grid
             .iter()
             .map(|r| r.join("  |  ").trim_end_matches(|c| c == ' ' || c == '|').to_string())
@@ -6026,6 +6478,24 @@ pub fn search_inspect_output(
             });
         }
     }
+    for cc in &res.callout_clusters {
+        if matches(&cc.text) {
+            hits.push(SearchHit {
+                source: "CALLOUT_CLUSTER",
+                text: cc.text.clone(),
+                x: r2(cc.x),
+                y: r2(cc.y),
+                layer: cc.layers.first().cloned().unwrap_or_default(),
+                handle: cc.handles.first().cloned(),
+                suggested_bbox: [
+                    r2(cc.bbox[0] - span),
+                    r2(cc.bbox[1] - span),
+                    r2(cc.bbox[2] + span),
+                    r2(cc.bbox[3] + span),
+                ],
+            });
+        }
+    }
     for d in &res.dims {
         if matches(&d.shown) {
             hits.push(SearchHit {
@@ -6420,7 +6890,8 @@ fn audit_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path_a, path_b, layout="auto", auto_rotate=true, tol=5.0, redline_pdf=None, redline_jpg=None))]
+#[pyo3(signature = (path_a, path_b, layout="auto", auto_rotate=true, tol=5.0, redline_pdf=None, redline_jpg=None, auto_align=false))]
+#[allow(clippy::too_many_arguments)]
 fn diff_files(
     py: Python<'_>,
     path_a: String,
@@ -6430,11 +6901,12 @@ fn diff_files(
     tol: f64,
     redline_pdf: Option<String>,
     redline_jpg: Option<String>,
+    auto_align: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            topology::diff_impl(
+            topology::diff_impl_with_opts(
                 &path_a,
                 &path_b,
                 &layout_owned,
@@ -6442,6 +6914,7 @@ fn diff_files(
                 tol,
                 redline_pdf.as_deref(),
                 redline_jpg.as_deref(),
+                auto_align,
             )
         }));
         match res {
@@ -6455,7 +6928,7 @@ fn diff_files(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, out_dir, layout="auto", auto_rotate=true, theme="color", min_zoom=0, max_zoom=4, tile_size=256, format="png", epsg=None, font_path=None, ctb_path=None))]
+#[pyo3(signature = (path, out_dir, layout="auto", auto_rotate=true, theme="color", min_zoom=0, max_zoom=4, tile_size=256, format="png", epsg=None, font_path=None, ctb_path=None, gcps=None))]
 #[allow(clippy::too_many_arguments)]
 fn generate_tiles_json(
     py: Python<'_>,
@@ -6471,13 +6944,20 @@ fn generate_tiles_json(
     epsg: Option<u32>,
     font_path: Option<String>,
     ctb_path: Option<String>,
+    gcps: Option<Vec<String>>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
     let format_owned = format.to_string();
+    let mut parsed_gcps = Vec::new();
+    if let Some(raw_gcps) = gcps {
+        for raw in raw_gcps {
+            parsed_gcps.push(tiles::parse_gcp_arg(&raw).map_err(map_err)?);
+        }
+    }
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            tiles::generate_tiles_rs(
+            tiles::generate_tiles_with_opts_rs(
                 &path,
                 &out_dir,
                 &layout_owned,
@@ -6490,10 +6970,192 @@ fn generate_tiles_json(
                 epsg,
                 font_path.as_deref(),
                 ctb_path.as_deref(),
+                None,
+                &parsed_gcps,
             )
         }));
         match res {
             Err(_) => Err("Rust tile generator panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, sample_bbox, layout="auto", auto_rotate=true, min_score=0.85, allow_scale=false, allow_mirror=false, layers=None, limit=200))]
+#[allow(clippy::too_many_arguments)]
+fn match_symbol_json(
+    py: Python<'_>,
+    path: String,
+    sample_bbox: (f64, f64, f64, f64),
+    layout: &str,
+    auto_rotate: bool,
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: Option<Vec<String>>,
+    limit: usize,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let layer_vec = layers.unwrap_or_default();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            symbol_match::match_symbol_file_rs(
+                &path,
+                [sample_bbox.0, sample_bbox.1, sample_bbox.2, sample_bbox.3],
+                &layout_owned,
+                auto_rotate,
+                min_score,
+                allow_scale,
+                allow_mirror,
+                &layer_vec,
+                limit,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust match_symbol panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, export_cad_dir, cad_format="dwg", layout="auto", auto_rotate=true))]
+fn export_frames_cad_json(
+    py: Python<'_>,
+    path: String,
+    export_cad_dir: String,
+    cad_format: &str,
+    layout: &str,
+    auto_rotate: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let fmt_owned = cad_format.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            batch_frames::export_frames_unified_with_cad_rs(
+                &path,
+                &layout_owned,
+                auto_rotate,
+                None,
+                None,
+                Some(&export_cad_dir),
+                &fmt_owned,
+                "color",
+                980,
+                98,
+                None,
+                None,
+                false,
+            )
+        }));
+        match res {
+            Err(_) => Err("Rust export_frames_cad panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn axes_json(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            domains::aec::extract_axis_grid_rs(&path, &layout_owned, auto_rotate)
+        }));
+        match res {
+            Err(_) => Err("Rust axes panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn cross_check_json(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            domains::aec::cross_check_schedule_rs(&path, &layout_owned, auto_rotate)
+        }));
+        match res {
+            Err(_) => Err("Rust cross_check panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (files, layout="auto", auto_rotate=true, base_layers=None, other_layers=None, clash_tol=0.0, limit=200))]
+#[allow(clippy::too_many_arguments)]
+fn overlay_check_json(
+    py: Python<'_>,
+    files: Vec<String>,
+    layout: &str,
+    auto_rotate: bool,
+    base_layers: Option<Vec<String>>,
+    other_layers: Option<Vec<String>>,
+    clash_tol: f64,
+    limit: usize,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let bl = base_layers.unwrap_or_default();
+    let ol = other_layers.unwrap_or_default();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            domains::aec::overlay_check_rs(&files, &layout_owned, auto_rotate, &bl, &ol, clash_tol, limit)
+        }));
+        match res {
+            Err(_) => Err("Rust overlay_check panicked safely inside catch_unwind".to_string()),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
+        }
+    });
+    out.map_err(map_err)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
+fn pmi_json(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+) -> PyResult<String> {
+    let layout_owned = layout.to_string();
+    let out = py.allow_threads(|| {
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            domains::mcad::extract_pmi_rs(&path, &layout_owned, auto_rotate)
+        }));
+        match res {
+            Err(_) => Err("Rust pmi panicked safely inside catch_unwind".to_string()),
             Ok(Err(e)) => Err(e),
             Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
         }
@@ -6929,6 +7591,12 @@ fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(audit_file, m)?)?;
     m.add_function(wrap_pyfunction!(diff_files, m)?)?;
     m.add_function(wrap_pyfunction!(generate_tiles_json, m)?)?;
+    m.add_function(wrap_pyfunction!(match_symbol_json, m)?)?;
+    m.add_function(wrap_pyfunction!(export_frames_cad_json, m)?)?;
+    m.add_function(wrap_pyfunction!(axes_json, m)?)?;
+    m.add_function(wrap_pyfunction!(cross_check_json, m)?)?;
+    m.add_function(wrap_pyfunction!(overlay_check_json, m)?)?;
+    m.add_function(wrap_pyfunction!(pmi_json, m)?)?;
     m.add_function(wrap_pyfunction!(detect_frames_json, m)?)?;
     m.add_function(wrap_pyfunction!(split_frames_json, m)?)?;
     m.add_function(wrap_pyfunction!(batch_catalog_json, m)?)?;
@@ -7088,6 +7756,7 @@ mod tests {
             }],
             text_rows: Vec::new(),
             vertical_labels: Vec::new(),
+            callout_clusters: Vec::new(),
             dims: vec![DimItem {
                 x: 50.0,
                 y: 60.0,
@@ -7456,5 +8125,59 @@ mod tests {
         assert_eq!(evicted_zero.len(), 1);
         assert_eq!(evicted_zero[0].canon_path, "mega");
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn test_generic_callout_clusters_tight_stack_leader_bar_and_exclusions() {
+        let mk = |x: f64, y: f64, cx: f64, cy: f64, h: f64, etype: &str, layer: &str, text: &str| TextItem {
+            x,
+            y,
+            cx,
+            cy,
+            text: text.to_string(),
+            etype: etype.to_string(),
+            layer: layer.to_string(),
+            aci: 7,
+            height: h,
+            handle: None,
+        };
+        let texts = vec![
+            // 1. Direct tight stack (dy = 1.58 * h) across two layers
+            mk(100.0, 200.0, 110.0, 201.25, 2.5, "TEXT", "0", "7#Unit"),
+            mk(100.3, 196.05, 110.0, 197.30, 2.5, "TEXT", "ANNO", "(630KVA)"),
+            // 2. Leader-bar stack (dy = 2.68 * h) with MULTILEADER + TEXT
+            mk(400.0, 200.0, 385.0, 200.0, 10.0, "MULTILEADER", "0", "10#Unit"),
+            mk(365.0, 173.2, 385.0, 173.2, 10.0, "TEXT", "ANNO", "1000kVA"),
+            // 3. Unbarred wide legend pair (dy = 2.25 * h) -> must NOT merge
+            mk(700.0, 200.0, 720.0, 200.0, 10.0, "TEXT", "LEGEND", "Legend Item A"),
+            mk(700.0, 177.5, 720.0, 177.5, 10.0, "TEXT", "LEGEND", "Legend Item B"),
+            // 4. Long vertical unbarred list (5 rows at dy = 1.4 * h) -> must NOT merge
+            mk(900.0, 200.0, 910.0, 200.0, 5.0, "TEXT", "LIST", "Row 01"),
+            mk(900.0, 193.0, 910.0, 193.0, 5.0, "TEXT", "LIST", "Row 02"),
+            mk(900.0, 186.0, 910.0, 186.0, 5.0, "TEXT", "LIST", "Row 03"),
+            mk(900.0, 179.0, 910.0, 179.0, 5.0, "TEXT", "LIST", "Row 04"),
+            mk(900.0, 172.0, 910.0, 172.0, 5.0, "TEXT", "LIST", "Row 05"),
+            // 5. Inside excluded table bbox -> must NOT merge
+            mk(10.0, 20.0, 20.0, 20.0, 3.0, "TEXT", "TBL", "Cell Top"),
+            mk(10.0, 15.5, 20.0, 15.5, 3.0, "TEXT", "TBL", "Cell Bot"),
+        ];
+        let tables = vec![NativeTableItem {
+            source: "ACAD_TABLE",
+            layer: "TBL".to_string(),
+            table_title: None,
+            bbox: [0.0, 0.0, 60.0, 40.0],
+            row_count: 2,
+            col_count: 1,
+            cell_count: 2,
+            rows: vec!["Cell Top".to_string(), "Cell Bot".to_string()],
+            grid: vec![],
+            cells: vec![],
+            handle: None,
+            space: None,
+        }];
+        let clusters = extract_callout_clusters_from_parts(&texts, &[], &tables, &[], None, &[]);
+        assert_eq!(clusters.len(), 2, "expected exactly 2 valid callout clusters, got {:?}", clusters.iter().map(|c| &c.text).collect::<Vec<_>>());
+        assert!(clusters.iter().any(|c| c.text == "7#Unit (630KVA)" && !c.has_leader_bar && c.layers.len() == 2));
+        assert!(clusters.iter().any(|c| c.text == "10#Unit 1000kVA" && c.has_leader_bar));
     }
 }

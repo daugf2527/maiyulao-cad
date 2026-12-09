@@ -16,7 +16,7 @@ use crate::{
     extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc, maybe_trim_heap, ocs_xy,
     resolve_active_layout, rot_xy, BBoxDict, InspectOutput, LayerState, TextItem, TitleBlockInfo,
 };
-use acadrust::{CadDocument, EntityType};
+use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType, Handle, Vector3};
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -74,6 +74,8 @@ pub struct SplitFrameExportItem {
     pub table_count: usize,
     pub jpg_path: Option<String>,
     pub pdf_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cad_path: Option<String>,
     pub error: Option<String>,
     pub frame: FrameInfo,
 }
@@ -545,6 +547,44 @@ fn infer_frame_title(texts: &[TextItem], bb: (f64, f64, f64, f64)) -> Option<Str
     best.map(|(_, s)| s)
 }
 
+/// Merge collinear touching/overlapping axis-aligned segments `(coord, start, end, layer)`
+/// so a sheet border broken into 2+ segments (e.g. by a title block or notch) stitches cleanly.
+fn merge_collinear_axis_segments(
+    segs: Vec<(f64, f64, f64, String)>,
+    coord_tol: f64,
+    gap_tol: f64,
+) -> Vec<(f64, f64, f64, String)> {
+    if segs.len() <= 1 {
+        return segs;
+    }
+    let mut sorted = segs;
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut out: Vec<(f64, f64, f64, String)> = Vec::with_capacity(sorted.len());
+    let mut i = 0usize;
+    while i < sorted.len() {
+        let base_c = sorted[i].0;
+        let mut group_end = i + 1;
+        while group_end < sorted.len() && (sorted[group_end].0 - base_c).abs() <= coord_tol {
+            group_end += 1;
+        }
+        let mut grp = sorted[i..group_end].to_vec();
+        grp.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut cur = grp[0].clone();
+        for item in grp.into_iter().skip(1) {
+            if item.1 <= cur.2 + gap_tol {
+                cur.2 = cur.2.max(item.2);
+                cur.0 = 0.5 * (cur.0 + item.0);
+            } else {
+                out.push(cur);
+                cur = item;
+            }
+        }
+        out.push(cur);
+        i = group_end;
+    }
+    out
+}
+
 fn collect_raw_frame_candidates(
     doc: &CadDocument,
     ents: &[&EntityType],
@@ -566,6 +606,17 @@ fn collect_raw_frame_candidates(
     let mut raw_cands: Vec<FrameCandidate> = Vec::new();
     let mut h_lines: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut v_lines: Vec<(f64, f64, f64, String)> = Vec::new();
+    let seg_min = (min_side * 0.20).max(1e-4);
+
+    let mut push_hv_seg = |p0: (f64, f64), p1: (f64, f64), ly: &str| {
+        let dx = (p1.0 - p0.0).abs();
+        let dy = (p1.1 - p0.1).abs();
+        if dx >= seg_min && dy <= dx * 0.008 {
+            h_lines.push((0.5 * (p0.1 + p1.1), p0.0.min(p1.0), p0.0.max(p1.0), ly.to_string()));
+        } else if dy >= seg_min && dx <= dy * 0.008 {
+            v_lines.push((0.5 * (p0.0 + p1.0), p0.1.min(p1.1), p0.1.max(p1.1), ly.to_string()));
+        }
+    };
 
     for &e in ents {
         if !entity_is_visible(e, layer_states) {
@@ -574,10 +625,7 @@ fn collect_raw_frame_candidates(
         let ly = e.common().layer.clone();
         match e {
             EntityType::LwPolyline(lp) => {
-                if lp.vertices.len() < 4 || lp.vertices.len() > 6 {
-                    continue;
-                }
-                if lp.vertices.iter().any(|v| v.bulge.abs() > 0.05) {
+                if lp.vertices.len() < 2 {
                     continue;
                 }
                 let pts: Vec<(f64, f64)> = lp
@@ -588,26 +636,39 @@ fn collect_raw_frame_candidates(
                         apply_r(ox, oy)
                     })
                     .collect();
-                let is_closed = lp.is_closed
-                    || (pts.len() >= 5
-                        && (pts[0].0 - pts[pts.len() - 1].0)
-                            .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                            <= min_side.max(1e-3) * 0.05);
-                if is_closed {
-                    if let Some(bb) = is_rect_vertices(&pts) {
-                        raw_cands.push(FrameCandidate {
-                            bbox: bb,
-                            source: "lwpolyline".to_string(),
-                            layer: ly,
-                        });
+                let mut matched_rect = false;
+                if lp.vertices.len() >= 4
+                    && lp.vertices.len() <= 6
+                    && !lp.vertices.iter().any(|v| v.bulge.abs() > 0.05)
+                {
+                    let is_closed = lp.is_closed
+                        || (pts.len() >= 5
+                            && (pts[0].0 - pts[pts.len() - 1].0)
+                                .hypot(pts[0].1 - pts[pts.len() - 1].1)
+                                <= min_side.max(1e-3) * 0.05);
+                    if is_closed {
+                        if let Some(bb) = is_rect_vertices(&pts) {
+                            raw_cands.push(FrameCandidate {
+                                bbox: bb,
+                                source: "lwpolyline".to_string(),
+                                layer: ly.clone(),
+                            });
+                            matched_rect = true;
+                        }
+                    }
+                }
+                // Also harvest long orthogonal edges from open/multi-segment polylines (scatter-line frames)
+                if !matched_rect && pts.len() <= 32 {
+                    for w in pts.windows(2) {
+                        push_hv_seg(w[0], w[1], &ly);
+                    }
+                    if lp.is_closed && pts.len() >= 3 {
+                        push_hv_seg(pts[pts.len() - 1], pts[0], &ly);
                     }
                 }
             }
             EntityType::Polyline2D(p2) => {
-                if p2.vertices.len() < 4 || p2.vertices.len() > 6 {
-                    continue;
-                }
-                if p2.vertices.iter().any(|v| v.bulge.abs() > 0.05) {
+                if p2.vertices.len() < 2 {
                     continue;
                 }
                 let pts: Vec<(f64, f64)> = p2
@@ -618,23 +679,35 @@ fn collect_raw_frame_candidates(
                         apply_r(ox, oy)
                     })
                     .collect();
-                let is_closed = p2.flags.is_closed()
-                    || (pts.len() >= 5
-                        && (pts[0].0 - pts[pts.len() - 1].0)
-                            .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                            <= min_side.max(1e-3) * 0.05);
-                if is_closed {
-                    if let Some(bb) = is_rect_vertices(&pts) {
-                        raw_cands.push(FrameCandidate {
-                            bbox: bb,
-                            source: "polyline2d".to_string(),
-                            layer: ly,
-                        });
+                let mut matched_rect = false;
+                if p2.vertices.len() >= 4
+                    && p2.vertices.len() <= 6
+                    && !p2.vertices.iter().any(|v| v.bulge.abs() > 0.05)
+                {
+                    let is_closed = p2.flags.is_closed()
+                        || (pts.len() >= 5
+                            && (pts[0].0 - pts[pts.len() - 1].0)
+                                .hypot(pts[0].1 - pts[pts.len() - 1].1)
+                                <= min_side.max(1e-3) * 0.05);
+                    if is_closed {
+                        if let Some(bb) = is_rect_vertices(&pts) {
+                            raw_cands.push(FrameCandidate {
+                                bbox: bb,
+                                source: "polyline2d".to_string(),
+                                layer: ly.clone(),
+                            });
+                            matched_rect = true;
+                        }
+                    }
+                }
+                if !matched_rect && pts.len() <= 32 {
+                    for w in pts.windows(2) {
+                        push_hv_seg(w[0], w[1], &ly);
                     }
                 }
             }
             EntityType::Polyline(p) => {
-                if p.vertices.len() < 4 || p.vertices.len() > 6 {
+                if p.vertices.len() < 2 {
                     continue;
                 }
                 let pts: Vec<(f64, f64)> = p
@@ -642,32 +715,34 @@ fn collect_raw_frame_candidates(
                     .iter()
                     .map(|v| apply_r(v.location.x, v.location.y))
                     .collect();
-                let is_closed = p.flags.is_closed()
-                    || (pts.len() >= 5
-                        && (pts[0].0 - pts[pts.len() - 1].0)
-                            .hypot(pts[0].1 - pts[pts.len() - 1].1)
-                            <= min_side.max(1e-3) * 0.05);
-                if is_closed {
-                    if let Some(bb) = is_rect_vertices(&pts) {
-                        raw_cands.push(FrameCandidate {
-                            bbox: bb,
-                            source: "polyline".to_string(),
-                            layer: ly,
-                        });
+                let mut matched_rect = false;
+                if p.vertices.len() >= 4 && p.vertices.len() <= 6 {
+                    let is_closed = p.flags.is_closed()
+                        || (pts.len() >= 5
+                            && (pts[0].0 - pts[pts.len() - 1].0)
+                                .hypot(pts[0].1 - pts[pts.len() - 1].1)
+                                <= min_side.max(1e-3) * 0.05);
+                    if is_closed {
+                        if let Some(bb) = is_rect_vertices(&pts) {
+                            raw_cands.push(FrameCandidate {
+                                bbox: bb,
+                                source: "polyline".to_string(),
+                                layer: ly.clone(),
+                            });
+                            matched_rect = true;
+                        }
+                    }
+                }
+                if !matched_rect && pts.len() <= 32 {
+                    for w in pts.windows(2) {
+                        push_hv_seg(w[0], w[1], &ly);
                     }
                 }
             }
             EntityType::Line(ln) => {
                 let p0 = apply_r(ln.start.x, ln.start.y);
                 let p1 = apply_r(ln.end.x, ln.end.y);
-                let dx = (p1.0 - p0.0).abs();
-                let dy = (p1.1 - p0.1).abs();
-                let seg_min = (min_side * 0.4).max(1e-4);
-                if dx >= seg_min && dy <= dx * 0.008 {
-                    h_lines.push((0.5 * (p0.1 + p1.1), p0.0.min(p1.0), p0.0.max(p1.0), ly));
-                } else if dy >= seg_min && dx <= dy * 0.008 {
-                    v_lines.push((0.5 * (p0.0 + p1.0), p0.1.min(p1.1), p0.1.max(p1.1), ly));
-                }
+                push_hv_seg(p0, p1, &ly);
             }
             EntityType::Insert(ins) => {
                 let Some(&local_bb) = blk_bboxes.get(&ins.block_name) else {
@@ -709,8 +784,14 @@ fn collect_raw_frame_candidates(
         }
     }
 
-    // Stitch closed rectangular frames from 4 independent LINE segments (top 240 longest per axis).
+    // Stitch closed rectangular frames from 4 independent (or collinearly-broken) H/V edges.
     if h_lines.len() >= 2 && v_lines.len() >= 2 {
+        let coord_tol = (min_side * 0.015).max(1e-3);
+        let gap_tol = (min_side * 0.08).max(1e-2);
+        let merged_h = merge_collinear_axis_segments(h_lines, coord_tol, gap_tol);
+        let merged_v = merge_collinear_axis_segments(v_lines, coord_tol, gap_tol);
+        let mut h_lines = merged_h;
+        let mut v_lines = merged_v;
         h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
         h_lines.truncate(240);
         v_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
@@ -738,13 +819,13 @@ fn collect_raw_frame_candidates(
                     let xmax = 0.5 * (x1b + x2b);
                     let has_l = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
                         (vx - xmin).abs() <= tol
-                            && (vy0 - ymin).abs() <= tol
-                            && (vy1 - ymax).abs() <= tol
+                            && vy0 <= ymin + tol
+                            && vy1 >= ymax - tol
                     });
                     let has_r = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
                         (vx - xmax).abs() <= tol
-                            && (vy0 - ymin).abs() <= tol
-                            && (vy1 - ymax).abs() <= tol
+                            && vy0 <= ymin + tol
+                            && vy1 >= ymax - tol
                     });
                     if has_l && has_r {
                         raw_cands.push(FrameCandidate {
@@ -759,6 +840,90 @@ fn collect_raw_frame_candidates(
     }
 
     raw_cands
+}
+
+/// Fast single-sheet border detector used by `PreparedLayout::prepare` to clip stray off-sheet
+/// draft lines/extensions when a ModelSpace drawing has exactly ONE authoritative sheet frame
+/// enclosing >=75% of all visible text annotations.
+pub(crate) fn detect_single_authoritative_frame(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    smart_bbox: (f64, f64, f64, f64),
+) -> Option<(f64, f64, f64, f64)> {
+    let sb_w = (smart_bbox.2 - smart_bbox.0).abs();
+    let sb_h = (smart_bbox.3 - smart_bbox.1).abs();
+    let sb_area = sb_w * sb_h;
+    if sb_w <= 1e-6 || sb_h <= 1e-6 {
+        return None;
+    }
+    let min_side = (sb_w.min(sb_h) * 0.20).min(sb_w.max(sb_h) * 0.04).max(1e-3);
+    let raw_cands = collect_raw_frame_candidates(
+        doc,
+        ents,
+        layer_states,
+        blk_bboxes,
+        cos_a,
+        sin_a,
+        do_rot,
+        min_side,
+    );
+    let geom_filtered: Vec<FrameCandidate> = raw_cands
+        .into_iter()
+        .filter(|c| {
+            let w = c.bbox.2 - c.bbox.0;
+            let h = c.bbox.3 - c.bbox.1;
+            if w < min_side || h < min_side {
+                return false;
+            }
+            let asp = w.max(h) / w.min(h).max(1e-9);
+            (1.05..=2.8).contains(&asp) && (w * h) >= sb_area * 0.04
+        })
+        .collect();
+    let (deduped, _, _) = deduplicate_nested_frames_with_stats(geom_filtered);
+    if deduped.len() != 1 {
+        return None;
+    }
+    let fb = deduped[0].bbox;
+    let fw = fb.2 - fb.0;
+    let fh = fb.3 - fb.1;
+    // If the frame already matches smart_bbox closely, no tightening needed
+    let pad = fw.max(fh) * 0.015;
+    let apply_r = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot {
+            rot_xy(x, y, cos_a, sin_a)
+        } else {
+            (x, y)
+        }
+    };
+    let mut total_texts = 0usize;
+    let mut inside_texts = 0usize;
+    for &e in ents {
+        if !entity_is_visible(e, layer_states) {
+            continue;
+        }
+        let pt_opt = match e {
+            EntityType::Text(t) => Some(apply_r(t.insertion_point.x, t.insertion_point.y)),
+            EntityType::MText(m) => Some(apply_r(m.insertion_point.x, m.insertion_point.y)),
+            _ => None,
+        };
+        if let Some((tx, ty)) = pt_opt {
+            total_texts += 1;
+            if tx >= fb.0 - pad && tx <= fb.2 + pad && ty >= fb.1 - pad && ty <= fb.3 + pad {
+                inside_texts += 1;
+            }
+        }
+    }
+    if total_texts >= 6 && (inside_texts as f64) / (total_texts as f64) >= 0.78 {
+        let m = fw.max(fh) * 0.005;
+        Some((fb.0 - m, fb.1 - m, fb.2 + m, fb.3 + m))
+    } else {
+        None
+    }
 }
 
 fn detect_frames_from_loaded(
@@ -780,12 +945,16 @@ fn detect_frames_from_loaded(
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
 
-    let (smart_area, smart_max_dim) = match &inspect.bbox {
-        Some(sb) => ((sb.width * sb.height).max(1e-9), sb.width.max(sb.height)),
-        None => (0.0, 0.0),
+    let (smart_area, smart_max_dim, smart_min_dim) = match &inspect.bbox {
+        Some(sb) => (
+            (sb.width * sb.height).max(1e-9),
+            sb.width.max(sb.height),
+            sb.width.min(sb.height),
+        ),
+        None => (0.0, 0.0, 0.0),
     };
     let min_side = if smart_max_dim > 0.0 {
-        smart_max_dim * 0.05
+        (smart_max_dim * 0.03).min((smart_min_dim * 0.15).max(smart_max_dim * 0.015))
     } else {
         1e-3
     };
@@ -1140,6 +1309,7 @@ pub fn split_frames_export_with_shx_rs(
             table_count: frame.table_count,
             jpg_path,
             pdf_path,
+            cad_path: None,
             error: if errs.is_empty() {
                 None
             } else {
@@ -1325,6 +1495,203 @@ pub fn export_frames_unified_rs(
         combined_pdf_path,
         items: Vec::new(),
     })
+}
+
+/// Export each detected sheet frame as an independent native binary `.dwg` or `.dxf` file
+/// by cloning the document (preserving all layers, linetypes, styles, and block definitions),
+/// pruning layout entities outside the frame bbox, updating extents, and writing via `DwgWriter` / `DxfWriter`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_frames_unified_with_cad_rs(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    export_dir: Option<&str>,
+    export_pdf_path: Option<&str>,
+    export_cad_dir: Option<&str>,
+    cad_format: &str,
+    theme: &str,
+    max_px: u32,
+    max_kb: usize,
+    ctb_path: Option<&str>,
+    font_path: Option<&str>,
+    grid: bool,
+) -> Result<UnifiedFramesOutcome, String> {
+    let mut outcome = export_frames_unified_rs(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        export_dir,
+        export_pdf_path,
+        theme,
+        max_px,
+        max_kb,
+        ctb_path,
+        font_path,
+        grid,
+    )?;
+
+    let Some(cad_dir_str) = export_cad_dir.filter(|s| !s.trim().is_empty()) else {
+        return Ok(outcome);
+    };
+
+    let fmt = match cad_format.to_ascii_lowercase().as_str() {
+        "" | "dwg" => "dwg",
+        "dxf" => "dxf",
+        other => {
+            return Err(format!(
+                "UnsupportedCadFormat: '{other}' (expected 'dwg' or 'dxf')"
+            ))
+        }
+    };
+    let is_dwg = fmt == "dwg";
+    let cad_root = Path::new(cad_dir_str);
+    fs::create_dir_all(cad_root)
+        .map_err(|e| format!("Failed creating CAD export dir {cad_dir_str}: {e}"))?;
+
+    let (doc_arc, _probe, _hit) = load_cached_doc(Path::new(path_str))?;
+    let layer_states = build_layer_states(&doc_arc);
+    let blk_bboxes = compute_block_bboxes(&doc_arc, &layer_states);
+    let (raw_layout, active_br_h, layout_ents, _) =
+        resolve_active_layout(&doc_arc, layout_arg, &layer_states)?;
+    let is_model = raw_layout.eq_ignore_ascii_case("Model");
+    let do_rot = outcome.ucs_deg.abs() > 1.0;
+    let rad = -outcome.ucs_deg.to_radians();
+    let (cos_a, sin_a) = (rad.cos(), rad.sin());
+
+    // Precompute rotated and raw bboxes for all entities in active layout once
+    let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
+        Vec::with_capacity(layout_ents.len());
+    for &e in &layout_ents {
+        let h = e.common().handle;
+        let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+        let raw_b = if do_rot {
+            crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
+        } else {
+            rot_b
+        };
+        ent_boxes.push((h, rot_b, raw_b));
+    }
+
+    let mut cad_items: Vec<SplitFrameExportItem> = Vec::with_capacity(outcome.frames.len());
+    for (idx, frame) in outcome.frames.iter().enumerate() {
+        let [x0, y0, x1, y1] = frame.bbox;
+        let pad_x = (x1 - x0).abs() * 0.015;
+        let pad_y = (y1 - y0).abs() * 0.015;
+        let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
+
+        let name_hint = frame
+            .drawing_no
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("sheet");
+        let sanitized = sanitize_filename_part(name_hint);
+        let stem = format!("frame_{:02}_{}", frame.index, sanitized);
+        let out_file = cad_root.join(format!("{stem}.{fmt}"));
+        let out_file_str = out_file.to_string_lossy().into_owned();
+
+        let mut keep_handles: HashSet<Handle> = HashSet::new();
+        let mut doomed_handles: Vec<Handle> = Vec::new();
+        let mut ext_min = (f64::INFINITY, f64::INFINITY);
+        let mut ext_max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+
+        for &(h, rot_b_opt, raw_b_opt) in &ent_boxes {
+            let intersects = rot_b_opt
+                .map(|b| b.2 >= padded.0 && b.0 <= padded.2 && b.3 >= padded.1 && b.1 <= padded.3)
+                .unwrap_or(false);
+            if intersects {
+                keep_handles.insert(h);
+                if let Some(rb) = raw_b_opt {
+                    ext_min.0 = ext_min.0.min(rb.0);
+                    ext_min.1 = ext_min.1.min(rb.1);
+                    ext_max.0 = ext_max.0.max(rb.2);
+                    ext_max.1 = ext_max.1.max(rb.3);
+                }
+            } else {
+                doomed_handles.push(h);
+            }
+        }
+
+        let mut sub_doc: CadDocument = (*doc_arc).clone();
+        if sub_doc.version < DxfVersion::AC1021 {
+            sub_doc.version = DxfVersion::AC1027;
+        }
+        for &dh in &doomed_handles {
+            sub_doc.remove_entity(dh);
+        }
+        for br in sub_doc.block_records.iter_mut() {
+            if br.handle == active_br_h {
+                br.entity_handles.retain(|h| keep_handles.contains(h));
+                break;
+            }
+        }
+        if ext_min.0.is_finite() && ext_min.1.is_finite() && ext_max.0.is_finite() && ext_max.1.is_finite() {
+            let emin = Vector3::new(ext_min.0, ext_min.1, 0.0);
+            let emax = Vector3::new(ext_max.0, ext_max.1, 0.0);
+            if is_model {
+                sub_doc.header.model_space_extents_min = emin;
+                sub_doc.header.model_space_extents_max = emax;
+            } else {
+                sub_doc.header.paper_space_extents_min = emin;
+                sub_doc.header.paper_space_extents_max = emax;
+            }
+        }
+
+        let write_res = if is_dwg {
+            DwgWriter::write_to_file(&out_file, &sub_doc).map_err(|e| format!("dwg: {e}"))
+        } else {
+            DxfWriter::new(&sub_doc)
+                .write_to_file(&out_file)
+                .map_err(|e| format!("dxf: {e}"))
+        };
+
+        let (cad_path, err_opt) = match write_res {
+            Ok(()) => (Some(out_file_str), None),
+            Err(e) => (None, Some(e)),
+        };
+
+        if let Some(existing) = outcome.items.get_mut(idx) {
+            existing.cad_path = cad_path;
+            if let Some(e) = err_opt {
+                existing.error = match existing.error.take() {
+                    Some(prev) => Some(format!("{prev}; {e}")),
+                    None => Some(e),
+                };
+            }
+        } else {
+            cad_items.push(SplitFrameExportItem {
+                index: frame.index,
+                bbox: frame.bbox,
+                padded_bbox: round_bbox_array(padded),
+                drawing_no: frame.drawing_no.clone(),
+                drawing_title: frame.drawing_title.clone(),
+                text_count: frame.text_count,
+                table_count: frame.table_count,
+                jpg_path: None,
+                pdf_path: None,
+                cad_path,
+                error: err_opt,
+                frame: frame.clone(),
+            });
+        }
+    }
+
+    if outcome.items.is_empty() && !cad_items.is_empty() {
+        outcome.items = cad_items;
+    }
+    if outcome.out_dir.is_none() {
+        outcome.out_dir = Some(cad_dir_str.to_string());
+    }
+    let frames_json = cad_root.join("frames.json");
+    let json_text = serde_json::to_string_pretty(&outcome)
+        .map_err(|e| format!("Failed serializing frames.json: {e}"))?;
+    fs::write(&frames_json, json_text)
+        .map_err(|e| format!("Failed writing frames.json: {e}"))?;
+    if outcome.frames_json_path.is_none() {
+        outcome.frames_json_path = Some(frames_json.to_string_lossy().into_owned());
+    }
+
+    Ok(outcome)
 }
 
 // ===========================================================================
@@ -1547,6 +1914,12 @@ fn build_keywords_for_inspect(inspect: &InspectOutput) -> Vec<String> {
     }
     for dn in &inspect.design_notes {
         push_keyword_tokens(&dn.header, &mut seen, &mut out);
+    }
+    for cc in inspect.callout_clusters.iter().take(40) {
+        if out.len() >= 120 {
+            break;
+        }
+        push_keyword_tokens(&cc.text, &mut seen, &mut out);
     }
     for t in inspect.texts.iter().take(80) {
         if out.len() >= 120 {
@@ -2443,5 +2816,101 @@ mod tests {
 
         let _ = fs::remove_dir_all(&in_dir);
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn test_split_frames_native_dwg_and_dxf_roundtrip() {
+        use acadrust::entities::{LwPolyline, Text};
+        use acadrust::{DwgReader, DxfWriter, Vector2, Vector3};
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src_dxf = std::env::temp_dir().join(format!("cadpeek_split_src_{ts}.dxf"));
+        let out_dwg_dir = std::env::temp_dir().join(format!("cadpeek_split_dwg_{ts}"));
+
+        let mut doc = CadDocument::new();
+        // Sheet 1: [0..841] x [0..594] with unique label "SHEET-ALPHA-01"
+        let mut f1 = LwPolyline::new();
+        f1.close();
+        for (x, y) in [(0.0, 0.0), (841.0, 0.0), (841.0, 594.0), (0.0, 594.0)] {
+            f1.add_point(Vector2::new(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(f1)).unwrap();
+        for (txt, x, y) in [
+            ("SHEET-ALPHA-01", 400.0, 300.0),
+            ("FLOOR PLAN 1F", 400.0, 260.0),
+            ("SCALE 1:100", 650.0, 60.0),
+        ] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+            ))
+            .unwrap();
+        }
+
+        // Sheet 2: [1200..2041] x [0..594] with unique label "SHEET-BETA-02"
+        let mut f2 = LwPolyline::new();
+        f2.close();
+        for (x, y) in [(1200.0, 0.0), (2041.0, 0.0), (2041.0, 594.0), (1200.0, 594.0)] {
+            f2.add_point(Vector2::new(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(f2)).unwrap();
+        for (txt, x, y) in [
+            ("SHEET-BETA-02", 1600.0, 300.0),
+            ("FLOOR PLAN 2F", 1600.0, 260.0),
+            ("SCALE 1:100", 1850.0, 60.0),
+        ] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+            ))
+            .unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&src_dxf).unwrap();
+
+        let res = export_frames_unified_with_cad_rs(
+            src_dxf.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+            None,
+            Some(out_dwg_dir.to_str().unwrap()),
+            "dwg",
+            "color",
+            800,
+            100,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.frame_count, 2);
+        assert_eq!(res.items.len(), 2);
+
+        let p1 = res.items[0].cad_path.as_ref().expect("sheet 1 dwg path");
+        let p2 = res.items[1].cad_path.as_ref().expect("sheet 2 dwg path");
+        assert!(p1.ends_with(".dwg"));
+        assert!(p2.ends_with(".dwg"));
+
+        // Reload both native binary .dwg files with DwgReader and verify strict isolation
+        let d1 = DwgReader::from_file(p1).unwrap().read().unwrap();
+        let d2 = DwgReader::from_file(p2).unwrap().read().unwrap();
+        let texts_of = |d: &CadDocument| -> Vec<String> {
+            d.entities()
+                .filter_map(|e| match e {
+                    EntityType::Text(t) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let t1 = texts_of(&d1);
+        let t2 = texts_of(&d2);
+        assert!(t1.iter().any(|s| s.contains("SHEET-ALPHA-01")), "t1={:?}", t1);
+        assert!(!t1.iter().any(|s| s.contains("SHEET-BETA-02")), "t1={:?}", t1);
+        assert!(t2.iter().any(|s| s.contains("SHEET-BETA-02")), "t2={:?}", t2);
+        assert!(!t2.iter().any(|s| s.contains("SHEET-ALPHA-01")), "t2={:?}", t2);
+
+        let _ = fs::remove_file(&src_dxf);
+        let _ = fs::remove_dir_all(&out_dwg_dir);
     }
 }

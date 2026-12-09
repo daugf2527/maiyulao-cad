@@ -14,14 +14,19 @@ from .core import (
     audit_drawing,
     compute_health,
     crop_cad,
+    cross_check_schedule,
     diff_drawings,
     doctor,
     export_frames,
     export_pdf,
     export_svg,
+    extract_axes,
     extract_loops,
+    extract_pmi,
     inspect_cad,
     list_block_instances,
+    match_symbol,
+    overlay_check,
     query_entities,
     search_cad,
     stats_drawing,
@@ -329,6 +334,7 @@ def create_mcp_server() -> Any:
         layout: str = "auto",
         auto_rotate: bool = True,
         tol: float | None = None,
+        auto_align: bool = False,
         ignore_layers: list[str] | None = None,
         out_dxf: str | None = None,
         out_pdf: str | None = None,
@@ -348,6 +354,7 @@ def create_mcp_server() -> Any:
             layout=layout,
             auto_rotate=auto_rotate,
             tol=tol,
+            auto_align=auto_align,
             ignore_layers=ignore_layers,
             out_dxf=out_dxf,
             out_pdf=out_pdf,
@@ -470,6 +477,87 @@ def create_mcp_server() -> Any:
             auto_rotate=auto_rotate,
         )
         return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_match_symbol(
+        file: str,
+        sample_bbox: list[float] | str,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+        min_score: float = 0.85,
+        allow_scale: bool = False,
+        allow_mirror: bool = False,
+        layers: list[str] | None = None,
+        limit: int = 200,
+    ) -> str:
+        """Find all rotated/mirrored/scaled copies of an exploded geometric symbol inside sample_bbox."""
+        sb = _coerce_box4(sample_bbox, "sample_bbox")
+        if sb is None:
+            raise ValueError("sample_bbox is required")
+        res = match_symbol(
+            file,
+            sb,
+            layout=layout,
+            auto_rotate=auto_rotate,
+            min_score=min_score,
+            allow_scale=allow_scale,
+            allow_mirror=allow_mirror,
+            layers=layers,
+            limit=limit,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_axes(
+        file: str,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+    ) -> str:
+        """[AEC Domain] Extract structural axis grid (1..N, A..Z) and grid intersections."""
+        return json.dumps(extract_axes(file, layout=layout, auto_rotate=auto_rotate), ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_cross_check(
+        file: str,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+    ) -> str:
+        """[AEC Domain] Reconcile Door/Window/Equipment schedule tables against plan occurrences."""
+        return json.dumps(
+            cross_check_schedule(file, layout=layout, auto_rotate=auto_rotate),
+            ensure_ascii=False,
+        )
+
+    @mcp.tool()
+    def cad_overlay_check(
+        files: list[str],
+        layout: str = "auto",
+        auto_rotate: bool = True,
+        base_layers: list[str] | None = None,
+        other_layers: list[str] | None = None,
+        clash_tol: float = 0.0,
+        limit: int = 200,
+    ) -> str:
+        """[AEC Domain] Align 2..N discipline drawings by shared axis grid and detect spatial clashes."""
+        res = overlay_check(
+            files,
+            layout=layout,
+            auto_rotate=auto_rotate,
+            base_layers=base_layers,
+            other_layers=other_layers,
+            clash_tol=clash_tol,
+            limit=limit,
+        )
+        return json.dumps(res, ensure_ascii=False)
+
+    @mcp.tool()
+    def cad_pmi(
+        file: str,
+        layout: str = "auto",
+        auto_rotate: bool = True,
+    ) -> str:
+        """[MCAD Domain] Extract GD&T feature control frames, ISO 286 fits, threads, chamfers & roughness."""
+        return json.dumps(extract_pmi(file, layout=layout, auto_rotate=auto_rotate), ensure_ascii=False)
 
     @mcp.tool()
     def cad_doctor() -> str:

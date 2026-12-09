@@ -2143,6 +2143,19 @@ pub struct DiffItem {
     pub detail: String,
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct DiffAlignmentInfo {
+    pub requested: bool,
+    pub applied: bool,
+    pub method: String,
+    pub scale: f64,
+    pub rotation_deg: f64,
+    pub translation: [f64; 2],
+    pub inliers: usize,
+    pub total_landmarks: usize,
+    pub rms_error: f64,
+}
+
 #[derive(Serialize, Clone)]
 pub struct DiffOutcome {
     pub ok: bool,
@@ -2164,6 +2177,8 @@ pub struct DiffOutcome {
     pub revclouds_truncated: bool,
     #[serde(default)]
     pub total_changes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<DiffAlignmentInfo>,
 }
 
 struct DiffEnt {
@@ -2171,8 +2186,396 @@ struct DiffEnt {
     etype: &'static str,
     layer: String,
     bbox: (f64, f64, f64, f64),
+    anchor_xy: (f64, f64),
     exact_sig: String,
     text_val: String,
+}
+
+/// 2D orientation-preserving similarity transform:
+/// `x' = a * x - b * y + tx`, `y' = b * x + a * y + ty`
+/// where `scale = hypot(a, b)` and `rot_rad = atan2(b, a)`.
+#[derive(Clone, Copy, Debug)]
+struct Similarity2D {
+    a: f64,
+    b: f64,
+    tx: f64,
+    ty: f64,
+    scale: f64,
+    rot_rad: f64,
+}
+
+impl Similarity2D {
+    fn from_ab_t(a: f64, b: f64, tx: f64, ty: f64) -> Option<Self> {
+        let scale = a.hypot(b);
+        if !scale.is_finite()
+            || !(1e-4..=1e4).contains(&scale)
+            || !tx.is_finite()
+            || !ty.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            a,
+            b,
+            tx,
+            ty,
+            scale,
+            rot_rad: b.atan2(a),
+        })
+    }
+
+    #[inline]
+    fn apply_pt(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x - self.b * y + self.tx,
+            self.b * x + self.a * y + self.ty,
+        )
+    }
+
+    #[inline]
+    fn apply_bbox(&self, bb: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        let corners = [
+            self.apply_pt(bb.0, bb.1),
+            self.apply_pt(bb.2, bb.1),
+            self.apply_pt(bb.2, bb.3),
+            self.apply_pt(bb.0, bb.3),
+        ];
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for (cx, cy) in corners {
+            x0 = x0.min(cx);
+            y0 = y0.min(cy);
+            x1 = x1.max(cx);
+            y1 = y1.max(cy);
+        }
+        (x0, y0, x1, y1)
+    }
+
+    fn is_near_identity(&self) -> bool {
+        (self.scale - 1.0).abs() < 1e-4
+            && self.rot_rad.to_degrees().abs() < 0.01
+            && self.tx.hypot(self.ty) < 0.01
+    }
+
+    fn fit_two_pairs(
+        p1: (f64, f64),
+        q1: (f64, f64),
+        p2: (f64, f64),
+        q2: (f64, f64),
+    ) -> Option<Self> {
+        let dpx = p2.0 - p1.0;
+        let dpy = p2.1 - p1.1;
+        let den = dpx * dpx + dpy * dpy;
+        if den <= 1e-12 {
+            return None;
+        }
+        let dqx = q2.0 - q1.0;
+        let dqy = q2.1 - q1.1;
+        if dqx * dqx + dqy * dqy <= 1e-12 {
+            return None;
+        }
+        let a = (dpx * dqx + dpy * dqy) / den;
+        let b = (dpx * dqy - dpy * dqx) / den;
+        let tx = q1.0 - (a * p1.0 - b * p1.1);
+        let ty = q1.1 - (b * p1.0 + a * p1.1);
+        Self::from_ab_t(a, b, tx, ty)
+    }
+
+    /// Closed-form 4-parameter linear least squares (exact Umeyama/Helmert 2D similarity).
+    fn fit_least_squares(pairs: &[((f64, f64), (f64, f64))]) -> Option<(Self, f64)> {
+        if pairs.len() < 2 {
+            return None;
+        }
+        let n = pairs.len() as f64;
+        let (mut pmx, mut pmy, mut qmx, mut qmy) = (0.0, 0.0, 0.0, 0.0);
+        for &(p, q) in pairs {
+            pmx += p.0;
+            pmy += p.1;
+            qmx += q.0;
+            qmy += q.1;
+        }
+        pmx /= n;
+        pmy /= n;
+        qmx /= n;
+        qmy /= n;
+
+        let mut den = 0.0;
+        let mut num_a = 0.0;
+        let mut num_b = 0.0;
+        for &(p, q) in pairs {
+            let dpx = p.0 - pmx;
+            let dpy = p.1 - pmy;
+            let dqx = q.0 - qmx;
+            let dqy = q.1 - qmy;
+            den += dpx * dpx + dpy * dpy;
+            num_a += dpx * dqx + dpy * dqy;
+            num_b += dpx * dqy - dpy * dqx;
+        }
+        if den <= 1e-12 {
+            return None;
+        }
+        let a = num_a / den;
+        let b = num_b / den;
+        let tx = qmx - (a * pmx - b * pmy);
+        let ty = qmy - (b * pmx + a * pmy);
+        let sim = Self::from_ab_t(a, b, tx, ty)?;
+        let mut sq_err = 0.0;
+        for &(p, q) in pairs {
+            let tp = sim.apply_pt(p.0, p.1);
+            let dx = tp.0 - q.0;
+            let dy = tp.1 - q.1;
+            sq_err += dx * dx + dy * dy;
+        }
+        let rms = (sq_err / n).sqrt();
+        Some((sim, rms))
+    }
+}
+
+fn collect_unique_landmarks(ents: &[DiffEnt]) -> HashMap<String, (f64, f64)> {
+    // Primary: unique text strings (len >= 2) and unique block names
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut coords: HashMap<String, (f64, f64)> = HashMap::new();
+    for e in ents {
+        let key_opt = if !e.text_val.is_empty()
+            && matches!(e.etype, "TEXT" | "MTEXT" | "MULTILEADER" | "INSERT")
+            && e.text_val.chars().count() >= 2
+        {
+            Some(format!("{}:{}", e.etype, e.text_val))
+        } else {
+            None
+        };
+        if let Some(k) = key_opt {
+            *counts.entry(k.clone()).or_insert(0) += 1;
+            coords.insert(k, e.anchor_xy);
+        }
+    }
+    let mut unique: HashMap<String, (f64, f64)> = HashMap::new();
+    for (k, c) in counts {
+        if c == 1 {
+            if let Some(pt) = coords.remove(&k) {
+                unique.insert(k, pt);
+            }
+        }
+    }
+    if unique.len() >= 2 {
+        return unique;
+    }
+
+    // Secondary: unique (etype, layer) singleton entities (e.g. title frame / unique circle)
+    let mut layer_counts: HashMap<String, usize> = HashMap::new();
+    let mut layer_coords: HashMap<String, (f64, f64)> = HashMap::new();
+    for e in ents {
+        let k = format!("EL:{}|{}", e.etype, e.layer);
+        *layer_counts.entry(k.clone()).or_insert(0) += 1;
+        layer_coords.insert(k, e.anchor_xy);
+    }
+    for (k, c) in layer_counts {
+        if c == 1 {
+            if let Some(pt) = layer_coords.remove(&k) {
+                unique.entry(k).or_insert(pt);
+            }
+        }
+    }
+    unique
+}
+
+fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for e in ents {
+        x0 = x0.min(e.bbox.0);
+        y0 = y0.min(e.bbox.1);
+        x1 = x1.max(e.bbox.2);
+        y1 = y1.max(e.bbox.3);
+    }
+    if x0.is_finite() && y0.is_finite() && x1 > x0 && y1 > y0 {
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+fn estimate_diff_alignment_ransac(
+    ents_a: &[DiffEnt],
+    ents_b: &[DiffEnt],
+    tol: f64,
+) -> (Option<Similarity2D>, DiffAlignmentInfo) {
+    let lm_a = collect_unique_landmarks(ents_a);
+    let lm_b = collect_unique_landmarks(ents_b);
+    let mut pairs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut keys: Vec<&String> = lm_a.keys().filter(|k| lm_b.contains_key(*k)).collect();
+    keys.sort_unstable();
+    for k in keys {
+        if let (Some(&pa), Some(&pb)) = (lm_a.get(k), lm_b.get(k)) {
+            pairs.push((pa, pb));
+        }
+    }
+
+    let span_b = entities_overall_bbox(ents_b)
+        .map(|(x0, y0, x1, y1)| (x1 - x0).max(y1 - y0))
+        .unwrap_or(100.0);
+    let inlier_tol = (span_b * 0.002).clamp(0.5, 50.0).max(tol * 2.0);
+    let inlier_tol_sq = inlier_tol * inlier_tol;
+
+    let total_landmarks = pairs.len();
+    if total_landmarks >= 2 {
+        // Deterministic subset if huge landmark set
+        let sample_idxs: Vec<usize> = if total_landmarks <= 48 {
+            (0..total_landmarks).collect()
+        } else {
+            let step = (total_landmarks as f64) / 48.0;
+            (0..48)
+                .map(|i| ((i as f64 * step).floor() as usize).min(total_landmarks - 1))
+                .collect()
+        };
+
+        let mut best_inliers: Vec<usize> = Vec::new();
+        let mut best_err_sum = f64::INFINITY;
+
+        for ii in 0..sample_idxs.len() {
+            let i = sample_idxs[ii];
+            for jj in (ii + 1)..sample_idxs.len() {
+                let j = sample_idxs[jj];
+                let Some(cand) =
+                    Similarity2D::fit_two_pairs(pairs[i].0, pairs[i].1, pairs[j].0, pairs[j].1)
+                else {
+                    continue;
+                };
+                let mut inliers = Vec::new();
+                let mut err_sum = 0.0;
+                for (k, &(pa, pb)) in pairs.iter().enumerate() {
+                    let tp = cand.apply_pt(pa.0, pa.1);
+                    let dx = tp.0 - pb.0;
+                    let dy = tp.1 - pb.1;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= inlier_tol_sq {
+                        inliers.push(k);
+                        err_sum += d2.sqrt();
+                    }
+                }
+                if inliers.len() > best_inliers.len()
+                    || (inliers.len() == best_inliers.len() && err_sum < best_err_sum)
+                {
+                    best_inliers = inliers;
+                    best_err_sum = err_sum;
+                }
+            }
+        }
+
+        let min_inliers = ((total_landmarks as f64) * 0.3).ceil().max(2.0) as usize;
+        if best_inliers.len() >= min_inliers {
+            let inlier_pairs: Vec<((f64, f64), (f64, f64))> =
+                best_inliers.iter().map(|&idx| pairs[idx]).collect();
+            if let Some((refined, rms)) = Similarity2D::fit_least_squares(&inlier_pairs) {
+                let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+                let r2 = |v: f64| (v * 100.0).round() / 100.0;
+                let rot_deg = refined.rot_rad.to_degrees().rem_euclid(360.0);
+                let rot_norm = if rot_deg > 180.0 {
+                    rot_deg - 360.0
+                } else {
+                    rot_deg
+                };
+                if refined.is_near_identity() {
+                    return (
+                        None,
+                        DiffAlignmentInfo {
+                            requested: true,
+                            applied: false,
+                            method: "already_aligned".to_string(),
+                            scale: 1.0,
+                            rotation_deg: 0.0,
+                            translation: [0.0, 0.0],
+                            inliers: best_inliers.len(),
+                            total_landmarks,
+                            rms_error: r4(rms),
+                        },
+                    );
+                }
+                return (
+                    Some(refined),
+                    DiffAlignmentInfo {
+                        requested: true,
+                        applied: true,
+                        method: "landmarks_ransac".to_string(),
+                        scale: r4(refined.scale),
+                        rotation_deg: r2(rot_norm),
+                        translation: [r2(refined.tx), r2(refined.ty)],
+                        inliers: best_inliers.len(),
+                        total_landmarks,
+                        rms_error: r4(rms),
+                    },
+                );
+            }
+        }
+    }
+
+    // BBox centroid + isotropic scale fallback (translation & pure scale when no text landmarks exist)
+    if let (Some(ba), Some(bb)) = (entities_overall_bbox(ents_a), entities_overall_bbox(ents_b)) {
+        let wa = ba.2 - ba.0;
+        let ha = ba.3 - ba.1;
+        let wb = bb.2 - bb.0;
+        let hb = bb.3 - bb.1;
+        let ratio_x = wb / wa.max(1e-9);
+        let ratio_y = hb / ha.max(1e-9);
+        if (ratio_x / ratio_y - 1.0).abs() < 0.05 {
+            let s = 0.5 * (ratio_x + ratio_y);
+            let ca = (0.5 * (ba.0 + ba.2), 0.5 * (ba.1 + ba.3));
+            let cb = (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3));
+            if let Some(sim) = Similarity2D::from_ab_t(s, 0.0, cb.0 - s * ca.0, cb.1 - s * ca.1) {
+                let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+                let r2 = |v: f64| (v * 100.0).round() / 100.0;
+                if sim.is_near_identity() {
+                    return (
+                        None,
+                        DiffAlignmentInfo {
+                            requested: true,
+                            applied: false,
+                            method: "already_aligned".to_string(),
+                            scale: 1.0,
+                            rotation_deg: 0.0,
+                            translation: [0.0, 0.0],
+                            inliers: 0,
+                            total_landmarks,
+                            rms_error: 0.0,
+                        },
+                    );
+                }
+                return (
+                    Some(sim),
+                    DiffAlignmentInfo {
+                        requested: true,
+                        applied: true,
+                        method: "bbox_fallback".to_string(),
+                        scale: r4(sim.scale),
+                        rotation_deg: 0.0,
+                        translation: [r2(sim.tx), r2(sim.ty)],
+                        inliers: 0,
+                        total_landmarks,
+                        rms_error: 0.0,
+                    },
+                );
+            }
+        }
+    }
+
+    (
+        None,
+        DiffAlignmentInfo {
+            requested: true,
+            applied: false,
+            method: "insufficient_landmarks".to_string(),
+            scale: 1.0,
+            rotation_deg: 0.0,
+            translation: [0.0, 0.0],
+            inliers: 0,
+            total_landmarks,
+            rms_error: 0.0,
+        },
+    )
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2401,10 +2804,11 @@ fn compute_block_content_hashes(
     cache
 }
 
-fn extract_diff_entities(
+fn extract_diff_entities_aligned(
     doc: &CadDocument,
     layout_arg: &str,
     auto_rotate: bool,
+    align: Option<Similarity2D>,
 ) -> Result<(String, Vec<DiffEnt>), String> {
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
@@ -2419,14 +2823,20 @@ fn extract_diff_entities(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let mut out = Vec::with_capacity(ents.len());
+    let align_scale = align.map(|s| s.scale).unwrap_or(1.0);
+    let align_rot = align.map(|s| s.rot_rad).unwrap_or(0.0);
 
     let q = |v: f64| (v * 10.0).round() as i64;
     for &e in &ents {
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
-        let Some(bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+        let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
             continue;
+        };
+        let bb = match align {
+            Some(sim) => sim.apply_bbox(raw_bb),
+            None => raw_bb,
         };
         let dt = dxftype_name(e);
         let ly = e.common().layer.clone();
@@ -2446,11 +2856,35 @@ fn extract_diff_entities(
             _ => String::new(),
         };
         let apply_r = |x: f64, y: f64| -> (f64, f64) {
-            if do_rot {
+            let (rx, ry) = if do_rot {
                 rot_xy(x, y, cos_a, sin_a)
             } else {
                 (x, y)
+            };
+            match align {
+                Some(sim) => sim.apply_pt(rx, ry),
+                None => (rx, ry),
             }
+        };
+        let anchor_xy = match e {
+            EntityType::Text(t) => {
+                let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
+                apply_r(ox, oy)
+            }
+            EntityType::MText(m) => apply_r(m.insertion_point.x, m.insertion_point.y),
+            EntityType::Circle(c) => {
+                let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+                apply_r(ox, oy)
+            }
+            EntityType::Arc(a) => {
+                let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+                apply_r(ox, oy)
+            }
+            EntityType::Insert(ins) => {
+                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                apply_r(mir * ins.insert_point.x, ins.insert_point.y)
+            }
+            _ => (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3)),
         };
         let geom_fp = match e {
             EntityType::Line(ln) => {
@@ -2464,13 +2898,38 @@ fn extract_diff_entities(
             EntityType::Circle(c) => {
                 let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
                 let (rx, ry) = apply_r(ox, oy);
-                format!("C:{},{},{}", q(rx), q(ry), q(c.radius.abs()))
+                format!("C:{},{},{}", q(rx), q(ry), q(c.radius.abs() * align_scale))
             }
             EntityType::Arc(a) => {
                 let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
                 let (rx, ry) = apply_r(ox, oy);
-                let (sa, ea) = normalize_arc_angles_wcs(a.normal.z, a.start_angle, a.end_angle);
-                format!("A:{},{},{},{},{}", q(rx), q(ry), q(a.radius.abs()), sa, ea)
+                let (sa, ea) = if align.is_some() {
+                    let (s_wcs, e_wcs) = if a.normal.z < -0.999 {
+                        (
+                            (PI - a.end_angle + align_rot).rem_euclid(TAU),
+                            (PI - a.start_angle + align_rot).rem_euclid(TAU),
+                        )
+                    } else {
+                        (
+                            (a.start_angle + align_rot).rem_euclid(TAU),
+                            (a.end_angle + align_rot).rem_euclid(TAU),
+                        )
+                    };
+                    (
+                        (s_wcs.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                        (e_wcs.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                    )
+                } else {
+                    normalize_arc_angles_wcs(a.normal.z, a.start_angle, a.end_angle)
+                };
+                format!(
+                    "A:{},{},{},{},{}",
+                    q(rx),
+                    q(ry),
+                    q(a.radius.abs() * align_scale),
+                    sa,
+                    ea
+                )
             }
             EntityType::LwPolyline(lp) => {
                 let mut h = FNV_OFFSET;
@@ -2501,6 +2960,8 @@ fn extract_diff_entities(
                     h
                 )
             }
+            EntityType::Text(_) => format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1)),
+            EntityType::MText(_) => format!("MT:{},{}", q(anchor_xy.0), q(anchor_xy.1)),
             EntityType::Dimension(d) => {
                 format!(
                     "D:{},{},{},{}:{}",
@@ -2508,7 +2969,7 @@ fn extract_diff_entities(
                     q(bb.1),
                     q(bb.2),
                     q(bb.3),
-                    q(d.measurement())
+                    q(d.measurement() * align_scale)
                 )
             }
             EntityType::Table(_) => {
@@ -2525,9 +2986,13 @@ fn extract_diff_entities(
                     decode_cad_text_rs(&ins.block_name),
                     q(rx),
                     q(ry),
-                    (mir * ins.x_scale() * 100.0).round() as i64,
-                    (ins.y_scale() * 100.0).round() as i64,
-                    ((mir * ins.rotation).to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                    (mir * ins.x_scale() * align_scale * 100.0).round() as i64,
+                    (ins.y_scale() * align_scale * 100.0).round() as i64,
+                    ((mir * ins.rotation + align_rot)
+                        .to_degrees()
+                        .rem_euclid(360.0)
+                        * 10.0)
+                        .round() as i64,
                     blk_h
                 )
             }
@@ -2539,6 +3004,7 @@ fn extract_diff_entities(
             etype: dt,
             layer: ly,
             bbox: bb,
+            anchor_xy,
             exact_sig: sig,
             text_val: txt,
         });
@@ -2556,10 +3022,51 @@ pub fn diff_impl(
     redline_pdf: Option<&str>,
     redline_jpg: Option<&str>,
 ) -> Result<DiffOutcome, String> {
+    diff_impl_with_opts(
+        path_a,
+        path_b,
+        layout_arg,
+        auto_rotate,
+        tol,
+        redline_pdf,
+        redline_jpg,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diff_impl_with_opts(
+    path_a: &str,
+    path_b: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    tol: f64,
+    redline_pdf: Option<&str>,
+    redline_jpg: Option<&str>,
+    auto_align: bool,
+) -> Result<DiffOutcome, String> {
     let (doc_a, _) = crate::load_cad_doc(Path::new(path_a))?;
     let (doc_b, _) = crate::load_cad_doc(Path::new(path_b))?;
-    let (layout_name, ents_a) = extract_diff_entities(&doc_a, layout_arg, auto_rotate)?;
-    let (_layout_b, ents_b) = extract_diff_entities(&doc_b, layout_arg, auto_rotate)?;
+    let (layout_name, mut ents_a) =
+        extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, None)?;
+    let (_layout_b, ents_b) =
+        extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None)?;
+
+    let alignment = if auto_align {
+        let (sim_opt, info) = estimate_diff_alignment_ransac(&ents_a, &ents_b, tol);
+        if let Some(sim) = sim_opt {
+            let (_la, aligned_a) =
+                extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, Some(sim))?;
+            ents_a = aligned_a;
+        }
+        Some(info)
+    } else {
+        None
+    };
+    let align_match_eps = alignment
+        .as_ref()
+        .filter(|a| a.applied)
+        .map(|a| (a.rms_error * 2.5).max(0.15).min(tol.max(0.5)));
 
     let total_a = ents_a.len();
     let total_b = ents_b.len();
@@ -2635,8 +3142,19 @@ pub fn diff_impl(
         if let Some(ai) = cand_ai {
             matched_a[ai] = true;
             matched_b[bi] = true;
-            modified += 1;
             let ea = &ents_a[ai];
+            if let Some(eps) = align_match_eps {
+                let corner_diff = (ea.bbox.0 - eb.bbox.0)
+                    .abs()
+                    .max((ea.bbox.1 - eb.bbox.1).abs())
+                    .max((ea.bbox.2 - eb.bbox.2).abs())
+                    .max((ea.bbox.3 - eb.bbox.3).abs());
+                if ea.layer == eb.layer && ea.text_val == eb.text_val && corner_diff <= eps {
+                    unchanged += 1;
+                    continue;
+                }
+            }
+            modified += 1;
             let detail = if ea.text_val != eb.text_val {
                 format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
             } else if ea.layer != eb.layer {
@@ -2752,6 +3270,7 @@ pub fn diff_impl(
         changes_truncated,
         revclouds_truncated,
         total_changes,
+        alignment,
     })
 }
 
@@ -2759,8 +3278,8 @@ pub fn diff_impl(
 mod tests {
     use super::*;
     use acadrust::entities::{
-        Arc, Dimension, DimensionAligned, Ellipse, Insert, Leader, Line, LwPolyline, LwVertex,
-        Polyline2D, Spline, Table, Text, Vertex2D,
+        Arc, Circle, Dimension, DimensionAligned, Ellipse, Insert, Leader, Line, LwPolyline,
+        LwVertex, Polyline2D, Spline, Table, Text, Vertex2D,
     };
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, Vector2, Vector3};
@@ -3030,5 +3549,150 @@ mod tests {
         assert_eq!(parse_claimed_area_m2("12,5 m²"), Some(12.5));
         assert_eq!(parse_claimed_area_m2("面积=12,345,678 m2"), Some(12_345_678.0));
         assert_eq!(parse_claimed_area_m2("S: 0,500 ㎡"), Some(0.5));
+    }
+
+    #[test]
+    fn test_diff_auto_align_translated_rotated_scaled_zero_false_positives() {
+        let pa = temp_dxf_path("align_a");
+        let pb = temp_dxf_path("align_b");
+        let _guard = TempGuard(vec![pa.clone(), pb.clone()]);
+
+        // Transform A (meters) -> B (mm): rotate +90 deg, scale 1000x, translate (+50000, -12000)
+        let xform = |x: f64, y: f64| -> (f64, f64) { (-y * 1000.0 + 50_000.0, x * 1000.0 - 12_000.0) };
+
+        let mut doc_a = CadDocument::new();
+        let mut doc_b = CadDocument::new();
+
+        // 4 structural walls + 2 interior partitions (in meters for A, transformed mm for B)
+        let segs = [
+            (0.0, 0.0, 10.0, 0.0),
+            (10.0, 0.0, 10.0, 8.0),
+            (10.0, 8.0, 0.0, 8.0),
+            (0.0, 8.0, 0.0, 0.0),
+            (5.0, 0.0, 5.0, 8.0),
+            (0.0, 4.0, 5.0, 4.0),
+        ];
+        for (idx, &(x0, y0, x1, y1)) in segs.iter().enumerate() {
+            doc_a
+                .add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+            let (bx0, by0) = xform(x0, y0);
+            // Modify ONLY segment #5 (interior partition moved by 0.25m = 250mm in B)
+            let (bx1, by1) = if idx == 5 {
+                xform(x1, y1 + 0.25)
+            } else {
+                xform(x1, y1)
+            };
+            doc_b
+                .add_entity(EntityType::Line(Line::from_coords(bx0, by0, 0.0, bx1, by1, 0.0)))
+                .unwrap();
+        }
+
+        // Circle + Arc
+        doc_a
+            .add_entity(EntityType::Circle(Circle::from_coords(2.5, 2.0, 0.0, 0.8)))
+            .unwrap();
+        let (cbx, cby) = xform(2.5, 2.0);
+        doc_b
+            .add_entity(EntityType::Circle(Circle::from_coords(cbx, cby, 0.0, 800.0)))
+            .unwrap();
+
+        doc_a
+            .add_entity(EntityType::Arc(Arc::from_coords(
+                7.5,
+                2.0,
+                0.0,
+                1.0,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            )))
+            .unwrap();
+        let (abx, aby) = xform(7.5, 2.0);
+        doc_b
+            .add_entity(EntityType::Arc(Arc::from_coords(
+                abx,
+                aby,
+                0.0,
+                1000.0,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::PI,
+            )))
+            .unwrap();
+
+        // 5 unique landmark texts (4 exact + 1 outlier edited/moved to verify RANSAC robustness)
+        for (txt, x, y) in [
+            ("AXIS-A1", 0.0, -1.0),
+            ("AXIS-B1", 10.0, -1.0),
+            ("AXIS-A2", 0.0, 9.0),
+            ("AXIS-B2", 10.0, 9.0),
+        ] {
+            doc_a
+                .add_entity(EntityType::Text(
+                    Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(0.3),
+                ))
+                .unwrap();
+            let (tx, ty) = xform(x, y);
+            doc_b
+                .add_entity(EntityType::Text(
+                    Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0))
+                        .with_height(300.0),
+                ))
+                .unwrap();
+        }
+        // 1 edited room label at the same landmark position
+        doc_a
+            .add_entity(EntityType::Text(
+                Text::with_value("ROOM-101".to_string(), Vector3::new(2.5, 6.0, 0.0))
+                    .with_height(0.3),
+            ))
+            .unwrap();
+        let (rtx, rty) = xform(2.5, 6.0);
+        doc_b
+            .add_entity(EntityType::Text(
+                Text::with_value("ROOM-102".to_string(), Vector3::new(rtx, rty, 0.0))
+                    .with_height(300.0),
+            ))
+            .unwrap();
+
+        DxfWriter::new(&doc_a).write_to_file(&pa).unwrap();
+        DxfWriter::new(&doc_b).write_to_file(&pb).unwrap();
+
+        // Without --auto-align: complete mismatch (0 unchanged)
+        let raw = diff_impl_with_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            500.0,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(raw.unchanged, 0);
+        assert!(raw.alignment.is_none());
+
+        // With --auto-align: recovers scale=1000, rot=90°, 0 false positives, detects ONLY the 2 real edits!
+        let aligned = diff_impl_with_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            500.0,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let info = aligned.alignment.as_ref().expect("alignment info present");
+        assert!(info.applied, "info={:?}", info);
+        assert_eq!(info.method, "landmarks_ransac");
+        assert!((info.scale - 1000.0).abs() < 0.01, "scale={}", info.scale);
+        assert!((info.rotation_deg - 90.0).abs() < 0.1, "rot={}", info.rotation_deg);
+        assert!(info.rms_error < 1e-2, "rms={}", info.rms_error);
+        assert_eq!(aligned.added, 0, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
+        assert_eq!(aligned.removed, 0, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
+        assert_eq!(aligned.modified, 2, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
+        assert_eq!(aligned.unchanged, aligned.total_a - 2);
     }
 }

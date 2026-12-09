@@ -1490,13 +1490,13 @@ pub fn parse_acgi_proxy_stream(
 /// When `pts.len() <= effective_chunk`, invokes `f(pts, closed)` directly once.
 /// When split and `closed == true`, invokes `f(&[pts[last], pts[0]], false)` at the end
 /// so the closing segment is never dropped.
-pub fn for_each_polyline_chunk<F>(
-    pts: &[(f64, f64)],
+pub fn for_each_polyline_chunk<T: Copy, F>(
+    pts: &[T],
     closed: bool,
     chunk_size: usize,
     mut f: F,
 ) where
-    F: FnMut(&[(f64, f64)], bool),
+    F: FnMut(&[T], bool),
 {
     if pts.len() < 2 {
         return;

@@ -1051,6 +1051,7 @@ def try_rust_diff(
     tol: float | None = None,
     out_pdf: str | Path | None = None,
     out_jpg: str | Path | None = None,
+    auto_align: bool = False,
     engine: str = "auto",
 ) -> dict[str, Any] | None:
     """Run pure-Rust 3-tier revision diff (`diff_files`) and map into Python diff schema."""
@@ -1075,6 +1076,7 @@ def try_rust_diff(
                 eff_tol,
                 str(pdf_p) if pdf_p is not None else None,
                 str(jpg_p) if jpg_p is not None else None,
+                bool(auto_align),
             )
             data = json.loads(raw)
         except (FileNotFoundError, ValueError):
@@ -1154,9 +1156,39 @@ def try_rust_diff(
             "revclouds_truncated": bool(data.get("revclouds_truncated", False)),
             "total_changes": int(data.get("total_changes", len(changes))),
         }
+        if data.get("alignment") is not None:
+            res_diff["alignment"] = data["alignment"]
         if probe_unsafe or data.get("needs_oda_fallback"):
             res_diff["needs_oda_fallback"] = True
         return res_diff
+
+
+def try_rust_match_symbol(
+    src_p: Path,
+    sample_bbox: tuple[float, float, float, float],
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+    min_score: float = 0.85,
+    allow_scale: bool = False,
+    allow_mirror: bool = False,
+    layers: list[str] | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Run pure-Rust geometric template matcher (`match_symbol_json`)."""
+    fn = _require_rust_fn("match_symbol_json")
+    raw = fn(
+        str(src_p),
+        (float(sample_bbox[0]), float(sample_bbox[1]), float(sample_bbox[2]), float(sample_bbox[3])),
+        layout,
+        bool(auto_rotate),
+        float(min_score),
+        bool(allow_scale),
+        bool(allow_mirror),
+        list(layers) if layers else None,
+        int(limit),
+    )
+    return json.loads(raw)
 
 
 def _require_rust_fn(fn_name: str, alt_name: str | None = None) -> Any:
@@ -1304,3 +1336,46 @@ def try_rust_annotate(
     opt = _optional_kwargs(fn, layout=layout, auto_rotate=bool(auto_rotate))
     raw = fn(str(src_p), str(out_p), notes_json, bool(include_audit), layer, **opt)
     return json.loads(raw)
+
+
+def try_rust_axes(src_p: Path, *, layout: str = "auto", auto_rotate: bool = True) -> dict[str, Any]:
+    """[AEC Domain] Extract structural axis grid (1..N, A..Z)."""
+    fn = _require_rust_fn("axes_json")
+    return json.loads(fn(str(src_p), layout, bool(auto_rotate)))
+
+
+def try_rust_cross_check(src_p: Path, *, layout: str = "auto", auto_rotate: bool = True) -> dict[str, Any]:
+    """[AEC Domain] Reconcile Door/Window/Equipment schedules against plan occurrences."""
+    fn = _require_rust_fn("cross_check_json")
+    return json.loads(fn(str(src_p), layout, bool(auto_rotate)))
+
+
+def try_rust_overlay_check(
+    files: list[Path],
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+    base_layers: list[str] | None = None,
+    other_layers: list[str] | None = None,
+    clash_tol: float = 0.0,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """[AEC Domain] Align 2..N discipline drawings via shared axis grid and detect clashes."""
+    fn = _require_rust_fn("overlay_check_json")
+    return json.loads(
+        fn(
+            [str(p) for p in files],
+            layout,
+            bool(auto_rotate),
+            list(base_layers) if base_layers else None,
+            list(other_layers) if other_layers else None,
+            float(clash_tol),
+            int(limit),
+        )
+    )
+
+
+def try_rust_pmi(src_p: Path, *, layout: str = "auto", auto_rotate: bool = True) -> dict[str, Any]:
+    """[MCAD Domain] Extract GD&T frames, ISO 286 fits, threads, chamfers & roughness."""
+    fn = _require_rust_fn("pmi_json")
+    return json.loads(fn(str(src_p), layout, bool(auto_rotate)))

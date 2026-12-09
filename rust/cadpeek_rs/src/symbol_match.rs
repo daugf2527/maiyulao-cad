@@ -1,0 +1,1019 @@
+//! Rotation-, mirror-, and scale-invariant geometric template matching ("以例找同")
+//! over the unified `RichSceneIR` primitive stream.
+//!
+//! Solves exploded-block BOM takeoff: when CAD drawings have been `EXPLODE`d into loose
+//! lines/arcs/circles (valves, parking stalls, sprinklers, luminaires, sockets, trees),
+//! pass a single example `--like-bbox xmin,ymin,xmax,ymax` and locate every matching instance
+//! across the entire drawing with exact center, bbox, rotation, scale, mirror flag, and score.
+
+use crate::render::load_cached_doc;
+use crate::rich_ir::{
+    build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
+};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{RTree, AABB};
+use serde::Serialize;
+use std::collections::HashSet;
+use std::f64::consts::TAU;
+use std::path::Path;
+
+const MAX_TEMPLATE_SEGMENTS: usize = 512;
+const MAX_TEMPLATE_CIRCLES: usize = 128;
+const MAX_TEMPLATE_SAMPLES: usize = 180;
+const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
+const MAX_RETURNED_MATCHES: usize = 2_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolTemplateStats {
+    pub sample_bbox: [f64; 4],
+    pub width: f64,
+    pub height: f64,
+    pub segment_count: usize,
+    pub circle_count: usize,
+    pub sample_points: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolMatchItem {
+    pub index: usize,
+    pub center: [f64; 2],
+    pub bbox: [f64; 4],
+    pub rotation_deg: f64,
+    pub scale: f64,
+    pub mirrored: bool,
+    pub score: f64,
+    pub forward_recall: f64,
+    pub local_precision: f64,
+    pub is_sample: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolMatchOutcome {
+    pub ok: bool,
+    pub layout: String,
+    pub template: SymbolTemplateStats,
+    pub min_score: f64,
+    pub allow_scale: bool,
+    pub allow_mirror: bool,
+    pub total_matches: usize,
+    pub returned: usize,
+    pub truncated: bool,
+    pub matches: Vec<SymbolMatchItem>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Seg2 {
+    a: [f64; 2],
+    b: [f64; 2],
+    len: f64,
+    mid: [f64; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Circ2 {
+    c: [f64; 2],
+    r: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sim2D {
+    scale: f64,
+    cos_t: f64,
+    sin_t: f64,
+    mirror_y: bool,
+    tx: f64,
+    ty: f64,
+    rot_rad: f64,
+}
+
+impl Sim2D {
+    #[inline]
+    fn apply(&self, p: [f64; 2]) -> [f64; 2] {
+        let y = if self.mirror_y { -p[1] } else { p[1] };
+        let rx = self.scale * (self.cos_t * p[0] - self.sin_t * y);
+        let ry = self.scale * (self.sin_t * p[0] + self.cos_t * y);
+        [rx + self.tx, ry + self.ty]
+    }
+
+    /// Solve exact 2D similarity mapping segment `(p0 -> p1)` onto `(q0 -> q1)`.
+    fn from_segment_pair(
+        p0: [f64; 2],
+        p1: [f64; 2],
+        q0: [f64; 2],
+        q1: [f64; 2],
+        mirror_y: bool,
+    ) -> Option<Self> {
+        let p0m = [p0[0], if mirror_y { -p0[1] } else { p0[1] }];
+        let p1m = [p1[0], if mirror_y { -p1[1] } else { p1[1] }];
+        let vx = p1m[0] - p0m[0];
+        let vy = p1m[1] - p0m[1];
+        let wx = q1[0] - q0[0];
+        let wy = q1[1] - q0[1];
+        let lv = vx.hypot(vy);
+        let lw = wx.hypot(wy);
+        if lv < 1e-9 || lw < 1e-9 {
+            return None;
+        }
+        let scale = lw / lv;
+        let rot_rad = wy.atan2(wx) - vy.atan2(vx);
+        let cos_t = rot_rad.cos();
+        let sin_t = rot_rad.sin();
+        let tx = q0[0] - scale * (cos_t * p0m[0] - sin_t * p0m[1]);
+        let ty = q0[1] - scale * (sin_t * p0m[0] + cos_t * p0m[1]);
+        Some(Self {
+            scale,
+            cos_t,
+            sin_t,
+            mirror_y,
+            tx,
+            ty,
+            rot_rad,
+        })
+    }
+}
+
+#[inline]
+fn point_to_segment_dist_sq(p: [f64; 2], s: &Seg2) -> f64 {
+    let dx = s.b[0] - s.a[0];
+    let dy = s.b[1] - s.a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-18 {
+        let ex = p[0] - s.a[0];
+        let ey = p[1] - s.a[1];
+        return ex * ex + ey * ey;
+    }
+    let t = (((p[0] - s.a[0]) * dx + (p[1] - s.a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = s.a[0] + t * dx;
+    let proj_y = s.a[1] + t * dy;
+    let ex = p[0] - proj_x;
+    let ey = p[1] - proj_y;
+    ex * ex + ey * ey
+}
+
+#[inline]
+fn point_to_circle_dist(p: [f64; 2], c: &Circ2) -> f64 {
+    ((p[0] - c.c[0]).hypot(p[1] - c.c[1]) - c.r).abs()
+}
+
+fn push_seg(out: &mut Vec<Seg2>, a: [f64; 2], b: [f64; 2]) {
+    if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
+        return;
+    }
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    if len > 1e-6 {
+        out.push(Seg2 {
+            a,
+            b,
+            len,
+            mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+        });
+    }
+}
+
+fn extract_scene_geometry(
+    ir: &RichSceneIR,
+    layer_filter: Option<&HashSet<String>>,
+) -> (Vec<Seg2>, Vec<Circ2>) {
+    let mut segs = Vec::with_capacity(ir.primitives.len().min(32_768) * 2);
+    let mut circs = Vec::new();
+    for prim in &ir.primitives {
+        if let Some(lf) = layer_filter {
+            let lname = ir
+                .styles
+                .get(prim.style_id())
+                .map(|s| s.layer_name.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !lf.contains(&lname) {
+                continue;
+            }
+        }
+        match prim {
+            RichPrimitive::StrokePolyline { pts, closed, .. } => {
+                for w in pts.windows(2) {
+                    push_seg(&mut segs, w[0], w[1]);
+                }
+                if *closed && pts.len() >= 3 {
+                    if let (Some(&last), Some(&first)) = (pts.last(), pts.first()) {
+                        push_seg(&mut segs, last, first);
+                    }
+                }
+            }
+            RichPrimitive::StrokeSegments {
+                segments,
+                hatch_clip_loops,
+                ..
+            } => {
+                // Skip dense hatch pattern interiors; keep structural wireframes
+                if hatch_clip_loops.is_none() {
+                    for &(a, b) in segments {
+                        push_seg(&mut segs, a, b);
+                    }
+                }
+            }
+            RichPrimitive::Circle { center, radius, .. } => {
+                let r = radius.abs();
+                if r.is_finite() && r > 1e-6 && center[0].is_finite() && center[1].is_finite() {
+                    circs.push(Circ2 { c: *center, r });
+                }
+            }
+            RichPrimitive::FilledContours { contours, .. } => {
+                for ring in contours {
+                    if ring.len() >= 3 && ring.len() <= 64 {
+                        for w in ring.windows(2) {
+                            push_seg(&mut segs, w[0], w[1]);
+                        }
+                        if let (Some(&last), Some(&first)) = (ring.last(), ring.first()) {
+                            push_seg(&mut segs, last, first);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (segs, circs)
+}
+
+fn seg_inside_bbox(s: &Seg2, b: [f64; 4], pad: f64) -> bool {
+    let x0 = b[0] - pad;
+    let y0 = b[1] - pad;
+    let x1 = b[2] + pad;
+    let y1 = b[3] + pad;
+    s.a[0] >= x0
+        && s.a[0] <= x1
+        && s.a[1] >= y0
+        && s.a[1] <= y1
+        && s.b[0] >= x0
+        && s.b[0] <= x1
+        && s.b[1] >= y0
+        && s.b[1] <= y1
+}
+
+fn circ_inside_bbox(c: &Circ2, b: [f64; 4], pad: f64) -> bool {
+    c.c[0] - c.r >= b[0] - pad
+        && c.c[0] + c.r <= b[2] + pad
+        && c.c[1] - c.r >= b[1] - pad
+        && c.c[1] + c.r <= b[3] + pad
+}
+
+fn sample_geometry_points(segs: &[Seg2], circs: &[Circ2], max_pts: usize) -> Vec<[f64; 2]> {
+    let total_len: f64 = segs.iter().map(|s| s.len).sum::<f64>()
+        + circs.iter().map(|c| TAU * c.r).sum::<f64>();
+    if total_len <= 1e-9 {
+        return Vec::new();
+    }
+    let step = (total_len / (max_pts as f64)).max(1e-6);
+    let mut pts = Vec::with_capacity(max_pts + 32);
+    for s in segs {
+        let n = ((s.len / step).ceil() as usize).clamp(2, 24);
+        for i in 0..=n {
+            let t = (i as f64) / (n as f64);
+            pts.push([s.a[0] + (s.b[0] - s.a[0]) * t, s.a[1] + (s.b[1] - s.a[1]) * t]);
+        }
+    }
+    for c in circs {
+        let n = ((TAU * c.r / step).ceil() as usize).clamp(12, 32);
+        for i in 0..n {
+            let a = TAU * (i as f64) / (n as f64);
+            pts.push([c.c[0] + c.r * a.cos(), c.c[1] + c.r * a.sin()]);
+        }
+    }
+    if pts.len() > max_pts {
+        let stride = (pts.len() as f64) / (max_pts as f64);
+        let mut thinned = Vec::with_capacity(max_pts);
+        for i in 0..max_pts {
+            let idx = ((i as f64) * stride).floor() as usize;
+            if let Some(&p) = pts.get(idx) {
+                thinned.push(p);
+            }
+        }
+        return thinned;
+    }
+    pts
+}
+
+fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
+    let (mut x0, mut y0, mut x1, mut y1) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for s in segs {
+        x0 = x0.min(s.a[0]).min(s.b[0]);
+        y0 = y0.min(s.a[1]).min(s.b[1]);
+        x1 = x1.max(s.a[0]).max(s.b[0]);
+        y1 = y1.max(s.a[1]).max(s.b[1]);
+    }
+    for c in circs {
+        x0 = x0.min(c.c[0] - c.r);
+        y0 = y0.min(c.c[1] - c.r);
+        x1 = x1.max(c.c[0] + c.r);
+        y1 = y1.max(c.c[1] + c.r);
+    }
+    if x0 <= x1 && y0 <= y1 {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
+}
+
+fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = a[2].min(b[2]);
+    let iy1 = a[3].min(b[3]);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return 0.0;
+    }
+    let inter = (ix1 - ix0) * (iy1 - iy0);
+    let area_a = ((a[2] - a[0]) * (a[3] - a[1])).max(1e-9);
+    let area_b = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-9);
+    inter / (area_a + area_b - inter).max(1e-9)
+}
+
+fn normalize_deg(rad: f64) -> f64 {
+    let mut deg = rad.to_degrees() % 360.0;
+    if deg < 0.0 {
+        deg += 360.0;
+    }
+    if (deg - 360.0).abs() < 1e-4 || deg.abs() < 1e-4 {
+        0.0
+    } else {
+        (deg * 100.0).round() / 100.0
+    }
+}
+
+/// Core geometric template matcher operating on an already-normalized [`RichSceneIR`].
+pub fn match_symbol_in_ir(
+    ir: &RichSceneIR,
+    sample_bbox: [f64; 4],
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: &[String],
+    limit: usize,
+) -> Result<SymbolMatchOutcome, String> {
+    if !sample_bbox.iter().all(|v| v.is_finite()) {
+        return Err("InvalidBBox: sample_bbox must contain finite coordinates".to_string());
+    }
+    let sb = [
+        sample_bbox[0].min(sample_bbox[2]),
+        sample_bbox[1].min(sample_bbox[3]),
+        sample_bbox[0].max(sample_bbox[2]),
+        sample_bbox[1].max(sample_bbox[3]),
+    ];
+    let sb_w = sb[2] - sb[0];
+    let sb_h = sb[3] - sb[1];
+    if sb_w < 1e-6 && sb_h < 1e-6 {
+        return Err("InvalidBBox: sample_bbox has zero area".to_string());
+    }
+    let min_score = min_score.clamp(0.3, 0.999);
+    let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
+        None
+    } else {
+        Some(layers.iter().map(|s| s.to_ascii_lowercase()).collect())
+    };
+
+    let (all_segs, all_circs) = extract_scene_geometry(ir, layer_filter.as_ref());
+    let pad = sb_w.max(sb_h) * 0.02;
+
+    let mut tpl_segs: Vec<Seg2> = all_segs
+        .iter()
+        .copied()
+        .filter(|s| seg_inside_bbox(s, sb, pad))
+        .collect();
+    let mut tpl_circs: Vec<Circ2> = all_circs
+        .iter()
+        .copied()
+        .filter(|c| circ_inside_bbox(c, sb, pad))
+        .collect();
+
+    if tpl_segs.is_empty() && tpl_circs.is_empty() {
+        return Err(format!(
+            "EmptyTemplate: no vector segments or circles found inside sample_bbox {:?}",
+            sb
+        ));
+    }
+
+    // Keep longest segments / largest circles if template is overly dense
+    tpl_segs.sort_by(|a, b| b.len.total_cmp(&a.len));
+    tpl_segs.truncate(MAX_TEMPLATE_SEGMENTS);
+    tpl_circs.sort_by(|a, b| b.r.total_cmp(&a.r));
+    tpl_circs.truncate(MAX_TEMPLATE_CIRCLES);
+
+    let tpl_tight = compute_geom_bbox(&tpl_segs, &tpl_circs).unwrap_or(sb);
+    let tpl_w = (tpl_tight[2] - tpl_tight[0]).max(1e-6);
+    let tpl_h = (tpl_tight[3] - tpl_tight[1]).max(1e-6);
+    let tpl_diag = tpl_w.hypot(tpl_h).max(1e-6);
+    let tpl_center = [
+        0.5 * (tpl_tight[0] + tpl_tight[2]),
+        0.5 * (tpl_tight[1] + tpl_tight[3]),
+    ];
+
+    // Shift template geometry to local centroid frame for numerical precision
+    let local_segs: Vec<Seg2> = tpl_segs
+        .iter()
+        .map(|s| Seg2 {
+            a: [s.a[0] - tpl_center[0], s.a[1] - tpl_center[1]],
+            b: [s.b[0] - tpl_center[0], s.b[1] - tpl_center[1]],
+            len: s.len,
+            mid: [s.mid[0] - tpl_center[0], s.mid[1] - tpl_center[1]],
+        })
+        .collect();
+    let local_circs: Vec<Circ2> = tpl_circs
+        .iter()
+        .map(|c| Circ2 {
+            c: [c.c[0] - tpl_center[0], c.c[1] - tpl_center[1]],
+            r: c.r,
+        })
+        .collect();
+    let local_samples = sample_geometry_points(&local_segs, &local_circs, MAX_TEMPLATE_SAMPLES);
+    if local_samples.is_empty() {
+        return Err("EmptyTemplate: failed to sample template geometry".to_string());
+    }
+
+    // Build spatial R*-Trees over drawing segments & circles
+    let seg_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::bulk_load(
+        all_segs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                GeomWithData::new(
+                    Rectangle::from_corners(
+                        [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                        [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                    ),
+                    i,
+                )
+            })
+            .collect(),
+    );
+    let circ_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::bulk_load(
+        all_circs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                GeomWithData::new(
+                    Rectangle::from_corners([c.c[0] - c.r, c.c[1] - c.r], [c.c[0] + c.r, c.c[1] + c.r]),
+                    i,
+                )
+            })
+            .collect(),
+    );
+
+    // Pick 3 spread landmark points on the local template for fast hypothesis pre-filtering
+    let mut landmarks: Vec<[f64; 2]> = Vec::with_capacity(4);
+    for &idx in &[0usize, local_samples.len() / 3, (local_samples.len() * 2) / 3] {
+        if let Some(&p) = local_samples.get(idx) {
+            landmarks.push(p);
+        }
+    }
+
+    let (scale_min, scale_max) = if allow_scale {
+        (0.25_f64, 4.0_f64)
+    } else {
+        (0.94_f64, 1.06_f64)
+    };
+    let mirror_modes: &[bool] = if allow_mirror {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    // Propose candidate similarity transforms using highest-discriminability anchor primitive
+    let mut hypotheses: Vec<Sim2D> = Vec::new();
+    let mut seen_grid: HashSet<(i64, i64, i16, i16, bool)> = HashSet::new();
+    let mut push_hyp = |sim: Sim2D| {
+        if hypotheses.len() >= MAX_CANDIDATE_HYPOTHESES {
+            return;
+        }
+        if !sim.scale.is_finite() || sim.scale < scale_min || sim.scale > scale_max {
+            return;
+        }
+        let cell = (tpl_diag * sim.scale * 0.15).max(1e-3);
+        let c_w = sim.apply([0.0, 0.0]);
+        let key = (
+            (c_w[0] / cell).round() as i64,
+            (c_w[1] / cell).round() as i64,
+            (normalize_deg(sim.rot_rad) / 5.0).round() as i16,
+            (sim.scale * 20.0).round() as i16,
+            sim.mirror_y,
+        );
+        if seen_grid.insert(key) {
+            hypotheses.push(sim);
+        }
+    };
+
+    // Always seed the exact identity hypothesis at the original sample center
+    push_hyp(Sim2D {
+        scale: 1.0,
+        cos_t: 1.0,
+        sin_t: 0.0,
+        mirror_y: false,
+        tx: tpl_center[0],
+        ty: tpl_center[1],
+        rot_rad: 0.0,
+    });
+
+    if let Some(&anchor_c) = local_circs.first() {
+        // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
+        let anchor_seg_opt = local_segs.first().copied();
+        for dc in &all_circs {
+            let s = dc.r / anchor_c.r;
+            if s < scale_min || s > scale_max {
+                continue;
+            }
+            if let Some(aseg) = anchor_seg_opt {
+                // Find nearby drawing segments around this circle to lock rotation
+                let search_r = tpl_diag * s * 1.15;
+                let env = AABB::from_corners(
+                    [dc.c[0] - search_r, dc.c[1] - search_r],
+                    [dc.c[0] + search_r, dc.c[1] + search_r],
+                );
+                let expected_len = aseg.len * s;
+                for node in seg_tree.locate_in_envelope_intersecting(env) {
+                    let ds = all_segs[node.data];
+                    if (ds.len - expected_len).abs() > expected_len * 0.12 {
+                        continue;
+                    }
+                    for &mir in mirror_modes {
+                        if let Some(sim) = Sim2D::from_segment_pair(aseg.a, aseg.b, ds.a, ds.b, mir)
+                        {
+                            let mapped_c = sim.apply(anchor_c.c);
+                            if (mapped_c[0] - dc.c[0]).hypot(mapped_c[1] - dc.c[1])
+                                <= tpl_diag * sim.scale * 0.12
+                            {
+                                push_hyp(sim);
+                            }
+                        }
+                        if let Some(sim) = Sim2D::from_segment_pair(aseg.a, aseg.b, ds.b, ds.a, mir)
+                        {
+                            let mapped_c = sim.apply(anchor_c.c);
+                            if (mapped_c[0] - dc.c[0]).hypot(mapped_c[1] - dc.c[1])
+                                <= tpl_diag * sim.scale * 0.12
+                            {
+                                push_hyp(sim);
+                            }
+                        }
+                    }
+                }
+            } else if local_circs.len() >= 2 {
+                // Multi-circle template without segments: pair circle 0 and circle 1
+                let c1 = local_circs[1];
+                let d01 = (c1.c[0] - anchor_c.c[0]).hypot(c1.c[1] - anchor_c.c[1]);
+                if d01 > 1e-4 {
+                    let search_r = d01 * s * 1.25;
+                    let env = AABB::from_corners(
+                        [dc.c[0] - search_r, dc.c[1] - search_r],
+                        [dc.c[0] + search_r, dc.c[1] + search_r],
+                    );
+                    for node in circ_tree.locate_in_envelope_intersecting(env) {
+                        let dc1 = all_circs[node.data];
+                        if (dc1.r - c1.r * s).abs() > c1.r * s * 0.12 {
+                            continue;
+                        }
+                        for &mir in mirror_modes {
+                            if let Some(sim) =
+                                Sim2D::from_segment_pair(anchor_c.c, c1.c, dc.c, dc1.c, mir)
+                            {
+                                push_hyp(sim);
+                            }
+                        }
+                    }
+                } else {
+                    // Concentric circles: rotation-invariant
+                    push_hyp(Sim2D {
+                        scale: s,
+                        cos_t: 1.0,
+                        sin_t: 0.0,
+                        mirror_y: false,
+                        tx: dc.c[0] - s * anchor_c.c[0],
+                        ty: dc.c[1] - s * anchor_c.c[1],
+                        rot_rad: 0.0,
+                    });
+                }
+            } else {
+                // Single circle template: rotation-invariant
+                push_hyp(Sim2D {
+                    scale: s,
+                    cos_t: 1.0,
+                    sin_t: 0.0,
+                    mirror_y: false,
+                    tx: dc.c[0] - s * anchor_c.c[0],
+                    ty: dc.c[1] - s * anchor_c.c[1],
+                    rot_rad: 0.0,
+                });
+            }
+        }
+    } else if let Some(&anchor_s) = local_segs.first() {
+        // Segment-anchored proposal (longest feature segment)
+        for ds in &all_segs {
+            let s = ds.len / anchor_s.len;
+            if s < scale_min || s > scale_max {
+                continue;
+            }
+            for &mir in mirror_modes {
+                for &(qa, qb) in &[(ds.a, ds.b), (ds.b, ds.a)] {
+                    let Some(sim) = Sim2D::from_segment_pair(anchor_s.a, anchor_s.b, qa, qb, mir)
+                    else {
+                        continue;
+                    };
+                    // Fast landmark pre-filter via R*-Tree before accepting hypothesis
+                    let tol = (tpl_diag * sim.scale * 0.08).max(1e-3);
+                    let mut hit_all = true;
+                    for &lm in &landmarks {
+                        let wp = sim.apply(lm);
+                        let env =
+                            AABB::from_corners([wp[0] - tol, wp[1] - tol], [wp[0] + tol, wp[1] + tol]);
+                        let tol_sq = tol * tol;
+                        let hit = seg_tree
+                            .locate_in_envelope_intersecting(env)
+                            .any(|n| point_to_segment_dist_sq(wp, &all_segs[n.data]) <= tol_sq);
+                        if !hit {
+                            hit_all = false;
+                            break;
+                        }
+                    }
+                    if hit_all {
+                        push_hyp(sim);
+                    }
+                }
+            }
+        }
+    }
+
+    // Score every hypothesis via symmetric nearest-neighbor verification
+    let mut raw_matches: Vec<SymbolMatchItem> = Vec::new();
+    for sim in hypotheses {
+        let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
+        let tol_sq = tol * tol;
+
+        // Compute transformed tight bounding box
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        let mut mapped_samples = Vec::with_capacity(local_samples.len());
+        for &p in &local_samples {
+            let wp = sim.apply(p);
+            bx0 = bx0.min(wp[0]);
+            by0 = by0.min(wp[1]);
+            bx1 = bx1.max(wp[0]);
+            by1 = by1.max(wp[1]);
+            mapped_samples.push(wp);
+        }
+        if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite()) {
+            continue;
+        }
+        let query_env =
+            AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
+        let local_seg_idxs: Vec<usize> = seg_tree
+            .locate_in_envelope_intersecting(query_env)
+            .map(|n| n.data)
+            .collect();
+        let local_circ_idxs: Vec<usize> = circ_tree
+            .locate_in_envelope_intersecting(query_env)
+            .map(|n| n.data)
+            .collect();
+        if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
+            continue;
+        }
+
+        // 1. Forward recall: template -> drawing
+        let mut hit_fwd = 0usize;
+        for &wp in &mapped_samples {
+            let hit_s = local_seg_idxs
+                .iter()
+                .any(|&i| point_to_segment_dist_sq(wp, &all_segs[i]) <= tol_sq);
+            let hit_c = !hit_s
+                && local_circ_idxs
+                    .iter()
+                    .any(|&i| point_to_circle_dist(wp, &all_circs[i]) <= tol);
+            if hit_s || hit_c {
+                hit_fwd += 1;
+            }
+        }
+        let forward_recall = (hit_fwd as f64) / (mapped_samples.len() as f64);
+        if forward_recall < min_score * 0.85 {
+            continue;
+        }
+
+        // 2. Local precision: drawing geometry inside tight bbox -> transformed template
+        let mapped_segs: Vec<Seg2> = local_segs
+            .iter()
+            .map(|s| {
+                let a = sim.apply(s.a);
+                let b = sim.apply(s.b);
+                Seg2 {
+                    a,
+                    b,
+                    len: s.len * sim.scale,
+                    mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                }
+            })
+            .collect();
+        let mapped_circs: Vec<Circ2> = local_circs
+            .iter()
+            .map(|c| Circ2 {
+                c: sim.apply(c.c),
+                r: c.r * sim.scale,
+            })
+            .collect();
+
+        let tight_d_segs: Vec<Seg2> = local_seg_idxs
+            .iter()
+            .map(|&i| all_segs[i])
+            .filter(|s| {
+                // Only penalize segments whose midpoint lies inside the symbol box AND length isn't a long host pipe/wall
+                s.mid[0] >= bx0 - tol
+                    && s.mid[0] <= bx1 + tol
+                    && s.mid[1] >= by0 - tol
+                    && s.mid[1] <= by1 + tol
+                    && s.len <= tpl_diag * sim.scale * 1.45
+            })
+            .collect();
+        let tight_d_circs: Vec<Circ2> = local_circ_idxs
+            .iter()
+            .map(|&i| all_circs[i])
+            .filter(|c| {
+                c.c[0] >= bx0 - tol
+                    && c.c[0] <= bx1 + tol
+                    && c.c[1] >= by0 - tol
+                    && c.c[1] <= by1 + tol
+                    && c.r <= tpl_diag * sim.scale * 0.8
+            })
+            .collect();
+
+        let d_samples = sample_geometry_points(&tight_d_segs, &tight_d_circs, 120);
+        let local_precision = if d_samples.is_empty() {
+            1.0
+        } else {
+            let mut hit_rev = 0usize;
+            for &dp in &d_samples {
+                let hs = mapped_segs
+                    .iter()
+                    .any(|ms| point_to_segment_dist_sq(dp, ms) <= tol_sq);
+                let hc = !hs
+                    && mapped_circs
+                        .iter()
+                        .any(|mc| point_to_circle_dist(dp, mc) <= tol);
+                if hs || hc {
+                    hit_rev += 1;
+                }
+            }
+            (hit_rev as f64) / (d_samples.len() as f64)
+        };
+
+        let score = 0.70 * forward_recall + 0.30 * local_precision;
+        if score < min_score {
+            continue;
+        }
+
+        let center = sim.apply([0.0, 0.0]);
+        let is_sample = (center[0] - tpl_center[0]).hypot(center[1] - tpl_center[1])
+            <= tpl_diag * 0.25
+            && (sim.scale - 1.0).abs() <= 0.08;
+        let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        raw_matches.push(SymbolMatchItem {
+            index: 0,
+            center: [r3(center[0]), r3(center[1])],
+            bbox: [r3(bx0), r3(by0), r3(bx1), r3(by1)],
+            rotation_deg: normalize_deg(sim.rot_rad),
+            scale: r3(sim.scale),
+            mirrored: sim.mirror_y,
+            score: (score * 10_000.0).round() / 10_000.0,
+            forward_recall: (forward_recall * 10_000.0).round() / 10_000.0,
+            local_precision: (local_precision * 10_000.0).round() / 10_000.0,
+            is_sample,
+        });
+    }
+
+    // Sort highest score first (tie-break: non-mirrored & closest to 0° rotation)
+    raw_matches.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.mirrored.cmp(&b.mirrored))
+            .then_with(|| a.rotation_deg.total_cmp(&b.rotation_deg))
+    });
+
+    // Non-Maximum Suppression (NMS)
+    let mut kept: Vec<SymbolMatchItem> = Vec::new();
+    for m in raw_matches {
+        let diag_m = (m.bbox[2] - m.bbox[0]).hypot(m.bbox[3] - m.bbox[1]).max(1e-6);
+        let suppressed = kept.iter().any(|k| {
+            let d = (m.center[0] - k.center[0]).hypot(m.center[1] - k.center[1]);
+            d < diag_m * 0.45 || bbox_iou(m.bbox, k.bbox) > 0.35
+        });
+        if !suppressed {
+            kept.push(m);
+        }
+    }
+
+    // Deterministic reading order (top-to-bottom, left-to-right) after NMS
+    kept.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.center[0].total_cmp(&b.center[0]))
+            .then_with(|| a.center[1].total_cmp(&b.center[1]))
+    });
+
+    let total_matches = kept.len();
+    let eff_limit = if limit == 0 {
+        MAX_RETURNED_MATCHES
+    } else {
+        limit.min(MAX_RETURNED_MATCHES)
+    };
+    let truncated = total_matches > eff_limit;
+    kept.truncate(eff_limit);
+    for (idx, item) in kept.iter_mut().enumerate() {
+        item.index = idx + 1;
+    }
+
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    Ok(SymbolMatchOutcome {
+        ok: true,
+        layout: ir.active_layout.clone(),
+        template: SymbolTemplateStats {
+            sample_bbox: [r3(sb[0]), r3(sb[1]), r3(sb[2]), r3(sb[3])],
+            width: r3(tpl_w),
+            height: r3(tpl_h),
+            segment_count: tpl_segs.len(),
+            circle_count: tpl_circs.len(),
+            sample_points: local_samples.len(),
+        },
+        min_score,
+        allow_scale,
+        allow_mirror,
+        total_matches,
+        returned: kept.len(),
+        truncated,
+        matches: kept,
+    })
+}
+
+/// Top-level file entrypoint for geometric template matching (`match-symbol` / `query --like-bbox`).
+#[allow(clippy::too_many_arguments)]
+pub fn match_symbol_file_rs(
+    path_str: &str,
+    sample_bbox: [f64; 4],
+    layout_arg: &str,
+    auto_rotate: bool,
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: &[String],
+    limit: usize,
+) -> Result<SymbolMatchOutcome, String> {
+    let path = Path::new(path_str);
+    let (doc, _probe, _hit) = load_cached_doc(path)?;
+    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
+    let sb = prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let span = (sb.2 - sb.0).abs().max((sb.3 - sb.1).abs()).max(1.0);
+    let opts = RichBuildOptions {
+        px_per_unit: (1600.0 / span).max(1e-4),
+        cull_bbox: None,
+        view_span_world: span * 2.0,
+        allow_subpixel_cull: false,
+        allow_mega_guard: false,
+        text_only: false,
+        expand_complex_linetypes: false,
+        generate_hatch_patterns: false,
+        decode_rasters: false,
+        shx_dir: None,
+    };
+    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    match_symbol_in_ir(
+        &ir,
+        sample_bbox,
+        min_score,
+        allow_scale,
+        allow_mirror,
+        layers,
+        limit,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Circle, Line};
+    use acadrust::{CadDocument, EntityType, Vector3};
+
+    /// Helper: draw a bow-tie valve symbol (two triangles meeting at origin + circle)
+    /// rotated by `deg`, scaled by `scale`, mirrored across X if `mir`, translated to `(ox, oy)`.
+    fn add_exploded_valve(
+        doc: &mut CadDocument,
+        ox: f64,
+        oy: f64,
+        deg: f64,
+        scale: f64,
+        mir: bool,
+    ) {
+        let rad = deg.to_radians();
+        let (cr, sr) = (rad.cos(), rad.sin());
+        let xform = |x: f64, y: f64| -> Vector3 {
+            let yy = if mir { -y } else { y };
+            let rx = scale * (cr * x - sr * yy);
+            let ry = scale * (sr * x + cr * yy);
+            Vector3::new(ox + rx, oy + ry, 0.0)
+        };
+        // Asymmetric valve-with-side-actuator silhouette so rotation & mirror are clearly distinct
+        let edges = [
+            ((-10.0, -6.0), (-10.0, 6.0)),
+            ((-10.0, 6.0), (10.0, -6.0)),
+            ((10.0, -6.0), (10.0, 6.0)),
+            ((10.0, 6.0), (-10.0, -6.0)),
+            ((0.0, 0.0), (0.0, 12.0)),
+            ((0.0, 12.0), (12.0, 12.0)),
+            ((12.0, 12.0), (12.0, 4.0)),
+            ((12.0, 4.0), (4.0, 4.0)),
+        ];
+        for ((x0, y0), (x1, y1)) in edges {
+            let mut l = Line::default();
+            l.start = xform(x0, y0);
+            l.end = xform(x1, y1);
+            doc.add_entity(EntityType::Line(l)).unwrap();
+        }
+        let mut c = Circle::default();
+        c.center = xform(0.0, 0.0);
+        c.radius = 2.5 * scale;
+        doc.add_entity(EntityType::Circle(c)).unwrap();
+    }
+
+    #[test]
+    fn test_match_symbol_finds_rotated_mirrored_scaled_exploded_valves() {
+        let mut doc = CadDocument::new();
+        // 4 exploded valves: 0°, 90°, 180°+scale 1.5x, 45°+mirrored
+        add_exploded_valve(&mut doc, 50.0, 50.0, 0.0, 1.0, false);
+        add_exploded_valve(&mut doc, 200.0, 50.0, 90.0, 1.0, false);
+        add_exploded_valve(&mut doc, 350.0, 80.0, 180.0, 1.5, false);
+        add_exploded_valve(&mut doc, 500.0, 50.0, 45.0, 1.0, true);
+
+        // Add unrelated distractor rectangle & long pipe passing through valve 2
+        let mut pipe = Line::from_coords(120.0, 50.0, 0.0, 280.0, 50.0, 0.0);
+        pipe.common.layer = "0".to_string();
+        doc.add_entity(EntityType::Line(pipe)).unwrap();
+        for ((x0, y0), (x1, y1)) in [
+            ((50.0, 200.0), (150.0, 200.0)),
+            ((150.0, 200.0), (150.0, 260.0)),
+            ((150.0, 260.0), (50.0, 260.0)),
+            ((50.0, 260.0), (50.0, 200.0)),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+        }
+
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+
+        // 1. Rigid match (allow_scale=false, allow_mirror=false) -> finds valve 1 (0°) and valve 2 (90° on pipe)
+        let rigid = match_symbol_in_ir(&ir, [38.0, 42.0, 64.0, 64.0], 0.88, false, false, &[], 0)
+            .unwrap();
+        assert_eq!(rigid.total_matches, 2, "rigid={:?}", rigid.matches);
+
+        // 2. Full invariant match (allow_scale=true, allow_mirror=true) -> finds all 4 valves with score ~1.0, 0 distractors
+        let full =
+            match_symbol_in_ir(&ir, [38.0, 42.0, 64.0, 64.0], 0.88, true, true, &[], 0).unwrap();
+        assert_eq!(full.total_matches, 4, "full={:?}", full.matches);
+        assert!(full.matches.iter().all(|m| m.score >= 0.98), "full={:?}", full.matches);
+        // Valve local bbox center is (+1, +3), so rotated bbox centers are exact:
+        // 90° around (200, 50) -> (197, 51); 180°*1.5 around (350, 80) -> (348.5, 75.5); 45° mirrored around (500, 50) -> (497.17, 51.41)
+        assert!(full.matches.iter().any(|m| (m.center[0] - 197.0).abs() < 1.0 && (m.center[1] - 51.0).abs() < 1.0));
+        assert!(full
+            .matches
+            .iter()
+            .any(|m| (m.center[0] - 348.5).abs() < 1.0 && (m.scale - 1.5).abs() < 0.05));
+        assert!(full
+            .matches
+            .iter()
+            .any(|m| (m.center[0] - 500.0).abs() < 4.0 && m.mirrored));
+    }
+
+    #[test]
+    fn test_match_symbol_segment_only_parking_stalls() {
+        let mut doc = CadDocument::new();
+        // 3 U-shaped parking stalls (no circles!) at 0°, 90°, 270°
+        let add_stall = |d: &mut CadDocument, ox: f64, oy: f64, deg: f64| {
+            let rad = deg.to_radians();
+            let (cr, sr) = (rad.cos(), rad.sin());
+            let pt = |x: f64, y: f64| Vector3::new(ox + cr * x - sr * y, oy + sr * x + cr * y, 0.0);
+            for ((x0, y0), (x1, y1)) in [
+                ((-12.0, 0.0), (-12.0, 25.0)),
+                ((-12.0, 25.0), (12.0, 25.0)),
+                ((12.0, 25.0), (12.0, 0.0)),
+                ((-6.0, 12.0), (6.0, 12.0)), // inner bar
+            ] {
+                let mut l = Line::default();
+                l.start = pt(x0, y0);
+                l.end = pt(x1, y1);
+                d.add_entity(EntityType::Line(l)).unwrap();
+            }
+        };
+        add_stall(&mut doc, 50.0, 50.0, 0.0);
+        add_stall(&mut doc, 150.0, 50.0, 90.0);
+        add_stall(&mut doc, 250.0, 80.0, 270.0);
+
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let res = match_symbol_in_ir(&ir, [36.0, 48.0, 64.0, 77.0], 0.88, false, false, &[], 0)
+            .unwrap();
+        assert_eq!(res.total_matches, 3, "stalls={:?}", res.matches);
+    }
+}

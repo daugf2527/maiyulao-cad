@@ -1,45 +1,24 @@
 //! Pure-Rust GeoData extractor, coordinate projection engine, R*-tree spatial indexer,
 //! `rayon` multi-core Slippy/Deep-Zoom tile pyramid generator & Leaflet previewer.
 //!
-//! Zero C/C++ GIS dependencies (no PROJ/GDAL/GEOS):
-//! - Native `AcDbGeoData` extraction via `acadrust::objects::ObjectType::GeoData` + ASCII DXF fallback
-//! - Pure-Rust projections: EPSG:3857 Web Mercator, EPSG:4326/4490 geographic degrees,
-//!   EPSG:4513..4554 CGCS2000 3-degree & 4491..4512 6-degree Gauss-Kruger,
-//!   EPSG:2327..2390 Xian80, EPSG:21413..21483 Beijing54, EPSG:32601..32760 UTM,
-//!   EPSG:27700 British National Grid (OSGB36 + 7-param Helmert), EPSG:3301 Estonia L-EST97 (LCC 2SP)
-//! - `rstar 0.14` R*-Tree spatial index + `rayon` parallel tile rasterization via `tiny-skia` + `fontdue`
-//! - Outputs `{out_dir}/{z}/{x}/{y}.{png|jpg}`, `{out_dir}/tilemap.json`, and `{out_dir}/index.html`
+//! Powered directly by the single lossless `RichSceneIR` frontend (`rich_ir::normalize`) —
+//! zero duplicated CAD entity walkers; tiles automatically inherit `SORTENTSTABLE` draw order,
+//! recursive XREFs, nested XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`,
+//! SHX fonts, and real attached `RasterImage`s.
 
 use crate::ctb::{parse_ctb_file, CtbMap};
-use crate::fidelity_ext::{collect_mesh_wireframe_edges, extract_proxy_fallback};
-use crate::hatch_table::{
-    build_var_width_quads, extract_mtext_inline_aci, fit_table_cell_lines,
-    generate_hatch_pattern_segments, MergedTableLayout,
-};
 use crate::render::{
-    append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
-    effective_text_rot, elems_to_dash_vec, is_renderable_ps_viewport, load_cached_doc,
-    name_fallback_dash_px, transparency_to_alpha_u8, viewport_model_to_paper_mat, Mat2D,
-    PaletteLut, ThemeMode,
+    cached_shx_registry, elems_to_dash_vec, load_cached_doc, name_fallback_dash_px, PaletteLut,
+    ThemeMode,
+};
+use crate::rich_ir::{
+    build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichFillRule, RichPrimitive,
+    RichSceneIR, StyleEntry,
 };
 use crate::shx_font::ShxFontRegistry;
-use crate::{
-    build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
-    compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs, detect_ucs_deg,
-    entity_bbox_rotated_indexed, entity_is_visible, entity_raw_bbox_2d, eval_spline_2d,
-    format_dim_override_text, is_finite_box, ocs_xy, parse_mtext_leading_hw, resolve_active_layout,
-    resolve_insert_xclip_wcs_indexed, resolve_style_wf_h, resolve_table_cell_text, rot_xy,
-    strip_mtext_formatting, strip_mtext_formatting_with_font, text_anchor_ocs, LayerState, XClipMap,
-};
-use acadrust::entities::attribute_definition::{
-    HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
-};
-use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
-use acadrust::entities::mtext::AttachmentPoint;
-use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
-use acadrust::entities::AttributeEntity;
+use crate::{is_finite_box, rot_xy};
 use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
+use acadrust::CadDocument;
 use fontdue::{Font, Metrics};
 use jpeg_encoder::{ColorType, Encoder};
 use rayon::prelude::*;
@@ -55,8 +34,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::{
-    Color as SkColor, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Stroke,
-    StrokeDash, Transform,
+    BlendMode, Color as SkColor, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint,
+    PathBuilder, Pixmap, PixmapPaint, PixmapRef, Stroke, StrokeDash, Transform,
 };
 
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
@@ -919,6 +898,128 @@ fn wgs84_to_crs_with_ref(lon: f64, lat: f64, epsg: u32, ref_easting: Option<f64>
     })
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct GcpPoint {
+    pub cad_x: f64,
+    pub cad_y: f64,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GcpFitInfo {
+    pub count: usize,
+    pub rms_m: f64,
+    pub scale_m_per_unit: f64,
+    pub rotation_deg: f64,
+}
+
+/// Parse a Ground Control Point argument `"cad_x,cad_y,lon,lat"`.
+pub fn parse_gcp_arg(raw: &str) -> Result<GcpPoint, String> {
+    let parts: Vec<&str> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "InvalidGCP: expected 'cad_x,cad_y,lon,lat' (4 numbers), got '{raw}'"
+        ));
+    }
+    let vals: Result<Vec<f64>, _> = parts.iter().map(|s| s.parse::<f64>()).collect();
+    let v = vals.map_err(|_| format!("InvalidGCP: non-numeric coordinate in '{raw}'"))?;
+    if !v.iter().all(|x| x.is_finite()) {
+        return Err(format!("InvalidGCP: non-finite coordinate in '{raw}'"));
+    }
+    let (cad_x, cad_y, lon, lat) = (v[0], v[1], v[2], v[3]);
+    if !(-180.0..=180.0).contains(&lon) || !(-85.0511..=85.0511).contains(&lat) {
+        return Err(format!(
+            "InvalidGCP: lon/lat out of Web Mercator bounds ({lon}, {lat})"
+        ));
+    }
+    Ok(GcpPoint {
+        cad_x,
+        cad_y,
+        lon,
+        lat,
+    })
+}
+
+/// Solve 4-parameter Helmert similarity transform from CAD `(x, y)` to Web Mercator `(mx, my)`:
+/// `mx = a * x - b * y + tx`, `my = b * x + a * y + ty`.
+fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), String> {
+    if gcps.len() < 2 {
+        return Err(format!(
+            "InsufficientGCP: at least 2 --gcp control points are required (got {})",
+            gcps.len()
+        ));
+    }
+    let n = gcps.len() as f64;
+    let mercs: Vec<(f64, f64)> = gcps
+        .iter()
+        .map(|g| lonlat_to_mercator(g.lon, g.lat))
+        .collect();
+    let (mut pmx, mut pmy, mut qmx, mut qmy, mut lat_sum) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
+        pmx += g.cad_x;
+        pmy += g.cad_y;
+        qmx += mx;
+        qmy += my;
+        lat_sum += g.lat;
+    }
+    pmx /= n;
+    pmy /= n;
+    qmx /= n;
+    qmy /= n;
+    let cos_lat = (lat_sum / n).to_radians().cos().abs().max(0.01);
+
+    let mut den = 0.0;
+    let mut num_a = 0.0;
+    let mut num_b = 0.0;
+    for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
+        let dpx = g.cad_x - pmx;
+        let dpy = g.cad_y - pmy;
+        let dqx = mx - qmx;
+        let dqy = my - qmy;
+        den += dpx * dpx + dpy * dpy;
+        num_a += dpx * dqx + dpy * dqy;
+        num_b += dpx * dqy - dpy * dqx;
+    }
+    if den <= 1e-12 {
+        return Err("DegenerateGCP: control points have identical CAD coordinates".to_string());
+    }
+    let a = num_a / den;
+    let b = num_b / den;
+    let scale_merc = a.hypot(b);
+    if !scale_merc.is_finite() || scale_merc <= 1e-9 {
+        return Err("DegenerateGCP: control points have zero geographic span".to_string());
+    }
+    let tx = qmx - (a * pmx - b * pmy);
+    let ty = qmy - (b * pmx + a * pmy);
+
+    let mut sq_err = 0.0;
+    for (g, &(mx, my)) in gcps.iter().zip(mercs.iter()) {
+        let px = a * g.cad_x - b * g.cad_y + tx;
+        let py = b * g.cad_x + a * g.cad_y + ty;
+        let dx = px - mx;
+        let dy = py - my;
+        sq_err += dx * dx + dy * dy;
+    }
+    let rms_m = (sq_err / n).sqrt() * cos_lat;
+    let scale_m_per_unit = scale_merc * cos_lat;
+    let rot_deg = b.atan2(a).to_degrees();
+    let r4 = |v: f64| (v * 10000.0).round() / 10000.0;
+    let r6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
+    Ok((
+        GeoMappingMode::GcpMercator { a, b, tx, ty },
+        GcpFitInfo {
+            count: gcps.len(),
+            rms_m: r4(rms_m),
+            scale_m_per_unit: r6(scale_m_per_unit),
+            rotation_deg: r4(rot_deg),
+        },
+    ))
+}
+
 #[derive(Clone, Debug)]
 enum GeoMappingMode {
     /// CAD coords are directly in `epsg` (e.g. --epsg override or auto-detected CGCS2000/WGS84 degrees)
@@ -942,12 +1043,20 @@ enum GeoMappingMode {
         uy: f64,
         scale: f64,
     },
+    /// User-provided Ground Control Points (4-parameter Helmert similarity fit into Web Mercator)
+    GcpMercator {
+        a: f64,
+        b: f64,
+        tx: f64,
+        ty: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
 struct CadGeoMapper {
     mode: GeoMappingMode,
     epsg: Option<u32>,
+    gcp_fit: Option<GcpFitInfo>,
 }
 
 impl CadGeoMapper {
@@ -956,7 +1065,16 @@ impl CadGeoMapper {
         georss_fallback: Option<(f64, f64)>,
         epsg_override: Option<u32>,
         raw_cad_bbox: (f64, f64, f64, f64),
+        gcps: &[GcpPoint],
     ) -> Result<Option<Self>, String> {
+        if !gcps.is_empty() {
+            let (mode, fit) = fit_gcp_mercator(gcps)?;
+            return Ok(Some(Self {
+                mode,
+                epsg: Some(3857),
+                gcp_fit: Some(fit),
+            }));
+        }
         if let Some(ep) = epsg_override {
             if resolve_crs_kind(ep, Some(raw_cad_bbox.0)).is_none() {
                 return Err(format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table"));
@@ -975,12 +1093,14 @@ impl CadGeoMapper {
                             is_geo_deg: matches!(ep, 4326 | 4490 | 4269 | 4258),
                         },
                         epsg: Some(ep),
+                        gcp_fit: None,
                     }));
                 }
             }
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: ep },
                 epsg: Some(ep),
+                gcp_fit: None,
             }));
         }
 
@@ -999,6 +1119,7 @@ impl CadGeoMapper {
                             is_geo_deg: gd.is_geographic_deg,
                         },
                         epsg: Some(ep),
+                        gcp_fit: None,
                     }));
                 }
             }
@@ -1014,6 +1135,7 @@ impl CadGeoMapper {
                         scale: gd.scale_factor,
                     },
                     epsg: None,
+                    gcp_fit: None,
                 }));
             }
         }
@@ -1022,6 +1144,7 @@ impl CadGeoMapper {
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: 4490 },
                 epsg: Some(4490),
+                gcp_fit: None,
             }));
         }
 
@@ -1073,11 +1196,19 @@ impl CadGeoMapper {
                 let lon = lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
                 (lon, lat)
             }
+            GeoMappingMode::GcpMercator { a, b, tx, ty } => {
+                let mx = a * wx - b * wy + tx;
+                let my = b * wx + a * wy + ty;
+                mercator_to_lonlat(mx, my)
+            }
         }
     }
 
     #[inline]
     fn cad_to_mercator(&self, wx: f64, wy: f64) -> (f64, f64) {
+        if let GeoMappingMode::GcpMercator { a, b, tx, ty } = self.mode {
+            return (a * wx - b * wy + tx, b * wx + a * wy + ty);
+        }
         let (lon, lat) = self.cad_to_wgs84(wx, wy);
         lonlat_to_mercator(lon, lat)
     }
@@ -1112,36 +1243,10 @@ impl CadGeoMapper {
     }
 }
 
+
 // ---------------------------------------------------------------------------
-// 3. R*-Tree Spatial Index Flattening & Tile Culling
+// 3. R*-Tree Spatial Tile Culling
 // ---------------------------------------------------------------------------
-
-enum TileSource<'a> {
-    Entity(&'a EntityType),
-    Attribute(&'a AttributeEntity),
-}
-
-struct TileItem<'a> {
-    source: TileSource<'a>,
-    mat: Mat2D,
-    parent_rgb: (u8, u8, u8),
-    parent_lt: &'a str,
-    parent_layer: &'a str,
-    vp_clip_world: Option<(f64, f64, f64, f64)>,
-    vp_frozen_idx: Option<usize>,
-}
-
-struct RawTileItem<'a> {
-    source: TileSource<'a>,
-    mat: Mat2D,
-    parent_rgb: (u8, u8, u8),
-    parent_lt: &'a str,
-    parent_layer: &'a str,
-    world_bbox: (f64, f64, f64, f64),
-    is_text_like: bool,
-    vp_clip_world: Option<(f64, f64, f64, f64)>,
-    vp_frozen_idx: Option<usize>,
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct TileJob {
@@ -1150,168 +1255,6 @@ pub(crate) struct TileJob {
     ty: u32,
     bounds: (f64, f64, f64, f64),
     indices: Vec<usize>,
-}
-
-fn is_text_like_entity(e: &EntityType) -> bool {
-    matches!(
-        e,
-        EntityType::Text(_)
-            | EntityType::MText(_)
-            | EntityType::AttributeEntity(_)
-            | EntityType::Dimension(_)
-            | EntityType::MultiLeader(_)
-            | EntityType::Table(_)
-            | EntityType::Tolerance(_)
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn expand_insert_to_items<'a>(
-    doc: &'a CadDocument,
-    ins: &'a acadrust::entities::Insert,
-    layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_map: &XClipMap,
-    lut: &PaletteLut,
-    parent_mat: Mat2D,
-    parent_rgb: (u8, u8, u8),
-    parent_lt: &'a str,
-    parent_layer: &'a str,
-    cos_a: f64,
-    sin_a: f64,
-    do_rot: bool,
-    depth: usize,
-    stack: &mut Vec<String>,
-    out: &mut Vec<RawTileItem<'a>>,
-) {
-    if depth > 4 || stack.iter().any(|s| s == &ins.block_name) || out.len() > 250_000 {
-        return;
-    }
-    let Some(br) = doc.block_records.get(&ins.block_name) else {
-        return;
-    };
-    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-    let cr = ins.rotation.cos();
-    let sr = ins.rotation.sin();
-    let eff_sx = mir * ins.x_scale();
-    let eff_rot = mir * ins.rotation;
-    let ins_layer: &'a str = if ins.common.layer == "0" && !parent_layer.is_empty() {
-        parent_layer
-    } else {
-        ins.common.layer.as_str()
-    };
-    let ins_rgb = lut.resolve(ins.common.color, ins_layer, layer_states, parent_rgb);
-    let ins_lt = if !ins.common.linetype.is_empty() && !ins.common.linetype.eq_ignore_ascii_case("bylayer") {
-        ins.common.linetype.as_str()
-    } else {
-        parent_lt
-    };
-
-    stack.push(ins.block_name.clone());
-    for r in 0..rows {
-        for c in 0..cols {
-            let gx = (c as f64) * ins.column_spacing;
-            let gy = (r as f64) * ins.row_spacing;
-            let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
-            let oy = ins.insert_point.y + gx * sr + gy * cr;
-            let base_mat = parent_mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
-            let eff_mat = if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
-                base_mat.mul(&Mat2D::from_insert(-br.base_point.x, -br.base_point.y, 1.0, 1.0, 0.0))
-            } else {
-                base_mat
-            };
-
-            for h in &br.entity_handles {
-                let Some(be) = doc.get_entity(*h) else {
-                    continue;
-                };
-                if !entity_is_visible(be, layer_states) {
-                    continue;
-                }
-                match be {
-                    EntityType::Insert(sub)
-                        if resolve_insert_xclip_wcs_indexed(doc, xclip_map, sub).is_none() =>
-                    {
-                        expand_insert_to_items(
-                            doc, sub, layer_states, blk_bboxes, xclip_map, lut, eff_mat, ins_rgb,
-                            ins_lt, ins_layer, cos_a, sin_a, do_rot, depth + 1, stack, out,
-                        );
-                    }
-                    _ => {
-                        let raw_b = entity_raw_bbox_2d(be).or_else(|| {
-                            entity_bbox_rotated_indexed(
-                                doc,
-                                be,
-                                blk_bboxes,
-                                Some(xclip_map),
-                                1.0,
-                                0.0,
-                                false,
-                            )
-                        });
-                        if let Some((bx0, by0, bx1, by1)) = raw_b {
-                            let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                            let mut xmin = f64::INFINITY;
-                            let mut ymin = f64::INFINITY;
-                            let mut xmax = f64::NEG_INFINITY;
-                            let mut ymax = f64::NEG_INFINITY;
-                            for (lx, ly) in corners {
-                                let (wx, wy) = eff_mat.apply(lx, ly);
-                                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                                xmin = xmin.min(rx);
-                                ymin = ymin.min(ry);
-                                xmax = xmax.max(rx);
-                                ymax = ymax.max(ry);
-                            }
-                            if is_finite_box((xmin, ymin, xmax, ymax)) {
-                                out.push(RawTileItem {
-                                    source: TileSource::Entity(be),
-                                    mat: eff_mat,
-                                    parent_rgb: ins_rgb,
-                                    parent_lt: ins_lt,
-                                    parent_layer: ins_layer,
-                                    world_bbox: (xmin, ymin, xmax, ymax),
-                                    is_text_like: is_text_like_entity(be),
-                                    vp_clip_world: None,
-                                    vp_frozen_idx: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    stack.pop();
-
-    for att in &ins.attributes {
-        if att.flags.invisible {
-            continue;
-        }
-        let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
-        let (wx, wy) = parent_mat.apply(ox, oy);
-        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-        let pad = (att.height.abs() * att.value.chars().count().max(2) as f64).max(1e-4);
-        let att_layer = if att.common.layer == "0" && !ins_layer.is_empty() {
-            ins_layer
-        } else {
-            att.common.layer.as_str()
-        };
-        let a_rgb = lut.resolve(att.common.color, att_layer, layer_states, ins_rgb);
-        out.push(RawTileItem {
-            source: TileSource::Attribute(att),
-            mat: parent_mat,
-            parent_rgb: a_rgb,
-            parent_lt: ins_lt,
-            parent_layer: ins_layer,
-            world_bbox: (rx - pad, ry - pad, rx + pad, ry + pad),
-            is_text_like: true,
-            vp_clip_world: None,
-            vp_frozen_idx: None,
-        });
-    }
 }
 
 /// Cull tile jobs against an `rstar::RTree` and return non-empty jobs (capped at `max_tiles`).
@@ -1447,94 +1390,87 @@ impl<'a> TileProj<'a> {
     }
 }
 
-struct TileCtx<'a, 'b> {
-    doc: &'a CadDocument,
-    layer_states: &'a HashMap<String, LayerState>,
-    text_styles: &'a HashMap<String, (f64, f64)>,
-    text_style_fonts: &'a HashMap<String, (String, String)>,
+
+struct TileEmitter<'a, 'b> {
+    ir: &'a RichSceneIR,
     shx_registry: &'a Arc<ShxFontRegistry>,
-    xclip_map: &'a XClipMap,
-    vp_frozen_layers: Option<&'a HashSet<String>>,
-    linetypes: &'a HashMap<String, Vec<f64>>,
-    lt_by_handle: &'a HashMap<Handle, String>,
-    global_lt_scale: f64,
     proj: &'a TileProj<'a>,
     lut: &'a PaletteLut,
     pixmap: Pixmap,
-    clip_mask: Option<Mask>,
+    clip_cache: HashMap<u32, Option<Mask>>,
     font: Option<&'a Arc<Font>>,
     glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
     stroke_w: f32,
-    subpixel_cull: bool,
+    transparent_bg: bool,
     drawn: usize,
 }
 
-impl<'a, 'b> TileCtx<'a, 'b> {
-    #[inline]
-    fn style_font_name<'s>(&'s self, style_name: &str) -> &'s str {
-        self.text_style_fonts
-            .get(&style_name.to_ascii_lowercase())
-            .map(|(ff, _)| ff.as_str())
-            .unwrap_or("")
-    }
-
-    #[inline]
-    fn effective_layer<'s>(&self, raw_layer: &'s str, parent_layer: &'s str) -> &'s str {
-        if raw_layer == "0" && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            raw_layer
+impl<'a, 'b> TileEmitter<'a, 'b> {
+    fn clip_mask_for(&mut self, clip_id: Option<u32>) -> Option<Mask> {
+        let id = clip_id?;
+        if let Some(cached) = self.clip_cache.get(&id) {
+            return cached.clone();
         }
-    }
-
-    fn build_quad_clip_mask(&self, corners_world: [(f64, f64); 4]) -> Option<Mask> {
-        let mut pb = PathBuilder::new();
-        for (i, &(wx, wy)) in corners_world.iter().enumerate() {
-            let (px, py) = self.proj.to_px(wx, wy);
-            if !px.is_finite() || !py.is_finite() {
-                return None;
-            }
-            if i == 0 {
-                pb.move_to(px, py);
-            } else {
-                pb.line_to(px, py);
-            }
-        }
-        pb.close();
-        let path = pb.finish()?;
-        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())?;
-        mask.fill_path(&path, FillRule::Winding, false, Transform::identity());
-        if let Some(ref outer) = self.clip_mask {
-            for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
-                *m = ((*m as u16 * o as u16) / 255) as u8;
-            }
-        }
-        Some(mask)
-    }
-
-    fn resolve_entity_linetype_name(&self, e: &EntityType, eff_layer: &str, parent_lt: &str) -> String {
-        let c = e.common();
-        let raw = if !c.linetype.is_empty() {
-            c.linetype.to_ascii_lowercase()
-        } else if let Some(h) = c.linetype_handle {
-            self.lt_by_handle.get(&h).cloned().unwrap_or_default()
-        } else {
-            String::new()
+        let Some(reg) = self.ir.clips.get(id as usize) else {
+            self.clip_cache.insert(id, None);
+            return None;
         };
-        if raw == "byblock" {
-            return parent_lt.to_string();
-        }
-        if raw.is_empty() || raw == "bylayer" {
-            return self
-                .layer_states
-                .get(&eff_layer.to_ascii_lowercase())
-                .map(|ls| ls.linetype.to_ascii_lowercase())
-                .unwrap_or_else(|| "continuous".to_string());
-        }
-        raw
+        let parent_mask = self.clip_mask_for(reg.parent_clip);
+        let built = if reg.polygon_world.len() >= 3 {
+            let (tw, th) = self.proj.dims();
+            let mut pb = PathBuilder::new();
+            let mut any = false;
+            for (i, pt) in reg.polygon_world.iter().enumerate() {
+                let (px, py) = self.proj.to_px(pt[0], pt[1]);
+                if !px.is_finite() || !py.is_finite() {
+                    continue;
+                }
+                if i == 0 || !any {
+                    pb.move_to(px, py);
+                    any = true;
+                } else {
+                    pb.line_to(px, py);
+                }
+            }
+            if any {
+                pb.close();
+                if let (Some(cpath), Some(mut mask)) = (pb.finish(), Mask::new(tw, th)) {
+                    mask.fill_path(&cpath, FillRule::Winding, true, Transform::identity());
+                    if reg.inverted {
+                        mask.invert();
+                    }
+                    if let Some(ref outer) = parent_mask {
+                        for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
+                            *m = ((*m as u16 * o as u16) / 255) as u8;
+                        }
+                    }
+                    Some(mask)
+                } else {
+                    parent_mask
+                }
+            } else {
+                parent_mask
+            }
+        } else {
+            parent_mask
+        };
+        self.clip_cache.insert(id, built.clone());
+        built
     }
 
-    fn resolve_stroke_dash(&self, lt_lower: &str, ent_scale: f64, px_scale: f64) -> Option<StrokeDash> {
+    fn resolve_dash(
+        &self,
+        style: &StyleEntry,
+        force_solid: bool,
+        explicit_dash_px: Option<[f32; 2]>,
+    ) -> Option<StrokeDash> {
+        if let Some([a, b]) = explicit_dash_px {
+            return StrokeDash::new(vec![a, b], 0.0);
+        }
+        if force_solid {
+            return None;
+        }
+        let lt_lower = style.linetype_name.as_str();
         if lt_lower.is_empty()
             || lt_lower == "continuous"
             || lt_lower == "bylayer"
@@ -1542,234 +1478,303 @@ impl<'a, 'b> TileCtx<'a, 'b> {
         {
             return None;
         }
-        let eff_scale = ent_scale.abs().max(1e-4) * self.global_lt_scale * px_scale;
-        if let Some(elems) = self.linetypes.get(lt_lower) {
-            if let Some(d) = elems_to_dash_vec(elems, eff_scale).and_then(|v| StrokeDash::new(v, 0.0)) {
-                return Some(d);
+        let eff_scale = style.world_lt_scale() * self.proj.px_scale();
+        if let Some(elems) = self.ir.linetypes.get(lt_lower) {
+            if let Some(arr) = elems_to_dash_vec(elems, eff_scale) {
+                if let Some(sd) = StrokeDash::new(arr, 0.0) {
+                    return Some(sd);
+                }
             }
         }
-        name_fallback_dash_px(lt_lower).and_then(|v| StrokeDash::new(v, 0.0))
+        name_fallback_dash_px(lt_lower).and_then(|arr| StrokeDash::new(arr, 0.0))
     }
 
-    fn stroke_world_pts(&mut self, pts: &[(f64, f64)], closed: bool, rgb: (u8, u8, u8), width_mul: f32) {
-        self.stroke_world_pts_dashed(pts, closed, rgb, width_mul, None);
-    }
-
-    fn stroke_world_pts_dashed(
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_world_pts(
         &mut self,
-        pts: &[(f64, f64)],
+        pts: &[[f64; 2]],
         closed: bool,
         rgb: (u8, u8, u8),
+        alpha: u8,
         width_mul: f32,
         dash: Option<StrokeDash>,
+        clip_mask: Option<&Mask>,
     ) {
         if pts.len() < 2 {
             return;
         }
-        let mut pb = PathBuilder::new();
-        let (x0, y0) = self.proj.to_px(pts[0].0, pts[0].1);
-        if !x0.is_finite() || !y0.is_finite() {
-            return;
-        }
-        pb.move_to(x0, y0);
-        let limit = pts.len().min(8192);
-        let mut min_px = x0;
-        let mut min_py = y0;
-        let mut max_px = x0;
-        let mut max_py = y0;
-        for &(wx, wy) in &pts[1..limit] {
-            let (px, py) = self.proj.to_px(wx, wy);
-            if px.is_finite() && py.is_finite() {
-                min_px = min_px.min(px);
-                min_py = min_py.min(py);
-                max_px = max_px.max(px);
-                max_py = max_py.max(py);
-                pb.line_to(px, py);
+        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            let mut pb = PathBuilder::new();
+            let mut moved = false;
+            for p in chunk {
+                let (px, py) = self.proj.to_px(p[0], p[1]);
+                if !px.is_finite() || !py.is_finite() {
+                    continue;
+                }
+                if !moved {
+                    pb.move_to(px, py);
+                    moved = true;
+                } else {
+                    pb.line_to(px, py);
+                }
             }
-        }
-        let (tw, th) = self.proj.dims();
-        if max_px < -4.0 || min_px > (tw as f32) + 4.0 || max_py < -4.0 || min_py > (th as f32) + 4.0 {
-            return;
-        }
-        if closed {
-            pb.close();
-        }
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
-            paint.anti_alias = true;
-            let stroke = Stroke {
-                width: (self.stroke_w * width_mul).max(0.55),
-                line_cap: if dash.is_some() { LineCap::Butt } else { LineCap::Round },
-                line_join: LineJoin::Round,
-                dash,
-                ..Stroke::default()
-            };
-            self.pixmap
-                .stroke_path(&path, &paint, &stroke, Transform::identity(), self.clip_mask.as_ref());
-            self.drawn += 1;
-        }
+            if !moved {
+                return;
+            }
+            if chunk_closed {
+                pb.close();
+            }
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (self.stroke_w * width_mul).max(0.65),
+                    line_cap: if dash.is_some() {
+                        LineCap::Butt
+                    } else {
+                        LineCap::Round
+                    },
+                    line_join: LineJoin::Round,
+                    dash: dash.clone(),
+                    ..Stroke::default()
+                };
+                self.pixmap
+                    .stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+                self.drawn += 1;
+            }
+        });
     }
 
-    fn fill_world_polys(&mut self, loops: &[Vec<(f64, f64)>], rgb: (u8, u8, u8), alpha: u8) {
-        self.fill_world_polys_rule(loops, rgb, alpha, FillRule::EvenOdd);
-    }
-
-    fn fill_world_polys_rule(
+    #[allow(clippy::too_many_arguments)]
+    fn stroke_segments(
         &mut self,
-        loops: &[Vec<(f64, f64)>],
+        segments: &[([f64; 2], [f64; 2])],
+        hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
         rgb: (u8, u8, u8),
         alpha: u8,
-        rule: FillRule,
+        width_mul: f32,
+        dash: Option<StrokeDash>,
+        outer_mask: Option<&Mask>,
+    ) {
+        if segments.is_empty() {
+            return;
+        }
+        let local_hatch_mask: Option<Mask> = if let Some((loops, rule)) = hatch_clip {
+            let (tw, th) = self.proj.dims();
+            let mut bpb = PathBuilder::new();
+            let mut any_b = false;
+            for ring in loops {
+                if ring.len() < 3 {
+                    continue;
+                }
+                let (x0, y0) = self.proj.to_px(ring[0][0], ring[0][1]);
+                if !x0.is_finite() || !y0.is_finite() {
+                    continue;
+                }
+                bpb.move_to(x0, y0);
+                for p in ring.iter().skip(1).take(65535) {
+                    let (px, py) = self.proj.to_px(p[0], p[1]);
+                    if px.is_finite() && py.is_finite() {
+                        bpb.line_to(px, py);
+                    }
+                }
+                bpb.close();
+                any_b = true;
+            }
+            if !any_b {
+                return;
+            }
+            let Some(bpath) = bpb.finish() else {
+                return;
+            };
+            let Some(mut hmask) = Mask::new(tw, th) else {
+                return;
+            };
+            let sk_rule = match rule {
+                RichFillRule::EvenOdd => FillRule::EvenOdd,
+                RichFillRule::Winding => FillRule::Winding,
+            };
+            hmask.fill_path(&bpath, sk_rule, true, Transform::identity());
+            if let Some(outer) = outer_mask {
+                for (m, &o) in hmask.data_mut().iter_mut().zip(outer.data().iter()) {
+                    *m = ((*m as u16 * o as u16) / 255) as u8;
+                }
+            }
+            Some(hmask)
+        } else {
+            None
+        };
+
+        let mut paint = Paint::default();
+        paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+        paint.anti_alias = true;
+        let is_hatch = hatch_clip.is_some();
+        let stroke = Stroke {
+            width: if is_hatch {
+                (self.stroke_w * width_mul).max(0.45)
+            } else {
+                (self.stroke_w * width_mul).max(0.65)
+            },
+            line_cap: if is_hatch || dash.is_some() {
+                LineCap::Butt
+            } else {
+                LineCap::Round
+            },
+            line_join: LineJoin::Round,
+            dash,
+            ..Stroke::default()
+        };
+        let eff_mask = local_hatch_mask.as_ref().or(outer_mask);
+        for chunk in segments.chunks(4096) {
+            let mut pb = PathBuilder::new();
+            let mut any = false;
+            for &(a, b) in chunk {
+                let (s0x, s0y) = self.proj.to_px(a[0], a[1]);
+                let (s1x, s1y) = self.proj.to_px(b[0], b[1]);
+                if s0x.is_finite() && s0y.is_finite() && s1x.is_finite() && s1y.is_finite() {
+                    pb.move_to(s0x, s0y);
+                    pb.line_to(s1x, s1y);
+                    any = true;
+                }
+            }
+            if any {
+                if let Some(path) = pb.finish() {
+                    self.pixmap
+                        .stroke_path(&path, &paint, &stroke, Transform::identity(), eff_mask);
+                    self.drawn += 1;
+                }
+            }
+        }
+    }
+
+    fn fill_contours(
+        &mut self,
+        contours: &[Vec<[f64; 2]>],
+        rgb: (u8, u8, u8),
+        alpha: u8,
+        rule: RichFillRule,
+        clip_mask: Option<&Mask>,
     ) {
         let mut pb = PathBuilder::new();
         let mut any = false;
-        let mut min_px = f32::INFINITY;
-        let mut min_py = f32::INFINITY;
-        let mut max_px = f32::NEG_INFINITY;
-        let mut max_py = f32::NEG_INFINITY;
-        for pts in loops {
-            if pts.len() < 3 {
+        for ring in contours {
+            if ring.len() < 3 {
                 continue;
             }
-            let (x0, y0) = self.proj.to_px(pts[0].0, pts[0].1);
+            let (x0, y0) = self.proj.to_px(ring[0][0], ring[0][1]);
             if !x0.is_finite() || !y0.is_finite() {
                 continue;
             }
-            min_px = min_px.min(x0);
-            min_py = min_py.min(y0);
-            max_px = max_px.max(x0);
-            max_py = max_py.max(y0);
             pb.move_to(x0, y0);
-            for &(wx, wy) in &pts[1..pts.len().min(65536)] {
-                let (px, py) = self.proj.to_px(wx, wy);
+            for p in ring.iter().skip(1).take(65535) {
+                let (px, py) = self.proj.to_px(p[0], p[1]);
                 if px.is_finite() && py.is_finite() {
-                    min_px = min_px.min(px);
-                    min_py = min_py.min(py);
-                    max_px = max_px.max(px);
-                    max_py = max_py.max(py);
                     pb.line_to(px, py);
                 }
             }
             pb.close();
             any = true;
         }
-        let (tw, th) = self.proj.dims();
-        if !any || max_px < -2.0 || min_px > (tw as f32) + 2.0 || max_py < -2.0 || min_py > (th as f32) + 2.0 {
+        if !any {
             return;
         }
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
             paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
             paint.anti_alias = true;
+            let sk_rule = match rule {
+                RichFillRule::EvenOdd => FillRule::EvenOdd,
+                RichFillRule::Winding => FillRule::Winding,
+            };
             self.pixmap
-                .fill_path(&path, &paint, rule, Transform::identity(), self.clip_mask.as_ref());
+                .fill_path(&path, &paint, sk_rule, Transform::identity(), clip_mask);
             self.drawn += 1;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_styled(
+    fn draw_raster_quad(
         &mut self,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        rgb: (u8, u8, u8),
+        spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
+        decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
+        outer_mask: Option<&Mask>,
     ) {
-        self.draw_text_styled_u(text, wx, wy, height_world, rot_rad, width_factor, align_x, align_y, false, rgb);
-    }
+        let Some(src_ref) =
+            PixmapRef::from_bytes(&decoded.rgba_premul, decoded.width, decoded.height)
+        else {
+            return;
+        };
+        let img_w = decoded.width.max(1) as f64;
+        let img_h = decoded.height.max(1) as f64;
+        let spec_w = spec.pixel_size[0].max(1) as f64;
+        let spec_h = spec.pixel_size[1].max(1) as f64;
+        let sx = spec_w / img_w;
+        let sy = spec_h / img_h;
+        let u_wx = spec.u_vec[0] * sx;
+        let u_wy = spec.u_vec[1] * sx;
+        let v_wx = spec.v_vec[0] * sy;
+        let v_wy = spec.v_vec[1] * sy;
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_with_style(
-        &mut self,
-        style_name: Option<&str>,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
-        rgb: (u8, u8, u8),
-    ) {
-        if text.is_empty() {
+        let tl_wx = spec.origin[0] + v_wx * img_h;
+        let tl_wy = spec.origin[1] + v_wy * img_h;
+        let tr_wx = tl_wx + u_wx * img_w;
+        let tr_wy = tl_wy + u_wy * img_w;
+        let bl_wx = spec.origin[0];
+        let bl_wy = spec.origin[1];
+
+        let (tl_px, tl_py) = self.proj.to_px(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.proj.to_px(tr_wx, tr_wy);
+        let (bl_px, bl_py) = self.proj.to_px(bl_wx, bl_wy);
+
+        let a = (tr_px - tl_px) / (img_w as f32);
+        let ky = (tr_py - tl_py) / (img_w as f32);
+        let kx = (bl_px - tl_px) / (img_h as f32);
+        let d = (bl_py - tl_py) / (img_h as f32);
+        if !(a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
             return;
         }
-        if let Some(sname) = style_name {
-            if let Some((primary_shx, bigfont_shx)) = self
-                .text_style_fonts
-                .get(&sname.to_ascii_lowercase())
-                .map(|(p, b)| (p.as_str(), b.as_str()))
-            {
-                if !primary_shx.is_empty() || !bigfont_shx.is_empty() {
-                    let h_abs = height_world.abs();
-                    if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
-                        text,
-                        primary_shx,
-                        bigfont_shx,
-                        h_abs,
-                        width_factor,
-                    ) {
-                        if h_abs * self.proj.px_scale() < 1.5 {
-                            return;
-                        }
-                        let dx = -total_w * (align_x as f64);
-                        let dy = -h_abs * (align_y as f64);
-                        let cr = rot_rad.cos();
-                        let sr = rot_rad.sin();
-                        let mut any = false;
-                        for poly in &polylines {
-                            if poly.len() < 2 {
-                                continue;
-                            }
-                            let wpts: Vec<(f64, f64)> = poly
-                                .iter()
-                                .map(|&(lx, ly)| {
-                                    let rx = lx + dx;
-                                    let ry = ly + dy;
-                                    (wx + rx * cr - ry * sr, wy + rx * sr + ry * cr)
-                                })
-                                .collect();
-                            self.stroke_world_pts(&wpts, false, rgb, 0.85);
-                            any = true;
-                        }
-                        if underlined && total_w > 1e-6 {
-                            let uy = dy - h_abs * 0.12;
-                            let p0 = (wx + dx * cr - uy * sr, wy + dx * sr + uy * cr);
-                            let p1 = (
-                                wx + (dx + total_w) * cr - uy * sr,
-                                wy + (dx + total_w) * sr + uy * cr,
-                            );
-                            self.stroke_world_pts(&[p0, p1], false, rgb, 0.85);
-                            any = true;
-                        }
-                        if any {
-                            self.drawn += 1;
-                            return;
+        let xform = Transform::from_row(a, ky, kx, d, tl_px, tl_py);
+        let paint = PixmapPaint {
+            opacity: (spec.alpha as f32) / 255.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        };
+
+        let local_mask: Option<Mask> = if let Some(ref poly) = spec.clip_polygon {
+            if poly.len() >= 3 {
+                let (tw, th) = self.proj.dims();
+                let mut pb = PathBuilder::new();
+                let (x0, y0) = self.proj.to_px(poly[0][0], poly[0][1]);
+                pb.move_to(x0, y0);
+                for p in &poly[1..] {
+                    let (px, py) = self.proj.to_px(p[0], p[1]);
+                    pb.line_to(px, py);
+                }
+                pb.close();
+                if let (Some(cpath), Some(mut m)) = (pb.finish(), Mask::new(tw, th)) {
+                    m.fill_path(&cpath, FillRule::Winding, true, Transform::identity());
+                    if spec.clip_inverted {
+                        m.invert();
+                    }
+                    if let Some(outer) = outer_mask {
+                        for (a_b, &b_b) in m.data_mut().iter_mut().zip(outer.data().iter()) {
+                            *a_b = ((*a_b as u16 * b_b as u16) / 255) as u8;
                         }
                     }
+                    Some(m)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
-        }
-        self.draw_text_styled_u(
-            text,
-            wx,
-            wy,
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            rgb,
-        );
+        } else {
+            None
+        };
+
+        let eff_mask = local_mask.as_ref().or(outer_mask);
+        self.pixmap.draw_pixmap(0, 0, src_ref, &paint, xform, eff_mask);
+        self.drawn += 1;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1785,6 +1790,7 @@ impl<'a, 'b> TileCtx<'a, 'b> {
         align_y: f32,
         underlined: bool,
         rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
     ) {
         let Some(font) = self.font else {
             return;
@@ -1804,7 +1810,11 @@ impl<'a, 'b> TileCtx<'a, 'b> {
         let (tw, th) = self.proj.dims();
         let w = tw as i32;
         let h = th as i32;
-        if base_x < -400.0 || base_x > (w as f32) + 400.0 || base_y < -200.0 || base_y > (h as f32) + 200.0 {
+        if base_x < -400.0
+            || base_x > (w as f32) + 400.0
+            || base_y < -200.0
+            || base_y > (h as f32) + 200.0
+        {
             return;
         }
 
@@ -1813,7 +1823,11 @@ impl<'a, 'b> TileCtx<'a, 'b> {
         let cos_r = eff_rot.cos() as f32;
         let sin_r = eff_rot.sin() as f32;
 
-        let chars: Vec<char> = text.chars().take(512).take_while(|&c| c != '\r' && c != '\n').collect();
+        let chars: Vec<char> = text
+            .chars()
+            .take(512)
+            .take_while(|&c| c != '\r' && c != '\n')
+            .collect();
         if chars.is_empty() {
             return;
         }
@@ -1829,7 +1843,7 @@ impl<'a, 'b> TileCtx<'a, 'b> {
         let mut pen_x = -total_w * align_x;
         let y_shift = px_h * 0.85 * align_y;
         let mut drawn_any = false;
-        let clip_data = self.clip_mask.as_ref().map(|m| m.data());
+        let clip_data = clip_mask.map(|m| m.data());
         let data = self.pixmap.data_mut();
 
         for ch in chars {
@@ -1848,7 +1862,10 @@ impl<'a, 'b> TileCtx<'a, 'b> {
                         let lx = gx0 + (col as f32) * wf;
                         let ly = gy0 + row as f32;
                         let (sx, sy) = if rotated {
-                            (base_x + lx * cos_r - ly * sin_r, base_y + lx * sin_r + ly * cos_r)
+                            (
+                                base_x + lx * cos_r - ly * sin_r,
+                                base_y + lx * sin_r + ly * cos_r,
+                            )
                         } else {
                             (base_x + lx, base_y + ly)
                         };
@@ -1857,14 +1874,14 @@ impl<'a, 'b> TileCtx<'a, 'b> {
                         if ix >= 0 && ix < w && iy >= 0 && iy < h {
                             let p_idx = (iy as usize) * (w as usize) + (ix as usize);
                             let eff_cov = if let Some(cd) = clip_data {
-                                ((cov as u32 * cd[p_idx] as u32) / 255) as u32
+                                (cov as u32 * cd[p_idx] as u32) / 255
                             } else {
                                 cov as u32
                             };
                             if eff_cov < 12 {
                                 continue;
                             }
-                            // Proper Porter-Duff SourceOver in premultiplied RGBA (transparent & opaque safe!)
+                            // Porter-Duff SourceOver in premultiplied RGBA (transparent & opaque safe)
                             let idx = p_idx * 4;
                             let sa = eff_cov;
                             let inv = 255 - sa;
@@ -1872,9 +1889,12 @@ impl<'a, 'b> TileCtx<'a, 'b> {
                             let sg = (rgb.1 as u32 * sa) / 255;
                             let sb = (rgb.2 as u32 * sa) / 255;
                             data[idx] = (sr + (data[idx] as u32 * inv) / 255).min(255) as u8;
-                            data[idx + 1] = (sg + (data[idx + 1] as u32 * inv) / 255).min(255) as u8;
-                            data[idx + 2] = (sb + (data[idx + 2] as u32 * inv) / 255).min(255) as u8;
-                            data[idx + 3] = (sa + (data[idx + 3] as u32 * inv) / 255).min(255) as u8;
+                            data[idx + 1] =
+                                (sg + (data[idx + 1] as u32 * inv) / 255).min(255) as u8;
+                            data[idx + 2] =
+                                (sb + (data[idx + 2] as u32 * inv) / 255).min(255) as u8;
+                            data[idx + 3] =
+                                (sa + (data[idx + 3] as u32 * inv) / 255).min(255) as u8;
                             drawn_any = true;
                         }
                     }
@@ -1888,12 +1908,18 @@ impl<'a, 'b> TileCtx<'a, 'b> {
             let ux1 = ux0 + total_w;
             let uy = y_shift + (px_h * 0.14).max(1.2);
             let (sx0, sy0) = if rotated {
-                (base_x + ux0 * cos_r - uy * sin_r, base_y + ux0 * sin_r + uy * cos_r)
+                (
+                    base_x + ux0 * cos_r - uy * sin_r,
+                    base_y + ux0 * sin_r + uy * cos_r,
+                )
             } else {
                 (base_x + ux0, base_y + uy)
             };
             let (sx1, sy1) = if rotated {
-                (base_x + ux1 * cos_r - uy * sin_r, base_y + ux1 * sin_r + uy * cos_r)
+                (
+                    base_x + ux1 * cos_r - uy * sin_r,
+                    base_y + ux1 * sin_r + uy * cos_r,
+                )
             } else {
                 (base_x + ux1, base_y + uy)
             };
@@ -1909,7 +1935,7 @@ impl<'a, 'b> TileCtx<'a, 'b> {
                     ..Stroke::default()
                 };
                 self.pixmap
-                    .stroke_path(&p, &paint, &st, Transform::identity(), self.clip_mask.as_ref());
+                    .stroke_path(&p, &paint, &st, Transform::identity(), clip_mask);
             }
         }
         if drawn_any {
@@ -1917,864 +1943,257 @@ impl<'a, 'b> TileCtx<'a, 'b> {
         }
     }
 
-    fn draw_attribute(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_shx(
         &mut self,
-        att: &AttributeEntity,
-        mat: Mat2D,
-        parent_rgb: (u8, u8, u8),
-        parent_layer: &str,
+        primary_font: &str,
+        big_font: &str,
+        text: &str,
+        wx: f64,
+        wy: f64,
+        height_world: f64,
+        rot_rad: f64,
+        width_factor: f64,
+        align_x: f32,
+        align_y: f32,
+        underlined: bool,
+        rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
     ) {
-        if att.flags.invisible {
+        if text.is_empty() {
             return;
         }
-        let eff_layer = self.effective_layer(&att.common.layer, parent_layer);
-        if !self
-            .layer_states
-            .get(&eff_layer.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            return;
-        }
-        if let Some(vp_frozen) = self.vp_frozen_layers {
-            if vp_frozen.contains(&eff_layer.to_ascii_lowercase()) {
-                return;
+        let h_abs = height_world.abs();
+        if !primary_font.is_empty() || !big_font.is_empty() {
+            let px_h = h_abs * self.proj.px_scale();
+            if px_h >= 2.2 {
+                if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
+                    text,
+                    primary_font,
+                    big_font,
+                    h_abs,
+                    width_factor,
+                ) {
+                    let dx = -total_w * (align_x as f64);
+                    let dy = -h_abs * (align_y as f64);
+                    let cr = rot_rad.cos();
+                    let sr = rot_rad.sin();
+                    let mut any = false;
+                    for poly in &polylines {
+                        if poly.len() < 2 {
+                            continue;
+                        }
+                        let wpts: Vec<[f64; 2]> = poly
+                            .iter()
+                            .map(|&(lx, ly)| {
+                                let rx = lx + dx;
+                                let ry = ly + dy;
+                                [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
+                            })
+                            .collect();
+                        self.stroke_world_pts(&wpts, false, rgb, 255, 0.85, None, clip_mask);
+                        any = true;
+                    }
+                    if underlined && total_w > 1e-6 {
+                        let uy = dy - h_abs * 0.12;
+                        let p0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
+                        let p1 = [
+                            wx + (dx + total_w) * cr - uy * sr,
+                            wy + (dx + total_w) * sr + uy * cr,
+                        ];
+                        self.stroke_world_pts(&[p0, p1], false, rgb, 255, 0.85, None, clip_mask);
+                        any = true;
+                    }
+                    if any {
+                        self.drawn += 1;
+                        return;
+                    }
+                }
             }
         }
-        let underlined = cad_text_has_underline(&att.value);
-        let font_name = self.style_font_name(&att.text_style);
-        let txt = decode_cad_text_with_font_rs(&att.value, font_name).trim().to_string();
-        if txt.is_empty() {
-            return;
-        }
-        let (wf, eff_h) = resolve_style_wf_h(
-            self.text_styles,
-            &att.text_style,
-            Some(att.width_factor),
-            att.height,
-            0.88,
-        );
-        let v_align = match att.vertical_alignment {
-            AttVAlign::Top => 1.0f32,
-            AttVAlign::Middle => 0.5f32,
-            _ => 0.0f32,
-        };
-        let (align_x, align_y, use_ap) = match att.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(att.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
-        };
-        let ap_ok = use_ap && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
-        let pt = if ap_ok { att.alignment_point } else { att.insertion_point };
-        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
-        let (wx, wy) = mat.apply(ox, oy);
-        let a_rgb = self.lut.resolve(att.common.color, eff_layer, self.layer_states, parent_rgb);
-        let eff_rot = effective_text_rot(att.rotation, att.normal.z, &mat);
-        self.draw_text_with_style(
-            Some(&att.text_style),
-            &txt,
+        self.draw_text_styled_u(
+            text,
             wx,
             wy,
-            eff_h * mat.scale_est(),
-            eff_rot,
-            wf,
+            height_world,
+            rot_rad,
+            width_factor,
             align_x,
             align_y,
             underlined,
-            a_rgb,
+            rgb,
+            clip_mask,
         );
     }
 
-    fn draw_block(
-        &mut self,
-        bname: &str,
-        mat: Mat2D,
-        parent_rgb: (u8, u8, u8),
-        parent_lt: &str,
-        parent_layer: &str,
-        depth: usize,
-        stack: &mut Vec<String>,
-    ) {
-        if depth > 6 || bname.is_empty() || stack.iter().any(|s| s == bname) {
-            return;
-        }
-        let Some(br) = self.doc.block_records.get(bname) else {
+    fn emit_primitive(&mut self, prim: &RichPrimitive) {
+        let Some(style) = self.ir.styles.get(prim.style_id()) else {
             return;
         };
-        let eff_mat = if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
-            mat.mul(&Mat2D::from_insert(-br.base_point.x, -br.base_point.y, 1.0, 1.0, 0.0))
-        } else {
-            mat
-        };
-        stack.push(bname.to_string());
-        for h in &br.entity_handles {
-            if let Some(be) = self.doc.get_entity(*h) {
-                self.draw_entity(be, eff_mat, parent_rgb, parent_lt, parent_layer, depth + 1, stack);
-            }
-        }
-        stack.pop();
-    }
+        let base_lw = self.lut.effective_lw_mul(style);
+        let clip_mask = self.clip_mask_for(prim.clip_id());
+        let mask_ref = clip_mask.as_ref();
 
-    fn draw_entity(
-        &mut self,
-        e: &EntityType,
-        mat: Mat2D,
-        parent_rgb: (u8, u8, u8),
-        parent_lt: &str,
-        parent_layer: &str,
-        depth: usize,
-        stack: &mut Vec<String>,
-    ) {
-        if !entity_is_visible(e, self.layer_states) {
-            return;
-        }
-        let c = e.common();
-        let eff_layer = self.effective_layer(&c.layer, parent_layer);
-        let eff_layer_lower = eff_layer.to_ascii_lowercase();
-        if !self
-            .layer_states
-            .get(&eff_layer_lower)
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            return;
-        }
-        if let Some(vp_frozen) = self.vp_frozen_layers {
-            if vp_frozen.contains(&eff_layer_lower) {
-                return;
-            }
-        }
-        let rgb = self.lut.resolve(c.color, eff_layer, self.layer_states, parent_rgb);
-        let mut lw_mul = self.lut.lw_mul(c.color, eff_layer, self.layer_states);
-        if (lw_mul - 1.0).abs() <= 0.02 {
-            let mm = match c.line_weight {
-                LineWeight::ByLayer => self.layer_states.get(&eff_layer_lower).and_then(|ls| ls.lineweight_mm),
-                LineWeight::Value(_) => c.line_weight.millimeters(),
-                _ => None,
-            };
-            if let Some(m) = mm.filter(|&v| v > 0.0) {
-                lw_mul = (m / 0.25).clamp(0.55, 2.8) as f32;
-            }
-        }
-        let px_scale = self.proj.px_scale() * mat.scale_est();
-        let lt_name = self.resolve_entity_linetype_name(e, eff_layer, parent_lt);
-        let dash = self.resolve_stroke_dash(&lt_name, c.linetype_scale, px_scale);
-        let alpha_u8 = transparency_to_alpha_u8(c.transparency);
-
-        match e {
-            EntityType::Line(l) => {
-                let p0 = mat.apply(l.start.x, l.start.y);
-                let p1 = mat.apply(l.end.x, l.end.y);
-                if self.subpixel_cull && (p1.0 - p0.0).hypot(p1.1 - p0.1) * self.proj.px_scale() < 0.35 {
-                    return;
-                }
-                self.stroke_world_pts_dashed(&[p0, p1], false, rgb, lw_mul, dash);
-            }
-            EntityType::LwPolyline(lp) => {
-                if lp.vertices.len() < 2 {
-                    return;
-                }
-                let n = lp.vertices.len();
-                let segs = if lp.is_closed { n } else { n - 1 };
-                let has_var_w = lp.vertices.iter().any(|v| v.start_width > 1e-6 || v.end_width > 1e-6);
-                let has_bulge = lp.vertices.iter().any(|v| v.bulge.abs() > 1e-6);
-                if has_var_w && !has_bulge && lp.constant_width <= 1e-6 {
-                    let wverts: Vec<(f64, f64, f64, f64)> = lp
-                        .vertices
-                        .iter()
-                        .map(|v| {
-                            let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
-                            let (wx, wy) = mat.apply(ox, oy);
-                            (wx, wy, v.start_width * mat.scale_est(), v.end_width * mat.scale_est())
-                        })
-                        .collect();
-                    let quads = build_var_width_quads(&wverts, lp.is_closed);
-                    if !quads.is_empty() {
-                        self.fill_world_polys(&quads, rgb, alpha_u8);
-                    }
-                    let center_pts: Vec<(f64, f64)> = wverts.iter().map(|v| (v.0, v.1)).collect();
-                    self.stroke_world_pts_dashed(&center_pts, lp.is_closed, rgb, lw_mul, dash);
-                    return;
-                }
-                let b_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-                local_pts.push(ocs_xy(lp.normal.z, lp.vertices[0].location.x, lp.vertices[0].location.y));
-                for i in 0..segs {
-                    let v0 = &lp.vertices[i];
-                    let v1 = &lp.vertices[(i + 1) % n];
-                    let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
-                    let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
-                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * b_sign, px_scale);
-                }
-                let world_pts: Vec<(f64, f64)> = local_pts.into_iter().map(|(x, y)| mat.apply(x, y)).collect();
-                let eff_mul = if lp.constant_width > 1e-6 {
-                    let cw_px = (lp.constant_width * px_scale) as f32;
-                    (cw_px / self.stroke_w.max(0.2)).clamp(lw_mul, 6.0)
+        match prim {
+            RichPrimitive::StrokePolyline {
+                pts,
+                closed,
+                width_mul,
+                constant_width_world,
+                force_solid,
+                explicit_dash_px,
+                ..
+            } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                let eff_mul = if *constant_width_world > 1e-6 {
+                    let cw_px = (*constant_width_world * self.proj.px_scale()) as f32;
+                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
                 } else {
-                    lw_mul
+                    base_lw * *width_mul
                 };
-                self.stroke_world_pts_dashed(&world_pts, lp.is_closed, rgb, eff_mul, dash);
+                let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
+                self.stroke_world_pts(pts, *closed, rgb, style.alpha, eff_mul, dash, mask_ref);
             }
-            EntityType::Polyline2D(p) => {
-                if p.vertices.len() < 2 {
+            RichPrimitive::Circle {
+                center,
+                radius,
+                width_mul,
+                force_solid,
+                ..
+            } => {
+                let r = radius.abs();
+                let r_px = r * self.proj.px_scale();
+                if r_px < 0.25 {
                     return;
                 }
-                let n = p.vertices.len();
-                let closed = p.flags.is_closed();
-                let segs = if closed { n } else { n - 1 };
-                let b_sign = if p.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let mut pts = Vec::with_capacity(n + 8);
-                pts.push(ocs_xy(p.normal.z, p.vertices[0].location.x, p.vertices[0].location.y));
-                for i in 0..segs {
-                    let v0 = &p.vertices[i];
-                    let v1 = &p.vertices[(i + 1) % n];
-                    let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
-                    let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
-                    append_bulge_arc(&mut pts, p0, p1, v0.bulge * b_sign, px_scale);
-                }
-                let wpts: Vec<(f64, f64)> = pts.into_iter().map(|(x, y)| mat.apply(x, y)).collect();
-                self.stroke_world_pts_dashed(&wpts, closed, rgb, lw_mul, dash);
-            }
-            EntityType::Polyline3D(p) if p.vertices.len() >= 2 => {
-                let wpts: Vec<(f64, f64)> = p.vertices.iter().map(|v| mat.apply(v.position.x, v.position.y)).collect();
-                self.stroke_world_pts_dashed(&wpts, p.flags.closed, rgb, lw_mul, dash);
-            }
-            EntityType::Polyline(p) if p.vertices.len() >= 2 => {
-                let wpts: Vec<(f64, f64)> = p.vertices.iter().map(|v| mat.apply(v.location.x, v.location.y)).collect();
-                self.stroke_world_pts_dashed(&wpts, p.flags.is_closed(), rgb, lw_mul, dash);
-            }
-            EntityType::Circle(ci) => {
-                let r = ci.radius.abs();
-                let r_px = r * px_scale;
-                if self.subpixel_cull && r_px < 0.25 {
-                    return;
-                }
-                let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
                 let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
                 let mut pts = Vec::with_capacity(steps);
                 for s in 0..steps {
                     let a = TAU * (s as f64) / (steps as f64);
-                    pts.push(mat.apply(cx + r * a.cos(), cy + r * a.sin()));
+                    pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
                 }
-                self.stroke_world_pts_dashed(&pts, true, rgb, lw_mul, dash);
+                let rgb = self.lut.resolve_resolved(style.color);
+                let dash = self.resolve_dash(style, *force_solid, None);
+                self.stroke_world_pts(
+                    &pts,
+                    true,
+                    rgb,
+                    style.alpha,
+                    base_lw * *width_mul,
+                    dash,
+                    mask_ref,
+                );
             }
-            EntityType::Arc(ar) => {
-                let r = ar.radius.abs();
-                let raw_diff = ar.end_angle - ar.start_angle;
-                let mut sweep = raw_diff.rem_euclid(TAU);
-                if sweep < 1e-6 {
-                    if raw_diff.abs() < 1e-4 {
-                        return;
-                    }
-                    sweep = TAU;
-                }
-                let arc_px = r * sweep * px_scale;
-                if self.subpixel_cull && arc_px < 0.3 {
-                    return;
-                }
-                let steps = ((arc_px / 3.0).ceil() as usize).clamp(6, 64);
-                let mut pts = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let a = ar.start_angle + sweep * (s as f64) / (steps as f64);
-                    let (ox, oy) = ocs_xy(ar.normal.z, ar.center.x + r * a.cos(), ar.center.y + r * a.sin());
-                    pts.push(mat.apply(ox, oy));
-                }
-                self.stroke_world_pts_dashed(&pts, false, rgb, lw_mul, dash);
-            }
-            EntityType::Ellipse(el) => {
-                let a_len = el.major_axis.x.hypot(el.major_axis.y);
-                if a_len < 1e-9 {
-                    return;
-                }
-                let b_len = a_len * el.minor_axis_ratio.abs();
-                let rot = el.major_axis.y.atan2(el.major_axis.x);
-                let (cr, sr) = (rot.cos(), rot.sin());
-                let mut sweep = el.end_parameter - el.start_parameter;
-                if sweep <= 1e-9 {
-                    sweep += TAU;
-                }
-                let steps = (((a_len * sweep * px_scale) / 3.0).ceil() as usize).clamp(12, 72);
-                let mut pts = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
-                    let lx = a_len * t.cos();
-                    let ly = b_len * t.sin();
-                    pts.push(mat.apply(el.center.x + lx * cr - ly * sr, el.center.y + lx * sr + ly * cr));
-                }
-                self.stroke_world_pts_dashed(&pts, (sweep - TAU).abs() < 1e-3, rgb, lw_mul, dash);
-            }
-            EntityType::Spline(sp) => {
-                let eval_pts = eval_spline_2d(sp);
-                if eval_pts.len() >= 2 {
-                    let wpts: Vec<(f64, f64)> = eval_pts.into_iter().map(|(x, y)| mat.apply(x, y)).collect();
-                    self.stroke_world_pts_dashed(&wpts, false, rgb, lw_mul, dash);
-                }
-            }
-            EntityType::MLine(ml) if ml.vertices.len() >= 2 => {
-                let wpts: Vec<(f64, f64)> = ml.vertices.iter().map(|v| mat.apply(v.position.x, v.position.y)).collect();
-                self.stroke_world_pts_dashed(&wpts, (ml.flags.bits() & 2) != 0, rgb, lw_mul, dash);
-            }
-            EntityType::Solid(so) => {
-                let fill_rgb = self.lut.resolve_fill(c.color, &c.layer, self.layer_states, parent_rgb);
-                let p0 = ocs_xy(so.normal.z, so.first_corner.x, so.first_corner.y);
-                let p1 = ocs_xy(so.normal.z, so.second_corner.x, so.second_corner.y);
-                let p2 = ocs_xy(so.normal.z, so.fourth_corner.x, so.fourth_corner.y);
-                let p3 = ocs_xy(so.normal.z, so.third_corner.x, so.third_corner.y);
-                let quad = vec![
-                    mat.apply(p0.0, p0.1),
-                    mat.apply(p1.0, p1.1),
-                    mat.apply(p2.0, p2.1),
-                    mat.apply(p3.0, p3.1),
-                ];
-                self.fill_world_polys(&[quad], fill_rgb, alpha_u8);
-            }
-            EntityType::Face3D(f) => {
-                let pts = vec![
-                    mat.apply(f.first_corner.x, f.first_corner.y),
-                    mat.apply(f.second_corner.x, f.second_corner.y),
-                    mat.apply(f.third_corner.x, f.third_corner.y),
-                    mat.apply(f.fourth_corner.x, f.fourth_corner.y),
-                ];
-                self.stroke_world_pts_dashed(&pts, true, rgb, lw_mul, dash);
-            }
-            EntityType::Hatch(h) => {
-                if self.subpixel_cull && h.paths.len() > 2048 {
-                    return;
-                }
-                let mut loops: Vec<Vec<(f64, f64)>> = Vec::new();
-                let mut ocs_xmin = f64::INFINITY;
-                let mut ocs_ymin = f64::INFINITY;
-                let mut ocs_xmax = f64::NEG_INFINITY;
-                let mut ocs_ymax = f64::NEG_INFINITY;
-                let mut push_ocs = |lx: f64, ly: f64, pts: &mut Vec<(f64, f64)>| {
-                    ocs_xmin = ocs_xmin.min(lx);
-                    ocs_ymin = ocs_ymin.min(ly);
-                    ocs_xmax = ocs_xmax.max(lx);
-                    ocs_ymax = ocs_ymax.max(ly);
-                    let (ox, oy) = ocs_xy(h.normal.z, lx, ly);
-                    pts.push(mat.apply(ox, oy));
-                };
-                for path in h.paths.iter().take(2048) {
-                    let mut pts: Vec<(f64, f64)> = Vec::new();
-                    for edge in &path.edges {
-                        match edge {
-                            BoundaryEdge::Line(le) => {
-                                if pts.is_empty() {
-                                    push_ocs(le.start.x, le.start.y, &mut pts);
-                                }
-                                push_ocs(le.end.x, le.end.y, &mut pts);
-                            }
-                            BoundaryEdge::Polyline(pe) => {
-                                if pe.vertices.len() >= 2 {
-                                    let n = pe.vertices.len();
-                                    let segs = if pe.is_closed { n } else { n - 1 };
-                                    let mut local = Vec::with_capacity(n + 4);
-                                    local.push((pe.vertices[0].x, pe.vertices[0].y));
-                                    for i in 0..segs {
-                                        let v0 = &pe.vertices[i];
-                                        let v1 = &pe.vertices[(i + 1) % n];
-                                        append_bulge_arc(&mut local, (v0.x, v0.y), (v1.x, v1.y), v0.z, px_scale);
-                                    }
-                                    for (lx, ly) in local {
-                                        push_ocs(lx, ly, &mut pts);
-                                    }
-                                }
-                            }
-                            BoundaryEdge::CircularArc(ca) => {
-                                let mut sweep = (ca.end_angle - ca.start_angle).rem_euclid(TAU);
-                                if sweep < 1e-6 {
-                                    sweep = TAU;
-                                }
-                                let steps = ((sweep * 8.0).ceil() as usize).clamp(3, 24);
-                                for s in 0..=steps {
-                                    let a = if ca.counter_clockwise {
-                                        ca.start_angle + sweep * (s as f64) / (steps as f64)
-                                    } else {
-                                        -ca.start_angle - sweep * (s as f64) / (steps as f64)
-                                    };
-                                    push_ocs(ca.center.x + ca.radius * a.cos(), ca.center.y + ca.radius * a.sin(), &mut pts);
-                                }
-                            }
-                            BoundaryEdge::EllipticArc(ea) => {
-                                let a_len = ea.major_axis_endpoint.x.hypot(ea.major_axis_endpoint.y);
-                                if a_len > 1e-9 {
-                                    let b_len = a_len * ea.minor_axis_ratio.abs();
-                                    let rot = ea.major_axis_endpoint.y.atan2(ea.major_axis_endpoint.x);
-                                    let (cr, sr) = (rot.cos(), rot.sin());
-                                    let mut sweep = (ea.end_angle - ea.start_angle).rem_euclid(TAU);
-                                    if sweep < 1e-6 {
-                                        sweep = TAU;
-                                    }
-                                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 24);
-                                    for s in 0..=steps {
-                                        let t = if ea.counter_clockwise {
-                                            ea.start_angle + sweep * (s as f64) / (steps as f64)
-                                        } else {
-                                            -ea.start_angle - sweep * (s as f64) / (steps as f64)
-                                        };
-                                        let ex = a_len * t.cos();
-                                        let ey = b_len * t.sin();
-                                        push_ocs(ea.center.x + ex * cr - ey * sr, ea.center.y + ex * sr + ey * cr, &mut pts);
-                                    }
-                                }
-                            }
-                            BoundaryEdge::Spline(se) => {
-                                for cp in &se.control_points {
-                                    push_ocs(cp.x, cp.y, &mut pts);
-                                }
-                            }
-                        }
-                    }
-                    if pts.len() >= 3 {
-                        loops.push(pts);
-                    }
-                }
-                if !loops.is_empty() {
-                    let fill_rule = match h.style {
-                        HatchStyleType::Ignore => FillRule::Winding,
-                        _ => FillRule::EvenOdd,
-                    };
-                    if h.is_solid || h.gradient_color.enabled {
-                        let fill_rgb = if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-                            self.lut.resolve_fill(h.gradient_color.colors[0].color, &c.layer, self.layer_states, parent_rgb)
-                        } else {
-                            self.lut.resolve_fill(c.color, &c.layer, self.layer_states, parent_rgb)
-                        };
-                        self.fill_world_polys_rule(&loops, fill_rgb, alpha_u8, fill_rule);
-                    } else if let Some(pat_segs) = generate_hatch_pattern_segments(
-                        h,
-                        (ocs_xmin, ocs_ymin, ocs_xmax, ocs_ymax),
-                        px_scale,
-                        2500,
-                    ) {
-                        let mut bpb = PathBuilder::new();
-                        let mut any_b = false;
-                        for pts in &loops {
-                            if pts.len() < 3 {
-                                continue;
-                            }
-                            let (x0, y0) = self.proj.to_px(pts[0].0, pts[0].1);
-                            if !x0.is_finite() || !y0.is_finite() {
-                                continue;
-                            }
-                            bpb.move_to(x0, y0);
-                            for &(wx, wy) in &pts[1..pts.len().min(65536)] {
-                                let (px, py) = self.proj.to_px(wx, wy);
-                                if px.is_finite() && py.is_finite() {
-                                    bpb.line_to(px, py);
-                                }
-                            }
-                            bpb.close();
-                            any_b = true;
-                        }
-                        if any_b {
-                            if let Some(bpath) = bpb.finish() {
-                                if let Some(mut hmask) = Mask::new(self.pixmap.width(), self.pixmap.height()) {
-                                    hmask.fill_path(&bpath, fill_rule, true, Transform::identity());
-                                    if let Some(ref outer) = self.clip_mask {
-                                        for (m, &o) in hmask.data_mut().iter_mut().zip(outer.data().iter()) {
-                                            *m = ((*m as u16 * o as u16) / 255) as u8;
-                                        }
-                                    }
-                                    let mut lpb = PathBuilder::new();
-                                    let mut any_l = false;
-                                    for ((x0, y0), (x1, y1)) in pat_segs {
-                                        let (ox0, oy0) = ocs_xy(h.normal.z, x0, y0);
-                                        let (ox1, oy1) = ocs_xy(h.normal.z, x1, y1);
-                                        let (wx0, wy0) = mat.apply(ox0, oy0);
-                                        let (wx1, wy1) = mat.apply(ox1, oy1);
-                                        let (px0, py0) = self.proj.to_px(wx0, wy0);
-                                        let (px1, py1) = self.proj.to_px(wx1, wy1);
-                                        if px0.is_finite() && py0.is_finite() && px1.is_finite() && py1.is_finite() {
-                                            lpb.move_to(px0, py0);
-                                            lpb.line_to(px1, py1);
-                                            any_l = true;
-                                        }
-                                    }
-                                    if any_l {
-                                        if let Some(lpath) = lpb.finish() {
-                                            let mut paint = Paint::default();
-                                            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha_u8));
-                                            paint.anti_alias = true;
-                                            let st = Stroke {
-                                                width: (self.stroke_w * 0.62).max(0.45),
-                                                line_cap: LineCap::Butt,
-                                                ..Stroke::default()
-                                            };
-                                            self.pixmap.stroke_path(&lpath, &paint, &st, Transform::identity(), Some(&hmask));
-                                            self.drawn += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        self.fill_world_polys(&loops, rgb, 36);
-                    }
-                }
-            }
-            EntityType::Leader(ld) if ld.vertices.len() >= 2 => {
-                let wpts: Vec<(f64, f64)> = ld
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (ox, oy) = ocs_xy(ld.normal.z, v.x, v.y);
-                        mat.apply(ox, oy)
-                    })
-                    .collect();
-                self.stroke_world_pts(&wpts, false, rgb, 1.0);
-            }
-            EntityType::MultiLeader(ml) => {
-                for root in &ml.context.leader_roots {
-                    let conn = mat.apply(root.connection_point.x, root.connection_point.y);
-                    for line in &root.lines {
-                        let mut wpts: Vec<(f64, f64)> = line.points.iter().map(|p| mat.apply(p.x, p.y)).collect();
-                        if !wpts.is_empty() {
-                            let last = wpts[wpts.len() - 1];
-                            if (last.0 - conn.0).hypot(last.1 - conn.1) > 1e-6 {
-                                wpts.push(conn);
-                            }
-                            if wpts.len() >= 2 {
-                                self.stroke_world_pts(&wpts, false, rgb, 1.0);
-                            }
-                        }
-                    }
-                    let ld = root.landing_distance.abs();
-                    if ld > 1e-6 {
-                        let end = mat.apply(root.connection_point.x + root.direction.x * ld, root.connection_point.y + root.direction.y * ld);
-                        self.stroke_world_pts(&[conn, end], false, rgb, 1.0);
-                    }
-                }
-                let txt = strip_mtext_formatting(&ml.context.text_string);
-                if !txt.is_empty() {
-                    let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
-                    let eff_rot = effective_text_rot(ml.context.text_rotation, ml.context.text_normal.z, &mat);
-                    self.draw_text_styled(&txt, wx, wy, ml.context.text_height * mat.scale_est(), eff_rot, 0.78, 0.0, 0.5, rgb);
-                }
-            }
-            EntityType::Dimension(d) => {
-                let base = d.base();
-                if !base.block_name.is_empty() && self.doc.block_records.get(&base.block_name).is_some() {
-                    self.draw_block(&base.block_name, mat, rgb, &lt_name, eff_layer, depth, stack);
+            RichPrimitive::StrokeSegments {
+                segments,
+                width_mul,
+                force_solid,
+                hatch_clip_loops,
+                ..
+            } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                let dash = self.resolve_dash(style, *force_solid, None);
+                let eff_mul = if hatch_clip_loops.is_some() {
+                    *width_mul
                 } else {
-                    let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                    let m = d.measurement();
-                    let shown = if m.is_finite() {
-                        format_dim_override_text(&ov, m)
-                    } else if !ov.is_empty() && ov != "<>" {
-                        ov
-                    } else {
-                        String::new()
-                    };
-                    if !shown.is_empty() {
-                        let (wx, wy) = mat.apply(base.text_middle_point.x, base.text_middle_point.y);
-                        let eff_rot = effective_text_rot(base.text_rotation, base.normal.z, &mat);
-                        self.draw_text_styled(&shown, wx, wy, 2.5 * mat.scale_est(), eff_rot, 0.8, 0.5, 0.5, rgb);
-                    }
-                }
+                    base_lw * *width_mul
+                };
+                self.stroke_segments(
+                    segments,
+                    hatch_clip_loops.as_ref(),
+                    rgb,
+                    style.alpha,
+                    eff_mul,
+                    dash,
+                    mask_ref,
+                );
             }
-            EntityType::Table(tb) => {
-                let has_blk = !tb.block_name.is_empty()
-                    && self
-                        .doc
-                        .block_records
-                        .get(&tb.block_name)
-                        .map(|br| !br.entity_handles.is_empty())
-                        .unwrap_or(false);
-                if has_blk {
-                    let tmat = mat.mul(&Mat2D::from_insert(tb.insertion_point.x, tb.insertion_point.y, 1.0, 1.0, 0.0));
-                    self.draw_block(&tb.block_name, tmat, rgb, &lt_name, eff_layer, depth, stack);
-                } else if let Some(layout) = MergedTableLayout::from_table(tb) {
-                    for (x0, x1, y) in layout.horiz_segments() {
-                        self.stroke_world_pts(&[mat.apply(x0, y), mat.apply(x1, y)], false, rgb, 0.85);
-                    }
-                    for (x, y0, y1) in layout.vert_segments() {
-                        self.stroke_world_pts(&[mat.apply(x, y0), mat.apply(x, y1)], false, rgb, 0.85);
-                    }
-                    let base_ch = layout.base_text_height(tb);
-                    for (ri, row) in tb.rows.iter().enumerate() {
-                        for (ci, cell) in row.cells.iter().enumerate() {
-                            let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
-                                continue;
-                            };
-                            let ctxt = resolve_table_cell_text(self.doc, cell);
-                            if !ctxt.is_empty() {
-                                let cw = (rx1 - rx0).abs().max(1.0);
-                                let rh = (ry_top - ry_bot).abs().max(1.0);
-                                let cx = 0.5 * (rx0 + rx1);
-                                let cy = 0.5 * (ry_top + ry_bot);
-                                let wf = 0.80f64;
-                                let (eff_ch, wrapped) = fit_table_cell_lines(&ctxt, cw, rh, base_ch, wf);
-                                let line_step = eff_ch * 1.24;
-                                let n_l = wrapped.len() as f64;
-                                for (li, line) in wrapped.iter().enumerate() {
-                                    let dy = ((n_l - 1.0) * 0.5 - (li as f64)) * line_step;
-                                    let (wx, wy) = mat.apply(cx, cy + dy);
-                                    self.draw_text_styled(line, wx, wy, eff_ch * mat.scale_est(), 0.0, wf, 0.5, 0.5, rgb);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            EntityType::Text(t) => {
-                let underlined = cad_text_has_underline(&t.value);
-                let font_name = self.style_font_name(&t.style);
-                let txt = decode_cad_text_with_font_rs(&t.value, font_name).trim().to_string();
-                if !txt.is_empty() {
-                    let v_align_default = match t.vertical_alignment {
-                        TextVerticalAlignment::Top => 1.0f32,
-                        TextVerticalAlignment::Middle => 0.5f32,
-                        _ => 0.0f32,
-                    };
-                    let (base_wf, eff_h) = resolve_style_wf_h(self.text_styles, &t.style, Some(t.width_factor), t.height, 0.88);
-                    let (wf, align_x, align_y) = match t.horizontal_alignment {
-                        TextHorizontalAlignment::Center => (base_wf, 0.5f32, v_align_default),
-                        TextHorizontalAlignment::Middle => (base_wf, 0.5f32, 0.5f32),
-                        TextHorizontalAlignment::Right => (base_wf, 1.0f32, v_align_default),
-                        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => {
-                            let p0 = t.insertion_point;
-                            let p1 = t.alignment_point.unwrap_or(p0);
-                            let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-                            let n_ch = txt.chars().count().max(1) as f64;
-                            let fit_wf = if span > 1e-3 && eff_h > 1e-6 {
-                                (span / (n_ch * eff_h * 0.92)).clamp(0.4, 1.4)
-                            } else {
-                                base_wf
-                            };
-                            (fit_wf, 0.0f32, v_align_default)
-                        }
-                        _ => (base_wf, 0.0f32, v_align_default),
-                    };
-                    let (ox, oy) = text_anchor_ocs(t);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    let eff_rot = effective_text_rot(t.rotation, t.normal.z, &mat);
-                    self.draw_text_with_style(
-                        Some(&t.style),
-                        &txt,
-                        wx,
-                        wy,
-                        eff_h * mat.scale_est(),
-                        eff_rot,
-                        wf,
-                        align_x,
-                        align_y,
-                        underlined,
-                        rgb,
-                    );
-                }
-            }
-            EntityType::MText(m) => {
-                let underlined = cad_text_has_underline(&m.value);
-                let font_name = self.style_font_name(&m.style);
-                let raw = decode_cad_text_with_font_rs(&m.value, font_name);
-                let (base_wf, base_h) = resolve_style_wf_h(self.text_styles, &m.style, None, m.height, 0.78);
-                let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
-                let mtext_rgb = if let Some(aci) = extract_mtext_inline_aci(&raw) {
-                    let oc = match aci {
-                        0 => Color::ByBlock,
-                        256 => Color::ByLayer,
-                        idx => Color::from_index(idx),
-                    };
-                    self.lut.resolve(oc, eff_layer, self.layer_states, parent_rgb)
+            RichPrimitive::FilledContours {
+                contours,
+                fill_rule,
+                use_fill_palette,
+                alpha_override,
+                ..
+            } => {
+                let rgb = if *use_fill_palette {
+                    self.lut.resolve_fill_resolved(style.color)
                 } else {
-                    rgb
+                    self.lut.resolve_resolved(style.color)
                 };
-                let mut lines: Vec<String> = Vec::new();
-                for part in raw.replace("\\p", "\\P").split("\\P") {
-                    let clean = strip_mtext_formatting_with_font(part, font_name);
-                    if !clean.is_empty() {
-                        lines.push(clean);
-                    }
-                }
-                if lines.is_empty() {
-                    return;
-                }
-                let lines: Vec<String> = lines.into_iter().take(48).collect();
-                let (align_x, v_mode) = match m.attachment_point {
-                    AttachmentPoint::TopLeft => (0.0f32, 0u8),
-                    AttachmentPoint::TopCenter => (0.5f32, 0u8),
-                    AttachmentPoint::TopRight => (1.0f32, 0u8),
-                    AttachmentPoint::MiddleLeft => (0.0f32, 1u8),
-                    AttachmentPoint::MiddleCenter => (0.5f32, 1u8),
-                    AttachmentPoint::MiddleRight => (1.0f32, 1u8),
-                    AttachmentPoint::BottomLeft => (0.0f32, 2u8),
-                    AttachmentPoint::BottomCenter => (0.5f32, 2u8),
-                    AttachmentPoint::BottomRight => (1.0f32, 2u8),
-                };
-                let h_world = h_eff * mat.scale_est();
-                let line_step = h_eff * 1.32;
-                let n_lines = lines.len() as f64;
-                let cr = m.rotation.cos();
-                let sr = m.rotation.sin();
-                let eff_rot = effective_text_rot(m.rotation, m.normal.z, &mat);
-                for (li, line) in lines.iter().enumerate() {
-                    let local_dy = match v_mode {
-                        0 => -((li as f64) + 0.5) * line_step,
-                        1 => ((n_lines - 1.0) * 0.5 - (li as f64)) * line_step,
-                        _ => ((n_lines - 1.0) - (li as f64) + 0.5) * line_step,
+                let alpha = alpha_override.unwrap_or(style.alpha);
+                self.fill_contours(contours, rgb, alpha, *fill_rule, mask_ref);
+            }
+            RichPrimitive::WipeoutMask { polygon, .. } => {
+                if !self.transparent_bg {
+                    let bg_rgb = if self.lut.theme == ThemeMode::Dark {
+                        (0, 0, 0)
+                    } else {
+                        (255, 255, 255)
                     };
-                    let lx = m.insertion_point.x - local_dy * sr;
-                    let ly = m.insertion_point.y + local_dy * cr;
-                    let (wx, wy) = mat.apply(lx, ly);
-                    self.draw_text_with_style(
-                        Some(&m.style),
-                        line,
-                        wx,
-                        wy,
-                        h_world,
-                        eff_rot,
-                        wf,
-                        align_x,
-                        0.5,
-                        underlined,
-                        mtext_rgb,
+                    self.fill_contours(
+                        std::slice::from_ref(polygon),
+                        bg_rgb,
+                        255,
+                        RichFillRule::EvenOdd,
+                        mask_ref,
                     );
                 }
             }
-            EntityType::AttributeEntity(att) => self.draw_attribute(att, mat, parent_rgb, parent_layer),
-            EntityType::Tolerance(tol) => {
-                let txt = strip_mtext_formatting(&tol.text);
-                if !txt.is_empty() {
-                    let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-                    let rot = effective_text_rot(
-                        tol.direction.y.atan2(tol.direction.x),
-                        tol.normal.z,
-                        &mat,
-                    );
-                    self.draw_text_styled(&txt, wx, wy, 3.0 * mat.scale_est(), rot, 0.85, 0.0, 0.5, rgb);
-                }
+            RichPrimitive::RasterQuad { spec, decoded, .. } => {
+                self.draw_raster_quad(spec, decoded, mask_ref);
             }
-            EntityType::Point(pt) => {
-                let (wx, wy) = mat.apply(pt.location.x, pt.location.y);
+            RichPrimitive::PointMarker { pos, .. } => {
+                let rgb = self.lut.resolve_resolved(style.color);
                 let d = 1.6 / self.proj.px_scale().max(1e-9);
-                self.stroke_world_pts(&[(wx - d, wy), (wx + d, wy)], false, rgb, 0.75);
-                self.stroke_world_pts(&[(wx, wy - d), (wx, wy + d)], false, rgb, 0.75);
+                self.stroke_world_pts(
+                    &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
+                    false,
+                    rgb,
+                    style.alpha,
+                    0.75,
+                    None,
+                    mask_ref,
+                );
+                self.stroke_world_pts(
+                    &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
+                    false,
+                    rgb,
+                    style.alpha,
+                    0.75,
+                    None,
+                    mask_ref,
+                );
             }
-            EntityType::Mesh(_)
-            | EntityType::PolyfaceMesh(_)
-            | EntityType::PolygonMesh(_) => {
-                let edges = collect_mesh_wireframe_edges(e);
-                for (p0, p1) in edges {
-                    self.stroke_world_pts_dashed(
-                        &[mat.apply(p0.0, p0.1), mat.apply(p1.0, p1.1)],
-                        false,
-                        rgb,
-                        lw_mul,
-                        dash.clone(),
-                    );
-                }
+            RichPrimitive::PositionedText {
+                text,
+                anchor_world,
+                height_world,
+                width_factor,
+                rotation_rad,
+                align_x,
+                align_y,
+                underlined,
+                primary_font,
+                big_font,
+                ..
+            } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                self.draw_text_with_shx(
+                    primary_font,
+                    big_font,
+                    text,
+                    anchor_world[0],
+                    anchor_world[1],
+                    *height_world,
+                    *rotation_rad,
+                    *width_factor,
+                    *align_x,
+                    *align_y,
+                    *underlined,
+                    rgb,
+                    mask_ref,
+                );
             }
-            EntityType::RasterImage(img) => {
-                let w_px = img.size.x;
-                let h_px = img.size.y;
-                if w_px.is_finite() && h_px.is_finite() && w_px > 0.0 && h_px > 0.0 {
-                    let ux = img.u_vector.x * w_px;
-                    let uy = img.u_vector.y * w_px;
-                    let vx = img.v_vector.x * h_px;
-                    let vy = img.v_vector.y * h_px;
-                    let p0 = mat.apply(img.insertion_point.x, img.insertion_point.y);
-                    let p1 = mat.apply(img.insertion_point.x + ux, img.insertion_point.y + uy);
-                    let p2 = mat.apply(img.insertion_point.x + ux + vx, img.insertion_point.y + uy + vy);
-                    let p3 = mat.apply(img.insertion_point.x + vx, img.insertion_point.y + vy);
-                    let border_rgb = (138, 152, 172);
-                    let cross_rgb = (206, 214, 224);
-                    let bdash = StrokeDash::new(vec![6.0, 4.0], 0.0);
-                    self.stroke_world_pts_dashed(&[p0, p1, p2, p3], true, border_rgb, 1.0, bdash);
-                    self.stroke_world_pts(&[p0, p2], false, cross_rgb, 0.7);
-                    self.stroke_world_pts(&[p1, p3], false, cross_rgb, 0.7);
-                }
-            }
-            EntityType::Extended(_) | EntityType::Unknown(_) => {
-                if let Some(pf) = extract_proxy_fallback(e) {
-                    if !pf.polylines.is_empty() || !pf.texts.is_empty() {
-                        for poly in &pf.polylines {
-                            if poly.len() >= 2 {
-                                let wpts: Vec<(f64, f64)> =
-                                    poly.iter().map(|&(x, y)| mat.apply(x, y)).collect();
-                                self.stroke_world_pts_dashed(&wpts, false, rgb, lw_mul, dash.clone());
-                            }
-                        }
-                        let eff_rot = effective_text_rot(0.0, 1.0, &mat);
-                        for (tx, ty, th, txt) in &pf.texts {
-                            let trimmed = txt.trim();
-                            if !trimmed.is_empty() {
-                                let (wx, wy) = mat.apply(*tx, *ty);
-                                self.draw_text_styled(
-                                    trimmed,
-                                    wx,
-                                    wy,
-                                    th.abs().max(1.0) * mat.scale_est(),
-                                    eff_rot,
-                                    0.85,
-                                    0.0,
-                                    0.0,
-                                    rgb,
-                                );
-                            }
-                        }
-                    } else if let Some(((x0, y0), (x1, y1))) = pf.bounds {
-                        let corners = [
-                            mat.apply(x0, y0),
-                            mat.apply(x1, y0),
-                            mat.apply(x1, y1),
-                            mat.apply(x0, y1),
-                        ];
-                        self.stroke_world_pts_dashed(&corners, true, rgb, lw_mul, dash);
-                    }
-                }
-            }
-            EntityType::Wipeout(w) => {
-                let verts = w.world_boundary_vertices();
-                if verts.len() >= 3 {
-                    let poly: Vec<(f64, f64)> = verts.iter().map(|v| mat.apply(v.x, v.y)).collect();
-                    let bg_rgb = if self.lut.theme == ThemeMode::Dark { (0, 0, 0) } else { (255, 255, 255) };
-                    self.fill_world_polys(&[poly], bg_rgb, 255);
-                }
-            }
-            EntityType::Insert(ins) => {
-                let old_mask = self.clip_mask.clone();
-                if let Some((cx0, cy0, cx1, cy1)) =
-                    resolve_insert_xclip_wcs_indexed(self.doc, self.xclip_map, ins)
-                {
-                    let corners = [
-                        mat.apply(cx0, cy0),
-                        mat.apply(cx1, cy0),
-                        mat.apply(cx1, cy1),
-                        mat.apply(cx0, cy1),
-                    ];
-                    if let Some(m) = self.build_quad_clip_mask(corners) {
-                        self.clip_mask = Some(m);
-                    }
-                }
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                let cr = ins.rotation.cos();
-                let sr = ins.rotation.sin();
-                let eff_sx = mir * ins.x_scale();
-                let eff_rot = mir * ins.rotation;
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let gx = (c as f64) * ins.column_spacing;
-                        let gy = (r as f64) * ins.row_spacing;
-                        let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
-                        let oy = ins.insert_point.y + gx * sr + gy * cr;
-                        let sub_mat = mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
-                        self.draw_block(&ins.block_name, sub_mat, rgb, &lt_name, eff_layer, depth, stack);
-                    }
-                }
-                self.clip_mask = old_mask;
-                for att in &ins.attributes {
-                    self.draw_attribute(att, mat, rgb, eff_layer);
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -2841,6 +2260,12 @@ pub struct TilePyramidOutcome {
     pub indexed_entities: usize,
     pub indexed_labels: usize,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gcp_fit: Option<GcpFitInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geojson_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_count: Option<usize>,
 }
 
 fn escape_html_text(s: &str) -> String {
@@ -3007,7 +2432,9 @@ const TILE_META = {meta_json};
         document.getElementById('op-val').textContent = v + '%';
       }});
 
-      const epsgLabel = TILE_META.epsg ? ('EPSG:' + TILE_META.epsg) : 'GeoRSS ENU';
+      const epsgLabel = TILE_META.gcp_fit
+        ? ('GCP 4-param (n=' + TILE_META.gcp_fit.count + ', RMS ' + TILE_META.gcp_fit.rms_m.toFixed(2) + 'm)')
+        : (TILE_META.epsg ? ('EPSG:' + TILE_META.epsg) : 'GeoRSS ENU');
       const updateHUD = (ll) => {{
         zoomBadge.textContent = 'Z ' + map.getZoom();
         const coord = ll ? ('Lon ' + ll.lng.toFixed(6) + ', Lat ' + ll.lat.toFixed(6)) : 'Hover map';
@@ -3079,47 +2506,47 @@ const TILE_META = {meta_json};
     )
 }
 
-fn collect_text_label_points(
-    raw_items: &[RawTileItem<'_>],
+fn collect_text_label_points_from_ir(
+    ir: &RichSceneIR,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
 ) -> Vec<(f64, f64, String)> {
     let mut out = Vec::new();
-    for item in raw_items {
-        let mat = &item.mat;
-        match item.source {
-            TileSource::Entity(EntityType::Text(t)) => {
-                let clean: String = decode_cad_text_rs(&t.value)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if clean.is_empty() {
+    let mut seen_groups: HashSet<u32> = HashSet::new();
+    for prim in &ir.primitives {
+        if let RichPrimitive::PositionedText {
+            text,
+            anchor_world,
+            is_label,
+            label_group,
+            group_full_text,
+            group_anchor_world,
+            ..
+        } = prim
+        {
+            if !*is_label {
+                continue;
+            }
+            if let Some(gid) = *label_group {
+                if !seen_groups.insert(gid) {
                     continue;
                 }
-                let (ox, oy) = text_anchor_ocs(t);
-                let (wx, wy) = mat.apply(ox, oy);
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                if rx.is_finite() && ry.is_finite() {
-                    out.push((rx, ry, clean));
-                }
             }
-            TileSource::Entity(EntityType::MText(m)) => {
-                let clean: String = strip_mtext_formatting(&m.value)
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if clean.is_empty() {
-                    continue;
-                }
-                let (ox, oy) = ocs_xy(m.normal.z, m.insertion_point.x, m.insertion_point.y);
-                let (wx, wy) = mat.apply(ox, oy);
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                if rx.is_finite() && ry.is_finite() {
-                    out.push((rx, ry, clean));
-                }
+            let src = group_full_text.as_deref().unwrap_or(text.as_str());
+            let clean: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean.is_empty() {
+                continue;
             }
-            _ => {}
+            let a = group_anchor_world.unwrap_or(*anchor_world);
+            let (rx, ry) = if do_rot {
+                rot_xy(a[0], a[1], cos_a, sin_a)
+            } else {
+                (a[0], a[1])
+            };
+            if rx.is_finite() && ry.is_finite() {
+                out.push((rx, ry, clean));
+            }
         }
     }
     out
@@ -3157,8 +2584,9 @@ fn build_tiles_index(
     index
 }
 
+
 /// Generate a multi-zoom Slippy XYZ (`geo_xyz`) or Local Deep-Zoom (`local_deepzoom`) tile pyramid
-/// using an `rstar` R*-Tree spatial index and `rayon` multi-core parallel rasterization.
+/// using an `rstar` R*-Tree spatial index over `RichSceneIR` and `rayon` multi-core parallel rasterization.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tiles_rs(
     path_str: &str,
@@ -3191,6 +2619,221 @@ pub fn generate_tiles_rs(
     )
 }
 
+fn export_ir_to_geojson(
+    ir: &RichSceneIR,
+    mapper: Option<&CadGeoMapper>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    out_path: &Path,
+) -> Result<usize, String> {
+    const MAX_GEOJSON_FEATURES: usize = 100_000;
+    let r7 = |v: f64| (v * 10_000_000.0).round() / 10_000_000.0;
+    let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    let to_xy = |x: f64, y: f64| -> Option<[f64; 2]> {
+        let (rx, ry) = if do_rot {
+            rot_xy(x, y, cos_a, sin_a)
+        } else {
+            (x, y)
+        };
+        let (ox, oy) = if let Some(m) = mapper {
+            let (lon, lat) = m.cad_to_wgs84(rx, ry);
+            (r7(lon), r7(lat))
+        } else {
+            (r4(rx), r4(ry))
+        };
+        if ox.is_finite() && oy.is_finite() {
+            Some([ox, oy])
+        } else {
+            None
+        }
+    };
+
+    let layer_of = |sid: crate::rich_ir::StyleId| -> &str {
+        ir.styles
+            .get(sid)
+            .map(|s| s.layer_name.as_str())
+            .unwrap_or("0")
+    };
+    let mut features: Vec<serde_json::Value> = Vec::with_capacity(ir.primitives.len().min(4096));
+    let mut seen_label_groups: HashSet<u32> = HashSet::new();
+
+    for prim in &ir.primitives {
+        if features.len() >= MAX_GEOJSON_FEATURES {
+            break;
+        }
+        match prim {
+            RichPrimitive::StrokePolyline {
+                pts,
+                closed,
+                style,
+                ..
+            } => {
+                let layer = layer_of(*style);
+                let mut coords: Vec<[f64; 2]> =
+                    pts.iter().filter_map(|p| to_xy(p[0], p[1])).collect();
+                if coords.len() < 2 {
+                    continue;
+                }
+                if *closed && coords.len() >= 3 {
+                    if let Some(&first) = coords.first() {
+                        if coords.last() != Some(&first) {
+                            coords.push(first);
+                        }
+                    }
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "Polygon", "coordinates": [coords] },
+                        "properties": { "layer": layer, "etype": "LWPOLYLINE", "closed": true }
+                    }));
+                } else {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "LineString", "coordinates": coords },
+                        "properties": { "layer": layer, "etype": "POLYLINE", "closed": false }
+                    }));
+                }
+            }
+            RichPrimitive::Circle {
+                center,
+                radius,
+                style,
+                ..
+            } => {
+                let layer = layer_of(*style);
+                if !radius.is_finite() || *radius <= 1e-9 {
+                    continue;
+                }
+                let mut ring: Vec<[f64; 2]> = Vec::with_capacity(33);
+                for i in 0..=32 {
+                    let ang = std::f64::consts::TAU * (i as f64) / 32.0;
+                    if let Some(pt) =
+                        to_xy(center[0] + radius * ang.cos(), center[1] + radius * ang.sin())
+                    {
+                        ring.push(pt);
+                    }
+                }
+                if ring.len() >= 4 {
+                    if let Some(&first) = ring.first() {
+                        if ring.last() != Some(&first) {
+                            ring.push(first);
+                        }
+                    }
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "Polygon", "coordinates": [ring] },
+                        "properties": { "layer": layer, "etype": "CIRCLE", "radius": r4(*radius) }
+                    }));
+                }
+            }
+            RichPrimitive::StrokeSegments {
+                segments, style, ..
+            } => {
+                let layer = layer_of(*style);
+                let mut lines: Vec<Vec<[f64; 2]>> = Vec::with_capacity(segments.len().min(512));
+                for &(p0, p1) in segments.iter().take(2048) {
+                    if let (Some(a), Some(b)) = (to_xy(p0[0], p0[1]), to_xy(p1[0], p1[1])) {
+                        lines.push(vec![a, b]);
+                    }
+                }
+                if !lines.is_empty() {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "MultiLineString", "coordinates": lines },
+                        "properties": { "layer": layer, "etype": "SEGMENTS" }
+                    }));
+                }
+            }
+            RichPrimitive::FilledContours {
+                contours, style, ..
+            } => {
+                let layer = layer_of(*style);
+                let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
+                for c in contours {
+                    let mut ring: Vec<[f64; 2]> =
+                        c.iter().filter_map(|p| to_xy(p[0], p[1])).collect();
+                    if ring.len() >= 3 {
+                        if let Some(&first) = ring.first() {
+                            if ring.last() != Some(&first) {
+                                ring.push(first);
+                            }
+                        }
+                        rings.push(ring);
+                    }
+                }
+                if !rings.is_empty() {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "Polygon", "coordinates": rings },
+                        "properties": { "layer": layer, "etype": "HATCH" }
+                    }));
+                }
+            }
+            RichPrimitive::PositionedText {
+                text,
+                anchor_world,
+                style,
+                is_label,
+                label_group,
+                group_full_text,
+                group_anchor_world,
+                ..
+            } => {
+                let layer = layer_of(*style);
+                if !*is_label {
+                    continue;
+                }
+                if let Some(gid) = *label_group {
+                    if !seen_label_groups.insert(gid) {
+                        continue;
+                    }
+                }
+                let txt = group_full_text
+                    .as_deref()
+                    .unwrap_or(text.as_str())
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if txt.is_empty() {
+                    continue;
+                }
+                let a = group_anchor_world.unwrap_or(*anchor_world);
+                if let Some(pt) = to_xy(a[0], a[1]) {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "Point", "coordinates": pt },
+                        "properties": { "layer": layer, "etype": "TEXT", "text": txt }
+                    }));
+                }
+            }
+            RichPrimitive::PointMarker { pos, style, .. } => {
+                let layer = layer_of(*style);
+                if let Some(pt) = to_xy(pos[0], pos[1]) {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": { "type": "Point", "coordinates": pt },
+                        "properties": { "layer": layer, "etype": "POINT" }
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let count = features.len();
+    let fc = serde_json::json!({
+        "type": "FeatureCollection",
+        "crs_mode": if mapper.is_some() { "WGS84" } else { "CAD_LOCAL" },
+        "feature_count": count,
+        "features": features,
+    });
+    let text = serde_json::to_string(&fc)
+        .map_err(|e| format!("serialize features.geojson failed: {e}"))?;
+    fs::write(out_path, text)
+        .map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
+    Ok(count)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tiles_with_shx_rs(
     path_str: &str,
@@ -3207,11 +2850,51 @@ pub fn generate_tiles_with_shx_rs(
     ctb_path: Option<&str>,
     shx_dir: Option<&str>,
 ) -> Result<TilePyramidOutcome, String> {
+    generate_tiles_with_opts_rs(
+        path_str,
+        out_dir,
+        layout_arg,
+        auto_rotate,
+        theme,
+        min_zoom,
+        max_zoom,
+        tile_size,
+        format,
+        epsg_override,
+        font_path,
+        ctb_path,
+        shx_dir,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_tiles_with_opts_rs(
+    path_str: &str,
+    out_dir: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    min_zoom: u32,
+    max_zoom: u32,
+    tile_size: u32,
+    format: &str,
+    epsg_override: Option<u32>,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    shx_dir: Option<&str>,
+    gcps: &[GcpPoint],
+) -> Result<TilePyramidOutcome, String> {
     let t0 = Instant::now();
     let fmt = match format.to_ascii_lowercase().as_str() {
         "png" => "png",
         "jpg" | "jpeg" => "jpg",
-        other => return Err(format!("UnsupportedTileFormat: '{other}' (expected 'png' or 'jpg')")),
+        "geojson" => "geojson",
+        other => {
+            return Err(format!(
+                "UnsupportedTileFormat: '{other}' (expected 'png', 'jpg', or 'geojson')"
+            ))
+        }
     };
     let tile_size = tile_size.clamp(128, 1024);
     let min_z = min_zoom.min(22);
@@ -3219,8 +2902,6 @@ pub fn generate_tiles_with_shx_rs(
 
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
-    let layer_states = build_layer_states(&doc);
-    let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
 
     let geodata = extract_geodata_rs(&doc, Some(path));
     let georss_pt = geodata
@@ -3231,239 +2912,124 @@ pub fn generate_tiles_with_shx_rs(
                 _ => None,
             })
         })
-        .or_else(|| {
-            scan_dxf_geodata_file(path).and_then(|r| parse_georss_point(&r.geo_rss_tag))
-        });
+        .or_else(|| scan_dxf_geodata_file(path).and_then(|r| parse_georss_point(&r.geo_rss_tag)));
 
-    let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
-    let xclip_map = XClipMap::from_doc(&doc);
+    // Unrotated prepared layout first so geographic-degree detection works cleanly
+    let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
+    let raw_cad_bbox = raw_prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0));
 
-    // Compute unrotated raw CAD bbox first so geographic-degree detection works cleanly
-    let mut raw_boxes = Vec::new();
-    for &e in &ents {
-        if !entity_is_visible(e, &layer_states) {
-            continue;
-        }
-        if let Some(eb) = entity_bbox_rotated_indexed(
-            &doc,
-            e,
-            &blk_bboxes,
-            Some(&xclip_map),
-            1.0,
-            0.0,
-            false,
-        ) {
-            raw_boxes.push(eb);
-        }
-    }
-    let raw_cad_bbox = if let Some(sb) = compute_smart_bbox_rs(&raw_boxes) {
-        (sb.xmin, sb.ymin, sb.xmax, sb.ymax)
-    } else {
-        (0.0, 0.0, 100.0, 100.0)
-    };
-
-    let mapper = CadGeoMapper::from_inputs(geodata.as_ref(), georss_pt, epsg_override, raw_cad_bbox)?;
+    let mapper =
+        CadGeoMapper::from_inputs(geodata.as_ref(), georss_pt, epsg_override, raw_cad_bbox, gcps)?;
     let is_geo = mapper.is_some();
 
-    let ucs_deg = if !is_geo && auto_rotate {
-        detect_ucs_deg(&doc, &raw_layout, &ents, &layer_states)
+    let prepared = if !is_geo && auto_rotate {
+        PreparedLayout::prepare(&doc, path, layout_arg, true, true)?
     } else {
-        0.0
+        raw_prepared
     };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
+    let do_rot = prepared.ucs_deg.abs() > 1.0;
+    let rad = -prepared.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
+
+    let cad_box = if let Some((xmin, ymin, xmax, ymax)) = prepared.smart_bbox {
+        let bw = (xmax - xmin).abs();
+        let bh = (ymax - ymin).abs();
+        let max_d = bw.max(bh).max(1e-9);
+        let pad_x = (bw * 0.02).max(max_d * 0.005);
+        let pad_y = (bh * 0.02).max(max_d * 0.005);
+        (xmin - pad_x, ymin - pad_y, xmax + pad_x, ymax + pad_y)
+    } else {
+        raw_cad_bbox
+    };
+    let cad_span_max = (cad_box.2 - cad_box.0)
+        .abs()
+        .max((cad_box.3 - cad_box.1).abs())
+        .max(1e-6);
+
+    // Build RichSceneIR ONCE at deep-zoom tessellation resolution; shared read-only across rayon workers
+    let max_zoom_px_per_unit =
+        ((tile_size as f64) * ((1u32 << max_z.min(10)) as f64) / cad_span_max).max(1e-6);
+    let opts = RichBuildOptions {
+        px_per_unit: max_zoom_px_per_unit,
+        cull_bbox: None,
+        view_span_world: cad_span_max * 2.0,
+        allow_subpixel_cull: false,
+        allow_mega_guard: false,
+        text_only: false,
+        expand_complex_linetypes: fmt != "geojson",
+        generate_hatch_patterns: fmt != "geojson",
+        decode_rasters: fmt != "geojson",
+        shx_dir: shx_dir.map(String::from),
+    };
+    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+
+    if fmt == "geojson" {
+        let out_root = Path::new(out_dir);
+        fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+        let gj_path = out_root.join("features.geojson");
+        let feature_count =
+            export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
+        let (bounds_out, wgs84_out, mercator_out) = if let Some(ref m) = mapper {
+            let mbox = m.bbox_cad_to_mercator(cad_box);
+            let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
+            let (lon_max, lat_max) = mercator_to_lonlat(mbox.2, mbox.3);
+            (
+                [lon_min, lat_min, lon_max, lat_max],
+                Some([lon_min, lat_min, lon_max, lat_max]),
+                Some([mbox.0, mbox.1, mbox.2, mbox.3]),
+            )
+        } else {
+            ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
+        };
+        let tilemap_path = out_root.join("tilemap.json");
+        let index_html_path = out_root.join("index.html");
+        let outcome = TilePyramidOutcome {
+            ok: true,
+            out_dir: out_dir.to_string(),
+            tilemap_path: tilemap_path.to_string_lossy().into_owned(),
+            index_html_path: index_html_path.to_string_lossy().into_owned(),
+            mode: "geojson".to_string(),
+            layout: ir.active_layout.clone(),
+            theme: theme.to_string(),
+            format: "geojson".to_string(),
+            tile_size,
+            min_zoom: min_z,
+            max_zoom: max_z,
+            tile_count: 0,
+            skipped_empty_tiles: 0,
+            capped_by_max_tiles: false,
+            bounds: bounds_out,
+            cad_bbox: [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+            wgs84_bbox: wgs84_out,
+            mercator_bbox: mercator_out,
+            epsg: mapper.as_ref().and_then(|m| m.epsg),
+            geodata,
+            indexed_entities: ir.primitives.len(),
+            indexed_labels: 0,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            gcp_fit: mapper.as_ref().and_then(|m| m.gcp_fit.clone()),
+            geojson_path: Some(gj_path.to_string_lossy().into_owned()),
+            feature_count: Some(feature_count),
+        };
+        let json_text = serde_json::to_string_pretty(&outcome)
+            .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
+        fs::write(&tilemap_path, json_text)
+            .map_err(|e| format!("write tilemap.json failed: {e}"))?;
+        return Ok(outcome);
+    }
 
     let theme_mode = match theme {
         "dark" => ThemeMode::Dark,
         "bw" => ThemeMode::Bw,
         _ => ThemeMode::Light,
     };
-    let ctb_map: Option<CtbMap> = ctb_path.map(|cp| parse_ctb_file(Path::new(cp))).filter(|m| !m.is_empty());
+    let ctb_map: Option<CtbMap> = ctb_path
+        .map(|cp| parse_ctb_file(Path::new(cp)))
+        .filter(|m| !m.is_empty());
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
-    let default_rgb = match theme_mode {
-        ThemeMode::Dark => (232, 236, 242),
-        _ => (22, 27, 34),
-    };
 
-    // Build flattened entity list + rotated world AABBs (expanding top-level INSERT if <= 8 ents)
-    let vis_ents: Vec<&EntityType> = ents
-        .iter()
-        .copied()
-        .filter(|e| entity_is_visible(e, &layer_states))
-        .collect();
-    let expand_top_inserts = vis_ents.len() <= 8;
-
-    let mut raw_items: Vec<RawTileItem<'_>> = Vec::with_capacity(vis_ents.len());
-    let mut smart_boxes = Vec::with_capacity(vis_ents.len());
-    let mut ps_viewports = Vec::new();
-
-    for &e in &vis_ents {
-        if let EntityType::Viewport(vpe) = e {
-            if !raw_layout.eq_ignore_ascii_case("Model") && is_renderable_ps_viewport(vpe) {
-                ps_viewports.push(vpe);
-            }
-            continue;
-        }
-        if expand_top_inserts {
-            if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs_indexed(&doc, &xclip_map, ins).is_none() {
-                    let mut stack = Vec::new();
-                    let before = raw_items.len();
-                    expand_insert_to_items(
-                        &doc,
-                        ins,
-                        &layer_states,
-                        &blk_bboxes,
-                        &xclip_map,
-                        &lut,
-                        Mat2D::identity(),
-                        default_rgb,
-                        "continuous",
-                        "",
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                        0,
-                        &mut stack,
-                        &mut raw_items,
-                    );
-                    for item in &raw_items[before..] {
-                        smart_boxes.push(item.world_bbox);
-                    }
-                    continue;
-                }
-            }
-        }
-        if let Some(wb) = entity_bbox_rotated_indexed(
-            &doc,
-            e,
-            &blk_bboxes,
-            Some(&xclip_map),
-            cos_a,
-            sin_a,
-            do_rot,
-        ) {
-            smart_boxes.push(wb);
-            raw_items.push(RawTileItem {
-                source: TileSource::Entity(e),
-                mat: Mat2D::identity(),
-                parent_rgb: default_rgb,
-                parent_lt: "continuous",
-                parent_layer: "",
-                world_bbox: wb,
-                is_text_like: is_text_like_entity(e),
-                vp_clip_world: None,
-                vp_frozen_idx: None,
-            });
-        }
-    }
-
-    // Also index PaperSpace VIEWPORT contents if sheet is PaperSpace-only
-    let mut vp_frozen_sets: Vec<HashSet<String>> = Vec::new();
-    if !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
-        let layer_name_by_handle: HashMap<Handle, String> = doc
-            .layers
-            .iter()
-            .map(|ly| (ly.handle, ly.name.to_ascii_lowercase()))
-            .collect();
-        if let Some(br) = doc.block_records.get("*Model_Space") {
-            let msp_ents: Vec<&EntityType> = br
-                .entity_handles
-                .iter()
-                .filter_map(|h| doc.get_entity(*h))
-                .filter(|e| entity_is_visible(e, &layer_states))
-                .collect();
-            for vpe in &ps_viewports {
-                let hw = vpe.width * 0.5;
-                let hh = vpe.height * 0.5;
-                let vp_clip = (vpe.center.x - hw, vpe.center.y - hh, vpe.center.x + hw, vpe.center.y + hh);
-                let mut frozen = HashSet::new();
-                for fh in &vpe.frozen_layers {
-                    if let Some(lname) = layer_name_by_handle.get(fh) {
-                        frozen.insert(lname.clone());
-                    }
-                }
-                let frozen_idx = if frozen.is_empty() {
-                    None
-                } else {
-                    let idx = vp_frozen_sets.len();
-                    vp_frozen_sets.push(frozen);
-                    Some(idx)
-                };
-                smart_boxes.push(vp_clip);
-                let vp_mat = viewport_model_to_paper_mat(vpe);
-                for &me in &msp_ents {
-                    if let Some(fi) = frozen_idx {
-                        if vp_frozen_sets[fi].contains(&me.common().layer.to_ascii_lowercase()) {
-                            continue;
-                        }
-                    }
-                    if let Some(raw_b) = entity_raw_bbox_2d(me).or_else(|| {
-                        entity_bbox_rotated_indexed(
-                            &doc,
-                            me,
-                            &blk_bboxes,
-                            Some(&xclip_map),
-                            1.0,
-                            0.0,
-                            false,
-                        )
-                    }) {
-                        let corners = [
-                            vp_mat.apply(raw_b.0, raw_b.1),
-                            vp_mat.apply(raw_b.2, raw_b.1),
-                            vp_mat.apply(raw_b.2, raw_b.3),
-                            vp_mat.apply(raw_b.0, raw_b.3),
-                        ];
-                        let (mut xmin, mut ymin, mut xmax, mut ymax) =
-                            (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                        for (cx, cy) in corners {
-                            let (rx, ry) = if do_rot { rot_xy(cx, cy, cos_a, sin_a) } else { (cx, cy) };
-                            xmin = xmin.min(rx);
-                            ymin = ymin.min(ry);
-                            xmax = xmax.max(rx);
-                            ymax = ymax.max(ry);
-                        }
-                        if is_finite_box((xmin, ymin, xmax, ymax))
-                            && !(xmax < vp_clip.0 || xmin > vp_clip.2 || ymax < vp_clip.1 || ymin > vp_clip.3)
-                        {
-                            let clipped = (
-                                xmin.max(vp_clip.0),
-                                ymin.max(vp_clip.1),
-                                xmax.min(vp_clip.2),
-                                ymax.min(vp_clip.3),
-                            );
-                            raw_items.push(RawTileItem {
-                                source: TileSource::Entity(me),
-                                mat: vp_mat,
-                                parent_rgb: default_rgb,
-                                parent_lt: "continuous",
-                                parent_layer: "",
-                                world_bbox: clipped,
-                                is_text_like: is_text_like_entity(me),
-                                vp_clip_world: Some(vp_clip),
-                                vp_frozen_idx: frozen_idx,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let cad_sb = compute_smart_bbox_rs(&smart_boxes);
-    let cad_box = if let Some(sb) = cad_sb {
-        let max_d = sb.width.max(sb.height).max(1e-9);
-        let pad_x = (sb.width * 0.02).max(max_d * 0.005);
-        let pad_y = (sb.height * 0.02).max(max_d * 0.005);
-        (sb.xmin - pad_x, sb.ymin - pad_y, sb.xmax + pad_x, sb.ymax + pad_y)
-    } else {
-        raw_cad_bbox
-    };
-
-    // Collect visible TEXT/MTEXT labels in rotated CAD coords once and build spatial RTree
-    let label_points = collect_text_label_points(&raw_items, do_rot, cos_a, sin_a);
+    // Collect visible text labels from RichSceneIR and build spatial RTree
+    let label_points = collect_text_label_points_from_ir(&ir, do_rot, cos_a, sin_a);
     let label_rtree_nodes: Vec<GeomWithData<[f64; 2], usize>> = label_points
         .iter()
         .enumerate()
@@ -3483,21 +3049,56 @@ pub fn generate_tiles_with_shx_rs(
         .collect();
     let label_rtree = RTree::bulk_load(label_rtree_nodes);
 
-    // Build R*-Tree in target tile query space (Mercator for geo_xyz, square CAD world for local_deepzoom)
-    let mut tile_items: Vec<TileItem<'_>> = Vec::with_capacity(raw_items.len());
-    let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::with_capacity(raw_items.len());
+    // Precompute world clip bboxes so clipped primitives don't inflate empty tiles
+    let clip_bboxes: Vec<Option<[f64; 4]>> = ir.clips.iter().map(|c| c.world_bbox()).collect();
 
-    let cad_span_max = (cad_box.2 - cad_box.0).abs().max((cad_box.3 - cad_box.1).abs()).max(1e-6);
-    for item in raw_items {
-        let mut ib = if let Some(ref m) = mapper {
-            m.bbox_cad_to_mercator(item.world_bbox)
+    // Build R*-Tree directly over `ir.primitives` indices (preserves draw order after sort)
+    let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> =
+        Vec::with_capacity(ir.primitives.len());
+    for (idx, prim) in ir.primitives.iter().enumerate() {
+        let Some(mut wb) = prim.world_bbox() else {
+            continue;
+        };
+        if let Some(cid) = prim.clip_id() {
+            if let Some(Some(cb)) = clip_bboxes.get(cid as usize) {
+                wb[0] = wb[0].max(cb[0]);
+                wb[1] = wb[1].max(cb[1]);
+                wb[2] = wb[2].min(cb[2]);
+                wb[3] = wb[3].min(cb[3]);
+                if wb[2] < wb[0] || wb[3] < wb[1] {
+                    continue;
+                }
+            }
+        }
+        let rot_b = if do_rot {
+            let corners = [
+                (wb[0], wb[1]),
+                (wb[2], wb[1]),
+                (wb[2], wb[3]),
+                (wb[0], wb[3]),
+            ];
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for (cx, cy) in corners {
+                let (rx, ry) = rot_xy(cx, cy, cos_a, sin_a);
+                x0 = x0.min(rx);
+                y0 = y0.min(ry);
+                x1 = x1.max(rx);
+                y1 = y1.max(ry);
+            }
+            (x0, y0, x1, y1)
         } else {
-            item.world_bbox
+            (wb[0], wb[1], wb[2], wb[3])
+        };
+        let mut ib = if let Some(ref m) = mapper {
+            m.bbox_cad_to_mercator(rot_b)
+        } else {
+            rot_b
         };
         if !is_finite_box(ib) {
             continue;
         }
-        if item.is_text_like {
+        if matches!(prim, RichPrimitive::PositionedText { .. }) {
             let tpad = if mapper.is_some() {
                 ((ib.2 - ib.0).abs().max((ib.3 - ib.1).abs()) * 0.25).max(5.0)
             } else {
@@ -3505,18 +3106,12 @@ pub fn generate_tiles_with_shx_rs(
             };
             ib = (ib.0 - tpad, ib.1 - tpad, ib.2 + tpad, ib.3 + tpad);
         }
-        let idx = tile_items.len();
-        rtree_items.push(GeomWithData::new(Rectangle::from_corners([ib.0, ib.1], [ib.2, ib.3]), idx));
-        tile_items.push(TileItem {
-            source: item.source,
-            mat: item.mat,
-            parent_rgb: item.parent_rgb,
-            parent_lt: item.parent_lt,
-            parent_layer: item.parent_layer,
-            vp_clip_world: item.vp_clip_world,
-            vp_frozen_idx: item.vp_frozen_idx,
-        });
+        rtree_items.push(GeomWithData::new(
+            Rectangle::from_corners([ib.0, ib.1], [ib.2, ib.3]),
+            idx,
+        ));
     }
+    let indexed_entities = rtree_items.len();
     let rtree = RTree::bulk_load(rtree_items);
 
     // Enumerate intersecting tile candidates across min_z..=max_z
@@ -3551,7 +3146,7 @@ pub fn generate_tiles_with_shx_rs(
         } else {
             let cx = 0.5 * (cad_box.0 + cad_box.2);
             let cy = 0.5 * (cad_box.1 + cad_box.3);
-            let sq_span = (cad_box.2 - cad_box.0).abs().max((cad_box.3 - cad_box.1).abs()).max(1e-6);
+            let sq_span = cad_span_max;
             let sq_xmin = cx - 0.5 * sq_span;
             let sq_ymin = cy - 0.5 * sq_span;
             let sq_xmax = sq_xmin + sq_span;
@@ -3589,7 +3184,6 @@ pub fn generate_tiles_with_shx_rs(
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
 
-    // Pre-create {out_dir}/{z}/{tx} directories to eliminate concurrent mkdir syscall contention
     let mut dirs = HashSet::new();
     for job in &jobs {
         dirs.insert((job.z, job.tx));
@@ -3599,11 +3193,7 @@ pub fn generate_tiles_with_shx_rs(
             .map_err(|e| format!("mkdir tile dir failed: {e}"))?;
     }
 
-    let text_styles = build_text_style_map(&doc);
-    let text_style_fonts = build_text_style_font_map(&doc);
     let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
-    let (linetypes, lt_by_handle) = build_linetype_tables(&doc);
-    let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let font = load_tile_font(font_path);
     let transparent_bg = is_geo && fmt == "png";
 
@@ -3627,11 +3217,11 @@ pub fn generate_tiles_with_shx_rs(
                     let (mx0, my0, mx1, my1) = job.bounds;
                     let m_span = (mx1 - mx0).abs().max(1e-6);
                     let m_scale = (tile_size as f64) / m_span;
-                    // Compute local Jacobian at tile center for accurate px_per_unit & north-up text rotation
                     let (clon, clat) = mercator_to_lonlat(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
                     let (cwx, cwy) = match m.mode {
                         GeoMappingMode::DirectCrs { epsg } => {
-                            wgs84_to_crs_with_ref(clon, clat, epsg, Some(raw_cad_bbox.0)).unwrap_or((clon, clat))
+                            wgs84_to_crs_with_ref(clon, clat, epsg, Some(raw_cad_bbox.0))
+                                .unwrap_or((clon, clat))
                         }
                         GeoMappingMode::GeoDataCrs {
                             epsg,
@@ -3644,12 +3234,15 @@ pub fn generate_tiles_with_shx_rs(
                         } => {
                             let (de, dn) = if is_geo_deg {
                                 (
-                                    (clon - reference[0]) * 111_319.49 * reference[1].to_radians().cos().abs().max(0.01),
+                                    (clon - reference[0])
+                                        * 111_319.49
+                                        * reference[1].to_radians().cos().abs().max(0.01),
                                     (clat - reference[1]) * 111_319.49,
                                 )
                             } else {
-                                let (cx, cy) = wgs84_to_crs_with_ref(clon, clat, epsg, Some(reference[0]))
-                                    .unwrap_or((clon, clat));
+                                let (cx, cy) =
+                                    wgs84_to_crs_with_ref(clon, clat, epsg, Some(reference[0]))
+                                        .unwrap_or((clon, clat));
                                 (cx - reference[0], cy - reference[1])
                             };
                             (
@@ -3666,11 +3259,19 @@ pub fn generate_tiles_with_shx_rs(
                             scale,
                         } => {
                             let dn = (clat - lat0) * 111_319.49;
-                            let de = (clon - lon0) * 111_319.49 * lat0.to_radians().cos().abs().max(0.01);
+                            let de = (clon - lon0)
+                                * 111_319.49
+                                * lat0.to_radians().cos().abs().max(0.01);
                             (
                                 design[0] + (de * uy + dn * ux) / scale,
                                 design[1] + (-de * ux + dn * uy) / scale,
                             )
+                        }
+                        GeoMappingMode::GcpMercator { a, b, tx, ty } => {
+                            let det = (a * a + b * b).max(1e-18);
+                            let dx = 0.5 * (mx0 + mx1) - tx;
+                            let dy = 0.5 * (my0 + my1) - ty;
+                            ((a * dx + b * dy) / det, (-b * dx + a * dy) / det)
                         }
                     };
                     let eps = (m_span / 100.0).min(10.0).max(1e-6);
@@ -3706,73 +3307,37 @@ pub fn generate_tiles_with_shx_rs(
                     }
                 };
 
-                let mut ctx = TileCtx {
-                    doc: &doc,
-                    layer_states: &layer_states,
-                    text_styles: &text_styles,
-                    text_style_fonts: &text_style_fonts,
+                let mut emitter = TileEmitter {
+                    ir: &ir,
                     shx_registry: &shx_registry,
-                    xclip_map: &xclip_map,
-                    vp_frozen_layers: None,
-                    linetypes: &linetypes,
-                    lt_by_handle: &lt_by_handle,
-                    global_lt_scale,
                     proj: &proj,
                     lut: &lut,
                     pixmap,
-                    clip_mask: None,
+                    clip_cache: HashMap::new(),
                     font: font.as_ref(),
                     glyph_cache,
                     stroke_w: 1.0,
-                    subpixel_cull: tile_items.len() > 60_000,
+                    transparent_bg,
                     drawn: 0,
                 };
-                let mut stack = Vec::new();
                 for &idx in &job.indices {
-                    let item = &tile_items[idx];
-                    ctx.vp_frozen_layers = item.vp_frozen_idx.and_then(|fi| vp_frozen_sets.get(fi));
-                    let old_mask = ctx.clip_mask.clone();
-                    if let Some((vx0, vy0, vx1, vy1)) = item.vp_clip_world {
-                        if let Some(m) = ctx.build_quad_clip_mask([
-                            (vx0, vy0),
-                            (vx1, vy0),
-                            (vx1, vy1),
-                            (vx0, vy1),
-                        ]) {
-                            ctx.clip_mask = Some(m);
-                        }
+                    if let Some(prim) = ir.primitives.get(idx) {
+                        emitter.emit_primitive(prim);
                     }
-                    match item.source {
-                        TileSource::Entity(e) => {
-                            ctx.draw_entity(
-                                e,
-                                item.mat,
-                                item.parent_rgb,
-                                item.parent_lt,
-                                item.parent_layer,
-                                0,
-                                &mut stack,
-                            );
-                        }
-                        TileSource::Attribute(att) => {
-                            ctx.draw_attribute(att, item.mat, item.parent_rgb, item.parent_layer);
-                        }
-                    }
-                    ctx.clip_mask = old_mask;
-                    ctx.vp_frozen_layers = None;
                 }
 
-                if ctx.drawn == 0
-                    || (transparent_bg && !ctx.pixmap.data().chunks_exact(4).any(|px| px[3] > 0))
+                if emitter.drawn == 0
+                    || (transparent_bg && !emitter.pixmap.data().chunks_exact(4).any(|px| px[3] > 0))
                 {
                     return Ok(None);
                 }
-                let bytes = encode_tile_bytes(&ctx.pixmap, fmt)?;
+                let bytes = encode_tile_bytes(&emitter.pixmap, fmt)?;
                 let tile_path = out_root
                     .join(job.z.to_string())
                     .join(job.tx.to_string())
                     .join(format!("{}.{fmt}", job.ty));
-                fs::write(&tile_path, &bytes).map_err(|e| format!("write tile {} failed: {e}", tile_path.display()))?;
+                fs::write(&tile_path, &bytes)
+                    .map_err(|e| format!("write tile {} failed: {e}", tile_path.display()))?;
                 Ok(Some((job.z, job.tx, job.ty, job.bounds)))
             },
         )
@@ -3800,7 +3365,7 @@ pub fn generate_tiles_with_shx_rs(
         tilemap_path: tilemap_path.to_string_lossy().into_owned(),
         index_html_path: index_html_path.to_string_lossy().into_owned(),
         mode: mode_str,
-        layout: decode_cad_text_rs(&raw_layout),
+        layout: ir.active_layout.clone(),
         theme: theme.to_string(),
         format: fmt.to_string(),
         tile_size,
@@ -3815,9 +3380,12 @@ pub fn generate_tiles_with_shx_rs(
         mercator_bbox: mercator_out,
         epsg: mapper.as_ref().and_then(|m| m.epsg),
         geodata,
-        indexed_entities: tile_items.len(),
+        indexed_entities,
         indexed_labels: label_points.len(),
         elapsed_ms,
+        gcp_fit: mapper.as_ref().and_then(|m| m.gcp_fit.clone()),
+        geojson_path: None,
+        feature_count: None,
     };
 
     let mut tilemap_val = serde_json::to_value(&outcome)
@@ -4038,5 +3606,94 @@ mod tests {
         assert_eq!(idx[1].path, "1/1/1.png");
         assert_eq!(idx[1].label_count, 1);
         assert_eq!(idx[1].labels, vec!["SOUTH_EAST".to_string()]);
+    }
+
+    #[test]
+    fn test_gcp_four_param_fit_and_geojson_export() {
+        use acadrust::entities::{Circle, Line, LwPolyline, Text};
+        use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
+
+        // Ground truth: site in Shenzhen (114.057868, 22.543099), CAD in meters rotated 30 deg CCW
+        let (mx0, my0) = lonlat_to_mercator(114.057868, 22.543099);
+        let theta = 30.0_f64.to_radians();
+        let cos_lat = 22.543099_f64.to_radians().cos();
+        let scale_merc = 1.0 / cos_lat; // 1 CAD unit = 1 ground meter
+        let cad_to_ll = |x: f64, y: f64| {
+            let rx = (x * theta.cos() - y * theta.sin()) * scale_merc;
+            let ry = (x * theta.sin() + y * theta.cos()) * scale_merc;
+            mercator_to_lonlat(mx0 + rx, my0 + ry)
+        };
+
+        let mut gcps = Vec::new();
+        for &(cx, cy) in &[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)] {
+            let (lon, lat) = cad_to_ll(cx, cy);
+            let parsed = parse_gcp_arg(&format!("{cx},{cy},{lon:.8},{lat:.8}")).unwrap();
+            gcps.push(parsed);
+        }
+
+        let mapper = CadGeoMapper::from_inputs(None, None, None, (0.0, 0.0, 100.0, 60.0), &gcps)
+            .unwrap()
+            .unwrap();
+        let fit = mapper.gcp_fit.as_ref().unwrap();
+        assert_eq!(fit.count, 4);
+        assert!(fit.rms_m < 0.02, "rms_m={}", fit.rms_m);
+        assert!((fit.scale_m_per_unit - 1.0).abs() < 0.01, "scale={}", fit.scale_m_per_unit);
+        assert!((fit.rotation_deg - 30.0).abs() < 0.05, "rot={}", fit.rotation_deg);
+
+        // Verify an unseen interior point (50, 30) maps to exact WGS84
+        let (exp_lon, exp_lat) = cad_to_ll(50.0, 30.0);
+        let (got_lon, got_lat) = mapper.cad_to_wgs84(50.0, 30.0);
+        assert!((got_lon - exp_lon).abs() < 1e-6);
+        assert!((got_lat - exp_lat).abs() < 1e-6);
+
+        // Build a small DXF and test both GCP tile pyramid + GeoJSON export end-to-end
+        let tmp_dxf = std::env::temp_dir().join(format!("cadpeek_gcp_test_{}.dxf", std::process::id()));
+        let tmp_out = std::env::temp_dir().join(format!("cadpeek_gcp_gj_{}", std::process::id()));
+        let mut doc = CadDocument::new();
+        let mut poly = LwPolyline::new();
+        poly.close();
+        for (x, y) in [(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)] {
+            poly.add_point(Vector2::new(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 100.0, 60.0, 0.0)))
+            .unwrap();
+        doc.add_entity(EntityType::Circle(Circle::from_coords(50.0, 30.0, 0.0, 5.0)))
+            .unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("BUILDING-A".to_string(), Vector3::new(50.0, 30.0, 0.0))
+                .with_height(2.0),
+        ))
+        .unwrap();
+        DxfWriter::new(&doc).write_to_file(&tmp_dxf).unwrap();
+
+        let gj_res = generate_tiles_with_opts_rs(
+            tmp_dxf.to_str().unwrap(),
+            tmp_out.to_str().unwrap(),
+            "Model",
+            false,
+            "color",
+            16,
+            17,
+            256,
+            "geojson",
+            None,
+            None,
+            None,
+            None,
+            &gcps,
+        )
+        .unwrap();
+        assert_eq!(gj_res.mode, "geojson");
+        assert!(gj_res.wgs84_bbox.is_some());
+        assert!(gj_res.feature_count.unwrap_or(0) >= 4);
+        let gj_text = fs::read_to_string(gj_res.geojson_path.as_ref().unwrap()).unwrap();
+        let gj_val: serde_json::Value = serde_json::from_str(&gj_text).unwrap();
+        assert_eq!(gj_val["type"], "FeatureCollection");
+        assert_eq!(gj_val["crs_mode"], "WGS84");
+        assert!(gj_val["features"].as_array().unwrap().len() >= 4);
+
+        let _ = fs::remove_file(&tmp_dxf);
+        let _ = fs::remove_dir_all(&tmp_out);
     }
 }

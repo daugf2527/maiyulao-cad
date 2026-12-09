@@ -6,9 +6,10 @@
 //! - Any diagnostics or non-protocol notices go exclusively to `stderr`.
 
 use crate::batch_frames::{
-    batch_catalog_rs, detect_frames_rs, export_frames_unified_rs, search_catalog_rs,
+    batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
     split_frames_export_rs, split_frames_export_with_shx_rs,
 };
+use crate::domains::{aec, attach_axis_locations_to_json, enrich_audit_json_with_domain, mcad};
 use crate::health_annotate::{annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation};
 use crate::pdf_export::export_pdf_impl;
 use crate::render::{
@@ -18,8 +19,9 @@ use crate::scene_ir::{
     extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
 };
 use crate::svg_labels::{export_labels_json_rs, export_svg_rs};
-use crate::tiles::generate_tiles_with_shx_rs;
-use crate::topology::{audit_impl, diff_impl};
+use crate::symbol_match::match_symbol_file_rs;
+use crate::tiles::{generate_tiles_with_opts_rs, parse_gcp_arg, GcpPoint};
+use crate::topology::{audit_impl, diff_impl_with_opts};
 use crate::{
     inspect_impl, load_cad_doc_cached, search_file_rs, stats_impl, InspectOutput, CORE_VERSION,
 };
@@ -266,15 +268,16 @@ pub fn write_mcp_response<W: Write>(
         .map_err(|e| format!("MCP stdout flush failed: {e}"))
 }
 
-pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write>(
+pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
+    profile: &str,
 ) -> Result<(), String> {
     loop {
         match read_next_mcp_message_ex(reader) {
             Ok(None) => break,
             Ok(Some((msg, framing))) => {
-                if let Some(resp) = handle_mcp_message(&msg) {
+                if let Some(resp) = handle_mcp_message_with_profile(&msg, profile) {
                     write_mcp_response(writer, &resp, framing)?;
                 }
             }
@@ -290,19 +293,43 @@ pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF.
-pub fn run_mcp_stdio_server() -> Result<(), String> {
+pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    run_mcp_stdio_with_rw_profile(reader, writer, "core")
+}
+
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with the given tool profile.
+pub fn run_mcp_stdio_with_profile(profile: &str) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    run_mcp_stdio_with_rw(&mut reader, &mut writer)
+    run_mcp_stdio_with_rw_profile(&mut reader, &mut writer, profile)
 }
 
-/// Process a single JSON-RPC 2.0 message and return an optional JSON response string.
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop using the default `"core"` profile.
+pub fn run_mcp_stdio() -> Result<(), String> {
+    run_mcp_stdio_with_profile("core")
+}
+
+/// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF (defaults to `"core"` profile).
+pub fn run_mcp_stdio_server() -> Result<(), String> {
+    run_mcp_stdio_with_profile("core")
+}
+
+/// Process a single JSON-RPC 2.0 message under the default `"core"` profile.
 ///
 /// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
 pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
+    handle_mcp_message_with_profile(raw_line, "core")
+}
+
+/// Process a single JSON-RPC 2.0 message under the specified `profile` (`"core"` | `"full"` | `"aec"` | `"mcad"`).
+///
+/// Notifications (missing `id` or `notifications/*` methods) return `None` per JSON-RPC 2.0.
+pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<String> {
     let req: Value = match serde_json::from_str(raw_line) {
         Ok(v) => v,
         Err(e) => {
@@ -335,24 +362,31 @@ pub fn handle_mcp_message(raw_line: &str) -> Option<String> {
     let params = obj.get("params");
 
     match method {
-        "initialize" => Some(jsonrpc_ok(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "maiyulao-cad",
-                    "version": CORE_VERSION
-                }
-            }),
-        )),
+        "initialize" => {
+            let negotiated_ver = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .filter(|v| v.starts_with("2024-") || v.starts_with("2025-") || v.starts_with("2026-"))
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated_ver,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "maiyulao-cad",
+                        "version": CORE_VERSION
+                    }
+                }),
+            ))
+        }
         "ping" => Some(jsonrpc_ok(id, json!({}))),
         "tools/list" => Some(jsonrpc_ok(
             id,
             json!({
-                "tools": mcp_tool_definitions()
+                "tools": mcp_tool_definitions_for_profile(profile)
             }),
         )),
         "tools/call" => Some(handle_tools_call(id, params)),
@@ -470,19 +504,28 @@ fn handle_tools_call(id: Value, params: Option<&Value>) -> String {
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     match name {
+        // 7 orthogonal core tools
         "cad_inspect" => tool_cad_inspect(args).map(|v| (v, None)),
-        "cad_search" => tool_cad_search(args).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
+        "cad_match_symbol" => tool_cad_match_symbol(args).map(|v| (v, None)),
+        "cad_axes" => tool_cad_axes(args).map(|v| (v, None)),
+        "cad_cross_check" => tool_cad_cross_check(args).map(|v| (v, None)),
+        "cad_overlay_check" => tool_cad_overlay_check(args).map(|v| (v, None)),
+        "cad_pmi" => tool_cad_pmi(args).map(|v| (v, None)),
+        "cad_measure" => tool_cad_measure(args).map(|v| (v, None)),
+        "cad_render" => tool_cad_render(args),
+        "cad_audit" => tool_cad_audit(args).map(|v| (v, None)),
+        "cad_diff" => tool_cad_diff(args).map(|v| (v, None)),
+        "cad_annotate" => tool_cad_annotate(args).map(|v| (v, None)),
+        // Legacy aliases (always supported regardless of profile)
+        "cad_search" => tool_cad_search(args).map(|v| (v, None)),
         "cad_stats" => tool_cad_stats(args).map(|v| (v, None)),
         "cad_loops" => tool_cad_loops(args).map(|v| (v, None)),
         "cad_crop" => tool_cad_crop(args),
         "cad_svg" => tool_cad_svg(args).map(|v| (v, None)),
         "cad_pdf" => tool_cad_pdf(args).map(|v| (v, None)),
         "cad_frames" => tool_cad_frames(args).map(|v| (v, None)),
-        "cad_audit" => tool_cad_audit(args).map(|v| (v, None)),
         "cad_health" => tool_cad_health(args).map(|v| (v, None)),
-        "cad_annotate" => tool_cad_annotate(args).map(|v| (v, None)),
-        "cad_diff" => tool_cad_diff(args).map(|v| (v, None)),
         "cad_tile" => tool_cad_tile(args).map(|v| (v, None)),
         "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
@@ -754,6 +797,8 @@ fn format_compact_inspect(
         {
             text_rows_truncated = true;
         }
+        let (callout_clusters_total, callout_clusters_truncated) =
+            truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
 
         obj.insert("ok".into(), Value::Bool(true));
         obj.insert("summary_mode".into(), Value::Bool(true));
@@ -763,6 +808,8 @@ fn format_compact_inspect(
         obj.insert("dims_truncated".into(), json!(dims_truncated));
         obj.insert("text_rows_total".into(), json!(text_rows_total));
         obj.insert("text_rows_truncated".into(), json!(text_rows_truncated));
+        obj.insert("callout_clusters_total".into(), json!(callout_clusters_total));
+        obj.insert("callout_clusters_truncated".into(), json!(callout_clusters_truncated));
         obj.insert("entity_rows_total".into(), json!(entity_rows_total));
         obj.insert("entity_rows_omitted".into(), json!(entity_rows_omitted));
 
@@ -785,6 +832,53 @@ fn format_compact_inspect(
     val
 }
 
+fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
+    let p = Path::new(dir_str);
+    if p.join("catalog_search.jsonl").is_file() || p.join("catalog.json").is_file() {
+        return dir_str.to_string();
+    }
+    let nested = p.join(".cadpeek_catalog");
+    if nested.join("catalog_search.jsonl").is_file() || nested.join("catalog.json").is_file() {
+        return nested.to_string_lossy().into_owned();
+    }
+    dir_str.to_string()
+}
+
+fn list_block_instances_multi_layer(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    limit: usize,
+) -> Result<crate::scene_ir::BlockInstancesResult, String> {
+    if layers.len() <= 1 {
+        return list_block_instances_rs_opts(
+            file,
+            layout,
+            auto_rotate,
+            block_filter,
+            bbox,
+            layers.first().map(|s| s.as_str()),
+            limit,
+        );
+    }
+    let mut res = list_block_instances_rs_opts(file, layout, auto_rotate, block_filter, bbox, None, 0)?;
+    let wanted: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    res.instances
+        .retain(|inst| wanted.contains(&inst.layer.to_ascii_lowercase()));
+    res.total = res.instances.len();
+    if limit > 0 && res.instances.len() > limit {
+        res.instances.truncate(limit);
+        res.truncated = true;
+    } else {
+        res.truncated = false;
+    }
+    res.returned = res.instances.len();
+    Ok(res)
+}
+
 fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -793,13 +887,47 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let max_texts = opt_usize(args, "max_texts", DEFAULT_INSPECT_MAX_TEXTS);
     let include_entities = opt_bool(args, "include_entities", false);
 
+    if Path::new(file).is_dir() {
+        let default_out = Path::new(file)
+            .join(".cadpeek_catalog")
+            .to_string_lossy()
+            .into_owned();
+        let out_dir = opt_str(args, "out")
+            .or_else(|| opt_str(args, "out_dir"))
+            .unwrap_or(&default_out);
+        let recursive = opt_bool(args, "recursive", true);
+        let max_files = args
+            .get("max_files")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize);
+        let batch_res =
+            batch_catalog_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
+        return serde_json::to_value(&batch_res)
+            .map_err(|e| format!("Failed serializing batch catalog result: {e}"));
+    }
+
     let res = inspect_impl(file, layout, !no_rotate)?;
-    Ok(format_compact_inspect(
-        &res,
-        fields,
-        max_texts,
-        include_entities,
-    ))
+    let mut val = format_compact_inspect(&res, fields, max_texts, include_entities);
+    let wants_frames = match fields {
+        None => true,
+        Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
+    };
+    if wants_frames && res.visible_entities > 0 {
+        if let Ok(frames_out) = detect_frames_rs(file, layout, !no_rotate) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "frames".into(),
+                    json!({
+                        "frame_count": frames_out.frame_count,
+                        "total_frames_detected": frames_out.total_frames_detected,
+                        "frames_truncated": frames_out.frames_truncated,
+                        "frames": frames_out.frames,
+                    }),
+                );
+            }
+        }
+    }
+    Ok(val)
 }
 
 fn tool_cad_search(args: &Value) -> Result<Value, String> {
@@ -810,20 +938,111 @@ fn tool_cad_search(args: &Value) -> Result<Value, String> {
     let no_rotate = opt_bool(args, "no_rotate", false);
     let limit = opt_usize(args, "limit", DEFAULT_SEARCH_LIMIT).max(1);
 
+    if Path::new(file).is_dir() {
+        let cat_dir = resolve_catalog_dir_for_query(file);
+        let out = search_catalog_rs(&cat_dir, pattern, is_regex, limit)?;
+        return serde_json::to_value(&out)
+            .map_err(|e| format!("Failed serializing catalog search result: {e}"));
+    }
+
     let out = search_file_rs(file, pattern, is_regex, layout, !no_rotate, limit)?;
     serde_json::to_value(&out).map_err(|e| format!("Failed serializing search result: {e}"))
 }
 
-fn tool_cad_query(args: &Value) -> Result<Value, String> {
+fn tool_cad_match_symbol(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let bbox = opt_bbox4(args, "bbox")?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-    let layers = opt_string_list(args, "layers");
-    let types = opt_string_list(args, "types");
-    let block_name = opt_str(args, "block_name");
-    let include_points = opt_bool(args, "include_points", false);
+    let sample_bb = opt_bbox4(args, "like_bbox")?
+        .or(opt_bbox4(args, "sample_bbox")?)
+        .ok_or_else(|| "InvalidArgs: missing required bbox 'like_bbox' or 'sample_bbox'".to_string())?;
+    let min_score = opt_f64(args, "min_score", 0.85);
+    let allow_scale = opt_bool(args, "allow_scale", false);
+    let allow_mirror = opt_bool(args, "allow_mirror", false);
     let limit = opt_usize(args, "limit", 200);
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let res = match_symbol_file_rs(
+        file,
+        [sample_bb.0, sample_bb.1, sample_bb.2, sample_bb.3],
+        layout,
+        !no_rotate,
+        min_score,
+        allow_scale,
+        allow_mirror,
+        &layers,
+        limit,
+    )?;
+    serde_json::to_value(&res).map_err(|e| format!("Failed serializing symbol_match result: {e}"))
+}
+
+fn tool_cad_query(args: &Value) -> Result<Value, String> {
+    let with_axes = opt_bool(args, "with_axes", false);
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let mut val = if args.get("like_bbox").is_some_and(|v| !v.is_null())
+        || args.get("sample_bbox").is_some_and(|v| !v.is_null())
+    {
+        tool_cad_match_symbol(args)?
+    } else {
+        tool_cad_query_inner(args)?
+    };
+    if with_axes && !Path::new(file).is_dir() {
+        attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
+    }
+    Ok(val)
+}
+
+fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let limit = opt_usize(args, "limit", 200);
+
+    if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
+        let is_regex = opt_bool(args, "regex", false);
+        let eff_limit = limit.max(1);
+        if Path::new(file).is_dir() {
+            let cat_dir = resolve_catalog_dir_for_query(file);
+            let out = search_catalog_rs(&cat_dir, pattern, is_regex, eff_limit)?;
+            return serde_json::to_value(&out)
+                .map_err(|e| format!("Failed serializing catalog search result: {e}"));
+        }
+        let out = search_file_rs(file, pattern, is_regex, layout, !no_rotate, eff_limit)?;
+        return serde_json::to_value(&out)
+            .map_err(|e| format!("Failed serializing search result: {e}"));
+    }
+
+    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?
+        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
+
+    if opt_bool(args, "instances", false) {
+        let res = list_block_instances_multi_layer(
+            file,
+            layout,
+            !no_rotate,
+            block_name,
+            bbox,
+            &layers,
+            limit,
+        )?;
+        return serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing block instances result: {e}"));
+    }
+
+    let mut types = opt_string_list(args, "types");
+    if types.is_empty() {
+        types = opt_string_list(args, "type");
+    }
+    let include_points = opt_bool(args, "include_points", false);
 
     let res = query_scene_entities_rs_opts(
         file,
@@ -847,33 +1066,40 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
-fn tool_cad_stats(args: &Value) -> Result<Value, String> {
+fn run_stats_or_instances_tool(
+    args: &Value,
+    default_limit: usize,
+) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let layer = opt_str(args, "layer");
-    let bbox = opt_bbox4(args, "bbox")?;
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let layer_single = layers.first().map(|s| s.as_str());
+    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
     let instances = opt_bool(args, "instances", false);
-    let block_filter = opt_str(args, "block_filter");
-    let limit = opt_usize(args, "limit", 500);
+    let block_filter = opt_str(args, "block").or_else(|| opt_str(args, "block_filter"));
+    let limit = opt_usize(args, "limit", default_limit);
     let csv_dir = opt_str(args, "csv_dir");
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let res = list_block_instances_rs_opts(
+        let res = list_block_instances_multi_layer(
             file,
             layout,
             !no_rotate,
             block_filter,
             bb,
-            layer,
+            &layers,
             limit,
         )?;
         return serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
 
-    let res = stats_impl(file, layout, !no_rotate, layer, bbox)?;
+    let res = stats_impl(file, layout, !no_rotate, layer_single, bbox)?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
         fs::create_dir_all(d).map_err(|e| format!("Failed creating csv_dir: {e}"))?;
@@ -912,14 +1138,26 @@ fn tool_cad_stats(args: &Value) -> Result<Value, String> {
     Ok(val)
 }
 
+fn tool_cad_stats(args: &Value) -> Result<Value, String> {
+    run_stats_or_instances_tool(args, 500)
+}
+
 fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let layers = opt_string_list(args, "layers");
-    let bbox = opt_bbox4(args, "bbox")?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?
+        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
     let min_area = opt_f64(args, "min_area", 0.0);
-    let include_vertices = opt_bool(args, "include_vertices", true);
+    let include_vertices = if args.get("no_vertices").and_then(|v| v.as_bool()).is_some() {
+        !opt_bool(args, "no_vertices", false)
+    } else {
+        opt_bool(args, "include_vertices", true)
+    };
     let limit = opt_usize(args, "limit", 200);
 
     let res = extract_closed_loops_rs_opts(
@@ -933,6 +1171,14 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         limit,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
+}
+
+fn tool_cad_measure(args: &Value) -> Result<Value, String> {
+    if opt_bool(args, "loops", false) {
+        tool_cad_loops(args)
+    } else {
+        run_stats_or_instances_tool(args, 200)
+    }
 }
 
 fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 3])> {
@@ -1125,7 +1371,6 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let theme = opt_str(args, "theme").unwrap_or("color");
-    let bbox = opt_bbox4(args, "bbox")?;
     let ctb = opt_str(args, "ctb");
     let grid = opt_bool(args, "grid", false);
     let font = opt_str(args, "font");
@@ -1139,8 +1384,31 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
             .map_err(|e| format!("Failed serializing split-frames PDF result: {e}"));
     }
 
+    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
     let res = export_pdf_impl(file, out, layout, !no_rotate, theme, bbox, font, ctb, grid)?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing PDF result: {e}"))
+}
+
+fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
+    if opt_bool(args, "tiles", false) {
+        let out_dir = opt_str(args, "out")
+            .or_else(|| opt_str(args, "out_dir"))
+            .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
+        return run_tile_tool_with_out(args, out_dir).map(|v| (v, None));
+    }
+    if opt_str(args, "export_cad_dir").is_some() {
+        return tool_cad_frames(args).map(|v| (v, None));
+    }
+    let out = req_str(args, "out")?;
+    let ext = Path::new(out)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("pdf") => tool_cad_pdf(args).map(|v| (v, None)),
+        Some("svg") => tool_cad_svg(args).map(|v| (v, None)),
+        _ => tool_cad_crop(args),
+    }
 }
 
 fn tool_cad_frames(args: &Value) -> Result<Value, String> {
@@ -1149,20 +1417,24 @@ fn tool_cad_frames(args: &Value) -> Result<Value, String> {
     let no_rotate = opt_bool(args, "no_rotate", false);
     let export_dir = opt_str(args, "export_dir");
     let export_pdf = opt_str(args, "export_pdf");
+    let export_cad_dir = opt_str(args, "export_cad_dir");
+    let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
     let theme = opt_str(args, "theme").unwrap_or("color");
     let max_px = opt_u32(args, "max_px", 980);
     let max_kb = opt_usize(args, "max_kb", 98);
 
-    if export_dir.is_none() && export_pdf.is_none() {
+    if export_dir.is_none() && export_pdf.is_none() && export_cad_dir.is_none() {
         let res = detect_frames_rs(file, layout, !no_rotate)?;
         serde_json::to_value(&res).map_err(|e| format!("Failed serializing frames result: {e}"))
     } else {
-        let res = export_frames_unified_rs(
+        let res = export_frames_unified_with_cad_rs(
             file,
             layout,
             !no_rotate,
             export_dir,
             export_pdf,
+            export_cad_dir,
+            cad_format,
             theme,
             max_px,
             max_kb,
@@ -1206,9 +1478,16 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
+    let domain = opt_str(args, "domain").unwrap_or("core");
+    let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
+    let _ = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
 
     let res = audit_impl(file, layout, !no_rotate)?;
+    let health = compute_health_rs(file, layout, !no_rotate)?;
+    let health_val = serde_json::to_value(&health)
+        .map_err(|e| format!("Failed serializing health result: {e}"))?;
+
     let mut val = serde_json::to_value(&res)
         .map_err(|e| format!("Failed serializing audit result: {e}"))?;
     if let Some(obj) = val.as_object_mut() {
@@ -1219,8 +1498,91 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             "dim_anomalies_truncated".into(),
             json!(dim_anomalies_truncated),
         );
+        obj.insert("domain".into(), json!(domain));
+        obj.insert("health".into(), health_val);
+        enrich_audit_json_with_domain(obj, file, layout, !no_rotate, domain)?;
+    }
+    if with_axes {
+        attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
     }
     Ok(val)
+}
+
+fn tool_cad_axes(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let grid = aec::extract_axis_grid_rs(file, layout, !no_rotate)?;
+    let mut val =
+        serde_json::to_value(&grid).map_err(|e| format!("Failed serializing axis grid: {e}"))?;
+    if let Some(pt) = args.get("locate").filter(|v| !v.is_null()) {
+        let xy_opt = if let Some(s) = pt.as_str() {
+            let parts: Vec<f64> = s
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|x| !x.is_empty())
+                .filter_map(|x| x.parse::<f64>().ok())
+                .collect();
+            (parts.len() == 2).then(|| (parts[0], parts[1]))
+        } else if let Some(arr) = pt.as_array() {
+            if arr.len() == 2 {
+                match (arr[0].as_f64(), arr[1].as_f64()) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((x, y)) = xy_opt {
+            if let Some(loc) = grid.locate_point(x, y) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("located".into(), serde_json::to_value(&loc).unwrap_or(json!(null)));
+                }
+            }
+        }
+    }
+    Ok(val)
+}
+
+fn tool_cad_cross_check(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let rep = aec::cross_check_schedule_rs(file, layout, !no_rotate)?;
+    serde_json::to_value(&rep).map_err(|e| format!("Failed serializing cross_check result: {e}"))
+}
+
+fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
+    let files = opt_string_list(args, "files");
+    if files.len() < 2 {
+        return Err("InvalidArgs: 'files' must contain at least 2 CAD paths".to_string());
+    }
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let base_layers = opt_string_list(args, "base_layers");
+    let other_layers = opt_string_list(args, "other_layers");
+    let clash_tol = opt_f64(args, "clash_tol", 0.0);
+    let limit = opt_usize(args, "limit", 200);
+    let rep = aec::overlay_check_rs(
+        &files,
+        layout,
+        !no_rotate,
+        &base_layers,
+        &other_layers,
+        clash_tol,
+        limit,
+    )?;
+    serde_json::to_value(&rep).map_err(|e| format!("Failed serializing overlay_check result: {e}"))
+}
+
+fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
+    let file = req_str(args, "file")?;
+    let layout = opt_str(args, "layout").unwrap_or("auto");
+    let no_rotate = opt_bool(args, "no_rotate", false);
+    let rep = mcad::extract_pmi_rs(file, layout, !no_rotate)?;
+    serde_json::to_value(&rep).map_err(|e| format!("Failed serializing pmi result: {e}"))
 }
 
 fn tool_cad_diff(args: &Value) -> Result<Value, String> {
@@ -1229,16 +1591,27 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let tol = opt_f64(args, "tol", 5.0);
-    let jpg = opt_str(args, "jpg");
-    let pdf = opt_str(args, "pdf");
+    let auto_align = opt_bool(args, "auto_align", false);
+    let with_axes = opt_bool(args, "with_axes", false);
+    let out = opt_str(args, "out");
+    let out_is_pdf = out
+        .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false);
+    let jpg = opt_str(args, "jpg").or_else(|| if !out_is_pdf { out } else { None });
+    let pdf = opt_str(args, "pdf").or_else(|| if out_is_pdf { out } else { None });
 
-    let res = diff_impl(file_a, file_b, layout, !no_rotate, tol, pdf, jpg)?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))
+    let res = diff_impl_with_opts(file_a, file_b, layout, !no_rotate, tol, pdf, jpg, auto_align)?;
+    let mut val =
+        serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))?;
+    if with_axes {
+        attach_axis_locations_to_json(&mut val, file_b, layout, !no_rotate)?;
+    }
+    Ok(val)
 }
 
-fn tool_cad_tile(args: &Value) -> Result<Value, String> {
+fn run_tile_tool_with_out(args: &Value, out_dir: &str) -> Result<Value, String> {
     let file = req_str(args, "file")?;
-    let out_dir = req_str(args, "out_dir")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let theme = opt_str(args, "theme").unwrap_or("color");
@@ -1250,11 +1623,27 @@ fn tool_cad_tile(args: &Value) -> Result<Value, String> {
         .get("epsg")
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok());
+    let mut gcps: Vec<GcpPoint> = Vec::new();
+    if let Some(gcp_val) = args.get("gcp").or_else(|| args.get("gcps")) {
+        if let Some(arr) = gcp_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    gcps.push(parse_gcp_arg(s)?);
+                } else if let Some(nums) = item.as_array() {
+                    if nums.len() == 4 {
+                        let vals: Option<Vec<f64>> = nums.iter().map(|n| n.as_f64()).collect();
+                        let v = vals.ok_or_else(|| "InvalidGCP: expected 4 numbers".to_string())?;
+                        gcps.push(parse_gcp_arg(&format!("{},{},{},{}", v[0], v[1], v[2], v[3]))?);
+                    }
+                }
+            }
+        }
+    }
     let ctb = opt_str(args, "ctb");
     let font = opt_str(args, "font");
     let shx_dir = opt_str(args, "shx_dir");
 
-    let res = generate_tiles_with_shx_rs(
+    let res = generate_tiles_with_opts_rs(
         file,
         out_dir,
         layout,
@@ -1268,8 +1657,16 @@ fn tool_cad_tile(args: &Value) -> Result<Value, String> {
         font,
         ctb,
         shx_dir,
+        &gcps,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing tile result: {e}"))
+}
+
+fn tool_cad_tile(args: &Value) -> Result<Value, String> {
+    let out_dir = opt_str(args, "out_dir")
+        .or_else(|| opt_str(args, "out"))
+        .ok_or_else(|| "InvalidArgs: missing required string argument 'out_dir'".to_string())?;
+    run_tile_tool_with_out(args, out_dir)
 }
 
 fn tool_cad_health(args: &Value) -> Result<Value, String> {
@@ -1334,8 +1731,276 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
-// MCP Tool Definitions (15 consolidated high-cohesion tools)
+// MCP Tool Definitions (7 orthogonal core tools + 15 legacy full-profile tools)
 // ---------------------------------------------------------------------------
+
+pub fn mcp_tool_definitions_for_profile(profile: &str) -> Value {
+    match profile.trim().to_ascii_lowercase().as_str() {
+        "full" => mcp_tool_definitions(),
+        "aec" => {
+            let mut tools = mcp_core_tool_definitions()
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(extra) = mcp_aec_domain_tool_definitions().as_array() {
+                tools.extend(extra.iter().cloned());
+            }
+            Value::Array(tools)
+        }
+        "mcad" => {
+            let mut tools = mcp_core_tool_definitions()
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if let Some(extra) = mcp_mcad_domain_tool_definitions().as_array() {
+                tools.extend(extra.iter().cloned());
+            }
+            Value::Array(tools)
+        }
+        // "core" (default) exposes strictly the 7 orthogonal core tools
+        _ => mcp_core_tool_definitions(),
+    }
+}
+
+fn mcp_aec_domain_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "cad_axes",
+            "description": "[AEC Domain] Extract structural/architectural axis grid (1..N, A..Z) and optionally locate a CAD point (x,y) on the grid.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "locate": { "type": ["string", "array"], "description": "Optional CAD point 'x,y' or [x,y] to resolve into grid coordinates" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_cross_check",
+            "description": "[AEC Domain] Automatically reconcile Door/Window/Equipment schedule tables against plan occurrences outside schedule bboxes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_overlay_check",
+            "description": "[AEC Domain] Align 2..N discipline drawings (e.g. Arch + Struct + MEP) via shared axis intersections and detect spatial clashes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "files": { "type": "array", "items": { "type": "string" }, "minItems": 2, "description": "List of >=2 .dwg/.dxf files (first is master reference)" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "base_layers": { "type": ["array", "string"], "items": { "type": "string" } },
+                    "other_layers": { "type": ["array", "string"], "items": { "type": "string" } },
+                    "clash_tol": { "type": "number", "default": 0.0 },
+                    "limit": { "type": "integer", "default": 200 }
+                },
+                "required": ["files"]
+            }
+        }
+    ])
+}
+
+fn mcp_mcad_domain_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "cad_pmi",
+            "description": "[MCAD Domain] Extract structured Mechanical PMI: GD&T feature control frames with leader binding, exact GB/T 1800 / ISO 286 fits, threads, chamfers & roughness.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false }
+                },
+                "required": ["file"]
+            }
+        }
+    ])
+}
+
+fn mcp_core_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "cad_inspect",
+            "description": "Polymorphic CAD inspection: pass a .dwg/.dxf file for compact context-safe summary (title_block, design_notes, native/grid tables, frames, dims, geodata, xref_status, bbox, needs_oda_fallback), OR pass a directory to build a searchable catalog.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg/.dxf file or directory of drawings" },
+                    "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
+                    "max_texts": { "type": "integer", "default": 150, "description": "Max items for texts, text_rows, and dims arrays" },
+                    "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default to protect context budget)" },
+                    "out": { "type": "string", "description": "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)" },
+                    "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories when file is a directory" },
+                    "max_files": { "type": "integer", "description": "Optional max files to process when file is a directory" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_query",
+            "description": "Unified search & spatial R*-Tree query: pass text for text/regex search (file or catalog directory), instances=true for block/ATTRIB expansion, or bbox/norm/layers/types/block filters for normalized 2D scene geometry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg/.dxf file (or catalog/drawing directory when text is set)" },
+                    "layout": { "type": "string", "default": "auto", "description": "Layout name (default: auto)" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
+                    "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox 'u0,v0,u1,v1'" },
+                    "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
+                    "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT)" },
+                    "block_name": { "type": "string", "description": "Filter entities or block instances by block name" },
+                    "include_points": { "type": "boolean", "default": false, "description": "Include geometry vertex points on each returned entity" },
+                    "text": { "type": "string", "description": "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)" },
+                    "regex": { "type": "boolean", "default": false, "description": "Treat text pattern as case-insensitive regular expression" },
+                    "instances": { "type": "boolean", "default": false, "description": "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs" },
+                    "like_bbox": { "type": ["string", "array"], "description": "Match-by-example template bbox 'xmin,ymin,xmax,ymax' to find all rotated/mirrored/scaled copies of an exploded symbol" },
+                    "min_score": { "type": "number", "default": 0.85, "description": "Minimum geometric similarity score [0..1] for like_bbox matching" },
+                    "allow_scale": { "type": "boolean", "default": false, "description": "Allow scaled copies (0.5x..2.0x) when matching like_bbox" },
+                    "allow_mirror": { "type": "boolean", "default": false, "description": "Allow mirrored copies when matching like_bbox" },
+                    "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates (e.g. '2-3轴交B-C轴') to every hit/entity" },
+                    "limit": { "type": "integer", "default": 200, "description": "Maximum items to return (0 = unlimited for geometry/instances)" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_measure",
+            "description": "Unified engineering takeoff: block BOM counts & per-layer lengths/areas (with optional csv_dir), instances=true for per-INSERT/MINSERT coordinates & ATTRIBs, or loops=true for closed planar polygon loops with area_m2 and contained_texts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
+                    "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox filter" },
+                    "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
+                    "block": { "type": "string", "description": "Optional block name substring filter when instances=true" },
+                    "loops": { "type": "boolean", "default": false, "description": "Extract individual closed planar polygon loops with area_m2 & contained_texts" },
+                    "min_area": { "type": "number", "default": 0.0, "description": "Minimum polygon area in CAD squared units when loops=true" },
+                    "include_vertices": { "type": "boolean", "default": true, "description": "Include polygon vertices on each loop when loops=true" },
+                    "instances": { "type": "boolean", "default": false, "description": "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes" },
+                    "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv" },
+                    "limit": { "type": "integer", "default": 200, "description": "Max loops or instances to return (0 = unlimited)" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_render",
+            "description": "Unified output-polymorphic CAD renderer: routes by out extension (.pdf -> vector PDF, .svg -> layer-grouped SVG, .jpg/.png or split_frames -> VLM-optimized JPEG + optional labels_json/return_base64) or tiles=true -> Slippy XYZ / Deep-Zoom tile pyramid.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "out": { "type": "string", "description": "Output path (.jpg/.png/.pdf/.svg, or directory when split_frames=true or tiles=true)" },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
+                    "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox 'u0,v0,u1,v1'" },
+                    "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter" },
+                    "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "theme": { "type": "string", "enum": ["color", "dark", "bw"], "default": "color" },
+                    "grid": { "type": "boolean", "default": false, "description": "Overlay CAD world coordinate ruler grid" },
+                    "max_px": { "type": "integer", "default": 1200, "description": "Max output edge in pixels (8..4096)" },
+                    "max_kb": { "type": "integer", "default": 100, "description": "Target max JPEG size in KB" },
+                    "ctb": { "type": "string", "description": "Optional AutoCAD .ctb plot-style file path" },
+                    "font": { "type": "string", "description": "Optional explicit CJK TTF/TTC/OTF font path" },
+                    "shx_dir": { "type": "string", "description": "Optional directory containing AutoCAD .shx fonts" },
+                    "split_frames": { "type": "boolean", "default": false, "description": "Auto-detect frames and export per-sheet JPEG or PDF into out dir" },
+                    "export_cad_dir": { "type": "string", "description": "Optional directory to physically split detected frames into standalone .dwg or .dxf files" },
+                    "cad_format": { "type": "string", "enum": ["dwg", "dxf"], "default": "dwg", "description": "Format for export_cad_dir" },
+                    "labels_json": { "type": "string", "description": "Optional revcloud JSON string/file OR output path to export grounded pixel_bbox/norm_bbox labels JSON" },
+                    "return_base64": { "type": "boolean", "default": false, "description": "Include native MCP JPEG image content block in tool response" },
+                    "tiles": { "type": "boolean", "default": false, "description": "Generate multi-zoom tile pyramid, tilemap.json & Leaflet viewer into out dir" },
+                    "min_zoom": { "type": "integer", "default": 0 },
+                    "max_zoom": { "type": "integer", "default": 4 },
+                    "tile_size": { "type": "integer", "default": 256 },
+                    "format": { "type": "string", "enum": ["png", "jpg", "geojson"], "default": "png" },
+                    "epsg": { "type": "integer", "description": "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)" },
+                    "gcp": { "type": "array", "items": { "type": "string" }, "description": "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay" }
+                },
+                "required": ["file", "out"]
+            }
+        },
+        {
+            "name": "cad_audit",
+            "description": "Unified engineering QA audit with embedded 0-100 health score & grade: flags overridden dimensions, binds callout leaders (rstar), verifies closed-loop polygon areas (i_overlay), and evaluates drawing hygiene.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
+                    "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox filter" },
+                    "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter" },
+                    "domain": { "type": "string", "enum": ["core", "aec", "mcad"], "default": "core", "description": "Audit rule domain profile" },
+                    "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates to every anomaly & area check" },
+                    "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" }
+                },
+                "required": ["file"]
+            }
+        },
+        {
+            "name": "cad_diff",
+            "description": "3-tier spatial and semantic revision comparison between two CAD files with optional redline output via out (.pdf/.jpg) or explicit jpg/pdf.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_a": { "type": "string", "description": "Baseline (old) .dwg or .dxf path" },
+                    "file_b": { "type": "string", "description": "Revised (new) .dwg or .dxf path" },
+                    "layout": { "type": "string", "default": "auto" },
+                    "no_rotate": { "type": "boolean", "default": false },
+                    "tol": { "type": "number", "default": 5.0, "description": "Spatial matching tolerance in CAD world units" },
+                    "auto_align": { "type": "boolean", "default": false, "description": "Auto-align shifted, rotated, or rescaled drawings via 2D similarity RANSAC before diffing" },
+                    "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates (from revised drawing B) to every diff change" },
+                    "out": { "type": "string", "description": "Optional redline output path (auto-routed by .pdf or .jpg extension)" },
+                    "jpg": { "type": "string", "description": "Optional redline JPEG output path" },
+                    "pdf": { "type": "string", "description": "Optional redline vector PDF output path" },
+                    "theme": { "type": "string", "enum": ["color", "dark", "bw"], "default": "color" }
+                },
+                "required": ["file_a", "file_b"]
+            }
+        },
+        {
+            "name": "cad_annotate",
+            "description": "Non-destructively draw AI review revision clouds & callouts onto a dedicated layer in a new output .dxf or .dwg file (never overwrites source file).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to source .dwg or .dxf file" },
+                    "out": { "type": "string", "description": "Output .dxf or .dwg file path (must differ from input file)" },
+                    "notes": {
+                        "type": "array",
+                        "description": "Review annotations [{x, y, message, radius?, severity?}]",
+                        "items": { "type": "object" }
+                    },
+                    "notes_json": { "type": "string", "description": "Optional JSON file path or JSON string containing annotations" },
+                    "include_audit": { "type": "boolean", "default": false, "description": "Automatically include overridden dimension anomalies from audit" },
+                    "layer": { "type": "string", "default": "AI_REVIEW_NOTES", "description": "Target DXF/DWG layer for review callouts" },
+                    "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" }
+                },
+                "required": ["file", "out"]
+            }
+        }
+    ])
+}
 
 fn mcp_tool_definitions() -> Value {
     json!([
@@ -1539,12 +2204,12 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "cad_annotate",
-            "description": "Non-destructively draw AI review revision clouds & callouts onto a dedicated DXF layer in a new output .dxf file (never overwrites source file).",
+            "description": "Non-destructively draw AI review revision clouds & callouts onto a dedicated layer in a new output .dxf or .dwg file (never overwrites source file).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": { "type": "string", "description": "Path to source .dwg or .dxf file" },
-                    "out": { "type": "string", "description": "Output .dxf file path (must differ from input file)" },
+                    "out": { "type": "string", "description": "Output .dxf or .dwg file path (must differ from input file)" },
                     "notes": {
                         "type": "array",
                         "description": "Review annotations [{x, y, message, radius?, severity?}]",
@@ -1590,8 +2255,9 @@ fn mcp_tool_definitions() -> Value {
                     "min_zoom": { "type": "integer", "default": 0 },
                     "max_zoom": { "type": "integer", "default": 4 },
                     "tile_size": { "type": "integer", "default": 256 },
-                    "format": { "type": "string", "enum": ["png", "jpg"], "default": "png" },
+                    "format": { "type": "string", "enum": ["png", "jpg", "geojson"], "default": "png" },
                     "epsg": { "type": "integer", "description": "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)" },
+                    "gcp": { "type": "array", "items": { "type": "string" }, "description": "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay" },
                     "ctb": { "type": "string", "description": "Optional AutoCAD .ctb file path" },
                     "font": { "type": "string", "description": "Optional CJK font path" },
                     "shx_dir": { "type": "string", "description": "Optional .shx font directory" }
@@ -1680,6 +2346,16 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["version"], CORE_VERSION);
         assert!(resp["result"]["capabilities"]["tools"].is_object());
 
+        // Newer MCP clients (WorkBuddy / Cursor / Claude Code 2025-03-26 / 2025-06-18) negotiate cleanly
+        let init_2025 = r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        let resp_2025: Value = serde_json::from_str(&handle_mcp_message(init_2025).unwrap()).unwrap();
+        assert_eq!(resp_2025["result"]["protocolVersion"], "2025-06-18");
+
+        // Unsupported/missing version falls back to default 2024-11-05
+        let init_old = r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#;
+        let resp_old: Value = serde_json::from_str(&handle_mcp_message(init_old).unwrap()).unwrap();
+        assert_eq!(resp_old["result"]["protocolVersion"], "2024-11-05");
+
         assert!(handle_mcp_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
         assert!(handle_mcp_message(r#"{"jsonrpc":"2.0","id":99,"method":"notifications/cancelled"}"#).is_none());
     }
@@ -1698,8 +2374,45 @@ mod tests {
     }
 
     #[test]
-    fn test_mcp_tools_list_has_fifteen_valid_tools_and_unified_defaults() {
+    fn test_mcp_tools_list_defaults_to_seven_core_tools() {
         let raw = handle_mcp_message(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        let tools = val["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 7);
+
+        let expected = [
+            "cad_inspect",
+            "cad_query",
+            "cad_measure",
+            "cad_render",
+            "cad_audit",
+            "cad_diff",
+            "cad_annotate",
+        ];
+        for (tool, name) in tools.iter().zip(expected.iter()) {
+            assert_eq!(tool["name"], *name);
+            assert!(tool["description"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert!(tool["inputSchema"]["properties"].is_object());
+            assert!(tool["inputSchema"]["required"].is_array());
+        }
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["max_texts"]["default"],
+            150
+        );
+        assert_eq!(
+            tools[3]["inputSchema"]["properties"]["max_kb"]["default"],
+            100
+        );
+    }
+
+    #[test]
+    fn test_mcp_tools_list_has_fifteen_valid_tools_and_unified_defaults() {
+        let raw = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            "full",
+        )
+        .unwrap();
         let val: Value = serde_json::from_str(&raw).unwrap();
         let tools = val["result"]["tools"].as_array().expect("tools array");
         assert_eq!(tools.len(), 15);
@@ -1934,6 +2647,83 @@ mod tests {
             .unwrap_or_default()
             .starts_with('\u{feff}'));
 
+        // 7. New core tools under default "core" profile: cad_measure, cad_render, cad_audit (with embedded health), cad_query --text, and legacy cad_search
+        let ms_loops_req = json!({
+            "jsonrpc": "2.0", "id": 18, "method": "tools/call",
+            "params": { "name": "cad_measure", "arguments": { "file": dxf_str, "loops": true, "min_area": 100.0 } }
+        });
+        let ms_loops_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&ms_loops_req.to_string()).unwrap()).unwrap();
+        assert_eq!(ms_loops_resp["result"]["isError"], false);
+        let ms_loops_body: Value = serde_json::from_str(
+            ms_loops_resp["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ms_loops_body["ok"], true);
+        assert!(ms_loops_body["total"].as_u64().unwrap() >= 1);
+
+        let ms_bom_req = json!({
+            "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+            "params": { "name": "cad_measure", "arguments": { "file": dxf_str } }
+        });
+        let ms_bom_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&ms_bom_req.to_string()).unwrap()).unwrap();
+        assert_eq!(ms_bom_resp["result"]["isError"], false);
+
+        let ren_jpg_path = tmp.join("render_out.jpg");
+        let ren_svg_path = tmp.join("render_out.svg");
+        let ren_pdf_path = tmp.join("render_out.pdf");
+        for (req_id, out_p) in [(20, &ren_jpg_path), (21, &ren_svg_path), (22, &ren_pdf_path)] {
+            let ren_req = json!({
+                "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                "params": { "name": "cad_render", "arguments": { "file": dxf_str, "out": out_p.to_str().unwrap() } }
+            });
+            let ren_resp: Value =
+                serde_json::from_str(&handle_mcp_message(&ren_req.to_string()).unwrap()).unwrap();
+            assert_eq!(ren_resp["result"]["isError"], false);
+            assert!(out_p.exists());
+        }
+
+        let au_req = json!({
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": { "name": "cad_audit", "arguments": { "file": dxf_str } }
+        });
+        let au_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&au_req.to_string()).unwrap()).unwrap();
+        assert_eq!(au_resp["result"]["isError"], false);
+        let au_body: Value =
+            serde_json::from_str(au_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(au_body["ok"], true);
+        assert!(au_body["health"]["score"].is_number());
+        assert!(au_body["health"]["grade"].is_string());
+        assert!(au_body["health"]["findings"].is_array());
+        assert!(au_body["dim_anomalies"].is_array());
+
+        let sr_req = json!({
+            "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+            "params": { "name": "cad_search", "arguments": { "file": dxf_str, "pattern": "ROOM" } }
+        });
+        let sr_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&sr_req.to_string()).unwrap()).unwrap();
+        assert_eq!(sr_resp["result"]["isError"], false);
+        let sr_body: Value =
+            serde_json::from_str(sr_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(sr_body["hit_count"].as_u64().unwrap() >= 1);
+
+        let qt_req = json!({
+            "jsonrpc": "2.0", "id": 25, "method": "tools/call",
+            "params": { "name": "cad_query", "arguments": { "file": dxf_str, "text": "ROOM" } }
+        });
+        let qt_resp: Value =
+            serde_json::from_str(&handle_mcp_message(&qt_req.to_string()).unwrap()).unwrap();
+        assert_eq!(qt_resp["result"]["isError"], false);
+        let qt_body: Value =
+            serde_json::from_str(qt_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(qt_body["hit_count"].as_u64().unwrap() >= 1);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1953,12 +2743,30 @@ mod tests {
 
     #[test]
     fn test_mcp_norm_validation_and_schema_no_rotate_fields() {
-        let raw_tools = handle_mcp_message(r#"{"jsonrpc":"2.0","id":30,"method":"tools/list"}"#)
+        let raw_core_tools = handle_mcp_message(r#"{"jsonrpc":"2.0","id":30,"method":"tools/list"}"#)
             .unwrap_or_default();
-        let val: Value = serde_json::from_str(&raw_tools).unwrap_or(Value::Null);
-        let tools = val["result"]["tools"].as_array().cloned().unwrap_or_default();
+        let core_val: Value = serde_json::from_str(&raw_core_tools).unwrap_or(Value::Null);
+        let core_tools = core_val["result"]["tools"].as_array().cloned().unwrap_or_default();
+        for name in ["cad_query", "cad_measure", "cad_render", "cad_annotate"] {
+            let t = core_tools.iter().find(|item| item["name"] == name);
+            assert!(t.is_some(), "missing core tool {name}");
+            if let Some(tool) = t {
+                assert!(tool["inputSchema"]["properties"]["no_rotate"].is_object());
+                if name == "cad_annotate" {
+                    assert!(tool["inputSchema"]["properties"]["layout"].is_object());
+                }
+            }
+        }
+
+        let raw_full_tools = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/list"}"#,
+            "full",
+        )
+        .unwrap_or_default();
+        let full_val: Value = serde_json::from_str(&raw_full_tools).unwrap_or(Value::Null);
+        let full_tools = full_val["result"]["tools"].as_array().cloned().unwrap_or_default();
         for name in ["cad_query", "cad_loops", "cad_annotate"] {
-            let t = tools.iter().find(|item| item["name"] == name);
+            let t = full_tools.iter().find(|item| item["name"] == name);
             assert!(t.is_some());
             if let Some(tool) = t {
                 assert!(tool["inputSchema"]["properties"]["no_rotate"].is_object());
@@ -1977,5 +2785,34 @@ mod tests {
             classify_mcp_error(err.as_deref().unwrap_or("")),
             "INVALID_BBOX"
         );
+    }
+
+    #[test]
+    fn test_mcp_domain_profiles_aec_and_mcad() {
+        let aec_raw = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/list"}"#,
+            "aec",
+        )
+        .unwrap();
+        let aec_val: Value = serde_json::from_str(&aec_raw).unwrap();
+        let aec_tools = aec_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(aec_tools.len(), 10);
+        let aec_names: Vec<&str> = aec_tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(aec_names.contains(&"cad_axes"));
+        assert!(aec_names.contains(&"cad_cross_check"));
+        assert!(aec_names.contains(&"cad_overlay_check"));
+
+        let mcad_raw = handle_mcp_message_with_profile(
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/list"}"#,
+            "mcad",
+        )
+        .unwrap();
+        let mcad_val: Value = serde_json::from_str(&mcad_raw).unwrap();
+        let mcad_tools = mcad_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(mcad_tools.len(), 8);
+        assert!(mcad_tools.iter().any(|t| t["name"] == "cad_pmi"));
     }
 }

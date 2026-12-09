@@ -1,6 +1,6 @@
 [package]
 name = "maiyulao-cad"
-version = "8.0.2"
+version = "9.0.0"
 edition = "2021"
 license = "MIT"
 authors = ["Maiyulao CAD Contributors <https://github.com/daugf2527/maiyulao-cad>"]
@@ -32,6 +32,7 @@ encoding_rs = "0.8"
 flate2 = "1"
 fontdue = "0.9"
 i_overlay = "9.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 jpeg-encoder = "0.6"
 krilla = "0.8"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"], optional = true }

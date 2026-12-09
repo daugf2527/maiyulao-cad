@@ -1,0 +1,1592 @@
+//! Pluggable AEC (Architecture / Engineering / Construction / MEP) semantic engine.
+//!
+//! Consumes the zero-domain `RichSceneIR` and `InspectOutput` to provide:
+//! 1. **Axis Grid Recognition & Coordinate Locator** (`extract_axis_grid_rs`):
+//!    Detects vertical/horizontal structural grid lines & axis bubbles (`1..99`, `A..Z`, `1/A`),
+//!    and formats any CAD `(x, y)` into human-readable engineering grid coordinates
+//!    (e.g. `"3-4轴交B-C轴 (距3轴 +1200, 距B轴 +600)"`).
+//! 2. **Schedule-vs-Plan Automatic Reconciliation** (`cross_check_schedule_rs`):
+//!    Parses Door/Window/Equipment/Material schedules from native & line-grid tables,
+//!    counts plan instances outside all schedule bboxes (TEXT + INSERT/ATTRIB + TCH_OPENING),
+//!    and reports `match` / `plan_missing` / `plan_extra` discrepancies with axis locations.
+//! 3. **Multi-Discipline Axis-Aligned Overlay Check** (`overlay_check_rs`):
+//!    Aligns `2..N` discipline drawings (e.g., Arch + Struct + MEP) via shared `(X, Y)` axis
+//!    intersections using 4-parameter Helmert similarity least squares and detects cross-drawing
+//!    spatial overlaps/clashes in a unified R*-Tree.
+
+use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
+use crate::render::load_cached_doc;
+use crate::rich_ir::{
+    build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
+};
+use crate::scene_ir::list_block_instances_rs_opts;
+use crate::{inspect_impl, rot_xy};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{RTree, AABB};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+// ============================================================================
+// 1. Axis Grid Topology & Coordinate Locator
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AxisLine {
+    pub label: String,
+    /// `"vertical"` (constant X, typically numbered 1..N) or `"horizontal"` (constant Y, typically A..Z)
+    pub orientation: &'static str,
+    /// Constant X (for vertical) or constant Y (for horizontal) in CAD units
+    pub coord: f64,
+    /// Span `[min, max]` along the perpendicular axis
+    pub span: [f64; 2],
+    pub layer: String,
+    pub bubble_centers: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AxisIntersection {
+    pub x_label: String,
+    pub y_label: String,
+    pub xy: [f64; 2],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AxisLocation {
+    pub x_interval: String,
+    pub x_ref: String,
+    pub x_offset: f64,
+    pub y_interval: String,
+    pub y_ref: String,
+    pub y_offset: f64,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AxisGrid {
+    pub ok: bool,
+    pub layout: String,
+    pub x_axes: Vec<AxisLine>,
+    pub y_axes: Vec<AxisLine>,
+    pub intersections: Vec<AxisIntersection>,
+    pub span_bbox: Option<[f64; 4]>,
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Normalize circled numbers (`①`..`⑳`) and whitespace into canonical uppercase axis tokens.
+pub fn normalize_axis_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '\u{2460}'..='\u{2473}' => {
+                let n = (ch as u32) - 0x2460 + 1;
+                out.push_str(&n.to_string());
+            }
+            'Ａ'..='Ｚ' => {
+                let c = char::from_u32((ch as u32) - 0xFF21 + b'A' as u32).unwrap_or(ch);
+                out.push(c);
+            }
+            'ａ'..='ｚ' => {
+                let c = char::from_u32((ch as u32) - 0xFF41 + b'A' as u32).unwrap_or(ch);
+                out.push(c);
+            }
+            '０'..='９' => {
+                let c = char::from_u32((ch as u32) - 0xFF10 + b'0' as u32).unwrap_or(ch);
+                out.push(c);
+            }
+            c if c.is_whitespace() => {}
+            c => out.push(c.to_ascii_uppercase()),
+        }
+    }
+    out
+}
+
+/// Returns true if a short string looks like an architectural/structural axis bubble label:
+/// `1..999`, `A..ZZ`, `1/A`, `1/1`, `A/1`, `0A`, `01`.
+fn is_valid_axis_label(norm: &str) -> bool {
+    if norm.is_empty() || norm.len() > 7 {
+        return false;
+    }
+    // Reject obvious non-axis words/symbols
+    if norm.contains('.') || norm.contains(':') || norm.contains('=') || norm.contains('±') {
+        return false;
+    }
+    if let Some((a, b)) = norm.split_once('/') {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.len() <= 3
+            && b.len() <= 3
+            && a.chars().all(|c| c.is_ascii_alphanumeric())
+            && b.chars().all(|c| c.is_ascii_alphanumeric());
+    }
+    // Pure integer 1..=999 (or 01..09)
+    if norm.chars().all(|c| c.is_ascii_digit()) {
+        return norm.len() <= 3;
+    }
+    // Pure uppercase letters A..ZZ (avoiding I, O rarely used, still allow 1-2 letters)
+    if norm.chars().all(|c| c.is_ascii_uppercase()) {
+        return norm.len() <= 2;
+    }
+    // Single prefix/suffix digit+letter like "0A", "1A", "A1" (length 2..=3)
+    if norm.len() <= 3 && norm.chars().all(|c| c.is_ascii_alphanumeric()) {
+        let digits = norm.chars().filter(|c| c.is_ascii_digit()).count();
+        let letters = norm.chars().filter(|c| c.is_ascii_uppercase()).count();
+        return digits > 0 && letters > 0 && digits + letters == norm.len();
+    }
+    false
+}
+
+fn is_axis_layer_or_linetype(layer: &str, linetype: &str) -> bool {
+    let ly = layer.to_ascii_uppercase();
+    let lt = linetype.to_ascii_lowercase();
+    ly.contains("AXIS")
+        || ly.contains("GRID")
+        || ly.contains("DOTE")
+        || ly.contains("轴")
+        || lt.contains("center")
+        || lt.contains("dashdot")
+        || lt.contains("axis")
+        || lt.contains("acad_iso08")
+        || lt.contains("acad_iso10")
+}
+
+fn is_non_axis_layer(layer: &str) -> bool {
+    let up = layer.to_ascii_uppercase();
+    up.contains("DOOR")
+        || up.contains("WINDOW")
+        || up.contains("FURN")
+        || up.contains("EQUIP")
+        || up.contains("SANITARY")
+        || up.contains("PLUMB")
+        || up.contains("ELEC")
+        || up.contains("HATCH")
+        || up.contains("TITLE")
+        || up.contains("BORDER")
+        || up.contains("DIM")
+        || up.contains("门窗")
+        || up.contains("家具")
+        || up.contains("设备")
+        || up.contains("图框")
+        || up.contains("标题")
+}
+
+struct AxisBubble {
+    center: [f64; 2],
+    radius: f64,
+    label: String,
+    layer: String,
+}
+
+fn detect_bubbles_and_segments(
+    ir: &RichSceneIR,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> (Vec<AxisBubble>, Vec<([f64; 2], [f64; 2], String, bool)>) {
+    let xf = |p: [f64; 2]| -> [f64; 2] {
+        if do_rot {
+            let (rx, ry) = rot_xy(p[0], p[1], cos_a, sin_a);
+            [rx, ry]
+        } else {
+            p
+        }
+    };
+
+    let mut circles: Vec<([f64; 2], f64, String)> = Vec::new();
+    let mut labels: Vec<([f64; 2], String)> = Vec::new();
+    let mut segs: Vec<([f64; 2], [f64; 2], String, bool)> = Vec::new();
+    let mut seen_groups: HashSet<u32> = HashSet::new();
+
+    for prim in &ir.primitives {
+        match prim {
+            RichPrimitive::Circle {
+                center,
+                radius,
+                style,
+                ..
+            } => {
+                if radius.is_finite() && *radius > 1e-4 {
+                    let st = ir.styles.get(*style);
+                    let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
+                    if !is_non_axis_layer(&layer) {
+                        circles.push((xf(*center), *radius, layer));
+                    }
+                }
+            }
+            RichPrimitive::StrokePolyline {
+                pts,
+                closed,
+                style,
+                ..
+            } => {
+                let st = ir.styles.get(*style);
+                let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
+                let lt = st.map(|s| s.linetype_name.as_str()).unwrap_or("");
+                let hint = is_axis_layer_or_linetype(&layer, lt);
+                if *closed && pts.len() >= 12 {
+                    // Check if tessellated circle (axis bubble written as closed polyline)
+                    let xpts: Vec<[f64; 2]> = pts.iter().map(|&p| xf(p)).collect();
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    for p in &xpts {
+                        x0 = x0.min(p[0]);
+                        y0 = y0.min(p[1]);
+                        x1 = x1.max(p[0]);
+                        y1 = y1.max(p[1]);
+                    }
+                    let w = x1 - x0;
+                    let h = y1 - y0;
+                    if w > 1e-4 && h > 1e-4 && (w / h - 1.0).abs() < 0.08 {
+                        let cx = 0.5 * (x0 + x1);
+                        let cy = 0.5 * (y0 + y1);
+                        let r = 0.25 * (w + h);
+                        let radial_ok = xpts.iter().all(|p| {
+                            let d = (p[0] - cx).hypot(p[1] - cy);
+                            (d - r).abs() <= r * 0.12
+                        });
+                        if radial_ok {
+                            if !is_non_axis_layer(&layer) {
+                                circles.push(([cx, cy], r, layer.clone()));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if pts.len() >= 2 {
+                    for win in pts.windows(2) {
+                        let a = xf(win[0]);
+                        let b = xf(win[1]);
+                        if (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-4 {
+                            segs.push((a, b, layer.clone(), hint));
+                        }
+                    }
+                }
+            }
+            RichPrimitive::StrokeSegments {
+                segments, style, ..
+            } => {
+                let st = ir.styles.get(*style);
+                let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
+                let lt = st.map(|s| s.linetype_name.as_str()).unwrap_or("");
+                let hint = is_axis_layer_or_linetype(&layer, lt);
+                for &(a, b) in segments {
+                    let xa = xf(a);
+                    let xb = xf(b);
+                    if (xb[0] - xa[0]).hypot(xb[1] - xa[1]) > 1e-4 {
+                        segs.push((xa, xb, layer.clone(), hint));
+                    }
+                }
+            }
+            RichPrimitive::PositionedText {
+                text,
+                anchor_world,
+                is_label,
+                label_group,
+                group_full_text,
+                group_anchor_world,
+                ..
+            } => {
+                if !*is_label {
+                    continue;
+                }
+                if let Some(gid) = *label_group {
+                    if !seen_groups.insert(gid) {
+                        continue;
+                    }
+                }
+                let raw = group_full_text.as_deref().unwrap_or(text.as_str());
+                let norm = normalize_axis_label(raw);
+                if is_valid_axis_label(&norm) {
+                    let a = xf(group_anchor_world.unwrap_or(*anchor_world));
+                    labels.push((a, norm));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Spatial index over candidate axis labels
+    let label_nodes: Vec<GeomWithData<[f64; 2], usize>> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, (pt, _))| GeomWithData::new(*pt, i))
+        .collect();
+    let label_tree = RTree::bulk_load(label_nodes);
+
+    let mut bubbles = Vec::new();
+    for (center, radius, layer) in circles {
+        let search_r = radius * 1.35;
+        let env = AABB::from_corners(
+            [center[0] - search_r, center[1] - search_r],
+            [center[0] + search_r, center[1] + search_r],
+        );
+        let best = label_tree
+            .locate_in_envelope_intersecting(env)
+            .filter_map(|node| {
+                let (pt, ref txt) = labels[node.data];
+                let d = (pt[0] - center[0]).hypot(pt[1] - center[1]);
+                if d <= search_r {
+                    Some((d, txt.clone()))
+                } else {
+                    None
+                }
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, lbl)) = best {
+            bubbles.push(AxisBubble {
+                center,
+                radius,
+                label: lbl,
+                layer,
+            });
+        }
+    }
+
+    (bubbles, segs)
+}
+
+fn cluster_axis_lines(
+    mut raw: Vec<(f64, f64, f64, String, String, Vec<[f64; 2]>)>, // (coord, s0, s1, label, layer, bubbles)
+    orientation: &'static str,
+    merge_tol: f64,
+) -> Vec<AxisLine> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<AxisLine> = Vec::new();
+    for (coord, s0, s1, label, layer, bpts) in raw {
+        let can_merge = merged.last().is_some_and(|prev| {
+            (prev.coord - coord).abs() <= merge_tol
+                && (prev.label == label || prev.label.is_empty() || label.is_empty())
+        });
+        if can_merge {
+            if let Some(prev) = merged.last_mut() {
+                prev.span[0] = prev.span[0].min(s0);
+                prev.span[1] = prev.span[1].max(s1);
+                if prev.label.is_empty() && !label.is_empty() {
+                    prev.label = label;
+                }
+                for bp in bpts {
+                    if !prev
+                        .bubble_centers
+                        .iter()
+                        .any(|e| (e[0] - bp[0]).hypot(e[1] - bp[1]) <= merge_tol)
+                    {
+                        prev.bubble_centers.push(bp);
+                    }
+                }
+            }
+        } else {
+            merged.push(AxisLine {
+                label,
+                orientation,
+                coord: r2(coord),
+                span: [r2(s0), r2(s1)],
+                layer,
+                bubble_centers: bpts,
+            });
+        }
+    }
+    merged
+}
+
+/// Extract structural/architectural `AxisGrid` from a `RichSceneIR` (plus optional TianZheng axis records).
+pub fn extract_axis_grid_from_ir(
+    ir: &RichSceneIR,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    tarch_axes: &[([f64; 2], [f64; 2], Option<String>, String)],
+) -> AxisGrid {
+    let (bubbles, mut segs) = detect_bubbles_and_segments(ir, do_rot, cos_a, sin_a);
+    for (a, b, _lbl, ly) in tarch_axes {
+        let xa = if do_rot {
+            let (rx, ry) = rot_xy(a[0], a[1], cos_a, sin_a);
+            [rx, ry]
+        } else {
+            *a
+        };
+        let xb = if do_rot {
+            let (rx, ry) = rot_xy(b[0], b[1], cos_a, sin_a);
+            [rx, ry]
+        } else {
+            *b
+        };
+        segs.push((xa, xb, ly.clone(), true));
+    }
+
+    // Compute drawing span for scale-adaptive thresholds
+    let (mut gx0, mut gy0, mut gx1, mut gy1) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(a, b, _, _) in &segs {
+        gx0 = gx0.min(a[0]).min(b[0]);
+        gy0 = gy0.min(a[1]).min(b[1]);
+        gx1 = gx1.max(a[0]).max(b[0]);
+        gy1 = gy1.max(a[1]).max(b[1]);
+    }
+    for bub in &bubbles {
+        gx0 = gx0.min(bub.center[0]);
+        gy0 = gy0.min(bub.center[1]);
+        gx1 = gx1.max(bub.center[0]);
+        gy1 = gy1.max(bub.center[1]);
+    }
+    let span = if gx0.is_finite() {
+        (gx1 - gx0).max(gy1 - gy0).max(1.0)
+    } else {
+        1.0
+    };
+    let min_axis_len = (span * 0.12).max(1.0);
+    let median_bubble_r = if bubbles.is_empty() {
+        span * 0.015
+    } else {
+        let mut rs: Vec<f64> = bubbles.iter().map(|b| b.radius).collect();
+        rs.sort_by(|a, b| a.total_cmp(b));
+        rs[rs.len() / 2]
+    };
+    let coord_tol = (median_bubble_r * 0.6).max(span * 0.002);
+    let endpoint_tol = (median_bubble_r * 4.5).max(span * 0.03);
+
+    // Collect vertical & horizontal axis line candidates linked to bubbles (or on axis layer)
+    let mut raw_v: Vec<(f64, f64, f64, String, String, Vec<[f64; 2]>)> = Vec::new();
+    let mut raw_h: Vec<(f64, f64, f64, String, String, Vec<[f64; 2]>)> = Vec::new();
+
+    for (a, b, layer, layer_hint) in &segs {
+        if is_non_axis_layer(layer) {
+            continue;
+        }
+        let dx = (b[0] - a[0]).abs();
+        let dy = (b[1] - a[1]).abs();
+        let len = dx.hypot(dy);
+        if len < min_axis_len {
+            continue;
+        }
+        if dx <= len * 0.008 {
+            // Vertical axis line at x = xm
+            let xm = 0.5 * (a[0] + b[0]);
+            let y0 = a[1].min(b[1]);
+            let y1 = a[1].max(b[1]);
+            let mut matched_lbl = String::new();
+            let mut matched_bubs = Vec::new();
+            for bub in &bubbles {
+                let near_x = (bub.center[0] - xm).abs() <= (bub.radius * 0.85).max(coord_tol);
+                let near_end = (bub.center[1] - y0).abs() <= endpoint_tol
+                    || (bub.center[1] - y1).abs() <= endpoint_tol;
+                if near_x && near_end {
+                    if matched_lbl.is_empty() {
+                        matched_lbl = bub.label.clone();
+                    }
+                    matched_bubs.push(bub.center);
+                }
+            }
+            if !matched_lbl.is_empty() {
+                raw_v.push((xm, y0, y1, matched_lbl, layer.clone(), matched_bubs));
+            } else if *layer_hint {
+                // Keep TianZheng labeled axis if coordinate matches
+                if let Some((_, _, Some(lbl), _)) = tarch_axes.iter().find(|(ta, tb, _, _)| {
+                    (0.5 * (ta[0] + tb[0]) - xm).abs() <= coord_tol
+                }) {
+                    raw_v.push((xm, y0, y1, normalize_axis_label(lbl), layer.clone(), vec![]));
+                }
+            }
+        } else if dy <= len * 0.008 {
+            // Horizontal axis line at y = ym
+            let ym = 0.5 * (a[1] + b[1]);
+            let x0 = a[0].min(b[0]);
+            let x1 = a[0].max(b[0]);
+            let mut matched_lbl = String::new();
+            let mut matched_bubs = Vec::new();
+            for bub in &bubbles {
+                let near_y = (bub.center[1] - ym).abs() <= (bub.radius * 0.85).max(coord_tol);
+                let near_end = (bub.center[0] - x0).abs() <= endpoint_tol
+                    || (bub.center[0] - x1).abs() <= endpoint_tol;
+                if near_y && near_end {
+                    if matched_lbl.is_empty() {
+                        matched_lbl = bub.label.clone();
+                    }
+                    matched_bubs.push(bub.center);
+                }
+            }
+            if !matched_lbl.is_empty() {
+                raw_h.push((ym, x0, x1, matched_lbl, layer.clone(), matched_bubs));
+            } else if *layer_hint {
+                if let Some((_, _, Some(lbl), _)) = tarch_axes.iter().find(|(ta, tb, _, _)| {
+                    (0.5 * (ta[1] + tb[1]) - ym).abs() <= coord_tol
+                }) {
+                    raw_h.push((ym, x0, x1, normalize_axis_label(lbl), layer.clone(), vec![]));
+                }
+            }
+        }
+    }
+
+    // Fallback when bubbles exist aligned in a row/column even if dashed axis lines were short/exploded
+    if raw_v.is_empty() && bubbles.len() >= 2 {
+        // Group bubbles sharing similar Y (within 2*r) -> vertical X-axes
+        let mut by_row: Vec<Vec<&AxisBubble>> = Vec::new();
+        for bub in &bubbles {
+            if let Some(grp) = by_row
+                .iter_mut()
+                .find(|g| (g[0].center[1] - bub.center[1]).abs() <= bub.radius * 2.0)
+            {
+                grp.push(bub);
+            } else {
+                by_row.push(vec![bub]);
+            }
+        }
+        if let Some(best_row) = by_row.into_iter().filter(|g| g.len() >= 2).max_by_key(|g| g.len()) {
+            for b in best_row {
+                raw_v.push((
+                    b.center[0],
+                    gy0,
+                    gy1,
+                    b.label.clone(),
+                    b.layer.clone(),
+                    vec![b.center],
+                ));
+            }
+        }
+    }
+    if raw_h.is_empty() && bubbles.len() >= 2 {
+        // Group bubbles sharing similar X (within 2*r) -> horizontal Y-axes
+        let mut by_col: Vec<Vec<&AxisBubble>> = Vec::new();
+        for bub in &bubbles {
+            if let Some(grp) = by_col
+                .iter_mut()
+                .find(|g| (g[0].center[0] - bub.center[0]).abs() <= bub.radius * 2.0)
+            {
+                grp.push(bub);
+            } else {
+                by_col.push(vec![bub]);
+            }
+        }
+        if let Some(best_col) = by_col.into_iter().filter(|g| g.len() >= 2).max_by_key(|g| g.len()) {
+            for b in best_col {
+                raw_h.push((
+                    b.center[1],
+                    gx0,
+                    gx1,
+                    b.label.clone(),
+                    b.layer.clone(),
+                    vec![b.center],
+                ));
+            }
+        }
+    }
+
+    let x_axes = cluster_axis_lines(raw_v, "vertical", coord_tol);
+    let y_axes = cluster_axis_lines(raw_h, "horizontal", coord_tol);
+
+    let mut intersections = Vec::with_capacity(x_axes.len().saturating_mul(y_axes.len()).min(2500));
+    for xa in &x_axes {
+        for ya in &y_axes {
+            if intersections.len() >= 2500 {
+                break;
+            }
+            intersections.push(AxisIntersection {
+                x_label: xa.label.clone(),
+                y_label: ya.label.clone(),
+                xy: [xa.coord, ya.coord],
+            });
+        }
+    }
+
+    let span_bbox = if !x_axes.is_empty() && !y_axes.is_empty() {
+        Some([
+            x_axes[0].coord,
+            y_axes[0].coord,
+            x_axes[x_axes.len() - 1].coord,
+            y_axes[y_axes.len() - 1].coord,
+        ])
+    } else {
+        None
+    };
+
+    AxisGrid {
+        ok: true,
+        layout: ir.active_layout.clone(),
+        x_axes,
+        y_axes,
+        intersections,
+        span_bbox,
+    }
+}
+
+impl AxisGrid {
+    pub fn has_grid(&self) -> bool {
+        !self.x_axes.is_empty() || !self.y_axes.is_empty()
+    }
+
+    fn locate_1d(axes: &[AxisLine], val: f64, snap_tol: f64) -> Option<(String, String, f64)> {
+        if axes.is_empty() {
+            return None;
+        }
+        // Check exact snap to nearest axis first
+        if let Some(nearest) = axes
+            .iter()
+            .min_by(|a, b| (a.coord - val).abs().total_cmp(&(b.coord - val).abs()))
+        {
+            if (val - nearest.coord).abs() <= snap_tol {
+                return Some((nearest.label.clone(), nearest.label.clone(), 0.0));
+            }
+        }
+        if val < axes[0].coord {
+            return Some((
+                format!("<{}", axes[0].label),
+                axes[0].label.clone(),
+                r2(val - axes[0].coord),
+            ));
+        }
+        let last = &axes[axes.len() - 1];
+        if val > last.coord {
+            return Some((
+                format!(">{}", last.label),
+                last.label.clone(),
+                r2(val - last.coord),
+            ));
+        }
+        for win in axes.windows(2) {
+            if val >= win[0].coord && val <= win[1].coord {
+                return Some((
+                    format!("{}-{}", win[0].label, win[1].label),
+                    win[0].label.clone(),
+                    r2(val - win[0].coord),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Locate any CAD `(x, y)` point on the extracted structural grid.
+    pub fn locate_point(&self, x: f64, y: f64) -> Option<AxisLocation> {
+        if !self.has_grid() {
+            return None;
+        }
+        let grid_span = self
+            .span_bbox
+            .map(|b| (b[2] - b[0]).abs().max((b[3] - b[1]).abs()))
+            .unwrap_or(1000.0);
+        let snap_tol = (grid_span * 0.002).clamp(0.05, 50.0);
+
+        let x_loc = Self::locate_1d(&self.x_axes, x, snap_tol);
+        let y_loc = Self::locate_1d(&self.y_axes, y, snap_tol);
+        let (x_interval, x_ref, x_offset) = x_loc.unwrap_or_else(|| ("?".into(), "?".into(), 0.0));
+        let (y_interval, y_ref, y_offset) = y_loc.unwrap_or_else(|| ("?".into(), "?".into(), 0.0));
+
+        let fmt_off = |v: f64| -> String {
+            if v >= 0.0 {
+                format!("+{}", r2(v))
+            } else {
+                format!("{}", r2(v))
+            }
+        };
+        let description = if x_offset == 0.0 && y_offset == 0.0 {
+            format!("{x_interval}轴交{y_interval}轴")
+        } else {
+            format!(
+                "{x_interval}轴交{y_interval}轴 (距{x_ref}轴 {}, 距{y_ref}轴 {})",
+                fmt_off(x_offset),
+                fmt_off(y_offset)
+            )
+        };
+        Some(AxisLocation {
+            x_interval,
+            x_ref,
+            x_offset,
+            y_interval,
+            y_ref,
+            y_offset,
+            description,
+        })
+    }
+}
+
+pub fn extract_axis_grid_rs(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<AxisGrid, String> {
+    let path = Path::new(path_str);
+    let (doc, _probe, _hit) = load_cached_doc(path)?;
+    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
+    let span = prepared
+        .smart_bbox
+        .map(|b| (b.2 - b.0).abs().max((b.3 - b.1).abs()))
+        .unwrap_or(1000.0);
+    let opts = RichBuildOptions {
+        px_per_unit: (1200.0 / span.max(1e-6)).max(1e-6),
+        cull_bbox: None,
+        view_span_world: span * 2.0,
+        allow_subpixel_cull: false,
+        allow_mega_guard: false,
+        text_only: false,
+        expand_complex_linetypes: false,
+        generate_hatch_patterns: false,
+        decode_rasters: false,
+        shx_dir: None,
+    };
+    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    let do_rot = prepared.ucs_deg.abs() > 1.0;
+    let rad = -prepared.ucs_deg.to_radians();
+    let tarch = decode_tarch_entities(&doc);
+    let tarch_axes: Vec<([f64; 2], [f64; 2], Option<String>, String)> = tarch
+        .entities
+        .iter()
+        .filter(|e| e.kind == TarchEntityKind::Axis)
+        .filter_map(|e| Some((e.start?, e.end?, e.label.clone(), e.layer.clone())))
+        .collect();
+    Ok(extract_axis_grid_from_ir(
+        &ir,
+        do_rot,
+        rad.cos(),
+        rad.sin(),
+        &tarch_axes,
+    ))
+}
+
+// ============================================================================
+// 2. Schedule-vs-Plan Automatic Reconciliation (`cross-check`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanOccurrence {
+    pub source: &'static str, // "text" | "insert" | "tarch_opening"
+    pub xy: [f64; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossCheckItem {
+    pub code: String,
+    pub table_title: String,
+    pub table_qty: usize,
+    pub plan_qty: usize,
+    pub delta: isize,
+    pub status: &'static str, // "match" | "plan_missing" | "plan_extra"
+    pub plan_occurrences: Vec<PlanOccurrence>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CrossCheckReport {
+    pub ok: bool,
+    pub file: String,
+    pub layout: String,
+    pub schedule_tables_found: usize,
+    pub items_checked: usize,
+    pub matched: usize,
+    pub plan_missing: usize,
+    pub plan_extra: usize,
+    pub items: Vec<CrossCheckItem>,
+}
+
+fn is_schedule_header_or_title(text: &str) -> bool {
+    let up = text.to_ascii_uppercase();
+    up.contains("门窗")
+        || up.contains("门表")
+        || up.contains("窗表")
+        || up.contains("设备")
+        || up.contains("材料")
+        || up.contains("明细")
+        || up.contains("图例")
+        || up.contains("工程量")
+        || up.contains("SCHEDULE")
+        || up.contains("DOOR")
+        || up.contains("WINDOW")
+        || up.contains("EQUIPMENT")
+        || up.contains("BOM")
+        || up.contains("QUANTITY")
+}
+
+fn is_code_header(cell: &str) -> bool {
+    let up = cell.trim().to_ascii_uppercase();
+    up.contains("编号")
+        || up.contains("代号")
+        || up.contains("型号")
+        || up.contains("类型")
+        || up == "CODE"
+        || up == "TAG"
+        || up == "MARK"
+        || up == "TYPE"
+        || up == "ID"
+        || up == "SYM"
+        || up == "SYM."
+        || up.contains("SYMBOL")
+        || up == "REF"
+        || up == "REF#"
+        || up.contains("ITEM")
+        || up.contains("DOOR NO")
+        || up.contains("MARK")
+}
+
+fn is_qty_header(cell: &str) -> bool {
+    let up = cell.trim().to_ascii_uppercase();
+    up.contains("数量")
+        || up.contains("合计")
+        || up.contains("总数")
+        || up.contains("个数")
+        || up.contains("樘数")
+        || up == "QTY"
+        || up == "QTY."
+        || up == "COUNT"
+        || up == "TOTAL"
+        || up == "NOS"
+        || up == "NO."
+        || up.contains("QUANTITY")
+}
+
+fn is_summary_row_label(s: &str) -> bool {
+    let up = s.trim().to_ascii_uppercase();
+    up.is_empty()
+        || up.contains("合计")
+        || up.contains("总计")
+        || up.contains("小计")
+        || up.contains("TOTAL")
+        || up.contains("SUM")
+        || up.contains("备注")
+        || up.contains("NOTE")
+}
+
+fn parse_positive_int_cell(cell: &str) -> Option<usize> {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip common unit suffixes like "樘", "个", "台", "套", "pcs", "ea"
+    let cleaned = trimmed
+        .trim_end_matches(|c: char| matches!(c, '樘' | '个' | '台' | '套' | '扇' | '组' | '块'))
+        .trim();
+    if let Ok(n) = cleaned.parse::<usize>() {
+        return (n > 0 && n <= 100_000).then_some(n);
+    }
+    if let Ok(f) = cleaned.parse::<f64>() {
+        if f.is_finite() && f >= 1.0 && f <= 100_000.0 && (f - f.round()).abs() < 1e-6 {
+            return Some(f.round() as usize);
+        }
+    }
+    None
+}
+
+fn looks_like_schedule_code(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 || t.len() > 20 || is_summary_row_label(t) {
+        return false;
+    }
+    let has_alpha_or_cjk = t
+        .chars()
+        .any(|c| c.is_ascii_alphabetic() || ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let has_digit = t.chars().any(|c| c.is_ascii_digit());
+    has_alpha_or_cjk && has_digit
+}
+
+fn token_matches_code(haystack: &str, code_upper: &str) -> bool {
+    let h = haystack.trim().to_ascii_uppercase();
+    if h == code_upper {
+        return true;
+    }
+    // Whole-token match so "M10" does NOT falsely match "M1021"
+    let bytes = h.as_bytes();
+    let needle = code_upper.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut start = 0usize;
+    while let Some(rel) = h[start..].find(code_upper) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok = pos == 0 || !is_word(bytes[pos - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn parse_schedule_rows(
+    title: &str,
+    rows: &[Vec<String>],
+) -> Vec<(String, usize, String)> {
+    if rows.len() < 2 {
+        return Vec::new();
+    }
+    // Locate header row (within first 3 rows) containing code + qty column headers
+    let mut header_idx = None;
+    let mut code_cols: Vec<usize> = Vec::new();
+    let mut qty_col = None;
+    for (ri, row) in rows.iter().enumerate().take(3) {
+        if let Some(qc) = row.iter().position(|c| is_qty_header(c)) {
+            let c_cols: Vec<usize> = row
+                .iter()
+                .enumerate()
+                .filter_map(|(ci, c)| (ci != qc && is_code_header(c)).then_some(ci))
+                .collect();
+            if !c_cols.is_empty() {
+                header_idx = Some(ri);
+                code_cols = c_cols;
+                qty_col = Some(qc);
+                break;
+            }
+        }
+    }
+    let (Some(hi), Some(qc)) = (header_idx, qty_col) else {
+        return Vec::new();
+    };
+    let table_name = if !title.trim().is_empty() {
+        title.trim().to_string()
+    } else {
+        rows.first()
+            .and_then(|r| r.iter().find(|s| !s.trim().is_empty()))
+            .cloned()
+            .unwrap_or_else(|| "Schedule".to_string())
+    };
+    let explicit_schedule = is_schedule_header_or_title(&table_name);
+    if !explicit_schedule && !code_cols.iter().any(|&cc| is_code_header(&rows[hi][cc])) {
+        return Vec::new();
+    }
+
+    // Score candidate code columns (e.g. `SYM.` vs `REF#`) and pick the richest valid one;
+    // on explicit schedule tables (`DOOR SCHEDULE` / `WINDOW SCHEDULE`), short numeric mark
+    // symbols (`1`, `2`, `3`) are also valid schedule item codes.
+    let mut best_items: Vec<(String, usize, String)> = Vec::new();
+    for cc in code_cols {
+        let mut items = Vec::new();
+        for row in rows.iter().skip(hi + 1) {
+            let Some(raw_code) = row.get(cc) else {
+                continue;
+            };
+            let Some(raw_qty) = row.get(qc) else {
+                continue;
+            };
+            let code = raw_code.trim();
+            if is_summary_row_label(code) {
+                continue;
+            }
+            let is_valid_code = looks_like_schedule_code(code)
+                || (explicit_schedule
+                    && !code.is_empty()
+                    && code.len() <= 4
+                    && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+            if !is_valid_code {
+                continue;
+            }
+            if let Some(qty) = parse_positive_int_cell(raw_qty) {
+                items.push((code.to_string(), qty, table_name.clone()));
+            }
+        }
+        if items.len() > best_items.len() {
+            best_items = items;
+        }
+    }
+    best_items
+}
+
+/// Automatically reconcile Door/Window/Equipment schedule tables against plan occurrences
+/// (strictly excluding all table bounding boxes from plan counts).
+pub fn cross_check_schedule_rs(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+) -> Result<CrossCheckReport, String> {
+    let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
+    let axis_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
+    let instances = list_block_instances_rs_opts(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        None,
+        None,
+        None,
+        0,
+    )
+    .ok();
+    let tarch = load_cached_doc(Path::new(path_str))
+        .ok()
+        .map(|(doc, _, _)| decode_tarch_entities(&doc));
+
+    let mut schedule_bboxes: Vec<[f64; 4]> = Vec::new();
+    let mut parsed_items: Vec<(String, usize, String)> = Vec::new();
+    let mut schedule_tables_found = 0usize;
+
+    for nt in &inspect.native_tables {
+        let items = parse_schedule_rows(nt.table_title.as_deref().unwrap_or(""), &nt.grid);
+        if !items.is_empty() {
+            schedule_tables_found += 1;
+            schedule_bboxes.push(nt.bbox);
+            parsed_items.extend(items);
+        }
+    }
+    for gt in &inspect.grid_tables {
+        let items = parse_schedule_rows(gt.table_title.as_deref().unwrap_or(""), &gt.grid);
+        if !items.is_empty() {
+            schedule_tables_found += 1;
+            schedule_bboxes.push(gt.bbox);
+            parsed_items.extend(items);
+        }
+    }
+
+    // Aggregate duplicate codes across multi-part schedules
+    let mut by_code: HashMap<String, (String, usize, String)> = HashMap::new();
+    let mut code_order: Vec<String> = Vec::new();
+    for (code, qty, title) in parsed_items {
+        let key = code.to_ascii_uppercase();
+        if let Some(entry) = by_code.get_mut(&key) {
+            entry.1 += qty;
+        } else {
+            code_order.push(key.clone());
+            by_code.insert(key, (code, qty, title));
+        }
+    }
+
+    let in_any_table = |x: f64, y: f64| -> bool {
+        schedule_bboxes.iter().any(|b| {
+            let pad = ((b[2] - b[0]).abs().max((b[3] - b[1]).abs()) * 0.02).max(2.0);
+            x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad
+        })
+    };
+
+    let dedup_tol = inspect
+        .bbox
+        .as_ref()
+        .map(|b| (b.width.max(b.height) * 0.004).clamp(1.0, 250.0))
+        .unwrap_or(10.0);
+
+    let mut items = Vec::with_capacity(code_order.len());
+    let (mut matched, mut plan_missing, mut plan_extra) = (0usize, 0usize, 0usize);
+
+    for key in code_order {
+        let Some((code, table_qty, table_title)) = by_code.get(&key) else {
+            continue;
+        };
+        let mut occs: Vec<PlanOccurrence> = Vec::new();
+        let mut push_dedup = |source: &'static str, x: f64, y: f64| {
+            if in_any_table(x, y) {
+                return;
+            }
+            if occs
+                .iter()
+                .any(|o| (o.xy[0] - x).hypot(o.xy[1] - y) <= dedup_tol)
+            {
+                return;
+            }
+            let axis_location = axis_grid
+                .as_ref()
+                .and_then(|g| g.locate_point(x, y))
+                .map(|l| l.description);
+            occs.push(PlanOccurrence {
+                source,
+                xy: [r2(x), r2(y)],
+                axis_location,
+            });
+        };
+
+        // 1. Block INSERTs & ATTRIBs outside schedule tables
+        if let Some(ref insts) = instances {
+            for ins in &insts.instances {
+                let hit_blk = token_matches_code(&ins.block_name, &key);
+                let hit_attr = ins
+                    .attribs
+                    .values()
+                    .any(|v| token_matches_code(v, &key));
+                if hit_blk || hit_attr {
+                    push_dedup("insert", ins.x, ins.y);
+                }
+            }
+        }
+        // 2. TianZheng TCH_OPENING decoded labels outside schedule tables
+        if let Some(ref tr) = tarch {
+            for te in &tr.entities {
+                if te.kind == TarchEntityKind::Opening {
+                    if let (Some(c), Some(lbl)) = (te.center, te.label.as_deref()) {
+                        if token_matches_code(lbl, &key) {
+                            push_dedup("tarch_opening", c[0], c[1]);
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Plan TEXT / MTEXT tags outside schedule tables
+        for t in &inspect.texts {
+            if token_matches_code(&t.text, &key) {
+                push_dedup("text", t.cx, t.cy);
+            }
+        }
+
+        let plan_qty = occs.len();
+        let delta = (plan_qty as isize) - (*table_qty as isize);
+        let status = if delta == 0 {
+            matched += 1;
+            "match"
+        } else if delta < 0 {
+            plan_missing += 1;
+            "plan_missing"
+        } else {
+            plan_extra += 1;
+            "plan_extra"
+        };
+        items.push(CrossCheckItem {
+            code: code.clone(),
+            table_title: table_title.clone(),
+            table_qty: *table_qty,
+            plan_qty,
+            delta,
+            status,
+            plan_occurrences: occs,
+        });
+    }
+
+    Ok(CrossCheckReport {
+        ok: true,
+        file: path_str.to_string(),
+        layout: inspect.active_layout,
+        schedule_tables_found,
+        items_checked: items.len(),
+        matched,
+        plan_missing,
+        plan_extra,
+        items,
+    })
+}
+
+// ============================================================================
+// 3. Multi-Discipline Axis-Aligned Overlay Check (`overlay-check`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayAlignmentEntry {
+    pub file: String,
+    pub layout: String,
+    pub aligned: bool,
+    pub matched_intersections: usize,
+    pub scale: f64,
+    pub rotation_deg: f64,
+    pub translation: [f64; 2],
+    pub rms_error: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayClashItem {
+    pub base_layer: String,
+    pub other_file: String,
+    pub other_layer: String,
+    pub xy: [f64; 2],
+    pub bbox: [f64; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_location: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverlayCheckReport {
+    pub ok: bool,
+    pub base_file: String,
+    pub base_axes: [usize; 2],
+    pub alignments: Vec<OverlayAlignmentEntry>,
+    pub total_clashes: usize,
+    pub clashes_truncated: bool,
+    pub clashes: Vec<OverlayClashItem>,
+}
+
+fn fit_helmert_2d(pairs: &[([f64; 2], [f64; 2])]) -> Option<(f64, f64, f64, f64, f64)> {
+    if pairs.len() < 2 {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    let (mut pmx, mut pmy, mut qmx, mut qmy) = (0.0, 0.0, 0.0, 0.0);
+    for &(p, q) in pairs {
+        pmx += p[0];
+        pmy += p[1];
+        qmx += q[0];
+        qmy += q[1];
+    }
+    pmx /= n;
+    pmy /= n;
+    qmx /= n;
+    qmy /= n;
+
+    let (mut den, mut na, mut nb) = (0.0, 0.0, 0.0);
+    for &(p, q) in pairs {
+        let dpx = p[0] - pmx;
+        let dpy = p[1] - pmy;
+        let dqx = q[0] - qmx;
+        let dqy = q[1] - qmy;
+        den += dpx * dpx + dpy * dpy;
+        na += dpx * dqx + dpy * dqy;
+        nb += dpx * dqy - dpy * dqx;
+    }
+    if den <= 1e-12 {
+        return None;
+    }
+    let a = na / den;
+    let b = nb / den;
+    let tx = qmx - (a * pmx - b * pmy);
+    let ty = qmy - (b * pmx + a * pmy);
+    let mut sq = 0.0;
+    for &(p, q) in pairs {
+        let rx = a * p[0] - b * p[1] + tx;
+        let ry = b * p[0] + a * p[1] + ty;
+        sq += (rx - q[0]).powi(2) + (ry - q[1]).powi(2);
+    }
+    Some((a, b, tx, ty, (sq / n).sqrt()))
+}
+
+fn collect_geometry_boxes(
+    ir: &RichSceneIR,
+    layers: &[String],
+    transform: Option<(f64, f64, f64, f64)>,
+) -> Vec<([f64; 4], String)> {
+    let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut out = Vec::new();
+    for prim in &ir.primitives {
+        if matches!(prim, RichPrimitive::PositionedText { .. }) {
+            continue;
+        }
+        let Some(wb) = prim.world_bbox() else {
+            continue;
+        };
+        let layer = ir
+            .styles
+            .get(prim.style_id())
+            .map(|s| s.layer_name.clone())
+            .unwrap_or_default();
+        if !layer_set.is_empty() && !layer_set.contains(&layer.to_ascii_lowercase()) {
+            continue;
+        }
+        let bb = if let Some((a, b, tx, ty)) = transform {
+            let corners = [
+                [wb[0], wb[1]],
+                [wb[2], wb[1]],
+                [wb[2], wb[3]],
+                [wb[0], wb[3]],
+            ];
+            let (mut x0, mut y0, mut x1, mut y1) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for [cx, cy] in corners {
+                let rx = a * cx - b * cy + tx;
+                let ry = b * cx + a * cy + ty;
+                x0 = x0.min(rx);
+                y0 = y0.min(ry);
+                x1 = x1.max(rx);
+                y1 = y1.max(ry);
+            }
+            [x0, y0, x1, y1]
+        } else {
+            wb
+        };
+        out.push((bb, layer));
+    }
+    out
+}
+
+/// Align 2..N discipline drawings by shared structural grid intersections and detect
+/// cross-discipline spatial overlaps in the base drawing's coordinate frame.
+pub fn overlay_check_rs(
+    files: &[String],
+    layout_arg: &str,
+    auto_rotate: bool,
+    base_layers: &[String],
+    other_layers: &[String],
+    clash_tol: f64,
+    limit: usize,
+) -> Result<OverlayCheckReport, String> {
+    if files.len() < 2 {
+        return Err("InvalidArgs: overlay-check requires at least 2 CAD files".to_string());
+    }
+
+    let load_ir_and_grid = |p_str: &str| -> Result<(RichSceneIR, AxisGrid), String> {
+        let p = Path::new(p_str);
+        let (doc, _, _) = load_cached_doc(p)?;
+        let prepared = PreparedLayout::prepare(&doc, p, layout_arg, auto_rotate, true)?;
+        let span = prepared
+            .smart_bbox
+            .map(|b| (b.2 - b.0).abs().max((b.3 - b.1).abs()))
+            .unwrap_or(1000.0);
+        let opts = RichBuildOptions {
+            px_per_unit: (1200.0 / span.max(1e-6)).max(1e-6),
+            cull_bbox: None,
+            view_span_world: span * 2.0,
+            allow_subpixel_cull: false,
+            allow_mega_guard: false,
+            text_only: false,
+            expand_complex_linetypes: false,
+            generate_hatch_patterns: false,
+            decode_rasters: false,
+            shx_dir: None,
+        };
+        let ir = build_rich_scene_ir_prepared(&doc, p, &prepared, &opts);
+        let do_rot = prepared.ucs_deg.abs() > 1.0;
+        let rad = -prepared.ucs_deg.to_radians();
+        let grid = extract_axis_grid_from_ir(&ir, do_rot, rad.cos(), rad.sin(), &[]);
+        Ok((ir, grid))
+    };
+
+    let (base_ir, base_grid) = load_ir_and_grid(&files[0])?;
+    let base_inter_map: HashMap<(String, String), [f64; 2]> = base_grid
+        .intersections
+        .iter()
+        .map(|it| ((it.x_label.clone(), it.y_label.clone()), it.xy))
+        .collect();
+
+    let base_boxes = collect_geometry_boxes(&base_ir, base_layers, None);
+    let base_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = base_boxes
+        .iter()
+        .enumerate()
+        .map(|(i, (bb, _))| {
+            GeomWithData::new(Rectangle::from_corners([bb[0], bb[1]], [bb[2], bb[3]]), i)
+        })
+        .collect();
+    let base_tree = RTree::bulk_load(base_tree_items);
+
+    let mut alignments = Vec::new();
+    let mut clashes = Vec::new();
+    let mut total_clashes = 0usize;
+    let max_clashes = if limit == 0 { 500 } else { limit.min(2000) };
+    let tol = clash_tol.max(0.0);
+
+    for other_file in &files[1..] {
+        let (other_ir, other_grid) = load_ir_and_grid(other_file)?;
+        let mut pairs: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        for it in &other_grid.intersections {
+            if let Some(&base_xy) = base_inter_map.get(&(it.x_label.clone(), it.y_label.clone())) {
+                pairs.push((it.xy, base_xy));
+            }
+        }
+        let fit = fit_helmert_2d(&pairs);
+        let (xform, entry) = if let Some((a, b, tx, ty, rms)) = fit {
+            let scale = a.hypot(b);
+            let rot_deg = b.atan2(a).to_degrees();
+            (
+                Some((a, b, tx, ty)),
+                OverlayAlignmentEntry {
+                    file: other_file.clone(),
+                    layout: other_grid.layout.clone(),
+                    aligned: true,
+                    matched_intersections: pairs.len(),
+                    scale: (scale * 10000.0).round() / 10000.0,
+                    rotation_deg: r2(rot_deg),
+                    translation: [r2(tx), r2(ty)],
+                    rms_error: (rms * 10000.0).round() / 10000.0,
+                },
+            )
+        } else {
+            (
+                None,
+                OverlayAlignmentEntry {
+                    file: other_file.clone(),
+                    layout: other_grid.layout.clone(),
+                    aligned: false,
+                    matched_intersections: pairs.len(),
+                    scale: 1.0,
+                    rotation_deg: 0.0,
+                    translation: [0.0, 0.0],
+                    rms_error: 0.0,
+                },
+            )
+        };
+        alignments.push(entry);
+
+        let other_boxes = collect_geometry_boxes(&other_ir, other_layers, xform);
+        for (obb, olay) in other_boxes {
+            let env = AABB::from_corners([obb[0] - tol, obb[1] - tol], [obb[2] + tol, obb[3] + tol]);
+            for hit in base_tree.locate_in_envelope_intersecting(env) {
+                let (bbb, ref blay) = base_boxes[hit.data];
+                let ix0 = obb[0].max(bbb[0]);
+                let iy0 = obb[1].max(bbb[1]);
+                let ix1 = obb[2].min(bbb[2]);
+                let iy1 = obb[3].min(bbb[3]);
+                if ix1 + tol >= ix0 && iy1 + tol >= iy0 {
+                    total_clashes += 1;
+                    if clashes.len() < max_clashes {
+                        let cx = 0.5 * (ix0 + ix1);
+                        let cy = 0.5 * (iy0 + iy1);
+                        let axis_location =
+                            base_grid.locate_point(cx, cy).map(|l| l.description);
+                        clashes.push(OverlayClashItem {
+                            base_layer: blay.clone(),
+                            other_file: other_file.clone(),
+                            other_layer: olay.clone(),
+                            xy: [r2(cx), r2(cy)],
+                            bbox: [r2(ix0), r2(iy0), r2(ix1), r2(iy1)],
+                            axis_location,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let clashes_truncated = total_clashes > clashes.len();
+    Ok(OverlayCheckReport {
+        ok: true,
+        base_file: files[0].clone(),
+        base_axes: [base_grid.x_axes.len(), base_grid.y_axes.len()],
+        alignments,
+        total_clashes,
+        clashes_truncated,
+        clashes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{Circle, Line, Table, Text};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector3};
+    use std::fs;
+
+    fn add_axis_grid(doc: &mut CadDocument, ox: f64, oy: f64, scale: f64) {
+        // Vertical axes 1, 2, 3 at x = 0, 6000, 12000 (scaled)
+        for (lbl, x) in [("1", 0.0), ("2", 6000.0), ("3", 12000.0)] {
+            let wx = ox + x * scale;
+            let mut ln = Line::from_coords(wx, oy - 1000.0 * scale, 0.0, wx, oy + 9000.0 * scale, 0.0);
+            ln.common.layer = "AXIS".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+            let mut c = Circle::from_coords(wx, oy - 1400.0 * scale, 0.0, 400.0 * scale);
+            c.common.layer = "AXIS".to_string();
+            doc.add_entity(EntityType::Circle(c)).unwrap();
+            let mut t = Text::with_value(lbl.to_string(), Vector3::new(wx, oy - 1400.0 * scale, 0.0))
+                .with_height(300.0 * scale);
+            t.common.layer = "AXIS".to_string();
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+        // Horizontal axes A, B, C at y = 0, 4000, 8000 (scaled)
+        for (lbl, y) in [("A", 0.0), ("B", 4000.0), ("C", 8000.0)] {
+            let wy = oy + y * scale;
+            let mut ln = Line::from_coords(ox - 1000.0 * scale, wy, 0.0, ox + 13000.0 * scale, wy, 0.0);
+            ln.common.layer = "AXIS".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+            let mut c = Circle::from_coords(ox - 1400.0 * scale, wy, 0.0, 400.0 * scale);
+            c.common.layer = "AXIS".to_string();
+            doc.add_entity(EntityType::Circle(c)).unwrap();
+            let mut t = Text::with_value(lbl.to_string(), Vector3::new(ox - 1400.0 * scale, wy, 0.0))
+                .with_height(300.0 * scale);
+            t.common.layer = "AXIS".to_string();
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_axis_grid_locate_and_schedule_cross_check_and_overlay() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let arch_p = std::env::temp_dir().join(format!("cadpeek_aec_arch_{ts}.dxf"));
+        let mep_p = std::env::temp_dir().join(format!("cadpeek_aec_mep_{ts}.dxf"));
+
+        // 1. Architecture drawing with 3x3 grid + Door/Window ACAD_TABLE + plan markers + structural beam
+        let mut arch = CadDocument::new();
+        add_axis_grid(&mut arch, 0.0, 0.0, 1.0);
+
+        let mut beam = Line::from_coords(3000.0, 4000.0, 0.0, 9000.0, 4000.0, 0.0);
+        beam.common.layer = "S-BEAM".to_string();
+        arch.add_entity(EntityType::Line(beam)).unwrap();
+
+        // Schedule table at (20000, 6000) claiming: M1021=2, C1518=2, FM1221=1
+        let mut tb = Table::new(Vector3::new(20000.0, 6000.0, 0.0), 4, 3);
+        for col in &mut tb.columns {
+            col.width = 2000.0;
+        }
+        for row in &mut tb.rows {
+            row.height = 600.0;
+        }
+        for (ri, vals) in [
+            ["编号", "规格", "数量"],
+            ["M1021", "1000x2100", "2"],
+            ["C1518", "1500x1800", "2"],
+            ["FM1221", "1200x2100", "1"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (ci, v) in vals.iter().enumerate() {
+                tb.set_cell_text(ri, ci, *v);
+            }
+        }
+        arch.add_entity(EntityType::Table(Box::new(tb))).unwrap();
+
+        // Plan tags: 2x M1021 (match), 1x C1518 (missing 1), 2x FM1221 (extra 1)
+        for (txt, x, y) in [
+            ("M1021", 2000.0, 1000.0),
+            ("M1021", 8000.0, 1000.0),
+            ("C1518", 7200.0, 4600.0),
+            ("FM1221", 3000.0, 6000.0),
+            ("FM1221", 9000.0, 6000.0),
+        ] {
+            arch.add_entity(EntityType::Text(
+                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(250.0),
+            ))
+            .unwrap();
+        }
+        DxfWriter::new(&arch).write_to_file(&arch_p).unwrap();
+
+        // Verify AxisGrid extraction & point location
+        let grid = extract_axis_grid_rs(arch_p.to_str().unwrap(), "Model", false).unwrap();
+        assert_eq!(grid.x_axes.len(), 3, "x_axes={:?}", grid.x_axes);
+        assert_eq!(grid.y_axes.len(), 3, "y_axes={:?}", grid.y_axes);
+        assert_eq!(grid.intersections.len(), 9);
+        let loc = grid.locate_point(7200.0, 4600.0).unwrap();
+        assert_eq!(loc.x_interval, "2-3");
+        assert_eq!(loc.y_interval, "B-C");
+        assert!((loc.x_offset - 1200.0).abs() < 1.0);
+        assert!((loc.y_offset - 600.0).abs() < 1.0);
+        assert!(loc.description.contains("2-3轴交B-C轴"), "desc={}", loc.description);
+
+        // Verify Schedule-vs-Plan cross-check
+        let cc = cross_check_schedule_rs(arch_p.to_str().unwrap(), "Model", false).unwrap();
+        assert_eq!(cc.schedule_tables_found, 1);
+        assert_eq!(cc.items_checked, 3);
+        assert_eq!(cc.matched, 1);
+        assert_eq!(cc.plan_missing, 1);
+        assert_eq!(cc.plan_extra, 1);
+        let c1518 = cc.items.iter().find(|i| i.code == "C1518").unwrap();
+        assert_eq!(c1518.status, "plan_missing");
+        assert_eq!(c1518.delta, -1);
+        assert!(c1518.plan_occurrences[0]
+            .axis_location
+            .as_deref()
+            .unwrap_or("")
+            .contains("2-3轴交B-C轴"));
+
+        // 2. MEP drawing shifted by (+50000, +30000) & scaled 0.001x (meters!) with a duct crossing S-BEAM at (6000, 4000)
+        let mut mep = CadDocument::new();
+        add_axis_grid(&mut mep, 50.0, 30.0, 0.001);
+        let mut duct = Line::from_coords(50.0 + 6.0, 30.0 + 2.0, 0.0, 50.0 + 6.0, 30.0 + 6.0, 0.0);
+        duct.common.layer = "M-DUCT".to_string();
+        mep.add_entity(EntityType::Line(duct)).unwrap();
+        DxfWriter::new(&mep).write_to_file(&mep_p).unwrap();
+
+        let ov = overlay_check_rs(
+            &[
+                arch_p.to_str().unwrap().to_string(),
+                mep_p.to_str().unwrap().to_string(),
+            ],
+            "Model",
+            false,
+            &["S-BEAM".to_string()],
+            &["M-DUCT".to_string()],
+            50.0,
+            100,
+        )
+        .unwrap();
+        assert!(ov.alignments[0].aligned, "ov={:?}", ov.alignments);
+        assert_eq!(ov.alignments[0].matched_intersections, 9);
+        assert!((ov.alignments[0].scale - 1000.0).abs() < 0.5);
+        assert!(ov.total_clashes >= 1, "expected S-BEAM vs M-DUCT clash");
+        assert!(ov.clashes[0]
+            .axis_location
+            .as_deref()
+            .unwrap_or("")
+            .contains("2轴交B轴"));
+
+        let _ = fs::remove_file(&arch_p);
+        let _ = fs::remove_file(&mep_p);
+    }
+}

@@ -1,0 +1,508 @@
+//! Complex linetype arc-length stepper for world-space polylines.
+//!
+//! Expands AutoCAD `LineType` patterns containing embedded text (`---GAS---`, `---煤---`)
+//! or embedded shapes (`ZIG`, `BOX`, `CIRC1`, `TRACK1`, `BAT`) into world-space dash
+//! polylines, positioned/rotated text anchors, and world-space shape stroke polylines.
+
+use acadrust::tables::{LineType, LineTypeComplexContent};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+/// Maximum pattern repetitions emitted per polyline to prevent DoS on huge entities.
+const MAX_REPS: usize = 4096;
+
+/// Embedded text element emitted along a complex linetype path.
+#[derive(Debug, Clone)]
+pub struct ComplexLinetypeText {
+    pub text: String,
+    pub anchor: [f64; 2],
+    pub height: f64,
+    pub rotation_rad: f64,
+}
+
+/// Output of expanding a complex linetype along a polyline.
+#[derive(Debug, Clone)]
+pub struct ComplexLinetypeOutput {
+    /// Solid dash polylines emitted along the path.
+    pub dashes: Vec<Vec<[f64; 2]>>,
+    /// Embedded text elements (e.g. `---GAS---`, `---煤---`).
+    pub texts: Vec<ComplexLinetypeText>,
+    /// Embedded shape stroke polylines (in world coords, e.g. ZIG/BOX/CIRC1/TRACK1).
+    pub shape_strokes: Vec<Vec<[f64; 2]>>,
+}
+
+/// Returns true if `lt` contains at least one element with `complex.is_some()`.
+pub fn is_complex_linetype(lt: &LineType) -> bool {
+    lt.elements.iter().any(|e| e.complex.is_some())
+}
+
+/// Step a complex linetype along a world-space polyline `pts` (supports closed polylines),
+/// honoring `ltscale` (`entity_ltscale * global_ltscale`), `complex.absolute_rotation`,
+/// `complex.upright` (`U=` auto-flip when angle in `(PI/2, 3*PI/2)`), and `complex.offset`
+/// (`[along, perp]`). Caps total emitted repetitions per polyline (`4096`) to prevent DoS.
+pub fn expand_complex_linetype(
+    pts: &[[f64; 2]],
+    closed: bool,
+    lt: &LineType,
+    ltscale: f64,
+    shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
+) -> ComplexLinetypeOutput {
+    if pts.len() < 2 {
+        return ComplexLinetypeOutput {
+            dashes: if pts.is_empty() {
+                Vec::new()
+            } else {
+                vec![pts.to_vec()]
+            },
+            texts: Vec::new(),
+            shape_strokes: Vec::new(),
+        };
+    }
+
+    let (path, cum_len) = build_path_and_cum_len(pts, closed);
+    let total_len = cum_len.last().copied().unwrap_or(0.0);
+
+    if !total_len.is_finite() || total_len <= 1e-9 || !is_complex_linetype(lt) {
+        return ComplexLinetypeOutput {
+            dashes: if path.len() >= 2 {
+                vec![path]
+            } else {
+                Vec::new()
+            },
+            texts: Vec::new(),
+            shape_strokes: Vec::new(),
+        };
+    }
+
+    let eff_scale = if ltscale.is_finite() && ltscale > 1e-9 {
+        ltscale
+    } else {
+        1.0
+    };
+
+    let pattern_len: f64 = lt
+        .elements
+        .iter()
+        .map(|e| {
+            if e.length.is_finite() {
+                e.length.abs() * eff_scale
+            } else {
+                0.0
+            }
+        })
+        .sum();
+
+    if !pattern_len.is_finite() || pattern_len <= 1e-9 {
+        return ComplexLinetypeOutput {
+            dashes: vec![path],
+            texts: Vec::new(),
+            shape_strokes: Vec::new(),
+        };
+    }
+
+    let raw_reps = (total_len / pattern_len).ceil();
+    let reps = if !raw_reps.is_finite() || raw_reps >= MAX_REPS as f64 {
+        MAX_REPS
+    } else {
+        (raw_reps as usize).max(1)
+    };
+
+    let mut out = ComplexLinetypeOutput {
+        dashes: Vec::new(),
+        texts: Vec::new(),
+        shape_strokes: Vec::new(),
+    };
+
+    let mut cursor = 0.0f64;
+
+    'outer: for _ in 0..reps {
+        for elem in &lt.elements {
+            if cursor >= total_len - 1e-9 {
+                break 'outer;
+            }
+
+            if let Some(cx) = &elem.complex {
+                if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
+                    let raw_rot = if cx.absolute_rotation {
+                        cx.rotation
+                    } else {
+                        tangent + cx.rotation
+                    };
+                    let mut rot = normalize_angle_neg_pi_pi(if raw_rot.is_finite() {
+                        raw_rot
+                    } else {
+                        0.0
+                    });
+                    if cx.upright && rot.abs() > FRAC_PI_2 + 1e-9 {
+                        rot = if rot > 0.0 { rot - PI } else { rot + PI };
+                    }
+
+                    let (sin_t, cos_t) = tangent.sin_cos();
+                    let along = if cx.offset[0].is_finite() {
+                        cx.offset[0] * eff_scale
+                    } else {
+                        0.0
+                    };
+                    let perp = if cx.offset[1].is_finite() {
+                        cx.offset[1] * eff_scale
+                    } else {
+                        0.0
+                    };
+                    let anchor = [
+                        pos[0] + along * cos_t - perp * sin_t,
+                        pos[1] + along * sin_t + perp * cos_t,
+                    ];
+                    let cx_scale = if cx.scale.is_finite() {
+                        cx.scale.abs()
+                    } else {
+                        1.0
+                    };
+                    let elem_height = (cx_scale * eff_scale).max(1e-3);
+
+                    match &cx.content {
+                        LineTypeComplexContent::Text { text } => {
+                            if !text.trim().is_empty() {
+                                out.texts.push(ComplexLinetypeText {
+                                    text: text.clone(),
+                                    anchor,
+                                    height: elem_height,
+                                    rotation_rad: rot,
+                                });
+                            }
+                        }
+                        LineTypeComplexContent::Shape { shape_number } => {
+                            let strokes = if *shape_number > 0 {
+                                shx_reg
+                                    .and_then(|reg| reg.get("ltypeshp"))
+                                    .and_then(|font| {
+                                        font.decode_glyph(*shape_number as u16, elem_height, 1.0)
+                                    })
+                                    .filter(|s| !s.polylines.is_empty())
+                                    .or_else(|| {
+                                        super::builtin_shx::decode_builtin_ltype_shape(
+                                            *shape_number,
+                                            elem_height,
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
+
+                            if let Some(glyph) = strokes {
+                                let (sin_r, cos_r) = rot.sin_cos();
+                                for pl in glyph.polylines {
+                                    if pl.len() < 2 {
+                                        continue;
+                                    }
+                                    let world_pl: Vec<[f64; 2]> = pl
+                                        .into_iter()
+                                        .map(|(lx, ly)| {
+                                            [
+                                                anchor[0] + lx * cos_r - ly * sin_r,
+                                                anchor[1] + lx * sin_r + ly * cos_r,
+                                            ]
+                                        })
+                                        .collect();
+                                    out.shape_strokes.push(world_pl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let seg_len = if elem.length.is_finite() {
+                elem.length * eff_scale
+            } else {
+                0.0
+            };
+
+            if seg_len > 1e-9 {
+                let end_s = (cursor + seg_len).min(total_len);
+                if end_s > cursor + 1e-9 {
+                    let sub = extract_polyline_interval(&path, &cum_len, cursor, end_s);
+                    if sub.len() >= 2 {
+                        out.dashes.push(sub);
+                    }
+                }
+                cursor += seg_len;
+            } else if seg_len.abs() <= 1e-9 {
+                // Zero-length element: emit a tiny dot segment unless it only carries a complex mark.
+                if elem.complex.is_none() {
+                    if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
+                        let dot_len = (0.01 * eff_scale)
+                            .clamp(1e-4, 0.05)
+                            .min((total_len - cursor).max(1e-5));
+                        let (sin_t, cos_t) = tangent.sin_cos();
+                        out.dashes.push(vec![
+                            pos,
+                            [pos[0] + cos_t * dot_len, pos[1] + sin_t * dot_len],
+                        ]);
+                    }
+                }
+            } else {
+                // Negative length: gap/space
+                cursor += seg_len.abs();
+            }
+        }
+    }
+
+    out
+}
+
+fn build_path_and_cum_len(pts: &[[f64; 2]], closed: bool) -> (Vec<[f64; 2]>, Vec<f64>) {
+    let mut path: Vec<[f64; 2]> = pts
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect();
+    if closed && path.len() >= 2 {
+        let first = path[0];
+        let last = path[path.len() - 1];
+        if (last[0] - first[0]).hypot(last[1] - first[1]) > 1e-12 {
+            path.push(first);
+        }
+    }
+    let mut cum_len = Vec::with_capacity(path.len());
+    let mut acc = 0.0f64;
+    if !path.is_empty() {
+        cum_len.push(0.0);
+        for w in path.windows(2) {
+            acc += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            cum_len.push(acc);
+        }
+    }
+    (path, cum_len)
+}
+
+fn normalize_angle_neg_pi_pi(angle: f64) -> f64 {
+    let mut a = angle.rem_euclid(TAU);
+    if a > PI {
+        a -= TAU;
+    }
+    a
+}
+
+fn segment_tangent(path: &[[f64; 2]], seg_idx: usize) -> f64 {
+    let n = path.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let max_seg = n - 2;
+    let clamped = seg_idx.min(max_seg);
+    for idx in clamped..=max_seg {
+        let dx = path[idx + 1][0] - path[idx][0];
+        let dy = path[idx + 1][1] - path[idx][1];
+        if dx * dx + dy * dy > 1e-24 {
+            return dy.atan2(dx);
+        }
+    }
+    for idx in (0..clamped).rev() {
+        let dx = path[idx + 1][0] - path[idx][0];
+        let dy = path[idx + 1][1] - path[idx][1];
+        if dx * dx + dy * dy > 1e-24 {
+            return dy.atan2(dx);
+        }
+    }
+    0.0
+}
+
+fn sample_along_path(path: &[[f64; 2]], cum_len: &[f64], s: f64) -> Option<([f64; 2], f64)> {
+    if path.len() < 2 || cum_len.len() != path.len() {
+        return None;
+    }
+    let total = *cum_len.last()?;
+    let target = s.clamp(0.0, total);
+    let idx = cum_len
+        .partition_point(|&d| d < target)
+        .saturating_sub(1)
+        .min(path.len() - 2);
+    let s0 = cum_len[idx];
+    let s1 = cum_len[idx + 1];
+    let seg_len = s1 - s0;
+    let t = if seg_len > 1e-12 {
+        ((target - s0) / seg_len).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let a = path[idx];
+    let b = path[idx + 1];
+    let pos = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    let tangent = segment_tangent(path, idx);
+    Some((pos, tangent))
+}
+
+fn extract_polyline_interval(
+    path: &[[f64; 2]],
+    cum_len: &[f64],
+    start_s: f64,
+    end_s: f64,
+) -> Vec<[f64; 2]> {
+    if path.len() < 2 || cum_len.len() != path.len() || end_s <= start_s + 1e-12 {
+        return Vec::new();
+    }
+    let Some((start_pt, _)) = sample_along_path(path, cum_len, start_s) else {
+        return Vec::new();
+    };
+    let Some((end_pt, _)) = sample_along_path(path, cum_len, end_s) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(4);
+    out.push(start_pt);
+
+    let first_mid = cum_len.partition_point(|&d| d <= start_s + 1e-9);
+    for (idx, &d) in cum_len.iter().enumerate().skip(first_mid) {
+        if d >= end_s - 1e-9 {
+            break;
+        }
+        let pt = path[idx];
+        if let Some(&prev) = out.last() {
+            if (pt[0] - prev[0]).hypot(pt[1] - prev[1]) > 1e-9 {
+                out.push(pt);
+            }
+        }
+    }
+
+    if let Some(&prev) = out.last() {
+        if (end_pt[0] - prev[0]).hypot(end_pt[1] - prev[1]) > 1e-9 {
+            out.push(end_pt);
+        }
+    }
+
+    if out.len() >= 2 {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::tables::{LineTypeComplexData, LineTypeElement};
+
+    fn make_gas_linetype(upright: bool, absolute_rotation: bool, rotation: f64) -> LineType {
+        let mut lt = LineType::new("GAS_LINE");
+        lt.add_element(LineTypeElement::dash(2.0));
+        let mut gap1 = LineTypeElement::space(0.5);
+        gap1.complex = Some(LineTypeComplexData {
+            content: LineTypeComplexContent::Text {
+                text: "GAS".to_string(),
+            },
+            scale: 0.4,
+            rotation,
+            absolute_rotation,
+            upright,
+            offset: [0.0, -0.2],
+            ..LineTypeComplexData::default()
+        });
+        lt.add_element(gap1);
+        lt.add_element(LineTypeElement::space(1.5));
+        lt.pattern_length = 4.0;
+        lt
+    }
+
+    fn make_shape_linetype(shape_number: i16) -> LineType {
+        let mut lt = LineType::new("FENCE");
+        lt.add_element(LineTypeElement::dash(1.0));
+        lt.add_element(LineTypeElement::space(0.5));
+        let mut shp = LineTypeElement::dot();
+        shp.complex = Some(LineTypeComplexData {
+            content: LineTypeComplexContent::Shape { shape_number },
+            scale: 0.5,
+            offset: [0.0, 0.0],
+            ..LineTypeComplexData::default()
+        });
+        lt.add_element(shp);
+        lt.add_element(LineTypeElement::space(0.5));
+        lt.pattern_length = 2.0;
+        lt
+    }
+
+    #[test]
+    fn test_horizontal_and_corner_gas_linetype() {
+        let lt = make_gas_linetype(true, false, 0.0);
+        assert!(is_complex_linetype(&lt));
+
+        // 10-unit L-shaped polyline: (0,0) -> (5,0) -> (5,5)
+        let pts = [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]];
+        let out = expand_complex_linetype(&pts, false, &lt, 1.0, None);
+
+        assert_eq!(out.dashes.len(), 3);
+        // Texts at cursor=2.0 and cursor=6.0 (cursor=10.0 is exact endpoint -> skipped to avoid overhang)
+        assert_eq!(out.texts.len(), 2);
+        assert_eq!(out.texts[0].text, "GAS");
+        // First dash [0..2], complex at cursor=2.0 on horizontal segment with perp=-0.2 -> (2.0, -0.2)
+        assert!((out.texts[0].anchor[0] - 2.0).abs() < 1e-6);
+        assert!((out.texts[0].anchor[1] - (-0.2)).abs() < 1e-6);
+        assert!((out.texts[0].rotation_rad - 0.0).abs() < 1e-6);
+        assert!((out.texts[0].height - 0.4).abs() < 1e-6);
+
+        // Second pattern dash spans [4..6], crossing corner (5,0)!
+        assert!(out.dashes[1].len() == 3);
+        assert!((out.dashes[1][1][0] - 5.0).abs() < 1e-6);
+        assert!((out.dashes[1][1][1] - 0.0).abs() < 1e-6);
+
+        // Second text at cursor=6.0 on vertical segment (5, 1), tangent=+PI/2, perp=-0.2 => x=5.2, y=1.0
+        assert!((out.texts[1].anchor[0] - 5.2).abs() < 1e-6);
+        assert!((out.texts[1].anchor[1] - 1.0).abs() < 1e-6);
+        assert!((out.texts[1].rotation_rad - FRAC_PI_2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_slanted_and_upright_flip() {
+        // Reverse horizontal line: tangent = PI
+        let pts_rev = [[10.0, 0.0], [0.0, 0.0]];
+        let lt_upright = make_gas_linetype(true, false, 0.0);
+        let out_up = expand_complex_linetype(&pts_rev, false, &lt_upright, 1.0, None);
+        assert!(!out_up.texts.is_empty());
+        assert!(out_up.texts[0].rotation_rad.abs() < 1e-6);
+
+        let lt_raw = make_gas_linetype(false, false, 0.0);
+        let out_raw = expand_complex_linetype(&pts_rev, false, &lt_raw, 1.0, None);
+        assert!((out_raw.texts[0].rotation_rad.abs() - PI).abs() < 1e-6);
+
+        // Reverse diagonal (-1, -1) -> tangent = -3*PI/4 -> upright flips to +PI/4
+        let pts_diag = [[10.0, 10.0], [0.0, 0.0]];
+        let out_diag = expand_complex_linetype(&pts_diag, false, &lt_upright, 1.0, None);
+        assert!((out_diag.texts[0].rotation_rad - std::f64::consts::FRAC_PI_4).abs() < 1e-6);
+
+        // Absolute rotation ignores segment tangent
+        let lt_abs = make_gas_linetype(false, true, 0.5);
+        let out_abs = expand_complex_linetype(&pts_diag, false, &lt_abs, 1.0, None);
+        assert!((out_abs.texts[0].rotation_rad - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_shape_linetypes_zig_and_box_and_closed() {
+        let lt_zig = make_shape_linetype(131);
+        let pts = [[0.0, 0.0], [4.0, 0.0]];
+        let out_zig = expand_complex_linetype(&pts, false, &lt_zig, 1.0, None);
+        assert_eq!(out_zig.dashes.len(), 2);
+        assert_eq!(out_zig.shape_strokes.len(), 2);
+        assert!(out_zig.shape_strokes[0].len() == 4);
+
+        let lt_box = make_shape_linetype(132);
+        let rect = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        let out_box = expand_complex_linetype(&rect, true, &lt_box, 1.0, None);
+        // Perimeter = 16, pattern_len = 2 => 8 cycles
+        assert_eq!(out_box.shape_strokes.len(), 8);
+    }
+
+    #[test]
+    fn test_fallback_and_dos_cap() {
+        let simple = LineType::dashed();
+        assert!(!is_complex_linetype(&simple));
+        let pts = [[0.0, 0.0], [10.0, 0.0]];
+        let out_simple = expand_complex_linetype(&pts, false, &simple, 1.0, None);
+        assert_eq!(out_simple.dashes.len(), 1);
+        assert!(out_simple.texts.is_empty());
+
+        let lt = make_gas_linetype(true, false, 0.0);
+        let huge = [[0.0, 0.0], [1e8, 0.0]];
+        let out_huge = expand_complex_linetype(&huge, false, &lt, 1.0, None);
+        assert!(out_huge.dashes.len() <= MAX_REPS);
+        assert!(out_huge.texts.len() <= MAX_REPS);
+        assert_eq!(out_huge.texts.len(), MAX_REPS);
+    }
+}

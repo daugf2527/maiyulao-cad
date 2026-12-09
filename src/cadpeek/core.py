@@ -1259,6 +1259,7 @@ def diff_drawings(
     layout: str = "auto",
     auto_rotate: bool = True,
     tol: float | None = None,
+    auto_align: bool = False,
     ignore_layers: set[str] | list[str] | tuple[str, ...] | None = None,
     out_pdf: str | Path | None = None,
     out_jpg: str | Path | None = None,
@@ -1290,6 +1291,7 @@ def diff_drawings(
             tol=tol,
             out_pdf=out_pdf,
             out_jpg=out_jpg,
+            auto_align=auto_align,
             engine=engine,
         )
         if rust_diff is not None:
@@ -1549,6 +1551,99 @@ def annotate_drawing(
         layout=layout,
         auto_rotate=auto_rotate,
     )
+
+
+def match_symbol(
+    file_path: str | Path,
+    sample_bbox: tuple[float, float, float, float],
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+    min_score: float = 0.85,
+    allow_scale: bool = False,
+    allow_mirror: bool = False,
+    layers: list[str] | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Find all rotated/mirrored/scaled copies of an exploded geometric symbol inside `sample_bbox`."""
+    src_p = _validate_src_file(file_path)
+    from .rust_bridge import try_rust_match_symbol
+
+    return try_rust_match_symbol(
+        src_p,
+        sample_bbox,
+        layout=layout,
+        auto_rotate=auto_rotate,
+        min_score=min_score,
+        allow_scale=allow_scale,
+        allow_mirror=allow_mirror,
+        layers=layers,
+        limit=limit,
+    )
+
+
+def extract_axes(
+    file_path: str | Path,
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+) -> dict[str, Any]:
+    """[AEC Domain] Extract structural axis grid (1..N, A..Z) and grid intersections."""
+    src_p = _validate_src_file(file_path)
+    from .rust_bridge import try_rust_axes
+
+    return try_rust_axes(src_p, layout=layout, auto_rotate=auto_rotate)
+
+
+def cross_check_schedule(
+    file_path: str | Path,
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+) -> dict[str, Any]:
+    """[AEC Domain] Reconcile door/window/equipment schedule tables against plan occurrences."""
+    src_p = _validate_src_file(file_path)
+    from .rust_bridge import try_rust_cross_check
+
+    return try_rust_cross_check(src_p, layout=layout, auto_rotate=auto_rotate)
+
+
+def overlay_check(
+    file_paths: list[str | Path],
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+    base_layers: list[str] | None = None,
+    other_layers: list[str] | None = None,
+    clash_tol: float = 0.0,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """[AEC Domain] Align 2..N discipline drawings by shared axis grid and detect spatial clashes."""
+    src_ps = [_validate_src_file(p) for p in file_paths]
+    from .rust_bridge import try_rust_overlay_check
+
+    return try_rust_overlay_check(
+        src_ps,
+        layout=layout,
+        auto_rotate=auto_rotate,
+        base_layers=base_layers,
+        other_layers=other_layers,
+        clash_tol=clash_tol,
+        limit=limit,
+    )
+
+
+def extract_pmi(
+    file_path: str | Path,
+    *,
+    layout: str = "auto",
+    auto_rotate: bool = True,
+) -> dict[str, Any]:
+    """[MCAD Domain] Extract GD&T frames, ISO 286 fits, threads, chamfers & roughness."""
+    src_p = _validate_src_file(file_path)
+    from .rust_bridge import try_rust_pmi
+
+    return try_rust_pmi(src_p, layout=layout, auto_rotate=auto_rotate)
 
 
 def doctor() -> dict[str, Any]:

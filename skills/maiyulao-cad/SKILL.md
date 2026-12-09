@@ -1,60 +1,48 @@
 ---
 name: maiyulao-cad
-description: Read, inspect, query, extract closed loops, crop, render, audit, diff, and tile binary AutoCAD .dwg and .dxf engineering drawings using the pure-Rust maiyulao-cad v8.0.0 CLI (zero AutoCAD/ODA/Python required). General-purpose, deterministic, zero-domain-coupling Eyes + Caliper + Calculator for CAD.
+description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD domain profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg and .dxf drawings using pure-Rust maiyulao-cad v9.0.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v8.0.0 — Agent-Native CAD Blueprint Reading SOP
+# `maiyulao-cad` v9.0.0 — Agent-Native CAD Blueprint Reading SOP
 
-> **Clean Scene-IR Architecture**: General-purpose, deterministic, zero-domain-coupling **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf`) with true `OCS` / `bulge` / `XCLIP` / `MINSERT` / `0`-layer inheritance fidelity, hybrid ModelSpace + PaperSpace extraction, and explicit `truncated` / `total` guarantees (zero silent truncation).
+> **Unified `RichSceneIR` Architecture + 7 Orthogonal Core Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf`) with `SORTENTSTABLE` draw order, complex text/shape linetypes, `RasterImage` clipping, `VPCLIP`, ACIS `3DSOLID` / block-less `DIMENSION` `explode()`, built-in `.shx` single-line fonts, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI** vertical semantic packs.
 
 ## 1. Core Invariants
-1. **Always inspect or query structured Scene-IR before rendering pixels** — `inspect --json`, `search --json`, `query --json`, `stats --instances --json`, and `loops --json` cost zero image tokens and return exact CAD world coordinates.
-2. **Always pass `--json`** on CLI commands so stdout is machine-readable JSON (failures return `{ "ok": false, "error_code": ..., "message": ..., "hint": ... }`).
+1. **Always inspect or query structured data before rendering pixels** — `inspect --json`, `query --json`, and `measure --json` cost zero image tokens and return exact CAD world coordinates.
+2. **Always pass `--json`** on CLI commands so stdout is pure machine-readable JSON (failures return `{ "ok": false, "error_code": ..., "message": ..., "hint": ... }`).
 3. **Never dump full drawings raw into context**:
    - `inspect <file> --json` defaults to `summary_mode: true` (`entity_rows` omitted, `texts`/`text_rows`/`dims` capped at 150).
-   - Every bounded query (`query`, `stats --instances`, `loops`, `inspect`, `audit`, `diff`) reports explicit `total`, `returned`, and `truncated` fields so you know immediately when to narrow a `--bbox` / `--layer` filter.
+   - Every bounded query reports explicit `total`, `returned`, and `truncated` flags so you know when to narrow `--bbox`, `--norm`, or `--layer`.
    - Use `--fields title_block,grid_tables,design_notes,bbox,needs_oda_fallback` to project only required keys.
-   - Use `search <file> "<pattern>" --regex --json` for targeted lookups and `suggested_bbox`.
-4. **Discover flags dynamically**: run `maiyulao-cad schema` or `maiyulao-cad schema <command>` instead of guessing CLI options.
+4. **Discover flags dynamically**: run `maiyulao-cad schema` or `maiyulao-cad schema <command>` instead of guessing options.
 
-## 2. Tool Selection Table
+## 2. The 7 Orthogonal Core Primitives (Zero Ambiguity for AI Agents)
 
-| Goal | Command | Key Flags |
-|---|---|---|
-| Discover commands & typed flags | `maiyulao-cad schema [cmd]` | `[command]` |
-| Verify runtime & CJK fonts | `maiyulao-cad doctor --json` | `--json` |
-| Triage drawing metadata & tables | `maiyulao-cad inspect <file> --json` | `--fields`, `--max-texts`, `--layout`, `--preview` |
-| Find keywords / specs / callouts | `maiyulao-cad search <file> "<pat>" --json` | `--regex`, `--layout` |
-| Query Scene-IR entities (R*-tree) | `maiyulao-cad query <file> --json` | `--bbox`, `--norm`, `--layer`, `--etype`, `--block`, `--include-points`, `--limit` |
-| Takeoff BOM & expanded MINSERTs | `maiyulao-cad stats <file> --json` | `--instances`, `--block`, `--layer`, `--bbox`, `--csv-dir`, `--limit` |
-| Extract closed loops & net areas | `maiyulao-cad loops <file> --json` | `--layer`, `--bbox`, `--norm`, `--min-area`, `--include-vertices`, `--limit` |
-| Detect multi-sheet frames | `maiyulao-cad frames <file> --json` | `--export-dir`, `--export-pdf` |
-| Render overview or detail JPEG | `maiyulao-cad crop <file> -o out.jpg --json` | `--bbox`, `--norm`, `--grid`, `--max-px`, `--max-kb`, `--split-frames`, `--labels-json` |
-| Export layer-grouped vector SVG | `maiyulao-cad svg <file> -o out.svg --json` | `--bbox`, `--norm`, `--theme`, `--max-px`, `--ctb` |
-| Export searchable vector PDF | `maiyulao-cad pdf <file> -o out.pdf --json` | `--layout all`, `--bbox`, `--ctb`, `--split-frames` |
-| Score drawing engineering hygiene | `maiyulao-cad health <file> --json` | `--layout`, `--no-rotate` |
-| Audit dims, leaders & closed areas | `maiyulao-cad audit <file> --json` | `--layout` |
-| Non-destructive UTF-8 DXF notes | `maiyulao-cad annotate <file> -o rev.dxf --json` | `--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer` |
-| Compare two drawing revisions | `maiyulao-cad diff <old> <new> --json` | `--tol`, `--jpg`, `--pdf` |
-| Build Slippy / Deep-Zoom tiles | `maiyulao-cad tile <file> -o <dir> --json` | `--min-zoom`, `--max-zoom`, `--epsg`, `--format` |
-| Index a folder of DWGs | `maiyulao-cad batch <dir> -o <cat> --json` | `--recursive`, `--max-files` |
-| Search across indexed catalog | `maiyulao-cad catalog-search <cat> "<q>" --json` | `--regex`, `--limit` |
-| Native pure-Rust stdio MCP Server | `maiyulao-cad mcp` | JSON-RPC 2.0 `stdio` (15-tool complete parity) |
+| # | Core Verb | Mental Model | Key Capabilities & Flags |
+|---|---|---|---|
+| 1 | `maiyulao-cad inspect <path>` | **See overview** | Single file → metadata, title block, tables (`native`/`grid`/`ole`), frames, design notes, stacked/leader `callout_clusters` (`--fields`, `--max-texts`, `--layout`, `--preview`). Directory → parallel batch catalog (`-o <cat>`, `--recursive`). |
+| 2 | `maiyulao-cad query <path>` | **Find targets** | `--text "<pat>" [--regex]` searches single file or catalog dir; `--instances [--block]` expands INSERT/MINSERT/ATTRIBs; `--like-bbox x0,y0,x1,y1 [--allow-scale] [--allow-mirror]` finds exploded symbols; `--with-axes` attaches `"2-3轴交B-C轴"` grid locations. |
+| 3 | `maiyulao-cad measure <file>` | **Calculate quantities** | Default → BOM block counts + per-layer lengths & closed areas (`--csv-dir`). `--loops [--min-area]` → individual closed planar polygon areas (`area_m2` + `contained_texts`). `--instances` → full block instance takeoff. |
+| 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | Auto-routes by `-o` extension or mode: `.jpg/.png` (VLM-budget crop + `--grid` + `--labels-json`), `.pdf` (searchable vector PDF with **OCG toggleable CAD layers** + `--layout all`), `.svg` (layer-grouped vector SVG), `--split-frames` / `--export-cad-dir ./sheets --cad-format dwg\|dxf`, or `--tiles [--gcp "x,y,lon,lat"...] [--format png\|jpg\|geojson]`. |
+| 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | Core QA audit + embedded `0-100` `health` score/grade + dimension tamper checks + leader binding + area checks. Pass `--domain aec` for AxisGrid + Door/Window schedule cross-check + TianZheng decode; `--domain mcad` for GD&T + GB/T 1800 / ISO 286 fits + threads/chamfers/roughness; `--with-axes` for grid coordinates. |
+| 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier geometric/semantic diff with `--auto-align` (RANSAC + Umeyama 2D similarity alignment for shifted/rotated/scaled revisions), `--with-axes`, and `-o redline.jpg\|redline.pdf`. |
+| 7 | `maiyulao-cad annotate <file> -o <out>` | **Write markups** | Sole write verb: non-destructively writes revision clouds & review notes to a new `.dxf` or native binary `.dwg` (`--note "x,y,msg"`, `--notes-json`, `--include-audit`, `--layer`). |
 
-## 3. VLM Visual Cropping & Coordinate Rules
+> **System & Domain Shortcuts**: `doctor --json` (environment self-check), `schema [cmd]` (typed JSON schema), `mcp [--profile core|aec|mcad|full]` (native pure-Rust JSON-RPC 2.0 stdio MCP server). Legacy & domain shortcuts (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain 100% supported as hidden aliases.
+
+## 3. MCP Server Profiles (Recommended Zero-Python Integration)
+- **General CAD (`core`, default — 7 tools)**: `maiyulao-cad mcp` → `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`.
+- **AEC / Civil / MEP (`aec` — 10 tools)**: `maiyulao-cad mcp --profile aec` → 7 core tools + `cad_axes`, `cad_cross_check`, `cad_overlay_check`.
+- **Mechanical Manufacturing (`mcad` — 8 tools)**: `maiyulao-cad mcp --profile mcad` → 7 core tools + `cad_pmi`.
+- Automatically negotiates MCP `protocolVersion` (`2024-*` / `2025-*` / `2026-*`) and supports both newline-delimited JSON-RPC and `Content-Length` framing.
+
+## 4. VLM Visual Cropping & Coordinate Rules
 - **Context budget**: keep `--max-px <= 1200` and `--max-kb <= 100` when passing JPEGs to vision models.
-- **Overview first**: render with `--grid` (`maiyulao-cad crop drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json`) so CAD world axes appear on the image borders.
-- **Coordinate systems**:
-  - `--norm u0,v0,u1,v1` expects **`[0..1]`** fractions (e.g. `0.25,0.25,0.75,0.75`), **never** `0..1000`.
-  - `--bbox xmin,ymin,xmax,ymax` accepts negative CAD coordinates directly (e.g. `--bbox -1660,-560,-460,-100`).
-- **Multi-frame ModelSpace drawings**: run `frames --json` first, or use `crop --split-frames -o ./sheets --json` to isolate finished sheets from draft clutter.
-- **Grounded label coordinates**: pass `--labels-json labels.json` to `crop` to export exact `pixel_bbox`, `norm_bbox`, and `world_xy` for every visible annotation in the rendered image, or use `svg` for layer-grouped `<g data-layer="...">` vector inspection.
-- **Giant maps / city plans**: generate a tile pyramid with `tile`, then read `tilemap.json`'s `tiles_index` (`z`, `x`, `y`, `path`, `label_count`, `labels`) to pick only relevant `{z}/{x}/{y}.png` tiles instead of rendering one unreadable full-map image.
-- **Objective hygiene & UTF-8 PaperSpace-safe markups**: use `health --json` to score drawing hygiene (`0..100`, `A..F`) and `annotate <file> -o reviewed.dxf --note "x,y,message" --include-audit --json` to write AI revision clouds onto a dedicated layer without touching the source file.
-- **Native MCP & Claude Plugin**: configure `maiyulao-cad mcp` over `stdio` (15 tools, zero Python), or install via `.claude-plugin` (`claude plugin marketplace add daugf2527/maiyulao-cad && claude plugin install maiyulao-cad@maiyulao-cad`).
+- **Overview first**: `maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json` overlays world coordinate rulers on image edges.
+- **Unified spatial 5-piece filter**: `--layout`, `--bbox xmin,ymin,xmax,ymax` (native negative coords), `--norm u0,v0,u1,v1` (**`[0..1]` fractions**, never `0..1000`), `--layer`, `--no-rotate`.
+- **Unprojected site plans onto satellite maps**: pass `>=2` `--gcp "cad_x,cad_y,lon,lat"` pairs to `render <file> -o ./tiles --tiles` for 4-parameter Helmert georeferencing + Leaflet OSM/Gaode Satellite overlay, or `--format geojson` for RFC 7946 `features.geojson`.
 
-## 4. Failure Handling & Exit Codes
+## 5. Failure Handling & Exit Codes
 - **Exit codes**: `0` = success, `1` = runtime/parse/I/O error, `2` = CLI argument/usage error.
-- **Structured `--json` errors**: check `error_code` (`FILE_NOT_FOUND`, `INVALID_BBOX`, `EMPTY_DRAWING`, `UNSUPPORTED_FORMAT`, `PARSE_ERROR`, `RUNTIME_ERROR`) and follow `hint`.
-- **3D / proprietary objects**: always inspect `needs_oda_fallback` in `inspect --json`. If `true` (e.g., 3D ACIS solids or proprietary custom objects), report clearly that full proprietary/3D geometry fidelity requires AutoCAD or ODA.
-- **Missing CJK glyphs**: run `maiyulao-cad doctor --json` to verify `cjk_font_detected`, or pass `--font <path/to/font.ttc>` / `--shx-dir <dir>` (or set `CADPEEK_SHX_DIR`).
+- **Structured `--json` errors**: inspect `error_code` (`FILE_NOT_FOUND`, `INVALID_BBOX`, `INVALID_ARGS`, `EMPTY_DRAWING`, `UNSUPPORTED_FORMAT`, `PARSE_ERROR`, `RUNTIME_ERROR`) and `hint`.
+- **Missing CJK / SHX glyphs**: run `maiyulao-cad doctor --json`, pass `--font <path>` or `--shx-dir <dir>` (or set `CADPEEK_SHX_DIR`). Built-in single-line `.shx` fallback is bundled automatically.
