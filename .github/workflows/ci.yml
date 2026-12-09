@@ -36,8 +36,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-      - name: Install dependencies & build PyO3 extension
+      - name: Install system CJK fonts & Python dependencies
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest httpx ezdxf pymupdf Pillow shapely networkx
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
