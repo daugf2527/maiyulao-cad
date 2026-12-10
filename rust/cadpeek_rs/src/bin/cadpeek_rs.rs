@@ -1353,6 +1353,11 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
             "UNSUPPORTED_FORMAT",
             "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
         )
+    } else if msg.contains("ExpansionBudgetExceeded") {
+        (
+            "RESOURCE_LIMIT",
+            "Block expansion exceeds the safety budget (possible nested-block bomb); raise MAIYULAO_CAD_MAX_EXPANDED only for trusted files.",
+        )
     } else if msg.contains("DwgReadError")
         || msg.contains("DxfReadError")
         || msg.contains("acadrust panicked")

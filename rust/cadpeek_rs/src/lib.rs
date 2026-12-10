@@ -963,6 +963,98 @@ fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64) {
     (version_code, tz, markers, size)
 }
 
+/// Default ceiling on the number of entities that INSERT/MINSERT expansion may produce for a
+/// single drawing. Real drawings stay orders of magnitude below this (largest public sample:
+/// ~43k expanded entities); a few-KB nested-block "decompression bomb" (e.g. 4 inserts per block,
+/// 12 levels = 16.7M leaves) would otherwise drive every expansion pipeline to unbounded memory.
+/// Override with `MAIYULAO_CAD_MAX_EXPANDED=<n>` (0 disables the guard).
+pub const DEFAULT_MAX_EXPANDED_ENTITIES: u64 = 2_000_000;
+
+fn max_expanded_entities() -> u64 {
+    std::env::var("MAIYULAO_CAD_MAX_EXPANDED")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_EXPANDED_ENTITIES)
+}
+
+/// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
+/// MINSERT tree (memoized per block, cycle-safe, saturating). Cost is O(entities + blocks), so it
+/// runs before any pipeline materializes geometry.
+pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
+    fn entity_cost(
+        doc: &CadDocument,
+        e: &EntityType,
+        depth: usize,
+        memo: &mut HashMap<String, u64>,
+        visiting: &mut HashSet<String>,
+    ) -> u64 {
+        match e {
+            EntityType::Insert(ins) => {
+                let reps = (ins.column_count.max(1) as u64).saturating_mul(ins.row_count.max(1) as u64);
+                let per = block_cost(doc, &ins.block_name, depth + 1, memo, visiting);
+                1u64.saturating_add(reps.saturating_mul(per))
+                    .saturating_add(ins.attributes.len() as u64)
+            }
+            _ => 1,
+        }
+    }
+    fn block_cost(
+        doc: &CadDocument,
+        name: &str,
+        depth: usize,
+        memo: &mut HashMap<String, u64>,
+        visiting: &mut HashSet<String>,
+    ) -> u64 {
+        if let Some(&v) = memo.get(name) {
+            return v;
+        }
+        // Depth-limited or cyclic references are truncated by every pipeline; count them as 1.
+        if depth > MAX_BLOCK_DEPTH || !visiting.insert(name.to_string()) {
+            return 1;
+        }
+        let mut total: u64 = 0;
+        if let Some(br) = doc.block_records.get(name) {
+            for &h in &br.entity_handles {
+                if let Some(be) = doc.get_entity(h) {
+                    total = total.saturating_add(entity_cost(doc, be, depth, memo, visiting));
+                }
+            }
+        }
+        visiting.remove(name);
+        memo.insert(name.to_string(), total);
+        total
+    }
+    let mut memo: HashMap<String, u64> = HashMap::new();
+    let mut visiting: HashSet<String> = HashSet::new();
+    let mut total: u64 = 0;
+    for br in doc.block_records.iter() {
+        let up = br.name.to_ascii_uppercase();
+        if !(up.starts_with("*MODEL_SPACE") || up.starts_with("*PAPER_SPACE")) {
+            continue;
+        }
+        for &h in &br.entity_handles {
+            if let Some(e) = doc.get_entity(h) {
+                total = total.saturating_add(entity_cost(doc, e, 0, &mut memo, &mut visiting));
+            }
+        }
+    }
+    total
+}
+
+/// Fail fast (before any pipeline expands blocks) when the expansion estimate exceeds the budget.
+pub fn check_expansion_budget(doc: &CadDocument) -> Result<u64, String> {
+    let est = estimate_expanded_entities(doc);
+    let budget = max_expanded_entities();
+    if budget > 0 && est > budget {
+        return Err(format!(
+            "ExpansionBudgetExceeded: block (INSERT/MINSERT) expansion would produce ~{est} entities, \
+             above the safety budget of {budget}; the file may be a nested-block bomb. \
+             Set MAIYULAO_CAD_MAX_EXPANDED to raise or 0 to disable."
+        ));
+    }
+    Ok(est)
+}
+
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     if !path.exists() {
         return Err(format!("FileNotFound: {}", path.display()));
@@ -1056,6 +1148,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 extended_entities,
                 diag_count,
             };
+            check_expansion_budget(&doc)?;
             Ok((doc, probe))
         }
     }
@@ -10414,6 +10507,47 @@ mod tests {
     use super::*;
     use acadrust::entities::{MText, Text};
     use acadrust::Vector3;
+
+    fn fanout_dxf(fan: usize, levels: usize) -> String {
+        let mut blocks = String::new();
+        for i in 0..=levels {
+            let mut body = String::new();
+            if i < levels {
+                for k in 0..fan {
+                    body.push_str(&format!("0\nINSERT\n8\n0\n2\nF{}\n10\n{}\n20\n0\n30\n0\n", i + 1, k));
+                }
+            } else {
+                body.push_str("0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n");
+            }
+            blocks.push_str(&format!(
+                "0\nBLOCK\n8\n0\n2\nF{i}\n70\n0\n10\n0\n20\n0\n30\n0\n3\nF{i}\n1\n\n{body}0\nENDBLK\n8\n0\n"
+            ));
+        }
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nF0\n10\n0\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n"
+        )
+    }
+
+    #[test]
+    fn test_expansion_budget_rejects_nested_block_bomb_and_accepts_normal_nesting() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_budget_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 4^12 = 16.7M leaf entities from a ~2.5 KB file: must fail fast, not allocate.
+        let bomb = dir.join("bomb.dxf");
+        std::fs::write(&bomb, fanout_dxf(4, 12)).unwrap();
+        let t0 = std::time::Instant::now();
+        let err = load_cad_doc(&bomb).err().expect("bomb must be rejected");
+        assert!(err.contains("ExpansionBudgetExceeded"), "{err}");
+        assert!(t0.elapsed().as_secs_f64() < 5.0, "guard must be cheap");
+        // 4^5 = 1024 leaves: legitimate nesting must still load.
+        let ok = dir.join("ok.dxf");
+        std::fs::write(&ok, fanout_dxf(4, 5)).unwrap();
+        let (doc, _) = load_cad_doc(&ok).expect("normal nesting loads");
+        let est = estimate_expanded_entities(&doc);
+        assert!(est >= 1024 && est < 5_000, "estimate {est}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_single_text_and_mtext_visual_bbox() {
