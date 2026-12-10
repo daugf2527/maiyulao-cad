@@ -18,9 +18,9 @@ Consequences:
 
 | # | Agent task | Primary verbs | Correctness definition (independent oracle) | Target |
 |---|---|---|---|---|
-| T1 | Read all text (notes, labels, attributes, tables) | `query --type ANY_TEXT`, `inspect.texts` | Char-bag & unique-string P/R vs ODA→DXF→ezdxf (TEXT/MTEXT/ATTRIB/MULTILEADER incl. block-nested) | P ≥ 0.98, R ≥ 0.98 |
+| T1 | Read all physical text (notes, labels, attributes, tables) | `query --type ANY_TEXT`, `inspect.texts` | Char-bag & unique-string P/R vs ODA→DXF→ezdxf (`TEXT`/`MTEXT`/`ATTRIB`/`MULTILEADER`/`ACAD_TABLE_CELL`/`ACAD_PROXY_TEXT` incl. block-nested). Synthetic `STITCHED_TOKEN` and uninstantiated `ATTDEF` templates are strictly excluded from `inspect.texts`/`texts_total`/`ANY_TEXT` (queryable only explicitly via `--type STITCHED_TOKEN` / `--type ATTDEF`; derived count exposed in `stitched_tokens_total`). | P ≥ 0.98, R ≥ 0.98 |
 | T2 | Read dimensions | `query --type DIMENSION` | Count ratio and measurement multiset vs oracle `get_measurement()` | count ≥ 0.98, value R ≥ 0.95 |
-| T3 | Locate things spatially (bbox, frames, sub-views) | `inspect.bbox/frames`, `query --bbox` | bbox deviation ≤ 1% of oracle diagonal; frame count vs human label | ≤ 1% |
+| T3 | Locate things spatially (bbox, frames, sub-views) | `inspect.sheet_bbox`, `inspect.extents_bbox`, `query --bbox` | `extents_bbox` filters only invalid coords (`NaN`/`Inf`/`>1e15`) and satisfies `extents_bbox == union(query finite entities)`; `sheet_bbox` (alias `bbox`) applies outlier clipping (`bbox_outliers_excluded`); bbox deviation ≤ 1% of oracle diagonal | ≤ 1% |
 | T4 | Title block fields | `inspect.title_block` | Human-labelled fields (title, number, scale, date) | P ≥ 0.95, null allowed |
 | T5 | Quantities (length, area, counts) | `measure`, `audit` | Oracle recomputation on same entities; cross-verb conservation | rel err ≤ 1e-4 |
 | T6 | Revision diff | `diff` | Synthetic edits (add/move/delete N entities) recovered | P/R ≥ 0.95 |
@@ -42,8 +42,10 @@ Everything else (tiles, GeoJSON, DWG write, domain packs) is **experimental** un
 | L3 task QA | human-labelled agent questions | 50–100 Q/A per corpus | accuracy tracked per release |
 | Invariants | metamorphic checks (translate/rotate/scale/version-roundtrip ⇒ same semantics; self-diff empty) | public fixtures | must hold |
 
-Dataset split: `dev` (tune freely) / `holdout` (run only at release, never tuned against) / `wild` (newly collected sources).
-Private corpora never enter the public repo; only aggregate metrics may be recorded.
+Dataset split & anti-overfitting policy:
+- `dev` (tune freely) / `holdout` (run only at release, never tuned against) / `wild` (independent external heterogeneous sources).
+- When a private corpus shares parent folders / drawing binders across `dev` and `holdout`, every heuristic evaluation MUST additionally report **parent-directory-grouped** metrics (per-folder & worst-folder generalization) AND pass an **independent external heterogeneous corpus** (e.g. Autodesk / ACadSharp / mlightcad / multi-standard ISO/ASME/DIN/GB public fixtures) so single-organization template memorization cannot falsely pass.
+- Private corpora never enter the public repo; only aggregate metrics may be recorded.
 
 ## 5. Change policy for heuristics
 

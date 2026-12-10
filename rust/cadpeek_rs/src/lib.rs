@@ -1097,24 +1097,26 @@ fn max_expanded_entities() -> u64 {
 }
 
 /// Upper-bound estimate of the entities produced by fully expanding every layout's INSERT /
-/// MINSERT tree (memoized per block, cycle-safe, saturating). Cost is O(entities + blocks), so it
-/// runs before any pipeline materializes geometry.
+/// MINSERT tree (memoized per block, cycle-safe, saturating, using the unified `check_block_expand`
+/// depth & cycle guard). Cost is O(entities + blocks), running before any geometry materialization.
 pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
     fn entity_cost(
         doc: &CadDocument,
         e: &EntityType,
         depth: usize,
         memo: &mut HashMap<String, u64>,
-        visiting: &mut HashSet<String>,
-    ) -> u64 {
+        stack: &mut Vec<String>,
+    ) -> (u64, bool) {
         match e {
             EntityType::Insert(ins) => {
                 let reps = (ins.column_count.max(1) as u64).saturating_mul(ins.row_count.max(1) as u64);
-                let per = block_cost(doc, &ins.block_name, depth + 1, memo, visiting);
-                1u64.saturating_add(reps.saturating_mul(per))
-                    .saturating_add(ins.attributes.len() as u64)
+                let (per, hit_limit) = block_cost(doc, &ins.block_name, depth, memo, stack);
+                let cost = 1u64
+                    .saturating_add(reps.saturating_mul(per))
+                    .saturating_add(ins.attributes.len() as u64);
+                (cost, hit_limit)
             }
-            _ => 1,
+            _ => (1, false),
         }
     }
     fn block_cost(
@@ -1122,30 +1124,41 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
         name: &str,
         depth: usize,
         memo: &mut HashMap<String, u64>,
-        visiting: &mut HashSet<String>,
-    ) -> u64 {
+        stack: &mut Vec<String>,
+    ) -> (u64, bool) {
+        match check_block_expand(depth, name, stack) {
+            BlockExpandGuard::Allow => {}
+            BlockExpandGuard::DepthExceeded | BlockExpandGuard::CycleDetected => {
+                return (1, true);
+            }
+            BlockExpandGuard::EmptyName => return (0, false),
+        }
         let key = name.to_ascii_lowercase();
         if let Some(&v) = memo.get(&key) {
-            return v;
+            return (v, false);
         }
-        // Depth-limited or cyclic references are truncated by every pipeline; count them as 1.
-        if depth > MAX_BLOCK_DEPTH || !visiting.insert(key.clone()) {
-            return 1;
-        }
+        stack.push(name.to_string());
         let mut total: u64 = 0;
+        let mut any_limit = false;
         if let Some(br) = doc.block_records.get(name) {
             for &h in &br.entity_handles {
                 if let Some(be) = doc.get_entity(h) {
-                    total = total.saturating_add(entity_cost(doc, be, depth, memo, visiting));
+                    let (c, lim) = entity_cost(doc, be, depth + 1, memo, stack);
+                    total = total.saturating_add(c);
+                    if lim {
+                        any_limit = true;
+                    }
                 }
             }
         }
-        visiting.remove(&key);
-        memo.insert(key, total);
-        total
+        stack.pop();
+        if !any_limit {
+            memo.insert(key, total);
+        }
+        (total, any_limit)
     }
     let mut memo: HashMap<String, u64> = HashMap::new();
-    let mut visiting: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
     let mut total: u64 = 0;
     for br in doc.block_records.iter() {
         let up = br.name.to_ascii_uppercase();
@@ -1154,7 +1167,8 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
         }
         for &h in &br.entity_handles {
             if let Some(e) = doc.get_entity(h) {
-                total = total.saturating_add(entity_cost(doc, e, 0, &mut memo, &mut visiting));
+                let (c, _) = entity_cost(doc, e, 0, &mut memo, &mut stack);
+                total = total.saturating_add(c);
             }
         }
     }
@@ -5940,39 +5954,10 @@ pub fn inspect_doc_rs(
                 }
             }
             EntityType::AttributeDefinition(attdef) => {
+                // Uninstantiated ATTDEF templates are NOT physical drawing text; keep font style
+                // tracking only (still queryable explicitly via `query --type ATTDEF`).
                 if !attdef.flags.invisible {
                     referenced_styles.insert(attdef.text_style.to_ascii_lowercase());
-                    let raw_val = if !attdef.default_value.trim().is_empty() {
-                        &attdef.default_value
-                    } else {
-                        &attdef.tag
-                    };
-                    let txt = decode_cad_text_with_font_rs(
-                        raw_val,
-                        style_font_name(&text_style_fonts, &attdef.text_style),
-                    )
-                    .trim()
-                    .to_string();
-                    if !txt.is_empty() {
-                        let (ox, oy) = ocs_xy(attdef.normal.z, attdef.insertion_point.x, attdef.insertion_point.y);
-                        let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
-                        let h_abs = attdef.height.abs().max(1e-4);
-                        let w_est = estimate_cad_text_width(&txt, h_abs, attdef.width_factor.abs().max(0.1));
-                        let cx = rx + 0.5 * w_est.max(h_abs * 0.5);
-                        let cy = ry + 0.5 * h_abs;
-                        texts.push(TextItem {
-                            x: r2(rx),
-                            y: r2(ry),
-                            cx,
-                            cy,
-                            text: txt,
-                            etype: "ATTDEF".to_string(),
-                            layer: ly,
-                            aci,
-                            height: r2(attdef.height),
-                            handle: Some(h_hex_str),
-                        });
-                    }
                 }
             }
             EntityType::Insert(ins) => {
@@ -6152,10 +6137,10 @@ pub fn inspect_doc_rs(
         }
     }
 
-    // Deduplicate nearby identical texts & replace consumed single-char tokens for semantic
-    // analyzers (title block, grid tables, design notes, callouts), while keeping the lossless
-    // physical-entity + appended STITCHED_TOKEN list for `inspect.texts` so `inspect.texts_total`
-    // matches `query --type ANY_TEXT` losslessly.
+    // Deduplicate nearby identical texts & stitch single-char tokens ONLY for internal semantic
+    // analyzers (title block, grid tables, design notes, callouts). Keep `inspect.texts` strictly
+    // physical (excluding synthetic STITCHED_TOKEN and template ATTDEF) so `inspect.texts_total`
+    // matches `query --type ANY_TEXT` losslessly while `stitched_tokens_total` is reported separately.
     let dedup_texts = dedup_and_stitch_texts_rs(texts.clone());
     let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(texts);
     dims.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
@@ -6842,7 +6827,7 @@ fn looks_like_stitched_numeric_value(s: &str) -> bool {
 pub(crate) fn is_stitchable_text_etype(etype: &str) -> bool {
     matches!(
         etype,
-        "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "ACAD_PROXY_TEXT"
+        "TEXT" | "MTEXT" | "ATTRIB" | "ACAD_PROXY_TEXT"
     )
 }
 
@@ -7089,16 +7074,16 @@ fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextItem>, usize)
             ));
         }
     }
+    // Count derived STITCHED_TOKENs separately without mixing synthetic items into physical `inspect.texts`.
     let (_, added) = collect_stitched_numeric_tokens(&texts);
     let mut stitched_added = 0usize;
     for st in added {
         let key = (
             (st.cx * 10.0).round() as i64,
             (st.cy * 10.0).round() as i64,
-            st.text.clone(),
+            st.text,
         );
         if existing_set.insert(key) {
-            texts.push(st);
             stitched_added += 1;
         }
     }
@@ -9645,8 +9630,6 @@ pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &Has
             "text"
                 | "mtext"
                 | "attrib"
-                | "attdef"
-                | "stitched_token"
                 | "tolerance"
                 | "multileader"
                 | "acad_table_cell"
@@ -11077,6 +11060,13 @@ mod tests {
             "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n10\n31\n0\n70\n32\n1\n6\n13\n0\n23\n0\n33\n0\n14\n6\n24\n0\n34\n0\n",
             "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n13\n31\n0\n70\n32\n1\n5\n13\n0\n23\n0\n33\n0\n14\n5\n24\n0\n34\n0\n",
             "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n16\n31\n0\n70\n32\n1\n5\n13\n0\n23\n0\n33\n0\n14\n5\n24\n0\n34\n0\n",
+            // Top-level ATTDEF template must NOT pollute physical inspect.texts / query ANY_TEXT
+            "0\nATTDEF\n8\n0\n10\n0\n20\n60\n30\n0\n40\n2.5\n1\nTEMPLATE_VAL\n3\nPROMPT\n2\nTMPL_TAG\n70\n0\n",
+            // Collinear single-char numeric TEXTs ('7','8','4') stitch into STITCHED_TOKEN "784":
+            // counted in stitched_tokens_total and queryable via --type STITCHED_TOKEN, NOT mixed into physical ANY_TEXT
+            "0\nTEXT\n8\n0\n10\n40\n20\n40\n30\n0\n40\n3.0\n1\n7\n",
+            "0\nTEXT\n8\n0\n10\n42\n20\n40\n30\n0\n40\n3.0\n1\n8\n",
+            "0\nTEXT\n8\n0\n10\n44\n20\n40\n30\n0\n40\n3.0\n1\n4\n",
             "0\nENDSEC\n0\nEOF\n",
         );
         std::fs::write(&blk_dxf, dxf_body).unwrap();
@@ -11096,15 +11086,26 @@ mod tests {
         )
         .unwrap();
 
-        // inspect.texts.len() == query ANY_TEXT total (2 PUMP + 1 MTEXT + 2 DUP_LABEL = 5)
+        // Physical texts only: 2 PUMP + 1 MTEXT + 2 DUP_LABEL + 3 single-char TEXT ('7','8','4') = 8
+        // (ATTDEF template & synthetic STITCHED_TOKEN excluded from physical texts_total / ANY_TEXT)
         assert_eq!(ins.texts.len(), q.total, "inspect.texts vs query ANY_TEXT total mismatch");
-        assert_eq!(q.total, 5);
-        // No fabricated "655" from DIMENSIONs
-        assert!(
-            !q.entities.iter().any(|e| e.etype == "STITCHED_TOKEN"),
-            "DIMENSIONs must not be stitched into STITCHED_TOKEN: {:?}",
-            q.entities
-        );
+        assert_eq!(q.total, 8);
+        assert_eq!(ins.stitched_tokens_total, 1);
+        assert!(!ins.texts.iter().any(|t| t.etype == "STITCHED_TOKEN" || t.etype == "ATTDEF"));
+        assert!(!q.entities.iter().any(|e| e.etype == "STITCHED_TOKEN" || e.etype == "ATTDEF"));
+        // Explicit queries still retrieve derived STITCHED_TOKEN and template ATTDEF
+        let q_st = crate::scene_ir::query_scene_entities_rs_opts(
+            &p_str, "Model", false, None, &[], &["STITCHED_TOKEN".to_string()], None, false, 100,
+        )
+        .unwrap();
+        assert_eq!(q_st.total, 1);
+        assert_eq!(q_st.entities[0].text.as_deref(), Some("784"));
+        let q_ad = crate::scene_ir::query_scene_entities_rs_opts(
+            &p_str, "Model", false, None, &[], &["ATTDEF".to_string()], None, false, 100,
+        )
+        .unwrap();
+        assert_eq!(q_ad.total, 1);
+        assert_eq!(q_ad.entities[0].text.as_deref(), Some("TEMPLATE_VAL"));
         // Multiline MTEXT preserves '\n' identically in inspect and query
         assert!(ins.texts.iter().any(|t| t.text == "LineA\nLineB"));
         assert!(q.entities.iter().any(|e| e.text.as_deref() == Some("LineA\nLineB")));

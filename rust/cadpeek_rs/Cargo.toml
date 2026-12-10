@@ -24,8 +24,8 @@ required-features = ["cli"]
 default = ["python"]
 python = ["dep:pyo3"]
 cli = ["dep:clap"]
-# Opt-in feature reserved for bundling a subset CJK fallback font in custom builds without
-# bloating default single-binary releases.
+# Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
+# MAIYULAO_EMBED_CJK_FONT=/path/to/subset.ttf without bloating default releases.
 embedded-cjk-font = []
 
 [dependencies]
