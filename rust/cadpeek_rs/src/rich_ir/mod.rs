@@ -540,6 +540,7 @@ pub struct RichSceneIR {
     pub exploded_fallbacks: usize,
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
+    pub depth_truncated_count: usize,
 }
 
 #[cfg(test)]

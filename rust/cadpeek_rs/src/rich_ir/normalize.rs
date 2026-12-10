@@ -32,12 +32,12 @@ use crate::render::{
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
-    compute_smart_bbox_rs, decode_cad_text_rs, decode_cad_text_with_font_rs, detect_ucs_deg,
-    entity_bbox_rotated_indexed, entity_is_visible, expand_insert_boxes_for_smart_bbox,
-    format_dim_override_text, is_finite_box, ocs_xy, parse_mtext_leading_hw,
-    resolve_active_layout, resolve_insert_xclip_wcs, resolve_insert_xclip_wcs_indexed,
-    resolve_style_wf_h, resolve_table_cell_text, rot_xy, strip_mtext_formatting, text_anchor_ocs,
-    LayerState, XClipMap,
+    compute_smart_bbox_unrounded_rs, decode_cad_text_rs, decode_cad_text_with_font_rs,
+    detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
+    expand_insert_boxes_for_smart_bbox, format_dim_override_text, is_finite_box, ocs_xy,
+    parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
+    resolve_insert_xclip_wcs_indexed, resolve_style_wf_h, resolve_table_cell_text, rot_xy,
+    strip_mtext_formatting, text_anchor_ocs, LayerState, XClipMap,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -243,8 +243,7 @@ impl<'a> PreparedLayout<'a> {
         }
 
         let smart_bbox = if need_bbox {
-            let mut sb_opt =
-                compute_smart_bbox_rs(&boxes).map(|sb| (sb.xmin, sb.ymin, sb.xmax, sb.ymax));
+            let mut sb_opt = compute_smart_bbox_unrounded_rs(&boxes);
             // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
             // discard a renderable VIEWPORT just because a dense title block has more small boxes.
             if !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
@@ -579,6 +578,7 @@ struct RichBuildCtx<'a> {
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
+    depth_truncated_count: usize,
 }
 
 impl<'a> RichBuildCtx<'a> {
@@ -870,7 +870,142 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        let Some(grid) = crate::advanced_tables::extract_primary_ole_grid(ole) else {
+        use acadrust::Entity;
+        let bb = ole.bounding_box();
+        let (x0, y0, x1, y1) = (bb.min.x, bb.min.y, bb.max.x, bb.max.y);
+        let w = (x1 - x0).abs();
+        let h = (y1 - y0).abs();
+        if !(x0.is_finite()
+            && y0.is_finite()
+            && x1.is_finite()
+            && y1.is_finite()
+            && w > 1e-6
+            && h > 1e-6)
+        {
+            return false;
+        }
+        let mat_scale = mat.scale_est();
+
+        // 1. Prefer native bitmap (PBrush BMP/PNG) or AutoCAD-cropped EMF/WMF (`OlePres000`) visual
+        if let Some(vis) = crate::advanced_tables::extract_ole_visual_fallback(ole) {
+            match vis {
+                crate::advanced_tables::OleVisualPayload::Raster(dec) => {
+                    if self.decode_rasters {
+                        let px_w = dec.width.max(1) as f64;
+                        let px_h = dec.height.max(1) as f64;
+                        let p0 = mat.apply(x0, y0);
+                        let p_r = mat.apply(x1, y0);
+                        let p_t = mat.apply(x0, y1);
+                        let spec = super::raster_vpclip::RasterQuadSpec {
+                            resolved_path: dec.source_path.clone(),
+                            origin: [p0.0, p0.1],
+                            u_vec: [(p_r.0 - p0.0) / px_w, (p_r.1 - p0.1) / px_w],
+                            v_vec: [(p_t.0 - p0.0) / px_h, (p_t.1 - p0.1) / px_h],
+                            pixel_size: [dec.width, dec.height],
+                            clip_polygon: None,
+                            clip_inverted: false,
+                            alpha: 255,
+                        };
+                        self.raster_quads += 1;
+                        self.primitives.push(RichPrimitive::RasterQuad {
+                            spec,
+                            decoded: Arc::new(dec),
+                            style: style_id,
+                            clip_id,
+                        });
+                        return true;
+                    }
+                    // When raster decoding is disabled (e.g. geometry-only IR), outline OLE frame
+                    let p0 = mat.apply(x0, y0);
+                    let p1 = mat.apply(x1, y0);
+                    let p2 = mat.apply(x1, y1);
+                    let p3 = mat.apply(x0, y1);
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: vec![[p0.0, p0.1], [p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1]],
+                        closed: true,
+                        style: style_id,
+                        width_mul: 1.0,
+                        constant_width_world: 0.0,
+                        force_solid: true,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                    return true;
+                }
+                crate::advanced_tables::OleVisualPayload::Vector(vec_cmds) => {
+                    let [sx0, sy0, sx1, sy1] = vec_cmds.src_bbox;
+                    let sw = (sx1 - sx0).abs().max(1e-6);
+                    let sh = (sy1 - sy0).abs().max(1e-6);
+                    let map_pt = |[px, py]: [f64; 2]| -> [f64; 2] {
+                        let u = (px - sx0) / sw;
+                        let v = (py - sy0) / sh;
+                        let (wx, wy) = mat.apply(x0 + u * w, y0 + v * h);
+                        [wx, wy]
+                    };
+                    if !self.text_only {
+                        let mut style_cache: HashMap<[u8; 3], StyleId> = HashMap::new();
+                        for (pts, closed, rgb) in &vec_cmds.polylines {
+                            if pts.len() < 2 {
+                                continue;
+                            }
+                            let sid = *style_cache
+                                .entry(*rgb)
+                                .or_insert_with(|| self.intern_fixed_style(eff_layer, *rgb));
+                            let wpts: Vec<[f64; 2]> = pts.iter().map(|&p| map_pt(p)).collect();
+                            self.primitives.push(RichPrimitive::StrokePolyline {
+                                pts: wpts,
+                                closed: *closed,
+                                style: sid,
+                                width_mul: 0.8,
+                                constant_width_world: 0.0,
+                                force_solid: true,
+                                explicit_dash_px: None,
+                                clip_id,
+                            });
+                        }
+                    }
+                    let mut text_style_cache: HashMap<[u8; 3], StyleId> = HashMap::new();
+                    for (txt, anchor, src_h, rgb) in &vec_cmds.texts {
+                        let tclean = txt.trim();
+                        if tclean.is_empty() {
+                            continue;
+                        }
+                        let sid = *text_style_cache
+                            .entry(*rgb)
+                            .or_insert_with(|| self.intern_fixed_style(eff_layer, *rgb));
+                        let wp = map_pt(*anchor);
+                        let h_world = ((src_h.abs() / sh) * h * mat_scale)
+                            .clamp(h * 0.008 * mat_scale, h * 0.22 * mat_scale);
+                        self.primitives.push(RichPrimitive::PositionedText {
+                            text: tclean.to_string(),
+                            anchor_world: wp,
+                            height_world: h_world,
+                            width_factor: 0.80,
+                            rotation_rad: 0.0,
+                            align_x: 0.0,
+                            align_y: 0.90,
+                            underlined: false,
+                            primary_font: String::new(),
+                            big_font: String::new(),
+                            etype: "OLE2META",
+                            handle: None,
+                            is_label: true,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: sid,
+                            clip_id,
+                        });
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // 2. Fallback to structured spreadsheet / Word table grid (with merged-cell span layout)
+        let Some((grid, merges)) =
+            crate::advanced_tables::extract_primary_ole_grid_with_merges(ole)
+        else {
             return false;
         };
         let n_rows = grid.len();
@@ -878,19 +1013,25 @@ impl<'a> RichBuildCtx<'a> {
         if n_rows == 0 || n_cols == 0 {
             return false;
         }
-        use acadrust::Entity;
-        let bb = ole.bounding_box();
-        let (x0, y0, x1, y1) = (bb.min.x, bb.min.y, bb.max.x, bb.max.y);
-        let w = (x1 - x0).abs();
-        let h = (y1 - y0).abs();
-        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && w > 1e-6 && h > 1e-6) {
-            return false;
+
+        let mut merge_owner: HashMap<(usize, usize), [usize; 4]> = HashMap::new();
+        for &m in &merges {
+            for rr in m[0]..=m[2].min(n_rows.saturating_sub(1)) {
+                for cc in m[1]..=m[3].min(n_cols.saturating_sub(1)) {
+                    merge_owner.insert((rr, cc), m);
+                }
+            }
         }
 
-        // Compute proportional column widths based on max visual character width per column
+        // Compute proportional column widths based on max visual character width per single-col cell
         let mut col_weights = vec![2.5f64; n_cols];
-        for row in &grid {
+        for (r, row) in grid.iter().enumerate() {
             for (c, cell) in row.iter().enumerate() {
+                if let Some(m) = merge_owner.get(&(r, c)) {
+                    if m[3] > m[1] {
+                        continue;
+                    }
+                }
                 let max_line_units = cell
                     .split('\n')
                     .map(|ln| {
@@ -919,7 +1060,7 @@ impl<'a> RichBuildCtx<'a> {
         let border_style = self.intern_fixed_style(eff_layer, [40, 48, 60]);
         let grid_style = self.intern_fixed_style(eff_layer, [110, 120, 134]);
 
-        // 1. Outer frame & grid dividers
+        // 2a. Outer frame & per-segment grid dividers respecting merged spans
         if !self.text_only {
             let p0 = mat.apply(x0, y0);
             let p1 = mat.apply(x1, y0);
@@ -936,17 +1077,36 @@ impl<'a> RichBuildCtx<'a> {
                 clip_id,
             });
 
-            let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(n_rows + n_cols);
+            let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(n_rows * 2 + n_cols * 2);
             for r in 1..n_rows {
                 let ry = y1 - (r as f64) * row_h;
-                let a = mat.apply(x0, ry);
-                let b = mat.apply(x1, ry);
-                segs.push(([a.0, a.1], [b.0, b.1]));
+                for c in 0..n_cols {
+                    let suppressed = merge_owner
+                        .get(&(r - 1, c))
+                        .zip(merge_owner.get(&(r, c)))
+                        .is_some_and(|(a, b)| a == b);
+                    if !suppressed {
+                        let a = mat.apply(col_x[c], ry);
+                        let b = mat.apply(col_x[c + 1], ry);
+                        segs.push(([a.0, a.1], [b.0, b.1]));
+                    }
+                }
             }
-            for &cx in col_x.iter().take(n_cols).skip(1) {
-                let a = mat.apply(cx, y0);
-                let b = mat.apply(cx, y1);
-                segs.push(([a.0, a.1], [b.0, b.1]));
+            for c in 1..n_cols {
+                let cx = col_x[c];
+                for r in 0..n_rows {
+                    let suppressed = merge_owner
+                        .get(&(r, c - 1))
+                        .zip(merge_owner.get(&(r, c)))
+                        .is_some_and(|(a, b)| a == b);
+                    if !suppressed {
+                        let ry0 = y1 - ((r + 1) as f64) * row_h;
+                        let ry1 = y1 - (r as f64) * row_h;
+                        let a = mat.apply(cx, ry0);
+                        let b = mat.apply(cx, ry1);
+                        segs.push(([a.0, a.1], [b.0, b.1]));
+                    }
+                }
             }
             if !segs.is_empty() {
                 self.primitives.push(RichPrimitive::StrokeSegments {
@@ -960,23 +1120,38 @@ impl<'a> RichBuildCtx<'a> {
             }
         }
 
-        // 2. Cell texts (centered inside each cell, auto-fit to both row height & column width)
-        let mat_scale = mat.scale_est();
+        // 2b. Cell texts (centered inside single or merged cell span)
         for (r, row) in grid.iter().enumerate() {
-            let cy = y1 - ((r as f64) + 0.5) * row_h;
             for (c, cell) in row.iter().enumerate() {
                 let txt = cell.split_whitespace().collect::<Vec<_>>().join(" ");
                 if txt.is_empty() {
                     continue;
                 }
-                let cell_w = (col_x[c + 1] - col_x[c]).max(1e-6);
-                let cx = 0.5 * (col_x[c] + col_x[c + 1]);
+                let (r0, c0, r1, c1) = match merge_owner.get(&(r, c)) {
+                    Some(&[mr0, mc0, mr1, mc1]) => {
+                        if r != mr0 || c != mc0 {
+                            continue;
+                        }
+                        (
+                            mr0,
+                            mc0,
+                            mr1.min(n_rows.saturating_sub(1)),
+                            mc1.min(n_cols.saturating_sub(1)),
+                        )
+                    }
+                    None => (r, c, r, c),
+                };
+                let span_rows = (r1 - r0 + 1) as f64;
+                let cell_w = (col_x[c1 + 1] - col_x[c0]).max(1e-6);
+                let cell_h = row_h * span_rows;
+                let cx = 0.5 * (col_x[c0] + col_x[c1 + 1]);
+                let cy = y1 - (r0 as f64 + 0.5 * span_rows) * row_h;
                 let vis_units: f64 = txt
                     .chars()
                     .map(|ch| if ch.is_ascii() { 0.58 } else { 1.00 })
                     .sum::<f64>()
                     .max(0.8);
-                let h_by_row = row_h * 0.56;
+                let h_by_row = cell_h.min(row_h * 1.8) * 0.56;
                 let h_by_col = (cell_w * 0.88) / (vis_units * 0.78);
                 let eff_h = h_by_row.min(h_by_col).max(row_h * 0.22);
                 let (wx, wy) = mat.apply(cx, cy);
@@ -1253,7 +1428,13 @@ impl<'a> RichBuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if depth >= crate::MAX_BLOCK_DEPTH || bname.is_empty() || stack.iter().any(|s| s == bname) {
+        if depth >= crate::MAX_BLOCK_DEPTH || bname.is_empty() {
+            if depth >= crate::MAX_BLOCK_DEPTH {
+                self.depth_truncated_count += 1;
+            }
+            return;
+        }
+        if stack.iter().any(|s| s == bname) {
             return;
         }
         let br_opt = self.doc.block_records.get(bname);
@@ -1395,6 +1576,7 @@ impl<'a> RichBuildCtx<'a> {
         stack: &mut Vec<String>,
     ) {
         if depth > crate::MAX_BLOCK_DEPTH {
+            self.depth_truncated_count += 1;
             return;
         }
         let c = e.common();
@@ -3329,6 +3511,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
+        depth_truncated_count: 0,
     };
 
     let mut stack = Vec::with_capacity(16);
@@ -3503,6 +3686,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
+        depth_truncated_count: ctx.depth_truncated_count,
     }
 }
 

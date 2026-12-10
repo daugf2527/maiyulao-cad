@@ -374,7 +374,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     fn estimate_line_width_pt(s: &str, font_pt: f32) -> f32 {
         let mut w = 0.0_f32;
         for ch in s.chars() {
-            if ch.is_ascii() {
+            if ch == ' ' {
+                w += font_pt * 0.56;
+            } else if ch.is_ascii() {
                 w += font_pt * 0.56;
             } else {
                 w += font_pt * 1.02;
@@ -453,14 +455,53 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         };
         let lw_est = Self::estimate_line_width_pt(cleaned, font_pt);
         let lx = x - lw_est * h_align;
-        self.surface.draw_text(
-            Point::from_xy(lx, ly),
-            font.clone(),
-            font_pt,
-            cleaned,
-            false,
-            TextDirection::Auto,
-        );
+        // Preserve multi-space SHX column padding in TTF PDFs by advancing across runs of >=2 spaces
+        if cleaned.contains("  ") {
+            let mut cur_x = lx;
+            let space_adv = font_pt * 0.56;
+            let mut idx = 0usize;
+            let bytes = cleaned.as_bytes();
+            while idx < bytes.len() {
+                let mut sp = 0usize;
+                while idx + sp < bytes.len() && bytes[idx + sp] == b' ' {
+                    sp += 1;
+                }
+                if sp >= 2 {
+                    cur_x += (sp as f32) * space_adv;
+                    idx += sp;
+                    continue;
+                }
+                let seg_start = idx;
+                while idx < bytes.len() {
+                    if bytes[idx] == b' ' && idx + 1 < bytes.len() && bytes[idx + 1] == b' ' {
+                        break;
+                    }
+                    let clen = cleaned[idx..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                    idx += clen;
+                }
+                let seg = &cleaned[seg_start..idx];
+                if !seg.is_empty() {
+                    self.surface.draw_text(
+                        Point::from_xy(cur_x, ly),
+                        font.clone(),
+                        font_pt,
+                        seg,
+                        false,
+                        TextDirection::Auto,
+                    );
+                    cur_x += Self::estimate_line_width_pt(seg, font_pt);
+                }
+            }
+        } else {
+            self.surface.draw_text(
+                Point::from_xy(lx, ly),
+                font.clone(),
+                font_pt,
+                cleaned,
+                false,
+                TextDirection::Auto,
+            );
+        }
         if underlined && lw_est > 1.0 {
             let uy = ly + (font_pt * 0.14).max(0.8);
             let mut upb = PathBuilder::new();
@@ -1034,7 +1075,12 @@ fn render_prepared_into_pdf_doc<'a>(
         label: label.to_string(),
         width_pt: vp.width_pt,
         height_pt: vp.height_pt,
-        bbox: [target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3],
+        bbox: crate::round_bbox4_like_inspect([
+            target_bbox.0,
+            target_bbox.1,
+            target_bbox.2,
+            target_bbox.3,
+        ]),
         visible_entities: prepared.visible_entities,
         drawn_primitives: drawn,
         text_drawn,

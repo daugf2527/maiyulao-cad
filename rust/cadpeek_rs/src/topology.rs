@@ -14,14 +14,11 @@ use crate::{
     strip_mtext_formatting,
 };
 use acadrust::{CadDocument, EntityType};
-use i_overlay::core::fill_rule::FillRule;
-use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::overlay::FloatOverlay;
 use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -56,72 +53,6 @@ pub struct FramesOutcome {
     pub total_frames_detected: usize,
 }
 
-fn box_iou(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> f64 {
-    let ix0 = a.0.max(b.0);
-    let iy0 = a.1.max(b.1);
-    let ix1 = a.2.min(b.2);
-    let iy1 = a.3.min(b.3);
-    if ix1 <= ix0 || iy1 <= iy0 {
-        return 0.0;
-    }
-    let inter = (ix1 - ix0) * (iy1 - iy0);
-    let area_a = (a.2 - a.0).max(0.0) * (a.3 - a.1).max(0.0);
-    let area_b = (b.2 - b.0).max(0.0) * (b.3 - b.1).max(0.0);
-    let uni = area_a + area_b - inter;
-    if uni <= 1e-9 {
-        0.0
-    } else {
-        inter / uni
-    }
-}
-
-fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
-    if pts.len() < 4 || pts.len() > 6 {
-        return None;
-    }
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for &(x, y) in pts {
-        xmin = xmin.min(x);
-        ymin = ymin.min(y);
-        xmax = xmax.max(x);
-        ymax = ymax.max(y);
-    }
-    let w = xmax - xmin;
-    let h = ymax - ymin;
-    if w < 1e-3 || h < 1e-3 {
-        return None;
-    }
-    let tol = (w.max(h)) * 0.015;
-    // Check that every vertex lies near one of the 4 corners
-    let mut corner_hits = [false; 4];
-    for &(x, y) in pts {
-        let on_l = (x - xmin).abs() <= tol;
-        let on_r = (x - xmax).abs() <= tol;
-        let on_b = (y - ymin).abs() <= tol;
-        let on_t = (y - ymax).abs() <= tol;
-        if !(on_l || on_r) || !(on_b || on_t) {
-            return None;
-        }
-        if on_l && on_b {
-            corner_hits[0] = true;
-        } else if on_r && on_b {
-            corner_hits[1] = true;
-        } else if on_r && on_t {
-            corner_hits[2] = true;
-        } else if on_l && on_t {
-            corner_hits[3] = true;
-        }
-    }
-    if corner_hits.iter().all(|&b| b) {
-        Some((xmin, ymin, xmax, ymax))
-    } else {
-        None
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn frames_impl(
     path_str: &str,
@@ -133,326 +64,21 @@ pub fn frames_impl(
     max_px: u32,
     max_kb: usize,
 ) -> Result<FramesOutcome, String> {
-    let (doc, _probe, _) = load_cached_doc(Path::new(path_str))?;
-    let layer_states = build_layer_states(&doc);
-    let (raw_layout, _br_h, ents, _) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
-    let ucs_deg = if auto_rotate {
-        detect_ucs_deg(&doc, &raw_layout, &ents, &layer_states)
-    } else {
-        0.0
-    };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let apply_r = |x: f64, y: f64| -> (f64, f64) {
-        if do_rot {
-            rot_xy(x, y, cos_a, sin_a)
-        } else {
-            (x, y)
-        }
-    };
-
-    let blk_bboxes = compute_block_bboxes(&doc, &layer_states);
-
-    let mut raw_cands: Vec<((f64, f64, f64, f64), String, String)> = Vec::new();
-    let mut raw_h_lines: Vec<(f64, f64, f64, f64, String)> = Vec::new(); // (len, y, x0, x1, layer)
-    let mut raw_v_lines: Vec<(f64, f64, f64, f64, String)> = Vec::new(); // (len, x, y0, y1, layer)
-    let mut texts: Vec<(f64, f64, f64, String)> = Vec::new(); // (x, y, h, text)
-    let mut overall = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-
-    for &e in &ents {
-        if !entity_is_visible(e, &layer_states) {
-            continue;
-        }
-        let ly = e.common().layer.clone();
-        match e {
-            EntityType::LwPolyline(lp) => {
-                let pts: Vec<(f64, f64)> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
-                        apply_r(ox, oy)
-                    })
-                    .collect();
-                for &(x, y) in &pts {
-                    overall.0 = overall.0.min(x);
-                    overall.1 = overall.1.min(y);
-                    overall.2 = overall.2.max(x);
-                    overall.3 = overall.3.max(y);
-                }
-                if lp.is_closed || pts.len() >= 4 {
-                    if let Some(bb) = is_rect_vertices(&pts) {
-                        raw_cands.push((bb, "lwpolyline".to_string(), ly));
-                    }
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                let pts: Vec<(f64, f64)> = p2
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
-                        apply_r(ox, oy)
-                    })
-                    .collect();
-                for &(x, y) in &pts {
-                    overall.0 = overall.0.min(x);
-                    overall.1 = overall.1.min(y);
-                    overall.2 = overall.2.max(x);
-                    overall.3 = overall.3.max(y);
-                }
-                if p2.flags.is_closed() || pts.len() >= 4 {
-                    if let Some(bb) = is_rect_vertices(&pts) {
-                        raw_cands.push((bb, "polyline2d".to_string(), ly));
-                    }
-                }
-            }
-            EntityType::Line(ln) => {
-                let p0 = apply_r(ln.start.x, ln.start.y);
-                let p1 = apply_r(ln.end.x, ln.end.y);
-                overall.0 = overall.0.min(p0.0).min(p1.0);
-                overall.1 = overall.1.min(p0.1).min(p1.1);
-                overall.2 = overall.2.max(p0.0).max(p1.0);
-                overall.3 = overall.3.max(p0.1).max(p1.1);
-                let dx = (p1.0 - p0.0).abs();
-                let dy = (p1.1 - p0.1).abs();
-                if dx > 1e-6 && dy < dx * 0.005 {
-                    raw_h_lines.push((dx, 0.5 * (p0.1 + p1.1), p0.0.min(p1.0), p0.0.max(p1.0), ly));
-                } else if dy > 1e-6 && dx < dy * 0.005 {
-                    raw_v_lines.push((dy, 0.5 * (p0.0 + p1.0), p0.1.min(p1.1), p0.1.max(p1.1), ly));
-                }
-            }
-            EntityType::Text(t) => {
-                let s = decode_cad_text_rs(&t.value).trim().to_string();
-                if !s.is_empty() {
-                    let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
-                    let (rx, ry) = apply_r(ox, oy);
-                    texts.push((rx, ry, t.height.abs(), s));
-                }
-            }
-            EntityType::MText(m) => {
-                let s = strip_mtext_formatting(&m.value);
-                if !s.is_empty() {
-                    let (rx, ry) = apply_r(m.insertion_point.x, m.insertion_point.y);
-                    texts.push((rx, ry, m.height.abs(), s));
-                }
-            }
-            EntityType::Insert(ins) => {
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
-                    // Check if block itself is a rectangular titleblock frame
-                    if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
-                        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                        let sx = mir * ins.x_scale();
-                        let sy = ins.y_scale();
-                        let eff_rot = mir * ins.rotation;
-                        let cr = eff_rot.cos();
-                        let sr = eff_rot.sin();
-                        let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-                        let bp = br.base_point;
-                        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                        let mut cmin = (f64::INFINITY, f64::INFINITY);
-                        let mut cmax = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-                        for (cx, cy) in corners {
-                            let lx = (cx - bp.x) * sx;
-                            let ly_p = (cy - bp.y) * sy;
-                            let wx = ix + lx * cr - ly_p * sr;
-                            let wy = iy + lx * sr + ly_p * cr;
-                            let (rx, ry) = apply_r(wx, wy);
-                            cmin.0 = cmin.0.min(rx);
-                            cmin.1 = cmin.1.min(ry);
-                            cmax.0 = cmax.0.max(rx);
-                            cmax.1 = cmax.1.max(ry);
-                        }
-                        if cmax.0 > cmin.0 && cmax.1 > cmin.1 {
-                            overall.0 = overall.0.min(cmin.0);
-                            overall.1 = overall.1.min(cmin.1);
-                            overall.2 = overall.2.max(cmax.0);
-                            overall.3 = overall.3.max(cmax.1);
-                            let bname_l = ins.block_name.to_ascii_lowercase();
-                            if bname_l.contains("tk")
-                                || bname_l.contains("frame")
-                                || bname_l.contains("title")
-                                || bname_l.contains("a0")
-                                || bname_l.contains("a1")
-                                || bname_l.contains("a2")
-                                || bname_l.contains("a3")
-                                || bname_l.contains("图框")
-                            {
-                                raw_cands.push((
-                                    (cmin.0, cmin.1, cmax.0, cmax.1),
-                                    format!("insert:{}", decode_cad_text_rs(&ins.block_name)),
-                                    ly,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let doc_span = if overall.0.is_finite()
-        && overall.1.is_finite()
-        && overall.2.is_finite()
-        && overall.3.is_finite()
-    {
-        (overall.2 - overall.0).max(overall.3 - overall.1)
-    } else {
-        0.0
-    };
-    let line_min_len = (doc_span * 0.02).max(1e-4);
-
-    let mut h_lines: Vec<(f64, f64, f64, String)> = raw_h_lines
-        .into_iter()
-        .filter(|(len, _, _, _, _)| *len >= line_min_len)
-        .map(|(_, y, x0, x1, ly)| (y, x0, x1, ly))
-        .collect();
-    let mut v_lines: Vec<(f64, f64, f64, String)> = raw_v_lines
-        .into_iter()
-        .filter(|(len, _, _, _, _)| *len >= line_min_len)
-        .map(|(_, x, y0, y1, ly)| (x, y0, y1, ly))
-        .collect();
-
-    // Stitch rectangles from horizontal/vertical lines >= line_min_len (no arbitrary top-N truncation)
-    if h_lines.len() >= 2 && v_lines.len() >= 2 {
-        h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        v_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        for i in 0..h_lines.len() {
-            for j in (i + 1)..h_lines.len() {
-                let (y1, x1a, x1b, ref ly1) = h_lines[i];
-                let (y2, x2a, x2b, _) = h_lines[j];
-                let w1 = x1b - x1a;
-                let w2 = x2b - x2a;
-                let tol = w1.max(w2) * 0.025;
-                if (x1a - x2a).abs() <= tol && (x1b - x2b).abs() <= tol {
-                    let ymin = y1.min(y2);
-                    let ymax = y1.max(y2);
-                    let h = ymax - ymin;
-                    let w = 0.5 * (w1 + w2);
-                    if h >= line_min_len && w / h >= 0.4 && w / h <= 3.5 {
-                        let xmin = 0.5 * (x1a + x2a);
-                        let xmax = 0.5 * (x1b + x2b);
-                        let has_l = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
-                            (vx - xmin).abs() <= tol
-                                && (vy0 - ymin).abs() <= tol
-                                && (vy1 - ymax).abs() <= tol
-                        });
-                        let has_r = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
-                            (vx - xmax).abs() <= tol
-                                && (vy0 - ymin).abs() <= tol
-                                && (vy1 - ymax).abs() <= tol
-                        });
-                        if has_l && has_r {
-                            raw_cands.push(((xmin, ymin, xmax, ymax), "line_rect".to_string(), ly1.clone()));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Filter plausible drawing frames & deduplicate nested double-border frames.
-    // Proportional to drawing span (unit-agnostic: works for mm, cm, m, in, ft) while guarding
-    // against distant spatial outliers inflating doc_span.
-    let max_cand_side = raw_cands
-        .iter()
-        .map(|(bb, _, _)| (bb.2 - bb.0).max(bb.3 - bb.1))
-        .fold(0.0_f64, f64::max);
-    let eff_span = if doc_span > 0.0 { doc_span } else { max_cand_side };
-    let span_floor = (eff_span * 0.02).max(1e-4);
-    let min_side = if max_cand_side > 1e-4 {
-        if eff_span > max_cand_side * 50.0 {
-            (max_cand_side * 0.25).max(1e-4)
-        } else {
-            (max_cand_side * 0.25).max(span_floor)
-        }
-    } else {
-        span_floor
-    };
-    let mut filtered: Vec<((f64, f64, f64, f64), String, String, f64)> = raw_cands
-        .into_iter()
-        .filter_map(|(bb, src, ly)| {
-            let w = bb.2 - bb.0;
-            let h = bb.3 - bb.1;
-            let asp = w / h.max(1e-6);
-            if w >= min_side && h >= min_side && (0.35..=3.6).contains(&asp) {
-                Some((bb, src, ly, w * h))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // Sort largest area first so outer border wins over inner border
-    filtered.sort_by(|a, b| b.3.total_cmp(&a.3));
-    let mut kept: Vec<((f64, f64, f64, f64), String, String)> = Vec::new();
-    let nest_tol = (min_side * 0.005).max(1e-4);
-    for (bb, src, ly, _area) in filtered {
-        if kept.iter().any(|(kb, _, _)| box_iou(*kb, bb) > 0.72) {
-            continue;
-        }
-        // Skip small inner titleblock rectangles nested completely inside a much larger frame
-        if kept.iter().any(|(kb, _, _)| {
-            bb.0 >= kb.0 - nest_tol
-                && bb.1 >= kb.1 - nest_tol
-                && bb.2 <= kb.2 + nest_tol
-                && bb.3 <= kb.3 + nest_tol
-                && (bb.2 - bb.0) * (bb.3 - bb.1) < (kb.2 - kb.0) * (kb.3 - kb.1) * 0.55
-        }) {
-            continue;
-        }
-        kept.push((bb, src, ly));
-    }
-
-    const MAX_FRAMES: usize = 256;
-    let total_frames_detected = kept.len();
-    let frames_truncated = total_frames_detected > MAX_FRAMES;
-    kept.truncate(MAX_FRAMES);
-
-    // Reading order: top-to-bottom rows, then left-to-right
-    kept.sort_by(|a, b| {
-        let row_tol = ((a.0 .3 - a.0 .1).max(b.0 .3 - b.0 .1)) * 0.45;
-        if (a.0 .3 - b.0 .3).abs() > row_tol {
-            b.0 .3.total_cmp(&a.0 .3)
-        } else {
-            a.0 .0.total_cmp(&b.0 .0)
-        }
-    });
-
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    let mut frames_out = Vec::with_capacity(kept.len());
+    let detected = crate::batch_frames::detect_frames_rs(path_str, layout_arg, auto_rotate)?;
+    let mut frames_out = Vec::with_capacity(detected.frames.len());
     let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
 
-    for (idx, (bb, src, ly)) in kept.into_iter().enumerate() {
-        let w = bb.2 - bb.0;
-        let h = bb.3 - bb.1;
-        // Pick title text inside frame (preferring bottom-right titleblock, script-neutral)
-        let mut best_title = String::new();
-        let mut best_score = -1.0_f64;
-        for (tx, ty, th, txt) in &texts {
-            if *tx >= bb.0 && *tx <= bb.2 && *ty >= bb.1 && *ty <= bb.3 {
-                if txt.len() < 2 || txt.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {
-                    continue;
-                }
-                let in_br = *tx >= bb.0 + w * 0.55 && *ty <= bb.1 + h * 0.30;
-                let score = *th
-                    + if in_br { 50.0 } else { 0.0 }
-                    + (txt.chars().count().min(20) as f64);
-                if score > best_score {
-                    best_score = score;
-                    best_title = txt.clone();
-                }
-            }
-        }
-        if best_title.is_empty() {
-            best_title = format!("Frame_{}", idx + 1);
-        }
-
+    for f in &detected.frames {
+        let bb = (f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3]);
+        let title = f
+            .drawing_title
+            .clone()
+            .or_else(|| f.drawing_no.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Frame_{}", f.index));
         let mut jpg_path = None;
         if let Some(dir) = export_dir {
-            let p = Path::new(dir).join(format!("frame_{:02}.jpg", idx + 1));
+            let p = Path::new(dir).join(format!("frame_{:02}.jpg", f.index));
             let p_str = p.to_string_lossy().into_owned();
             if render_file_ex(
                 path_str,
@@ -472,16 +98,16 @@ pub fn frames_impl(
                 jpg_path = Some(p_str);
             }
         }
-        pdf_frame_args.push((best_title.clone(), bb));
+        pdf_frame_args.push((title.clone(), bb));
         frames_out.push(DetectedFrame {
-            index: idx + 1,
-            bbox: [r2(bb.0), r2(bb.1), r2(bb.2), r2(bb.3)],
-            width: r2(w),
-            height: r2(h),
-            aspect: r2(w / h.max(1e-6)),
-            source: src,
-            layer: ly,
-            title: best_title,
+            index: f.index,
+            bbox: f.bbox,
+            width: f.width,
+            height: f.height,
+            aspect: f.aspect_ratio,
+            source: f.source.clone(),
+            layer: f.layer.clone(),
+            title,
             jpg_path,
         });
     }
@@ -505,13 +131,13 @@ pub fn frames_impl(
 
     Ok(FramesOutcome {
         ok: true,
-        active_layout: decode_cad_text_rs(&raw_layout),
-        ucs_deg,
+        active_layout: detected.active_layout,
+        ucs_deg: detected.ucs_deg,
         frame_count: frames_out.len(),
         frames: frames_out,
         pdf_path: pdf_out,
-        frames_truncated,
-        total_frames_detected,
+        frames_truncated: detected.frames_truncated,
+        total_frames_detected: detected.total_frames_detected,
     })
 }
 
@@ -610,463 +236,6 @@ pub struct AuditOutcome {
     pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
 }
 
-pub(crate) fn contour_signed_area(pts: &[[f64; 2]]) -> f64 {
-    if pts.len() < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for i in 0..pts.len() {
-        let a = pts[i];
-        let b = pts[(i + 1) % pts.len()];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    0.5 * sum
-}
-
-/// Split crossing & T-junction segments using an `rstar` R*-tree so planar face tracing
-/// finds EVERY bounded polygon formed by intersecting CAD lines (matching Shapely `unary_union`
-/// without any 8,000-segment truncation).
-fn node_open_segments_ex(
-    segments: &[((f64, f64), (f64, f64))],
-    snap_tol: f64,
-) -> (Vec<((f64, f64), (f64, f64))>, bool) {
-    let n = segments.len();
-    if n < 2 {
-        return (segments.to_vec(), false);
-    }
-    if n > 30_000 {
-        return (segments.to_vec(), true);
-    }
-    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
-        .iter()
-        .enumerate()
-        .map(|(i, &(a, b))| {
-            GeomWithData::new(
-                Rectangle::from_corners([a.0.min(b.0), a.1.min(b.1)], [a.0.max(b.0), a.1.max(b.1)]),
-                i,
-            )
-        })
-        .collect();
-    let tree = RTree::bulk_load(items);
-    let mut splits: Vec<Vec<f64>> = vec![Vec::new(); n];
-    let t_eps = 1e-4;
-    let margin = snap_tol.max(1e-3);
-
-    let proj_t = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| -> Option<f64> {
-        let dx = b.0 - a.0;
-        let dy = b.1 - a.1;
-        let len2 = dx * dx + dy * dy;
-        if len2 < 1e-10 {
-            return None;
-        }
-        let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
-        if t <= t_eps || t >= 1.0 - t_eps {
-            return None;
-        }
-        let px = a.0 + t * dx;
-        let py = a.1 + t * dy;
-        if (p.0 - px).hypot(p.1 - py) <= margin {
-            Some(t)
-        } else {
-            None
-        }
-    };
-
-    for i in 0..n {
-        let (a, b) = segments[i];
-        let env = AABB::from_corners(
-            [a.0.min(b.0) - margin, a.1.min(b.1) - margin],
-            [a.0.max(b.0) + margin, a.1.max(b.1) + margin],
-        );
-        let d1x = b.0 - a.0;
-        let d1y = b.1 - a.1;
-        for cand in tree.locate_in_envelope_intersecting(env) {
-            let j = cand.data;
-            if j <= i {
-                continue;
-            }
-            let (c, d) = segments[j];
-            let d2x = d.0 - c.0;
-            let d2y = d.1 - c.1;
-            let denom = d1x * d2y - d1y * d2x;
-            if denom.abs() > 1e-9 {
-                let acx = c.0 - a.0;
-                let acy = c.1 - a.1;
-                let t = (acx * d2y - acy * d2x) / denom;
-                let u = (acx * d1y - acy * d1x) / denom;
-                let tol_t = margin / d1x.hypot(d1y).max(1e-6);
-                let tol_u = margin / d2x.hypot(d2y).max(1e-6);
-                if t >= -tol_t && t <= 1.0 + tol_t && u >= -tol_u && u <= 1.0 + tol_u {
-                    if t > t_eps && t < 1.0 - t_eps {
-                        splits[i].push(t);
-                    }
-                    if u > t_eps && u < 1.0 - t_eps {
-                        splits[j].push(u);
-                    }
-                }
-            } else {
-                // Collinear / overlapping T-junction endpoints
-                if let Some(t) = proj_t(c, a, b) {
-                    splits[i].push(t);
-                }
-                if let Some(t) = proj_t(d, a, b) {
-                    splits[i].push(t);
-                }
-                if let Some(u) = proj_t(a, c, d) {
-                    splits[j].push(u);
-                }
-                if let Some(u) = proj_t(b, c, d) {
-                    splits[j].push(u);
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(n * 2);
-    for (i, &(a, b)) in segments.iter().enumerate() {
-        let sp = &mut splits[i];
-        if sp.is_empty() {
-            out.push((a, b));
-            continue;
-        }
-        sp.sort_by(|x, y| x.total_cmp(y));
-        let mut pts = Vec::with_capacity(sp.len() + 2);
-        pts.push(a);
-        let mut prev_t = 0.0;
-        for &t in sp.iter() {
-            if t - prev_t > t_eps && 1.0 - t > t_eps {
-                pts.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
-                prev_t = t;
-            }
-        }
-        pts.push(b);
-        for w in pts.windows(2) {
-            if (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) > 1e-4 {
-                out.push((w[0], w[1]));
-            }
-        }
-    }
-    (out, false)
-}
-
-fn closest_point_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-    let dx = b.0 - a.0;
-    let dy = b.1 - a.1;
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-12 {
-        return a;
-    }
-    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
-    (a.0 + t * dx, a.1 + t * dy)
-}
-
-/// Snap open/dangling segment endpoints within `gap_tol` without distorting already-closed
-/// junctions or short double-line wall spacings.
-pub(crate) fn snap_open_segment_endpoints(
-    segments: &[((f64, f64), (f64, f64))],
-    gap_tol: f64,
-) -> Vec<((f64, f64), (f64, f64))> {
-    if !gap_tol.is_finite() || gap_tol <= 1e-3 || segments.len() < 2 || segments.len() > 30_000 {
-        return segments.to_vec();
-    }
-    let n = segments.len();
-    let mut eps: Vec<(f64, f64)> = Vec::with_capacity(n * 2);
-    for &(a, b) in segments {
-        eps.push(a);
-        eps.push(b);
-    }
-
-    let ep_items: Vec<GeomWithData<[f64; 2], usize>> = eps
-        .iter()
-        .enumerate()
-        .map(|(idx, &p)| GeomWithData::new([p.0, p.1], idx))
-        .collect();
-    let ep_tree = RTree::bulk_load(ep_items);
-
-    let seg_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
-        .iter()
-        .enumerate()
-        .map(|(i, &(a, b))| {
-            GeomWithData::new(
-                Rectangle::from_corners([a.0.min(b.0), a.1.min(b.1)], [a.0.max(b.0), a.1.max(b.1)]),
-                i,
-            )
-        })
-        .collect();
-    let seg_tree = RTree::bulk_load(seg_items);
-
-    let conn_tol = (gap_tol * 0.1).min(1e-3).max(1e-6);
-    let mut connected = vec![false; n * 2];
-    for (ei, &p) in eps.iter().enumerate() {
-        let si = ei / 2;
-        let env = AABB::from_corners([p.0 - conn_tol, p.1 - conn_tol], [p.0 + conn_tol, p.1 + conn_tol]);
-        let mut is_conn = false;
-        for cand in ep_tree.locate_in_envelope_intersecting(env) {
-            let oj = cand.data;
-            if oj / 2 == si {
-                continue;
-            }
-            let q = eps[oj];
-            if (p.0 - q.0).hypot(p.1 - q.1) <= conn_tol {
-                is_conn = true;
-                break;
-            }
-        }
-        if !is_conn {
-            for cand in seg_tree.locate_in_envelope_intersecting(env) {
-                let sj = cand.data;
-                if sj == si {
-                    continue;
-                }
-                let proj = closest_point_on_segment(p, segments[sj].0, segments[sj].1);
-                if (p.0 - proj.0).hypot(p.1 - proj.1) <= conn_tol {
-                    is_conn = true;
-                    break;
-                }
-            }
-        }
-        connected[ei] = is_conn;
-    }
-
-    let mut new_eps = eps.clone();
-    let mut snapped_to_conn = vec![false; n * 2];
-    for (ei, &p) in eps.iter().enumerate() {
-        if connected[ei] {
-            continue;
-        }
-        let si = ei / 2;
-        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
-        let mut best_d = gap_tol;
-        let mut best_pt: Option<(f64, f64)> = None;
-        for cand in ep_tree.locate_in_envelope_intersecting(env) {
-            let oj = cand.data;
-            if oj / 2 == si || !connected[oj] {
-                continue;
-            }
-            let q = eps[oj];
-            let d = (p.0 - q.0).hypot(p.1 - q.1);
-            if d <= best_d {
-                best_d = d;
-                best_pt = Some(q);
-            }
-        }
-        if let Some(q) = best_pt {
-            new_eps[ei] = q;
-            snapped_to_conn[ei] = true;
-        }
-    }
-
-    // Cluster remaining open endpoints mutually within `gap_tol`
-    let mut uf: Vec<usize> = (0..(n * 2)).collect();
-    fn uf_find(uf: &mut [usize], mut x: usize) -> usize {
-        while uf[x] != x {
-            uf[x] = uf[uf[x]];
-            x = uf[x];
-        }
-        x
-    }
-    for (ei, &p) in eps.iter().enumerate() {
-        if connected[ei] || snapped_to_conn[ei] {
-            continue;
-        }
-        let si = ei / 2;
-        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
-        for cand in ep_tree.locate_in_envelope_intersecting(env) {
-            let oj = cand.data;
-            if oj <= ei || oj / 2 == si || connected[oj] || snapped_to_conn[oj] {
-                continue;
-            }
-            let q = eps[oj];
-            if (p.0 - q.0).hypot(p.1 - q.1) <= gap_tol {
-                let ri = uf_find(&mut uf, ei);
-                let rj = uf_find(&mut uf, oj);
-                if ri != rj {
-                    uf[ri] = rj;
-                }
-            }
-        }
-    }
-    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
-    for ei in 0..(n * 2) {
-        if connected[ei] || snapped_to_conn[ei] {
-            continue;
-        }
-        let r = uf_find(&mut uf, ei);
-        clusters.entry(r).or_default().push(ei);
-    }
-    let mut matched_open = vec![false; n * 2];
-    for (_root, members) in clusters {
-        if members.len() < 2 {
-            continue;
-        }
-        let (mut sx, mut sy) = (0.0, 0.0);
-        for &ei in &members {
-            sx += eps[ei].0;
-            sy += eps[ei].1;
-        }
-        let cnt = members.len() as f64;
-        let centroid = (sx / cnt, sy / cnt);
-        for &ei in &members {
-            new_eps[ei] = centroid;
-            matched_open[ei] = true;
-        }
-    }
-
-    // Finally, snap any still-dangling open endpoint to the nearest segment T-junction within `gap_tol`
-    for (ei, &p) in eps.iter().enumerate() {
-        if connected[ei] || snapped_to_conn[ei] || matched_open[ei] {
-            continue;
-        }
-        let si = ei / 2;
-        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
-        let mut best_d = gap_tol;
-        let mut best_pt: Option<(f64, f64)> = None;
-        for cand in seg_tree.locate_in_envelope_intersecting(env) {
-            let sj = cand.data;
-            if sj == si {
-                continue;
-            }
-            let proj = closest_point_on_segment(p, new_eps[2 * sj], new_eps[2 * sj + 1]);
-            let d = (p.0 - proj.0).hypot(p.1 - proj.1);
-            if d <= best_d {
-                best_d = d;
-                best_pt = Some(proj);
-            }
-        }
-        if let Some(proj) = best_pt {
-            new_eps[ei] = proj;
-        }
-    }
-
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = new_eps[2 * i];
-        let b = new_eps[2 * i + 1];
-        if (b.0 - a.0).hypot(b.1 - a.1) > 1e-6 {
-            out.push((a, b));
-        }
-    }
-    out
-}
-
-/// Fast pure-Rust planar minimal-cycle face extractor for open CAD line segments.
-/// Handles 100,000+ segments in milliseconds with NO 8,000-segment truncation!
-pub(crate) fn extract_cycles_from_open_segments(
-    segments: &[((f64, f64), (f64, f64))],
-    snap_tol: f64,
-) -> Vec<Vec<[f64; 2]>> {
-    extract_cycles_from_open_segments_ex(segments, snap_tol).0
-}
-
-fn extract_cycles_from_open_segments_ex(
-    segments: &[((f64, f64), (f64, f64))],
-    snap_tol: f64,
-) -> (Vec<Vec<[f64; 2]>>, bool) {
-    if segments.len() < 3 {
-        return (Vec::new(), false);
-    }
-    let (noded, noding_skipped) = node_open_segments_ex(segments, snap_tol);
-    let segments = &noded;
-    let inv_tol = 1.0 / snap_tol.max(1e-6);
-    let mut node_map: HashMap<(i64, i64), usize> = HashMap::with_capacity(segments.len());
-    let mut nodes: Vec<[f64; 2]> = Vec::with_capacity(segments.len());
-    let mut adj: Vec<Vec<(usize, f64)>> = Vec::new();
-
-    let mut edge_pairs: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
-    let mut unique_edges: HashSet<(usize, usize)> = HashSet::with_capacity(segments.len());
-    for &(a, b) in segments {
-        let ka = ((a.0 * inv_tol).round() as i64, (a.1 * inv_tol).round() as i64);
-        let u = match node_map.get(&ka) {
-            Some(&id) => id,
-            None => {
-                let id = nodes.len();
-                nodes.push([a.0, a.1]);
-                adj.push(Vec::new());
-                node_map.insert(ka, id);
-                id
-            }
-        };
-        let kb = ((b.0 * inv_tol).round() as i64, (b.1 * inv_tol).round() as i64);
-        let v = match node_map.get(&kb) {
-            Some(&id) => id,
-            None => {
-                let id = nodes.len();
-                nodes.push([b.0, b.1]);
-                adj.push(Vec::new());
-                node_map.insert(kb, id);
-                id
-            }
-        };
-        if u == v {
-            continue;
-        }
-        let key = if u < v { (u, v) } else { (v, u) };
-        if unique_edges.insert(key) {
-            edge_pairs.push((u, v));
-        }
-    }
-    for (u, v) in edge_pairs {
-        let ang_uv = (nodes[v][1] - nodes[u][1]).atan2(nodes[v][0] - nodes[u][0]);
-        let ang_vu = (nodes[u][1] - nodes[v][1]).atan2(nodes[u][0] - nodes[v][0]);
-        adj[u].push((v, ang_uv));
-        adj[v].push((u, ang_vu));
-    }
-
-    // Sort outgoing half-edges CCW by angle around each vertex
-    for nbrs in &mut adj {
-        nbrs.sort_by(|a, b| a.1.total_cmp(&b.1));
-    }
-
-    // Trace minimal planar faces by taking the next CW turn at every vertex
-    let mut visited_half: HashSet<(usize, usize)> = HashSet::with_capacity(unique_edges.len() * 2);
-    let mut cycles: Vec<Vec<[f64; 2]>> = Vec::new();
-
-    for u in 0..nodes.len() {
-        if adj[u].len() < 2 {
-            continue;
-        }
-        for &(v, _) in &adj[u] {
-            if visited_half.contains(&(u, v)) {
-                continue;
-            }
-            let mut cur_u = u;
-            let mut cur_v = v;
-            let mut poly: Vec<[f64; 2]> = Vec::new();
-            let mut closed = false;
-            for _step in 0..512 {
-                if !visited_half.insert((cur_u, cur_v)) {
-                    break;
-                }
-                poly.push(nodes[cur_u]);
-                let nbrs = &adj[cur_v];
-                if nbrs.len() < 2 {
-                    break;
-                }
-                // Find incoming edge (cur_v -> cur_u) in sorted CCW list, then pick previous (CW)
-                let Some(pos) = nbrs.iter().position(|&(w, _)| w == cur_u) else {
-                    break;
-                };
-                let next_pos = if pos == 0 { nbrs.len() - 1 } else { pos - 1 };
-                let next_w = nbrs[next_pos].0;
-                cur_u = cur_v;
-                cur_v = next_w;
-                if cur_u == u && cur_v == v {
-                    closed = true;
-                    break;
-                }
-            }
-            if closed && poly.len() >= 3 {
-                // Keep only positively-oriented (bounded interior) faces; negative = outer unbounded face
-                let area = contour_signed_area(&poly);
-                if area > 1e-3 {
-                    cycles.push(poly);
-                }
-            }
-        }
-    }
-    (cycles, noding_skipped)
-}
-
 fn parse_first_number(s: &str) -> Option<f64> {
     static NUM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let re = NUM_RE
@@ -1113,23 +282,6 @@ fn parse_claimed_area_m2(s: &str) -> Option<f64> {
         _ => raw.to_string(),
     };
     normalized.parse::<f64>().ok()
-}
-
-fn resolve_insunits_info(code: i16) -> (i16, String, Option<f64>) {
-    match code {
-        1 => (1, "inches".to_string(), Some(0.00064516)),
-        2 => (2, "feet".to_string(), Some(0.092903)),
-        3 => (3, "miles".to_string(), Some(1609.344 * 1609.344)),
-        4 => (4, "millimeters".to_string(), Some(1e-6)),
-        5 => (5, "centimeters".to_string(), Some(1e-4)),
-        6 => (6, "meters".to_string(), Some(1.0)),
-        7 => (7, "kilometers".to_string(), Some(1e6)),
-        8 => (8, "microinches".to_string(), Some(25.4e-6 * 25.4e-6)),
-        9 => (9, "mils".to_string(), Some(25.4e-3 * 25.4e-3)),
-        10 => (10, "yards".to_string(), Some(0.9144 * 0.9144)),
-        14 => (14, "decimeters".to_string(), Some(1e-2)),
-        _ => (code, "unitless".to_string(), None),
-    }
 }
 
 fn is_standard_dim_annotation(s: &str) -> bool {
@@ -1182,46 +334,6 @@ fn is_standard_dim_annotation(s: &str) -> bool {
                 | "待定"
         )
     })
-}
-
-fn tessellate_bulge_arc_ocs(
-    pts: &mut Vec<(f64, f64)>,
-    p0: (f64, f64),
-    p1: (f64, f64),
-    bulge: f64,
-) {
-    if bulge.abs() < 1e-6 {
-        pts.push(p1);
-        return;
-    }
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
-    let chord = dx.hypot(dy);
-    if chord < 1e-9 {
-        pts.push(p1);
-        return;
-    }
-    let theta = 4.0 * bulge.atan();
-    let half = 0.5 * theta;
-    let sin_h = half.sin();
-    if sin_h.abs() < 1e-9 {
-        pts.push(p1);
-        return;
-    }
-    let r = (chord / (2.0 * sin_h)).abs();
-    let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
-    let mx = 0.5 * (p0.0 + p1.0);
-    let my = 0.5 * (p0.1 + p1.1);
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let cx = mx + nx * d_perp;
-    let cy = my + ny * d_perp;
-    let a0 = (p0.1 - cy).atan2(p0.0 - cx);
-    let steps = ((theta.abs() * 8.0).ceil() as usize).clamp(4, 32);
-    for s in 1..=steps {
-        let a = a0 + theta * (s as f64) / (steps as f64);
-        pts.push((cx + r * a.cos(), cy + r * a.sin()));
-    }
 }
 
 fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
@@ -1278,8 +390,9 @@ pub fn audit_impl_opts(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
-    let (doc, _probe, _) = load_cached_doc(Path::new(path_str))?;
-    audit_doc_filtered(&doc, layout_arg, auto_rotate, None, bbox_filter, layers)
+    let p = Path::new(path_str);
+    let (doc, _probe, _) = load_cached_doc(p)?;
+    audit_doc_filtered_with_source(&doc, Some(p), layout_arg, auto_rotate, None, bbox_filter, layers)
 }
 
 pub fn audit_impl_ex(
@@ -1288,8 +401,9 @@ pub fn audit_impl_ex(
     auto_rotate: bool,
     gap_tol: f64,
 ) -> Result<AuditOutcome, String> {
-    let (doc, _probe, _) = load_cached_doc(Path::new(path_str))?;
-    audit_doc_ex(&doc, layout_arg, auto_rotate, gap_tol)
+    let p = Path::new(path_str);
+    let (doc, _probe, _) = load_cached_doc(p)?;
+    audit_doc_filtered_with_source(&doc, Some(p), layout_arg, auto_rotate, Some(gap_tol), None, &[])
 }
 
 pub(crate) fn audit_doc(
@@ -1300,6 +414,7 @@ pub(crate) fn audit_doc(
     audit_doc_filtered(doc, layout_arg, auto_rotate, None, None, &[])
 }
 
+#[allow(dead_code)]
 pub(crate) fn audit_doc_ex(
     doc: &CadDocument,
     layout_arg: &str,
@@ -1317,46 +432,116 @@ pub(crate) fn audit_doc_filtered(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    audit_doc_filtered_with_source(
+        doc,
+        None,
+        layout_arg,
+        auto_rotate,
+        gap_tol_opt,
+        bbox_filter,
+        layers,
+    )
+}
+
+pub(crate) fn audit_doc_filtered_with_source(
+    doc: &CadDocument,
+    source_path: Option<&Path>,
+    layout_arg: &str,
+    auto_rotate: bool,
+    gap_tol_opt: Option<f64>,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<AuditOutcome, String> {
+    let scene = if let Some(sp) = source_path.and_then(|p| p.to_str()) {
+        crate::scene_ir::load_or_build_scene_with_rotate(sp, layout_arg, auto_rotate)?
+    } else {
+        std::sync::Arc::new(crate::scene_ir::build_normalized_scene_with_opts(
+            doc,
+            None,
+            layout_arg,
+            auto_rotate,
+            &[],
+        )?)
+    };
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
-    let gap_tol = gap_tol_opt.unwrap_or_else(|| scale_ctx.default_gap_tol());
-    let area_eps = scale_ctx.min_area_eps();
-    let geom_snap_tol = scale_ctx.default_gap_tol().min(1e-2);
     let layer_set: std::collections::HashSet<String> = layers
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let ucs_deg = if auto_rotate {
-        detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
-    } else {
-        0.0
-    };
+    let ucs_deg = scene.ucs_deg;
     let do_rot = ucs_deg.abs() > 1.0;
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let apply_r = |x: f64, y: f64| -> (f64, f64) {
-        if do_rot {
-            rot_xy(x, y, cos_a, sin_a)
-        } else {
-            (x, y)
-        }
-    };
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    let (insunits, insunits_name, unit_to_m2) = resolve_insunits_info(doc.header.insertion_units);
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let insunits = scene.units.insunits_code;
+    let insunits_name = scene.units.name.to_ascii_lowercase();
+    let unit_to_m2 = scene.units.to_meters.map(|m| m * m);
+    let norm_bbox = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
 
-    // Spatial index of drawable geometry entities + text labels
+    // Build spatial index, text labels, and leader list directly from shared NormalizedScene
     struct EntMeta {
         handle: String,
-        etype: &'static str,
+        etype: String,
         layer: String,
     }
     let mut geom_metas: Vec<EntMeta> = Vec::new();
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
     let mut text_items: Vec<(f64, f64, String)> = Vec::new();
+    let mut raw_leaders: Vec<(&'static str, [f64; 2], [f64; 2], String)> = Vec::new();
 
+    for ent in &scene.entities {
+        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(nb) = norm_bbox {
+            if ent.bbox[2] < nb[0] || ent.bbox[0] > nb[2] || ent.bbox[3] < nb[1] || ent.bbox[1] > nb[3] {
+                continue;
+            }
+        }
+        if !matches!(
+            ent.etype.as_str(),
+            "TEXT" | "MTEXT" | "LEADER" | "MULTILEADER" | "VIEWPORT"
+        ) {
+            let idx = geom_metas.len();
+            geom_metas.push(EntMeta {
+                handle: ent.handle_hex.clone(),
+                etype: ent.etype.clone(),
+                layer: ent.layer.clone(),
+            });
+            rtree_items.push(GeomWithData::new(
+                Rectangle::from_corners([ent.bbox[0], ent.bbox[1]], [ent.bbox[2], ent.bbox[3]]),
+                idx,
+            ));
+        }
+        if let Some(txt) = ent.text.as_deref() {
+            if !txt.trim().is_empty() {
+                let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
+                let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
+                text_items.push((cx, cy, txt.trim().to_string()));
+            }
+        }
+        match ent.etype.as_str() {
+            "LEADER" if ent.points.len() >= 2 => {
+                let tip = ent.points[0];
+                let tail = ent.points[ent.points.len() - 1];
+                raw_leaders.push(("LEADER", tip, tail, String::new()));
+            }
+            "MULTILEADER" if ent.points.len() >= 2 => {
+                let tail = ent.points[0];
+                let tip = ent.points[1];
+                let txt = ent.text.clone().unwrap_or_default();
+                raw_leaders.push(("MULTILEADER", tip, tail, txt));
+            }
+            _ => {}
+        }
+    }
+
+    // Collect Dimension anomalies recursively across blocks up to MAX_BLOCK_DEPTH
     let mut total_dims = 0usize;
     let mut dim_ratios: Vec<f64> = Vec::new();
     struct PendingDim {
@@ -1372,151 +557,66 @@ pub(crate) fn audit_doc_filtered(
         is_explicit_override: bool,
     }
     let mut pending_dims: Vec<PendingDim> = Vec::new();
-    let mut raw_leaders: Vec<(&'static str, [f64; 2], [f64; 2], String)> = Vec::new();
-
-    // Closed contours & open line segments for i_overlay topology
-    let mut closed_contours: Vec<(Vec<[f64; 2]>, &'static str, String)> = Vec::new();
-    let mut open_segments: Vec<((f64, f64), (f64, f64))> = Vec::new();
-
-    // Expand top-level single-INSERT wrapper (e.g. 10-15) so audit inspects real inner geometry & dims
     let id_mat = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let top_vis = ents.iter().filter(|&&e| entity_is_visible(e, &layer_states)).count();
-    let mut work_ents: Vec<(&EntityType, [f64; 6], f64, bool)> = Vec::with_capacity(ents.len());
-    if top_vis <= 4
-        && ents
-            .iter()
-            .any(|&e| entity_is_visible(e, &layer_states) && matches!(e, EntityType::Insert(_)))
-    {
-        for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
-                continue;
-            }
-            if let EntityType::Insert(ins) = e {
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
-                    if br.entity_handles.len() >= 8 {
-                        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                        let sx = mir * ins.x_scale();
-                        let sy = ins.y_scale();
-                        let eff_rot = mir * ins.rotation;
-                        let cr = eff_rot.cos();
-                        let sr = eff_rot.sin();
-                        let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-                        let bp = br.base_point;
-                        let a = cr * sx;
-                        let b = -sr * sy;
-                        let c = sr * sx;
-                        let d = cr * sy;
-                        let tx = ix - (a * bp.x + b * bp.y);
-                        let ty = iy - (c * bp.x + d * bp.y);
-                        let mat = [a, b, c, d, tx, ty];
-                        let sc_avg = 0.5 * (sx.abs() + sy.abs());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                work_ents.push((be, mat, sc_avg, false));
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-            work_ents.push((e, id_mat, 1.0, true));
-        }
-    } else {
-        for &e in &ents {
-            work_ents.push((e, id_mat, 1.0, true));
-        }
-    }
-
-    for (e, mat, sc_avg, is_identity) in work_ents {
+    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<&str>)> =
+        ents.iter().map(|&e| (e, id_mat, 1.0, 0, None)).collect();
+    while let Some((e, mat, sc_avg, depth, parent_ly)) = stack_mats.pop() {
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
-        let xf = |lx: f64, ly_p: f64| -> (f64, f64) {
-            let wx = mat[0] * lx + mat[1] * ly_p + mat[4];
-            let wy = mat[2] * lx + mat[3] * ly_p + mat[5];
-            apply_r(wx, wy)
-        };
-        let ly = e.common().layer.clone();
-        if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
-            continue;
-        }
-        let h_hex = format!("{:X}", e.common().handle.value());
-        let dt = dxftype_name(e);
-        let world_bb = if is_identity {
-            entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot)
-        } else if let Some((lx0, ly0, lx1, ly1)) =
-            entity_bbox_rotated(doc, e, &blk_bboxes, 1.0, 0.0, false)
-        {
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (cx, cy) in [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)] {
-                let (wx, wy) = xf(cx, cy);
-                xmin = xmin.min(wx);
-                ymin = ymin.min(wy);
-                xmax = xmax.max(wx);
-                ymax = ymax.max(wy);
-            }
-            if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
-                Some((xmin, ymin, xmax, ymax))
-            } else {
-                None
-            }
+        let ly = if e.common().layer == "0" {
+            parent_ly.unwrap_or(&e.common().layer).to_string()
         } else {
-            None
+            e.common().layer.clone()
         };
-        if let Some([bx0, by0, bx1, by1]) = bbox_filter {
-            let Some((wx0, wy0, wx1, wy1)) = world_bb else {
-                continue;
-            };
-            if wx1 < bx0 || wx0 > bx1 || wy1 < by0 || wy0 > by1 {
-                continue;
-            }
-        }
-
-        // Index non-text, non-leader geometry into R*-tree for leader semantic binding
-        if !matches!(
-            e,
-            EntityType::Text(_)
-                | EntityType::MText(_)
-                | EntityType::Leader(_)
-                | EntityType::MultiLeader(_)
-                | EntityType::Viewport(_)
-        ) {
-            if let Some((x0, y0, x1, y1)) = world_bb {
-                let idx = geom_metas.len();
-                geom_metas.push(EntMeta {
-                    handle: h_hex.clone(),
-                    etype: dt,
-                    layer: ly.clone(),
-                });
-                rtree_items.push(GeomWithData::new(
-                    Rectangle::from_corners([x0, y0], [x1, y1]),
-                    idx,
-                ));
-            }
-        }
-
         match e {
-            EntityType::Text(t) => {
-                let txt = decode_cad_text_rs(&t.value).trim().to_string();
-                if !txt.is_empty() {
-                    let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
-                    let (rx, ry) = xf(ox, oy);
-                    text_items.push((rx, ry, txt));
-                }
-            }
-            EntityType::MText(m) => {
-                let txt = strip_mtext_formatting(&m.value);
-                if !txt.is_empty() {
-                    let (rx, ry) = xf(m.insertion_point.x, m.insertion_point.y);
-                    text_items.push((rx, ry, txt));
+            EntityType::Insert(ins) if depth < crate::MAX_BLOCK_DEPTH => {
+                if let Some(br) = doc.block_records.get(&ins.block_name) {
+                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                    let sx = mir * ins.x_scale();
+                    let sy = ins.y_scale();
+                    let eff_rot = mir * ins.rotation;
+                    let cr = eff_rot.cos();
+                    let sr = eff_rot.sin();
+                    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                    let bp = br.base_point;
+                    let a = cr * sx;
+                    let b = -sr * sy;
+                    let c = sr * sx;
+                    let d = cr * sy;
+                    let tx = ix - (a * bp.x + b * bp.y);
+                    let ty = iy - (c * bp.x + d * bp.y);
+                    let nmat = [
+                        mat[0] * a + mat[1] * c,
+                        mat[0] * b + mat[1] * d,
+                        mat[2] * a + mat[3] * c,
+                        mat[2] * b + mat[3] * d,
+                        mat[0] * tx + mat[1] * ty + mat[4],
+                        mat[2] * tx + mat[3] * ty + mat[5],
+                    ];
+                    let nsc = sc_avg * (0.5 * (sx.abs() + sy.abs()));
+                    for &bh in &br.entity_handles {
+                        if let Some(be) = doc.get_entity(bh) {
+                            stack_mats.push((be, nmat, nsc, depth + 1, Some(e.common().layer.as_str())));
+                        }
+                    }
                 }
             }
             EntityType::Dimension(d) => {
-                total_dims += 1;
+                if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
+                    continue;
+                }
                 let base = d.base();
+                let wx = mat[0] * base.text_middle_point.x + mat[1] * base.text_middle_point.y + mat[4];
+                let wy = mat[2] * base.text_middle_point.x + mat[3] * base.text_middle_point.y + mat[5];
+                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                if let Some(nb) = norm_bbox {
+                    if rx < nb[0] || rx > nb[2] || ry < nb[1] || ry > nb[3] {
+                        continue;
+                    }
+                }
+                total_dims += 1;
+                let h_hex = format!("{:X}", e.common().handle.value());
                 let ov = decode_cad_text_rs(&base.text).trim().to_string();
                 let ov_clean = strip_mtext_formatting(&base.text).trim().to_string();
                 let meas = d.measurement() * sc_avg;
@@ -1561,8 +661,6 @@ pub(crate) fn audit_doc_filtered(
                 if meas.is_finite() && meas.abs() > 1e-6 && !shown.is_empty() {
                     let parsed = parse_first_number(&shown);
                     let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
-                    // Only use non-overridden auto dimensions to infer legitimate drawing scales,
-                    // so a tampered manual override can never disguise itself as a valid scale!
                     if !is_explicit {
                         if let Some(r) = ratio {
                             if r > 1e-4 && r < 1e5 {
@@ -1570,7 +668,6 @@ pub(crate) fn audit_doc_filtered(
                             }
                         }
                     }
-                    let (rx, ry) = xf(base.text_middle_point.x, base.text_middle_point.y);
                     pending_dims.push(PendingDim {
                         handle: h_hex,
                         layer: ly,
@@ -1583,255 +680,6 @@ pub(crate) fn audit_doc_filtered(
                         ratio: ratio.map(r2),
                         is_explicit_override: is_explicit,
                     });
-                }
-            }
-            EntityType::Table(tb) => {
-                for row in &tb.rows {
-                    for cell in &row.cells {
-                        let txt = strip_mtext_formatting(cell.text_value());
-                        if !txt.is_empty() {
-                            let (rx, ry) = xf(tb.insertion_point.x, tb.insertion_point.y);
-                            text_items.push((rx, ry, txt));
-                        }
-                    }
-                }
-            }
-            EntityType::Leader(ld) => {
-                if let Some(tip) = ld.vertices.first() {
-                    let tail = ld.vertices.last().unwrap_or(tip);
-                    let (rx, ry) = xf(tip.x, tip.y);
-                    let (tx, ty) = xf(tail.x, tail.y);
-                    raw_leaders.push(("LEADER", [rx, ry], [tx, ty], String::new()));
-                }
-            }
-            EntityType::MultiLeader(ml) => {
-                let txt = strip_mtext_formatting(&ml.context.text_string);
-                if let Some(tip) = ml
-                    .context
-                    .leader_roots
-                    .first()
-                    .and_then(|r| r.lines.first())
-                    .and_then(|l| l.points.first())
-                {
-                    let (rx, ry) = xf(tip.x, tip.y);
-                    let (tx, ty) = xf(ml.context.text_location.x, ml.context.text_location.y);
-                    raw_leaders.push(("MULTILEADER", [rx, ry], [tx, ty], txt));
-                }
-            }
-            EntityType::Line(ln) => {
-                let p0 = xf(ln.start.x, ln.start.y);
-                let p1 = xf(ln.end.x, ln.end.y);
-                if (p1.0 - p0.0).hypot(p1.1 - p0.1) > 1e-5 {
-                    open_segments.push((p0, p1));
-                }
-            }
-            EntityType::Arc(a) => {
-                let r = a.radius.abs();
-                if r > (scale_ctx.sheet_diag * 1e-6).max(1e-6) {
-                    let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
-                    let mut sweep = (a.end_angle - a.start_angle).rem_euclid(TAU);
-                    if sweep < 1e-6 {
-                        sweep = TAU;
-                    }
-                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 32);
-                    let mut prev: Option<(f64, f64)> = None;
-                    for i in 0..=steps {
-                        let ang = a.start_angle + sweep * (i as f64 / steps as f64);
-                        let lx = if a.normal.z < -0.999 {
-                            cx - r * ang.cos()
-                        } else {
-                            cx + r * ang.cos()
-                        };
-                        let ly = cy + r * ang.sin();
-                        let cur = xf(lx, ly);
-                        if let Some(p) = prev {
-                            if (cur.0 - p.0).hypot(cur.1 - p.1) > 1e-4 {
-                                open_segments.push((p, cur));
-                            }
-                        }
-                        prev = Some(cur);
-                    }
-                }
-            }
-            EntityType::LwPolyline(lp) => {
-                let n = lp.vertices.len();
-                if n >= 2 {
-                    let close_dist = (lp.vertices[0].location.x - lp.vertices[n - 1].location.x)
-                        .hypot(lp.vertices[0].location.y - lp.vertices[n - 1].location.y);
-                    let treat_closed = lp.is_closed || (n >= 3 && close_dist < 1e-3);
-                    let segs = if lp.is_closed { n } else { n - 1 };
-                    let mut ocs_pts = Vec::with_capacity(n + 8);
-                    ocs_pts.push((lp.vertices[0].location.x, lp.vertices[0].location.y));
-                    for i in 0..segs {
-                        let v0 = &lp.vertices[i];
-                        let v1 = &lp.vertices[(i + 1) % n];
-                        tessellate_bulge_arc_ocs(
-                            &mut ocs_pts,
-                            (v0.location.x, v0.location.y),
-                            (v1.location.x, v1.location.y),
-                            v0.bulge,
-                        );
-                    }
-                    let mut pts: Vec<[f64; 2]> = ocs_pts
-                        .into_iter()
-                        .map(|(vx, vy)| {
-                            let (ox, oy) = ocs_xy(lp.normal.z, vx, vy);
-                            let (rx, ry) = xf(ox, oy);
-                            [rx, ry]
-                        })
-                        .collect();
-                    if treat_closed {
-                        if pts.len() >= 4
-                            && (pts[0][0] - pts[pts.len() - 1][0])
-                                .hypot(pts[0][1] - pts[pts.len() - 1][1])
-                                < 1e-4
-                        {
-                            pts.pop();
-                        }
-                        if pts.len() >= 3 && contour_signed_area(&pts).abs() > 1e-2 {
-                            closed_contours.push((pts, "lwpolyline", ly));
-                        }
-                    } else {
-                        for w in pts.windows(2) {
-                            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-4 {
-                                open_segments.push(((w[0][0], w[0][1]), (w[1][0], w[1][1])));
-                            }
-                        }
-                    }
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                let n = p2.vertices.len();
-                if n >= 2 {
-                    let close_dist = (p2.vertices[0].location.x - p2.vertices[n - 1].location.x)
-                        .hypot(p2.vertices[0].location.y - p2.vertices[n - 1].location.y);
-                    let is_closed = p2.flags.is_closed();
-                    let treat_closed = is_closed || (n >= 3 && close_dist < 1e-3);
-                    let segs = if is_closed { n } else { n - 1 };
-                    let mut ocs_pts = Vec::with_capacity(n + 8);
-                    ocs_pts.push((p2.vertices[0].location.x, p2.vertices[0].location.y));
-                    for i in 0..segs {
-                        let v0 = &p2.vertices[i];
-                        let v1 = &p2.vertices[(i + 1) % n];
-                        tessellate_bulge_arc_ocs(
-                            &mut ocs_pts,
-                            (v0.location.x, v0.location.y),
-                            (v1.location.x, v1.location.y),
-                            v0.bulge,
-                        );
-                    }
-                    let mut pts: Vec<[f64; 2]> = ocs_pts
-                        .into_iter()
-                        .map(|(vx, vy)| {
-                            let (ox, oy) = ocs_xy(p2.normal.z, vx, vy);
-                            let (rx, ry) = xf(ox, oy);
-                            [rx, ry]
-                        })
-                        .collect();
-                    if treat_closed {
-                        if pts.len() >= 4
-                            && (pts[0][0] - pts[pts.len() - 1][0])
-                                .hypot(pts[0][1] - pts[pts.len() - 1][1])
-                                < 1e-4
-                        {
-                            pts.pop();
-                        }
-                        if pts.len() >= 3 && contour_signed_area(&pts).abs() > 1e-2 {
-                            closed_contours.push((pts, "polyline2d", ly));
-                        }
-                    } else {
-                        for w in pts.windows(2) {
-                            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-4 {
-                                open_segments.push(((w[0][0], w[0][1]), (w[1][0], w[1][1])));
-                            }
-                        }
-                    }
-                }
-            }
-            EntityType::Spline(sp) => {
-                let eval_pts = crate::eval_spline_2d(sp);
-                if eval_pts.len() >= 2 {
-                    let mut pts: Vec<[f64; 2]> = eval_pts
-                        .into_iter()
-                        .map(|(x, y)| {
-                            let (rx, ry) = xf(x, y);
-                            [rx, ry]
-                        })
-                        .collect();
-                    let close_dist = (pts[0][0] - pts[pts.len() - 1][0])
-                        .hypot(pts[0][1] - pts[pts.len() - 1][1]);
-                    if sp.flags.closed || (pts.len() >= 3 && close_dist < 1e-3) {
-                        if pts.len() >= 4 && close_dist < 1e-4 {
-                            pts.pop();
-                        }
-                        if pts.len() >= 3 && contour_signed_area(&pts).abs() > 1e-2 {
-                            closed_contours.push((pts, "spline", ly));
-                        }
-                    } else {
-                        for w in pts.windows(2) {
-                            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-4 {
-                                open_segments.push(((w[0][0], w[0][1]), (w[1][0], w[1][1])));
-                            }
-                        }
-                    }
-                }
-            }
-            EntityType::Ellipse(el) => {
-                let a_len = el.major_axis.x.hypot(el.major_axis.y);
-                if a_len > 1e-4 {
-                    let norm = if el.normal.x.hypot(el.normal.y).hypot(el.normal.z) > 1e-9 {
-                        el.normal.normalize()
-                    } else {
-                        acadrust::Vector3::new(0.0, 0.0, 1.0)
-                    };
-                    let minor_vec = norm.cross(&el.major_axis);
-                    let mut sweep = el.end_parameter - el.start_parameter;
-                    if sweep <= 1e-9 {
-                        sweep += TAU;
-                    }
-                    let is_full = (sweep - TAU).abs() < 1e-3;
-                    let steps = if is_full {
-                        48
-                    } else {
-                        ((sweep * 8.0).ceil() as usize).clamp(8, 48)
-                    };
-                    let mut pts = Vec::with_capacity(steps + 1);
-                    let limit = if is_full { steps } else { steps + 1 };
-                    for i in 0..limit {
-                        let t = el.start_parameter + sweep * (i as f64 / steps as f64);
-                        let wx = el.center.x
-                            + el.major_axis.x * t.cos()
-                            + minor_vec.x * el.minor_axis_ratio * t.sin();
-                        let wy = el.center.y
-                            + el.major_axis.y * t.cos()
-                            + minor_vec.y * el.minor_axis_ratio * t.sin();
-                        let (rx, ry) = xf(wx, wy);
-                        pts.push([rx, ry]);
-                    }
-                    if is_full {
-                        if pts.len() >= 3 && contour_signed_area(&pts).abs() > area_eps {
-                            closed_contours.push((pts, "ellipse", ly));
-                        }
-                    } else {
-                        for w in pts.windows(2) {
-                            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-5 {
-                                open_segments.push(((w[0][0], w[0][1]), (w[1][0], w[1][1])));
-                            }
-                        }
-                    }
-                }
-            }
-            EntityType::Circle(c) => {
-                let r = c.radius.abs();
-                if r > (scale_ctx.sheet_diag * 1e-6).max(1e-6) {
-                    let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-                    let mut pts = Vec::with_capacity(48);
-                    for i in 0..48 {
-                        let a = TAU * (i as f64 / 48.0);
-                        let (rx, ry) = xf(cx + r * a.cos(), cy + r * a.sin());
-                        pts.push([rx, ry]);
-                    }
-                    closed_contours.push((pts, "circle", ly));
                 }
             }
             _ => {}
@@ -1962,118 +810,70 @@ pub(crate) fn audit_doc_filtered(
         });
     }
 
-    // Stitch open segments into minimal planar cycles (scale-adaptive gap & area floor)
-    let open_segments_processed = open_segments.len();
-    let stitched_input = if gap_tol.is_finite() && gap_tol > geom_snap_tol {
-        snap_open_segment_endpoints(&open_segments, gap_tol)
-    } else {
-        open_segments.clone()
-    };
-    let (stitched_cycles, noding_skipped) =
-        extract_cycles_from_open_segments_ex(&stitched_input, geom_snap_tol);
-    let stitched_open_cycles = stitched_cycles.len();
+    // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit)
+    let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol(
+        &scene,
+        layers,
+        bbox_filter,
+        gap_tol_opt,
+    );
+    let open_segments_processed = loop_summary.open_segments_processed;
+    let stitched_open_cycles = loop_summary.stitched_open_cycles;
+    let noding_skipped = loop_summary.truncated;
+    let closed_loops_count = loop_summary.rows.len();
+    let overlay_shapes_count = loop_summary.overlay_shapes_count;
+    let total_net_area_cad = r3(loop_summary.total_net_area);
 
-    // Unmerged minimal closed faces (1-to-1 with Old Shapely `polygonize` per-room faces)
-    struct MinimalFace {
-        area: f64,
-        bb: [f64; 4],
-        src: &'static str,
-        ly: String,
-        pts: Vec<[f64; 2]>,
-    }
-    let mut minimal_faces: Vec<MinimalFace> =
-        Vec::with_capacity(closed_contours.len() + stitched_cycles.len());
-    let mut add_face = |pts: Vec<[f64; 2]>, src: &'static str, ly: String| {
-        let area = contour_signed_area(&pts).abs();
-        if area < area_eps {
-            return;
-        }
-        let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for p in &pts {
-            bb[0] = bb[0].min(p[0]);
-            bb[1] = bb[1].min(p[1]);
-            bb[2] = bb[2].max(p[0]);
-            bb[3] = bb[3].max(p[1]);
-        }
-        minimal_faces.push(MinimalFace {
-            area,
-            bb,
-            src,
-            ly,
-            pts,
-        });
-    };
-    for (c, src, ly) in &closed_contours {
-        add_face(c.clone(), src, ly.clone());
-    }
-    for c in &stitched_cycles {
-        add_face(c.clone(), "stitched_segments", "MIXED".to_string());
-    }
-    let closed_loops_count = minimal_faces.len();
+    let unit_mismatch_warning = crate::detect_unit_mismatch_for_doc(doc, &ents);
+    let effective_unit_to_m2 = unit_mismatch_warning
+        .as_ref()
+        .map(|w| w.declared_scale_to_m * w.declared_scale_to_m)
+        .or(unit_to_m2);
 
-    // Feed ALL closed contours + stitched cycles into `i_overlay 9.2` (i64 integer engine) for exact net union area
-    let mut all_contours: Vec<Vec<[f64; 2]>> =
-        Vec::with_capacity(closed_contours.len() + stitched_cycles.len());
-    for (c, _, _) in &closed_contours {
-        all_contours.push(c.clone());
-    }
-    for c in &stitched_cycles {
-        all_contours.push(c.clone());
-    }
-
-    let mut overlay_shapes_count = 0usize;
-    let mut total_net_area_cad = 0.0_f64;
-
-    if !all_contours.is_empty() {
-        let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&all_contours);
-        let shapes = overlay.overlay(OverlayRule::Subject, FillRule::EvenOdd);
-        overlay_shapes_count = shapes.len();
-        for shape in &shapes {
-            if shape.is_empty() {
-                continue;
-            }
-            let mut net = contour_signed_area(&shape[0]).abs();
-            for hole in &shape[1..] {
-                net -= contour_signed_area(hole).abs();
-            }
-            if net > area_eps {
-                total_net_area_cad += net;
-            }
-        }
-    }
-
-    minimal_faces.sort_by(|a, b| b.area.total_cmp(&a.area));
     const MAX_TOP_LOOPS: usize = 500;
-    let loops_total = minimal_faces.len();
+    let loops_total = loop_summary.rows.len();
     let loops_truncated = loops_total > MAX_TOP_LOOPS;
 
     let mut top_loops: Vec<TopologyLoop> = Vec::with_capacity(loops_total.min(MAX_TOP_LOOPS));
-    for (i, face) in minimal_faces.iter().take(MAX_TOP_LOOPS).enumerate() {
-        let lbl = text_items
-            .iter()
-            .find(|(tx, ty, _)| point_in_polygon(*tx, *ty, &face.pts))
+    for (i, row) in loop_summary.rows.iter().take(MAX_TOP_LOOPS).enumerate() {
+        let lbl = row
+            .contained_texts
+            .first()
+            .cloned()
             .or_else(|| {
-                text_items.iter().find(|(tx, ty, _)| {
-                    *tx >= face.bb[0]
-                        && *tx <= face.bb[2]
-                        && *ty >= face.bb[1]
-                        && *ty <= face.bb[3]
-                })
-            })
-            .map(|(_, _, t)| t.clone());
-        let area_m2 = unit_to_m2.map(|f| (face.area * f * 1000.0).round() / 1000.0);
+                text_items
+                    .iter()
+                    .find(|(tx, ty, _)| {
+                        *tx >= row.bbox[0]
+                            && *tx <= row.bbox[2]
+                            && *ty >= row.bbox[1]
+                            && *ty <= row.bbox[3]
+                    })
+                    .map(|(_, _, t)| t.clone())
+            });
+        let area_m2 = effective_unit_to_m2
+            .map(|f| r3(row.area * f))
+            .or_else(|| row.area_m2.map(r3));
+        let src: &'static str = match row.source.as_str() {
+            "lwpolyline" => "lwpolyline",
+            "polyline" | "polyline2d" => "polyline2d",
+            "circle" => "circle",
+            "ellipse" => "ellipse",
+            "spline" => "spline",
+            _ => "stitched_segments",
+        };
         top_loops.push(TopologyLoop {
             index: i + 1,
-            source: face.src,
-            layer: face.ly.clone(),
-            area_cad: r2(face.area),
-            area_m2_mm_unit: (face.area * 1e-6 * 1000.0).round() / 1000.0,
+            source: src,
+            layer: row.layer.clone(),
+            area_cad: r2(row.area),
+            area_m2_mm_unit: (row.area * 1e-6 * 1000.0).round() / 1000.0,
             area_m2,
             bbox: [
-                r2(face.bb[0]),
-                r2(face.bb[1]),
-                r2(face.bb[2]),
-                r2(face.bb[3]),
+                r2(row.bbox[0]),
+                r2(row.bbox[1]),
+                r2(row.bbox[2]),
+                r2(row.bbox[3]),
             ],
             label: lbl,
         });
@@ -2092,21 +892,22 @@ pub(crate) fn audit_doc_filtered(
                 area_checks_truncated = true;
                 break;
             }
-            // Prefer loops that strictly contain (tx, ty); fallback to nearby bbox proximity
-            let containing: Vec<&MinimalFace> = minimal_faces
+            let containing: Vec<&crate::scene_ir::ClosedLoopRow> = loop_summary
+                .rows
                 .iter()
-                .filter(|f| point_in_polygon(*tx, *ty, &f.pts))
+                .filter(|f| point_in_polygon(*tx, *ty, &f.vertices))
                 .collect();
-            let candidate_faces: Vec<&MinimalFace> = if !containing.is_empty() {
+            let candidate_faces: Vec<&crate::scene_ir::ClosedLoopRow> = if !containing.is_empty() {
                 containing
             } else {
-                minimal_faces
+                loop_summary
+                    .rows
                     .iter()
                     .filter(|f| {
-                        let w = (f.bb[2] - f.bb[0]).abs();
-                        let h = (f.bb[3] - f.bb[1]).abs();
+                        let w = (f.bbox[2] - f.bbox[0]).abs();
+                        let h = (f.bbox[3] - f.bbox[1]).abs();
                         let tol = (w.max(h) * 0.25).max(5.0);
-                        point_to_bbox_dist(*tx, *ty, f.bb) <= tol
+                        point_to_bbox_dist(*tx, *ty, f.bbox) <= tol
                     })
                     .collect()
             };
@@ -2115,7 +916,7 @@ pub(crate) fn audit_doc_filtered(
                 .into_iter()
                 .flat_map(|f| {
                     let mut opts = Vec::with_capacity(2);
-                    if let Some(factor) = unit_to_m2 {
+                    if let Some(factor) = effective_unit_to_m2 {
                         let m2 = f.area * factor;
                         if m2 > 1e-4 {
                             opts.push(m2);
@@ -2156,8 +957,6 @@ pub(crate) fn audit_doc_filtered(
         }
     }
 
-    let unit_mismatch_warning = crate::detect_unit_mismatch_for_doc(doc, &ents);
-
     Ok(AuditOutcome {
         ok: true,
         active_layout: decode_cad_text_rs(&raw_layout),
@@ -2171,7 +970,7 @@ pub(crate) fn audit_doc_filtered(
         stitched_open_cycles,
         closed_loops_count,
         overlay_shapes_count,
-        total_net_area_cad: r2(total_net_area_cad),
+        total_net_area_cad,
         top_loops,
         area_checks,
         leaders_total,
@@ -3148,12 +1947,37 @@ pub fn diff_impl_opts(
     redline_jpg: Option<&str>,
     auto_align: bool,
 ) -> Result<DiffOutcome, String> {
+    diff_impl_opts_with_theme(
+        path_a,
+        path_b,
+        layout_arg,
+        auto_rotate,
+        tol_opt,
+        redline_pdf,
+        redline_jpg,
+        auto_align,
+        "color",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diff_impl_opts_with_theme(
+    path_a: &str,
+    path_b: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    tol_opt: Option<f64>,
+    redline_pdf: Option<&str>,
+    redline_jpg: Option<&str>,
+    auto_align: bool,
+    theme: &str,
+) -> Result<DiffOutcome, String> {
     let (doc_a, _) = crate::load_cad_doc(Path::new(path_a))?;
     let (doc_b, _) = crate::load_cad_doc(Path::new(path_b))?;
-    // First probe doc_b scale to choose scale-adaptive quantization step (meters/inches vs mm)
+    // First probe doc_b scale to choose continuous scale-adaptive quantization step (meters/inches vs mm)
     let (_la_probe, _eb_probe, scale_b) =
         extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None, 10.0)?;
-    let q_step = if scale_b.sheet_diag < 250.0 { 1000.0 } else { 10.0 };
+    let q_step = (1.0 / (scale_b.sheet_diag * 1e-5).max(1e-6)).clamp(10.0, 100_000.0);
     let (layout_name, mut ents_a, _scale_a) =
         extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b) =
@@ -3360,7 +2184,7 @@ pub fn diff_impl_opts(
             pdf_p,
             layout_arg,
             auto_rotate,
-            "color",
+            theme,
             &revclouds,
             None,
         )?;
@@ -3374,7 +2198,7 @@ pub fn diff_impl_opts(
             jpg_p,
             layout_arg,
             auto_rotate,
-            "color",
+            theme,
             None,
             1200,
             180,
@@ -3931,5 +2755,32 @@ mod tests {
         .unwrap();
         assert_eq!(wall_only.closed_loops_count, 1);
         assert!((wall_only.total_net_area_cad - 20_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn test_audit_area_checks_honor_declared_cm_unit_note() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // header says mm, but text says cm
+        let mut poly = LwPolyline::new();
+        poly.is_closed = true;
+        // 100 x 50 cm = 5000 cm2 = 0.50 m2
+        for (x, y) in [(0.0, 0.0), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)] {
+            poly.add_point(Vector2::new(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("说明：其余尺寸均以cm计".to_string(), Vector3::new(0.0, 70.0, 0.0))
+                .with_height(3.0),
+        ))
+        .unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("开挖面积 0.50m²".to_string(), Vector3::new(50.0, 25.0, 0.0))
+                .with_height(3.0),
+        ))
+        .unwrap();
+        let out = audit_doc_filtered(&doc, "Model", false, None, None, &[]).unwrap();
+        assert_eq!(out.area_checks.len(), 1);
+        assert_eq!(out.area_checks[0].status, "match");
+        assert_eq!(out.area_checks[0].matched_loop_area_m2, Some(0.5));
     }
 }

@@ -157,26 +157,6 @@ fn is_axis_layer_or_linetype(layer: &str, linetype: &str) -> bool {
         || lt.contains("acad_iso10")
 }
 
-fn is_non_axis_layer(layer: &str) -> bool {
-    let up = layer.to_ascii_uppercase();
-    up.contains("DOOR")
-        || up.contains("WINDOW")
-        || up.contains("FURN")
-        || up.contains("EQUIP")
-        || up.contains("SANITARY")
-        || up.contains("PLUMB")
-        || up.contains("ELEC")
-        || up.contains("HATCH")
-        || up.contains("TITLE")
-        || up.contains("BORDER")
-        || up.contains("DIM")
-        || up.contains("门窗")
-        || up.contains("家具")
-        || up.contains("设备")
-        || up.contains("图框")
-        || up.contains("标题")
-}
-
 struct AxisBubble {
     center: [f64; 2],
     radius: f64,
@@ -215,9 +195,7 @@ fn detect_bubbles_and_segments(
                 if radius.is_finite() && *radius > 1e-4 {
                     let st = ir.styles.get(*style);
                     let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
-                    if !is_non_axis_layer(&layer) {
-                        circles.push((xf(*center), *radius, layer));
-                    }
+                    circles.push((xf(*center), *radius, layer));
                 }
             }
             RichPrimitive::StrokePolyline {
@@ -252,9 +230,7 @@ fn detect_bubbles_and_segments(
                             (d - r).abs() <= r * 0.12
                         });
                         if radial_ok {
-                            if !is_non_axis_layer(&layer) {
-                                circles.push(([cx, cy], r, layer.clone()));
-                            }
+                            circles.push(([cx, cy], r, layer.clone()));
                             continue;
                         }
                     }
@@ -459,9 +435,6 @@ pub fn extract_axis_grid_from_ir(
     let mut raw_h: Vec<(f64, f64, f64, String, String, Vec<[f64; 2]>)> = Vec::new();
 
     for (a, b, layer, layer_hint) in &segs {
-        if is_non_axis_layer(layer) {
-            continue;
-        }
         let dx = (b[0] - a[0]).abs();
         let dy = (b[1] - a[1]).abs();
         let len = dx.hypot(dy);
@@ -859,14 +832,27 @@ fn parse_positive_int_cell(cell: &str) -> Option<usize> {
     if trimmed.is_empty() {
         return None;
     }
-    // Strip common unit suffixes like "樘", "个", "台", "套", "pcs", "ea"
-    let cleaned = trimmed
-        .trim_end_matches(|c: char| matches!(c, '樘' | '个' | '台' | '套' | '扇' | '组' | '块'))
-        .trim();
-    if let Ok(n) = cleaned.parse::<usize>() {
+    // Extract leading numeric token cleanly and allow any pure unit label suffix (e.g. "12 pcs", "6套")
+    // without depending on language-specific unit lists, while rejecting expressions like "12x24".
+    let num_end = trimmed
+        .char_indices()
+        .take_while(|&(_, c)| c.is_ascii_digit() || c == '.')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()?;
+    let num_part = trimmed[..num_end].trim();
+    let suffix = trimmed[num_end..].trim();
+    if !suffix.is_empty()
+        && suffix.chars().any(|c| {
+            c.is_ascii_digit()
+                || matches!(c, '.' | '-' | '/' | '×' | '*' | '=' | '%' | ':')
+        })
+    {
+        return None;
+    }
+    if let Ok(n) = num_part.parse::<usize>() {
         return (n > 0 && n <= 100_000).then_some(n);
     }
-    if let Ok(f) = cleaned.parse::<f64>() {
+    if let Ok(f) = num_part.parse::<f64>() {
         if f.is_finite() && f >= 1.0 && f <= 100_000.0 && (f - f.round()).abs() < 1e-6 {
             return Some(f.round() as usize);
         }

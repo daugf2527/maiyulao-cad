@@ -74,7 +74,6 @@ dev = [
 ]
 
 [project.scripts]
-maiyulao-cad = "cadpeek.cli:main"
 cadpeek = "cadpeek.cli:main"
 cadpeek-mcp = "cadpeek.mcp_server:main"
 cadpeek-serve = "cadpeek.server:main"

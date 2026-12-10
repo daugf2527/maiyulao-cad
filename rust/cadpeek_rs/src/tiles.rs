@@ -1832,12 +1832,20 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
             return;
         }
         let mut total_w = 0.0f32;
+        let cad_adv = |ch: char, adv: f32| -> f32 {
+            let scaled = adv * wf;
+            if ch == ' ' {
+                scaled.max((quant_h as f32) * 0.56 * wf)
+            } else {
+                scaled
+            }
+        };
         for &ch in &chars {
             let (m, _) = self
                 .glyph_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += m.advance_width * wf;
+            total_w += cad_adv(ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -1900,7 +1908,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
                     }
                 }
             }
-            pen_x += metrics.advance_width * wf;
+            pen_x += cad_adv(ch, metrics.advance_width);
         }
 
         if underlined && total_w > 1.5 {

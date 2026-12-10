@@ -9,8 +9,12 @@ use crate::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
     search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
-use crate::domains::{aec, attach_axis_locations_to_json, enrich_audit_json_with_domain, mcad};
-use crate::health_annotate::{annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation};
+use crate::domains::{
+    aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
+};
+use crate::health_annotate::{
+    annotate_review_dxf_with_opts, compute_health_filtered_rs, compute_health_rs, ReviewAnnotation,
+};
 use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_layers,
@@ -21,7 +25,7 @@ use crate::scene_ir::{
 use crate::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use crate::topology::{audit_impl_opts, diff_impl_opts};
+use crate::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use crate::{
     inspect_impl, load_cad_doc_cached, search_file_rs, stats_impl, InspectOutput, CORE_VERSION,
 };
@@ -659,6 +663,16 @@ fn resolve_bbox_or_norm_cached(
     layout: &str,
     auto_rotate: bool,
 ) -> Result<Option<(f64, f64, f64, f64)>, String> {
+    resolve_bbox_or_norm_cached_opts(args, file, layout, auto_rotate, false)
+}
+
+fn resolve_bbox_or_norm_cached_opts(
+    args: &Value,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    full_norm_unbounded: bool,
+) -> Result<Option<(f64, f64, f64, f64)>, String> {
     if let Some(bb) = opt_bbox4(args, "bbox")? {
         return Ok(Some(bb));
     }
@@ -679,16 +693,26 @@ fn resolve_bbox_or_norm_cached(
                 "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
             ));
         }
+        if full_norm_unbounded
+            && u0.min(u1) <= 0.0
+            && v0.min(v1) <= 0.0
+            && u0.max(u1) >= 1.0
+            && v0.max(v1) >= 1.0
+        {
+            return Ok(None);
+        }
         let cached = load_cad_doc_cached(file)?;
         let (xmin, ymin, xmax, ymax) =
             compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
         let w = (xmax - xmin).abs();
         let h = (ymax - ymin).abs();
+        let eps_x = (w * 1e-6).max(1e-9);
+        let eps_y = (h * 1e-6).max(1e-9);
         return Ok(Some((
-            xmin + w * u0.min(u1),
-            ymax - h * v0.max(v1),
-            xmin + w * u0.max(u1),
-            ymax - h * v0.min(v1),
+            xmin + w * u0.min(u1) - if u0.min(u1) == 0.0 { eps_x } else { 0.0 },
+            ymax - h * v0.max(v1) - if v0.max(v1) == 1.0 { eps_y } else { 0.0 },
+            xmin + w * u0.max(u1) + if u0.max(u1) == 1.0 { eps_x } else { 0.0 },
+            ymax - h * v0.min(v1) + if v0.min(v1) == 0.0 { eps_y } else { 0.0 },
         )));
     }
     Ok(None)
@@ -776,42 +800,64 @@ fn cap_text_rows_byte_budget(val: Option<&mut Value>, max_bytes: usize) -> bool 
 fn format_compact_inspect(
     res: &InspectOutput,
     fields: Option<&str>,
+    full: bool,
     max_texts: usize,
     include_entities: bool,
 ) -> Value {
     let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
-        let entity_rows_total = res.entity_rows.len();
-        let entity_rows_omitted = !include_entities;
-        if entity_rows_omitted {
-            obj.remove("entity_rows");
-        }
-
-        let (texts_total, texts_truncated) =
-            truncate_json_array(obj.get_mut("texts"), max_texts);
-        let (dims_total, dims_truncated) = truncate_json_array(obj.get_mut("dims"), max_texts);
-        let (text_rows_total, mut text_rows_truncated) =
-            truncate_json_array(obj.get_mut("text_rows"), max_texts);
-        if max_texts <= 150
-            && cap_text_rows_byte_budget(obj.get_mut("text_rows"), DEFAULT_TEXT_ROWS_BYTE_BUDGET)
-        {
-            text_rows_truncated = true;
-        }
-        let (callout_clusters_total, callout_clusters_truncated) =
-            truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
-
         obj.insert("ok".into(), Value::Bool(true));
-        obj.insert("summary_mode".into(), Value::Bool(true));
-        obj.insert("texts_total".into(), json!(texts_total));
-        obj.insert("texts_truncated".into(), json!(texts_truncated));
-        obj.insert("dims_total".into(), json!(dims_total));
-        obj.insert("dims_truncated".into(), json!(dims_truncated));
-        obj.insert("text_rows_total".into(), json!(text_rows_total));
-        obj.insert("text_rows_truncated".into(), json!(text_rows_truncated));
-        obj.insert("callout_clusters_total".into(), json!(callout_clusters_total));
-        obj.insert("callout_clusters_truncated".into(), json!(callout_clusters_truncated));
-        obj.insert("entity_rows_total".into(), json!(entity_rows_total));
-        obj.insert("entity_rows_omitted".into(), json!(entity_rows_omitted));
+        if full {
+            obj.insert("summary_mode".into(), Value::Bool(false));
+            obj.insert("texts_total".into(), json!(res.texts.len()));
+            obj.insert("texts_truncated".into(), Value::Bool(false));
+            obj.insert("dims_total".into(), json!(res.dims.len()));
+            obj.insert("dims_truncated".into(), Value::Bool(false));
+            obj.insert("text_rows_total".into(), json!(res.text_rows.len()));
+            obj.insert("text_rows_truncated".into(), Value::Bool(false));
+            obj.insert(
+                "callout_clusters_total".into(),
+                json!(res.callout_clusters.len()),
+            );
+            obj.insert("callout_clusters_truncated".into(), Value::Bool(false));
+            obj.insert("entity_rows_total".into(), json!(res.entity_rows.len()));
+            obj.insert("entity_rows_omitted".into(), Value::Bool(false));
+        } else {
+            let entity_rows_total = res.entity_rows.len();
+            let entity_rows_omitted = !include_entities;
+            if entity_rows_omitted {
+                obj.remove("entity_rows");
+            }
+
+            let (texts_total, texts_truncated) =
+                truncate_json_array(obj.get_mut("texts"), max_texts);
+            let (dims_total, dims_truncated) = truncate_json_array(obj.get_mut("dims"), max_texts);
+            let (text_rows_total, mut text_rows_truncated) =
+                truncate_json_array(obj.get_mut("text_rows"), max_texts);
+            if max_texts <= 150
+                && cap_text_rows_byte_budget(obj.get_mut("text_rows"), DEFAULT_TEXT_ROWS_BYTE_BUDGET)
+            {
+                text_rows_truncated = true;
+            }
+            let (callout_clusters_total, callout_clusters_truncated) =
+                truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
+
+            obj.insert("summary_mode".into(), Value::Bool(true));
+            obj.insert("texts_total".into(), json!(texts_total));
+            obj.insert("texts_truncated".into(), json!(texts_truncated));
+            obj.insert("dims_total".into(), json!(dims_total));
+            obj.insert("dims_truncated".into(), json!(dims_truncated));
+            obj.insert("text_rows_total".into(), json!(text_rows_total));
+            obj.insert("text_rows_truncated".into(), json!(text_rows_truncated));
+            obj.insert("callout_clusters_total".into(), json!(callout_clusters_total));
+            obj.insert("callout_clusters_truncated".into(), json!(callout_clusters_truncated));
+            obj.insert("entity_rows_total".into(), json!(entity_rows_total));
+            obj.insert("entity_rows_omitted".into(), json!(entity_rows_omitted));
+            obj.insert(
+                "hint".into(),
+                json!("Use full=true, include_entities=true, max_texts, fields, or `cad_query` for targeted lookups."),
+            );
+        }
 
         if let Some(csv) = fields {
             let wanted: HashSet<&str> = csv
@@ -884,6 +930,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let fields = opt_str(args, "fields");
+    let full = opt_bool(args, "full", false);
     let max_texts = opt_usize(args, "max_texts", DEFAULT_INSPECT_MAX_TEXTS);
     let include_entities = opt_bool(args, "include_entities", false);
 
@@ -907,7 +954,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     }
 
     let res = inspect_impl(file, layout, !no_rotate)?;
-    let mut val = format_compact_inspect(&res, fields, max_texts, include_entities);
+    let mut val = format_compact_inspect(&res, fields, full, max_texts, include_entities);
     let wants_frames = match fields {
         None => true,
         Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
@@ -1023,7 +1070,7 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
             .map_err(|e| format!("Failed serializing search result: {e}"));
     }
 
-    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
@@ -1085,7 +1132,7 @@ fn run_stats_or_instances_tool(
         layers = opt_string_list(args, "layer");
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?;
     let instances = opt_bool(args, "instances", false);
     let block_filter = opt_str(args, "block").or_else(|| opt_str(args, "block_filter"));
     let limit = opt_usize(args, "limit", default_limit);
@@ -1157,7 +1204,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
     }
-    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
     let min_area = opt_f64(args, "min_area", 0.0);
     let include_vertices = if args.get("no_vertices").and_then(|v| v.as_bool()).is_some() {
@@ -1417,7 +1464,7 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
             .map_err(|e| format!("Failed serializing split-frames PDF result: {e}"));
     }
 
-    let bbox = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?;
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?;
     let res = export_pdf_impl_with_layers(
         file, out, layout, !no_rotate, theme, bbox, font, ctb, grid, layers_opt,
     )?;
@@ -1516,7 +1563,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let domain = opt_str(args, "domain").unwrap_or("core");
     let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
-    let bbox_filter = resolve_bbox_or_norm_cached(args, file, layout, !no_rotate)?
+    let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
@@ -1524,7 +1571,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     }
 
     let res = audit_impl_opts(file, layout, !no_rotate, bbox_filter, &layers)?;
-    let health = compute_health_rs(file, layout, !no_rotate)?;
+    let health = compute_health_filtered_rs(file, layout, !no_rotate, bbox_filter, &layers)?;
     let health_val = serde_json::to_value(&health)
         .map_err(|e| format!("Failed serializing health result: {e}"))?;
 
@@ -1540,7 +1587,9 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         );
         obj.insert("domain".into(), json!(domain));
         obj.insert("health".into(), health_val);
-        enrich_audit_json_with_domain(obj, file, layout, !no_rotate, domain)?;
+        enrich_audit_json_with_domain_filtered(
+            obj, file, layout, !no_rotate, domain, bbox_filter, &layers,
+        )?;
     }
     if with_axes {
         attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
@@ -1643,8 +1692,19 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
         .unwrap_or(false);
     let jpg = opt_str(args, "jpg").or_else(|| if !out_is_pdf { out } else { None });
     let pdf = opt_str(args, "pdf").or_else(|| if out_is_pdf { out } else { None });
+    let theme = opt_str(args, "theme").unwrap_or("color");
 
-    let res = diff_impl_opts(file_a, file_b, layout, !no_rotate, tol, pdf, jpg, auto_align)?;
+    let res = diff_impl_opts_with_theme(
+        file_a,
+        file_b,
+        layout,
+        !no_rotate,
+        tol,
+        pdf,
+        jpg,
+        auto_align,
+        theme,
+    )?;
     let mut val =
         serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))?;
     if with_axes {
@@ -1889,6 +1949,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Path to .dwg/.dxf file or directory of drawings" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
                     "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "full": { "type": "boolean", "default": false, "description": "Return full untruncated texts, text_rows, dims, callout_clusters, and entity_rows while preserving isomorphic schema metadata" },
                     "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
                     "max_texts": { "type": "integer", "default": 150, "description": "Max items for texts, text_rows, and dims arrays" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default to protect context budget)" },
@@ -2062,6 +2123,7 @@ fn mcp_tool_definitions() -> Value {
                     "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
                     "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "full": { "type": "boolean", "default": false, "description": "Return full untruncated texts, text_rows, dims, callout_clusters, and entity_rows while preserving isomorphic schema metadata" },
                     "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
                     "max_texts": { "type": "integer", "default": 150, "description": "Max items for texts, text_rows, and dims arrays" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default to protect context budget)" }
@@ -2285,7 +2347,8 @@ fn mcp_tool_definitions() -> Value {
                     "no_rotate": { "type": "boolean", "default": false },
                     "tol": { "type": "number", "description": "Spatial matching tolerance in CAD world units (default: adaptive from drawing scale)" },
                     "jpg": { "type": "string", "description": "Optional redline JPEG output path" },
-                    "pdf": { "type": "string", "description": "Optional redline vector PDF output path" }
+                    "pdf": { "type": "string", "description": "Optional redline vector PDF output path" },
+                    "theme": { "type": "string", "enum": ["color", "dark", "bw"], "default": "color" }
                 },
                 "required": ["file_a", "file_b"]
             }

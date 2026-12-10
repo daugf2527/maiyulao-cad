@@ -278,19 +278,78 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
             path.display()
         ));
     }
+    decode_raster_image_from_bytes(&bytes, path.to_path_buf(), Some(path))
+}
 
-    let guessed = ImageReader::new(Cursor::new(&bytes))
+/// Safely decode in-memory raster image bytes (PNG/JPEG/BMP/TIFF/WebP, or headerless Windows DIB)
+/// into premultiplied RGBA8 (top-down row-major).
+pub fn decode_raster_image_from_bytes(
+    raw_bytes: &[u8],
+    source_label: PathBuf,
+    ext_hint_path: Option<&Path>,
+) -> Result<DecodedRasterImage, String> {
+    if raw_bytes.is_empty() {
+        return Err(format!("raster image bytes empty for {}", source_label.display()));
+    }
+    if (raw_bytes.len() as u64) > MAX_RASTER_FILE_BYTES {
+        return Err(format!(
+            "raster image {} exceeds MAX_RASTER_FILE_BYTES ({} > {})",
+            source_label.display(),
+            raw_bytes.len(),
+            MAX_RASTER_FILE_BYTES
+        ));
+    }
+
+    // Wrap headerless Windows BITMAPINFOHEADER / BITMAPCOREHEADER DIBs in a 14-byte BMP file header
+    let _wrapped_bmp_storage: Vec<u8>;
+    let bytes: &[u8] = if !raw_bytes.starts_with(b"BM")
+        && raw_bytes.len() >= 40
+        && matches!(
+            u32::from_le_bytes([raw_bytes[0], raw_bytes[1], raw_bytes[2], raw_bytes[3]]),
+            40 | 52 | 56 | 108 | 124
+        ) {
+        let total_size = 14usize.saturating_add(raw_bytes.len()) as u32;
+        let hdr_sz = u32::from_le_bytes([raw_bytes[0], raw_bytes[1], raw_bytes[2], raw_bytes[3]]);
+        let bpp = u16::from_le_bytes([raw_bytes[14], raw_bytes[15]]);
+        let clr_used = u32::from_le_bytes([raw_bytes[32], raw_bytes[33], raw_bytes[34], raw_bytes[35]]);
+        let palette_entries = if clr_used > 0 {
+            clr_used
+        } else if bpp <= 8 {
+            1u32 << bpp
+        } else {
+            0
+        };
+        let off_bits = 14u32.saturating_add(hdr_sz).saturating_add(palette_entries.saturating_mul(4));
+        let mut buf = Vec::with_capacity(14 + raw_bytes.len());
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&total_size.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&off_bits.to_le_bytes());
+        buf.extend_from_slice(raw_bytes);
+        _wrapped_bmp_storage = buf;
+        &_wrapped_bmp_storage
+    } else {
+        raw_bytes
+    };
+
+    let guessed = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|e| format!("failed to probe image format for {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to probe image format for {}: {e}", source_label.display()))?;
 
     let format = match guessed.format() {
         Some(fmt) => fmt,
-        None => ImageFormat::from_path(path).map_err(|e| {
-            format!(
-                "unable to detect image format for {}: {e}",
-                path.display()
-            )
-        })?,
+        None => {
+            if let Some(p) = ext_hint_path {
+                ImageFormat::from_path(p).map_err(|e| {
+                    format!("unable to detect image format for {}: {e}", source_label.display())
+                })?
+            } else {
+                return Err(format!(
+                    "unable to detect image format for {}",
+                    source_label.display()
+                ));
+            }
+        }
     };
 
     if !matches!(
@@ -303,11 +362,11 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
     ) {
         return Err(format!(
             "unsupported raster image format {format:?} for {}",
-            path.display()
+            source_label.display()
         ));
     }
 
-    let mut dim_reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut dim_reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_RASTER_DIM);
     limits.max_image_height = Some(MAX_RASTER_DIM);
@@ -316,12 +375,12 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
 
     let (w, h) = dim_reader
         .into_dimensions()
-        .map_err(|e| format!("failed to read dimensions for {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to read dimensions for {}: {e}", source_label.display()))?;
     let total_pixels = (w as u64).saturating_mul(h as u64);
     if w == 0 || h == 0 || total_pixels > MAX_RASTER_PIXELS {
         return Err(format!(
             "raster image {} dimensions {}x{} ({} px) violate cap {}",
-            path.display(),
+            source_label.display(),
             w,
             h,
             total_pixels,
@@ -329,11 +388,11 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
         ));
     }
 
-    let mut dec_reader = ImageReader::with_format(Cursor::new(&bytes), format);
+    let mut dec_reader = ImageReader::with_format(Cursor::new(bytes), format);
     dec_reader.limits(limits);
     let dyn_img = dec_reader
         .decode()
-        .map_err(|e| format!("failed to decode raster image {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to decode raster image {}: {e}", source_label.display()))?;
 
     let rgba = dyn_img.to_rgba8();
     let (actual_w, actual_h) = rgba.dimensions();
@@ -341,7 +400,7 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
     if actual_w == 0 || actual_h == 0 || actual_pixels > MAX_RASTER_PIXELS {
         return Err(format!(
             "decoded raster image {} dimensions {}x{} exceed cap {}",
-            path.display(),
+            source_label.display(),
             actual_w,
             actual_h,
             MAX_RASTER_PIXELS
@@ -368,7 +427,7 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
         width: actual_w,
         height: actual_h,
         rgba_premul: buf,
-        source_path: path.to_path_buf(),
+        source_path: source_label,
     })
 }
 

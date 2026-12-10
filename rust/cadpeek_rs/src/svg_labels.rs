@@ -414,12 +414,20 @@ impl<'a> LabelMeasurer<'a> {
         }
 
         let mut total_w = 0.0f32;
+        let cad_adv = |ch: char, adv: f32| -> f32 {
+            let scaled = adv * wf;
+            if ch == ' ' {
+                scaled.max((quant_h as f32) * 0.56 * wf)
+            } else {
+                scaled
+            }
+        };
         for &ch in &chars {
             let m = *self
                 .glyph_metrics_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.metrics(ch, quant_h as f32));
-            total_w += m.advance_width * wf;
+            total_w += cad_adv(ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -442,7 +450,7 @@ impl<'a> LabelMeasurer<'a> {
                 ly_min = ly_min.min(gy0);
                 ly_max = ly_max.max(gy1);
             }
-            pen_x += m.advance_width * wf;
+            pen_x += cad_adv(ch, m.advance_width);
         }
         if !ly_min.is_finite() || !ly_max.is_finite() {
             ly_min = y_shift - px_h * 0.85;
@@ -1473,6 +1481,11 @@ pub fn export_svg_with_layers(
     let path = Path::new(path_str);
     let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let scene_bbox = if let Some(b) = bbox_override {
+        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
+    } else {
+        prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0))
+    };
     let target_bbox = prepared.framed_bbox(bbox_override);
 
     let theme_mode = match theme {
@@ -1571,7 +1584,12 @@ pub fn export_svg_with_layers(
         size_kb: ((byte_len as f64 / 1024.0) * 100.0).round() / 100.0,
         elements_written: emitter.elements_written,
         text_elements: emitter.text_elements,
-        bbox: [target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3],
+        bbox: crate::round_bbox4_like_inspect([
+            scene_bbox.0,
+            scene_bbox.1,
+            scene_bbox.2,
+            scene_bbox.3,
+        ]),
     })
 }
 

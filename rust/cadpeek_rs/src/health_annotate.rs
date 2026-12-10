@@ -463,6 +463,7 @@ fn evaluate_health_from_inspect(
     inspect: &InspectOutput,
     audit: Option<&AuditOutcome>,
     hygiene: &DocHygieneCounts,
+    layers: &[String],
 ) -> DrawingHealthReport {
     let missing_xref_names: Vec<&str> = inspect
         .xref_status
@@ -470,7 +471,11 @@ fn evaluate_health_from_inspect(
         .filter(|x| !x.found)
         .map(|x| x.block_name.as_str())
         .collect();
-    let layer_zero_count = inspect.layers_counts.get("0").copied().unwrap_or(0);
+    let layer_zero_count = if layers.is_empty() || layers.iter().any(|l| l.trim() == "0") {
+        inspect.layers_counts.get("0").copied().unwrap_or(0)
+    } else {
+        0
+    };
     let overridden_dim_count = audit.map(|a| a.dim_anomalies.len()).unwrap_or(0);
     let table_count = inspect.grid_tables.len() + inspect.native_tables.len();
 
@@ -502,20 +507,106 @@ pub fn compute_health_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<DrawingHealthReport, String> {
+    compute_health_filtered_rs(path_str, layout_arg, auto_rotate, None, &[])
+}
+
+pub fn compute_health_filtered_rs(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<DrawingHealthReport, String> {
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
-    let (doc, _probe, _) = load_cached_doc(Path::new(path_str))?;
+    let p = Path::new(path_str);
+    let (doc, _probe, _) = load_cached_doc(p)?;
     let audit = if inspect.visible_entities > 0 {
-        audit_doc(&doc, layout_arg, auto_rotate).ok()
+        crate::topology::audit_doc_filtered_with_source(
+            &doc,
+            Some(p),
+            layout_arg,
+            auto_rotate,
+            None,
+            bbox_filter,
+            layers,
+        )
+        .ok()
     } else {
         None
     };
     let hygiene = collect_doc_hygiene_counts(&doc, Path::new(path_str), layout_arg);
-    Ok(evaluate_health_from_inspect(
-        path_str,
-        &inspect,
-        audit.as_ref(),
-        &hygiene,
-    ))
+    if bbox_filter.is_none() && layers.is_empty() {
+        return Ok(evaluate_health_from_inspect(
+            path_str,
+            &inspect,
+            audit.as_ref(),
+            &hygiene,
+            layers,
+        ));
+    }
+
+    // Apply spatial/layer filter counts via shared NormalizedScene so `audit` embedded `health` reflects filters.
+    let scene = crate::scene_ir::load_or_build_scene_with_rotate(path_str, layout_arg, auto_rotate)?;
+    let layer_set: std::collections::HashSet<String> = layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let nb = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
+    let mut vis_filtered = 0usize;
+    let mut text_filtered = 0usize;
+    let mut layer_zero_filtered = 0usize;
+    let mut zero_len_filtered = 0usize;
+    for ent in &scene.entities {
+        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some(b) = nb {
+            if ent.bbox[2] < b[0] || ent.bbox[0] > b[2] || ent.bbox[3] < b[1] || ent.bbox[1] > b[3] {
+                continue;
+            }
+        }
+        vis_filtered += 1;
+        if ent.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            text_filtered += 1;
+        }
+        if ent.layer == "0" {
+            layer_zero_filtered += 1;
+        }
+        if matches!(ent.etype.as_str(), "LINE" | "ARC" | "CIRCLE" | "LWPOLYLINE" | "POLYLINE")
+            && ent.length <= 1e-6
+        {
+            zero_len_filtered += 1;
+        }
+    }
+    let missing_xref_names: Vec<&str> = inspect
+        .xref_status
+        .iter()
+        .filter(|x| !x.found)
+        .map(|x| x.block_name.as_str())
+        .collect();
+    let overridden_dim_count = audit.map(|a| a.dim_anomalies.len()).unwrap_or(0);
+    let table_count = inspect.grid_tables.len() + inspect.native_tables.len();
+    let inputs = HealthInputs {
+        file: path_str,
+        layout: &inspect.active_layout,
+        visible_entities: vis_filtered,
+        text_count: text_filtered,
+        table_count,
+        has_bbox: inspect.bbox.is_some() && vis_filtered > 0,
+        has_title_block: inspect.title_block.is_some(),
+        design_notes_empty: text_filtered == 0 && inspect.design_notes.is_empty(),
+        needs_oda_fallback: inspect.needs_oda_fallback,
+        oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
+        overridden_dim_count,
+        missing_xref_names,
+        missing_image_count: hygiene.missing_image_count,
+        layer_zero_count: layer_zero_filtered,
+        missing_shx_fonts: hygiene.missing_shx_fonts.clone(),
+        zero_length_count: zero_len_filtered,
+        unexploded_proxy_count: hygiene.unexploded_proxy_count,
+    };
+    Ok(evaluate_health_inputs(&inputs))
 }
 
 // ===========================================================================

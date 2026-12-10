@@ -1431,12 +1431,20 @@ impl<'a> RasterEmitter<'a> {
             return;
         }
         let mut total_w = 0.0f32;
+        let cad_adv = |ch: char, adv: f32| -> f32 {
+            let scaled = adv * wf;
+            if ch == ' ' {
+                scaled.max((quant_h as f32) * 0.56 * wf)
+            } else {
+                scaled
+            }
+        };
         for &ch in &chars {
             let (m, _) = self
                 .glyph_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += m.advance_width * wf;
+            total_w += cad_adv(ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -1557,7 +1565,7 @@ impl<'a> RasterEmitter<'a> {
                         }
                     }
                 }
-                hpen_x += metrics.advance_width * wf;
+                hpen_x += cad_adv(ch, metrics.advance_width);
             }
         }
 
@@ -1611,7 +1619,7 @@ impl<'a> RasterEmitter<'a> {
                     }
                 }
             }
-            pen_x += metrics.advance_width * wf;
+            pen_x += cad_adv(ch, metrics.advance_width);
         }
 
         if underlined && total_w > 1.5 {
@@ -2102,7 +2110,7 @@ pub(crate) fn scalloped_revcloud_pts(lx: f32, ty: f32, rx: f32, by: f32) -> Vec<
 
 /// Compute the outlier-trimmed robust viewport bounding box `(xmin, ymin, xmax, ymax)`
 /// using the unified `PreparedLayout` framing logic.
-pub(crate) fn compute_robust_bbox_for_doc(
+pub fn compute_robust_bbox_for_doc(
     doc: &CadDocument,
     path: &Path,
     layout_arg: &str,
@@ -2259,6 +2267,11 @@ pub fn render_file_with_layers(
     let path = Path::new(path_str);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let scene_bbox = if let Some(b) = bbox_override {
+        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
+    } else {
+        prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0))
+    };
     let target_bbox = prepared.framed_bbox(bbox_override);
 
     let mut fallback_reason: Option<String> = None;
@@ -2391,6 +2404,12 @@ pub fn render_file_with_layers(
     }
 
     let size_kb = encode_pixmap_jpeg(&emitter.pixmap, Path::new(out_path_str), max_kb)?;
+    let out_bb = crate::round_bbox4_like_inspect([
+        scene_bbox.0,
+        scene_bbox.1,
+        scene_bbox.2,
+        scene_bbox.3,
+    ]);
     Ok(RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -2398,7 +2417,7 @@ pub fn render_file_with_layers(
         width: vp.width,
         height: vp.height,
         size_kb,
-        bbox: [target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3],
+        bbox: out_bb,
         doc_cache_hit: doc_hit,
         visible_entities: prepared.visible_entities,
         drawn_primitives: emitter.drawn,

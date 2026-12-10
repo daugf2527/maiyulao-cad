@@ -33,7 +33,6 @@ use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
@@ -44,7 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const MAX_MINSERT_GRID: usize = 200;
 
 /// Unified nested BLOCK / XREF recursion depth cap across all traversal pipelines.
-pub const MAX_BLOCK_DEPTH: usize = 8;
+pub const MAX_BLOCK_DEPTH: usize = 64;
 
 /// Normalized scale & unit context computed for a drawing sheet so thresholds scale cleanly
 /// from meter/inch layouts to millimeter detail sheets without hardcoded world-unit constants.
@@ -935,12 +934,43 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         Err(_) => Err("acadrust panicked while reading CAD file".to_string()),
         Ok(Err(e)) => Err(e),
         Ok(Ok((doc, skipped, recovered, diag_count))) => {
+            let mut tz = tz;
+            let mut markers = markers;
+            let mut seen_markers: HashSet<String> = markers.iter().cloned().collect();
             let mut unknown_entities = 0usize;
             let mut extended_entities = 0usize;
             for e in doc.entities() {
                 match e {
-                    EntityType::Unknown(_) => unknown_entities += 1,
-                    EntityType::Extended(_) => extended_entities += 1,
+                    EntityType::Unknown(u) => {
+                        unknown_entities += 1;
+                        let up = u.dxf_name.to_ascii_uppercase();
+                        if up.starts_with("TCH_")
+                            || up.starts_with("TDB")
+                            || up.contains("TARCH")
+                            || up.contains("TIANZHENG")
+                        {
+                            tz = true;
+                            if seen_markers.insert(u.dxf_name.clone()) && markers.len() < 16 {
+                                markers.push(u.dxf_name.clone());
+                            }
+                        }
+                    }
+                    EntityType::Extended(ext) => {
+                        extended_entities += 1;
+                        if let acadrust::entities::ExtendedEntityData::Proxy(ref p) = ext.data {
+                            let up = p.dxf_subclass.to_ascii_uppercase();
+                            if up.starts_with("TCH_")
+                                || up.starts_with("TDB")
+                                || up.contains("TARCH")
+                                || up.contains("TIANZHENG")
+                            {
+                                tz = true;
+                                if seen_markers.insert(p.dxf_subclass.clone()) && markers.len() < 16 {
+                                    markers.push(p.dxf_subclass.clone());
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2299,6 +2329,13 @@ pub(crate) fn entity_bbox_rotated_indexed(
 }
 
 pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
+    compute_smart_bbox_unrounded_rs(boxes)
+        .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax))
+}
+
+pub(crate) fn compute_smart_bbox_unrounded_rs(
+    boxes: &[(f64, f64, f64, f64)],
+) -> Option<(f64, f64, f64, f64)> {
     if boxes.is_empty() {
         return None;
     }
@@ -2313,7 +2350,7 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
             xmax = xmax.max(x1);
             ymax = ymax.max(y1);
         }
-        return Some(BBoxDict::from_bounds(xmin, ymin, xmax, ymax));
+        return Some((xmin, ymin, xmax, ymax));
     }
 
     // Match Python cadpeek.geometry.compute_smart_bbox: P10-P90 fence + 5-iter gap trim on endpoint coords
@@ -2368,10 +2405,59 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
     let ref_span_x = span_x.max(span_y * 0.45);
     let ref_span_y = span_y.max(span_x * 0.45);
 
-    let lo_x = p10_x - ref_span_x * 1.8;
-    let hi_x = p90_x + ref_span_x * 1.8;
-    let lo_y = p10_y - ref_span_y * 1.8;
-    let hi_y = p90_y + ref_span_y * 1.8;
+    let mut lo_x = p10_x - ref_span_x * 1.8;
+    let mut hi_x = p90_x + ref_span_x * 1.8;
+    let mut lo_y = p10_y - ref_span_y * 1.8;
+    let mut hi_y = p90_y + ref_span_y * 1.8;
+
+    // Preserve enclosing sheet borders around sparse-corner sheets (e.g. right-aligned title-block templates)
+    // when >= 2 widely separated edge lines bridge from the dense core across [lo_x..hi_x] / [lo_y..hi_y].
+    let core_h = (p90_y - p10_y).max(raw_h * 0.5).max(1e-9);
+    let core_w = (p90_x - p10_x).max(raw_w * 0.5).max(1e-9);
+    let max_frame_w = core_h.max(span_y) * 6.0;
+    let max_frame_h = core_w.max(span_x) * 6.0;
+    let mut left_br = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+    let mut right_br = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut bot_br = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
+    let mut top_br = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(bx0, by0, bx1, by1) in boxes {
+        if by1 >= lo_y && by0 <= hi_y && (bx1 - bx0) <= max_frame_w && (by1 - by0) <= core_h * 0.15 {
+            if bx0 < lo_x && bx1 >= p10_x {
+                left_br.0 = left_br.0.min(by0);
+                left_br.1 = left_br.1.max(by1);
+                left_br.2 = left_br.2.min(bx0);
+            }
+            if bx1 > hi_x && bx0 <= p90_x {
+                right_br.0 = right_br.0.min(by0);
+                right_br.1 = right_br.1.max(by1);
+                right_br.2 = right_br.2.max(bx1);
+            }
+        }
+        if bx1 >= lo_x && bx0 <= hi_x && (by1 - by0) <= max_frame_h && (bx1 - bx0) <= core_w * 0.15 {
+            if by0 < lo_y && by1 >= p10_y {
+                bot_br.0 = bot_br.0.min(bx0);
+                bot_br.1 = bot_br.1.max(bx1);
+                bot_br.2 = bot_br.2.min(by0);
+            }
+            if by1 > hi_y && by0 <= p90_y {
+                top_br.0 = top_br.0.min(bx0);
+                top_br.1 = top_br.1.max(bx1);
+                top_br.2 = top_br.2.max(by1);
+            }
+        }
+    }
+    if left_br.2.is_finite() && (left_br.1 - left_br.0) >= core_h * 0.65 {
+        lo_x = lo_x.min(left_br.2);
+    }
+    if right_br.2.is_finite() && (right_br.1 - right_br.0) >= core_h * 0.65 {
+        hi_x = hi_x.max(right_br.2);
+    }
+    if bot_br.2.is_finite() && (bot_br.1 - bot_br.0) >= core_w * 0.65 {
+        lo_y = lo_y.min(bot_br.2);
+    }
+    if top_br.2.is_finite() && (top_br.1 - top_br.0) >= core_w * 0.65 {
+        hi_y = hi_y.max(top_br.2);
+    }
 
     let mut cur_x: Vec<f64> = pts_x.iter().copied().filter(|&x| x >= lo_x && x <= hi_x).collect();
     if cur_x.len() < 4 {
@@ -2410,12 +2496,37 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
             || (gx > w * 0.28 && maj_x >= 0.88)
             || (gx > w * 0.14 && maj_x >= 0.985)
         {
-            if lx >= rx {
-                cur_x.truncate(ix);
-            } else {
-                cur_x = cur_x.split_off(ix);
+            let gap_lo = cur_x[ix - 1];
+            let gap_hi = cur_x[ix];
+            let cy0 = cur_y[0];
+            let cy1 = cur_y[cur_y.len() - 1];
+            let ch = (cy1 - cy0).max(1e-9);
+            let mut br_y_min = f64::INFINITY;
+            let mut br_y_max = f64::NEG_INFINITY;
+            let mut br_count = 0usize;
+            for &(bx0, by0, bx1, by1) in boxes {
+                if by1 < cy0 - ch * 0.05 || by0 > cy1 + ch * 0.05 {
+                    continue;
+                }
+                if bx0 <= gap_lo + 1e-6
+                    && bx1 >= gap_hi - 1e-6
+                    && (bx1 - bx0) >= w * 0.65
+                {
+                    br_count += 1;
+                    br_y_min = br_y_min.min(by0);
+                    br_y_max = br_y_max.max(by1);
+                }
             }
-            changed = true;
+            let frame_enclosing_x =
+                br_count >= 1 && (br_y_max - br_y_min) >= ch * 0.65;
+            if !frame_enclosing_x {
+                if lx >= rx {
+                    cur_x.truncate(ix);
+                } else {
+                    cur_x = cur_x.split_off(ix);
+                }
+                changed = true;
+            }
         }
 
         let mut gy = 0.0f64;
@@ -2435,12 +2546,37 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
             || (gy > h * 0.28 && maj_y >= 0.88)
             || (gy > h * 0.14 && maj_y >= 0.985)
         {
-            if by >= ty {
-                cur_y.truncate(iy);
-            } else {
-                cur_y = cur_y.split_off(iy);
+            let gap_lo = cur_y[iy - 1];
+            let gap_hi = cur_y[iy];
+            let cx0 = cur_x[0];
+            let cx1 = cur_x[cur_x.len() - 1];
+            let cw = (cx1 - cx0).max(1e-9);
+            let mut br_x_min = f64::INFINITY;
+            let mut br_x_max = f64::NEG_INFINITY;
+            let mut br_count = 0usize;
+            for &(bx0, by0, bx1, by1) in boxes {
+                if bx1 < cx0 - cw * 0.05 || bx0 > cx1 + cw * 0.05 {
+                    continue;
+                }
+                if by0 <= gap_lo + 1e-6
+                    && by1 >= gap_hi - 1e-6
+                    && (by1 - by0) >= h * 0.65
+                {
+                    br_count += 1;
+                    br_x_min = br_x_min.min(bx0);
+                    br_x_max = br_x_max.max(bx1);
+                }
             }
-            changed = true;
+            let frame_enclosing_y =
+                br_count >= 1 && (br_x_max - br_x_min) >= cw * 0.65;
+            if !frame_enclosing_y {
+                if by >= ty {
+                    cur_y.truncate(iy);
+                } else {
+                    cur_y = cur_y.split_off(iy);
+                }
+                changed = true;
+            }
         }
 
         if !changed {
@@ -2455,7 +2591,7 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
     if (xmax - xmin) < 1e-9 || (ymax - ymin) < 1e-9 {
         return None;
     }
-    Some(BBoxDict::from_bounds(xmin, ymin, xmax, ymax))
+    Some((xmin, ymin, xmax, ymax))
 }
 
 /// True Cox-de Boor rational/non-rational B-spline evaluator for DXF/DWG `SPLINE` entities.
@@ -2541,130 +2677,6 @@ pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
 }
 
 // ---------------------------------------------------------------------------
-// Exact 2D geometry length & area helpers (matching Python stats.py)
-// ---------------------------------------------------------------------------
-fn bulge_segment_length_and_area(p0: (f64, f64), p1: (f64, f64), bulge: f64) -> (f64, f64) {
-    let chord = (p1.0 - p0.0).hypot(p1.1 - p0.1);
-    if chord < 1e-12 {
-        return (0.0, 0.0);
-    }
-    if bulge.abs() < 1e-9 {
-        return (chord, 0.0);
-    }
-    let theta = 4.0 * bulge.atan();
-    let sin_half = (0.5 * theta).sin();
-    if sin_half.abs() < 1e-12 {
-        return (chord, 0.0);
-    }
-    let r = (chord / (2.0 * sin_half)).abs();
-    let arc_len = r * theta.abs();
-    // Signed circular segment area contribution (CCW positive)
-    let seg_area = 0.5 * r * r * (theta - theta.sin());
-    (arc_len, seg_area)
-}
-
-fn poly_length_and_area(pts: &[((f64, f64), f64)], closed: bool) -> (f64, f64) {
-    let n = pts.len();
-    if n < 2 {
-        return (0.0, 0.0);
-    }
-    let segs = if closed { n } else { n - 1 };
-    let mut total_len = 0.0;
-    let mut shoelace2 = 0.0;
-    let mut bulge_area = 0.0;
-
-    for i in 0..segs {
-        let (p0, bulge) = pts[i];
-        let (p1, _) = pts[(i + 1) % n];
-        let (sl, sa) = bulge_segment_length_and_area(p0, p1, bulge);
-        total_len += sl;
-        if closed {
-            shoelace2 += p0.0 * p1.1 - p1.0 * p0.1;
-            bulge_area += sa;
-        }
-    }
-    let area = if closed {
-        (0.5 * shoelace2 + bulge_area).abs()
-    } else {
-        0.0
-    };
-    (total_len, area)
-}
-
-fn entity_length_and_area(e: &EntityType) -> (f64, f64) {
-    match e {
-        EntityType::Line(l) => ((l.end.x - l.start.x).hypot(l.end.y - l.start.y), 0.0),
-        EntityType::Circle(c) => (2.0 * PI * c.radius.abs(), PI * c.radius * c.radius),
-        EntityType::Arc(a) => {
-            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(2.0 * PI);
-            if sweep < 1e-12 {
-                sweep = 2.0 * PI;
-            }
-            (a.radius.abs() * sweep, 0.0)
-        }
-        EntityType::Ellipse(el) => {
-            let a = el.major_axis.x.hypot(el.major_axis.y);
-            let b = a * el.minor_axis_ratio.abs();
-            let full = (el.end_parameter - el.start_parameter).abs();
-            let frac = (full / (2.0 * PI)).clamp(0.0, 1.0);
-            // Ramanujan approximation
-            let h = ((a - b) * (a - b)) / ((a + b) * (a + b)).max(1e-12);
-            let perim = PI * (a + b) * (1.0 + (3.0 * h) / (10.0 + (4.0 - 3.0 * h).sqrt()));
-            let area = if frac > 0.999 { PI * a * b } else { 0.0 };
-            (perim * frac, area)
-        }
-        EntityType::LwPolyline(lp) => {
-            let pts: Vec<((f64, f64), f64)> = lp
-                .vertices
-                .iter()
-                .map(|v| ((v.location.x, v.location.y), v.bulge))
-                .collect();
-            let closed = lp.is_closed
-                || (pts.len() >= 3
-                    && (pts[0].0 .0 - pts[pts.len() - 1].0 .0)
-                        .hypot(pts[0].0 .1 - pts[pts.len() - 1].0 .1)
-                        < 1e-6);
-            poly_length_and_area(&pts, closed)
-        }
-        EntityType::Polyline2D(p) => {
-            let pts: Vec<((f64, f64), f64)> = p
-                .vertices
-                .iter()
-                .map(|v| ((v.location.x, v.location.y), v.bulge))
-                .collect();
-            let closed = p.flags.is_closed();
-            poly_length_and_area(&pts, closed)
-        }
-        EntityType::Polyline3D(p) => {
-            let pts: Vec<((f64, f64), f64)> = p
-                .vertices
-                .iter()
-                .map(|v| ((v.position.x, v.position.y), 0.0))
-                .collect();
-            poly_length_and_area(&pts, p.flags.closed)
-        }
-        EntityType::Polyline(p) => {
-            let pts: Vec<((f64, f64), f64)> = p
-                .vertices
-                .iter()
-                .map(|v| ((v.location.x, v.location.y), 0.0))
-                .collect();
-            poly_length_and_area(&pts, p.flags.is_closed())
-        }
-        EntityType::Spline(sp) => {
-            let pts = eval_spline_2d(sp);
-            let mut len = 0.0;
-            for w in pts.windows(2) {
-                len += (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
-            }
-            (len, 0.0)
-        }
-        EntityType::Hatch(h) => (0.0, h.area().unwrap_or(0.0).abs()),
-        _ => (0.0, 0.0),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Serializable JSON outputs
 // ---------------------------------------------------------------------------
 #[derive(Serialize, Clone)]
@@ -2678,7 +2690,7 @@ pub struct BBoxDict {
 }
 
 impl BBoxDict {
-    fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
+    pub(crate) fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
         let span = (xmax - xmin).abs().max((ymax - ymin).abs());
         let factor = if span < 5.0 { 1_000_000.0 } else { 100.0 };
         let r = |v: f64| (v * factor).round() / factor;
@@ -2691,6 +2703,11 @@ impl BBoxDict {
             height: r(ymax - ymin),
         }
     }
+}
+
+pub(crate) fn round_bbox4_like_inspect(b: [f64; 4]) -> [f64; 4] {
+    let bb = BBoxDict::from_bounds(b[0], b[1], b[2], b[3]);
+    [bb.xmin, bb.ymin, bb.xmax, bb.ymax]
 }
 
 #[derive(Serialize, Clone)]
@@ -2978,7 +2995,10 @@ fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option
         if s.chars().count() < 2 || s.chars().count() > 60 {
             continue;
         }
-        let max_gap = (row_h * 2.5).max(t.height.abs() * 3.8).max(15.0);
+        let max_gap = (row_h * 3.8)
+            .max(t.height.abs() * 3.8)
+            .max(row_h * 0.5)
+            .max(1e-4);
         let dy = t.cy - ty1;
         if dy <= 0.0 || dy > max_gap {
             continue;
@@ -3024,6 +3044,8 @@ pub struct UnitMismatchWarning {
     pub header_insunits: i16,
     pub header_unit: String,
     pub declared_unit: String,
+    pub header_scale_to_m: f64,
+    pub declared_scale_to_m: f64,
     pub suggested_length_scale_to_m: f64,
     pub suggested_area_scale_to_m2: f64,
     pub area_ratio_vs_header: f64,
@@ -3106,6 +3128,8 @@ pub fn detect_unit_mismatch_from_texts<'a>(
         header_insunits,
         header_unit: hdr_name.to_string(),
         declared_unit: decl_name.to_string(),
+        header_scale_to_m: hdr_area_m2.sqrt(),
+        declared_scale_to_m: decl_len_m,
         suggested_length_scale_to_m: decl_len_m,
         suggested_area_scale_to_m2: decl_area_m2,
         area_ratio_vs_header: (ratio * 10000.0).round() / 10000.0,
@@ -3188,6 +3212,8 @@ pub struct InspectOutput {
     pub missing_shx_fonts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
+    #[serde(default)]
+    pub depth_truncated_count: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -3217,10 +3243,18 @@ pub struct StatsOutput {
     pub total_inserts: usize,
     pub total_linear_length: f64,
     pub total_closed_area: f64,
+    #[serde(default)]
+    pub total_net_area: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_net_area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_net_area_m2_declared: Option<f64>,
     pub by_block: Vec<BlockStatRow>,
     pub by_layer: Vec<LayerStatRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
+    #[serde(default)]
+    pub depth_truncated_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -3229,6 +3263,60 @@ pub struct StatsOutput {
 pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Result<InspectOutput, String> {
     let cached = load_cad_doc_cached(path_str)?;
     inspect_doc_rs(path_str, &cached.doc, cached.probe.clone(), layout_arg, auto_rotate)
+}
+
+fn count_block_depth_truncated_rec(
+    doc: &CadDocument,
+    block_name: &str,
+    layer_states: &HashMap<String, LayerState>,
+    depth: usize,
+    stack: &mut Vec<String>,
+) -> usize {
+    if depth >= MAX_BLOCK_DEPTH {
+        return 1;
+    }
+    if stack.iter().any(|s| s.eq_ignore_ascii_case(block_name)) {
+        return 0;
+    }
+    let Some(br) = doc.block_records.get(block_name) else {
+        return 0;
+    };
+    stack.push(block_name.to_string());
+    let mut trunc = 0usize;
+    for &h in &br.entity_handles {
+        let Some(e) = doc.get_entity(h) else {
+            continue;
+        };
+        if !entity_is_visible(e, layer_states) {
+            continue;
+        }
+        if let EntityType::Insert(ins) = e {
+            trunc += count_block_depth_truncated_rec(
+                doc,
+                &ins.block_name,
+                layer_states,
+                depth + 1,
+                stack,
+            );
+        }
+    }
+    stack.pop();
+    trunc
+}
+
+fn count_block_depth_truncated(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+) -> usize {
+    let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
+    let mut trunc = 0usize;
+    for &e in ents {
+        if let EntityType::Insert(ins) = e {
+            trunc += count_block_depth_truncated_rec(doc, &ins.block_name, layer_states, 0, &mut stack);
+        }
+    }
+    trunc
 }
 
 /// Inspect an already-loaded [`CadDocument`] without inserting it into [`CORE_DOC_CACHE`].
@@ -4284,19 +4372,8 @@ pub fn inspect_doc_rs(
         }
     }
 
-    // Deduplicate nearby identical texts
-    texts.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
-    let mut dedup_texts: Vec<TextItem> = Vec::with_capacity(texts.len());
-    for it in texts {
-        let dup = dedup_texts
-            .iter()
-            .rev()
-            .take(32)
-            .any(|d| (it.x - d.x).abs() < 0.5 && (it.y - d.y).abs() < 0.5 && it.text == d.text);
-        if !dup {
-            dedup_texts.push(it);
-        }
-    }
+    // Deduplicate nearby identical texts (scale-adaptive to glyph height) & stitch collinear single-char numeric tokens
+    let dedup_texts = dedup_and_stitch_texts_rs(texts);
     dims.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
 
     let xrefs: Vec<String> = doc
@@ -4306,34 +4383,15 @@ pub fn inspect_doc_rs(
         .map(|b| b.name.clone())
         .collect();
 
-    // If drawing is wrapped inside 1..4 top-level INSERT blocks (e.g. 10-15), expand child boxes for smart bbox
-    let mut smart_boxes = boxes;
-    if visible_entities <= 4 {
-        let mut expanded = Vec::new();
-        for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
-                continue;
-            }
-            if let EntityType::Insert(ins) = e {
-                if resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins).is_none() {
-                    expand_insert_boxes_for_smart_bbox(
-                        doc,
-                        ins,
-                        &layer_states,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                        0,
-                        &mut expanded,
-                    );
-                }
-            }
-        }
-        if expanded.len() >= 12 {
-            smart_boxes = expanded;
-        }
-    }
-    let bbox = compute_smart_bbox_rs(&smart_boxes);
+    // Canonical sheet bbox from PreparedLayout (unified across inspect, render, pdf, tiles —
+    // includes resolved XREFs, PaperSpace viewports, and child-expanded single-INSERT drawings).
+    let _ = boxes;
+    let prepared_for_bbox =
+        rich_ir::PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true).ok();
+    let bbox = prepared_for_bbox
+        .as_ref()
+        .and_then(|p| p.smart_bbox)
+        .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax));
 
     // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables
     let text_rows = build_text_rows_rs(&dedup_texts);
@@ -4538,7 +4596,7 @@ pub fn inspect_doc_rs(
             if ps_texts.is_empty() && ps_native_tables.is_empty() {
                 continue;
             }
-            ps_texts.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+            let ps_texts = dedup_and_stitch_texts_rs(ps_texts);
             let ps_bbox = compute_smart_bbox_rs(&ps_boxes);
             let (mut ps_grid_tables, ps_gt_tot, ps_gt_trunc, _) = extract_grid_tables_rs(
                 doc,
@@ -4657,6 +4715,21 @@ pub fn inspect_doc_rs(
         .collect();
     let stitched_tables = advanced_tables::stitch_split_tables_rs(&grid_tables, &native_tables);
     let ole_tables = advanced_tables::extract_ole_tables_for_layout_rs(doc, &raw_layout, &layer_states);
+    let unrendered_ole = ole_tables.iter().filter(|o| !o.extracted).count();
+    let (needs_oda_fallback, oda_fallback_reason) = if needs_oda_fallback {
+        (needs_oda_fallback, oda_fallback_reason)
+    } else if unrendered_ole > 0 {
+        (true, Some(format!("ole2frame_unrendered({unrendered_ole})")))
+    } else if probe.tianzheng_suspected {
+        (true, Some("tianzheng_suspected".to_string()))
+    } else if probe.unknown_entities > 0 {
+        (
+            true,
+            Some(format!("unknown_entities({})", probe.unknown_entities)),
+        )
+    } else {
+        (false, None)
+    };
     let xref_status = fidelity_ext::collect_xref_status_rs(doc, path);
 
     // Missing SHX font telemetry (check referenced TextStyle .shx names against CADPEEK_SHX_DIR / standard dirs)
@@ -4694,6 +4767,11 @@ pub fn inspect_doc_rs(
             .map(|n| n.text.as_str())
             .chain(dedup_texts.iter().map(|t| t.text.as_str())),
     );
+
+    let depth_truncated_count = count_block_depth_truncated(doc, &ents, &layer_states);
+    if depth_truncated_count > 0 {
+        warning_counts.insert("block_depth_truncated".to_string(), depth_truncated_count);
+    }
 
     Ok(InspectOutput {
         probe,
@@ -4733,7 +4811,192 @@ pub fn inspect_doc_rs(
         xref_status,
         missing_shx_fonts,
         unit_mismatch_warning,
+        depth_truncated_count,
     })
+}
+
+fn is_single_numeric_token_char(s: &str) -> bool {
+    let mut cs = s.trim().chars();
+    let Some(c) = cs.next() else {
+        return false;
+    };
+    cs.next().is_none()
+        && (c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':' | 'm' | 'M' | '%'))
+}
+
+fn looks_like_stitched_numeric_value(s: &str) -> bool {
+    let digits = s.chars().filter(|c| c.is_ascii_digit()).count();
+    if digits < 2 || s.len() < 3 || s.len() > 24 {
+        return false;
+    }
+    let body = s.trim_end_matches(|c| matches!(c, 'm' | 'M' | '%'));
+    if body.is_empty() {
+        return false;
+    }
+    let first = body.chars().next().unwrap_or('\0');
+    if !(first.is_ascii_digit() || first == '+' || first == '-') {
+        return false;
+    }
+    (body.contains('.') || body.contains(':') || digits >= 3)
+        && body
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':'))
+}
+
+fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
+    let single_indices: Vec<usize> = texts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            (t.etype != "ACAD_TABLE_CELL"
+                && t.height.abs() > 1e-6
+                && is_single_numeric_token_char(&t.text))
+            .then_some(i)
+        })
+        .collect();
+    if single_indices.len() < 3 {
+        return;
+    }
+    let mut consumed = vec![false; texts.len()];
+    let mut added: Vec<TextItem> = Vec::new();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    for &i in &single_indices {
+        if consumed[i] {
+            continue;
+        }
+        let ti = &texts[i];
+        let hi = ti.height.abs();
+        let max_step = hi * 1.85;
+        let min_step = hi * 0.15;
+
+        // Find nearest compatible neighbor to establish baseline ray direction
+        let mut best_j: Option<(usize, f64)> = None;
+        for &j in &single_indices {
+            if j == i || consumed[j] {
+                continue;
+            }
+            let tj = &texts[j];
+            if !tj.layer.eq_ignore_ascii_case(&ti.layer) {
+                continue;
+            }
+            let hj = tj.height.abs();
+            if hj < hi * 0.65 || hj > hi * 1.55 {
+                continue;
+            }
+            let d = (tj.x - ti.x).hypot(tj.y - ti.y);
+            if d >= min_step && d <= max_step {
+                if best_j.is_none_or(|(_, bd)| d < bd) {
+                    best_j = Some((j, d));
+                }
+            }
+        }
+        let Some((j, d0)) = best_j else {
+            continue;
+        };
+        let mut ux = (texts[j].x - ti.x) / d0;
+        let mut uy = (texts[j].y - ti.y) / d0;
+        // Canonicalize direction to reading order: left-to-right (or bottom-to-top when vertical)
+        if ux < -0.1 || (ux.abs() <= 0.1 && uy < 0.0) {
+            ux = -ux;
+            uy = -uy;
+        }
+        let perp_tol = hi * 0.38;
+
+        let mut candidates: Vec<(usize, f64)> = single_indices
+            .iter()
+            .copied()
+            .filter_map(|k| {
+                if consumed[k] {
+                    return None;
+                }
+                let tk = &texts[k];
+                if !tk.layer.eq_ignore_ascii_case(&ti.layer) {
+                    return None;
+                }
+                let hk = tk.height.abs();
+                if hk < hi * 0.65 || hk > hi * 1.55 {
+                    return None;
+                }
+                let dx = tk.x - ti.x;
+                let dy = tk.y - ti.y;
+                let proj = dx * ux + dy * uy;
+                let perp = (dx * (-uy) + dy * ux).abs();
+                (perp <= perp_tol).then_some((k, proj))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let Some(pos_i) = candidates.iter().position(|&(k, _)| k == i) else {
+            continue;
+        };
+        let mut lo = pos_i;
+        while lo > 0 && (candidates[lo].1 - candidates[lo - 1].1) <= max_step
+            && (candidates[lo].1 - candidates[lo - 1].1) >= min_step
+        {
+            lo -= 1;
+        }
+        let mut hi_idx = pos_i;
+        while hi_idx + 1 < candidates.len()
+            && (candidates[hi_idx + 1].1 - candidates[hi_idx].1) <= max_step
+            && (candidates[hi_idx + 1].1 - candidates[hi_idx].1) >= min_step
+        {
+            hi_idx += 1;
+        }
+        if hi_idx - lo + 1 < 3 {
+            continue;
+        }
+        let run = &candidates[lo..=hi_idx];
+        let joined: String = run.iter().map(|&(k, _)| texts[k].text.trim()).collect();
+        if !looks_like_stitched_numeric_value(&joined) {
+            continue;
+        }
+        let first = &texts[run[0].0];
+        let last = &texts[run[run.len() - 1].0];
+        for &(k, _) in run {
+            consumed[k] = true;
+        }
+        added.push(TextItem {
+            x: first.x,
+            y: first.y,
+            cx: 0.5 * (first.cx + last.cx),
+            cy: 0.5 * (first.cy + last.cy),
+            text: joined,
+            etype: "STITCHED_TOKEN".to_string(),
+            layer: first.layer.clone(),
+            aci: first.aci,
+            height: r2(first.height),
+            handle: first.handle.clone(),
+        });
+    }
+
+    if added.is_empty() {
+        return;
+    }
+    let mut kept: Vec<TextItem> = texts
+        .drain(..)
+        .enumerate()
+        .filter_map(|(i, t)| (!consumed[i]).then_some(t))
+        .collect();
+    kept.extend(added);
+    kept.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    *texts = kept;
+}
+
+fn dedup_and_stitch_texts_rs(mut texts: Vec<TextItem>) -> Vec<TextItem> {
+    texts.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut dedup_texts: Vec<TextItem> = Vec::with_capacity(texts.len());
+    for it in texts {
+        let dup = dedup_texts.iter().rev().take(32).any(|d| {
+            let tol = (it.height.abs().max(d.height.abs()) * 0.15).clamp(1e-4, 0.5);
+            (it.x - d.x).abs() < tol && (it.y - d.y).abs() < tol && it.text == d.text
+        });
+        if !dup {
+            dedup_texts.push(it);
+        }
+    }
+    stitch_collinear_numeric_tokens(&mut dedup_texts);
+    dedup_texts
 }
 
 fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
@@ -4765,19 +5028,41 @@ fn build_text_rows_rs(texts: &[TextItem]) -> Vec<TextRowItem> {
     let mut rows = Vec::with_capacity(groups.len());
     for (gy, mut items) in groups {
         items.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let x_min = items.first().map(|t| t.x).unwrap_or(0.0);
-        let x_max = items.last().map(|t| t.x).unwrap_or(0.0);
-        let line = items
+        let row_h = items
             .iter()
-            .map(|t| t.text.replace('\n', " "))
-            .collect::<Vec<_>>()
-            .join("  |  ");
-        rows.push(TextRowItem {
-            y: r2(gy),
-            x_min: r2(x_min),
-            x_max: r2(x_max),
-            line,
-        });
+            .map(|t| t.height.abs())
+            .filter(|h| h.is_finite() && *h > 1e-6)
+            .fold(med_h, f64::max);
+        let col_break_gap = (row_h * 20.0).max(med_h * 15.0).max(1e-3);
+
+        // Split horizontal blocks across wide whitespace gaps so side-by-side frames/views never glue
+        let mut start = 0usize;
+        for i in 0..items.len() {
+            let split_here = if i + 1 < items.len() {
+                let ih = items[i].height.abs().max(med_h);
+                let est_end = items[i].x + estimate_cad_text_width(&items[i].text, ih, 0.75);
+                (items[i + 1].x - est_end) > col_break_gap
+            } else {
+                true
+            };
+            if split_here {
+                let slice = &items[start..=i];
+                let x_min = slice.first().map(|t| t.x).unwrap_or(0.0);
+                let x_max = slice.last().map(|t| t.x).unwrap_or(0.0);
+                let line = slice
+                    .iter()
+                    .map(|t| t.text.replace('\n', " "))
+                    .collect::<Vec<_>>()
+                    .join("  |  ");
+                rows.push(TextRowItem {
+                    y: r2(gy),
+                    x_min: r2(x_min),
+                    x_max: r2(x_max),
+                    line,
+                });
+                start = i + 1;
+            }
+        }
     }
     rows
 }
@@ -5587,9 +5872,9 @@ fn extract_grid_tables_rs(
             continue;
         }
         let comp_snap = (comp_span * 0.0025).clamp(snap_tol, (med_th * 0.8).max(comp_span * 0.01));
-        let cycles = topology::extract_cycles_from_open_segments(&comp_segs, comp_snap);
+        let cycles = crate::scene_ir::extract_cycles_from_point_segments(&comp_segs, comp_snap);
         for poly in cycles {
-            let area = topology::contour_signed_area(&poly).abs();
+            let area = crate::scene_ir::contour_signed_area(&poly).abs();
             if area <= 0.0 {
                 continue;
             }
@@ -6371,13 +6656,14 @@ fn extract_title_block_rs(
             .filter(|t| t.x >= rx0 && t.y <= ry1 && t.etype != "ACAD_TABLE_CELL")
             .collect();
         if br_texts.len() < 4 && texts.len() <= 40 {
+            let pad = (bb.width.max(bb.height) * 0.002).max(1e-4);
             let in_bb: Vec<&TextItem> = texts
                 .iter()
                 .filter(|t| {
-                    t.x >= bb.xmin - 1.0
-                        && t.x <= bb.xmax + 1.0
-                        && t.y >= bb.ymin - 1.0
-                        && t.y <= bb.ymax + 1.0
+                    t.x >= bb.xmin - pad
+                        && t.x <= bb.xmax + pad
+                        && t.y >= bb.ymin - pad
+                        && t.y <= bb.ymax + pad
                         && t.etype != "ACAD_TABLE_CELL"
                 })
                 .collect();
@@ -6537,8 +6823,51 @@ fn extract_title_block_rs(
             && Some(s) != company.as_deref()
             && Some(s) != project.as_deref()
     };
+    let mut merged_grid_titles: Vec<String> = Vec::new();
+    if let Some(gt) = best_gt {
+        for r in 0..gt.grid.len().saturating_sub(1) {
+            for c in 0..gt.grid[r].len().min(gt.grid[r + 1].len()) {
+                let top = gt.grid[r][c].trim();
+                let bot = gt.grid[r + 1][c].trim();
+                if top.is_empty()
+                    || bot.is_empty()
+                    || top == bot
+                    || is_any_key_label(top)
+                    || is_any_key_label(bot)
+                    || is_title_boilerplate(top)
+                    || is_title_boilerplate(bot)
+                    || is_plausible_date(top)
+                    || is_plausible_date(bot)
+                    || bot.chars().any(|ch| ch.is_ascii_digit())
+                {
+                    continue;
+                }
+                let prev_left_empty = c == 0 || gt.grid[r + 1][c - 1].trim().is_empty();
+                let bot_ends_title = bot.ends_with('图')
+                    || bot.ends_with("示意图")
+                    || bot.ends_with("布置图")
+                    || bot.ends_with("结构图");
+                if (prev_left_empty || bot_ends_title)
+                    && is_valid_title_candidate(top, 2)
+                    && is_valid_title_candidate(bot, 2)
+                {
+                    let combined = format!("{}{}", top, bot);
+                    if is_valid_title_candidate(&combined, 4) {
+                        merged_grid_titles.push(combined);
+                    }
+                }
+            }
+        }
+    }
     let drawing_title = first_field(&["图名", "DRAWING TITLE", "TITLE"])
         .filter(|s| !is_title_boilerplate(s))
+        .or_else(|| {
+            merged_grid_titles
+                .iter()
+                .filter(|s| s.ends_with('图'))
+                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+                .cloned()
+        })
         .or_else(|| {
             all_cells_iter()
                 .find(|s| {
@@ -6549,23 +6878,29 @@ fn extract_title_block_rs(
                         && !s.contains("图号")
                         && !is_title_boilerplate(s)
                 })
-                .or_else(|| {
-                    all_cells_iter()
-                        .filter(|s| is_valid_title_candidate(s, 4))
-                        .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+                .map(String::from)
+        })
+        .or_else(|| {
+            merged_grid_titles
+                .into_iter()
+                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+        })
+        .or_else(|| {
+            all_cells_iter()
+                .filter(|s| is_valid_title_candidate(s, 4))
+                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
+                .map(String::from)
+        })
+        .or_else(|| {
+            // Fallback for concise GB/T 10609.1 mechanical part names (e.g. "低速轴", "大齿轮", "端盖");
+            // material grades (e.g. "45钢", "Q235B", "HT200") contain ASCII digits and are excluded structurally.
+            all_cells_iter()
+                .filter(|s| {
+                    is_valid_title_candidate(s, 2)
+                        && s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                        && !s.chars().any(|c| c.is_ascii_digit())
                 })
-                .or_else(|| {
-                    // Fallback for concise GB/T 10609.1 mechanical part names (e.g. "低速轴", "大齿轮", "端盖")
-                    all_cells_iter()
-                        .filter(|s| {
-                            is_valid_title_candidate(s, 2)
-                                && s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-                                && !s.ends_with("钢")
-                                && !s.starts_with("HT")
-                                && !s.starts_with("QT")
-                        })
-                        .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
-                })
+                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
                 .map(String::from)
         });
     let drawing_no = first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]);
@@ -6595,13 +6930,23 @@ fn extract_design_notes_rs(
     native_tables: &[NativeTableItem],
     title_block: Option<&TitleBlockInfo>,
 ) -> Vec<DesignNoteBlock> {
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let med_th = hs.get(hs.len() / 2).copied().unwrap_or(2.5);
+    let table_pad = (med_th * 0.4).max(1e-4);
     let in_box = |x: f64, y: f64, b: [f64; 4], pad: f64| -> bool {
         x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad
     };
     let in_any_table = |x: f64, y: f64| -> bool {
-        grid_tables.iter().any(|g| in_box(x, y, g.bbox, 1.0))
-            || native_tables.iter().any(|n| in_box(x, y, n.bbox, 1.0))
-            || title_block.map(|tb| in_box(x, y, tb.bbox, 1.0)).unwrap_or(false)
+        grid_tables.iter().any(|g| in_box(x, y, g.bbox, table_pad))
+            || native_tables.iter().any(|n| in_box(x, y, n.bbox, table_pad))
+            || title_block
+                .map(|tb| in_box(x, y, tb.bbox, table_pad))
+                .unwrap_or(false)
     };
     let is_note_header = |s: &str| -> bool {
         let t = s.trim();
@@ -6788,25 +7133,33 @@ pub fn stats_impl(
     region_bbox: Option<(f64, f64, f64, f64)>,
 ) -> Result<StatsOutput, String> {
     let cached = load_cad_doc_cached(path_str)?;
-    let doc = &cached.doc;
     let probe = cached.probe.clone();
-    let layer_states = build_layer_states(doc);
-    let xclip_map = XClipMap::from_doc(doc);
-    let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
-    let ucs_deg = if auto_rotate {
-        detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
-    } else {
-        0.0
+    let unit_mismatch_warning = {
+        let doc = &cached.doc;
+        let layer_states = build_layer_states(doc);
+        let (_raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+        detect_unit_mismatch_for_doc(doc, &ents)
     };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let blk_bboxes = if region_bbox.is_some() {
-        compute_block_bboxes(doc, &layer_states)
-    } else {
-        HashMap::new()
-    };
-    let norm_region = region_bbox.map(|(x0, y0, x1, y1)| (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)));
+    drop(cached);
+
+    let scene = crate::scene_ir::load_or_build_scene_with_rotate(path_str, layout_arg, auto_rotate)?;
+    let layers_vec: Vec<String> = layer_filter
+        .map(|lf| {
+            lf.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let norm_region = region_bbox.map(|(x0, y0, x1, y1)| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
+
+    let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol(
+        &scene,
+        &layers_vec,
+        norm_region,
+        None,
+    );
 
     struct BlkAcc {
         count: usize,
@@ -6825,123 +7178,84 @@ pub fn stats_impl(
     let mut ly_map: HashMap<String, LyAcc> = HashMap::new();
     let mut vis_entities = 0usize;
     let mut total_inserts = 0usize;
-    let mut total_length = 0.0;
-    let mut total_area = 0.0;
+    let mut total_length = 0.0_f64;
 
-    // If whole drawing is wrapped inside 1..4 top-level INSERT blocks (e.g. 10-15), expand 1 level for real length/area stats
-    let top_vis_count = ents.iter().filter(|&&e| entity_is_visible(e, &layer_states)).count();
-    let mut expanded_work: Vec<(&EntityType, f64, usize)> = Vec::with_capacity(ents.len());
-    if top_vis_count <= 4
-        && ents
-            .iter()
-            .any(|&e| entity_is_visible(e, &layer_states) && matches!(e, EntityType::Insert(_)))
-    {
-        for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
-                continue;
-            }
-            if let EntityType::Insert(ins) = e {
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
-                    if br.entity_handles.len() >= 8 {
-                        let sc = 0.5 * (ins.x_scale().abs() + ins.y_scale().abs());
-                        let mult = (ins.row_count.max(1) as usize).min(200)
-                            * (ins.column_count.max(1) as usize).min(200);
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                expanded_work.push((be, sc, mult));
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-            expanded_work.push((e, 1.0, 1));
+    let intersects_nb = |bb: [f64; 4]| -> bool {
+        if let Some(nb) = norm_region {
+            bb[2] >= nb[0] && bb[0] <= nb[2] && bb[3] >= nb[1] && bb[1] <= nb[3]
+        } else {
+            true
         }
-    } else {
-        for &e in &ents {
-            expanded_work.push((e, 1.0, 1));
-        }
-    }
+    };
 
-    for (e, sc, mult) in expanded_work {
-        if !entity_is_visible(e, &layer_states) {
+    for ent in &scene.entities {
+        if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
         }
-        let ly = &e.common().layer;
-        if let Some(lf) = layer_filter {
-            let wanted = lf
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .any(|s| ly.eq_ignore_ascii_case(s));
-            if !wanted {
-                continue;
-            }
+        if !intersects_nb(ent.bbox) {
+            continue;
         }
-        if let Some((rx0, ry0, rx1, ry1)) = norm_region {
-            let Some((x0, y0, x1, y1)) =
-                entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_map), cos_a, sin_a, do_rot)
-            else {
-                continue;
-            };
-            if x1 < rx0 || x0 > rx1 || y1 < ry0 || y0 > ry1 {
-                continue;
-            }
-        }
-
-        vis_entities += mult;
-        let dt = dxftype_name(e);
-        let (elen_raw, earea_raw) = entity_length_and_area(e);
-        let elen = elen_raw * sc * (mult as f64);
-        let earea = earea_raw * sc * sc * (mult as f64);
+        vis_entities += 1;
+        let elen = if matches!(
+            ent.etype.as_str(),
+            "LINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE" | "SPLINE"
+        ) {
+            ent.length
+        } else {
+            0.0
+        };
         total_length += elen;
-        total_area += earea;
-
-        let lacc = ly_map.entry(ly.clone()).or_insert_with(|| LyAcc {
+        let lacc = ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
             entity_count: 0,
             total_length: 0.0,
             closed_area: 0.0,
             types: HashMap::new(),
         });
-        lacc.entity_count += mult;
+        lacc.entity_count += 1;
         lacc.total_length += elen;
-        lacc.closed_area += earea;
-        *lacc.types.entry(dt.to_string()).or_insert(0) += mult;
+        *lacc.types.entry(ent.etype.clone()).or_insert(0) += 1;
+    }
 
-        if let EntityType::Insert(ins) = e {
-            let ins_mult = mult
-                * (ins.row_count.max(1) as usize).min(200)
-                * (ins.column_count.max(1) as usize).min(200);
-            total_inserts += ins_mult;
-            let bname = decode_cad_text_rs(&ins.block_name);
-            let is_dyn = ins.block_name.starts_with("*U");
-            let bacc = blk_map.entry(bname).or_insert_with(|| BlkAcc {
-                count: 0,
-                layers: HashSet::new(),
-                dynamic_count: 0,
-                sample_attribs: Vec::new(),
-            });
-            bacc.count += ins_mult;
-            bacc.layers.insert(ly.clone());
-            if is_dyn {
-                bacc.dynamic_count += ins_mult;
-            }
-            if !ins.attributes.is_empty() && bacc.sample_attribs.len() < 5 {
-                let mut m = HashMap::new();
-                for a in &ins.attributes {
-                    let v = decode_cad_text_rs(&a.value).trim().to_string();
-                    if !v.is_empty() {
-                        m.insert(decode_cad_text_rs(&a.tag), v);
-                    }
-                }
-                if !m.is_empty() {
-                    bacc.sample_attribs.push(m);
-                }
-            }
+    for lacc in ly_map.values_mut() {
+        let _ = lacc;
+    }
+    for (ly_name, acc) in &mut ly_map {
+        if let Some(&net) = loop_summary.by_layer_net_area.get(&ly_name.to_ascii_lowercase()) {
+            acc.closed_area = net;
+        }
+    }
+
+    for bi in &scene.block_instances {
+        if !layer_set.is_empty() && !layer_set.contains(&bi.layer.to_ascii_lowercase()) {
+            continue;
+        }
+        if !intersects_nb(bi.bbox) {
+            continue;
+        }
+        total_inserts += 1;
+        let is_dyn = bi.block_name.starts_with("*U");
+        let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
+            count: 0,
+            layers: HashSet::new(),
+            dynamic_count: 0,
+            sample_attribs: Vec::new(),
+        });
+        bacc.count += 1;
+        bacc.layers.insert(bi.layer.clone());
+        if is_dyn {
+            bacc.dynamic_count += 1;
+        }
+        if !bi.attribs.is_empty() && bacc.sample_attribs.len() < 5 {
+            bacc.sample_attribs.push(bi.attribs.clone());
         }
     }
 
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let total_net_area = r3(loop_summary.total_net_area);
+    let total_net_area_m2 = loop_summary.total_net_area_m2.map(r3);
+    let total_net_area_m2_declared = unit_mismatch_warning
+        .as_ref()
+        .map(|w| r3(loop_summary.total_net_area * w.suggested_area_scale_to_m2));
     let mut by_block: Vec<BlockStatRow> = blk_map
         .into_iter()
         .map(|(block, acc)| {
@@ -6974,19 +7288,21 @@ pub fn stats_impl(
             .then_with(|| a.layer.cmp(&b.layer))
     });
 
-    let unit_mismatch_warning = detect_unit_mismatch_for_doc(doc, &ents);
-
     Ok(StatsOutput {
         probe,
-        active_layout: decode_cad_text_rs(&raw_layout),
-        ucs_deg,
+        active_layout: scene.active_layout.clone(),
+        ucs_deg: scene.ucs_deg,
         total_visible_entities: vis_entities,
         total_inserts,
         total_linear_length: r3(total_length),
-        total_closed_area: r3(total_area),
+        total_closed_area: total_net_area,
+        total_net_area,
+        total_net_area_m2,
+        total_net_area_m2_declared,
         by_block,
         by_layer,
         unit_mismatch_warning,
+        depth_truncated_count: scene.depth_truncated_count,
     })
 }
 
@@ -8432,6 +8748,7 @@ mod tests {
             xref_status: Vec::new(),
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
+            depth_truncated_count: 0,
         };
 
         let full = search_inspect_output(&out, "M10", false, 100).unwrap();
@@ -8824,5 +9141,149 @@ mod tests {
         let bb = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.0);
         let tb = extract_title_block_rs(&[], &[gt], Some(&bb)).expect("title block");
         assert_eq!(tb.drawing_title.as_deref(), Some("低速轴"));
+    }
+
+    #[test]
+    fn test_collinear_elevation_stitching_and_row_column_gap_split() {
+        let mk = |x: f64, y: f64, h: f64, layer: &str, text: &str| TextItem {
+            x,
+            y,
+            cx: x,
+            cy: y,
+            text: text.to_string(),
+            etype: "TEXT".to_string(),
+            layer: layer.to_string(),
+            aci: 7,
+            height: h,
+            handle: None,
+        };
+        // Horizontal fragmented elevation '421.00' + 45-degree rotated '784.000'
+        let mut texts = vec![
+            mk(100.0, 50.0, 2.5, "ELEV", "4"),
+            mk(102.0, 50.0, 2.5, "ELEV", "2"),
+            mk(104.0, 50.0, 2.5, "ELEV", "1"),
+            mk(105.8, 50.0, 2.5, "ELEV", "."),
+            mk(107.6, 50.0, 2.5, "ELEV", "0"),
+            mk(109.6, 50.0, 2.5, "ELEV", "0"),
+        ];
+        let step = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+        for (idx, ch) in ["7", "8", "4", ".", "0", "0", "0"].iter().enumerate() {
+            let d = idx as f64 * step;
+            texts.push(mk(300.0 + d, 200.0 + d, 2.5, "ELEV_ROT", ch));
+        }
+        stitch_collinear_numeric_tokens(&mut texts);
+        assert!(texts.iter().any(|t| t.text == "421.00"), "missing 421.00 in {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+        assert!(texts.iter().any(|t| t.text == "784.000"), "missing 784.000 in {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+
+        // Horizontal column-gap split in build_text_rows_rs (same Y, 200 units apart at height 2.5 -> gap 200 > col_break_gap)
+        let row_items = vec![
+            mk(10.0, 100.0, 2.5, "0", "LeftCol"),
+            mk(250.0, 100.0, 2.5, "0", "RightCol"),
+        ];
+        let rows = build_text_rows_rs(&row_items);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].line, "LeftCol");
+        assert_eq!(rows[1].line, "RightCol");
+    }
+
+    #[test]
+    fn test_tarch_dxf_probe_and_conservation_identities_a_b_c() {
+        let tmp_dir = std::env::temp_dir().join(format!("cadpeek_conserve_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // 1. Minimal DXF containing a TCH_WALL unknown entity -> probe must flag tianzheng_suspected
+        let tarch_dxf_path = tmp_dir.join("tarch_probe.dxf");
+        let tarch_dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n100.0\n21\n0.0\n\
+0\nTCH_WALL\n8\nWALL\n10\n0.0\n20\n0.0\n11\n100.0\n21\n100.0\n\
+0\nENDSEC\n0\nEOF\n";
+        std::fs::write(&tarch_dxf_path, tarch_dxf).unwrap();
+        let (_tz_doc, tz_probe) = load_cad_doc(&tarch_dxf_path).expect("load tarch dxf");
+        assert!(
+            tz_probe.tianzheng_suspected || tz_probe.skipped_records >= 1,
+            "TCH_WALL must be flagged or counted: {:?}",
+            (tz_probe.tianzheng_suspected, tz_probe.unknown_entities, tz_probe.skipped_records)
+        );
+
+        // 2. Multi-block + overlapping nested polyline DXF for Conservation Identities A, B, C:
+        // - Outer closed LWPOLYLINE [0..100, 0..80] (area = 8000)
+        // - Inner nested LWPOLYLINE [20..40, 20..40] (area = 400): NonZero union deduplicates overlap -> 8000 (not 8400!)
+        // - INSERT of UNIT_SQ ([0..10, 0..10], area=100) scaled (sx=2, sy=3) at (120, 10) -> [120..140, 10..40] (net area = 600)
+        // Total union/net area across all pipelines = 8600.0; exact bbox = [0, 0, 140, 80]
+        let cons_dxf_path = tmp_dir.join("conserve_multi.dxf");
+        let cons_dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n\
+0\nSECTION\n2\nBLOCKS\n\
+0\nBLOCK\n8\n0\n2\nUNIT_SQ\n70\n0\n10\n0.0\n20\n0.0\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0.0\n20\n0.0\n10\n10.0\n20\n0.0\n10\n10.0\n20\n10.0\n10\n0.0\n20\n10.0\n\
+0\nENDBLK\n\
+0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0.0\n20\n0.0\n10\n100.0\n20\n0.0\n10\n100.0\n20\n80.0\n10\n0.0\n20\n80.0\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n20.0\n20\n20.0\n10\n20.0\n20\n40.0\n10\n40.0\n20\n40.0\n10\n40.0\n20\n20.0\n\
+0\nINSERT\n8\n0\n2\nUNIT_SQ\n10\n120.0\n20\n10.0\n41\n2.0\n42\n3.0\n\
+0\nENDSEC\n0\nEOF\n";
+        std::fs::write(&cons_dxf_path, cons_dxf).unwrap();
+        let cons_str = cons_dxf_path.to_str().unwrap();
+
+        let (cons_doc, cons_probe) = load_cad_doc(&cons_dxf_path).expect("load cons_dxf");
+        let ins = inspect_doc_rs(cons_str, &cons_doc, cons_probe, "Model", false)
+            .expect("inspect_doc_rs");
+        let ib = ins.bbox.as_ref().expect("inspect bbox");
+
+        let jpg_out = tmp_dir.join("out.jpg");
+        let pdf_out = tmp_dir.join("out.pdf");
+        let ren = crate::render::render_file_impl(
+            cons_str,
+            jpg_out.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            400,
+            100,
+            None,
+        )
+        .expect("render_file_impl");
+        let pdf = crate::pdf_export::export_pdf_impl(
+            cons_str,
+            pdf_out.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("export_pdf_impl");
+
+        // Identity A: inspect.bbox == render.bbox == pdf.bbox
+        let ib_arr = [ib.xmin, ib.ymin, ib.xmax, ib.ymax];
+        for i in 0..4 {
+            assert!((ib_arr[i] - ren.bbox[i]).abs() <= 1e-3, "render bbox mismatch at {i}: {:?} vs {:?}", ib_arr, ren.bbox);
+            assert!((ib_arr[i] - pdf.pages[0].bbox[i]).abs() <= 1e-3, "pdf bbox mismatch at {i}: {:?} vs {:?}", ib_arr, pdf.pages[0].bbox);
+        }
+
+        // Identity B: query with exact bbox returns all flattened polylines
+        let q = crate::scene_ir::query_scene_entities_rs(cons_str, "Model", Some(ib_arr), &[], &[], None, false, 100)
+            .expect("query_scene_entities_rs");
+        assert_eq!(q.total, 3, "expected 3 expanded polylines in full bbox");
+
+        // Identity C: stats.total_closed_area == stats.total_net_area == loops.total_net_area == audit.total_net_area_cad == 8600.0
+        let st = stats_impl(cons_str, "Model", false, None, None).expect("stats_impl");
+        let lp = crate::scene_ir::extract_closed_loops_rs_opts(cons_str, "Model", false, &[], None, 0.0, false, 100)
+            .expect("extract_closed_loops_rs_opts");
+        let aud = crate::topology::audit_doc_filtered(&cons_doc, "Model", false, None, None, &[])
+            .expect("audit_doc_filtered");
+        assert!((st.total_closed_area - 8600.0).abs() < 1e-3, "stats area={}", st.total_closed_area);
+        assert!((st.total_net_area - 8600.0).abs() < 1e-3, "stats net_area={}", st.total_net_area);
+        assert!((lp.total_net_area - 8600.0).abs() < 1e-3, "loops net_area={}", lp.total_net_area);
+        assert!((aud.total_net_area_cad - 8600.0).abs() < 1e-3, "audit net_area={}", aud.total_net_area_cad);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

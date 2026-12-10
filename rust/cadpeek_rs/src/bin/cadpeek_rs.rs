@@ -10,19 +10,22 @@
 //! - 3-tier revision diff with redline vector PDF & JPEG (`diff`)
 
 use _rust_core::cli_schema as schema;
-use _rust_core::domains::{aec, attach_axis_locations_to_json, enrich_audit_json_with_domain, mcad};
+use _rust_core::domains::{
+    aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
+};
 
 use _rust_core::batch_frames::{
     batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
     search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
 };
 use _rust_core::health_annotate::{
-    annotate_review_dxf_with_opts, compute_health_rs, ReviewAnnotation,
+    annotate_review_dxf_with_opts, compute_health_filtered_rs, compute_health_rs, ReviewAnnotation,
 };
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
 use _rust_core::pdf_export::export_pdf_impl_with_layers;
 use _rust_core::render::{
-    load_font_bytes, render_file_ex, render_file_with_layers, RenderOutcome,
+    compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_layers,
+    RenderOutcome,
 };
 use _rust_core::scene_ir::{
     extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
@@ -31,8 +34,10 @@ use _rust_core::scene_ir::{
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use _rust_core::symbol_match::match_symbol_file_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use _rust_core::topology::{audit_impl_opts, diff_impl_opts};
-use _rust_core::{inspect_impl, search_file_rs, stats_impl, InspectOutput, CORE_VERSION};
+use _rust_core::topology::{audit_impl_opts, diff_impl_opts_with_theme};
+use _rust_core::{
+    inspect_impl, load_cad_doc_cached, search_file_rs, stats_impl, InspectOutput, CORE_VERSION,
+};
 use clap::{Args, Parser, Subcommand};
 
 #[cfg(not(target_os = "android"))]
@@ -1109,21 +1114,42 @@ fn resolve_bbox_or_norm(
     bbox: Option<&str>,
     norm: Option<&str>,
 ) -> Result<Option<(f64, f64, f64, f64)>, String> {
+    resolve_bbox_or_norm_opts(file, layout, auto_rotate, bbox, norm, false)
+}
+
+fn resolve_bbox_or_norm_opts(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<&str>,
+    norm: Option<&str>,
+    full_norm_unbounded: bool,
+) -> Result<Option<(f64, f64, f64, f64)>, String> {
     if let Some(b) = bbox {
         Ok(Some(parse_bbox4(b)?))
     } else if let Some(n) = norm {
         let (u0, v0, u1, v1) = parse_bbox4(n)?;
         validate_norm4(u0, v0, u1, v1)?;
-        let ins = inspect_impl(file, layout, auto_rotate)?;
-        let bb = ins
-            .bbox
-            .ok_or_else(|| "Cannot compute --norm on empty drawing".to_string())?;
-        Ok(Some((
-            bb.xmin + bb.width * u0.min(u1),
-            bb.ymax - bb.height * v0.max(v1),
-            bb.xmin + bb.width * u0.max(u1),
-            bb.ymax - bb.height * v0.min(v1),
-        )))
+        if full_norm_unbounded
+            && u0.min(u1) <= 0.0
+            && v0.min(v1) <= 0.0
+            && u0.max(u1) >= 1.0
+            && v0.max(v1) >= 1.0
+        {
+            return Ok(None);
+        }
+        let cached = load_cad_doc_cached(file)?;
+        let (xmin, ymin, xmax, ymax) =
+            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
+        let w = (xmax - xmin).abs();
+        let h = (ymax - ymin).abs();
+        let eps_x = (w * 1e-6).max(1e-9);
+        let eps_y = (h * 1e-6).max(1e-9);
+        let x0 = xmin + w * u0.min(u1) - if u0.min(u1) == 0.0 { eps_x } else { 0.0 };
+        let y0 = ymax - h * v0.max(v1) - if v0.max(v1) == 1.0 { eps_y } else { 0.0 };
+        let x1 = xmin + w * u0.max(u1) + if u0.max(u1) == 1.0 { eps_x } else { 0.0 };
+        let y1 = ymax - h * v0.min(v1) + if v0.min(v1) == 0.0 { eps_y } else { 0.0 };
+        Ok(Some((x0, y0, x1, y1)))
     } else {
         Ok(None)
     }
@@ -1250,17 +1276,25 @@ fn format_inspect_json(
     include_entities: bool,
     max_texts: usize,
 ) -> Value {
-    if full && fields.is_none() {
-        return json!({
-            "inspect": res,
-            "preview": preview_out,
-        });
-    }
-
     let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), Value::Bool(true));
-        if !full {
+        if full {
+            obj.insert("summary_mode".into(), Value::Bool(false));
+            obj.insert("texts_total".into(), json!(res.texts.len()));
+            obj.insert("texts_truncated".into(), Value::Bool(false));
+            obj.insert("dims_total".into(), json!(res.dims.len()));
+            obj.insert("dims_truncated".into(), Value::Bool(false));
+            obj.insert("text_rows_total".into(), json!(res.text_rows.len()));
+            obj.insert("text_rows_truncated".into(), Value::Bool(false));
+            obj.insert(
+                "callout_clusters_total".into(),
+                json!(res.callout_clusters.len()),
+            );
+            obj.insert("callout_clusters_truncated".into(), Value::Bool(false));
+            obj.insert("entity_rows_total".into(), json!(res.entity_rows.len()));
+            obj.insert("entity_rows_omitted".into(), Value::Bool(false));
+        } else {
             let entity_rows_total = res.entity_rows.len();
             let entity_rows_omitted = !include_entities;
             if entity_rows_omitted {
@@ -2409,12 +2443,13 @@ fn run() -> Result<(), String> {
                     )?;
                 }
             } else {
-                let bb = resolve_bbox_or_norm(
+                let bb = resolve_bbox_or_norm_opts(
                     &file,
                     &layout,
                     !no_rotate,
                     bbox.as_deref(),
                     norm.as_deref(),
+                    true,
                 )?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let layers = parse_csv_list(&layer);
@@ -2529,12 +2564,13 @@ fn run() -> Result<(), String> {
             limit,
             json,
         } => {
-            let bb = resolve_bbox_or_norm(
+            let bb = resolve_bbox_or_norm_opts(
                 &file,
                 &layout,
                 !no_rotate,
                 bbox.as_deref(),
                 norm.as_deref(),
+                true,
             )?;
             let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
             let layers = parse_csv_list(&layer);
@@ -2941,16 +2977,17 @@ fn run() -> Result<(), String> {
             json,
         } => {
             let layers = parse_csv_list(&layer);
-            let bbox_arr = resolve_bbox_or_norm(
+            let bbox_arr = resolve_bbox_or_norm_opts(
                 &file,
                 &layout,
                 !no_rotate,
                 bbox.as_deref(),
                 norm.as_deref(),
+                true,
             )?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
             let res = audit_impl_opts(&file, &layout, !no_rotate, bbox_arr, &layers)?;
-            let health = compute_health_rs(&file, &layout, !no_rotate)?;
+            let health = compute_health_filtered_rs(&file, &layout, !no_rotate, bbox_arr, &layers)?;
             if json {
                 let health_val = serde_json::to_value(&health)
                     .map_err(|e| format!("Failed serializing health result: {e}"))?;
@@ -2959,7 +2996,9 @@ fn run() -> Result<(), String> {
                 if let Some(obj) = val.as_object_mut() {
                     obj.insert("domain".into(), json!(domain));
                     obj.insert("health".into(), health_val);
-                    enrich_audit_json_with_domain(obj, &file, &layout, !no_rotate, &domain)?;
+                    enrich_audit_json_with_domain_filtered(
+                        obj, &file, &layout, !no_rotate, &domain, bbox_arr, &layers,
+                    )?;
                 }
                 if with_axes {
                     attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
@@ -3011,7 +3050,6 @@ fn run() -> Result<(), String> {
             theme,
             json,
         } => {
-            let _ = &theme;
             let out_is_pdf = out
                 .as_deref()
                 .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
@@ -3019,7 +3057,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or(false);
             let eff_pdf = pdf.as_deref().or_else(|| if out_is_pdf { out.as_deref() } else { None });
             let eff_jpg = jpg.as_deref().or_else(|| if !out_is_pdf { out.as_deref() } else { None });
-            let res = diff_impl_opts(
+            let res = diff_impl_opts_with_theme(
                 &file_a,
                 &file_b,
                 &layout,
@@ -3028,6 +3066,7 @@ fn run() -> Result<(), String> {
                 eff_pdf,
                 eff_jpg,
                 auto_align,
+                &theme,
             )?;
             if json {
                 let mut val = serde_json::to_value(&res)
@@ -3669,6 +3708,7 @@ mod tests {
             xref_status: Vec::new(),
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
+            depth_truncated_count: 0,
         };
 
         let val = format_inspect_json(&out, None, Some("bbox"), false, false, 2);

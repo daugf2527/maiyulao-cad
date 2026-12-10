@@ -881,14 +881,16 @@ pub fn extract_pmi_from_doc(
                     stack.pop();
                 }
             }
-            EntityType::Leader(ld) if depth == 0 => {
+            EntityType::Leader(ld) => {
                 if let (Some(first), Some(last)) = (ld.vertices.first(), ld.vertices.last()) {
                     leaders.push((xform(first.x, first.y), xform(last.x, last.y)));
                 }
             }
-            EntityType::Circle(c) if depth == 0 => {
+            EntityType::Circle(c) => {
                 let p = xform(c.center.x, c.center.y);
-                let r = c.radius.abs();
+                let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
+                let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
+                let r = c.radius.abs() * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("CIRCLE", layer, p));
                 geom_nodes.push(GeomWithData::new(
@@ -896,7 +898,7 @@ pub fn extract_pmi_from_doc(
                     idx,
                 ));
             }
-            EntityType::Line(ln) if depth == 0 => {
+            EntityType::Line(ln) => {
                 let a = xform(ln.start.x, ln.start.y);
                 let b = xform(ln.end.x, ln.end.y);
                 let idx = geom_meta.len();
@@ -909,9 +911,11 @@ pub fn extract_pmi_from_doc(
                     idx,
                 ));
             }
-            EntityType::Arc(a) if depth == 0 => {
+            EntityType::Arc(a) => {
                 let p = xform(a.center.x, a.center.y);
-                let r = a.radius.abs();
+                let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
+                let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
+                let r = a.radius.abs() * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("ARC", layer, p));
                 geom_nodes.push(GeomWithData::new(
