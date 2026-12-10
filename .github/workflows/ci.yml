@@ -53,6 +53,9 @@ jobs:
         run: |
           .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version()); assert '-pure-rust-' in _rust_core.version()"
           .venv/bin/pytest -q -rs tests/
+      - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
+        run: |
+          .venv/bin/python scripts/eval/ci_gate.py
 
   npm-pack:
     name: npm Package Check

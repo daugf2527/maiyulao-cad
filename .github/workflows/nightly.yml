@@ -1,0 +1,80 @@
+name: Nightly Oracle & Upstream Check
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  l4-public-oracle:
+    name: L4 Public 15-DWG Gate & CI Eval Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Install dependencies & build release CLI
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+          cd rust/cadpeek_rs && cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Run L1-L3 eval gates
+        run: .venv/bin/python scripts/eval/ci_gate.py
+      - name: Optional L4 ODA oracle on public 15 DWGs (when ODA_APPIMAGE_URL secret is configured)
+        env:
+          ODA_APPIMAGE_URL: ${{ secrets.ODA_APPIMAGE_URL }}
+        run: |
+          if [ -z "$ODA_APPIMAGE_URL" ]; then
+            echo "ODA_APPIMAGE_URL secret not set; skipping ODA oracle step (L1-L3 already passed)."
+            exit 0
+          fi
+          curl -fsSL "$ODA_APPIMAGE_URL" -o /tmp/oda.AppImage
+          chmod +x /tmp/oda.AppImage
+          mkdir -p /tmp/oda && cd /tmp/oda && /tmp/oda.AppImage --appimage-extract >/dev/null
+          cd "$GITHUB_WORKSPACE"
+          ODA_BIN=/tmp/oda/squashfs-root/usr/bin/ODAFileConverter \
+            .venv/bin/python scripts/oracle_eval.py run tests/fixtures/public_dwgs --name nightly_public --jobs 4
+          .venv/bin/python - <<'PY'
+          import json
+          from pathlib import Path
+          base = json.loads(Path("scripts/eval/baseline.json").read_text())["oracle_public"]
+          s = json.loads(Path(".oracle_eval/runs/nightly_public/summary.json").read_text())
+          ok = [r for r in s["rows"] if "metrics" in r]
+          full_pass = sum(1 for r in ok if not r["metrics"]["fails"])
+          print(f"Nightly public oracle full_pass={full_pass}/{len(ok)} (baseline={base['full_pass']})")
+          assert full_pass >= base["full_pass"], f"Regression: {full_pass} < {base['full_pass']}"
+          PY
+
+  upstream-acadrust-master:
+    name: Non-blocking acadrust master compatibility check
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Point Cargo.toml to acadrust upstream master & test
+        working-directory: rust/cadpeek_rs
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          txt = p.read_text(encoding="utf-8")
+          import re
+          new_txt, n = re.subn(
+              r'^acadrust\s*=\s*"[^"]+"',
+              'acadrust = { git = "https://github.com/hakanaktt/acadrust", branch = "master" }',
+              txt,
+              flags=re.MULTILINE,
+          )
+          assert n == 1, f"Expected 1 acadrust pin, replaced {n}"
+          p.write_text(new_txt, encoding="utf-8")
+          PY
+          cargo update -p acadrust
+          cargo test --no-default-features --features cli
