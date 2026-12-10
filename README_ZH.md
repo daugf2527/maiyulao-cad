@@ -51,10 +51,11 @@
 
 ## ✨ 核心特性
 
-- **v9.0.0 全新统一 `RichSceneIR` 架构 + 7 大正交 AI 原语**：
-  - 单一真源 **`RichSceneIR`** 统一驱动光栅图、矢量 PDF、SVG 与瓦片四大后端（净删 9,447+ 行重复代码），新增 `SORTENTSTABLE`（`DRAWORDER` 叠放顺序）、嵌字/嵌形复杂线型、多边形裁剪 `RasterImage` 贴图、异形 PaperSpace `VPCLIP`、`OLE2FRAME` 嵌入表渲染兜底、`MTEXT` 内联 `\H` 与自动折行、14 种全纯矢量 GD&T 形位公差框，以及 **PDF 1.5 OCG 可开关图层树**。
-  - **面向 AI Agent 收敛为 7 大正交核心动词**（`inspect` / `query` / `measure` / `render` / `audit` / `diff` / `annotate`，保留全部旧命令向后兼容），内置动态 MCP 协议协商与零领域耦合的 **上下双行/引线标注聚类（`callout_clusters`）**。
-  - **通用算量、配准与可插拔行业套件**：支持炸碎散线图块“以例找同”计数（`query --like-bbox`）、异位/异比例 RANSAC 自动对齐对比（`diff --auto-align`）、无坐标施工图控制点四参数套合卫星图与 GeoJSON 导出（`render --tiles --gcp`）、原生二进制 `.dwg` 批注写回与拆图，以及按需启用的 `--profile aec`（轴网/表图对账/叠合碰撞/天正 `TCH_*`）与 `--profile mcad`（GD&T/GB/T 1800/ISO 286 孔轴配合/粗糙度/倒角/螺纹）。
+- **v10.0.0 统一核心、7 大正交 AI 原语与零硬猜空间目录**：
+  - 单一真源 **Scene-IR / `RichSceneIR`** 统一驱动检查、几何查询、净面积提环、光栅渲染、矢量 PDF、SVG 与瓦片引擎，删除 10,950+ 行旧 Python 胶水并保证全流程 `bbox` 与闭环面积 `area_m2` 跨管线守恒。
+  - **7 大正交核心动词**（`inspect` / `query` / `measure` / `render` / `audit` / `diff` / `annotate`，保留全部旧命令向后兼容），内置动态 MCP 协议协商、`cad_measure(..., offset=...)` 游标分页与零领域耦合的 **`callout_clusters`**。
+  - **防上下文爆炸空间目录与无损翻页**：默认 `inspect` 输出轻量化空间目录（`title_block` 仅凭显式标签格提取零硬猜、基于几何聚集的无词表 `design_notes`、图内子视图空间解耦、`DIMENSION` 测量锚点 `defpoint1`/`defpoint2` 与 `bound_targets`），`--full` 满足离线全量入库；`query --type ANY_TEXT --offset` 与 `inspect.texts` 统一 `(y desc, x asc)` 空间排序，彻底消除翻页丢字。
+  - **区域包含裁剪与可插拔行业套件**：`--bbox` 局部算量（`measure` / `loops` / `audit`）采用几何全包含判定防止外框污染，支持 `query --text` 叠加 `--bbox`/`--norm`/`--layer`/`--type` 组合过滤；另含“以例找同”计数（`query --like-bbox`）、RANSAC 自动配准对比（`diff --auto-align`）、控制点套合卫星图（`render --tiles --gcp`）、原生 `.dwg` 写回及 `--profile aec` / `mcad` 行业插件包。
 - **~19 MB 独立单文件二进制（仅依赖 `libc / libm`）**：彻底替代传统 ~487 MB 巨无霸依赖栈（`ODAFileConverter + Qt + ezdxf + PyMuPDF + Shapely + NumPy`），体积瘦身 **25×**、实测提速 **5×～25×**，20 MB+ 超大地形管网图 2–4 秒出图绝不卡死。
 - **高保真无头 2D 渲染与可检索矢量 PDF**：
   - `acadrust` 原生直读二进制 DWG/DXF，`tiny-skia + fontdue` 无头光栅渲染，`krilla` 纯 Rust 导出矢量 PDF（自动中文字体子集化 + `ToUnicode` CMap，中文可直接复制检索）。
@@ -66,7 +67,7 @@
   - `audit`：尺寸篡改审计、`rstar` R*-tree 引线语义绑定、`i_overlay` 平面断线缝合与净面积交叉核验（彻底突破旧版 8,000 线段上限）。
   - `stats`：按块与图层统计工程长度/闭合面积并导出 Excel 友好 UTF-8-SIG CSV。
   - `diff`：三层几何/语义版本对比，自动绘制 CAD 修订云线红线图（JPG / 矢量 PDF）。
-- **AI Agent 开箱即用**：内置 **MCP Server**（`stdio` / `streamable-http`）与进程隔离 **FastAPI** 微服务（`cadpeek-mcp` / `cadpeek-serve`）。
+- **AI Agent 开箱即用**：内置纯 Rust 原生 **MCP Server**（`maiyulao-cad mcp`，零 Python / Node 运行时依赖）。
 
 ---
 
@@ -107,15 +108,14 @@ npm install -g maiyulao-cad
 maiyulao-cad inspect drawing.dwg --json
 ```
 
-### 3. Python（`pip` · 含 Python SDK / MCP / FastAPI）
+### 3. Python（`pip` · 含精简 PyO3 Python SDK）
 
 ```bash
-# 直接从 GitHub 安装（纯 Rust PyO3 轻量核心，无需安装笨重传统 Python/ODA 依赖）
+# 直接从 GitHub 安装（纯 Rust PyO3 轻量 JSON 转发核心，无需笨重传统 Python/ODA 依赖）
 pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
 
-# 发布到 PyPI 后直接安装（可选 [server] 启 MCP / FastAPI，[legacy] 启传统 ezdxf/PyMuPDF 兼容回退）
+# 发布到 PyPI 后直接安装（开发测试套件可选安装 [dev]）
 pip install maiyulao-cad
-pip install "maiyulao-cad[server]"
 ```
 
 ### 4. Rust（`cargo`）
@@ -154,8 +154,9 @@ maiyulao-cad doctor
 # 2. 解析图纸结构/文字/表格/标注，并输出带坐标标尺的预览图
 maiyulao-cad inspect drawing.dwg --preview preview.jpg --grid --json
 
-# 3. 正则检索文字/钢筋符号/表格，并返回精准裁剪坐标
-maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
+# 3. 关键字/正则检索叠加图层与空间过滤，及 ANY_TEXT 无损游标翻页
+maiyulao-cad query drawing.dwg --text "C30|Φ\(Ⅲ\)" --layer BEAM --bbox 0,0,5000,3000 --json
+maiyulao-cad query drawing.dwg --type ANY_TEXT --offset 0 --limit 200 --json
 
 # 4. 高清出图或局部放大（支持世界坐标、[0..1] 归一化坐标、白底/暗黑/黑白主题、.ctb 样式）
 maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
@@ -193,16 +194,17 @@ maiyulao-cad schema
 maiyulao-cad schema crop
 # Agent 读图标准作业规范见 skills/maiyulao-cad/SKILL.md
 
-# 14. 像素标签框、矢量 SVG、客观图纸体检与无损审图批注
-maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # 导出带像素坐标的标签 JSON
-maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # 按图层分组的纯矢量 SVG
-maiyulao-cad health drawing.dwg --json                                  # 0-100 客观工程图纸体检评分与分级
+# 14. 像素标签框、矢量 SVG、确定性审图异常输出与无损 DWG/DXF 批注写回
+maiyulao-cad render drawing.dwg -o crop.jpg --labels-json labels.json --json  # 导出带像素坐标的标签 JSON
+maiyulao-cad render drawing.dwg -o drawing.svg --json                      # 按图层分组的纯矢量 SVG
+maiyulao-cad audit drawing.dwg --json                                      # 结构化工程异常统计与内嵌健康状态（非主观打分）
 maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,核对净距" --include-audit --json  # UTF-8 与 PaperSpace 安全
 
-# 15. v9.0.0 7 大正交核心原语、以例找同、行业套件与纯 Rust 原生 MCP
+# 15. v10.0.0 7 大正交核心原语、以例找同、行业套件与纯 Rust 原生 MCP
 maiyulao-cad mcp                                                        # 默认 7 工具纯 Rust stdio MCP（可选 --profile core|aec|mcad|full）
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json       # 炸碎散线图块以例找同计数（旋转/镜像/尺度不变）
-maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --json          # 工程量 BOM + 闭合房间净面积 area_m2 与环内文本绑定
+maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --json          # 工程量 BOM + 区域全包含净面积 area_m2 与环内文本绑定
+maiyulao-cad measure drawing.dwg --instances --offset 0 --limit 100 --json  # 块实例及 ATTRIB 游标分页提取
 maiyulao-cad render drawing.dwg -o out.pdf --json                       # 按后缀自动路由光栅 JPG / OCG 图层 PDF / SVG / 瓦片 / GeoJSON
 maiyulao-cad audit drawing.dwg --domain aec --with-axes --json          # 可插拔 AEC（轴网/表图对账/天正）或 --domain mcad（GD&T/ISO 286）
 maiyulao-cad diff old.dwg new.dwg --auto-align -o redline.pdf --json    # RANSAC 自动配准对比 + 修订云线红线图
@@ -226,30 +228,30 @@ claude plugin install maiyulao-cad@maiyulao-cad
 }
 ```
 
-### Python SDK 与 AI Agent / MCP
+### Python SDK（精简 PyO3 JSON 封装）
 
 ```python
 from cadpeek import (
-    inspect_cad, search_cad, crop_cad, export_pdf, export_svg,
-    query_entities, list_block_instances, extract_loops,
-    compute_health, annotate_drawing,
-    audit_drawing, stats_drawing, diff_drawings,
+    inspect_cad, query_entities, block_instances, extract_loops,
+    stats_drawing, crop_cad, export_pdf, export_svg,
+    audit_drawing, diff_drawings, annotate_drawing,
 )
 
 info = inspect_cad("drawing.dwg")
-print(info["geometry"]["layouts"], info["text_count"], len(info["tables"]))
+print(info["active_layout"], info["layouts"], info["text_count"])
 
-entities = query_entities("drawing.dwg", layers=["WALL"], limit=200)
+entities = query_entities("drawing.dwg", layers=["WALL"], offset=0, limit=200)
+blocks = block_instances("drawing.dwg", offset=0, limit=100)
 loops = extract_loops("drawing.dwg", min_area=1.0)
 export_pdf("drawing.dwg", "output.pdf", layout="all")
 audit = audit_drawing("drawing.dwg")
 ```
 
-启动 MCP 服务接入 Claude / Cursor / AI Agent：
+启动原生纯 Rust MCP 服务接入 Claude / Cursor / Codex / AI Agent：
 ```bash
-cadpeek-mcp --transport stdio
-# 或启动高并发 FastAPI 微服务：
-cadpeek-serve --host 127.0.0.1 --port 8765 --workers 2
+maiyulao-cad mcp
+# 可选领域与全量工具组：core（默认 7 工具）| aec | mcad | full
+maiyulao-cad mcp --profile aec
 ```
 
 ### Node.js 调用示例
@@ -258,7 +260,7 @@ cadpeek-serve --host 127.0.0.1 --port 8765 --workers 2
 const cad = require("maiyulao-cad");
 
 const info = cad.inspect("drawing.dwg");
-console.log(info.probe, info.layouts);
+console.log(info.ok, info.inspect.layouts);
 
 cad.crop("drawing.dwg", "preview.jpg", ["--max-px", "1400"]);
 cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
@@ -270,13 +272,13 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 基于 **900+ 张真实工程 DWG/DXF 图纸**（R12–R2018+，最大 41 MB / 48.6 万实体）及 [公开开源 DWG 测试集](./docs/benchmark_public_dwg_suite.md)（Autodesk / LibreCAD / mlightcad）实测：
 
-| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v9.0.0` 纯 Rust）** |
+| 指标 | 传统旧栈（`ODA + ezdxf + PyMuPDF`） | **卖鱼佬看图王（`v10.0.0` 纯 Rust）** |
 |---|---:|---:|
 | 部署体积 | ~487 MB（Qt + ODA + Python + C++） | **~19 MB** 单文件（仅依赖 `libc/libm`） |
 | 900+ 真实 DWG 全量压力测试 | 20 MB+ 大图易超时卡死 | **901 / 901 全通**（中位 **31 ms / 图**） |
 | 23.6 MB 地形总图（48.6 万实体） | 超时卡死（>4 分钟未出图） | **~3.4 秒**（等高线 + 148 像素标签 + 一览表全出） |
 | 30 张未知图纸随机盲测 | 29 / 30（`222.4 s`） | **30 / 30（`25.6 s`，快 8.7×）** |
-| 自动化回归测试 | — | **123 Cargo + 177 Pytest 全绿**（`0` 处非测试 `.unwrap()`） |
+| 自动化回归测试 | — | **146 Cargo + 155 Pytest 全绿**（`0` 处非测试 `.unwrap()`） |
 
 ---
 

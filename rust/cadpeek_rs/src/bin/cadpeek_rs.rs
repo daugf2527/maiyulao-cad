@@ -39,9 +39,8 @@ use _rust_core::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use _rust_core::{
     attach_frames_to_inspect_obj, clear_cad_doc_cache, format_inspect_obj_value, inspect_doc_rs,
     inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
-    load_cad_doc_cached_with_hit, maybe_trim_heap, search_file_rs_paged,
-    stats_impl_with_measure_opts,
-    InspectOutput, CORE_VERSION,
+    load_cad_doc_cached_with_hit, maybe_trim_heap, search_file_rs_filtered_paged,
+    stats_impl_with_measure_opts, InspectOutput, CORE_VERSION,
 };
 use clap::{Args, Parser, Subcommand};
 
@@ -435,7 +434,7 @@ AI AGENT NOTES:
         /// Comma-separated layer filter (e.g. A-WALL,A-DOOR)
         #[arg(long)]
         layer: Vec<String>,
-        /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT)
+        /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
         #[arg(long = "type")]
         entity_type: Vec<String>,
         /// Filter entities or block instances by block name
@@ -564,6 +563,9 @@ AI AGENT NOTES:
         /// Optional directory to export blocks.csv & layers.csv
         #[arg(long)]
         csv_dir: Option<String>,
+        /// Zero-based cursor offset for pagination (used with --instances)
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         /// Maximum number of loops or instances to return (0 = unlimited)
         #[arg(long, default_value_t = 200)]
         limit: usize,
@@ -1533,27 +1535,6 @@ fn list_block_instances_multi_layer_paged(
     Ok(res)
 }
 
-fn list_block_instances_multi_layer(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    block_filter: Option<&str>,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    limit: usize,
-) -> Result<BlockInstancesResult, String> {
-    list_block_instances_multi_layer_paged(
-        file,
-        layout,
-        auto_rotate,
-        block_filter,
-        bbox,
-        layers,
-        0,
-        limit,
-    )
-}
-
 fn execute_batch_cmd(
     input_dir: &str,
     out: &str,
@@ -1595,7 +1576,46 @@ fn execute_search_file_cmd_paged(
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    let out = search_file_rs_paged(file, pattern, regex, layout, !no_rotate, offset, limit)?;
+    execute_search_file_cmd_filtered_paged(
+        file,
+        pattern,
+        regex,
+        layout,
+        no_rotate,
+        None,
+        &[],
+        &[],
+        offset,
+        limit,
+        json,
+    )
+}
+
+fn execute_search_file_cmd_filtered_paged(
+    file: &str,
+    pattern: &str,
+    regex: bool,
+    layout: &str,
+    no_rotate: bool,
+    bb: Option<[f64; 4]>,
+    layers: &[String],
+    types: &[String],
+    offset: usize,
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    let out = search_file_rs_filtered_paged(
+        file,
+        pattern,
+        regex,
+        layout,
+        !no_rotate,
+        bb,
+        layers,
+        types,
+        offset,
+        limit,
+    )?;
     if json {
         print_json_pretty(&out)?;
     } else {
@@ -2534,6 +2554,9 @@ fn run() -> Result<(), String> {
                     )?;
                 }
             } else if let Some(ref pattern) = text {
+                let layers = parse_csv_list(&layer);
+                let etypes = parse_csv_list(&entity_type);
+                let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
                 if Path::new(&file).is_dir() {
                     let cat_dir = resolve_catalog_dir_for_query(&file);
                     let res = search_dir_or_catalog_rs(
@@ -2571,7 +2594,26 @@ fn run() -> Result<(), String> {
                     let layout_names = list_target_layouts_for_all_file(&file)?;
                     let mut all_hits: Vec<Value> = Vec::new();
                     for lay in &layout_names {
-                        let out = search_file_rs_paged(&file, pattern, regex, lay, !no_rotate, 0, 0)?;
+                        let bb = resolve_bbox_or_norm_opts(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            bbox.as_deref(),
+                            norm.as_deref(),
+                            true,
+                        )?;
+                        let out = search_file_rs_filtered_paged(
+                            &file,
+                            pattern,
+                            regex,
+                            lay,
+                            !no_rotate,
+                            bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+                            &layers,
+                            &etypes,
+                            0,
+                            0,
+                        )?;
                         for h in &out.hits {
                             if let Ok(mut hv) = serde_json::to_value(h) {
                                 if let Some(hm) = hv.as_object_mut() {
@@ -2583,8 +2625,8 @@ fn run() -> Result<(), String> {
                     }
                     let total_hits = all_hits.len();
                     let slice_start = offset.min(total_hits);
-                    let eff_limit = if limit == 0 { total_hits - slice_start } else { limit.max(1) };
-                    let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(eff_limit).collect();
+                    let cap = if eff_limit == 0 { total_hits - slice_start } else { eff_limit };
+                    let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(cap).collect();
                     let returned = hits_all.len();
                     let truncated = slice_start + returned < total_hits;
                     let next_offset = if truncated { Some(slice_start + returned) } else { None };
@@ -2607,23 +2649,48 @@ fn run() -> Result<(), String> {
                     } else {
                         println!("Layout: all ({} layouts) | Total hits: {}", layout_names.len(), total_hits);
                     }
-                } else if json && with_axes {
-                    let res = search_file_rs_paged(&file, pattern, regex, &layout, !no_rotate, offset, limit.max(1))?;
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing search result: {e}"))?;
-                    attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
-                    print_json_pretty(&val)?;
                 } else {
-                    execute_search_file_cmd_paged(
+                    let bb = resolve_bbox_or_norm_opts(
                         &file,
-                        pattern,
-                        regex,
                         &layout,
-                        no_rotate,
-                        offset,
-                        if limit == 0 { 0 } else { limit.max(1) },
-                        json,
-                    )?;
+                        !no_rotate,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        true,
+                    )?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                    if json && with_axes {
+                        let res = search_file_rs_filtered_paged(
+                            &file,
+                            pattern,
+                            regex,
+                            &layout,
+                            !no_rotate,
+                            bb,
+                            &layers,
+                            &etypes,
+                            offset,
+                            eff_limit,
+                        )?;
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing search result: {e}"))?;
+                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        print_json_pretty(&val)?;
+                    } else {
+                        execute_search_file_cmd_filtered_paged(
+                            &file,
+                            pattern,
+                            regex,
+                            &layout,
+                            no_rotate,
+                            bb,
+                            &layers,
+                            &etypes,
+                            offset,
+                            eff_limit,
+                            json,
+                        )?;
+                    }
                 }
             } else if layout.eq_ignore_ascii_case("all") {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
@@ -2846,6 +2913,7 @@ fn run() -> Result<(), String> {
             unit,
             scale,
             csv_dir,
+            offset,
             limit,
             json,
         } => {
@@ -2856,75 +2924,128 @@ fn run() -> Result<(), String> {
                 let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
                 let mut total_net_area_cad = 0.0_f64;
                 let mut total_linear_length = 0.0_f64;
-                for lay in &layout_names {
-                    let bb = resolve_bbox_or_norm_opts(
-                        &file,
-                        lay,
-                        !no_rotate,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        true,
-                    )?;
-                    let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    if loops {
-                        let res = extract_closed_loops_rs_with_unit_scale(
+                if instances && !loops {
+                    let mut all_instances: Vec<Value> = Vec::new();
+                    for lay in &layout_names {
+                        let bb = resolve_bbox_or_norm_opts(
                             &file,
                             lay,
                             !no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            !no_vertices,
-                            limit,
-                            unit.as_deref(),
-                            scale,
+                            bbox.as_deref(),
+                            norm.as_deref(),
+                            true,
                         )?;
-                        total_net_area_cad += res.total_net_area;
-                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
-                    } else if instances {
-                        let res = list_block_instances_multi_layer(
+                        let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                        let res = list_block_instances_multi_layer_paged(
                             &file,
                             lay,
                             !no_rotate,
                             block.as_deref(),
                             bb_arr,
                             &layers,
-                            limit,
+                            0,
+                            0,
                         )?;
-                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                        for it in &res.instances {
+                            if let Ok(mut iv) = serde_json::to_value(it) {
+                                if let Some(im) = iv.as_object_mut() {
+                                    im.insert("layout".into(), json!(res.active_layout));
+                                }
+                                all_instances.push(iv);
+                            }
+                        }
+                    }
+                    let total = all_instances.len();
+                    let slice_start = offset.min(total);
+                    let remain = total - slice_start;
+                    let cap = if limit == 0 { remain } else { limit.min(remain) };
+                    let paged: Vec<Value> = all_instances.into_iter().skip(slice_start).take(cap).collect();
+                    let returned = paged.len();
+                    let truncated = slice_start + returned < total;
+                    let next_offset = if truncated { Some(slice_start + returned) } else { None };
+                    let val = json!({
+                        "ok": true,
+                        "multi_layout": true,
+                        "active_layout": "all",
+                        "layout_count": layout_names.len(),
+                        "total": total,
+                        "offset": slice_start,
+                        "returned": returned,
+                        "truncated": truncated,
+                        "next_offset": next_offset,
+                        "instances": paged,
+                    });
+                    if json {
+                        print_json_pretty(&val)?;
                     } else {
-                        let res = stats_impl_with_measure_opts(
+                        println!(
+                            "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
+                            layout_names.len(),
+                            total,
+                            slice_start,
+                            returned
+                        );
+                    }
+                } else {
+                    for lay in &layout_names {
+                        let bb = resolve_bbox_or_norm_opts(
                             &file,
                             lay,
                             !no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            unit.as_deref(),
-                            scale,
+                            bbox.as_deref(),
+                            norm.as_deref(),
+                            true,
                         )?;
-                        total_net_area_cad += res.total_net_area;
-                        total_linear_length += res.total_linear_length;
-                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                        let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                        if loops {
+                            let res = extract_closed_loops_rs_with_unit_scale(
+                                &file,
+                                lay,
+                                !no_rotate,
+                                &layers,
+                                bb_arr,
+                                min_area,
+                                !no_vertices,
+                                limit,
+                                unit.as_deref(),
+                                scale,
+                            )?;
+                            total_net_area_cad += res.total_net_area;
+                            layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                        } else {
+                            let res = stats_impl_with_measure_opts(
+                                &file,
+                                lay,
+                                !no_rotate,
+                                layer_csv.as_deref(),
+                                bb,
+                                unit.as_deref(),
+                                scale,
+                            )?;
+                            total_net_area_cad += res.total_net_area;
+                            total_linear_length += res.total_linear_length;
+                            layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                        }
                     }
-                }
-                let val = json!({
-                    "ok": true,
-                    "multi_layout": true,
-                    "active_layout": "all",
-                    "layout_count": layouts_data.len(),
-                    "total_net_area": total_net_area_cad,
-                    "total_linear_length": total_linear_length,
-                    "layouts_data": layouts_data,
-                });
-                if json {
-                    print_json_pretty(&val)?;
-                } else {
-                    println!(
-                        "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:.2}",
-                        layout_names.len(),
-                        total_linear_length,
-                        total_net_area_cad
-                    );
+                    let val = json!({
+                        "ok": true,
+                        "multi_layout": true,
+                        "active_layout": "all",
+                        "layout_count": layouts_data.len(),
+                        "total_net_area": total_net_area_cad,
+                        "total_linear_length": total_linear_length,
+                        "layouts_data": layouts_data,
+                    });
+                    if json {
+                        print_json_pretty(&val)?;
+                    } else {
+                        println!(
+                            "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:.2}",
+                            layout_names.len(),
+                            total_linear_length,
+                            total_net_area_cad
+                        );
+                    }
                 }
             } else {
                 let bb = resolve_bbox_or_norm_opts(
@@ -2952,13 +3073,14 @@ fn run() -> Result<(), String> {
                         json,
                     )?;
                 } else if instances {
-                    execute_instances_cmd(
+                    execute_instances_cmd_paged(
                         &file,
                         &layout,
                         no_rotate,
                         block.as_deref(),
                         bb_arr,
                         &layers,
+                        offset,
                         limit,
                         json,
                     )?;

@@ -51,10 +51,11 @@ Trying to make AI read real AutoCAD `.dwg` drawings for **BOM / Quantity Takeoff
 
 ## ✨ Key Capabilities
 
-- **v9.0.0 Unified `RichSceneIR` Architecture & 7 Orthogonal Agent Primitives**:
-  - Single-source-of-truth **`RichSceneIR`** drives all visual/export backends (`render`, `pdf`, `svg`, `tiles`) — cutting 9,447+ duplicated LOC while adding `SORTENTSTABLE` (`DRAWORDER`), complex text/shape linetypes, clipped `RasterImage` embedding, non-rectangular PaperSpace `VPCLIP`, block-less `DIMENSION`/ACIS `3DSOLID` `explode()` wireframes, `OLE2FRAME` table fallback rendering, `MTEXT` inline `\H` + word-wrap, pure-vector GD&T feature control frames, and **PDF 1.5 OCG toggleable CAD layers**.
-  - **7 Orthogonal CLI & Default MCP Verbs** (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) with 100% backward-compatible hidden aliases, dynamic MCP `protocolVersion` negotiation, and zero-domain **`callout_clusters`** for stacked/leader-bar annotations.
-  - **Takeoff, Georeferencing & Pluggable Domain Packs**: Rotation/mirror/scale-invariant `query --like-bbox` exploded-symbol counting, RANSAC `diff --auto-align`, `render --tiles --gcp` satellite overlay + GeoJSON, native binary `.dwg` output (`annotate -o out.dwg` / `frames --cad-format dwg`), plus opt-in `--profile aec` (axis grids, schedule cross-check, overlay clash, TianZheng `TCH_*`) and `--profile mcad` (GD&T, ISO 286 / GB/T 1800 fits, threads, chamfers, roughness).
+- **v10.0.0 Unified Core, 7 Orthogonal Primitives & Zero-Guessing Spatial TOC**:
+  - Single-source-of-truth **Scene-IR / `RichSceneIR`** drives all inspection, geometry queries, area loops, raster/PDF/SVG rendering, and GIS tiles — deleting 10,950+ LOC of legacy Python wrappers and unifying cross-pipeline `bbox` & closed-loop `area_m2` conservation.
+  - **7 Orthogonal CLI & Default MCP Verbs** (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) with backward-compatible hidden aliases, dynamic MCP `protocolVersion` negotiation, `cad_measure(..., offset=...)` cursor pagination, and zero-domain **`callout_clusters`**.
+  - **Context-Safe Spatial TOC & Lossless Pagination**: Default `inspect` acts as a compact spatial table of contents (`title_block` deterministic cell extraction with zero suffix guessing, geometric lexicon-free `design_notes`, frame sub-view decoupling, `DIMENSION` anchor `defpoint1`/`defpoint2` + `bound_targets`), while `--full` streams untruncated offline ingestion and `query --type ANY_TEXT --offset` shares deterministic `(y desc, x asc)` spatial sorting with `inspect.texts`.
+  - **Containment-Safe Region Takeoff & Pluggable Domain Packs**: `--bbox` local area extraction (`measure` / `loops` / `audit`) enforces strict polygon containment so outer borders never leak into sub-regions, `query --text` composes seamlessly with `--bbox`/`--norm`/`--layer`/`--type`, plus `query --like-bbox` exploded-symbol matching, RANSAC `diff --auto-align`, `render --tiles --gcp` satellite overlay + GeoJSON, native binary `.dwg` output, and opt-in `--profile aec` / `--profile mcad` domain packs.
 - **~19 MB Standalone Native Binary (`libc` + `libm` only)**: Replaces the ~487 MB legacy stack (`ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF` + `Shapely` + `NumPy`), running **5×–25× faster** with zero crash/timeout hangs on 20 MB+ topographic site plans.
 - **High-Fidelity Headless 2D Raster & Vector PDF Rendering**:
   - Native binary DWG/DXF decoding via `acadrust`, rasterization via `tiny-skia` + `fontdue`, and searchable vector PDF with automatic CJK font subsetting (`ToUnicode` CMap) via `krilla`.
@@ -66,7 +67,7 @@ Trying to make AI read real AutoCAD `.dwg` drawings for **BOM / Quantity Takeoff
   - `audit`: Dimension override/tampering detection, `rstar` R*-tree leader-to-geometry binding, and `i_overlay` planar polygon stitching with area verification (no 8,000-segment limit).
   - `stats`: Per-block and per-layer length & closed-area takeoff with UTF-8-SIG CSV export.
   - `diff`: Three-tier geometric & semantic revision comparison with wavy CAD revision-cloud redline JPEG / vector PDF (`DIFF_REVCLOUD`).
-- **AI Agent Ready**: Native **MCP Server** (`stdio` / `streamable-http`) and process-isolated **FastAPI** microservice (`cadpeek-mcp` / `cadpeek-serve`).
+- **AI Agent Ready**: Native pure-Rust **MCP Server** (`maiyulao-cad mcp` via `stdio`) with zero Python or Node runtime required.
 
 ---
 
@@ -107,15 +108,14 @@ npm install -g maiyulao-cad
 maiyulao-cad inspect drawing.dwg --json
 ```
 
-### 3. Python (`pip` — CLI + Python SDK + MCP + FastAPI)
+### 3. Python (`pip` — CLI + Thin PyO3 SDK)
 
 ```bash
-# Install directly from GitHub (lightweight pure-Rust PyO3 core, zero heavy legacy deps)
+# Install directly from GitHub (thin PyO3 JSON wrapper over pure-Rust _rust_core, zero heavy legacy deps)
 pip install "git+https://github.com/daugf2527/maiyulao-cad.git"
 
-# Or install from PyPI (optional [server] for MCP/FastAPI, [legacy] for optional ezdxf/PyMuPDF fallback)
+# Or install from PyPI once published (with dev/fixture test extras via maiyulao-cad[dev])
 pip install maiyulao-cad
-pip install "maiyulao-cad[server]"
 ```
 
 ### 4. Rust (`cargo`)
@@ -154,8 +154,9 @@ maiyulao-cad doctor
 # 2. Inspect structure, texts, tables, dimensions & render preview JPG with coordinate grid
 maiyulao-cad inspect drawing.dwg --preview preview.jpg --grid --json
 
-# 3. Search keywords / regex and get exact crop bounding boxes
-maiyulao-cad search drawing.dwg "C30|Φ\(Ⅲ\)" --json
+# 3. Search keywords / regex with spatial & layer filters, and lossless ANY_TEXT pagination
+maiyulao-cad query drawing.dwg --text "C30|Φ\(Ⅲ\)" --layer BEAM --bbox 0,0,5000,3000 --json
+maiyulao-cad query drawing.dwg --type ANY_TEXT --offset 0 --limit 200 --json
 
 # 4. High-res crop (world bbox or [0..1] normalized region, light/dark/bw themes, .ctb support)
 maiyulao-cad crop drawing.dwg -o full.jpg --max-px 1600 --theme light
@@ -193,16 +194,17 @@ maiyulao-cad schema
 maiyulao-cad schema crop
 # See skills/maiyulao-cad/SKILL.md for the Agent-first CAD blueprint reading SOP.
 
-# 14. Grounded labels, vector SVG, objective health & non-destructive DXF review annotator
-maiyulao-cad crop drawing.dwg -o crop.jpg --labels-json labels.json --json  # Grounded pixel/norm label boxes
-maiyulao-cad svg drawing.dwg -o drawing.svg --json                      # Layer-grouped vector SVG
-maiyulao-cad health drawing.dwg --json                                  # 0-100 objective engineering hygiene score & grade
+# 14. Grounded labels, vector SVG, deterministic hygiene findings & non-destructive DWG/DXF annotator
+maiyulao-cad render drawing.dwg -o crop.jpg --labels-json labels.json --json  # Grounded pixel/norm label boxes
+maiyulao-cad render drawing.dwg -o drawing.svg --json                      # Layer-grouped vector SVG
+maiyulao-cad audit drawing.dwg --json                                      # Embedded health status & structured engineering findings
 maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note "100,200,Check clearance" --include-audit --json  # UTF-8 PaperSpace-safe
 
-# 15. v9.0.0 7 Orthogonal Core Primitives, Exploded-Symbol Takeoff, Domain Packs & Pure-Rust MCP
+# 15. v10.0.0 7 Orthogonal Core Primitives, Exploded-Symbol Takeoff, Domain Packs & Pure-Rust MCP
 maiyulao-cad mcp                                                        # Default 7-tool pure-Rust stdio MCP (--profile core|aec|mcad|full)
 maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json       # Exploded-symbol template matching (rotation/mirror/scale-invariant)
-maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --json          # BOM + closed-room net union area_m2 & contained texts
+maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --json          # BOM + containment-safe closed-room net area_m2 & contained texts
+maiyulao-cad measure drawing.dwg --instances --offset 0 --limit 100 --json  # Paginated INSERT/MINSERT block instances & ATTRIBs
 maiyulao-cad render drawing.dwg -o out.pdf --json                       # Auto-routed JPG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split
 maiyulao-cad audit drawing.dwg --domain aec --with-axes --json          # Pluggable AEC (AxisGrid/schedules/TArch) or --domain mcad (GD&T/ISO 286)
 maiyulao-cad diff old.dwg new.dwg --auto-align -o redline.pdf --json    # RANSAC auto-aligned diff + redline PDF
@@ -226,30 +228,30 @@ Or register the zero-Python native `stdio` MCP server (7 orthogonal core tools b
 }
 ```
 
-### Python SDK & AI Agent / MCP
+### Python SDK (Thin PyO3 JSON Wrapper)
 
 ```python
 from cadpeek import (
-    inspect_cad, search_cad, crop_cad, export_pdf, export_svg,
-    query_entities, list_block_instances, extract_loops,
-    compute_health, annotate_drawing,
-    audit_drawing, stats_drawing, diff_drawings,
+    inspect_cad, query_entities, block_instances, extract_loops,
+    stats_drawing, crop_cad, export_pdf, export_svg,
+    audit_drawing, diff_drawings, annotate_drawing,
 )
 
 info = inspect_cad("drawing.dwg")
-print(info["geometry"]["layouts"], info["text_count"], len(info["tables"]))
+print(info["active_layout"], info["layouts"], info["text_count"])
 
-entities = query_entities("drawing.dwg", layers=["WALL"], limit=200)
+entities = query_entities("drawing.dwg", layers=["WALL"], offset=0, limit=200)
+blocks = block_instances("drawing.dwg", offset=0, limit=100)
 loops = extract_loops("drawing.dwg", min_area=1.0)
 export_pdf("drawing.dwg", "output.pdf", layout="all")
 audit = audit_drawing("drawing.dwg")
 ```
 
-Start the MCP server for Claude / Cursor / AI agents:
+Start the native pure-Rust MCP server for Claude / Cursor / Codex / AI agents:
 ```bash
-cadpeek-mcp --transport stdio
-# Or HTTP microservice:
-cadpeek-serve --host 127.0.0.1 --port 8765 --workers 2
+maiyulao-cad mcp
+# Optional domain/legacy profiles: core (default 7 tools) | aec | mcad | full
+maiyulao-cad mcp --profile aec
 ```
 
 ### Node.js SDK
@@ -258,7 +260,7 @@ cadpeek-serve --host 127.0.0.1 --port 8765 --workers 2
 const cad = require("maiyulao-cad");
 
 const info = cad.inspect("drawing.dwg");
-console.log(info.probe, info.layouts);
+console.log(info.ok, info.inspect.layouts);
 
 cad.crop("drawing.dwg", "preview.jpg", ["--max-px", "1400"]);
 cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
@@ -270,13 +272,13 @@ cad.exportPdf("drawing.dwg", "out.pdf", ["--layout", "all"]);
 
 Tested on **900+ real-world engineering DWG/DXF drawings** (R12–R2018+, up to 41 MB / 486,000+ entities) and the [public open-source DWG benchmark suite](./docs/benchmark_public_dwg_suite.md) (Autodesk / LibreCAD / mlightcad):
 
-| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v9.0.0` Pure Rust)** |
+| Metric | Legacy Stack (`ODA + ezdxf + PyMuPDF`) | **Maiyulao CAD (`v10.0.0` Pure Rust)** |
 |---|---:|---:|
 | Deployment Footprint | ~487 MB (Qt + ODA + Python + C++) | **~19 MB** single binary (`libc/libm` only) |
 | 900-DWG Batch Success | Slow / hangs on 20 MB+ files | **901 / 901 passed** (median **31 ms / drawing**) |
 | 23.6 MB Site Plan (486k entities) | Timeout (>4 min hung) | **~3.4 s** (full contours + 148 grounded labels + tables) |
 | 30-File Unseen Blind Comparison | 29 / 30 passed (`222.4 s`) | **30 / 30 passed (`25.6 s`, 8.7× faster)** |
-| Automated Test Suite | — | **80 Cargo + 221 Pytest passed** (`0` non-test `.unwrap()`) |
+| Automated Test Suite | — | **146 Cargo + 155 Pytest passed** (`0` non-test `.unwrap()`) |
 
 ---
 

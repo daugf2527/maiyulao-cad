@@ -28,8 +28,9 @@ use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoi
 use crate::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use crate::{
     attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_impl,
-    list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs, search_file_rs_paged,
-    stats_impl_with_measure_opts, truncate_json_array, CORE_VERSION,
+    list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
+    search_file_rs_filtered_paged, stats_impl_with_measure_opts,
+    truncate_json_array, CORE_VERSION,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -836,27 +837,6 @@ fn list_block_instances_multi_layer_paged(
     Ok(res)
 }
 
-fn list_block_instances_multi_layer(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    block_filter: Option<&str>,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    limit: usize,
-) -> Result<crate::scene_ir::BlockInstancesResult, String> {
-    list_block_instances_multi_layer_paged(
-        file,
-        layout,
-        auto_rotate,
-        block_filter,
-        bbox,
-        layers,
-        0,
-        limit,
-    )
-}
-
 fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
@@ -992,6 +972,15 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
     let no_rotate = opt_bool(args, "no_rotate", false);
     let offset = opt_usize(args, "offset", 0);
     let limit = opt_usize(args, "limit", 200);
+    let mut layers = opt_string_list(args, "layers");
+    if layers.is_empty() {
+        layers = opt_string_list(args, "layer");
+    }
+    let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
+    let mut types = opt_string_list(args, "types");
+    if types.is_empty() {
+        types = opt_string_list(args, "type");
+    }
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
         let is_regex = opt_bool(args, "regex", false);
@@ -1013,7 +1002,20 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
             let layout_names = list_target_layouts_for_all_file(file)?;
             let mut all_hits = Vec::new();
             for lay in &layout_names {
-                let out = search_file_rs_paged(file, pattern, is_regex, lay, !no_rotate, 0, 0)?;
+                let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                let out = search_file_rs_filtered_paged(
+                    file,
+                    pattern,
+                    is_regex,
+                    lay,
+                    !no_rotate,
+                    bbox,
+                    &layers,
+                    &types,
+                    0,
+                    0,
+                )?;
                 for h in &out.hits {
                     if let Ok(mut hv) = serde_json::to_value(h) {
                         if let Some(hm) = hv.as_object_mut() {
@@ -1045,20 +1047,24 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                 "hits": hits_all,
             }));
         }
-        let out = search_file_rs_paged(file, pattern, is_regex, layout, !no_rotate, offset, eff_limit)?;
+        let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
+            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+        let out = search_file_rs_filtered_paged(
+            file,
+            pattern,
+            is_regex,
+            layout,
+            !no_rotate,
+            bbox,
+            &layers,
+            &types,
+            offset,
+            eff_limit,
+        )?;
         return serde_json::to_value(&out)
             .map_err(|e| format!("Failed serializing search result: {e}"));
     }
 
-    let mut layers = opt_string_list(args, "layers");
-    if layers.is_empty() {
-        layers = opt_string_list(args, "layer");
-    }
-    let block_name = opt_str(args, "block_name").or_else(|| opt_str(args, "block"));
-    let mut types = opt_string_list(args, "types");
-    if types.is_empty() {
-        types = opt_string_list(args, "type");
-    }
     let include_points = opt_bool(args, "include_points", false);
     let is_instances = opt_bool(args, "instances", false);
 
@@ -1202,6 +1208,7 @@ fn run_stats_or_instances_tool(
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
     let instances = opt_bool(args, "instances", false);
     let block_filter = opt_str(args, "block").or_else(|| opt_str(args, "block_filter"));
+    let offset = opt_usize(args, "offset", 0);
     let limit = opt_usize(args, "limit", default_limit);
     let unit = opt_str(args, "unit");
     let scale = args.get("scale").and_then(|v| v.as_f64());
@@ -1209,37 +1216,68 @@ fn run_stats_or_instances_tool(
 
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
-        let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut total_net_area = 0.0_f64;
-        let mut total_linear_length = 0.0_f64;
-        for lay in &layout_names {
-            let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
-            if instances {
+        if instances {
+            let mut all_instances = Vec::new();
+            for lay in &layout_names {
+                let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
                 let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let res = list_block_instances_multi_layer(
+                let res = list_block_instances_multi_layer_paged(
                     file,
                     lay,
                     !no_rotate,
                     block_filter,
                     bb,
                     &layers,
-                    limit,
+                    0,
+                    0,
                 )?;
-                layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
-            } else {
-                let res = stats_impl_with_measure_opts(
-                    file,
-                    lay,
-                    !no_rotate,
-                    layer_csv.as_deref(),
-                    bbox,
-                    unit,
-                    scale,
-                )?;
-                total_net_area += res.total_net_area;
-                total_linear_length += res.total_linear_length;
-                layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                for it in &res.instances {
+                    if let Ok(mut iv) = serde_json::to_value(it) {
+                        if let Some(im) = iv.as_object_mut() {
+                            im.insert("layout".into(), json!(res.active_layout));
+                        }
+                        all_instances.push(iv);
+                    }
+                }
             }
+            let total = all_instances.len();
+            let slice_start = offset.min(total);
+            let remain = total - slice_start;
+            let cap = if limit == 0 { remain } else { limit.min(remain) };
+            let paged: Vec<Value> = all_instances.into_iter().skip(slice_start).take(cap).collect();
+            let returned = paged.len();
+            let truncated = slice_start + returned < total;
+            let next_offset = if truncated { Some(slice_start + returned) } else { None };
+            return Ok(json!({
+                "ok": true,
+                "multi_layout": true,
+                "active_layout": "all",
+                "layout_count": layout_names.len(),
+                "total": total,
+                "offset": slice_start,
+                "returned": returned,
+                "truncated": truncated,
+                "next_offset": next_offset,
+                "instances": paged,
+            }));
+        }
+        let mut layouts_data = Vec::with_capacity(layout_names.len());
+        let mut total_net_area = 0.0_f64;
+        let mut total_linear_length = 0.0_f64;
+        for lay in &layout_names {
+            let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
+            let res = stats_impl_with_measure_opts(
+                file,
+                lay,
+                !no_rotate,
+                layer_csv.as_deref(),
+                bbox,
+                unit,
+                scale,
+            )?;
+            total_net_area += res.total_net_area;
+            total_linear_length += res.total_linear_length;
+            layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
         }
         return Ok(json!({
             "ok": true,
@@ -1256,13 +1294,14 @@ fn run_stats_or_instances_tool(
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let res = list_block_instances_multi_layer(
+        let res = list_block_instances_multi_layer_paged(
             file,
             layout,
             !no_rotate,
             block_filter,
             bb,
             &layers,
+            offset,
             limit,
         )?;
         return serde_json::to_value(&res)
@@ -2181,7 +2220,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
                     "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox 'u0,v0,u1,v1'" },
                     "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
-                    "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT)" },
+                    "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text/MTEXT/ATTRIB/ATTDEF/STITCHED_TOKEN/MULTILEADER/TOLERANCE)" },
                     "block_name": { "type": "string", "description": "Filter entities or block instances by block name" },
                     "include_points": { "type": "boolean", "default": false, "description": "Include geometry vertex points on each returned entity" },
                     "text": { "type": "string", "description": "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)" },
@@ -2218,6 +2257,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "unit": { "type": "string", "enum": ["auto", "mm", "cm", "m", "in", "ft"], "default": "auto", "description": "Explicit drawing length unit override" },
                     "scale": { "type": "number", "description": "Optional linear scale multiplier (e.g. 20 for 1:20 detail view)" },
                     "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv" },
+                    "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination when instances=true" },
                     "limit": { "type": "integer", "default": 200, "description": "Max loops or instances to return (0 = unlimited)" }
                 },
                 "required": ["file"]
@@ -2370,7 +2410,7 @@ fn mcp_tool_definitions() -> Value {
                     "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax]" },
                     "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter list or comma-separated string" },
-                    "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT)" },
+                    "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text/MTEXT/ATTRIB/ATTDEF/STITCHED_TOKEN/MULTILEADER/TOLERANCE)" },
                     "block_name": { "type": "string", "description": "Filter entities inside a specific block reference" },
                     "include_points": { "type": "boolean", "default": false, "description": "Include geometry vertex points on each returned entity" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination" },
@@ -2392,6 +2432,7 @@ fn mcp_tool_definitions() -> Value {
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
                     "instances": { "type": "boolean", "default": false, "description": "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes" },
                     "block_filter": { "type": "string", "description": "Filter block instances by name substring when instances=true" },
+                    "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination when instances=true" },
                     "limit": { "type": "integer", "default": 500, "description": "Max block instances to return when instances=true (0 = unlimited)" },
                     "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv when instances=false" }
                 },

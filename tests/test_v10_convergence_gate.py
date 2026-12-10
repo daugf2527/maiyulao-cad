@@ -396,3 +396,112 @@ def test_v10_slim_cursor_pagination_and_lexicon_free_design_notes(tmp_path: Path
     h2 = {e["handle_hex"] for e in p2["entities"]}
     h3 = {e["handle_hex"] for e in p3["entities"]}
     assert h1.isdisjoint(h2) and h2.isdisjoint(h3) and len(h1 | h2 | h3) == 12
+
+
+def test_v10_bbox_containment_filtered_search_any_text_and_mcp_measure_offset(tmp_path: Path):
+    # 1. Outer A3 border [0,0,420,297] (area=124740) enclosing inner [200,140,220,160] (area=400)
+    #    and empty window [20,20,80,80]. Small --bbox must NEVER pull enclosing outer border.
+    box_dxf = tmp_path / "enclosing_a3_and_filters.dxf"
+    doc = ezdxf.new("R2010")
+    doc.layers.add("LAY_A", color=1)
+    doc.layers.add("LAY_B", color=2)
+    blk = doc.blocks.new(name="TAG_BLK")
+    blk.add_circle((0, 0), radius=5)
+    blk.add_attdef("TAG", (0, -1), dxfattribs={"height": 2.5})
+
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (420, 0), (420, 297), (0, 297)], close=True, dxfattribs={"layer": "BORDER"})
+    msp.add_lwpolyline([(200, 140), (220, 140), (220, 160), (200, 160)], close=True, dxfattribs={"layer": "ROOM"})
+
+    # Deliberately insert in ascending Y order (bottom -> top) to verify (y desc, x asc) normalization
+    msp.add_text("剖面底层标签", dxfattribs={"insert": (50, 25), "height": 5.0, "layer": "LAY_A"})
+    ins1 = msp.add_blockref("TAG_BLK", (300, 100), dxfattribs={"layer": "LAY_B"})
+    ins1.add_attrib("TAG", "设备块属性剖面", (300, 102), dxfattribs={"height": 4.0, "layer": "LAY_B"})
+    ins2 = msp.add_blockref("TAG_BLK", (350, 110), dxfattribs={"layer": "LAY_B"})
+    ins2.add_attrib("TAG", "阀门号V2", (350, 112), dxfattribs={"height": 4.0, "layer": "LAY_B"})
+    msp.add_mtext("顶部剖面大样说明", dxfattribs={"insert": (50, 260), "char_height": 5.0, "layer": "LAY_A"})
+    msp.add_line((10, 10), (15, 10), dxfattribs={"layer": "LAY_A"})
+    doc.saveas(str(box_dxf))
+
+    # 1a. Empty sub-bbox inside A3 border must yield 0.0 (never 124740.0) across measure / loops / audit
+    m_empty = _run_cli("measure", str(box_dxf), "--bbox", "20,20,80,80", "--json")
+    assert m_empty.get("total_closed_area", 0.0) < 1e-6
+    assert m_empty.get("total_net_area", 0.0) < 1e-6
+
+    l_empty = _run_cli("measure", str(box_dxf), "--loops", "--bbox", "20,20,80,80", "--json")
+    assert l_empty.get("total_net_area", 0.0) < 1e-6 and l_empty.get("total", 0) == 0
+
+    a_empty = _run_cli("audit", str(box_dxf), "--bbox", "20,20,80,80", "--json")
+    assert a_empty.get("total_net_area_cad", 0.0) < 1e-6 and a_empty.get("loops_total", 0) == 0
+
+    # 1b. Tight sub-bbox around inner [200,140,220,160] yields 400.0 (NOT 124740.0)
+    m_inner = _run_cli("measure", str(box_dxf), "--bbox", "190,130,230,170", "--json")
+    assert m_inner.get("total_net_area") == pytest.approx(400.0, rel=1e-3)
+    l_inner = _run_cli("measure", str(box_dxf), "--loops", "--bbox", "190,130,230,170", "--json")
+    assert l_inner.get("total_net_area") == pytest.approx(400.0, rel=1e-3) and l_inner.get("total") == 1
+    a_inner = _run_cli("audit", str(box_dxf), "--bbox", "190,130,230,170", "--json")
+    assert a_inner.get("total_net_area_cad") == pytest.approx(400.0, rel=1e-3) and a_inner.get("loops_total") == 1
+
+    # 2. query --text respects --layer / --bbox / --type (previously silently ignored!)
+    q_none = _run_cli("query", str(box_dxf), "--text", "剖面", "--layer", "NON_EXISTENT_LAYER_XYZ", "--json")
+    assert q_none["hit_count"] == 0 and q_none["hits"] == []
+
+    q_lay_a = _run_cli("query", str(box_dxf), "--text", "剖面", "--layer", "LAY_A", "--json")
+    assert q_lay_a["hit_count"] == 2
+    assert all(h["layer"] == "LAY_A" for h in q_lay_a["hits"])
+
+    q_top_box = _run_cli("query", str(box_dxf), "--text", "剖面", "--bbox", "0,200,420,297", "--json")
+    assert q_top_box["hit_count"] == 1
+    assert "顶部剖面大样说明" in q_top_box["hits"][0]["text"]
+
+    q_mtext_only = _run_cli("query", str(box_dxf), "--text", "剖面", "--type", "MTEXT", "--json")
+    assert q_mtext_only["hit_count"] == 1 and "顶部剖面大样说明" in q_mtext_only["hits"][0]["text"]
+
+    # 3. query --type ANY_TEXT matches inspect.texts spatial sort (y desc, x asc) with lossless pagination
+    ins_full = _run_cli("inspect", str(box_dxf), "--full", "--json")["inspect"]
+    ins_texts = [t["text"] for t in ins_full["texts"]]
+
+    q_any = _run_cli("query", str(box_dxf), "--type", "ANY_TEXT", "--offset", "0", "--limit", "50", "--json")
+    assert all(e["etype"] != "LINE" for e in q_any["entities"])
+    q_texts = [e["text"] for e in q_any["entities"] if e.get("text")]
+    assert q_texts == ins_texts, f"sort mismatch: query={q_texts} vs inspect={ins_texts}"
+
+    # Paginate 1 item at a time and confirm zero skipped items vs full ANY_TEXT query
+    paged_texts = []
+    off = 0
+    while True:
+        page = _run_cli("query", str(box_dxf), "--type", "ANY_TEXT", "--offset", str(off), "--limit", "1", "--json")
+        paged_texts.extend(e["text"] for e in page["entities"] if e.get("text"))
+        if not page["truncated"]:
+            break
+        off = page["next_offset"]
+    assert paged_texts == q_texts
+
+    # 4. MCP cad_query(text+bbox+layers) and cad_measure(instances=true, offset=1, limit=1)
+    if RUST_BIN.is_file():
+        mcp_reqs = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "cad_query",
+                "arguments": {"file": str(box_dxf), "text": "剖面", "layers": ["LAY_A"], "bbox": [0, 0, 420, 100]}
+            }}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "cad_measure",
+                "arguments": {"file": str(box_dxf), "instances": True, "offset": 1, "limit": 1}
+            }}),
+        ]) + "\n"
+        proc = subprocess.run([str(RUST_BIN), "mcp"], input=mcp_reqs, capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        resps = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+        assert len(resps) == 3
+
+        tools = {t["name"]: t for t in resps[0]["result"]["tools"]}
+        assert "ANY_TEXT" in tools["cad_query"]["inputSchema"]["properties"]["types"]["description"]
+        assert "offset" in tools["cad_measure"]["inputSchema"]["properties"]
+
+        q_body = json.loads(resps[1]["result"]["content"][0]["text"])
+        assert q_body["hit_count"] == 1 and "剖面底层标签" in q_body["hits"][0]["text"]
+
+        m_body = json.loads(resps[2]["result"]["content"][0]["text"])
+        assert m_body["total"] == 2 and m_body["offset"] == 1 and m_body["returned"] == 1
+

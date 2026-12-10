@@ -5552,7 +5552,7 @@ pub fn format_inspect_obj_value(
             );
             obj.insert(
                 "hint".into(),
-                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'TEXT'], offset=0, limit=200) or cad_query(file, text='关键词') for lossless retrieval."),
+                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='关键词', bbox=...) from offset=0 for lossless retrieval."),
             );
         }
         if let Some(csv) = fields {
@@ -5847,12 +5847,20 @@ fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
         .filter_map(|(i, t)| (!consumed[i]).then_some(t))
         .collect();
     kept.extend(added);
-    kept.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    kept.sort_by(|a, b| {
+        b.y.total_cmp(&a.y)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.handle.cmp(&b.handle))
+    });
     *texts = kept;
 }
 
 fn dedup_and_stitch_texts_rs(mut texts: Vec<TextItem>) -> Vec<TextItem> {
-    texts.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    texts.sort_by(|a, b| {
+        b.y.total_cmp(&a.y)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.handle.cmp(&b.handle))
+    });
     let mut dedup_texts: Vec<TextItem> = Vec::with_capacity(texts.len());
     for it in texts {
         let dup = dedup_texts.iter().rev().take(32).any(|d| {
@@ -8340,15 +8348,69 @@ pub struct SearchOutput {
     pub hits: Vec<SearchHit>,
 }
 
+pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &HashSet<String>) -> bool {
+    if allowed_types.is_empty() {
+        return true;
+    }
+    let actual = actual_etype.trim().to_ascii_lowercase();
+    let canonical = match actual.as_str() {
+        "dim" => "dimension",
+        "mleader" => "multileader",
+        "native_table" => "acad_table",
+        other => other,
+    };
+    if allowed_types.contains("any_text")
+        && matches!(
+            canonical,
+            "text"
+                | "mtext"
+                | "attrib"
+                | "attdef"
+                | "stitched_token"
+                | "tolerance"
+                | "multileader"
+                | "vertical_label"
+                | "callout_cluster"
+                | "design_note"
+        )
+    {
+        return true;
+    }
+    allowed_types.iter().any(|t| {
+        let want = match t.trim().to_ascii_lowercase().as_str() {
+            "dim" => "dimension".to_string(),
+            "mleader" => "multileader".to_string(),
+            "native_table" => "acad_table".to_string(),
+            other => other.to_string(),
+        };
+        want == canonical || want == actual
+    })
+}
+
 /// Search an inspected CAD document across texts, vertical labels, dimensions,
-/// native tables, grid tables, and design notes, returning every matching row/line.
-pub fn search_inspect_output_paged(
+/// native tables, grid tables, and design notes, supporting optional spatial/layer/type filters and pagination.
+#[allow(clippy::too_many_arguments)]
+pub fn search_inspect_output_filtered_paged(
     res: &InspectOutput,
     pattern: &str,
     is_regex: bool,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    types: &[String],
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
+    let norm_bbox = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
+    let layer_set: HashSet<String> = layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let type_set: HashSet<String> = types
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     let span = res
         .bbox
         .as_ref()
@@ -8372,11 +8434,33 @@ pub fn search_inspect_output_paged(
             s.to_lowercase().contains(&needle_l)
         }
     };
+    let in_filter_box = |actual_bb: [f64; 4]| -> bool {
+        let Some(nb) = norm_bbox else {
+            return true;
+        };
+        let eps = 1e-4;
+        actual_bb[2] >= nb[0] - eps
+            && actual_bb[0] <= nb[2] + eps
+            && actual_bb[3] >= nb[1] - eps
+            && actual_bb[1] <= nb[3] + eps
+    };
+    let passes_filters = |actual_etype: &str, layer: &str, actual_bb: [f64; 4]| -> bool {
+        if !in_filter_box(actual_bb) {
+            return false;
+        }
+        if !layer_set.is_empty() && !layer_set.contains(&layer.trim().to_ascii_lowercase()) {
+            return false;
+        }
+        if !type_set.is_empty() && !entity_matches_type_filter(actual_etype, &type_set) {
+            return false;
+        }
+        true
+    };
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut hits = Vec::new();
 
     for t in &res.texts {
-        if matches(&t.text) {
+        if matches(&t.text) && passes_filters(&t.etype, &t.layer, [t.x, t.y, t.x, t.y]) {
             hits.push(SearchHit {
                 source: "TEXT",
                 text: t.text.clone(),
@@ -8394,7 +8478,7 @@ pub fn search_inspect_output_paged(
         }
     }
     for vl in &res.vertical_labels {
-        if matches(&vl.text) {
+        if matches(&vl.text) && passes_filters("VERTICAL_LABEL", &vl.layer, [vl.x, vl.y, vl.x, vl.y]) {
             hits.push(SearchHit {
                 source: "VERTICAL_LABEL",
                 text: vl.text.clone(),
@@ -8412,13 +8496,25 @@ pub fn search_inspect_output_paged(
         }
     }
     for cc in &res.callout_clusters {
-        if matches(&cc.text) {
+        let cc_layer = cc.layers.first().map(String::as_str).unwrap_or("");
+        let layer_ok = if layer_set.is_empty() {
+            true
+        } else {
+            cc.layers
+                .iter()
+                .any(|ly| layer_set.contains(&ly.trim().to_ascii_lowercase()))
+        };
+        if matches(&cc.text)
+            && layer_ok
+            && in_filter_box(cc.bbox)
+            && entity_matches_type_filter("CALLOUT_CLUSTER", &type_set)
+        {
             hits.push(SearchHit {
                 source: "CALLOUT_CLUSTER",
                 text: cc.text.clone(),
                 x: r2(cc.x),
                 y: r2(cc.y),
-                layer: cc.layers.first().cloned().unwrap_or_default(),
+                layer: cc_layer.to_string(),
                 handle: cc.handles.first().cloned(),
                 suggested_bbox: [
                     r2(cc.bbox[0] - span),
@@ -8430,7 +8526,7 @@ pub fn search_inspect_output_paged(
         }
     }
     for d in &res.dims {
-        if matches(&d.shown) {
+        if matches(&d.shown) && passes_filters("DIMENSION", &d.layer, [d.x, d.y, d.x, d.y]) {
             hits.push(SearchHit {
                 source: "DIM",
                 text: d.shown.clone(),
@@ -8448,6 +8544,9 @@ pub fn search_inspect_output_paged(
         }
     }
     for tbl in &res.native_tables {
+        if !passes_filters("ACAD_TABLE", &tbl.layer, tbl.bbox) {
+            continue;
+        }
         let title = tbl.table_title.as_deref().unwrap_or("");
         let cx = (tbl.bbox[0] + tbl.bbox[2]) * 0.5;
         let cy = (tbl.bbox[1] + tbl.bbox[3]) * 0.5;
@@ -8483,6 +8582,9 @@ pub fn search_inspect_output_paged(
         }
     }
     for tbl in &res.grid_tables {
+        if !passes_filters("GRID_TABLE", "", tbl.bbox) {
+            continue;
+        }
         let title = tbl.table_title.as_deref().unwrap_or("");
         let cx = (tbl.bbox[0] + tbl.bbox[2]) * 0.5;
         let cy = (tbl.bbox[1] + tbl.bbox[3]) * 0.5;
@@ -8518,6 +8620,9 @@ pub fn search_inspect_output_paged(
         }
     }
     for note in &res.design_notes {
+        if !passes_filters("DESIGN_NOTE", "", note.bbox) {
+            continue;
+        }
         let cx = (note.bbox[0] + note.bbox[2]) * 0.5;
         let cy = (note.bbox[1] + note.bbox[3]) * 0.5;
         let sb = [
@@ -8582,6 +8687,16 @@ pub fn search_inspect_output_paged(
     })
 }
 
+pub fn search_inspect_output_paged(
+    res: &InspectOutput,
+    pattern: &str,
+    is_regex: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchOutput, String> {
+    search_inspect_output_filtered_paged(res, pattern, is_regex, None, &[], &[], offset, limit)
+}
+
 pub fn search_inspect_output(
     res: &InspectOutput,
     pattern: &str,
@@ -8589,6 +8704,23 @@ pub fn search_inspect_output(
     limit: usize,
 ) -> Result<SearchOutput, String> {
     search_inspect_output_paged(res, pattern, is_regex, 0, limit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_file_rs_filtered_paged(
+    path: &str,
+    pattern: &str,
+    is_regex: bool,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    types: &[String],
+    offset: usize,
+    limit: usize,
+) -> Result<SearchOutput, String> {
+    let res = inspect_impl(path, layout, auto_rotate)?;
+    search_inspect_output_filtered_paged(&res, pattern, is_regex, bbox, layers, types, offset, limit)
 }
 
 pub fn search_file_rs_paged(
@@ -8600,8 +8732,7 @@ pub fn search_file_rs_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    let res = inspect_impl(path, layout, auto_rotate)?;
-    search_inspect_output_paged(&res, pattern, is_regex, offset, limit)
+    search_file_rs_filtered_paged(path, pattern, is_regex, layout, auto_rotate, None, &[], &[], offset, limit)
 }
 
 pub fn search_file_rs(

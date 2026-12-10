@@ -4166,7 +4166,7 @@ pub fn query_scene_entities_in_scene_paged(
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
         }
-        if !etype_set.is_empty() && !etype_set.contains(&ent.etype.to_ascii_lowercase()) {
+        if !crate::entity_matches_type_filter(&ent.etype, &etype_set) {
             continue;
         }
         if let Some(ref bn) = blk_filter {
@@ -4180,6 +4180,24 @@ pub fn query_scene_entities_in_scene_paged(
         }
         matched_indices.push(idx);
     }
+
+    let anchor_xy = |e: &SceneEntity| -> (f64, f64) {
+        if let Some(p) = e.points.first() {
+            (p[0], p[1])
+        } else {
+            (e.bbox[0], e.bbox[1])
+        }
+    };
+    matched_indices.sort_by(|&ia, &ib| {
+        let ea = &scene.entities[ia];
+        let eb = &scene.entities[ib];
+        let (ax, ay) = anchor_xy(ea);
+        let (bx, by) = anchor_xy(eb);
+        by.total_cmp(&ay)
+            .then_with(|| ax.total_cmp(&bx))
+            .then_with(|| ea.handle_hex.cmp(&eb.handle_hex))
+            .then_with(|| ia.cmp(&ib))
+    });
 
     let total = matched_indices.len();
     let slice_start = offset.min(total);
@@ -5101,6 +5119,13 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
     (net_total, count)
 }
 
+fn bbox_contained_in(bb: [f64; 4], container: [f64; 4], eps: f64) -> bool {
+    bb[0] >= container[0] - eps
+        && bb[1] >= container[1] - eps
+        && bb[2] <= container[2] + eps
+        && bb[3] <= container[3] + eps
+}
+
 pub(crate) fn compute_closed_loops_with_gap_tol(
     scene: &NormalizedScene,
     layers: &[String],
@@ -5109,6 +5134,9 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
 ) -> LoopOverlaySummary {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let norm_bbox = bbox_filter.map(normalize_bbox);
+    let cont_eps = norm_bbox
+        .map(|nb| ((nb[2] - nb[0]).max(nb[3] - nb[1]) * 0.002).max(1e-2))
+        .unwrap_or(0.0);
 
     #[derive(Default)]
     struct SpaceBucket {
@@ -5142,6 +5170,11 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
         }
         match ent.etype.as_str() {
             "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" if ent.closed => {
+                if let Some(nb) = norm_bbox {
+                    if !bbox_contained_in(ent.bbox, nb, cont_eps) {
+                        continue;
+                    }
+                }
                 if ent.points.len() >= 3 {
                     let src = match ent.etype.as_str() {
                         "LWPOLYLINE" => "lwpolyline",
@@ -5231,7 +5264,7 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
                 if let Some(outer) = shape.into_iter().next() {
                     if outer.len() >= 3 {
                         if let Some(nb) = norm_bbox {
-                            if !bbox_from_points(&outer).is_some_and(|bb| boxes_intersect(bb, nb)) {
+                            if !bbox_from_points(&outer).is_some_and(|bb| bbox_contained_in(bb, nb, cont_eps)) {
                                 continue;
                             }
                         }
@@ -5248,7 +5281,7 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
         for (pts, ly) in stitched {
             if pts.len() >= 3 {
                 if let Some(nb) = norm_bbox {
-                    if !bbox_from_points(&pts).is_some_and(|bb| boxes_intersect(bb, nb)) {
+                    if !bbox_from_points(&pts).is_some_and(|bb| bbox_contained_in(bb, nb, cont_eps)) {
                         continue;
                     }
                 }
@@ -5382,6 +5415,9 @@ pub fn extract_closed_loops_in_scene(
         };
 
     let norm_bbox = bbox.map(normalize_bbox);
+    let cont_eps = norm_bbox
+        .map(|nb| ((nb[2] - nb[0]).max(nb[3] - nb[1]) * 0.002).max(1e-2))
+        .unwrap_or(0.0);
     let filtered: Vec<&ClosedLoopRow> = all_rows
         .iter()
         .filter(|lp| {
@@ -5389,7 +5425,7 @@ pub fn extract_closed_loops_in_scene(
                 return false;
             }
             if let Some(nb) = norm_bbox {
-                if !boxes_intersect(lp.bbox, nb) {
+                if !bbox_contained_in(lp.bbox, nb, cont_eps) {
                     return false;
                 }
             }

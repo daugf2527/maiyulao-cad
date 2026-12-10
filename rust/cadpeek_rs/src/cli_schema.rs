@@ -210,7 +210,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox: xmin,ymin,xmax,ymax"),
                 flag("--norm", None, "string", None, None, false, "Optional normalized bbox in [0..1]: u0,v0,u1,v1"),
                 flag("--layer", None, "csv", None, None, false, "Comma-separated layer filter (e.g. A-WALL,A-DOOR)"),
-                flag("--type", None, "csv", None, None, false, "Comma-separated entity type filter (e.g. LINE,ARC,INSERT)"),
+                flag("--type", None, "csv", None, None, false, "Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT)"),
                 flag("--block", None, "string", None, None, false, "Filter entities or block instances by block name"),
                 flag("--include-points", None, "bool", Some(json!(false)), None, false, "Include full geometry vertex coordinates on each entity"),
                 flag("--text", None, "string", None, None, false, "Text or regex pattern to search texts, tables & notes (or catalog directory)"),
@@ -252,6 +252,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--unit", None, "string", Some(json!("auto")), None, false, "Explicit unit override (auto|mm|cm|m|in|ft)"),
                 flag("--scale", None, "number", None, None, false, "Linear scale multiplier (e.g. 20 for 1:20 detail views)"),
                 flag("--csv-dir", None, "path", None, None, false, "Optional directory to export blocks.csv & layers.csv"),
+                flag("--offset", None, "integer", Some(json!(0)), None, false, "Zero-based cursor offset for pagination (with --instances)"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Max loops or instances to return (0 = unlimited)"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
