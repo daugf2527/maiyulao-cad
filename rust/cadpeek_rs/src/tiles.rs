@@ -8,8 +8,7 @@
 
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::render::{
-    cached_shx_registry, elems_to_dash_vec, load_cached_doc, name_fallback_dash_px, PaletteLut,
-    ThemeMode,
+    cached_shx_registry, load_cached_doc, resolve_linetype_dash, PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichFillRule, RichPrimitive,
@@ -1478,23 +1477,9 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         if force_solid {
             return None;
         }
-        let lt_lower = style.linetype_name.as_str();
-        if lt_lower.is_empty()
-            || lt_lower == "continuous"
-            || lt_lower == "bylayer"
-            || lt_lower == "byblock"
-        {
-            return None;
-        }
         let eff_scale = style.world_lt_scale() * self.proj.px_scale();
-        if let Some(elems) = self.ir.linetypes.get(lt_lower) {
-            if let Some(arr) = elems_to_dash_vec(elems, eff_scale) {
-                if let Some(sd) = StrokeDash::new(arr, 0.0) {
-                    return Some(sd);
-                }
-            }
-        }
-        name_fallback_dash_px(lt_lower).and_then(|arr| StrokeDash::new(arr, 0.0))
+        resolve_linetype_dash(&self.ir.linetypes, style.linetype_name.as_str(), eff_scale, 1.0)
+            .and_then(|arr| StrokeDash::new(arr, 0.0))
     }
 
     #[allow(clippy::too_many_arguments)]

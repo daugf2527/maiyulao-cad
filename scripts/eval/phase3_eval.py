@@ -218,11 +218,34 @@ def eval_external_heterogeneous_titleblocks() -> list[dict]:
             ],
             h_map={(0, 2): 4.5, (2, 2): 5.5},
         ))
+        # Horizontal ISO/AIA block: Row 0 right column holds short English title "ROOF"
+        results.append(make_grid_tb(
+            "aia_horiz_roof.dxf",
+            [420, 500, 600, 841],
+            [0, 25, 65],
+            [
+                (0, 0, "DWG NO"), (0, 1, "A-201"), (0, 2, "ROOF"),
+                (1, 0, "SCALE"), (1, 1, "1:100"), (1, 2, "SHEET 1 OF 6"),
+            ],
+            h_map={(0, 2): 7.5},
+        ))
+        # Horizontal ISO/AIA block: Row 0 right column holds "PUBLIC ADDRESS SYSTEM DIAGRAM"
+        results.append(make_grid_tb(
+            "aia_horiz_pa_diagram.dxf",
+            [420, 500, 600, 841],
+            [0, 25, 65],
+            [
+                (0, 0, "DATE"), (0, 1, "12 Sep 2022"), (0, 2, "PUBLIC ADDRESS SYSTEM DIAGRAM"),
+                (1, 0, "SCALE"), (1, 1, "NTS"), (1, 2, "SHEET 3 OF 9"),
+            ],
+            h_map={(0, 2): 7.5},
+        ))
     return results
 
 
 def main():
     ds_name = os.environ.get("EVAL_SET", "dev")
+    agg_only = (ds_name == "holdout") or (os.environ.get("AGGREGATE_ONLY") == "1")
     files = common.dataset(ds_name)
     jobs = int(os.environ.get("JOBS", "6"))
     with cf.ThreadPoolExecutor(jobs) as ex:
@@ -234,8 +257,9 @@ def main():
     ext_bad = [r for r in ok if r.get("extents_vs_query_dev", 0) > 0.01]
     print(f"=== 3.1 extents_bbox == union(query) ({ds_name}, n={len(ext_devs)}) ===")
     print(f"  >1% mismatches: {len(ext_bad)}/{len(ext_devs)}, max_dev={max(ext_devs) if ext_devs else None}")
-    for r in sorted(ext_bad, key=lambda x: -x["extents_vs_query_dev"])[:5]:
-        print(f"    MISMATCH {Path(r['f']).name}: dev={r['extents_vs_query_dev']}")
+    if not agg_only:
+        for r in sorted(ext_bad, key=lambda x: -x["extents_vs_query_dev"])[:5]:
+            print(f"    MISMATCH {Path(r['f']).name}: dev={r['extents_vs_query_dev']}")
 
     # 3.3 title candidate overall + per-folder + ablation
     tb_eval = [r for r in ok if r.get("has_tb") and r.get("weak_hit") is not None]
@@ -252,12 +276,14 @@ def main():
         by_dir[r["dir"]].append(r["weak_hit"])
     folder_rates = [(sum(v) / len(v), len(v), Path(k).name) for k, v in by_dir.items() if len(v) >= 2]
     folder_rates.sort()
-    print(f"  parent-dir grouped (folders with >=2 files: {len(folder_rates)}): "
-          f"median={statistics.median(x[0] for x in folder_rates):.1%}, "
-          f"worst={folder_rates[0][0]:.1%} ({folder_rates[0][1]} files)")
-    misses = [r for r in tb_eval if not r["weak_hit"]]
-    for r in misses[:8]:
-        print(f"    MISS {Path(r['f']).name[:40]} -> cand={r['cand_text']!r} (score={r['cand_score']})")
+    if folder_rates:
+        print(f"  parent-dir grouped (folders with >=2 files: {len(folder_rates)}): "
+              f"median={statistics.median(x[0] for x in folder_rates):.1%}, "
+              f"worst={folder_rates[0][0]:.1%} ({folder_rates[0][1]} files)")
+    if not agg_only:
+        misses = [r for r in tb_eval if not r["weak_hit"]]
+        for r in misses[:8]:
+            print(f"    MISS {Path(r['f']).name[:40]} -> cand={r['cand_text']!r} (score={r['cand_score']})")
 
     print("\n=== 3.3 External heterogeneous title blocks ===")
     for ex_r in eval_external_heterogeneous_titleblocks():

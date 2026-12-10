@@ -1846,7 +1846,6 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
     use std::f64::consts::TAU;
 
     let mut pts: Vec<(f64, f64)> = Vec::new();
-    let multi_path = h.paths.len() > 1;
 
     for path in &h.paths {
         let mut path_pts: Vec<(f64, f64)> = Vec::new();
@@ -1952,8 +1951,8 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
         if path_pts.is_empty() {
             continue;
         }
-        // Skip degenerate zero-extent boundary loops (e.g. ODA DXF textbox island placeholders
-        // whose 4 edges all collapse to (0,0)->(0,0)) so DWG and DXF produce identical HATCH bboxes.
+        // Skip degenerate zero-extent boundary loops anywhere in coordinate space
+        // (translation- and rotation-invariant; avoids ODA DXF zero-extent island artifacts).
         let mut px0 = f64::INFINITY;
         let mut py0 = f64::INFINITY;
         let mut px1 = f64::NEG_INFINITY;
@@ -1964,8 +1963,7 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
             px1 = px1.max(x);
             py1 = py1.max(y);
         }
-        let degen_zero_extent = (px1 - px0).abs() <= 1e-9 && (py1 - py0).abs() <= 1e-9;
-        if degen_zero_extent && (multi_path || (px0.abs() <= 1e-9 && py0.abs() <= 1e-9)) {
+        if (px1 - px0).abs() <= 1e-9 && (py1 - py0).abs() <= 1e-9 {
             continue;
         }
         pts.extend(path_pts);
@@ -2744,6 +2742,26 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
                 ymin = ymin.min(y);
                 xmax = xmax.max(x);
                 ymax = ymax.max(y);
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Spline(sp) => {
+            let pts = eval_spline_2d(sp);
+            if pts.is_empty() {
+                return None;
+            }
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for (x, y) in pts {
+                if x.is_finite() && y.is_finite() {
+                    xmin = xmin.min(x);
+                    ymin = ymin.min(y);
+                    xmax = xmax.max(x);
+                    ymax = ymax.max(y);
+                }
             }
             let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
@@ -3653,11 +3671,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
             return box_of_pts(&pts);
         }
         EntityType::Spline(sp) if do_rot => {
-            let pts: Vec<(f64, f64)> = if !sp.control_points.is_empty() {
-                sp.control_points.iter().map(|p| (p.x, p.y)).collect()
-            } else {
-                sp.fit_points.iter().map(|p| (p.x, p.y)).collect()
-            };
+            let pts = eval_spline_2d(sp);
             return box_of_pts(&pts);
         }
         EntityType::Solid(s) if do_rot => {
@@ -4900,6 +4914,8 @@ pub struct GridCellItem {
     pub rowspan: usize,
     pub colspan: usize,
     pub text: String,
+    #[serde(skip_serializing)]
+    pub area_ratio: f64,
 }
 
 #[derive(Serialize, Clone)]
@@ -5666,30 +5682,37 @@ pub(crate) fn rotate_text_item_copy(t: &TextItem, cos_a: f64, sin_a: f64) -> Tex
 }
 
 /// Detect the dominant sheet text orientation angle (in radians, wrapped to `(-pi, pi]`)
-/// in the current output coordinate frame using character-weighted circular histogram mode.
+/// in the current output coordinate frame using character-weighted circular histogram mode,
+/// and return the per-text samples `(out_x, out_y, angle_rad, char_weight)` so callers can
+/// verify whether an axis-aligned outer border / title block already holds upright (`~0°`) text.
 /// Returns `0.0` for standard upright drawings (`|angle| <= 2°`) or when no dominant orientation
 /// accounts for >= 55% of non-whitespace text characters (min 20 chars).
-pub(crate) fn detect_dominant_text_angle_rad(
+pub(crate) fn detect_dominant_text_angle_with_samples(
     doc: &CadDocument,
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     do_rot: bool,
     ucs_deg: f64,
-) -> f64 {
+) -> (f64, Vec<(f64, f64, f64, usize)>) {
     use std::f64::consts::{PI, TAU};
     let ucs_offset = if do_rot { -ucs_deg.to_radians() } else { 0.0 };
-    let mut samples: Vec<(f64, usize)> = Vec::with_capacity(256);
+    let (ucs_cos, ucs_sin) = (ucs_offset.cos(), ucs_offset.sin());
+    let mut samples: Vec<(f64, f64, f64, usize)> = Vec::with_capacity(256);
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_angles(
         doc: &CadDocument,
         e: &EntityType,
         layer_states: &HashMap<String, LayerState>,
         mat: [f64; 6],
         parent_layer: &str,
+        do_rot: bool,
         ucs_offset: f64,
+        ucs_cos: f64,
+        ucs_sin: f64,
         depth: usize,
         stack: &mut Vec<String>,
-        out: &mut Vec<(f64, usize)>,
+        out: &mut Vec<(f64, f64, f64, usize)>,
     ) {
         if out.len() >= 4000 {
             return;
@@ -5719,13 +5742,23 @@ pub(crate) fn detect_dominant_text_angle_rad(
             }
             Some((dy.atan2(dx) + ucs_offset).rem_euclid(TAU))
         };
+        let out_xy = |lx: f64, ly: f64| -> (f64, f64) {
+            let wx = mat[0] * lx + mat[1] * ly + mat[4];
+            let wy = mat[2] * lx + mat[3] * ly + mat[5];
+            if do_rot {
+                rot_xy(wx, wy, ucs_cos, ucs_sin)
+            } else {
+                (wx, wy)
+            }
+        };
         let char_weight = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).count() };
         match e {
             EntityType::Text(t) => {
                 let w = char_weight(&decode_cad_text_rs(&t.value));
                 if w > 0 {
                     if let Some(a) = dir_angle(t.rotation) {
-                        out.push((a, w));
+                        let (ox, oy) = out_xy(t.insertion_point.x, t.insertion_point.y);
+                        out.push((ox, oy, a, w));
                     }
                 }
             }
@@ -5733,7 +5766,8 @@ pub(crate) fn detect_dominant_text_angle_rad(
                 let w = char_weight(&strip_mtext_formatting(&m.value));
                 if w > 0 {
                     if let Some(a) = dir_angle(m.rotation) {
-                        out.push((a, w));
+                        let (ox, oy) = out_xy(m.insertion_point.x, m.insertion_point.y);
+                        out.push((ox, oy, a, w));
                     }
                 }
             }
@@ -5747,7 +5781,8 @@ pub(crate) fn detect_dominant_text_angle_rad(
                         0.0
                     };
                     if let Some(a) = dir_angle(local_ang) {
-                        out.push((a, w));
+                        let (ox, oy) = out_xy(ml.context.text_location.x, ml.context.text_location.y);
+                        out.push((ox, oy, a, w));
                     }
                 }
             }
@@ -5759,7 +5794,8 @@ pub(crate) fn detect_dominant_text_angle_rad(
                     let w = char_weight(&decode_cad_text_rs(&att.value));
                     if w > 0 {
                         if let Some(a) = dir_angle(att.rotation) {
-                            out.push((a, w));
+                            let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
+                            out.push((ox, oy, a, w));
                         }
                     }
                 }
@@ -5771,13 +5807,15 @@ pub(crate) fn detect_dominant_text_angle_rad(
                         let eff_rot = mir * ins.rotation;
                         let (cr, sr) = (eff_rot.cos(), eff_rot.sin());
                         let (la, lb, lc, ld) = (cr * sx, -sr * sy, sr * sx, cr * sy);
+                        let ox = mir * ins.insert_point.x;
+                        let oy = ins.insert_point.y;
                         let next_mat = [
                             mat[0] * la + mat[1] * lc,
                             mat[0] * lb + mat[1] * ld,
                             mat[2] * la + mat[3] * lc,
                             mat[2] * lb + mat[3] * ld,
-                            0.0,
-                            0.0,
+                            mat[0] * ox + mat[1] * oy + mat[4],
+                            mat[2] * ox + mat[3] * oy + mat[5],
                         ];
                         stack.push(ins.block_name.clone());
                         for &bh in &br.entity_handles {
@@ -5788,7 +5826,10 @@ pub(crate) fn detect_dominant_text_angle_rad(
                                     layer_states,
                                     next_mat,
                                     eff_ly,
+                                    do_rot,
                                     ucs_offset,
+                                    ucs_cos,
+                                    ucs_sin,
                                     depth + 1,
                                     stack,
                                     out,
@@ -5806,14 +5847,27 @@ pub(crate) fn detect_dominant_text_angle_rad(
     let mut stack = Vec::new();
     let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for &e in ents {
-        walk_angles(doc, e, layer_states, ident, "", ucs_offset, 0, &mut stack, &mut samples);
+        walk_angles(
+            doc,
+            e,
+            layer_states,
+            ident,
+            "",
+            do_rot,
+            ucs_offset,
+            ucs_cos,
+            ucs_sin,
+            0,
+            &mut stack,
+            &mut samples,
+        );
     }
-    let total_w: usize = samples.iter().map(|&(_, w)| w).sum();
+    let total_w: usize = samples.iter().map(|&(_, _, _, w)| w).sum();
     if total_w < 20 {
-        return 0.0;
+        return (0.0, samples);
     }
     let mut bins = [0usize; 360];
-    for &(ang, w) in &samples {
+    for &(_, _, ang, w) in &samples {
         let deg = (ang.to_degrees().round() as i64).rem_euclid(360) as usize;
         bins[deg] += w;
     }
@@ -5832,7 +5886,7 @@ pub(crate) fn detect_dominant_text_angle_rad(
     let mut sum_sin = 0.0_f64;
     let mut sum_cos = 0.0_f64;
     let mut cluster_w = 0usize;
-    for &(ang, w) in &samples {
+    for &(_, _, ang, w) in &samples {
         let mut diff = (ang - peak_rad + PI).rem_euclid(TAU) - PI;
         if diff < -PI {
             diff += TAU;
@@ -5844,17 +5898,181 @@ pub(crate) fn detect_dominant_text_angle_rad(
         }
     }
     if (cluster_w as f64) / (total_w as f64) < 0.55 {
-        return 0.0;
+        return (0.0, samples);
     }
     let mut mean_rad = sum_sin.atan2(sum_cos); // (-pi, pi]
     if mean_rad <= -PI {
         mean_rad += TAU;
     }
     if mean_rad.abs() <= 2.0_f64.to_radians() {
-        return 0.0;
+        return (0.0, samples);
     }
-    rule_telemetry::record_hit("layout.rotation_normalized");
-    mean_rad
+    (mean_rad, samples)
+}
+
+/// Fast geometric check for an axis-aligned (`0°`/`90°`) outer rectangular sheet border in the
+/// current output coordinate frame. Used to prevent whole-sheet rotation from tilting an upright
+/// sheet frame when a tilted main view (e.g. a 37° route alignment) holds > 55% of sheet text.
+#[allow(clippy::too_many_arguments)]
+fn has_axis_aligned_outer_border(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    bbox: Option<&BBoxDict>,
+) -> bool {
+    let Some(bb) = bbox else {
+        return false;
+    };
+    if bb.width <= 1e-6 || bb.height <= 1e-6 {
+        return false;
+    }
+    let mut top_x = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut bot_x = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut left_y = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut right_y = (f64::INFINITY, f64::NEG_INFINITY);
+    let min_h_seg = bb.width * 0.15;
+    let min_v_seg = bb.height * 0.15;
+    let band_y = bb.height * 0.25;
+    let band_x = bb.width * 0.25;
+    let slope_tol = 0.025; // ~1.4 deg
+
+    let mut feed_seg = |p0: (f64, f64), p1: (f64, f64)| {
+        let (x0, y0) = if do_rot { rot_xy(p0.0, p0.1, cos_a, sin_a) } else { p0 };
+        let (x1, y1) = if do_rot { rot_xy(p1.0, p1.1, cos_a, sin_a) } else { p1 };
+        let dx = (x1 - x0).abs();
+        let dy = (y1 - y0).abs();
+        if dx >= min_h_seg && dy <= dx * slope_tol {
+            let ym = 0.5 * (y0 + y1);
+            let lx = x0.min(x1);
+            let rx = x0.max(x1);
+            if ym >= bb.ymax - band_y {
+                top_x.0 = top_x.0.min(lx);
+                top_x.1 = top_x.1.max(rx);
+            }
+            if ym <= bb.ymin + band_y {
+                bot_x.0 = bot_x.0.min(lx);
+                bot_x.1 = bot_x.1.max(rx);
+            }
+        } else if dy >= min_v_seg && dx <= dy * slope_tol {
+            let xm = 0.5 * (x0 + x1);
+            let by = y0.min(y1);
+            let ty = y0.max(y1);
+            if xm <= bb.xmin + band_x {
+                left_y.0 = left_y.0.min(by);
+                left_y.1 = left_y.1.max(ty);
+            }
+            if xm >= bb.xmax - band_x {
+                right_y.0 = right_y.0.min(by);
+                right_y.1 = right_y.1.max(ty);
+            }
+        }
+    };
+
+    fn walk_border_segs<F: FnMut((f64, f64), (f64, f64))>(
+        doc: &CadDocument,
+        e: &EntityType,
+        layer_states: &HashMap<String, LayerState>,
+        mat: [f64; 6],
+        parent_layer: &str,
+        depth: usize,
+        seen: &mut usize,
+        feed: &mut F,
+    ) {
+        if depth > 2 || *seen >= 20_000 {
+            return;
+        }
+        let raw_ly = &e.common().layer;
+        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
+            parent_layer
+        } else {
+            raw_ly.as_str()
+        };
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        *seen += 1;
+        let xf = |x: f64, y: f64| -> (f64, f64) {
+            (mat[0] * x + mat[1] * y + mat[4], mat[2] * x + mat[3] * y + mat[5])
+        };
+        match e {
+            EntityType::Line(l) => feed(xf(l.start.x, l.start.y), xf(l.end.x, l.end.y)),
+            EntityType::LwPolyline(lp) => {
+                let n = lp.vertices.len();
+                if n >= 2 {
+                    let segs = if lp.is_closed { n } else { n - 1 };
+                    for i in 0..segs {
+                        let a = lp.vertices[i];
+                        let b = lp.vertices[(i + 1) % n];
+                        if a.bulge.abs() <= 1e-4 {
+                            let pa = ocs_to_wcs_xy(lp.normal, a.location.x, a.location.y, lp.elevation);
+                            let pb = ocs_to_wcs_xy(lp.normal, b.location.x, b.location.y, lp.elevation);
+                            feed(xf(pa.0, pa.1), xf(pb.0, pb.1));
+                        }
+                    }
+                }
+            }
+            EntityType::Polyline2D(p) => {
+                let n = p.vertices.len();
+                if n >= 2 {
+                    let segs = if p.flags.is_closed() { n } else { n - 1 };
+                    for i in 0..segs {
+                        let a = &p.vertices[i];
+                        let b = &p.vertices[(i + 1) % n];
+                        if a.bulge.abs() <= 1e-4 {
+                            let pa = ocs_to_wcs_xy(p.normal, a.location.x, a.location.y, p.elevation);
+                            let pb = ocs_to_wcs_xy(p.normal, b.location.x, b.location.y, p.elevation);
+                            feed(xf(pa.0, pa.1), xf(pb.0, pb.1));
+                        }
+                    }
+                }
+            }
+            EntityType::Insert(ins) if depth < 2 => {
+                if let Some(br) = doc.block_records.get(&ins.block_name) {
+                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                    let sx = mir * ins.x_scale();
+                    let sy = ins.y_scale();
+                    let eff_rot = mir * ins.rotation;
+                    let (cr, sr) = (eff_rot.cos(), eff_rot.sin());
+                    let (la, lb, lc, ld) = (cr * sx, -sr * sy, sr * sx, cr * sy);
+                    let ox = mir * ins.insert_point.x;
+                    let oy = ins.insert_point.y;
+                    let next_mat = [
+                        mat[0] * la + mat[1] * lc,
+                        mat[0] * lb + mat[1] * ld,
+                        mat[2] * la + mat[3] * lc,
+                        mat[2] * lb + mat[3] * ld,
+                        mat[0] * ox + mat[1] * oy + mat[4],
+                        mat[2] * ox + mat[3] * oy + mat[5],
+                    ];
+                    for &bh in &br.entity_handles {
+                        if let Some(be) = doc.get_entity(bh) {
+                            walk_border_segs(doc, be, layer_states, next_mat, eff_ly, depth + 1, seen, feed);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen = 0usize;
+    let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for &e in ents {
+        walk_border_segs(doc, e, layer_states, ident, "", 0, &mut seen, &mut feed_seg);
+    }
+    let has_top = top_x.1 > top_x.0 && (top_x.1 - top_x.0) >= bb.width * 0.45;
+    let has_bot = bot_x.1 > bot_x.0 && (bot_x.1 - bot_x.0) >= bb.width * 0.45;
+    let has_left = left_y.1 > left_y.0 && (left_y.1 - left_y.0) >= bb.height * 0.45;
+    let has_right = right_y.1 > right_y.0 && (right_y.1 - right_y.0) >= bb.height * 0.45;
+    has_top && has_bot && has_left && has_right
 }
 
 // ---------------------------------------------------------------------------
@@ -5888,6 +6106,197 @@ where
     None
 }
 
+fn parse_english_month_token(tok: &str) -> Option<u32> {
+    let clean = tok.trim_matches(|c: char| matches!(c, '.' | ',')).to_ascii_uppercase();
+    match clean.as_str() {
+        "JAN" | "JANUARY" => Some(1),
+        "FEB" | "FEBRUARY" => Some(2),
+        "MAR" | "MARCH" => Some(3),
+        "APR" | "APRIL" => Some(4),
+        "MAY" => Some(5),
+        "JUN" | "JUNE" => Some(6),
+        "JUL" | "JULY" => Some(7),
+        "AUG" | "AUGUST" => Some(8),
+        "SEP" | "SEPT" | "SEPTEMBER" => Some(9),
+        "OCT" | "OCTOBER" => Some(10),
+        "NOV" | "NOVEMBER" => Some(11),
+        "DEC" | "DECEMBER" => Some(12),
+        _ => None,
+    }
+}
+
+/// Strict calendar-date predicate (used to prevent dates from being accepted into `drawing_no`).
+/// Matches CJK dates (`2022年9月12日`), 4-digit-year numeric dates (`2022.09.12`, `2022-09`,
+/// `20220912`), and standard English month + 4-digit-year dates (`12 Sep 2022`, `10-DEC-2026`,
+/// `Sep 12, 2022`). Never falsely classifies dotted/dashed drawing numbers (`11-19`, `7.5.2-2`,
+/// `8.2.2-7`, `DEC-01`).
+pub(crate) fn is_strict_calendar_date(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 1. Explicit CJK date forms: "2022年9月12日", "2022年9月", "22年9月"
+    if trimmed.contains('年')
+        && (trimmed.contains('月')
+            || trimmed.contains('日')
+            || trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 4)
+    {
+        return true;
+    }
+    // 2. Compact 8-digit ISO basic YYYYMMDD (e.g. "20220912")
+    if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            trimmed[0..4].parse::<u32>(),
+            trimmed[4..6].parse::<u32>(),
+            trimmed[6..8].parse::<u32>(),
+        ) {
+            if (1950..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return true;
+            }
+        }
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| matches!(c, '.' | '-' | '/' | ' ' | ',' | '—' | '–'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() == 2 || parts.len() == 3 {
+        // 3. Pure-numeric with 4-digit year 1950..=2099
+        if parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+            let nums: Vec<(usize, u32)> = parts
+                .iter()
+                .filter_map(|p| p.parse::<u32>().ok().map(|v| (p.len(), v)))
+                .collect();
+            if nums.len() == parts.len() {
+                if let Some(yi) = nums.iter().position(|&(len, v)| len == 4 && (1950..=2099).contains(&v)) {
+                    let others: Vec<u32> = nums
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != yi)
+                        .map(|(_, &(_, v))| v)
+                        .collect();
+                    if others.len() == 1 {
+                        return (1..=12).contains(&others[0]);
+                    }
+                    if others.len() == 2 {
+                        return ((1..=12).contains(&others[0]) && (1..=31).contains(&others[1]))
+                            || ((1..=31).contains(&others[0]) && (1..=12).contains(&others[1]));
+                    }
+                }
+            }
+        }
+        // 4. Standard English month name/abbr + 4-digit year ("12 Sep 2022", "10-DEC-2026", "Sep 2022")
+        let mon_positions: Vec<usize> = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| parse_english_month_token(p).map(|_| i))
+            .collect();
+        if mon_positions.len() == 1 {
+            let mi = mon_positions[0];
+            let rest: Vec<&str> = parts
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != mi)
+                .map(|(_, &p)| p)
+                .collect();
+            if rest.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+                let rnums: Vec<(usize, u32)> = rest
+                    .iter()
+                    .filter_map(|p| p.parse::<u32>().ok().map(|v| (p.len(), v)))
+                    .collect();
+                if rnums.len() == rest.len() {
+                    if let Some(yi) = rnums.iter().position(|&(len, v)| len == 4 && (1950..=2099).contains(&v)) {
+                        if rnums.len() == 1 {
+                            return true;
+                        }
+                        let day = rnums[1 - yi];
+                        return day.0 <= 2 && (1..=31).contains(&day.1);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Permissive date-field validator (used strictly for validating cells already labeled `DATE`/`日期`).
+/// Accepts every format in [`is_strict_calendar_date`] PLUS standard 2-digit-year dates
+/// (`"22.09.12"`, `"22-09-12"`, `"09/12/22"`, `"12-Sep-22"`, `"Sep-22"`, `"22.09"`).
+pub(crate) fn is_valid_date_field(s: &str) -> bool {
+    if is_strict_calendar_date(s) {
+        return true;
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| matches!(c, '.' | '-' | '/' | ' ' | ',' | '—' | '–'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() == 3 && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        let nums: Vec<(usize, u32)> = parts
+            .iter()
+            .filter_map(|p| p.parse::<u32>().ok().map(|v| (p.len(), v)))
+            .collect();
+        if nums.len() == 3 && nums.iter().all(|&(len, _)| len == 1 || len == 2) {
+            // YY.MM.DD (e.g. "22.09.12")
+            if nums[0].0 == 2 && (1..=12).contains(&nums[1].1) && (1..=31).contains(&nums[2].1) {
+                return true;
+            }
+            // DD/MM/YY or MM/DD/YY (e.g. "09/12/22", "12/09/22")
+            if nums[2].0 == 2
+                && (((1..=12).contains(&nums[0].1) && (1..=31).contains(&nums[1].1))
+                    || ((1..=31).contains(&nums[0].1) && (1..=12).contains(&nums[1].1)))
+            {
+                return true;
+            }
+        }
+    } else if parts.len() == 2 && parts.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit())) {
+        // Two-digit YY.MM (e.g. "22.09", "22-09") when explicitly in DATE field
+        if let (Ok(a), Ok(b)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+            if (a <= 99 && (1..=12).contains(&b)) || ((1..=12).contains(&a) && b <= 99) {
+                return true;
+            }
+        }
+    }
+    // English month name/abbr + 2-digit year ("12-Sep-22", "10 DEC 26", "Sep-22")
+    if parts.len() == 2 || parts.len() == 3 {
+        let mon_positions: Vec<usize> = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| parse_english_month_token(p).map(|_| i))
+            .collect();
+        if mon_positions.len() == 1 {
+            let mi = mon_positions[0];
+            let rest: Vec<&str> = parts
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != mi)
+                .map(|(_, &p)| p)
+                .collect();
+            if rest.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+                let rnums: Vec<(usize, u32)> = rest
+                    .iter()
+                    .filter_map(|p| p.parse::<u32>().ok().map(|v| (p.len(), v)))
+                    .collect();
+                if rnums.len() == rest.len() {
+                    if rnums.len() == 1 && rnums[0].0 == 2 {
+                        return true;
+                    }
+                    if rnums.len() == 2 {
+                        let ok0 = rnums[0].0 <= 2 && (1..=31).contains(&rnums[0].1) && rnums[1].0 == 2;
+                        let ok1 = rnums[1].0 <= 2 && (1..=31).contains(&rnums[1].1) && rnums[0].0 == 2;
+                        if ok0 || ok1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn validate_title_scale(val: &str) -> Option<&'static str> {
     let t = val.trim();
     if t.is_empty() {
@@ -5895,13 +6304,16 @@ fn validate_title_scale(val: &str) -> Option<&'static str> {
     }
     let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
     let cu = compact.to_ascii_uppercase();
-    // Standard non-numeric scale phrases (bilingual ZH + EN)
+    let stripped = cu.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'));
+    // Standard non-numeric scale phrases (bilingual ZH + EN).
+    // Strictly whole-cell exact match ONLY — NEVER `.contains()`, so stray words/names
+    // like "TINA", "MANAGER", "DRAINAGE", or "无锡..." cannot bypass validation.
     const VALID_NON_NUMERIC: &[&str] = &[
         "见图", "见各图", "见图示", "见详图", "示意", "示意图", "无比例", "不按比例", "图上注明",
         "按图", "无", "NTS", "N.T.S.", "N.T.S", "NOTTOSCALE", "NONE", "ASSHOWN", "VARIES",
         "FULL", "FULLSIZE", "SEEDWG", "SEEDRAWING", "SEEPLAN", "NA", "N/A",
     ];
-    if VALID_NON_NUMERIC.iter().any(|&p| cu == p || cu.contains(p)) {
+    if VALID_NON_NUMERIC.iter().any(|&p| stripped == p) {
         return None;
     }
     // Numeric scale ratio: `digit [:：/] digit` (e.g. `1:100`, `2:1`, `1/50`, `1:100,1:200`)
@@ -6264,6 +6676,8 @@ pub fn inspect_doc_rs(
                                 rowspan,
                                 colspan,
                                 text: txt.clone(),
+                                area_ratio: ((rowspan * colspan) as f64)
+                                    / ((n_rows_usize * n_cols_usize).max(1) as f64),
                             });
                             if rowspan > 1 || colspan > 1 {
                                 let r_end = (r0 + rowspan).min(n_rows_usize);
@@ -6291,6 +6705,7 @@ pub fn inspect_doc_rs(
                             rowspan: 1,
                             colspan: 1,
                             text: txt.clone(),
+                            area_ratio: 1.0 / ((n_rows_usize * n_cols_usize).max(1) as f64),
                         });
                     }
                 }
@@ -7109,13 +7524,6 @@ pub fn inspect_doc_rs(
         }
     }
 
-    // 4.3 Rotation normalization: detect dominant sheet text orientation (char-weighted mode)
-    // so rotated drawings (e.g. 30° / 90°) yield identical layout semantics even with `--no-rotate`,
-    // while keeping all serialized coordinates in the requested output frame.
-    let layout_rot_rad =
-        detect_dominant_text_angle_rad(doc, &ents, &layer_states, do_rot, ucs_deg);
-    let do_layout_rot = layout_rot_rad.abs() > 2.0_f64.to_radians();
-
     // Deduplicate nearby identical texts & stitch single-char tokens ONLY for internal semantic
     // analyzers (title block, grid tables, design notes, callouts). Keep `inspect.texts` strictly
     // physical (excluding synthetic STITCHED_TOKEN and template ATTDEF) so `inspect.texts_total`
@@ -7155,6 +7563,97 @@ pub fn inspect_doc_rs(
     let bbox = sheet_bbox.clone();
     drop(boxes);
     bind_dim_targets_rs(&mut dims, &geom_anchors, &dedup_texts, bbox.as_ref());
+
+    // 4.3 Rotation normalization: detect dominant sheet text orientation (char-weighted mode)
+    // so rotated drawings (e.g. 30° / 90°) yield identical layout semantics even with `--no-rotate`,
+    // while NEVER tilting an upright (`0°`) outer border or title block when only an oblique main
+    // view (e.g. a 37° route alignment) accounts for >= 55% of sheet text characters.
+    let (cand_rot_rad, angle_samples) =
+        detect_dominant_text_angle_with_samples(doc, &ents, &layer_states, do_rot, ucs_deg);
+    let mut layout_rot_rad = cand_rot_rad;
+    let mut precomputed_zero_layout: Option<(
+        Vec<GridTableItem>,
+        usize,
+        bool,
+        Option<String>,
+        Option<TitleBlockInfo>,
+    )> = None;
+    if layout_rot_rad.abs() > 2.0_f64.to_radians() {
+        use std::f64::consts::{PI, TAU};
+        let upright_tol = 3.0_f64.to_radians();
+        let upright_w: usize = angle_samples
+            .iter()
+            .filter(|&&(_, _, ang, _)| {
+                let mut d = (ang + PI).rem_euclid(TAU) - PI;
+                if d < -PI {
+                    d += TAU;
+                }
+                d.abs() <= upright_tol
+            })
+            .map(|&(_, _, _, w)| w)
+            .sum();
+        if upright_w >= 6 {
+            let (z_gt, z_tot, z_trunc, z_skip) = extract_grid_tables_rs(
+                doc,
+                &ents,
+                &layer_states,
+                &dedup_texts,
+                &native_tables,
+                bbox.as_ref(),
+                do_rot,
+                cos_a,
+                sin_a,
+            );
+            let z_tb = extract_title_block_rs(&dedup_texts, &z_gt, bbox.as_ref());
+            let mut has_upright_tb = false;
+            if let Some(ref tb) = z_tb {
+                let pad = ((tb.bbox[2] - tb.bbox[0]).max(tb.bbox[3] - tb.bbox[1]) * 0.05).max(1e-4);
+                let (mut tb_up, mut tb_tot) = (0usize, 0usize);
+                for &(sx, sy, ang, w) in &angle_samples {
+                    if sx >= tb.bbox[0] - pad
+                        && sx <= tb.bbox[2] + pad
+                        && sy >= tb.bbox[1] - pad
+                        && sy <= tb.bbox[3] + pad
+                    {
+                        tb_tot += w;
+                        let mut d = (ang + PI).rem_euclid(TAU) - PI;
+                        if d < -PI {
+                            d += TAU;
+                        }
+                        if d.abs() <= upright_tol {
+                            tb_up += w;
+                        }
+                    }
+                }
+                if tb_tot > 0 && tb_up * 2 >= tb_tot {
+                    has_upright_tb = true;
+                }
+            }
+            let rot_deg_mod90 = layout_rot_rad.to_degrees().abs().rem_euclid(90.0);
+            let is_oblique_angle = rot_deg_mod90 > 5.0 && rot_deg_mod90 < 85.0;
+            let has_upright_border = !has_upright_tb
+                && is_oblique_angle
+                && upright_w >= 12
+                && has_axis_aligned_outer_border(
+                    doc,
+                    &ents,
+                    &layer_states,
+                    do_rot,
+                    cos_a,
+                    sin_a,
+                    bbox.as_ref(),
+                );
+            if has_upright_tb || has_upright_border {
+                rule_telemetry::record_hit("layout.rotation_guarded_upright_frame");
+                layout_rot_rad = 0.0;
+                precomputed_zero_layout = Some((z_gt, z_tot, z_trunc, z_skip, z_tb));
+            }
+        }
+    }
+    let do_layout_rot = layout_rot_rad.abs() > 2.0_f64.to_radians();
+    if do_layout_rot {
+        rule_telemetry::record_hit("layout.rotation_normalized");
+    }
 
     // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables.
     // When `do_layout_rot`, normalize working geometry/texts into the canonical horizontal frame
@@ -7299,18 +7798,24 @@ pub fn inspect_doc_rs(
     } else {
         let tr = build_text_rows_rs(&dedup_texts);
         let vl = extract_vertical_labels_rs(&dedup_texts);
-        let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
-            doc,
-            &ents,
-            &layer_states,
-            &dedup_texts,
-            &native_tables,
-            bbox.as_ref(),
-            do_rot,
-            cos_a,
-            sin_a,
-        );
-        let tb = extract_title_block_rs(&dedup_texts, &gt, bbox.as_ref());
+        let (gt, gt_tot, gt_trunc, gt_skip, tb) =
+            if let Some((z_gt, z_tot, z_trunc, z_skip, z_tb)) = precomputed_zero_layout {
+                (z_gt, z_tot, z_trunc, z_skip, z_tb)
+            } else {
+                let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
+                    doc,
+                    &ents,
+                    &layer_states,
+                    &dedup_texts,
+                    &native_tables,
+                    bbox.as_ref(),
+                    do_rot,
+                    cos_a,
+                    sin_a,
+                );
+                let tb = extract_title_block_rs(&dedup_texts, &gt, bbox.as_ref());
+                (gt, gt_tot, gt_trunc, gt_skip, tb)
+            };
         let dn = extract_design_notes_rs(
             &dedup_texts,
             &gt,
@@ -9716,6 +10221,7 @@ fn extract_grid_tables_rs(
         }
         let n_rows = y_edges.len() - 1;
         let n_cols = x_edges.len() - 1;
+        let tbl_area = (tw * th).max(1e-9);
         let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
         let mut covered: Vec<Vec<bool>> = vec![vec![false; n_cols]; n_rows];
         let mut cells_meta: Vec<GridCellItem> = Vec::new();
@@ -9746,12 +10252,14 @@ fn extract_grid_tables_rs(
                         }
                     }
                 }
+                let cell_area = ((x1 - x0).abs() * (y1 - y0).abs()) / tbl_area;
                 cells_meta.push(GridCellItem {
                     r0,
                     c0,
                     rowspan,
                     colspan,
                     text: txt,
+                    area_ratio: cell_area,
                 });
             }
         }
@@ -9774,12 +10282,16 @@ fn extract_grid_tables_rs(
                 if !txt.is_empty() {
                     covered[r][c] = true;
                     grid[r][c] = txt.clone();
+                    let cell_area =
+                        ((x_edges[c + 1] - x_edges[c]).abs() * (y_edges[r] - y_edges[r + 1]).abs())
+                            / tbl_area;
                     cells_meta.push(GridCellItem {
                         r0: r,
                         c0: c,
                         rowspan: 1,
                         colspan: 1,
                         text: txt,
+                        area_ratio: cell_area,
                     });
                 }
             }
@@ -10185,50 +10697,6 @@ fn extract_title_block_rs(
         "SHEET",
         "SIZE",
     ];
-    let is_plausible_date = |s: &str| -> bool {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        // Explicit CJK date forms: "2022年9月12日", "2022年9月", "22年9月"
-        if trimmed.contains('年') && (trimmed.contains('月') || trimmed.contains('日') || trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 4) {
-            return true;
-        }
-        // Numeric calendar dates: 2-3 pure-digit components containing a 4-digit year 1950..=2099
-        // and valid month 1..=12 (plus optional day 1..=31). Never misclassifies drawing numbers
-        // like "11-19", "7.5.2-2", or "8.2.2-7" that lack a 4-digit year.
-        let parts: Vec<&str> = trimmed
-            .split(|c: char| matches!(c, '.' | '-' | '/' | ' ' | '—' | '–'))
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.len() == 2 || parts.len() == 3 {
-            if parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
-                let nums: Vec<(usize, u32)> = parts
-                    .iter()
-                    .filter_map(|p| p.parse::<u32>().ok().map(|v| (p.len(), v)))
-                    .collect();
-                if nums.len() == parts.len() {
-                    let year_idx = nums.iter().position(|&(len, v)| len == 4 && (1950..=2099).contains(&v));
-                    if let Some(yi) = year_idx {
-                        let others: Vec<u32> = nums
-                            .iter()
-                            .enumerate()
-                            .filter(|&(i, _)| i != yi)
-                            .map(|(_, &(_, v))| v)
-                            .collect();
-                        if others.len() == 1 {
-                            return (1..=12).contains(&others[0]);
-                        }
-                        if others.len() == 2 {
-                            return ((1..=12).contains(&others[0]) && (1..=31).contains(&others[1]))
-                                || ((1..=31).contains(&others[0]) && (1..=12).contains(&others[1]));
-                        }
-                    }
-                }
-            }
-        }
-        false
-    };
     let is_any_key_label = |raw: &str| -> bool {
         let ck = clean_key(raw);
         let en = norm_en_key(raw);
@@ -10271,7 +10739,7 @@ fn extract_title_block_rs(
                         is_date_key = kl == "日期";
                         break;
                     } else if let Some(rest) = ck.strip_prefix(kl) {
-                        if !rest.is_empty() && (kl != "日期" || is_plausible_date(rest)) {
+                        if !rest.is_empty() && (kl != "日期" || is_valid_date_field(rest)) {
                             fields.entry(kl.to_string()).or_insert_with(|| rest.to_string());
                             raw_cells.push((kl.to_string(), rest.to_string()));
                         }
@@ -10287,7 +10755,7 @@ fn extract_title_block_rs(
                             let rest_trim = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '.');
                             if !rest_trim.is_empty()
                                 && rest.starts_with(|ch: char| ch.is_whitespace() || ch == ':')
-                                && (kl != "DATE" || is_plausible_date(rest_trim))
+                                && (kl != "DATE" || is_valid_date_field(rest_trim))
                             {
                                 let orig_val = cell_txt
                                     .get(cell_txt.len().saturating_sub(rest_trim.len())..)
@@ -10309,7 +10777,7 @@ fn extract_title_block_rs(
                         if is_any_key_label(v) {
                             break;
                         }
-                        if is_date_key && !is_plausible_date(v) {
+                        if is_date_key && !is_valid_date_field(v) {
                             break;
                         }
                         fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
@@ -10322,7 +10790,7 @@ fn extract_title_block_rs(
                         let below = gt.grid[r_idx + 1][c].trim();
                         if !below.is_empty()
                             && !is_any_key_label(below)
-                            && (!is_date_key || is_plausible_date(below))
+                            && (!is_date_key || is_valid_date_field(below))
                         {
                             fields.entry(kl.to_string()).or_insert_with(|| below.to_string());
                             raw_cells.push((kl.to_string(), below.to_string()));
@@ -10405,13 +10873,13 @@ fn extract_title_block_rs(
                     let nxt = parts[idx + 1];
                     if !is_any_key_label(nxt) {
                         for &kl in &key_labels_zh {
-                            if ck == kl && (kl != "日期" || is_plausible_date(nxt)) {
+                            if ck == kl && (kl != "日期" || is_valid_date_field(nxt)) {
                                 fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
                                 raw_cells.push((kl.to_string(), nxt.to_string()));
                             }
                         }
                         for &kl in &key_labels_en {
-                            if en == kl && (kl != "DATE" || is_plausible_date(nxt)) {
+                            if en == kl && (kl != "DATE" || is_valid_date_field(nxt)) {
                                 fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
                                 raw_cells.push((kl.to_string(), nxt.to_string()));
                             }
@@ -10455,9 +10923,11 @@ fn extract_title_block_rs(
             || (cu.contains("PAGE") && cu.contains("OF"))
     };
 /// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
-/// Ranks title-block cells using cell merge span, CAD text height rank, vertical band
-/// position, and structural label-neighbor checks. Consults `domains::titleblock` strictly
-/// as a read-only bilingual exclusion filter when `use_domain_exclusions == true`.
+/// Ranks title-block cells strictly via orientation-agnostic prominence: CAD text height rank,
+/// physical cell area share (`area_ratio`), merge span (`rowspan * colspan`), and structural
+/// label-neighbor checks — with ZERO hardcoded vertical row-index (`r == 0` / `r >= 2`) biases,
+/// so both vertical stacked and horizontal ISO/AIA title blocks work identically.
+/// Consults `domains::titleblock` strictly as a read-only exclusion filter when enabled.
 fn score_title_block_candidate(
     tb_grid: &[Vec<String>],
     gt_opt: Option<&GridTableItem>,
@@ -10469,7 +10939,6 @@ fn score_title_block_candidate(
     if tb_grid.is_empty() {
         return None;
     }
-    let n_rows = tb_grid.len();
     let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1e-6);
     let tb_texts: Vec<&TextItem> = texts
         .iter()
@@ -10482,8 +10951,11 @@ fn score_title_block_candidate(
                 && t.height.abs() > 1e-6
         })
         .collect();
-    let mut distinct_hs: Vec<f64> = tb_texts.iter().map(|t| t.height.abs()).collect();
-    distinct_hs.sort_by(|a, b| b.total_cmp(a));
+    let mut all_hs: Vec<f64> = tb_texts.iter().map(|t| t.height.abs()).collect();
+    all_hs.sort_by(|a, b| a.total_cmp(b));
+    let med_tb_h = all_hs.get(all_hs.len() / 2).copied().unwrap_or(0.0);
+    let mut distinct_hs: Vec<f64> = all_hs;
+    distinct_hs.reverse();
     distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
     let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
     let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
@@ -10508,8 +10980,8 @@ fn score_title_block_candidate(
         best_h
     };
 
-    // Build deduplicated cell list with (r, c, rowspan, colspan, text)
-    let mut cells: Vec<(usize, usize, usize, usize, String)> = Vec::new();
+    // Build deduplicated cell list with (r, c, rowspan, colspan, area_ratio, text)
+    let mut cells: Vec<(usize, usize, usize, usize, f64, String)> = Vec::new();
     if let Some(gt) = gt_opt {
         if !gt.cells.is_empty() {
             for cell in &gt.cells {
@@ -10520,6 +10992,7 @@ fn score_title_block_candidate(
                         cell.c0,
                         cell.rowspan.max(1),
                         cell.colspan.max(1),
+                        cell.area_ratio,
                         txt.to_string(),
                     ));
                 }
@@ -10532,7 +11005,7 @@ fn score_title_block_candidate(
             for (c, txt) in row.iter().enumerate() {
                 let t = txt.trim();
                 if !t.is_empty() && seen_text.insert(t.to_string()) {
-                    cells.push((r, c, 1, 1, t.to_string()));
+                    cells.push((r, c, 1, 1, 0.0, t.to_string()));
                 }
             }
         }
@@ -10541,11 +11014,18 @@ fn score_title_block_candidate(
         return None;
     }
 
+    let n_rows = tb_grid.len();
+    let n_cols = tb_grid.iter().map(|r| r.len()).max().unwrap_or(0);
+    let has_2d_merged_box = cells.iter().any(|(_, _, rs, cs, _, _)| *rs >= 2 && *cs >= 2);
     let max_span = cells
         .iter()
-        .map(|(_, _, rs, cs, _)| rs * cs)
+        .map(|(_, _, rs, cs, _, _)| rs * cs)
         .max()
         .unwrap_or(1);
+    let max_area_ratio = cells
+        .iter()
+        .map(|(_, _, _, _, ar, _)| *ar)
+        .fold(0.0_f64, f64::max);
 
     let is_code_or_numeric = |s: &str| -> bool {
         let non_ws: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -10562,10 +11042,17 @@ fn score_title_block_candidate(
         if digit_punct * 2 >= non_ws.len() {
             return true;
         }
-        // Pure short ASCII uppercase code (e.g., "A1", "REV A", "GB/T")
+        // Short ASCII code token (e.g., "A1", "S1-04", "A-101", "GB/T", "DWG1"):
+        // reject ONLY when it contains an ASCII digit or code separator, NEVER pure alphabetic
+        // short English titles like "ROOF", "SITE", "INDEX", "PLAN".
         let non_ascii = non_ws.iter().filter(|c| !c.is_ascii()).count();
-        if non_ascii == 0 && non_ws.len() <= 5 {
-            return true;
+        if non_ascii == 0 && non_ws.len() <= 6 {
+            let has_code_marker = non_ws
+                .iter()
+                .any(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '_' | '.' | '#'));
+            if has_code_marker {
+                return true;
+            }
         }
         false
     };
@@ -10585,21 +11072,27 @@ fn score_title_block_candidate(
         None
     };
 
-    let mut best: Option<TitleCandidate> = None;
-    for (r, c, rs, cs, txt) in cells {
-        let compact: String = txt.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut best: Option<(TitleCandidate, f64, f64)> = None;
+    for (r, c, rs, cs, area_ratio, txt) in cells {
+        let trimmed = txt.trim();
+        // Trailing-colon cell (e.g. "Company (Logo):", "Drawing Title:", "设计单位：") is
+        // structurally an unfilled field label, never a drawing title value.
+        if trimmed.ends_with(':') || trimmed.ends_with('：') {
+            continue;
+        }
+        let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
         if compact.chars().count() < 3 {
             continue;
         }
         if captured_non_title_vals.contains(&compact) {
             continue;
         }
-        if is_code_or_numeric(&txt) {
+        if is_code_or_numeric(trimmed) {
             continue;
         }
         if use_domain_exclusions
-            && (domains::titleblock::is_titleblock_label(&txt)
-                || domains::titleblock::is_titleblock_boilerplate(&txt))
+            && (domains::titleblock::is_titleblock_label(trimmed)
+                || domains::titleblock::is_titleblock_boilerplate(trimmed))
         {
             continue;
         }
@@ -10617,57 +11110,66 @@ fn score_title_block_candidate(
         let mut score = 0.0_f64;
         let mut reasons: Vec<String> = Vec::new();
 
+        // 1. CAD text height rank (orientation- and row-index-agnostic!)
+        let ch = lookup_cell_height(trimmed);
+        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 {
+            score += 3.5;
+            reasons.push("top1_text_height".to_string());
+        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 && ch >= med_tb_h * 0.95 {
+            score += 2.8;
+            reasons.push("top2_text_height".to_string());
+        } else if med_tb_h > 1e-6 && ch > 1e-6 && ch < med_tb_h * 0.85 {
+            score -= 1.0;
+            reasons.push("penalize_fine_print".to_string());
+        }
+
+        // 2. Physical cell area share (works equally well on horizontal ISO/AIA & vertical grids)
+        if max_area_ratio > 1e-6 && area_ratio > 1e-6 {
+            let rel_area = area_ratio / max_area_ratio;
+            if rel_area >= 0.85 {
+                score += 2.8;
+                reasons.push("largest_cell_area".to_string());
+            } else if rel_area >= 0.55 {
+                score += 1.6;
+                reasons.push("large_cell_area".to_string());
+            }
+        }
+
+        // 3. Merged cell span bonus & 1D full-width header/footer strip vs 2D title box distinction
+        //    (purely geometric aspect/merge topology, zero row-index bias)
         let span = rs * cs;
         if span >= 2 && span == max_span {
-            score += 3.0;
+            score += 2.2;
             reasons.push(format!("largest_cell_span({rs}x{cs})"));
         } else if span >= 2 {
-            score += 1.5 + 1.0 * (span as f64 / max_span.max(1) as f64);
+            score += 1.0 + 0.8 * (span as f64 / max_span.max(1) as f64);
             reasons.push(format!("merged_cell_span({rs}x{cs})"));
         }
-
-        let ch = lookup_cell_height(&txt);
-        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 && r > 0 {
-            score += 3.0;
-            reasons.push("top1_text_height".to_string());
-        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 {
-            score += 2.2;
-            reasons.push("top2_text_height".to_string());
+        if n_rows >= 4 && n_cols >= 4 && has_2d_merged_box && rs == 1 && cs == n_cols {
+            score -= 2.2;
+            reasons.push("penalize_thin_fullwidth_strip".to_string());
         }
 
-        if n_rows >= 4 && r >= 2 && r + 1 < n_rows {
-            score += 2.2;
-            reasons.push("title_band_position".to_string());
-        } else if n_rows == 3 && r == 1 {
-            score += 1.2;
-            reasons.push("title_band_position".to_string());
-        } else if r == 0 && n_rows >= 3 {
-            score -= 2.5;
-            reasons.push("penalize_top_header_row".to_string());
-        } else if r == 1 && n_rows >= 5 {
-            score -= 1.5;
-            reasons.push("penalize_project_header_row".to_string());
-        }
-
+        // 4. Concise title length range (permits short EN titles like "ROOF"/"SITE"/"INDEX")
         let char_len = compact.chars().count();
-        if (6..=60).contains(&char_len) {
-            score += 1.5;
+        if (4..=60).contains(&char_len) {
+            score += 1.2;
             reasons.push("title_length_range".to_string());
         } else if char_len > 60 {
             score -= 1.0;
         }
 
-        if txt.contains('\n') || (char_len >= 8 && !txt.contains(':') && !txt.contains('：')) {
+        if trimmed.contains('\n') || (char_len >= 8 && !trimmed.contains(':') && !trimmed.contains('：')) {
             score += 0.8;
             reasons.push("descriptive_text".to_string());
         }
 
-        if txt.contains(':') || txt.contains('：') {
+        if trimmed.contains(':') || trimmed.contains('：') {
             score -= 2.5;
             reasons.push("penalize_key_value_cell".to_string());
         }
 
-        // Structural left-neighbor label check (active even when domain exclusions are disabled)
+        // 5. Structural left-neighbor label check (active even when domain exclusions are disabled)
         if let Some(ltxt) = left {
             let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
             if c == 1 && lcomp_len <= 4 && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3 {
@@ -10677,7 +11179,7 @@ fn score_title_block_candidate(
         }
 
         // Clean whitespace inside candidate text while preserving meaningful spaces
-        let normalized_text = txt
+        let normalized_text = trimmed
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
@@ -10688,23 +11190,33 @@ fn score_title_block_candidate(
         if r2_score >= 2.0 {
             let replace = match &best {
                 None => true,
-                Some(prev) => {
-                    r2_score > prev.score + 1e-6
-                        || ((r2_score - prev.score).abs() <= 1e-6
-                            && normalized_text.chars().count() > prev.text.chars().count())
+                Some((prev, prev_h, prev_ar)) => {
+                    if (r2_score - prev.score).abs() > 1e-6 {
+                        r2_score > prev.score
+                    } else if (ch - *prev_h).abs() > 1e-3 {
+                        ch > *prev_h
+                    } else if (area_ratio - *prev_ar).abs() > 1e-4 {
+                        area_ratio > *prev_ar
+                    } else {
+                        normalized_text.chars().count() > prev.text.chars().count()
+                    }
                 }
             };
             if replace {
-                best = Some(TitleCandidate {
-                    text: normalized_text,
-                    cell: [r, c],
-                    score: r2_score,
-                    reasons,
-                });
+                best = Some((
+                    TitleCandidate {
+                        text: normalized_text,
+                        cell: [r, c],
+                        score: r2_score,
+                        reasons,
+                    },
+                    ch,
+                    area_ratio,
+                ));
             }
         }
     }
-    best
+    best.map(|(cand, _, _)| cand)
 }
 
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
@@ -10722,7 +11234,7 @@ fn score_title_block_candidate(
     };
     let drawing_no = match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]) {
         Some(v) => {
-            if let Some(reason) = validate_title_drawing_no(&v, is_plausible_date, is_title_boilerplate) {
+            if let Some(reason) = validate_title_drawing_no(&v, is_strict_calendar_date, is_title_boilerplate) {
                 rule_telemetry::record_hit("titleblock.reject_drawing_no");
                 fields_rejected.push(RejectedTitleField {
                     field: "drawing_no".to_string(),
@@ -10754,7 +11266,7 @@ fn score_title_block_candidate(
     };
     let date = match first_field(&["日期", "DATE"]) {
         Some(v) => {
-            if !is_plausible_date(&v) {
+            if !is_valid_date_field(&v) {
                 rule_telemetry::record_hit("titleblock.reject_date");
                 fields_rejected.push(RejectedTitleField {
                     field: "date".to_string(),
@@ -14784,6 +15296,218 @@ mod tests {
             assert!(snap.get("titleblock.reject_drawing_no").copied().unwrap_or(0) >= 1);
             assert!(snap.get("layout.rotation_normalized").copied().unwrap_or(0) >= 2);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_fixes_scale_date_horizontal_tb_upright_guard_and_geometry_invariance() {
+        use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, LineEdge, Spline};
+        use acadrust::types::Vector3;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // 1. Audit #1: validate_title_scale MUST reject stray words/names containing "NA" / "无" / "NONE" / "FULL"
+        for bad in ["TINA", "MANAGER", "DRAINAGE", "无锡分公司", "NONELECTRICAL", "FULLERTON", "张三"] {
+            assert_eq!(
+                validate_title_scale(bad),
+                Some("invalid_scale_format"),
+                "validate_title_scale falsely accepted {bad:?}"
+            );
+        }
+        for good in ["1:100", "1:50, 1:100", "2/1", "NTS", "N/A", "(NTS)", "无", "见图", "示意", "FULL"] {
+            assert_eq!(
+                validate_title_scale(good),
+                None,
+                "validate_title_scale falsely rejected {good:?}"
+            );
+        }
+
+        // 2. Audit #4: Date validation split (strict calendar date vs DATE field validator)
+        for strict_ok in [
+            "2022年9月12日",
+            "2022.09.12",
+            "2022-09",
+            "20220912",
+            "12 Sep 2022",
+            "10-DEC-2026",
+            "Sep 12, 2022",
+            "2022-DEC-10",
+            "September 2022",
+        ] {
+            assert!(is_strict_calendar_date(strict_ok), "strict missed {strict_ok:?}");
+            assert!(is_valid_date_field(strict_ok), "date field missed {strict_ok:?}");
+        }
+        for not_strict_drawing_no in ["11-19", "7.5.2-2", "8.2.2-7", "S1-04", "DEC-01", "22.09.12"] {
+            assert!(
+                !is_strict_calendar_date(not_strict_drawing_no),
+                "strict falsely matched {not_strict_drawing_no:?}"
+            );
+        }
+        for date_field_ok in ["22.09.12", "22-09-12", "09/12/22", "12-Sep-22", "10 DEC 26", "Sep-22", "22.09"] {
+            assert!(is_valid_date_field(date_field_ok), "date field rejected {date_field_ok:?}");
+        }
+        for bad_date in ["张三", "1:100", "A-101", "施工图", "TBD"] {
+            assert!(!is_valid_date_field(bad_date), "date field accepted {bad_date:?}");
+        }
+
+        // 3. Audit #3B & #3C: SPLINE bbox invariance (do_rot=false vs do_rot=true @ 0°) &
+        //    HATCH zero-extent degenerate path dropped anywhere (not only at origin (0,0)).
+        let mut sp = Spline::new();
+        sp.degree = 3;
+        sp.control_points = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 100.0, 0.0),
+            Vector3::new(90.0, 100.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+        ];
+        sp.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let sp_ent = EntityType::Spline(sp);
+        let doc_empty = CadDocument::new();
+        let blk_empty = HashMap::new();
+        let bb_norot = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, false)
+            .expect("spline bbox !do_rot");
+        let bb_rot0 = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, true)
+            .expect("spline bbox do_rot");
+        assert!((bb_norot.0 - bb_rot0.0).abs() < 1e-9);
+        assert!((bb_norot.1 - bb_rot0.1).abs() < 1e-9);
+        assert!((bb_norot.2 - bb_rot0.2).abs() < 1e-9);
+        assert!((bb_norot.3 - bb_rot0.3).abs() < 1e-9);
+        // Cubic Bezier peak is at y = 75.0, strictly below control-point hull y = 100.0
+        assert!(bb_norot.3 < 80.0, "spline bbox fell back to control points: {bb_norot:?}");
+
+        let mut h = Hatch::new();
+        let mut p_degen = BoundaryPath::new();
+        p_degen.edges.push(BoundaryEdge::Line(LineEdge {
+            start: acadrust::types::Vector2::new(5000.0, 3000.0),
+            end: acadrust::types::Vector2::new(5000.0, 3000.0),
+        }));
+        h.paths.push(p_degen);
+        assert!(
+            hatch_boundary_points_2d(&h).is_empty(),
+            "zero-extent hatch loop at non-origin (5000,3000) must be dropped"
+        );
+
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("cadpeek_audit_fixes_{ts}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 4. Audit #2: Horizontal ISO/AIA title block where row 0 right column holds a short
+        //    English title ("ROOF") or a title containing "ADDRESS" ("PUBLIC ADDRESS SYSTEM DIAGRAM")
+        for expected_title in ["ROOF", "SITE", "INDEX", "PUBLIC ADDRESS SYSTEM DIAGRAM"] {
+            let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+            // Sheet border [0..841, 0..594] + horizontal 3-row title block [341..841, 0..90]
+            // Left columns [341..560]: metadata (DRAWN / DWG NO / DATE);
+            // Right column [560..841]: Row 0 [30..90] tall merged title cell, Row 1 [0..30] SCALE/SHEET
+            let lines = [
+                (0.0, 0.0, 841.0, 0.0),
+                (841.0, 0.0, 841.0, 594.0),
+                (841.0, 594.0, 0.0, 594.0),
+                (0.0, 594.0, 0.0, 0.0),
+                // Horizontal TB outer & internal grid
+                (341.0, 0.0, 841.0, 0.0),
+                (341.0, 30.0, 841.0, 30.0),
+                (341.0, 60.0, 560.0, 60.0),
+                (341.0, 90.0, 841.0, 90.0),
+                (341.0, 0.0, 341.0, 90.0),
+                (430.0, 0.0, 430.0, 90.0),
+                (560.0, 0.0, 560.0, 90.0),
+                (680.0, 0.0, 680.0, 30.0),
+                (841.0, 0.0, 841.0, 90.0),
+            ];
+            for (x0, y0, x1, y1) in lines {
+                dxf.push_str(&format!(
+                    "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+                ));
+            }
+            let texts = [
+                (350.0, 70.0, 3.5, "DWG NO"),
+                (440.0, 70.0, 3.5, "A-101"),
+                (350.0, 40.0, 3.5, "DATE"),
+                (440.0, 40.0, 3.5, "12 Sep 2022"),
+                (350.0, 10.0, 3.5, "SCALE"),
+                (440.0, 10.0, 3.5, "1:100"),
+                (575.0, 52.0, 8.5, expected_title),
+                (575.0, 10.0, 3.5, "REV"),
+                (695.0, 10.0, 3.5, "SHEET 1 OF 4"),
+            ];
+            for (x, y, h, txt) in texts {
+                dxf.push_str(&format!(
+                    "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{h}\n50\n0\n1\n{txt}\n"
+                ));
+            }
+            dxf.push_str("0\nENDSEC\n0\nEOF\n");
+            let fp = dir.join(format!("horiz_{}.dxf", expected_title.replace(' ', "_")));
+            fs::write(&fp, dxf).unwrap();
+            let ins = inspect_impl(fp.to_str().unwrap(), "Model", false).unwrap();
+            let tb = ins.title_block.as_ref().expect("horizontal title_block");
+            assert_eq!(tb.date.as_deref(), Some("12 Sep 2022"), "EN date in horizontal TB");
+            assert_eq!(
+                tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+                Some(expected_title),
+                "horizontal row-0 title candidate failed for {expected_title:?}: {:?}",
+                tb.drawing_title_candidate
+            );
+        }
+
+        // 5. Audit #3A: Upright 0° outer border & upright 0° title block + 37° tilted route main
+        //    view holding >75% of all sheet characters -> MUST NOT rotate the upright title block!
+        let mut dxf_mix = String::from("0\nSECTION\n2\nENTITIES\n");
+        let mix_lines = [
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            (641.0, 0.0, 841.0, 0.0),
+            (641.0, 25.0, 841.0, 25.0),
+            (641.0, 50.0, 841.0, 50.0),
+            (641.0, 75.0, 841.0, 75.0),
+            (641.0, 100.0, 841.0, 100.0),
+            (641.0, 0.0, 641.0, 100.0),
+            (700.0, 0.0, 700.0, 50.0),
+            (841.0, 0.0, 841.0, 100.0),
+        ];
+        for (x0, y0, x1, y1) in mix_lines {
+            dxf_mix.push_str(&format!(
+                "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+            ));
+        }
+        // Upright 0° title block (~65 chars)
+        let tb_texts = [
+            (650.0, 84.0, 4.5, "ACME CONSULTING CO."),
+            (650.0, 58.0, 8.0, "ROUTE ALIGNMENT PLAN"),
+            (650.0, 34.0, 3.5, "DWG NO"),
+            (710.0, 34.0, 3.5, "R-01"),
+            (650.0, 10.0, 3.5, "DATE"),
+            (710.0, 10.0, 3.5, "22.09.12"),
+        ];
+        for (x, y, h, txt) in tb_texts {
+            dxf_mix.push_str(&format!(
+                "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{h}\n50\n0\n1\n{txt}\n"
+            ));
+        }
+        // 37° tilted route corridor labels (~400 chars = >80% of all text on sheet!)
+        for i in 0..16 {
+            let x = 80.0 + (i as f64) * 32.0;
+            let y = 180.0 + (i as f64) * 22.0;
+            dxf_mix.push_str(&format!(
+                "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n4.0\n50\n37\n1\nSTATION K{i}+250.00 ALIGNMENT\n"
+            ));
+        }
+        dxf_mix.push_str("0\nENDSEC\n0\nEOF\n");
+        let fp_mix = dir.join("upright_frame_tilted_route.dxf");
+        fs::write(&fp_mix, dxf_mix).unwrap();
+        let ins_mix = inspect_impl(fp_mix.to_str().unwrap(), "Model", false).unwrap();
+        assert_eq!(
+            ins_mix.layout_rot_rad, 0.0,
+            "upright 0° border + title block MUST NOT be rotated by 37° route labels!"
+        );
+        let tb_mix = ins_mix.title_block.as_ref().expect("mixed title_block preserved");
+        assert_eq!(tb_mix.drawing_no.as_deref(), Some("R-01"));
+        assert_eq!(tb_mix.date.as_deref(), Some("22.09.12"));
+        assert_eq!(
+            tb_mix.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+            Some("ROUTE ALIGNMENT PLAN")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

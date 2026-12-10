@@ -7,8 +7,7 @@
 
 use crate::ctb::parse_ctb_file;
 use crate::render::{
-    cached_shx_registry, elems_to_dash_vec, load_cached_doc, load_font, name_fallback_dash_px,
-    PaletteLut, ThemeMode,
+    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash, PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -978,21 +977,8 @@ impl<'a> SvgEmitter<'a> {
         if force_solid {
             return None;
         }
-        let lt_lower = style.linetype_name.as_str();
-        if lt_lower.is_empty()
-            || lt_lower == "continuous"
-            || lt_lower == "bylayer"
-            || lt_lower == "byblock"
-        {
-            return None;
-        }
         let eff_scale = style.world_lt_scale() * self.vp.scale;
-        if let Some(elems) = self.ir.linetypes.get(lt_lower) {
-            if let Some(v) = elems_to_dash_vec(elems, eff_scale) {
-                return Some(v);
-            }
-        }
-        name_fallback_dash_px(lt_lower)
+        resolve_linetype_dash(&self.ir.linetypes, style.linetype_name.as_str(), eff_scale, 1.0)
     }
 
     fn clip_attr(&self, clip_id: Option<u32>, override_clip: Option<&str>) -> String {

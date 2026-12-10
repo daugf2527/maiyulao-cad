@@ -749,6 +749,10 @@ struct RichBuildCtx<'a> {
     merged_linetypes: HashMap<String, Vec<f64>>,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     global_lt_scale: f64,
+    /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
+    /// (`1.0` in ModelSpace and when `PSLTSCALE == 1`). Block `INSERT` scaling never
+    /// scales linetype dash lengths in AutoCAD.
+    vp_lt_scale: f64,
     vp_frozen_layers: HashSet<String>,
     layer_filter: Option<HashSet<String>>,
     raster_cache: HashMap<PathBuf, Option<Arc<raster_vpclip::DecodedRasterImage>>>,
@@ -852,7 +856,7 @@ impl<'a> RichBuildCtx<'a> {
             let key = lt_name.to_ascii_lowercase();
             if let Some(&lt) = self.complex_linetypes.get(&key) {
                 if linetype::is_complex_linetype(lt) {
-                    let eff_scale = (ent_ltscale.abs().max(1e-6) * self.global_lt_scale).clamp(1e-4, 1e6);
+                    let eff_scale = (ent_ltscale.abs().max(1e-6) * self.global_lt_scale * self.vp_lt_scale).clamp(1e-4, 1e6);
                     let expanded = linetype::expand_complex_linetype(
                         &pts,
                         closed,
@@ -1828,7 +1832,9 @@ impl<'a> RichBuildCtx<'a> {
         let px_scale = self.px_per_unit * mat_scale;
         let lt_name = self.resolve_entity_linetype_name(e, &eff_layer_lower, parent_lt);
         let alpha_u8 = transparency_to_alpha_u8(c.transparency);
-        let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * mat_scale)
+        // AutoCAD spec: entity linetype scale multiplies `$LTSCALE` (and PaperSpace viewport
+        // scale only when `$PSLTSCALE == 0`); block `INSERT` matrix scale does NOT scale dashes.
+        let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * self.vp_lt_scale)
             .clamp(1e-4, 1e6);
         let style_entry = StyleEntry {
             layer_name: eff_layer.clone(),
@@ -3874,6 +3880,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
         merged_linetypes: linetypes,
         shx_reg,
         global_lt_scale,
+        vp_lt_scale: 1.0,
         vp_frozen_layers: HashSet::new(),
         layer_filter: opts.layer_filter.as_ref().and_then(|s| {
             let norm: HashSet<String> = s
@@ -3980,6 +3987,12 @@ pub fn build_rich_scene_ir_prepared<'a>(
             let vp_cam = explode_bridge::OrthoCamera3D::from_viewport(vpe);
             let old_subpixel = ctx.subpixel_cull;
             let old_mega = ctx.mega_guard;
+            let old_vp_lt_scale = ctx.vp_lt_scale;
+            ctx.vp_lt_scale = if doc.header.paper_space_linetype_scaling {
+                1.0
+            } else {
+                vp_mat.scale_est().max(1e-4)
+            };
             ctx.subpixel_cull = opts.allow_subpixel_cull && msp_ents.len() > 60_000;
             ctx.mega_guard = opts.allow_mega_guard && msp_ents.len() > 250_000;
             let before = ctx.primitives.len();
@@ -4001,6 +4014,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
             }
             ctx.subpixel_cull = old_subpixel;
             ctx.mega_guard = old_mega;
+            ctx.vp_lt_scale = old_vp_lt_scale;
             ctx.vp_frozen_layers.clear();
         }
     }

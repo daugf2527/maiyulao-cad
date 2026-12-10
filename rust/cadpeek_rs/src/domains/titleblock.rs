@@ -34,9 +34,49 @@ const PHASE_OR_STATUS_EN: &[&str] = &[
     "TENDER STAGE", "BID STAGE", "CONSTRUCTION STAGE", "CONCEPT DESIGN", "FINAL DESIGN",
 ];
 
-const PLACEHOLDER_EN: &[&str] = &[
-    "FIRM NAME", "PROJECT NAME", "ADDRESS", "INSERT TITLE", "DRAWING TITLE HERE",
-    "ENTER TITLE", "TITLE HERE", "TBD", "N/A", "NONE", "XXX", "XXXX",
+// Exact whole-cell template placeholders (NEVER matched via bare-word `.contains()`,
+// so real drawing titles like "PUBLIC ADDRESS SYSTEM DIAGRAM", "IP ADDRESSING PLAN",
+// or "NONESSENTIAL VALVE LAYOUT" are never falsely rejected).
+const PLACEHOLDER_EXACT_EN: &[&str] = &[
+    "FIRM NAME",
+    "FIRM NAME AND ADDRESS",
+    "COMPANY NAME",
+    "COMPANY NAME AND ADDRESS",
+    "PROJECT NAME",
+    "PROJECT NAME AND ADDRESS",
+    "CLIENT NAME",
+    "CLIENT NAME AND ADDRESS",
+    "ADDRESS",
+    "INSERT TITLE",
+    "INSERT TITLE HERE",
+    "DRAWING TITLE",
+    "DRAWING TITLE HERE",
+    "ENTER TITLE",
+    "ENTER TITLE HERE",
+    "ENTER DRAWING TITLE",
+    "TITLE HERE",
+    "TBD",
+    "TBA",
+    "N/A",
+    "NA",
+    "NONE",
+    "NULL",
+    "XXX",
+    "XXXX",
+    "XXXXX",
+];
+
+// Multi-word template boilerplate phrases safe for substring check inside compound cells.
+const PLACEHOLDER_PHRASE_EN: &[&str] = &[
+    "FIRM NAME AND ADDRESS",
+    "COMPANY NAME AND ADDRESS",
+    "PROJECT NAME AND ADDRESS",
+    "CLIENT NAME AND ADDRESS",
+    "INSERT TITLE HERE",
+    "DRAWING TITLE HERE",
+    "ENTER TITLE HERE",
+    "ENTER DRAWING TITLE",
+    "CLICK TO EDIT",
 ];
 
 const ORG_SUFFIX_ZH: &[&str] = &[
@@ -45,8 +85,8 @@ const ORG_SUFFIX_ZH: &[&str] = &[
 ];
 
 const ORG_SUFFIX_EN: &[&str] = &[
-    "INC.", "LTD.", "LLC", "CORP.", "CORPORATION", "ENGINEERING CO", "ARCHITECTS",
-    "CONSULTANTS", "GMBH", "S.A.", "B.V.", "PTY LTD", "PTE LTD",
+    "INC.", "LTD.", "LLC", "CORP.", "CORPORATION", "ENGINEERING CO", "CONSULTING CO",
+    "ARCHITECTS", "CONSULTANTS", "GMBH", "S.A.", "B.V.", "PTY LTD", "PTE LTD",
 ];
 
 const META_PREFIX_ZH: &[&str] = &[
@@ -98,6 +138,29 @@ pub fn is_explicit_title_label(raw: &str) -> bool {
     matches!(en.as_str(), "TITLE" | "DRAWING TITLE" | "SHEET TITLE")
 }
 
+fn has_en_token_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let idx = start + rel;
+        let end = idx + phrase.len();
+        let before_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// True when `raw` is a sheet-count boilerplate (`共 2 张 第 1 张`, `SHEET 1 OF 3`, etc.),
 /// design-phase label, organization name, template placeholder, or prefixed metadata code.
 pub fn is_titleblock_boilerplate(raw: &str) -> bool {
@@ -106,48 +169,57 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
         return true;
     }
     let zh = compact_zh(trimmed);
+    let zh_inner = zh.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'));
     let en = norm_en(trimmed);
     let en_nodot = en.replace('.', "");
+    let en_inner = en_nodot.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']')).trim();
 
     // 1. Sheet/page counter boilerplate (ZH & EN)
-    if ((zh.contains('共') || zh.contains('第')) && (zh.contains('张') || zh.contains('页')))
-        || (en_nodot.contains("SHEET") && en_nodot.contains(" OF "))
-        || (en_nodot.contains("PAGE") && en_nodot.contains(" OF "))
-    {
+    let is_zh_sheet_counter = (zh_inner.starts_with('共') || zh_inner.starts_with('第'))
+        && (zh_inner.contains('张') || zh_inner.contains('页'))
+        && zh_inner.chars().count() <= 16;
+    let is_en_sheet_counter = (en_inner.starts_with("SHEET ") || en_inner.starts_with("PAGE "))
+        && en_inner.contains(" OF ")
+        && en_inner.len() <= 24;
+    if is_zh_sheet_counter || is_en_sheet_counter {
         return true;
     }
 
     // 2. Design phase / drawing status stamps (ZH & EN)
-    if PHASE_OR_STATUS_ZH.contains(&zh.as_str()) || PHASE_OR_STATUS_EN.contains(&en_nodot.as_str()) {
+    if PHASE_OR_STATUS_ZH.contains(&zh_inner) || PHASE_OR_STATUS_EN.contains(&en_inner) {
         return true;
     }
 
-    // 3. Unfilled template placeholders (e.g. Autodesk `title_block-iso` "Firm Name and Address")
-    if PLACEHOLDER_EN.iter().any(|&p| en_nodot.contains(p)) {
+    // 3. Unfilled template placeholders (exact whole-cell or unambiguous multi-word phrase ONLY)
+    if PLACEHOLDER_EXACT_EN.contains(&en_inner)
+        || PLACEHOLDER_PHRASE_EN.iter().any(|&p| en_inner.contains(p))
+    {
         return true;
     }
 
     // 4. Organization / company names
-    if ORG_SUFFIX_ZH.iter().any(|&suf| zh.ends_with(suf) || zh.contains(suf))
-        || ORG_SUFFIX_EN.iter().any(|&suf| en.contains(suf))
+    if ORG_SUFFIX_ZH.iter().any(|&suf| zh_inner.ends_with(suf) || zh_inner.contains(suf))
+        || ORG_SUFFIX_EN.iter().any(|&suf| has_en_token_phrase(&en, suf))
     {
         return true;
     }
 
     // 5. Prefixed metadata cells ("合同编号: ...", "CONTRACT NO: ...")
-    if META_PREFIX_ZH.iter().any(|&pre| zh.starts_with(pre))
-        || META_PREFIX_EN
-            .iter()
-            .any(|&pre| en_nodot == pre || en_nodot.starts_with(&format!("{pre} ")) || en_nodot.starts_with(&format!("{pre}:")))
+    if META_PREFIX_ZH.iter().any(|&pre| zh_inner.starts_with(pre))
+        || META_PREFIX_EN.iter().any(|&pre| {
+            en_inner == pre
+                || en_inner.starts_with(&format!("{pre} "))
+                || en_inner.starts_with(&format!("{pre}:"))
+        })
     {
         return true;
     }
 
     // 6. Standard copyright / do-not-scale disclaimers
-    if en_nodot.contains("DO NOT SCALE")
-        || en_nodot.contains("ALL DIMENSIONS")
-        || en_nodot.contains("COPYRIGHT")
-        || en_nodot.contains("CONFIDENTIAL")
+    if en_inner.contains("DO NOT SCALE")
+        || en_inner.contains("ALL DIMENSIONS")
+        || en_inner.contains("COPYRIGHT")
+        || en_inner.contains("CONFIDENTIAL")
     {
         return true;
     }
@@ -176,7 +248,18 @@ mod tests {
         assert!(is_titleblock_boilerplate("FOR CONSTRUCTION"));
         assert!(is_titleblock_boilerplate("ACME ENGINEERING CO. LTD."));
         assert!(is_titleblock_boilerplate("合同编号：0295002022010303090"));
+        assert!(is_titleblock_boilerplate("NONE"));
+        assert!(is_titleblock_boilerplate("N/A"));
+        assert!(is_titleblock_boilerplate("TBD"));
         assert!(!is_titleblock_boilerplate("尾水主洞典型断面开挖分层示意图"));
         assert!(!is_titleblock_boilerplate("MAIN POWERHOUSE TURBINE HALL SECTION"));
+        // Anti-regression: generic words inside real English drawing titles MUST NOT be rejected
+        assert!(!is_titleblock_boilerplate("PUBLIC ADDRESS SYSTEM DIAGRAM"));
+        assert!(!is_titleblock_boilerplate("IP ADDRESSING PLAN"));
+        assert!(!is_titleblock_boilerplate("NONESSENTIAL VALVE LAYOUT"));
+        assert!(!is_titleblock_boilerplate("STEEL SHEET ROOF OF WAREHOUSE"));
+        assert!(!is_titleblock_boilerplate("ROOF"));
+        assert!(!is_titleblock_boilerplate("SITE"));
+        assert!(!is_titleblock_boilerplate("INDEX"));
     }
 }

@@ -1045,53 +1045,69 @@ pub(crate) fn build_linetype_tables(
     (by_name, by_handle)
 }
 
+fn strip_linetype_xref_prefix(lt_lower: &str) -> &str {
+    let trimmed = lt_lower.trim();
+    let after_pipe = trimmed.rsplit('|').next().unwrap_or(trimmed);
+    after_pipe.rsplit("$0$").next().unwrap_or(after_pipe).trim()
+}
+
 pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
-    if lt_lower.is_empty()
-        || lt_lower == "continuous"
-        || lt_lower == "bylayer"
-        || lt_lower == "byblock"
+    let base = strip_linetype_xref_prefix(lt_lower);
+    if base.is_empty()
+        || base == "continuous"
+        || base == "continous"
+        || base == "solid"
+        || base == "bylayer"
+        || base == "byblock"
+        || base.contains("iso01")
+        || base.contains("solid")
+        || base.contains("实线")
     {
         return None;
     }
-    if lt_lower.contains("phantom")
-        || lt_lower.contains("divide")
-        || lt_lower.contains("iso05")
-        || lt_lower.contains("iso09")
+    if base.contains("phantom")
+        || base.contains("divide")
+        || base.contains("iso05")
+        || base.contains("iso09")
     {
         return Some(vec![11.0, 3.0, 2.0, 3.0, 2.0, 3.0]);
     }
-    if lt_lower.contains("center")
-        || lt_lower.contains("centre")
-        || lt_lower.contains("axis")
-        || lt_lower.contains("axes")
-        || lt_lower.contains("iso04")
-        || lt_lower.contains("iso08")
+    if base.contains("center")
+        || base.contains("centre")
+        || base.contains("axis")
+        || base.contains("axes")
+        || base.contains("iso04")
+        || base.contains("iso08")
+        || base.contains("点画")
+        || base.contains("点划")
     {
         return Some(vec![12.0, 3.2, 2.4, 3.2]);
     }
-    if lt_lower.contains("dashdot")
-        || lt_lower.contains("border")
-        || lt_lower.contains("chain")
-        || lt_lower.contains("iso10")
+    if base.contains("dashdot")
+        || base.contains("border")
+        || base.contains("chain")
+        || base.contains("iso10")
     {
         return Some(vec![9.0, 3.2, 1.6, 3.2]);
     }
-    if lt_lower.contains("dot") || lt_lower.contains("iso07") {
+    if base.contains("dot") || base.contains("iso07") || base.contains("点线") {
         return Some(vec![1.5, 3.6]);
     }
-    if lt_lower.contains("dash")
-        || lt_lower.contains("hidden")
-        || lt_lower.contains("iso02")
-        || lt_lower.contains("iso03")
-        || lt_lower.contains("jis")
+    if base.contains("dash")
+        || base.contains("hidden")
+        || base.contains("iso02")
+        || base.contains("iso03")
+        || base.contains("jis")
+        || base.contains("虚线")
     {
         return Some(vec![7.0, 4.0]);
     }
-    Some(vec![6.0, 3.5])
+    // AutoCAD spec: unknown/custom unresolved linetypes render Continuous (solid), never dashed.
+    None
 }
 
 pub(crate) fn elems_to_dash_vec(elems: &[f64], px_per_unit: f64) -> Option<Vec<f32>> {
-    if elems.len() < 2 {
+    if elems.len() < 2 || !px_per_unit.is_finite() || px_per_unit <= 0.0 {
         return None;
     }
     let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
@@ -1111,6 +1127,7 @@ pub(crate) fn elems_to_dash_vec(elems: &[f64], px_per_unit: f64) -> Option<Vec<f
         }
         norm.push((is_dash, is_dot, alen));
     }
+    // All pen-down (or all pen-up) definitions have no dash/gap alternation -> solid line.
     if norm.len() < 2 {
         return None;
     }
@@ -1138,34 +1155,73 @@ pub(crate) fn elems_to_dash_vec(elems: &[f64], px_per_unit: f64) -> Option<Vec<f
         raw.push((is_dash && is_dot, w * px_per_unit));
     }
     let period: f64 = raw.iter().map(|x| x.1).sum();
-    if !period.is_finite() || period <= 1e-9 {
+    let max_gap: f64 = raw
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 2 == 1)
+        .map(|(_, &(_, v))| v)
+        .fold(0.0_f64, f64::max);
+    // Honor physical dash/gap scale without forcing sub-pixel or mega-period lines to become dashed:
+    // - period < 0.45 or max_gap < 0.15: gaps coalesce under stroke ink -> visually solid in AutoCAD
+    // - period > 10_000: single dash dwarfs an entire A3/4K page -> effectively solid
+    if !period.is_finite() || period < 0.45 || period > 10_000.0 || max_gap < 0.15 {
         return None;
     }
-    let rescale = if period < 6.0 {
-        9.5 / period
-    } else if period > 36.0 {
-        22.0 / period
-    } else {
-        1.0
-    };
     let mut arr: Vec<f32> = Vec::with_capacity(raw.len());
     for (idx, &(is_dot, v)) in raw.iter().enumerate() {
-        let scaled = (v * rescale) as f32;
         let is_gap = idx % 2 == 1;
-        let clamped = if is_gap {
-            scaled.clamp(2.2, 18.0)
-        } else if is_dot {
-            scaled.clamp(1.0, 2.0)
+        let val = if is_dot {
+            (v as f32).clamp(0.45, 1.5)
+        } else if is_gap {
+            (v as f32).max(0.15)
         } else {
-            scaled.clamp(1.4, 24.0)
+            (v as f32).max(0.25)
         };
-        arr.push(clamped);
+        arr.push(val);
     }
-    if arr.len() >= 2 && arr.len() % 2 == 0 && arr.iter().all(|v| v.is_finite() && *v >= 0.9) {
+    if arr.len() >= 2 && arr.len() % 2 == 0 && arr.iter().all(|v| v.is_finite() && *v > 0.0) {
         Some(arr)
     } else {
         None
     }
+}
+
+/// Authoritative linetype dash resolver shared across PDF, raster PNG, SVG, and tile backends.
+/// When `lt_lower` is defined in the drawing's `LTYPE` table (`linetypes`), its definition is
+/// strictly authoritative (empty or all-positive definitions ALWAYS stay `None` = solid, never
+/// falling through to name heuristics). Name fallback runs ONLY for missing/external linetypes.
+pub(crate) fn resolve_linetype_dash(
+    linetypes: &HashMap<String, Vec<f64>>,
+    lt_lower: &str,
+    px_per_unit: f64,
+    fallback_scale: f32,
+) -> Option<Vec<f32>> {
+    let trimmed = lt_lower.trim();
+    if trimmed.is_empty()
+        || trimmed == "continuous"
+        || trimmed == "continous"
+        || trimmed == "solid"
+        || trimmed == "bylayer"
+        || trimmed == "byblock"
+    {
+        return None;
+    }
+    if let Some(elems) = linetypes.get(trimmed) {
+        return elems_to_dash_vec(elems, px_per_unit);
+    }
+    let base = strip_linetype_xref_prefix(trimmed);
+    if base != trimmed {
+        if let Some(elems) = linetypes.get(base) {
+            return elems_to_dash_vec(elems, px_per_unit);
+        }
+    }
+    name_fallback_dash_px(trimmed).map(|v| {
+        if (fallback_scale - 1.0).abs() <= 1e-6 {
+            v
+        } else {
+            v.into_iter().map(|x| x * fallback_scale).collect()
+        }
+    })
 }
 
 /// Wrap MTEXT raw content into visual lines matching `render_file_ex` line-breaking.
@@ -1376,23 +1432,9 @@ impl<'a> RasterEmitter<'a> {
         if force_solid {
             return None;
         }
-        let lt_lower = style.linetype_name.as_str();
-        if lt_lower.is_empty()
-            || lt_lower == "continuous"
-            || lt_lower == "bylayer"
-            || lt_lower == "byblock"
-        {
-            return None;
-        }
         let eff_scale = style.world_lt_scale() * self.vp.scale;
-        if let Some(elems) = self.ir.linetypes.get(lt_lower) {
-            if let Some(arr) = elems_to_dash_vec(elems, eff_scale) {
-                if let Some(sd) = StrokeDash::new(arr, 0.0) {
-                    return Some(sd);
-                }
-            }
-        }
-        name_fallback_dash_px(lt_lower).and_then(|arr| StrokeDash::new(arr, 0.0))
+        resolve_linetype_dash(&self.ir.linetypes, style.linetype_name.as_str(), eff_scale, 1.0)
+            .and_then(|arr| StrokeDash::new(arr, 0.0))
     }
 
     #[allow(clippy::too_many_arguments)]

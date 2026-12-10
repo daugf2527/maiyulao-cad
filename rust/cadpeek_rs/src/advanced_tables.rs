@@ -3684,6 +3684,7 @@ mod tests {
                 rowspan: 1,
                 colspan: 1,
                 text: String::new(),
+                area_ratio: 0.0,
             }],
             handle: None,
             space: None,

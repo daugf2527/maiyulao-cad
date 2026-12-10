@@ -11,9 +11,9 @@
 
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::render::{
-    elems_to_dash_vec, font_cache_key, load_cached_doc, load_font_bytes, load_font_with_source,
-    merge_missing_glyphs, name_fallback_dash_px, scan_ir_missing_glyphs, scalloped_revcloud_pts,
-    MissingGlyphsReport, PaletteLut, ThemeMode,
+    font_cache_key, load_cached_doc, load_font_bytes, load_font_with_source, merge_missing_glyphs,
+    resolve_linetype_dash, scan_ir_missing_glyphs, scalloped_revcloud_pts, MissingGlyphsReport,
+    PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -334,24 +334,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         if force_solid {
             return None;
         }
-        let lt_name = style.linetype_name.as_str();
-        if lt_name.is_empty()
-            || lt_name == "continuous"
-            || lt_name == "solid"
-            || lt_name == "bylayer"
-            || lt_name == "byblock"
-        {
-            return None;
-        }
         let scale_pt = style.world_lt_scale() * self.vp.scale;
-        let arr = self
-            .ir
-            .linetypes
-            .get(lt_name)
-            .and_then(|elems| elems_to_dash_vec(elems, scale_pt))
-            .or_else(|| {
-                name_fallback_dash_px(lt_name).map(|v| v.into_iter().map(|x| x * 0.68).collect())
-            })?;
+        let arr = resolve_linetype_dash(
+            &self.ir.linetypes,
+            style.linetype_name.as_str(),
+            scale_pt,
+            0.68,
+        )?;
         if arr.len() < 2 || arr.iter().any(|&v| !v.is_finite() || v <= 0.0) {
             return None;
         }
@@ -1921,6 +1910,125 @@ mod tests {
         assert!(find_subslice(&bytes, b"/Type/OCG").is_some(), "missing /Type/OCG");
         assert!(find_subslice(&bytes, b"/Properties<<").is_some(), "missing /Properties");
         assert!(find_subslice(&bytes, b"/Prev ").is_some(), "missing incremental /Prev");
+
+        let _ = fs::remove_file(&dxf_p);
+        let _ = fs::remove_file(&pdf_p);
+    }
+
+    #[test]
+    fn test_pdf_export_preserves_solid_custom_and_subpixel_linetypes() {
+        use acadrust::tables::linetype::LineTypeElement;
+        use acadrust::tables::LineType;
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dxf_p = std::env::temp_dir().join(format!("cadpeek_lt_solid_{ts}.dxf"));
+        let pdf_p = std::env::temp_dir().join(format!("cadpeek_lt_solid_{ts}.pdf"));
+
+        let mut doc = CadDocument::new();
+        // 1. Custom empty-element solid linetypes (including one whose name contains "dash")
+        for nm in ["10010", "KM_SOLID", "CONTINOUS", "XREF$0${ half dash }"] {
+            let _ = doc.line_types.add(LineType::new(nm));
+        }
+        // 2. All-non-negative custom solid linetypes (no negative pen-up gaps)
+        let mut lt_pos = LineType::new("10421");
+        lt_pos.elements = vec![
+            LineTypeElement { length: 2.0, complex: None },
+            LineTypeElement { length: 1e-11, complex: None },
+        ];
+        let _ = doc.line_types.add(lt_pos);
+        let mut lt_line5 = LineType::new("LINE5");
+        lt_line5.elements = vec![
+            LineTypeElement { length: 10.0, complex: None },
+            LineTypeElement { length: 0.0, complex: None },
+            LineTypeElement { length: 10.0, complex: None },
+        ];
+        let _ = doc.line_types.add(lt_line5);
+        // 3. Sub-pixel dashed linetype (visually solid ink in AutoCAD at full-sheet zoom)
+        let mut lt_tiny = LineType::new("TINY_DASH");
+        lt_tiny.elements = vec![
+            LineTypeElement { length: 0.01, complex: None },
+            LineTypeElement { length: -0.005, complex: None },
+        ];
+        let _ = doc.line_types.add(lt_tiny);
+        // 4. Genuine visible dashed linetype
+        let mut lt_dash = LineType::new("REAL_DASHED");
+        lt_dash.elements = vec![
+            LineTypeElement { length: 12.0, complex: None },
+            LineTypeElement { length: -6.0, complex: None },
+        ];
+        let _ = doc.line_types.add(lt_dash);
+
+        // Add 10 lines: 9 MUST be solid (no dash operator), ONLY the 10th ("REAL_DASHED") MUST be dashed
+        let solid_names = [
+            "Continuous",
+            "10010",
+            "KM_SOLID",
+            "CONTINOUS",
+            "XREF$0${ half dash }",
+            "10421",
+            "LINE5",
+            "UNKNOWN_CUSTOM_LT",
+            "TINY_DASH",
+        ];
+        for (i, &lt_name) in solid_names.iter().enumerate() {
+            let y = (i as f64) * 20.0;
+            let mut l = Line::from_coords(0.0, y, 0.0, 400.0, y, 0.0);
+            l.common.linetype = lt_name.to_string();
+            doc.add_entity(EntityType::Line(l)).unwrap();
+        }
+        let mut l_dash = Line::from_coords(0.0, 200.0, 0.0, 400.0, 200.0, 0.0);
+        l_dash.common.linetype = "REAL_DASHED".to_string();
+        doc.add_entity(EntityType::Line(l_dash)).unwrap();
+
+        DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
+
+        let res = export_pdf_impl(
+            dxf_p.to_str().unwrap(),
+            pdf_p.to_str().unwrap(),
+            "Model",
+            false,
+            "color",
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(res.ok && res.total_pages == 1);
+
+        // Decompress all PDF streams and count dash operator (`]0 d`) occurrences:
+        // Note incremental OCG rewrite creates 2 copies (original + rewritten stream); count on last stream only.
+        let bytes = fs::read(&pdf_p).unwrap();
+        let mut dash_counts = Vec::new();
+        let mut pos = 0usize;
+        while let Some(s_off) = find_subslice(&bytes[pos..], b"stream") {
+            let mut start = pos + s_off + 6;
+            if bytes.get(start) == Some(&b'\r') {
+                start += 1;
+            }
+            if bytes.get(start) == Some(&b'\n') {
+                start += 1;
+            }
+            let Some(e_off) = find_subslice(&bytes[start..], b"endstream") else {
+                break;
+            };
+            let raw = &bytes[start..start + e_off];
+            let mut dec = flate2::read::ZlibDecoder::new(raw);
+            let mut txt = String::new();
+            if dec.read_to_string(&mut txt).is_ok() && txt.contains(" m ") {
+                let d_ops = txt.matches("]0 d").count() + txt.matches("] 0 d").count();
+                dash_counts.push(d_ops);
+            }
+            pos = start + e_off + 9;
+        }
+        let final_d_ops = *dash_counts.last().expect("expected at least one content stream");
+        assert_eq!(
+            final_d_ops, 1,
+            "expected exactly 1 dashed stroke (REAL_DASHED) and 9 solid strokes, got {final_d_ops} dash ops"
+        );
 
         let _ = fs::remove_file(&dxf_p);
         let _ = fs::remove_file(&pdf_p);
