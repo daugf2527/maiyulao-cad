@@ -837,6 +837,21 @@ pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
             i += 1;
             continue;
         }
+        // Raw CR/LF bytes inside binary DWG MTEXT are soft line-wraps (DXF writers strip them,
+        // preserving only explicit `\P` paragraph breaks). Drop soft wraps between CJK/punctuation
+        // and replace Latin-word--Latin-word soft wraps with a single space so DWG == DXF.
+        if c == '\r' || c == '\n' {
+            i += 1;
+            while i < chars.len() && (chars[i] == '\r' || chars[i] == '\n') {
+                i += 1;
+            }
+            if out.chars().last().is_some_and(|p| p.is_ascii_alphanumeric())
+                && chars.get(i).copied().is_some_and(|n| n.is_ascii_alphanumeric())
+            {
+                out.push(' ');
+            }
+            continue;
+        }
         if c == '\\' && i + 1 < chars.len() {
             let n = chars[i + 1];
             match n {
@@ -1831,16 +1846,18 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
     use std::f64::consts::TAU;
 
     let mut pts: Vec<(f64, f64)> = Vec::new();
-    let mut push_ocs = |x: f64, y: f64| {
-        if x.is_finite() && y.is_finite() {
-            let (wx, wy) = ocs_to_wcs_xy(h.normal, x, y, h.elevation);
-            if wx.is_finite() && wy.is_finite() {
-                pts.push((wx, wy));
-            }
-        }
-    };
+    let multi_path = h.paths.len() > 1;
 
     for path in &h.paths {
+        let mut path_pts: Vec<(f64, f64)> = Vec::new();
+        let mut push_ocs = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                let (wx, wy) = ocs_to_wcs_xy(h.normal, x, y, h.elevation);
+                if wx.is_finite() && wy.is_finite() {
+                    path_pts.push((wx, wy));
+                }
+            }
+        };
         for edge in &path.edges {
             match edge {
                 BoundaryEdge::Polyline(hp) => {
@@ -1932,6 +1949,26 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
                 }
             }
         }
+        if path_pts.is_empty() {
+            continue;
+        }
+        // Skip degenerate zero-extent boundary loops (e.g. ODA DXF textbox island placeholders
+        // whose 4 edges all collapse to (0,0)->(0,0)) so DWG and DXF produce identical HATCH bboxes.
+        let mut px0 = f64::INFINITY;
+        let mut py0 = f64::INFINITY;
+        let mut px1 = f64::NEG_INFINITY;
+        let mut py1 = f64::NEG_INFINITY;
+        for &(x, y) in &path_pts {
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+        let degen_zero_extent = (px1 - px0).abs() <= 1e-9 && (py1 - py0).abs() <= 1e-9;
+        if degen_zero_extent && (multi_path || (px0.abs() <= 1e-9 && py0.abs() <= 1e-9)) {
+            continue;
+        }
+        pts.extend(path_pts);
     }
     pts
 }
@@ -2833,6 +2870,125 @@ pub(crate) fn dimension_bbox_points_2d(
     pts
 }
 
+fn transform_insert_local_box_rotated(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    blk_box: Option<(f64, f64, f64, f64)>,
+    xclip_map: Option<&XClipMap>,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    if !do_rot {
+        return transform_insert_local_box(doc, ins, blk_box, xclip_map);
+    }
+    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+    let sx = mir * ins.x_scale();
+    let sy = ins.y_scale();
+    let eff_rot = mir * ins.rotation;
+    let cr = eff_rot.cos();
+    let sr = eff_rot.sin();
+    let (ix, iy) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
+    let cols = ins.column_count.max(1).min(200) as usize;
+    let rows = ins.row_count.max(1).min(200) as usize;
+    let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
+    let row_idxs: &[usize] = if rows > 1 { &[0, rows - 1] } else { &[0] };
+
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut any = false;
+
+    if let Some((bx0, by0, bx1, by1)) = blk_box {
+        let (bpx, bpy) = doc
+            .block_records
+            .get(&ins.block_name)
+            .map(|br| (br.base_point.x, br.base_point.y))
+            .unwrap_or((0.0, 0.0));
+        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+        for &r in row_idxs {
+            for &c in col_idxs {
+                let gx = (c as f64) * ins.column_spacing;
+                let gy = (r as f64) * ins.row_spacing;
+                let ox = ix + gx * cr - gy * sr;
+                let oy = iy + gx * sr + gy * cr;
+                for &(lx, ly) in &corners {
+                    let tx = (lx - bpx) * sx;
+                    let ty = (ly - bpy) * sy;
+                    let wx = ox + tx * cr - ty * sr;
+                    let wy = oy + tx * sr + ty * cr;
+                    let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
+                    if rx.is_finite() && ry.is_finite() {
+                        xmin = xmin.min(rx);
+                        ymin = ymin.min(ry);
+                        xmax = xmax.max(rx);
+                        ymax = ymax.max(ry);
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if any {
+        let xclip = match xclip_map {
+            Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
+            None => resolve_insert_xclip_wcs(doc, ins),
+        };
+        if let Some((cx0, cy0, cx1, cy1)) = xclip {
+            let mut rcx0 = f64::INFINITY;
+            let mut rcy0 = f64::INFINITY;
+            let mut rcx1 = f64::NEG_INFINITY;
+            let mut rcy1 = f64::NEG_INFINITY;
+            for (x, y) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
+                let (rx, ry) = rot_xy(x, y, cos_a, sin_a);
+                rcx0 = rcx0.min(rx);
+                rcy0 = rcy0.min(ry);
+                rcx1 = rcx1.max(rx);
+                rcy1 = rcy1.max(ry);
+            }
+            let ix0 = xmin.max(rcx0);
+            let iy0 = ymin.max(rcy0);
+            let ix1 = xmax.min(rcx1);
+            let iy1 = ymax.min(rcy1);
+            if ix1 >= ix0 && iy1 >= iy0 {
+                xmin = ix0;
+                ymin = iy0;
+                xmax = ix1;
+                ymax = iy1;
+            } else {
+                any = false;
+                xmin = f64::INFINITY;
+                ymin = f64::INFINITY;
+                xmax = f64::NEG_INFINITY;
+                ymax = f64::NEG_INFINITY;
+            }
+        }
+    }
+
+    for att in &ins.attributes {
+        if let Some(pts) = attrib_visual_corners_2d(att) {
+            for (ax, ay) in pts {
+                let (rx, ry) = rot_xy(ax, ay, cos_a, sin_a);
+                if rx.is_finite() && ry.is_finite() {
+                    xmin = xmin.min(rx);
+                    ymin = ymin.min(ry);
+                    xmax = xmax.max(rx);
+                    ymax = ymax.max(ry);
+                    any = true;
+                }
+            }
+        }
+    }
+
+    if any && is_finite_box((xmin, ymin, xmax, ymax)) {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    }
+}
+
 fn transform_insert_local_box(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
@@ -3412,16 +3568,15 @@ pub(crate) fn entity_bbox_rotated_indexed(
         }
         EntityType::Insert(ins) => {
             let blk_box_opt = blk_bboxes.get(&ins.block_name).copied();
-            let raw_box = transform_insert_local_box(doc, ins, blk_box_opt, xclip_map)?;
-            if !do_rot {
-                return Some(raw_box);
-            }
-            return box_of_pts(&[
-                (raw_box.0, raw_box.1),
-                (raw_box.2, raw_box.1),
-                (raw_box.2, raw_box.3),
-                (raw_box.0, raw_box.3),
-            ]);
+            return transform_insert_local_box_rotated(
+                doc,
+                ins,
+                blk_box_opt,
+                xclip_map,
+                cos_a,
+                sin_a,
+                do_rot,
+            );
         }
         EntityType::Line(l) if do_rot => {
             return box_of_pts(&[(l.start.x, l.start.y), (l.end.x, l.end.y)]);
@@ -3491,6 +3646,18 @@ pub(crate) fn entity_bbox_rotated_indexed(
         }
         EntityType::Ellipse(el) if do_rot => {
             let pts = ellipse_sample_points_2d(el);
+            return box_of_pts(&pts);
+        }
+        EntityType::Hatch(h) if do_rot => {
+            let pts = hatch_boundary_points_2d(h);
+            return box_of_pts(&pts);
+        }
+        EntityType::Spline(sp) if do_rot => {
+            let pts: Vec<(f64, f64)> = if !sp.control_points.is_empty() {
+                sp.control_points.iter().map(|p| (p.x, p.y)).collect()
+            } else {
+                sp.fit_points.iter().map(|p| (p.x, p.y)).collect()
+            };
             return box_of_pts(&pts);
         }
         EntityType::Solid(s) if do_rot => {
@@ -3953,7 +4120,8 @@ pub struct BBoxDict {
 impl BBoxDict {
     pub(crate) fn from_bounds(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
         let span = (xmax - xmin).abs().max((ymax - ymin).abs());
-        let factor = if span < 5.0 { 1_000_000.0 } else { 100.0 };
+        let dec = (3.0 - span.max(1e-9).log10().floor()).clamp(2.0, 6.0) as i32;
+        let factor = 10_f64.powi(dec);
         let r = |v: f64| (v * factor).round() / factor;
         Self {
             xmin: r(xmin),
@@ -4657,6 +4825,13 @@ pub struct OtherLayoutHint {
     pub hint: String,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RejectedTitleField {
+    pub field: String,
+    pub value: String,
+    pub reason: &'static str,
+}
+
 #[derive(Serialize, Clone)]
 pub struct TitleBlockInfo {
     pub source: &'static str,
@@ -4670,6 +4845,8 @@ pub struct TitleBlockInfo {
     pub scale: Option<String>,
     pub date: Option<String>,
     pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields_rejected: Vec<RejectedTitleField>,
     pub raw_rows: Vec<String>,
     #[serde(default)]
     pub title_block_raw_cells: Vec<(String, String)>,
@@ -4868,7 +5045,7 @@ fn mtext_entity_visual_center_wcs(
 
 fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option<String> {
     let [tx0, _ty0, tx1, ty1] = bbox;
-    let tw = (tx1 - tx0).max(1.0);
+    let tw = (tx1 - tx0).max(1e-6);
     let mid_x = 0.5 * (tx0 + tx1);
     let mut best: Option<(f64, String)> = None;
     for t in texts {
@@ -5345,6 +5522,23 @@ pub struct InspectOutput {
     pub stitched_tokens_total: usize,
     #[serde(default)]
     pub dynamic_fields: Vec<DynamicFieldItem>,
+    /// Dominant sheet text rotation angle (radians) normalized internally during layout analysis.
+    /// Zero for standard upright sheets; used by `batch_frames` to share canonical frame orientation.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    pub layout_rot_rad: f64,
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    pub layout_canon_bbox: Option<BBoxDict>,
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    pub layout_canon_grid_bboxes: Vec<[f64; 4]>,
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    pub layout_canon_note_bboxes: Vec<[f64; 4]>,
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    pub layout_canon_tb_bbox: Option<[f64; 4]>,
 }
 
 #[derive(Serialize, Clone)]
@@ -5404,6 +5598,323 @@ pub struct StatsOutput {
     pub measure_unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure_scale: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4.5: Debug-only heuristic trigger telemetry (compiled to no-op in release)
+// ---------------------------------------------------------------------------
+pub mod rule_telemetry {
+    #[cfg(debug_assertions)]
+    use std::collections::BTreeMap;
+    #[cfg(debug_assertions)]
+    use std::sync::{Mutex, OnceLock};
+
+    #[cfg(debug_assertions)]
+    static COUNTS: OnceLock<Mutex<BTreeMap<&'static str, u64>>> = OnceLock::new();
+
+    #[inline]
+    pub fn record_hit(_rule: &'static str) {
+        #[cfg(debug_assertions)]
+        {
+            let lock = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+            if let Ok(mut guard) = lock.lock() {
+                *guard.entry(_rule).or_insert(0) += 1;
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn snapshot() -> BTreeMap<&'static str, u64> {
+        let lock = COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        lock.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4.3: Rotation normalization helpers (dominant text orientation)
+// ---------------------------------------------------------------------------
+pub(crate) fn rot_bbox_aabb(bb: [f64; 4], cos_a: f64, sin_a: f64) -> [f64; 4] {
+    let corners = [
+        rot_xy(bb[0], bb[1], cos_a, sin_a),
+        rot_xy(bb[2], bb[1], cos_a, sin_a),
+        rot_xy(bb[2], bb[3], cos_a, sin_a),
+        rot_xy(bb[0], bb[3], cos_a, sin_a),
+    ];
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for (x, y) in corners {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    round_bbox4_like_inspect([x0, y0, x1, y1])
+}
+
+pub(crate) fn rotate_text_item_copy(t: &TextItem, cos_a: f64, sin_a: f64) -> TextItem {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let (nx, ny) = rot_xy(t.x, t.y, cos_a, sin_a);
+    let (ncx, ncy) = rot_xy(t.cx, t.cy, cos_a, sin_a);
+    let mut out = t.clone();
+    out.x = r2(nx);
+    out.y = r2(ny);
+    out.cx = ncx;
+    out.cy = ncy;
+    out
+}
+
+/// Detect the dominant sheet text orientation angle (in radians, wrapped to `(-pi, pi]`)
+/// in the current output coordinate frame using character-weighted circular histogram mode.
+/// Returns `0.0` for standard upright drawings (`|angle| <= 2°`) or when no dominant orientation
+/// accounts for >= 55% of non-whitespace text characters (min 20 chars).
+pub(crate) fn detect_dominant_text_angle_rad(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    do_rot: bool,
+    ucs_deg: f64,
+) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let ucs_offset = if do_rot { -ucs_deg.to_radians() } else { 0.0 };
+    let mut samples: Vec<(f64, usize)> = Vec::with_capacity(256);
+
+    fn walk_angles(
+        doc: &CadDocument,
+        e: &EntityType,
+        layer_states: &HashMap<String, LayerState>,
+        mat: [f64; 6],
+        parent_layer: &str,
+        ucs_offset: f64,
+        depth: usize,
+        stack: &mut Vec<String>,
+        out: &mut Vec<(f64, usize)>,
+    ) {
+        if out.len() >= 4000 {
+            return;
+        }
+        let raw_ly = &e.common().layer;
+        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
+            parent_layer
+        } else {
+            raw_ly.as_str()
+        };
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let dir_angle = |local_ang: f64| -> Option<f64> {
+            if !local_ang.is_finite() {
+                return None;
+            }
+            let dx = mat[0] * local_ang.cos() + mat[1] * local_ang.sin();
+            let dy = mat[2] * local_ang.cos() + mat[3] * local_ang.sin();
+            if dx.hypot(dy) <= 1e-12 {
+                return None;
+            }
+            Some((dy.atan2(dx) + ucs_offset).rem_euclid(TAU))
+        };
+        let char_weight = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).count() };
+        match e {
+            EntityType::Text(t) => {
+                let w = char_weight(&decode_cad_text_rs(&t.value));
+                if w > 0 {
+                    if let Some(a) = dir_angle(t.rotation) {
+                        out.push((a, w));
+                    }
+                }
+            }
+            EntityType::MText(m) => {
+                let w = char_weight(&strip_mtext_formatting(&m.value));
+                if w > 0 {
+                    if let Some(a) = dir_angle(m.rotation) {
+                        out.push((a, w));
+                    }
+                }
+            }
+            EntityType::MultiLeader(ml) => {
+                let w = char_weight(&strip_mtext_formatting(&ml.context.text_string));
+                if w > 0 {
+                    let td = ml.context.text_direction;
+                    let local_ang = if td.x.hypot(td.y) > 1e-9 {
+                        td.y.atan2(td.x)
+                    } else {
+                        0.0
+                    };
+                    if let Some(a) = dir_angle(local_ang) {
+                        out.push((a, w));
+                    }
+                }
+            }
+            EntityType::Insert(ins) => {
+                for att in &ins.attributes {
+                    if att.flags.invisible || att.common.invisible {
+                        continue;
+                    }
+                    let w = char_weight(&decode_cad_text_rs(&att.value));
+                    if w > 0 {
+                        if let Some(a) = dir_angle(att.rotation) {
+                            out.push((a, w));
+                        }
+                    }
+                }
+                if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
+                    if let Some(br) = doc.block_records.get(&ins.block_name) {
+                        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                        let sx = mir * ins.x_scale();
+                        let sy = ins.y_scale();
+                        let eff_rot = mir * ins.rotation;
+                        let (cr, sr) = (eff_rot.cos(), eff_rot.sin());
+                        let (la, lb, lc, ld) = (cr * sx, -sr * sy, sr * sx, cr * sy);
+                        let next_mat = [
+                            mat[0] * la + mat[1] * lc,
+                            mat[0] * lb + mat[1] * ld,
+                            mat[2] * la + mat[3] * lc,
+                            mat[2] * lb + mat[3] * ld,
+                            0.0,
+                            0.0,
+                        ];
+                        stack.push(ins.block_name.clone());
+                        for &bh in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                walk_angles(
+                                    doc,
+                                    be,
+                                    layer_states,
+                                    next_mat,
+                                    eff_ly,
+                                    ucs_offset,
+                                    depth + 1,
+                                    stack,
+                                    out,
+                                );
+                            }
+                        }
+                        stack.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut stack = Vec::new();
+    let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    for &e in ents {
+        walk_angles(doc, e, layer_states, ident, "", ucs_offset, 0, &mut stack, &mut samples);
+    }
+    let total_w: usize = samples.iter().map(|&(_, w)| w).sum();
+    if total_w < 20 {
+        return 0.0;
+    }
+    let mut bins = [0usize; 360];
+    for &(ang, w) in &samples {
+        let deg = (ang.to_degrees().round() as i64).rem_euclid(360) as usize;
+        bins[deg] += w;
+    }
+    // 3-degree circular smoothed window to absorb +/-1 deg rounding
+    let mut best_deg = 0usize;
+    let mut best_win = 0usize;
+    for d in 0..360 {
+        let win = bins[(d + 359) % 360] + bins[d] + bins[(d + 1) % 360];
+        if win > best_win {
+            best_win = win;
+            best_deg = d;
+        }
+    }
+    // Accumulate exact circular mean within +/-3 deg of the modal bin
+    let peak_rad = (best_deg as f64).to_radians();
+    let mut sum_sin = 0.0_f64;
+    let mut sum_cos = 0.0_f64;
+    let mut cluster_w = 0usize;
+    for &(ang, w) in &samples {
+        let mut diff = (ang - peak_rad + PI).rem_euclid(TAU) - PI;
+        if diff < -PI {
+            diff += TAU;
+        }
+        if diff.abs() <= 3.0_f64.to_radians() {
+            sum_sin += (w as f64) * ang.sin();
+            sum_cos += (w as f64) * ang.cos();
+            cluster_w += w;
+        }
+    }
+    if (cluster_w as f64) / (total_w as f64) < 0.55 {
+        return 0.0;
+    }
+    let mut mean_rad = sum_sin.atan2(sum_cos); // (-pi, pi]
+    if mean_rad <= -PI {
+        mean_rad += TAU;
+    }
+    if mean_rad.abs() <= 2.0_f64.to_radians() {
+        return 0.0;
+    }
+    rule_telemetry::record_hit("layout.rotation_normalized");
+    mean_rad
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4.4: Title-block field format validators
+// ---------------------------------------------------------------------------
+fn validate_title_drawing_no<F, G>(
+    val: &str,
+    is_date_fn: F,
+    is_boilerplate_fn: G,
+) -> Option<&'static str>
+where
+    F: Fn(&str) -> bool,
+    G: Fn(&str) -> bool,
+{
+    let t = val.trim();
+    if t.is_empty() {
+        return Some("empty");
+    }
+    if is_date_fn(t) {
+        return Some("matches_date_format");
+    }
+    if is_boilerplate_fn(t) {
+        return Some("sheet_count_boilerplate");
+    }
+    if t.chars().count() > 48 {
+        return Some("too_long");
+    }
+    if !t.chars().any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()) {
+        return Some("no_identifier_alnum");
+    }
+    None
+}
+
+fn validate_title_scale(val: &str) -> Option<&'static str> {
+    let t = val.trim();
+    if t.is_empty() {
+        return Some("empty");
+    }
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let cu = compact.to_ascii_uppercase();
+    // Standard non-numeric scale phrases (bilingual ZH + EN)
+    const VALID_NON_NUMERIC: &[&str] = &[
+        "见图", "见各图", "见图示", "见详图", "示意", "示意图", "无比例", "不按比例", "图上注明",
+        "按图", "无", "NTS", "N.T.S.", "N.T.S", "NOTTOSCALE", "NONE", "ASSHOWN", "VARIES",
+        "FULL", "FULLSIZE", "SEEDWG", "SEEDRAWING", "SEEPLAN", "NA", "N/A",
+    ];
+    if VALID_NON_NUMERIC.iter().any(|&p| cu == p || cu.contains(p)) {
+        return None;
+    }
+    // Numeric scale ratio: `digit [:：/] digit` (e.g. `1:100`, `2:1`, `1/50`, `1:100,1:200`)
+    let chars: Vec<char> = compact.chars().collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        if matches!(chars[i], ':' | '：' | '/')
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            return None;
+        }
+    }
+    Some("invalid_scale_format")
 }
 
 // ---------------------------------------------------------------------------
@@ -6598,6 +7109,13 @@ pub fn inspect_doc_rs(
         }
     }
 
+    // 4.3 Rotation normalization: detect dominant sheet text orientation (char-weighted mode)
+    // so rotated drawings (e.g. 30° / 90°) yield identical layout semantics even with `--no-rotate`,
+    // while keeping all serialized coordinates in the requested output frame.
+    let layout_rot_rad =
+        detect_dominant_text_angle_rad(doc, &ents, &layer_states, do_rot, ucs_deg);
+    let do_layout_rot = layout_rot_rad.abs() > 2.0_f64.to_radians();
+
     // Deduplicate nearby identical texts & stitch single-char tokens ONLY for internal semantic
     // analyzers (title block, grid tables, design notes, callouts). Keep `inspect.texts` strictly
     // physical (excluding synthetic STITCHED_TOKEN and template ATTDEF) so `inspect.texts_total`
@@ -6638,11 +7156,150 @@ pub fn inspect_doc_rs(
     drop(boxes);
     bind_dim_targets_rs(&mut dims, &geom_anchors, &dedup_texts, bbox.as_ref());
 
-    // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables
-    let text_rows = build_text_rows_rs(&dedup_texts);
-    let vertical_labels = extract_vertical_labels_rs(&dedup_texts);
-    let (mut grid_tables, mut grid_tables_total, mut grid_tables_truncated, grid_tables_skipped_reason) =
-        extract_grid_tables_rs(
+    // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables.
+    // When `do_layout_rot`, normalize working geometry/texts into the canonical horizontal frame
+    // (`-layout_rot_rad`), run layout analyzers there, and transform output bboxes/points back.
+    let ole_tables = advanced_tables::extract_ole_tables_for_layout_rs(doc, &raw_layout, &layer_states);
+    let (
+        text_rows,
+        vertical_labels,
+        mut grid_tables,
+        mut grid_tables_total,
+        mut grid_tables_truncated,
+        grid_tables_skipped_reason,
+        mut title_block,
+        mut design_notes,
+        callout_clusters,
+        layout_canon_bbox,
+        layout_canon_grid_bboxes,
+        layout_canon_note_bboxes,
+        layout_canon_tb_bbox,
+    ) = if do_layout_rot {
+        let lcos = (-layout_rot_rad).cos();
+        let lsin = (-layout_rot_rad).sin();
+        let icos = layout_rot_rad.cos();
+        let isin = layout_rot_rad.sin();
+        let total_rad = (if do_rot { -ucs_deg.to_radians() } else { 0.0 }) - layout_rot_rad;
+        let (comb_cos, comb_sin) = (total_rad.cos(), total_rad.sin());
+
+        let rot_raw_texts: Vec<TextItem> = lossless_texts
+            .iter()
+            .map(|t| rotate_text_item_copy(t, lcos, lsin))
+            .collect();
+        let canon_texts = dedup_and_stitch_texts_rs(rot_raw_texts);
+        let canon_native_tables: Vec<NativeTableItem> = native_tables
+            .iter()
+            .map(|nt| {
+                let mut c = nt.clone();
+                c.bbox = rot_bbox_aabb(nt.bbox, lcos, lsin);
+                c
+            })
+            .collect();
+        let canon_ole_tables: Vec<advanced_tables::OleTableItem> = ole_tables
+            .iter()
+            .map(|ot| {
+                let mut c = ot.clone();
+                c.bbox = rot_bbox_aabb(ot.bbox, lcos, lsin);
+                c
+            })
+            .collect();
+        let mut canon_boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(visible_entities.min(65536));
+        for &e in &ents {
+            if !entity_is_visible(e, &layer_states) {
+                continue;
+            }
+            if let Some(eb) = entity_bbox_rotated_indexed(
+                doc,
+                e,
+                &blk_bboxes,
+                Some(&xclip_map),
+                comb_cos,
+                comb_sin,
+                true,
+            ) {
+                canon_boxes.push(eb);
+            }
+        }
+        let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| bbox.clone());
+
+        let tr = build_text_rows_rs(&canon_texts);
+        let mut vl = extract_vertical_labels_rs(&canon_texts);
+        let (mut gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
+            doc,
+            &ents,
+            &layer_states,
+            &canon_texts,
+            &canon_native_tables,
+            canon_bbox.as_ref(),
+            true,
+            comb_cos,
+            comb_sin,
+        );
+        let mut tb = extract_title_block_rs(&canon_texts, &gt, canon_bbox.as_ref());
+        let mut dn = extract_design_notes_rs(
+            &canon_texts,
+            &gt,
+            &canon_native_tables,
+            &canon_ole_tables,
+            tb.as_ref(),
+        );
+        let mut cc = extract_callout_clusters_rs(
+            &ents,
+            &layer_states,
+            &canon_texts,
+            &canon_native_tables,
+            &gt,
+            tb.as_ref(),
+            &dn,
+            true,
+            comb_cos,
+            comb_sin,
+        );
+
+        let canon_gt_bbs: Vec<[f64; 4]> = gt.iter().map(|g| g.bbox).collect();
+        let canon_dn_bbs: Vec<[f64; 4]> = dn.iter().map(|n| n.bbox).collect();
+        let canon_tb_bb = tb.as_ref().map(|t| t.bbox);
+
+        for v in &mut vl {
+            let (wx, wy) = rot_xy(v.x, v.y, icos, isin);
+            v.x = r2(wx);
+            v.y = r2(wy);
+            v.bbox = rot_bbox_aabb(v.bbox, icos, isin);
+        }
+        for g in &mut gt {
+            g.bbox = rot_bbox_aabb(g.bbox, icos, isin);
+        }
+        if let Some(ref mut t) = tb {
+            t.bbox = rot_bbox_aabb(t.bbox, icos, isin);
+        }
+        for n in &mut dn {
+            n.bbox = rot_bbox_aabb(n.bbox, icos, isin);
+        }
+        for c in &mut cc {
+            let (wx, wy) = rot_xy(c.x, c.y, icos, isin);
+            c.x = r2(wx);
+            c.y = r2(wy);
+            c.bbox = rot_bbox_aabb(c.bbox, icos, isin);
+        }
+        (
+            tr,
+            vl,
+            gt,
+            gt_tot,
+            gt_trunc,
+            gt_skip,
+            tb,
+            dn,
+            cc,
+            canon_bbox,
+            canon_gt_bbs,
+            canon_dn_bbs,
+            canon_tb_bb,
+        )
+    } else {
+        let tr = build_text_rows_rs(&dedup_texts);
+        let vl = extract_vertical_labels_rs(&dedup_texts);
+        let (gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
             doc,
             &ents,
             &layer_states,
@@ -6653,27 +7310,42 @@ pub fn inspect_doc_rs(
             cos_a,
             sin_a,
         );
-    let mut title_block = extract_title_block_rs(&dedup_texts, &grid_tables, bbox.as_ref());
-    let ole_tables = advanced_tables::extract_ole_tables_for_layout_rs(doc, &raw_layout, &layer_states);
-    let mut design_notes = extract_design_notes_rs(
-        &dedup_texts,
-        &grid_tables,
-        &native_tables,
-        &ole_tables,
-        title_block.as_ref(),
-    );
-    let callout_clusters = extract_callout_clusters_rs(
-        &ents,
-        &layer_states,
-        &dedup_texts,
-        &native_tables,
-        &grid_tables,
-        title_block.as_ref(),
-        &design_notes,
-        do_rot,
-        cos_a,
-        sin_a,
-    );
+        let tb = extract_title_block_rs(&dedup_texts, &gt, bbox.as_ref());
+        let dn = extract_design_notes_rs(
+            &dedup_texts,
+            &gt,
+            &native_tables,
+            &ole_tables,
+            tb.as_ref(),
+        );
+        let cc = extract_callout_clusters_rs(
+            &ents,
+            &layer_states,
+            &dedup_texts,
+            &native_tables,
+            &gt,
+            tb.as_ref(),
+            &dn,
+            do_rot,
+            cos_a,
+            sin_a,
+        );
+        (
+            tr,
+            vl,
+            gt,
+            gt_tot,
+            gt_trunc,
+            gt_skip,
+            tb,
+            dn,
+            cc,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    };
 
     // Hybrid ModelSpace + PaperSpace Extraction:
     // When layout == "auto" resolves to Model and PaperSpace layouts contain title blocks / tables / notes,
@@ -7162,6 +7834,11 @@ pub fn inspect_doc_rs(
         cycle_refs_count,
         stitched_tokens_total,
         dynamic_fields,
+        layout_rot_rad: if do_layout_rot { layout_rot_rad } else { 0.0 },
+        layout_canon_bbox,
+        layout_canon_grid_bboxes,
+        layout_canon_note_bboxes,
+        layout_canon_tb_bbox,
     })
 }
 
@@ -7860,6 +8537,13 @@ fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabelItem> {
     if singles.len() < 2 {
         return Vec::new();
     }
+    let mut single_hs: Vec<f64> = singles
+        .iter()
+        .map(|s| s.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    single_hs.sort_by(f64::total_cmp);
+    let med_single_h = single_hs.get(single_hs.len() / 2).copied().unwrap_or(1e-4).max(1e-4);
     let mut used = vec![false; singles.len()];
     let mut out = Vec::new();
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -7869,8 +8553,8 @@ fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabelItem> {
             continue;
         }
         let anchor = singles[i];
-        let h_ref = anchor.height.abs().max(2.0);
-        let x_tol = (h_ref * 0.85).max(1.5);
+        let h_ref = anchor.height.abs().max(med_single_h);
+        let x_tol = (h_ref * 0.85).max(1e-4);
         // Gather all unused single-char items in the same vertical column
         let mut col_idx: Vec<usize> = vec![i];
         for j in (i + 1)..singles.len() {
@@ -7925,7 +8609,7 @@ fn extract_vertical_labels_rs(texts: &[TextItem]) -> Vec<VerticalLabelItem> {
             let prev = singles[last_idx];
             let cur = singles[idx];
             let dy = (prev.y - cur.y).abs();
-            let lh = prev.height.abs().max(cur.height.abs()).max(2.0);
+            let lh = prev.height.abs().max(cur.height.abs()).max(med_single_h);
             if dy >= lh * 0.25 && dy <= lh * 4.5 {
                 run.push(idx);
             } else {
@@ -9341,6 +10025,13 @@ fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
     if items.len() <= 1 {
         return items.first().map(|t| t.text.clone()).unwrap_or_default();
     }
+    let mut hs: Vec<f64> = items
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    hs.sort_by(f64::total_cmp);
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(1e-4).max(1e-4);
     items.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
     let mut lines: Vec<Vec<&TextItem>> = Vec::new();
     for &it in items.iter() {
@@ -9351,7 +10042,7 @@ fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
                 .iter()
                 .map(|t| t.height.abs())
                 .fold(it.height.abs(), f64::max)
-                .max(1.0);
+                .max(med_h);
             if (ref_y - it.y).abs() <= max_h * 0.78 {
                 line.push(it);
                 placed = true;
@@ -9373,7 +10064,7 @@ fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
             }
             if i > 0 && !s.is_empty() {
                 let prev = line[i - 1];
-                let prev_h = prev.height.abs().max(1.0);
+                let prev_h = prev.height.abs().max(med_h);
                 let cur_h = it.height.abs();
                 let is_sup_digit = matches!(t, "2" | "3")
                     && (cur_h <= prev_h * 0.82 || it.y > prev.y + prev_h * 0.12)
@@ -9496,12 +10187,47 @@ fn extract_title_block_rs(
     ];
     let is_plausible_date = |s: &str| -> bool {
         let trimmed = s.trim();
-        if trimmed.contains('年') || trimmed.contains('月') {
+        if trimmed.is_empty() {
+            return false;
+        }
+        // Explicit CJK date forms: "2022年9月12日", "2022年9月", "22年9月"
+        if trimmed.contains('年') && (trimmed.contains('月') || trimmed.contains('日') || trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 4) {
             return true;
         }
-        let has_year = trimmed.contains("19") || trimmed.contains("20");
-        let sep_cnt = trimmed.chars().filter(|&c| c == '.' || c == '-' || c == '/').count();
-        (has_year && trimmed.chars().filter(|c| c.is_ascii_digit()).count() >= 4) || sep_cnt >= 2
+        // Numeric calendar dates: 2-3 pure-digit components containing a 4-digit year 1950..=2099
+        // and valid month 1..=12 (plus optional day 1..=31). Never misclassifies drawing numbers
+        // like "11-19", "7.5.2-2", or "8.2.2-7" that lack a 4-digit year.
+        let parts: Vec<&str> = trimmed
+            .split(|c: char| matches!(c, '.' | '-' | '/' | ' ' | '—' | '–'))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() == 2 || parts.len() == 3 {
+            if parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+                let nums: Vec<(usize, u32)> = parts
+                    .iter()
+                    .filter_map(|p| p.parse::<u32>().ok().map(|v| (p.len(), v)))
+                    .collect();
+                if nums.len() == parts.len() {
+                    let year_idx = nums.iter().position(|&(len, v)| len == 4 && (1950..=2099).contains(&v));
+                    if let Some(yi) = year_idx {
+                        let others: Vec<u32> = nums
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| i != yi)
+                            .map(|(_, &(_, v))| v)
+                            .collect();
+                        if others.len() == 1 {
+                            return (1..=12).contains(&others[0]);
+                        }
+                        if others.len() == 2 {
+                            return ((1..=12).contains(&others[0]) && (1..=31).contains(&others[1]))
+                                || ((1..=31).contains(&others[0]) && (1..=12).contains(&others[1]));
+                        }
+                    }
+                }
+            }
+        }
+        false
     };
     let is_any_key_label = |raw: &str| -> bool {
         let ck = clean_key(raw);
@@ -9744,7 +10470,7 @@ fn score_title_block_candidate(
         return None;
     }
     let n_rows = tb_grid.len();
-    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1.0);
+    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1e-6);
     let tb_texts: Vec<&TextItem> = texts
         .iter()
         .filter(|t| {
@@ -9981,11 +10707,67 @@ fn score_title_block_candidate(
     best
 }
 
-    let drawing_title = first_field(&["图名", "DRAWING TITLE", "TITLE"])
-        .filter(|s| !is_title_boilerplate(s));
-    let drawing_no = first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]);
-    let scale = first_field(&["比例", "SCALE"]);
-    let date = first_field(&["日期", "DATE"]);
+    let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
+    let drawing_title = match first_field(&["图名", "DRAWING TITLE", "TITLE"]) {
+        Some(v) if is_title_boilerplate(&v) => {
+            rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
+            fields_rejected.push(RejectedTitleField {
+                field: "drawing_title".to_string(),
+                value: v,
+                reason: "sheet_count_boilerplate",
+            });
+            None
+        }
+        other => other,
+    };
+    let drawing_no = match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]) {
+        Some(v) => {
+            if let Some(reason) = validate_title_drawing_no(&v, is_plausible_date, is_title_boilerplate) {
+                rule_telemetry::record_hit("titleblock.reject_drawing_no");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_no".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    let scale = match first_field(&["比例", "SCALE"]) {
+        Some(v) => {
+            if let Some(reason) = validate_title_scale(&v) {
+                rule_telemetry::record_hit("titleblock.reject_scale");
+                fields_rejected.push(RejectedTitleField {
+                    field: "scale".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    let date = match first_field(&["日期", "DATE"]) {
+        Some(v) => {
+            if !is_plausible_date(&v) {
+                rule_telemetry::record_hit("titleblock.reject_date");
+                fields_rejected.push(RejectedTitleField {
+                    field: "date".to_string(),
+                    value: v,
+                    reason: "invalid_date_format",
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
 
     let mut captured_non_title: HashSet<String> = HashSet::new();
     for (k, v) in &fields {
@@ -10018,6 +10800,7 @@ fn score_title_block_candidate(
         scale,
         date,
         fields,
+        fields_rejected,
         raw_rows,
         title_block_raw_cells: raw_cells,
         grid: tb_grid,
@@ -10634,7 +11417,7 @@ pub fn search_inspect_output_filtered_paged(
     let span = res
         .bbox
         .as_ref()
-        .map(|b| (b.width.max(b.height) * 0.08).max(50.0))
+        .map(|b| (b.width.max(b.height) * 0.08).max(1e-4))
         .unwrap_or(500.0);
     let re = if is_regex {
         Some(
@@ -12358,6 +13141,11 @@ mod tests {
             cycle_refs_count: 0,
             stitched_tokens_total: 0,
             dynamic_fields: Vec::new(),
+            layout_rot_rad: 0.0,
+            layout_canon_bbox: None,
+            layout_canon_grid_bboxes: Vec::new(),
+            layout_canon_note_bboxes: Vec::new(),
+            layout_canon_tb_bbox: None,
         };
 
         let full = search_inspect_output(&out, "M10", false, 100).unwrap();
@@ -13823,6 +14611,178 @@ mod tests {
             // Default fields keep backward compatibility
             assert!(val.get("needs_oda_fallback").is_some());
             assert!(val.get("degraded").is_some());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase4_anti_overfitting_and_generalization() {
+        use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, LineEdge};
+        use acadrust::entities::{EntityType, Hatch};
+        use acadrust::types::Vector2;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_p4_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 4.1a: MTEXT soft-wrap CR/LF vs explicit \P
+        assert_eq!(strip_mtext_formatting("分块长\r\n度在施工时"), "分块长度在施工时");
+        assert_eq!(strip_mtext_formatting("hello\r\nworld"), "hello world");
+        assert_eq!(strip_mtext_formatting("Line1\\PLine2"), "Line1\nLine2");
+
+        // 4.1b: Degenerate (0,0)->(0,0) HATCH placeholder path skipped when real paths exist
+        {
+            let mut h = Hatch::new();
+            let mut real_path = BoundaryPath::new();
+            for ((x0, y0), (x1, y1)) in [
+                ((1000.0, 2000.0), (1050.0, 2000.0)),
+                ((1050.0, 2000.0), (1050.0, 2040.0)),
+                ((1050.0, 2040.0), (1000.0, 2040.0)),
+                ((1000.0, 2040.0), (1000.0, 2000.0)),
+            ] {
+                real_path.edges.push(BoundaryEdge::Line(LineEdge {
+                    start: Vector2::new(x0, y0),
+                    end: Vector2::new(x1, y1),
+                }));
+            }
+            let mut degen_path = BoundaryPath::new();
+            for _ in 0..4 {
+                degen_path.edges.push(BoundaryEdge::Line(LineEdge {
+                    start: Vector2::new(0.0, 0.0),
+                    end: Vector2::new(0.0, 0.0),
+                }));
+            }
+            h.paths.push(real_path);
+            h.paths.push(degen_path);
+            let bb = entity_raw_bbox_2d(&EntityType::Hatch(Box::new(h))).expect("hatch bbox");
+            assert!(bb.0 >= 999.0 && bb.1 >= 1999.0, "degenerate (0,0) loop leaked into bbox: {bb:?}");
+        }
+
+        // Helper: build an engineering sheet (border + grid title block + design notes) rotated by `deg` and scaled by `sc`
+        let build_sheet_dxf = |deg: f64, sc: f64, draw_no_val: &str, scale_val: &str| -> String {
+            let rad = deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            let xf = |x: f64, y: f64| -> (f64, f64) {
+                let sx = x * sc;
+                let sy = y * sc;
+                (sx * c - sy * s, sx * s + sy * c)
+            };
+            let mut dxf = String::from(
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            );
+            let lines = [
+                // Outer border 841x594
+                (0.0, 0.0, 841.0, 0.0),
+                (841.0, 0.0, 841.0, 594.0),
+                (841.0, 594.0, 0.0, 594.0),
+                (0.0, 594.0, 0.0, 0.0),
+                // Title block grid in bottom-right [641..841, 0..100]
+                (641.0, 0.0, 841.0, 0.0),
+                (641.0, 25.0, 841.0, 25.0),
+                (641.0, 50.0, 841.0, 50.0),
+                (641.0, 75.0, 841.0, 75.0),
+                (641.0, 100.0, 841.0, 100.0),
+                (641.0, 0.0, 641.0, 100.0),
+                (700.0, 0.0, 700.0, 50.0),
+                (841.0, 0.0, 841.0, 100.0),
+            ];
+            for (x0, y0, x1, y1) in lines {
+                let (ax, ay) = xf(x0, y0);
+                let (bx, by) = xf(x1, y1);
+                dxf.push_str(&format!(
+                    "0\nLINE\n8\n0\n10\n{ax}\n20\n{ay}\n30\n0\n11\n{bx}\n21\n{by}\n31\n0\n"
+                ));
+            }
+            let texts = [
+                (650.0, 84.0, 4.5, "ACME STRUCTURAL CONSULTING CO."),
+                (650.0, 58.0, 8.0, "PIER 4 PILE CAP REINFORCEMENT"),
+                (650.0, 34.0, 3.5, "DWG NO"),
+                (710.0, 34.0, 3.5, draw_no_val),
+                (650.0, 10.0, 3.5, "SCALE"),
+                (710.0, 10.0, 3.5, scale_val),
+                // Design notes block on top-left (4 aligned lines)
+                (40.0, 520.0, 4.5, "GENERAL NOTES:"),
+                (40.0, 510.0, 4.0, "1. ALL DIMENSIONS ARE IN MILLIMETERS UNLESS NOTED."),
+                (40.0, 500.0, 4.0, "2. CONCRETE GRADE SHALL BE C35 PER SPEC."),
+                (40.0, 490.0, 4.0, "3. REINFORCEMENT COVER SHALL BE 50MM MINIMUM."),
+            ];
+            for (x, y, h, txt) in texts {
+                let (tx, ty) = xf(x, y);
+                let th = h * sc;
+                dxf.push_str(&format!(
+                    "0\nTEXT\n8\n0\n10\n{tx}\n20\n{ty}\n30\n0\n40\n{th}\n50\n{deg}\n1\n{txt}\n"
+                ));
+            }
+            dxf.push_str("0\nENDSEC\n0\nEOF\n");
+            dxf
+        };
+
+        // 4.2 + 4.3: Upright (0 deg, 1x), Meter-scale (0 deg, 0.001x), Rotated 30 deg, Rotated 90 deg
+        let p0 = dir.join("sheet_0.dxf");
+        let p_m = dir.join("sheet_meter.dxf");
+        let p30 = dir.join("sheet_30.dxf");
+        let p90 = dir.join("sheet_90.dxf");
+        fs::write(&p0, build_sheet_dxf(0.0, 1.0, "S1-04", "1:50")).unwrap();
+        fs::write(&p_m, build_sheet_dxf(0.0, 0.001, "S1-04", "1:50")).unwrap();
+        fs::write(&p30, build_sheet_dxf(30.0, 1.0, "S1-04", "1:50")).unwrap();
+        fs::write(&p90, build_sheet_dxf(90.0, 1.0, "S1-04", "1:50")).unwrap();
+
+        let i0 = inspect_impl(p0.to_str().unwrap(), "Model", false).expect("inspect 0");
+        assert_eq!(i0.layout_rot_rad, 0.0);
+        let im = inspect_impl(p_m.to_str().unwrap(), "Model", false).expect("inspect meter");
+        let i30 = inspect_impl(p30.to_str().unwrap(), "Model", false).expect("inspect 30");
+        let i90 = inspect_impl(p90.to_str().unwrap(), "Model", false).expect("inspect 90");
+
+        for (tag, ins) in [("0deg", &i0), ("meter_0.001x", &im), ("rot30", &i30), ("rot90", &i90)] {
+            let tb = ins.title_block.as_ref().unwrap_or_else(|| panic!("{tag}: missing title_block"));
+            assert_eq!(tb.drawing_no.as_deref(), Some("S1-04"), "{tag}: drawing_no");
+            assert_eq!(tb.scale.as_deref(), Some("1:50"), "{tag}: scale");
+            assert_eq!(
+                tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+                Some("PIER 4 PILE CAP REINFORCEMENT"),
+                "{tag}: title candidate"
+            );
+            assert!(
+                !ins.design_notes.is_empty(),
+                "{tag}: design_notes lost under transform"
+            );
+            assert_eq!(ins.grid_tables.len(), i0.grid_tables.len(), "{tag}: grid_tables count");
+        }
+        assert!((i30.layout_rot_rad.to_degrees() - 30.0).abs() < 1.0);
+        assert!((i90.layout_rot_rad.to_degrees() - 90.0).abs() < 1.0);
+
+        // 4.4 + 4.5: Reject date in drawing_no & invalid scale into fields_rejected,
+        // while NEVER falsely rejecting dotted/dashed drawing numbers like "11-19" or "7.5.2-2".
+        for valid_no in ["11-19", "7.5.2-2", "8.2.2-7"] {
+            let pv = dir.join(format!("sheet_ok_{valid_no}.dxf"));
+            fs::write(&pv, build_sheet_dxf(0.0, 1.0, valid_no, "NTS")).unwrap();
+            let iv = inspect_impl(pv.to_str().unwrap(), "Model", false).expect("inspect valid no");
+            let tbv = iv.title_block.as_ref().expect("tb valid");
+            assert_eq!(tbv.drawing_no.as_deref(), Some(valid_no), "valid drawing_no rejected: {valid_no}");
+            assert_eq!(tbv.scale.as_deref(), Some("NTS"));
+            assert!(tbv.fields_rejected.is_empty());
+        }
+        let p_bad = dir.join("sheet_bad_fields.dxf");
+        fs::write(&p_bad, build_sheet_dxf(0.0, 1.0, "2022年9月12日", "张三")).unwrap();
+        let ib = inspect_impl(p_bad.to_str().unwrap(), "Model", false).expect("inspect bad fields");
+        let tb_b = ib.title_block.as_ref().expect("tb bad");
+        assert!(tb_b.drawing_no.is_none(), "date must be rejected from drawing_no");
+        assert!(tb_b.scale.is_none(), "person name must be rejected from scale");
+        assert!(
+            tb_b.fields_rejected.iter().any(|r| r.field == "drawing_no" && r.reason == "matches_date_format"),
+            "missing drawing_no rejection: {:?}", tb_b.fields_rejected
+        );
+        assert!(
+            tb_b.fields_rejected.iter().any(|r| r.field == "scale" && r.reason == "invalid_scale_format"),
+            "missing scale rejection: {:?}", tb_b.fields_rejected
+        );
+        #[cfg(debug_assertions)]
+        {
+            let snap = rule_telemetry::snapshot();
+            assert!(snap.get("titleblock.reject_drawing_no").copied().unwrap_or(0) >= 1);
+            assert!(snap.get("layout.rotation_normalized").copied().unwrap_or(0) >= 2);
         }
 
         let _ = fs::remove_dir_all(&dir);

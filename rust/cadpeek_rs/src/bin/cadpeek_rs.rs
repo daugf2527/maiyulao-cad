@@ -4323,6 +4323,11 @@ mod tests {
             cycle_refs_count: 0,
             stitched_tokens_total: 0,
             dynamic_fields: Vec::new(),
+            layout_rot_rad: 0.0,
+            layout_canon_bbox: None,
+            layout_canon_grid_bboxes: Vec::new(),
+            layout_canon_note_bboxes: Vec::new(),
+            layout_canon_tb_bbox: None,
         };
 
         let val = format_inspect_json(&out, None, Some("bbox"), false, false, 2);

@@ -172,16 +172,30 @@ def transform_dxf(src, kind, dst):
     import ezdxf
     from ezdxf.math import Matrix44
     doc = ezdxf.readfile(src)
+    rot_deg = 0.0
     if kind == "translate":
         m = Matrix44.translate(1_000_000.0, -2_000_000.0, 0)
     elif kind == "scale2":
         m = Matrix44.scale(2.0, 2.0, 2.0)
+    elif kind == "scale0.5":
+        m = Matrix44.scale(0.5, 0.5, 0.5)
     elif kind == "rot30":
+        rot_deg = 30.0
         m = Matrix44.z_rotate(math.radians(30))
+    elif kind == "rot90":
+        rot_deg = 90.0
+        m = Matrix44.z_rotate(math.radians(90))
+    else:
+        raise ValueError(f"unknown transform kind: {kind}")
     fails = collections.Counter()
     for e in list(doc.modelspace()):
         try:
+            old_angle = e.dxf.get("angle", 0.0) if e.dxftype() == "DIMENSION" else None
             e.transform(m)
+            # Work around ezdxf bug: z_rotate omits rotating linear DIMENSION angle when default 0.0
+            if rot_deg and e.dxftype() == "DIMENSION" and (e.dxf.get("dimtype", 0) & 7) == 0:
+                if abs((e.dxf.get("angle", 0.0) - old_angle) % 360.0) < 1e-3:
+                    e.dxf.angle = (old_angle + rot_deg) % 360.0
         except Exception:
             fails[e.dxftype()] += 1
     doc.saveas(dst)
@@ -193,8 +207,9 @@ def p_metamorphic(f):
     base = facts(dxf)
     base_audit = cad("audit", dxf, "--layout", "Model", "--no-rotate")
     out = {"f": f, "checks": {}}
+    kinds = os.environ.get("META_KINDS", "translate,scale2,scale0.5,rot30,rot90").split(",")
     with tempfile.TemporaryDirectory() as td:
-        for kind in ("translate", "scale2", "rot30"):
+        for kind in [k.strip() for k in kinds if k.strip()]:
             dst = os.path.join(td, f"{kind}.dxf")
             try:
                 fails = transform_dxf(dxf, kind, dst)
@@ -203,7 +218,7 @@ def p_metamorphic(f):
             except Exception as ex:
                 out["checks"][kind] = {"error": repr(ex)[:200]}
                 continue
-            s = 2.0 if kind == "scale2" else 1.0
+            s = 2.0 if kind == "scale2" else (0.5 if kind == "scale0.5" else 1.0)
             c = {"untransformable": fails}
             c["texts_equal"] = base["texts"] == t["texts"]
             if not c["texts_equal"]:
@@ -219,7 +234,7 @@ def p_metamorphic(f):
             for k in ("frames", "tb", "design_notes", "tables", "callouts", "sub_views"):
                 if base[k] != t[k]:
                     c[f"{k}_diff"] = (base[k], t[k])
-            if base["bbox"] and t["bbox"] and kind != "rot30":
+            if base["bbox"] and t["bbox"] and not kind.startswith("rot"):
                 bw, bh = base["bbox"]["width"] * s, base["bbox"]["height"] * s
                 c["bbox_wh_rel"] = round(max(rel(bw, t["bbox"]["width"]), rel(bh, t["bbox"]["height"])), 5)
             for k in ("drawing_regime", "total_dims"):

@@ -266,7 +266,8 @@ struct FrameCandidate {
 }
 
 fn round_coord(v: f64, span: f64) -> f64 {
-    let factor = if span < 5.0 { 1_000_000.0 } else { 100.0 };
+    let dec = (3.0 - span.max(1e-9).log10().floor()).clamp(2.0, 6.0) as i32;
+    let factor = 10_f64.powi(dec);
     (v * factor).round() / factor
 }
 
@@ -1228,15 +1229,98 @@ pub fn detect_frames_from_loaded(
 ) -> Result<FramesOutput, String> {
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+    let do_layout_rot = inspect.layout_rot_rad.abs() > 2.0_f64.to_radians();
     let ucs_deg = if auto_rotate {
         detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
     } else {
         0.0
     };
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
+    let do_rot = ucs_deg.abs() > 1.0 || do_layout_rot;
+    let rad = (if ucs_deg.abs() > 1.0 {
+        -ucs_deg.to_radians()
+    } else {
+        0.0
+    }) - if do_layout_rot {
+        inspect.layout_rot_rad
+    } else {
+        0.0
+    };
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
+
+    // When layout rotation normalization was active in `inspect`, run frame and sub-view
+    // detection inside the exact canonical horizontal frame and transform output boxes back.
+    let canon_inspect_owned: Option<InspectOutput> = if do_layout_rot {
+        let lcos = (-inspect.layout_rot_rad).cos();
+        let lsin = (-inspect.layout_rot_rad).sin();
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        let xclip_map = crate::XClipMap::from_doc(doc);
+        let mut ci = inspect.clone();
+        ci.bbox = inspect.layout_canon_bbox.clone().or_else(|| inspect.bbox.clone());
+        ci.texts = inspect
+            .texts
+            .iter()
+            .map(|t| crate::rotate_text_item_copy(t, lcos, lsin))
+            .collect();
+        for d in &mut ci.dims {
+            let (nx, ny) = crate::rot_xy(d.x, d.y, lcos, lsin);
+            d.x = r2(nx);
+            d.y = r2(ny);
+        }
+        for (i, gt) in ci.grid_tables.iter_mut().enumerate() {
+            if let Some(&bb) = inspect.layout_canon_grid_bboxes.get(i) {
+                gt.bbox = bb;
+            } else {
+                gt.bbox = crate::rot_bbox_aabb(gt.bbox, lcos, lsin);
+            }
+        }
+        for nt in &mut ci.native_tables {
+            nt.bbox = crate::rot_bbox_aabb(nt.bbox, lcos, lsin);
+        }
+        for ot in &mut ci.ole_tables {
+            ot.bbox = crate::rot_bbox_aabb(ot.bbox, lcos, lsin);
+        }
+        for (i, dn) in ci.design_notes.iter_mut().enumerate() {
+            if let Some(&bb) = inspect.layout_canon_note_bboxes.get(i) {
+                dn.bbox = bb;
+            } else {
+                dn.bbox = crate::rot_bbox_aabb(dn.bbox, lcos, lsin);
+            }
+        }
+        if let Some(ref mut tb) = ci.title_block {
+            if let Some(bb) = inspect.layout_canon_tb_bbox {
+                tb.bbox = bb;
+            } else {
+                tb.bbox = crate::rot_bbox_aabb(tb.bbox, lcos, lsin);
+            }
+        }
+        let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
+        for &e in &ents {
+            if !entity_is_visible(e, &layer_states) {
+                continue;
+            }
+            if let Some(eb) = crate::entity_bbox_rotated_indexed(
+                doc,
+                e,
+                &blk_bboxes,
+                Some(&xclip_map),
+                cos_a,
+                sin_a,
+                true,
+            ) {
+                let h_hex = format!("{:X}", e.common().handle.value());
+                let dt = crate::dxftype_name(e).to_string();
+                let ly = e.common().layer.clone();
+                let aci = crate::entity_aci_rs(e, &layer_states);
+                canon_rows.push((h_hex, dt, ly, aci, eb.0, eb.1, eb.2, eb.3));
+            }
+        }
+        ci.entity_rows = canon_rows;
+        Some(ci)
+    } else {
+        None
+    };
+    let inspect = canon_inspect_owned.as_ref().unwrap_or(inspect);
 
     let (smart_area, smart_max_dim, smart_min_dim) = match &inspect.bbox {
         Some(sb) => (
@@ -1545,6 +1629,32 @@ pub fn detect_frames_from_loaded(
                 &f_dims,
                 &excl,
             );
+        }
+    }
+
+    if do_layout_rot {
+        let icos = inspect.layout_rot_rad.cos();
+        let isin = inspect.layout_rot_rad.sin();
+        for f in &mut frames {
+            f.bbox = crate::rot_bbox_aabb(f.bbox, icos, isin);
+            let w = (f.bbox[2] - f.bbox[0]).abs();
+            let h = (f.bbox[3] - f.bbox[1]).abs();
+            let span = w.max(h);
+            f.width = round_coord(w, span);
+            f.height = round_coord(h, span);
+            f.aspect_ratio = ((w / h.max(1e-9)) * 1000.0).round() / 1000.0;
+            if let Some(ref mut tb) = f.matched_title_block {
+                tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
+            }
+            if let Some(ref mut tb) = f.title_block {
+                tb.bbox = crate::rot_bbox_aabb(tb.bbox, icos, isin);
+            }
+            for dn in &mut f.design_notes {
+                dn.bbox = crate::rot_bbox_aabb(dn.bbox, icos, isin);
+            }
+            for sv in &mut f.sub_views {
+                sv.bbox = crate::rot_bbox_aabb(sv.bbox, icos, isin);
+            }
         }
     }
 
@@ -3167,6 +3277,7 @@ mod tests {
                 scale: Some("1:100".to_string()),
                 date: Some("2026.10".to_string()),
                 fields,
+                fields_rejected: vec![],
                 raw_rows: vec![],
                 title_block_raw_cells: vec![],
                 grid: vec![],

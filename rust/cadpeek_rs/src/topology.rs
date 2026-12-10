@@ -735,7 +735,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 if meas.is_finite() && meas.abs() > 1e-6 && !shown.is_empty() {
                     let parsed = parse_first_number(&shown);
                     let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
-                    if !is_explicit {
+                    if !is_explicit && !base.is_angular() {
                         if let Some(r) = ratio {
                             if r > 1e-4 && r < 1e5 {
                                 dim_ratios.push(r);
@@ -2381,7 +2381,7 @@ pub fn diff_impl_opts_with_theme(
     let align_match_eps = alignment
         .as_ref()
         .filter(|a| a.applied)
-        .map(|a| (a.rms_error * 2.5).max(0.15).min(tol.max(0.5)));
+        .map(|a| (a.rms_error * 2.5).max(tol * 0.15).min(tol.max(1e-4)));
 
     let total_a = ents_a.len();
     let total_b = ents_b.len();
