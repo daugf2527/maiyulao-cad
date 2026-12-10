@@ -1,0 +1,221 @@
+{
+  "commit": "12b1bac",
+  "date": "2026-12-10",
+  "binary_version": "10.0.1",
+  "note": "Phase 0 frozen baseline (aggregate metrics only; zero private paths). Holdout split (684 files) untouched.",
+  "oracle_public": {
+    "files": 15,
+    "compared": 15,
+    "errors": 0,
+    "full_pass": 8,
+    "fail_counts": {
+      "bbox_dev_rel": 7
+    },
+    "text_char_recall": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "text_char_precision": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "text_uniq_recall": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "text_uniq_precision": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "dim_count_ratio": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "dim_value_recall": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "dim_value_precision": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "entity_count_rel_err": {
+      "mean": 0.0012,
+      "p90": 0.0062,
+      "max": 0.0062
+    },
+    "bbox_dev_rel": {
+      "mean": 0.0848,
+      "p90": 0.3637,
+      "max": 0.5543
+    }
+  },
+  "oracle_dev": {
+    "files": 138,
+    "compared": 137,
+    "errors": 1,
+    "full_pass": 95,
+    "fail_counts": {
+      "bbox_dev_rel": 41,
+      "entity_count_rel_err": 1
+    },
+    "text_char_recall": {
+      "mean": 0.999,
+      "p10": 0.9961,
+      "min": 0.9812
+    },
+    "text_char_precision": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 0.9979
+    },
+    "text_uniq_recall": {
+      "mean": 0.9916,
+      "p10": 0.9714,
+      "min": 0.8434
+    },
+    "text_uniq_precision": {
+      "mean": 0.9901,
+      "p10": 0.9688,
+      "min": 0.8434
+    },
+    "dim_count_ratio": {
+      "mean": 1.0,
+      "p10": 1.0,
+      "min": 1.0
+    },
+    "dim_value_recall": {
+      "mean": 0.9995,
+      "p10": 1.0,
+      "min": 0.963
+    },
+    "dim_value_precision": {
+      "mean": 0.9966,
+      "p10": 1.0,
+      "min": 0.6
+    },
+    "entity_count_rel_err": {
+      "mean": 0.001,
+      "p90": 0.0,
+      "max": 0.1392
+    },
+    "bbox_dev_rel": {
+      "mean": 0.2065,
+      "p90": 0.2956,
+      "max": 15.6124
+    }
+  },
+  "probes": {
+    "public": {
+      "determinism_identical": 42,
+      "determinism_total": 52,
+      "paginate_lossless": 15,
+      "texts_total_consistent": 15,
+      "paginate_total": 15,
+      "metamorphic_translate_clean": 10,
+      "metamorphic_translate_semantic_changes": 0,
+      "metamorphic_scale2_clean": 10,
+      "metamorphic_scale2_semantic_changes": 1,
+      "metamorphic_rot30_clean": 10,
+      "metamorphic_rot30_semantic_changes": 4,
+      "paginate_dups_files": 3,
+      "formats_files": 15,
+      "formats_texts_diff": 0,
+      "formats_bbox_diff": 1,
+      "formats_layout_diff": 0,
+      "takeoff_files": 15,
+      "takeoff_within_1pct": 10
+    },
+    "dev": {
+      "determinism_identical": 90,
+      "determinism_total": 120,
+      "paginate_lossless": 40,
+      "texts_total_consistent": 36,
+      "paginate_total": 40,
+      "metamorphic_translate_clean": 21,
+      "metamorphic_translate_semantic_changes": 0,
+      "metamorphic_scale2_clean": 21,
+      "metamorphic_scale2_semantic_changes": 1,
+      "metamorphic_rot30_clean": 21,
+      "metamorphic_rot30_semantic_changes": 20,
+      "paginate_dups_files": 8,
+      "formats_files": 137,
+      "formats_texts_diff": 11,
+      "formats_bbox_diff": 4,
+      "formats_layout_diff": 7,
+      "takeoff_files": 137,
+      "takeoff_within_1pct": 110
+    },
+    "crafted": {
+      "nan_coord": [
+        "0"
+      ],
+      "inf_coord": [
+        "0"
+      ],
+      "huge_coord_1e308": [
+        "0"
+      ],
+      "huge_coord_1e200": [
+        "0"
+      ],
+      "zero_len_line_only": [
+        "0"
+      ],
+      "points_only": [
+        "0"
+      ],
+      "empty_entities": [
+        "0",
+        "1"
+      ],
+      "self_recursive_block": [
+        "0"
+      ],
+      "mutual_recursive_block": [
+        "0",
+        "1"
+      ],
+      "deep_nesting_200": [
+        "0"
+      ],
+      "exp_fanout_4x12": [
+        "1"
+      ],
+      "lwpoly_count_2e9": [
+        "0"
+      ],
+      "ltype_negative_73": [
+        "1"
+      ],
+      "hatch_selfintersect_bowtie": [
+        "0"
+      ],
+      "giant_text_height": [
+        "0"
+      ],
+      "mtext_10k_lines": [
+        "0"
+      ],
+      "dim_no_block": [
+        "0"
+      ],
+      "truncated_file": [
+        "1"
+      ]
+    },
+    "net_area_cases_ok": 3,
+    "net_area_cases_total": 21,
+    "clamp_slope": {
+      "jpg_slope": 1.012,
+      "pdf_slope": -0.003
+    }
+  }
+}
