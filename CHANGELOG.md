@@ -2,6 +2,14 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [10.0.1] - 2026-12-10
+
+### Kernel Primitives & Agent Pagination Fixes
+- **Region `--bbox` Polygon Containment (`scene_ir.rs`)**: Switched `compute_closed_loops_with_gap_tol` and `extract_closed_loops_in_scene` `--bbox` filtering from bbox-intersection to strict containment (`bbox_contained_in`) so enclosing outer frames (e.g., A3 sheet borders) never pollute local sub-region net areas in `measure`, `measure --loops`, or `audit`.
+- **Composable `query --text` Filters (`lib.rs`, `cadpeek_rs.rs`, `mcp_stdio.rs`)**: Added `search_inspect_output_filtered_paged` and `search_file_rs_filtered_paged` so CLI `query --text` and MCP `cad_query(text=...)` respect simultaneous `--bbox`, `--norm`, `--layer`, and `--type` filters (including `--layout all` and `--with-axes`).
+- **Lossless `inspect` / `query --offset` Ordering & `ANY_TEXT` Alias (`lib.rs`, `scene_ir.rs`)**: Unified `(y desc, x asc, handle)` deterministic spatial ordering across `inspect.texts` and `query --type ANY_TEXT --offset`, and added the `ANY_TEXT` wildcard matching `TEXT | MTEXT | ATTRIB | ATTDEF | STITCHED_TOKEN | TOLERANCE | MULTILEADER | VERTICAL_LABEL | CALLOUT_CLUSTER | DESIGN_NOTE`.
+- **MCP `cad_measure` Pagination & Docs Sync (`mcp_stdio.rs`, `cli_schema.rs`, `README.md`, `README_ZH.md`, `AGENTS.md`)**: Exposed `offset` pagination on MCP `cad_measure`/`cad_stats` (`instances=true`) and CLI `measure --offset`, added public MIT-clean `AGENTS.md`, and synchronized README docs to `v10.0.x` pure-Rust 7-primitive interfaces.
+
 ## [9.0.0] - 2026-12-09
 
 ### Major Architecture & Fidelity (`M1` + `M2`)
