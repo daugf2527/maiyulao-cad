@@ -4,7 +4,7 @@
 use acadrust::entities::{
     EntityCommon, Polyline3D, Spline, SurfaceKind, Viewport, Wire,
 };
-use acadrust::types::{Handle, Matrix3, Vector3};
+use acadrust::types::{Handle, Matrix3, Matrix4, Transform, Vector3};
 use acadrust::{CadDocument, EntityType};
 use std::f64::consts::{PI, TAU};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -163,6 +163,49 @@ fn push_capped(items: Vec<EntityType>, out: &mut Vec<EntityType>) {
     }
 }
 
+/// Extract non-identity ACIS body placement transform (`world = s * (p · M) + T`) so
+/// primitives exploded from ACIS SAT/SAB body-local coordinates land in true WCS.
+/// Note: `acadrust`'s `explode_region()` already applies `body_placement(&doc)`, whereas
+/// `explode_solid3d`/`explode_body`/`explode_surface` (`modeler_regions`) do not — so skip `Region`.
+fn acis_placement_transform(ent: &EntityType) -> Option<Transform> {
+    let sat = match ent {
+        EntityType::Solid3D(s) => s.parse_sat(),
+        EntityType::Surface(s) => s.parse_sat(),
+        EntityType::Body(b) => b.parse_sat(),
+        _ => None,
+    }?;
+    let (m, t, s) = sat.placement();
+    let is_identity = (s - 1.0).abs() < 1e-12
+        && t[0].abs() < 1e-12
+        && t[1].abs() < 1e-12
+        && t[2].abs() < 1e-12
+        && (m[0][0] - 1.0).abs() < 1e-12
+        && (m[1][1] - 1.0).abs() < 1e-12
+        && (m[2][2] - 1.0).abs() < 1e-12
+        && m[0][1].abs() < 1e-12
+        && m[0][2].abs() < 1e-12
+        && m[1][0].abs() < 1e-12
+        && m[1][2].abs() < 1e-12
+        && m[2][0].abs() < 1e-12
+        && m[2][1].abs() < 1e-12;
+    if is_identity {
+        return None;
+    }
+    let mat = Matrix4 {
+        m: [
+            [s * m[0][0], s * m[1][0], s * m[2][0], t[0]],
+            [s * m[0][1], s * m[1][1], s * m[2][1], t[1]],
+            [s * m[0][2], s * m[1][2], s * m[2][2], t[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+    if mat.m.iter().flatten().all(|v| v.is_finite()) {
+        Some(Transform::from_matrix(mat))
+    } else {
+        None
+    }
+}
+
 /// Extract 2D/3D wireframe/boundary primitives from ACIS 3D entities (`Solid3D`, `Region`,
 /// `Surface`, `Body`) or `MLine` via `acadrust::EntityType::explode()`, wrapped in
 /// `std::panic::catch_unwind` and capped at `MAX_EXPLODE_PRIMITIVES = 10_000` for DoS safety.
@@ -180,6 +223,7 @@ pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
 
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut out: Vec<EntityType> = Vec::new();
+        let acis_xf = acis_placement_transform(ent);
         let top = ent.explode();
 
         for sub in top {
@@ -204,6 +248,12 @@ pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
                     }
                 }
                 other => out.push(other),
+            }
+        }
+
+        if let Some(ref xf) = acis_xf {
+            for item in &mut out {
+                item.apply_transform(xf);
             }
         }
 

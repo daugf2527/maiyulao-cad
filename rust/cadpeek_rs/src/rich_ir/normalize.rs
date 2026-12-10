@@ -32,12 +32,13 @@ use crate::render::{
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
-    compute_smart_bbox_unrounded_rs, decode_cad_text_rs, decode_cad_text_with_font_rs,
+    compute_block_bboxes_with_xclip, compute_smart_bbox_unrounded_rs,
+    compute_smart_bbox_with_stats, decode_cad_text_rs, decode_cad_text_with_font_rs,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     expand_insert_boxes_for_smart_bbox, format_dim_override_text, is_finite_box, ocs_xy,
     parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
     resolve_insert_xclip_wcs_indexed, resolve_style_wf_h, resolve_table_cell_text, rot_xy,
-    strip_mtext_formatting, text_anchor_ocs, LayerState, XClipMap,
+    strip_mtext_formatting, text_anchor_ocs, LayerState, SmartBBoxResult, XClipMap,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -124,8 +125,8 @@ impl<'a> PreparedLayout<'a> {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
-        let blk_bboxes = compute_block_bboxes(doc, &layer_states);
         let xclip_map = XClipMap::from_doc(doc);
+        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_map));
         let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
         let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
             .iter()
@@ -310,6 +311,7 @@ impl<'a> PreparedLayout<'a> {
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
 /// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn compute_smart_bbox_for_inspect<'a>(
     doc: &'a CadDocument,
     path: &Path,
@@ -324,6 +326,38 @@ pub(crate) fn compute_smart_bbox_for_inspect<'a>(
     visible_entities: usize,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
 ) -> Option<(f64, f64, f64, f64)> {
+    compute_smart_bbox_details_for_inspect(
+        doc,
+        path,
+        raw_layout,
+        ents,
+        layer_states,
+        blk_bboxes,
+        xclip_map,
+        cos_a,
+        sin_a,
+        do_rot,
+        visible_entities,
+        boxes,
+    )
+    .map(|r| r.sheet)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
+    doc: &'a CadDocument,
+    path: &Path,
+    raw_layout: &str,
+    ents: &[&'a EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    xclip_map: &XClipMap,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    visible_entities: usize,
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+) -> Option<SmartBBoxResult> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
     let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
         .iter()
@@ -432,7 +466,7 @@ pub(crate) fn compute_smart_bbox_for_inspect<'a>(
         }
     }
 
-    let mut sb_opt = compute_smart_bbox_unrounded_rs(boxes);
+    let mut res_opt = compute_smart_bbox_with_stats(boxes);
     if is_ps && !ps_viewports.is_empty() {
         for vpe in &ps_viewports {
             let hw = vpe.width * 0.5;
@@ -443,13 +477,31 @@ pub(crate) fn compute_smart_bbox_for_inspect<'a>(
                 vpe.center.x + hw,
                 vpe.center.y + hh,
             );
-            sb_opt = Some(match sb_opt {
-                Some((x0, y0, x1, y1)) => (x0.min(vx0), y0.min(vy0), x1.max(vx1), y1.max(vy1)),
-                None => (vx0, vy0, vx1, vy1),
+            res_opt = Some(match res_opt {
+                Some(r) => SmartBBoxResult {
+                    sheet: (
+                        r.sheet.0.min(vx0),
+                        r.sheet.1.min(vy0),
+                        r.sheet.2.max(vx1),
+                        r.sheet.3.max(vy1),
+                    ),
+                    extents: (
+                        r.extents.0.min(vx0),
+                        r.extents.1.min(vy0),
+                        r.extents.2.max(vx1),
+                        r.extents.3.max(vy1),
+                    ),
+                    outliers_excluded: r.outliers_excluded,
+                },
+                None => SmartBBoxResult {
+                    sheet: (vx0, vy0, vx1, vy1),
+                    extents: (vx0, vy0, vx1, vy1),
+                    outliers_excluded: 0,
+                },
             });
         }
     }
-    sb_opt
+    res_opt
 }
 
 #[allow(clippy::too_many_arguments)]

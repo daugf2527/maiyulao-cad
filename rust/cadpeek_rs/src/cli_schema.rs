@@ -169,7 +169,9 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
             ],
             "json_output_keys": [
                 "inspect", "preview",
-                "inspect.ok", "inspect.probe", "inspect.active_layout", "inspect.bbox", "inspect.title_block",
+                "inspect.ok", "inspect.probe", "inspect.active_layout", "inspect.bbox",
+                "inspect.sheet_bbox", "inspect.extents_bbox", "inspect.bbox_outliers_excluded",
+                "inspect.title_block",
                 "inspect.design_notes", "inspect.native_tables", "inspect.grid_tables", "inspect.frames",
                 "inspect.texts", "inspect.dims", "inspect.geodata", "inspect.xref_status",
                 "inspect.needs_oda_fallback", "inspect.summary_mode", "inspect.texts_total",

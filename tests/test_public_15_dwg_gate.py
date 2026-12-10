@@ -152,3 +152,31 @@ def test_public_native_dwg_annotate_and_xref_bbox(tmp_path: Path):
     tb_dwg = PUBLIC_DIR / "xref_office" / "title-block.dwg"
     tb_ins = inspect_cad(tb_dwg, auto_rotate=False)
     assert tb_ins["bbox"]["width"] >= 400.0, f"title-block.dwg clipped: {tb_ins['bbox']}"
+
+
+def test_public_dwg_bbox_and_any_text_parity_regressions():
+    """Lock in fixes for HATCH arc bbox inflation, empty-REGION block bbox pull,
+    sheet_bbox/extents_bbox fields, ACAD_TABLE_CELL ANY_TEXT parity, and non-zero TEXT bboxes."""
+    ins_uae = inspect_cad(PUBLIC_DIR / "map-of-uae.dwg", layout="Model", auto_rotate=False)
+    bb_uae = ins_uae["bbox"]
+    assert 5000.0 <= bb_uae["xmin"] <= 5500.0
+    assert 13500.0 <= bb_uae["xmax"] <= 14600.0
+    assert 2000.0 <= bb_uae["ymin"] <= 2400.0
+    assert 8800.0 <= bb_uae["ymax"] <= 9200.0
+    assert ins_uae["sheet_bbox"] == ins_uae["bbox"]
+    assert ins_uae["extents_bbox"] is not None
+
+    ins_can = inspect_cad(PUBLIC_DIR / "canteen.dwg", layout="Model", auto_rotate=False)
+    bb_can = ins_can["bbox"]
+    assert 2000.0 <= bb_can["xmin"] <= 2300.0
+    assert 93000.0 <= bb_can["xmax"] <= 94000.0
+
+    ins_18 = inspect_cad(PUBLIC_DIR / "sample_AC1018.dwg", layout="Model", auto_rotate=False)
+    q_18 = query_entities(PUBLIC_DIR / "sample_AC1018.dwg", layout="Model", types=["ANY_TEXT"], limit=500)
+    assert len(ins_18["texts"]) == 75
+    assert q_18["total"] == 75
+    text_ents = [e for e in q_18["entities"] if e["etype"] in ("TEXT", "MTEXT")]
+    assert text_ents and all(
+        (e["bbox"][2] - e["bbox"][0]) > 0.0 and (e["bbox"][3] - e["bbox"][1]) > 0.0
+        for e in text_ents
+    )

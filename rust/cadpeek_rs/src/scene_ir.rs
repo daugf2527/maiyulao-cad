@@ -14,7 +14,7 @@
 //!   - [`extract_closed_loops_rs`]
 
 use acadrust::entities::{
-    AttachmentPoint, AttributeEntity, BoundaryEdge, Dimension, Entity, EntityCommon,
+    AttachmentPoint, AttributeEntity, Dimension, Entity, EntityCommon,
     HorizontalAlignment, Insert, LwPolyline, MText, Polyline2D, Spline, Text, VerticalAlignment,
     Viewport,
 };
@@ -702,6 +702,60 @@ fn tessellate_poly_world(
             0.0
         };
         (l, a)
+    };
+    (world_pts, len, area)
+}
+
+fn tessellate_poly_ocs_world(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    elevation: f64,
+    mat: &SceneMat2D,
+) -> (Vec<[f64; 2]>, f64, f64) {
+    if normal.x.abs() < 1e-6 && normal.y.abs() < 1e-6 {
+        return tessellate_poly_world(raw_pts, closed, normal.z, mat);
+    }
+    let n = raw_pts.len();
+    if n < 2 {
+        let pts = raw_pts
+            .iter()
+            .map(|&((x, y), _)| {
+                let (ox, oy) = crate::ocs_to_wcs_xy(normal, x, y, elevation);
+                let (wx, wy) = mat.apply(ox, oy);
+                [wx, wy]
+            })
+            .collect();
+        return (pts, 0.0, 0.0);
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut local_pts: Vec<[f64; 2]> = Vec::with_capacity(n + 8);
+    local_pts.push([raw_pts[0].0 .0, raw_pts[0].0 .1]);
+    for i in 0..segs {
+        let ((x0, y0), b0) = raw_pts[i];
+        let ((x1, y1), _) = raw_pts[(i + 1) % n];
+        append_bulge_arc_world(&mut local_pts, (x0, y0), (x1, y1), b0);
+    }
+    if closed && local_pts.len() > 2 {
+        let first = local_pts[0];
+        let last = local_pts[local_pts.len() - 1];
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+            local_pts.pop();
+        }
+    }
+    let world_pts: Vec<[f64; 2]> = local_pts
+        .into_iter()
+        .map(|[lx, ly]| {
+            let (ox, oy) = crate::ocs_to_wcs_xy(normal, lx, ly, elevation);
+            let (wx, wy) = mat.apply(ox, oy);
+            [wx, wy]
+        })
+        .collect();
+    let len = polyline_perimeter(&world_pts, closed);
+    let area = if closed {
+        contour_signed_area(&world_pts).abs()
+    } else {
+        0.0
     };
     (world_pts, len, area)
 }
@@ -1915,21 +1969,31 @@ impl<'a> BuildCtx<'a> {
                 if !r.is_finite() || r < 1e-12 {
                     return None;
                 }
+                let tilted = ci.normal.x.abs() >= 1e-6 || ci.normal.y.abs() >= 1e-6;
                 let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
                 let steps = 64usize;
                 let mut pts = Vec::with_capacity(steps);
                 for s in 0..steps {
                     let a = TAU * (s as f64) / (steps as f64);
-                    let (wx, wy) = mat.apply(cx + r * a.cos(), cy + r * a.sin());
+                    let (ox, oy) = if tilted {
+                        crate::ocs_to_wcs_xy(
+                            ci.normal,
+                            ci.center.x + r * a.cos(),
+                            ci.center.y + r * a.sin(),
+                            ci.center.z,
+                        )
+                    } else {
+                        (cx + r * a.cos(), cy + r * a.sin())
+                    };
+                    let (wx, wy) = mat.apply(ox, oy);
                     pts.push([wx, wy]);
                 }
                 let bbox = bbox_from_points(&pts)?;
-                let (len, area) = if mat.is_conformal() {
+                let (len, area) = if !tilted && mat.is_conformal() {
                     let s = mat.a.hypot(mat.c);
                     (TAU * r * s, PI * r * r * s * s)
                 } else {
-                    let det = (mat.a * mat.d - mat.b * mat.c).abs();
-                    (polyline_perimeter(&pts, true), PI * r * r * det)
+                    (polyline_perimeter(&pts, true), contour_signed_area(&pts).abs())
                 };
                 self.push_entity(
                     SceneEntity {
@@ -1965,21 +2029,23 @@ impl<'a> BuildCtx<'a> {
                     }
                     sweep = TAU;
                 }
+                let tilted = ar.normal.x.abs() >= 1e-6 || ar.normal.y.abs() >= 1e-6;
                 let steps = ((sweep / (PI / 18.0)).ceil() as usize).clamp(8, 48);
                 let mut pts = Vec::with_capacity(steps + 1);
                 for s in 0..=steps {
                     let a = ar.start_angle + sweep * (s as f64) / (steps as f64);
-                    // Apply OCS reflection once, then mat.apply once (zero double negation!)
-                    let (ox, oy) = ocs_xy(
-                        ar.normal.z,
+                    // Apply OCS transform once, then mat.apply once (zero double negation!)
+                    let (ox, oy) = crate::ocs_to_wcs_xy(
+                        ar.normal,
                         ar.center.x + r * a.cos(),
                         ar.center.y + r * a.sin(),
+                        ar.center.z,
                     );
                     let (wx, wy) = mat.apply(ox, oy);
                     pts.push([wx, wy]);
                 }
                 let bbox = bbox_from_points(&pts)?;
-                let len = if mat.is_conformal() {
+                let len = if !tilted && mat.is_conformal() {
                     r * sweep * mat.a.hypot(mat.c)
                 } else {
                     polyline_perimeter(&pts, false)
@@ -2183,58 +2249,13 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Hatch(h) => {
-                let mut all_pts = Vec::new();
-                for path in &h.paths {
-                    for edge in &path.edges {
-                        match edge {
-                            BoundaryEdge::Polyline(hp) => {
-                                let raw: Vec<((f64, f64), f64)> = hp
-                                    .vertices
-                                    .iter()
-                                    .map(|v| ((v.x, v.y), v.z))
-                                    .collect();
-                                let (pts, _, _) =
-                                    tessellate_poly_world(&raw, hp.is_closed, h.normal.z, &mat);
-                                all_pts.extend(pts);
-                            }
-                            BoundaryEdge::Line(l) => {
-                                for p in [l.start, l.end] {
-                                    let (ox, oy) = ocs_xy(h.normal.z, p.x, p.y);
-                                    let (wx, wy) = mat.apply(ox, oy);
-                                    all_pts.push([wx, wy]);
-                                }
-                            }
-                            BoundaryEdge::CircularArc(a) => {
-                                for (x, y) in [
-                                    (a.center.x - a.radius, a.center.y - a.radius),
-                                    (a.center.x + a.radius, a.center.y + a.radius),
-                                ] {
-                                    let (ox, oy) = ocs_xy(h.normal.z, x, y);
-                                    let (wx, wy) = mat.apply(ox, oy);
-                                    all_pts.push([wx, wy]);
-                                }
-                            }
-                            BoundaryEdge::EllipticArc(el) => {
-                                let r = el.major_axis_endpoint.x.hypot(el.major_axis_endpoint.y);
-                                for (x, y) in [
-                                    (el.center.x - r, el.center.y - r),
-                                    (el.center.x + r, el.center.y + r),
-                                ] {
-                                    let (ox, oy) = ocs_xy(h.normal.z, x, y);
-                                    let (wx, wy) = mat.apply(ox, oy);
-                                    all_pts.push([wx, wy]);
-                                }
-                            }
-                            BoundaryEdge::Spline(sp) => {
-                                for p in &sp.control_points {
-                                    let (ox, oy) = ocs_xy(h.normal.z, p.x, p.y);
-                                    let (wx, wy) = mat.apply(ox, oy);
-                                    all_pts.push([wx, wy]);
-                                }
-                            }
-                        }
-                    }
-                }
+                let all_pts: Vec<[f64; 2]> = crate::hatch_boundary_points_2d(h)
+                    .into_iter()
+                    .filter_map(|(ox, oy)| {
+                        let (wx, wy) = mat.apply(ox, oy);
+                        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                    })
+                    .collect();
                 let bbox = bbox_from_points(&all_pts)?;
                 self.push_entity(
                     SceneEntity {
@@ -2567,9 +2588,9 @@ impl<'a> BuildCtx<'a> {
                 self.push_entity(
                     SceneEntity {
                         handle,
-                        handle_hex,
+                        handle_hex: handle_hex.clone(),
                         etype,
-                        layer: eff_layer,
+                        layer: eff_layer.clone(),
                         space: space.to_string(),
                         block_path: block_path.to_vec(),
                         bbox,
@@ -2583,6 +2604,66 @@ impl<'a> BuildCtx<'a> {
                     },
                     clips,
                 );
+                // Emit individual non-empty table cells as ACAD_TABLE_CELL text entities so
+                // `query --type ANY_TEXT` matches `inspect.texts_total` losslessly.
+                let n_rows = tbl.rows.len().max(1);
+                let mut y_acc = 0.0;
+                for (r_idx, row) in tbl.rows.iter().enumerate() {
+                    let rh = if row.height > 1e-9 {
+                        row.height
+                    } else if h > 1e-9 {
+                        h / (n_rows as f64)
+                    } else {
+                        0.0
+                    };
+                    let n_cols = row.cells.len().max(1);
+                    let mut x_acc = 0.0;
+                    for (c_idx, cell) in row.cells.iter().enumerate() {
+                        let cw = tbl
+                            .columns
+                            .get(c_idx)
+                            .map(|col| col.width)
+                            .filter(|&v| v > 1e-9)
+                            .unwrap_or_else(|| if w > 1e-9 { w / (n_cols as f64) } else { 0.0 });
+                        let ctxt = crate::resolve_table_cell_text(self.doc, cell);
+                        if !ctxt.is_empty() {
+                            let lx0 = tbl.insertion_point.x + x_acc;
+                            let ly0 = tbl.insertion_point.y - y_acc - rh;
+                            let lx1 = lx0 + cw;
+                            let ly1 = tbl.insertion_point.y - y_acc;
+                            let c0 = mat.apply(lx0, ly0);
+                            let c1 = mat.apply(lx1, ly0);
+                            let c2 = mat.apply(lx1, ly1);
+                            let c3 = mat.apply(lx0, ly1);
+                            let c_pts = [[c0.0, c0.1], [c1.0, c1.1], [c2.0, c2.1], [c3.0, c3.1]];
+                            let cell_bb = bbox_from_points(&c_pts).unwrap_or(bbox);
+                            let cx = 0.5 * (cell_bb[0] + cell_bb[2]);
+                            let cy = 0.5 * (cell_bb[1] + cell_bb[3]);
+                            let _ = r_idx;
+                            self.push_entity(
+                                SceneEntity {
+                                    handle,
+                                    handle_hex: handle_hex.clone(),
+                                    etype: "ACAD_TABLE_CELL".to_string(),
+                                    layer: eff_layer.clone(),
+                                    space: space.to_string(),
+                                    block_path: block_path.to_vec(),
+                                    bbox: cell_bb,
+                                    text: Some(ctxt),
+                                    points: vec![[cx, cy]],
+                                    length: 0.0,
+                                    area: 0.0,
+                                    closed: false,
+                                    height: (rh * mat.scale_est()).abs(),
+                                    rotation_deg: 0.0,
+                                },
+                                clips,
+                            );
+                        }
+                        x_acc += cw;
+                    }
+                    y_acc += rh;
+                }
                 return Some(bbox);
             }
             EntityType::Solid3D(_)
@@ -2819,6 +2900,132 @@ impl<'a> BuildCtx<'a> {
                         return Some(bbox);
                     }
                 }
+                if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
+                    if !pf.is_placeholder {
+                        let mut merged_bbox: Option<[f64; 4]> = None;
+                        let merge_bb = |acc: &mut Option<[f64; 4]>, b: [f64; 4]| {
+                            *acc = Some(match *acc {
+                                Some(c) => [
+                                    c[0].min(b[0]),
+                                    c[1].min(b[1]),
+                                    c[2].max(b[2]),
+                                    c[3].max(b[3]),
+                                ],
+                                None => b,
+                            });
+                        };
+                        for poly in &pf.polylines {
+                            let wpts: Vec<[f64; 2]> = poly
+                                .iter()
+                                .filter_map(|&(x, y)| {
+                                    let (wx, wy) = mat.apply(x, y);
+                                    (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                                })
+                                .collect();
+                            if wpts.len() >= 2 {
+                                if let Some(pb) = bbox_from_points(&wpts) {
+                                    let seg_len = polyline_perimeter(&wpts, false);
+                                    merge_bb(&mut merged_bbox, pb);
+                                    self.push_entity(
+                                        SceneEntity {
+                                            handle,
+                                            handle_hex: handle_hex.clone(),
+                                            etype: "ACAD_PROXY_ENTITY".to_string(),
+                                            layer: eff_layer.clone(),
+                                            space: space.to_string(),
+                                            block_path: block_path.to_vec(),
+                                            bbox: pb,
+                                            text: None,
+                                            points: wpts,
+                                            length: seg_len,
+                                            area: 0.0,
+                                            closed: false,
+                                            height: 0.0,
+                                            rotation_deg: 0.0,
+                                        },
+                                        clips,
+                                    );
+                                }
+                            }
+                        }
+                        let p_text_etype = crate::proxy_text_etype(&pf.class_name);
+                        for (tx, ty, th, raw_txt) in &pf.texts {
+                            let clean = strip_mtext_formatting_for_font(raw_txt, "");
+                            if clean.is_empty() || !tx.is_finite() || !ty.is_finite() {
+                                continue;
+                            }
+                            let (wx, wy) = mat.apply(*tx, *ty);
+                            if !wx.is_finite() || !wy.is_finite() {
+                                continue;
+                            }
+                            let h = (th.abs() * mat.scale_est()).max(0.0);
+                            let est_w = crate::estimate_cad_text_width(&clean, h.max(1e-4), 0.85)
+                                .max(h * 0.25);
+                            let tb = [wx, wy, wx + est_w, wy + h.max(1e-4)];
+                            merge_bb(&mut merged_bbox, tb);
+                            self.push_entity(
+                                SceneEntity {
+                                    handle,
+                                    handle_hex: handle_hex.clone(),
+                                    etype: p_text_etype.to_string(),
+                                    layer: eff_layer.clone(),
+                                    space: space.to_string(),
+                                    block_path: block_path.to_vec(),
+                                    bbox: tb,
+                                    text: Some(clean),
+                                    points: vec![[wx, wy]],
+                                    length: 0.0,
+                                    area: 0.0,
+                                    closed: false,
+                                    height: h,
+                                    rotation_deg: 0.0,
+                                },
+                                clips,
+                            );
+                        }
+                        if merged_bbox.is_none() {
+                            if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                                let is_zero = x0.abs() < 1e-12
+                                    && y0.abs() < 1e-12
+                                    && x1.abs() < 1e-12
+                                    && y1.abs() < 1e-12;
+                                if !is_zero {
+                                    let corners = [
+                                        mat.apply(x0, y0),
+                                        mat.apply(x1, y0),
+                                        mat.apply(x1, y1),
+                                        mat.apply(x0, y1),
+                                    ];
+                                    let pts: Vec<[f64; 2]> =
+                                        corners.into_iter().map(|(x, y)| [x, y]).collect();
+                                    if let Some(bb) = bbox_from_points(&pts) {
+                                        merge_bb(&mut merged_bbox, bb);
+                                        self.push_entity(
+                                            SceneEntity {
+                                                handle,
+                                                handle_hex,
+                                                etype: "ACAD_PROXY_ENTITY".to_string(),
+                                                layer: eff_layer,
+                                                space: space.to_string(),
+                                                block_path: block_path.to_vec(),
+                                                bbox: bb,
+                                                text: None,
+                                                points: pts,
+                                                length: 0.0,
+                                                area: 0.0,
+                                                closed: false,
+                                                height: 0.0,
+                                                rotation_deg: 0.0,
+                                            },
+                                            clips,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return merged_bbox;
+                    }
+                }
                 return None;
             }
             _ => {
@@ -2890,7 +3097,7 @@ impl<'a> BuildCtx<'a> {
                 && (raw[0].0 .0 - raw[raw.len() - 1].0 .0)
                     .hypot(raw[0].0 .1 - raw[raw.len() - 1].0 .1)
                     < 1e-6);
-        let (pts, len, area) = tessellate_poly_world(&raw, closed, lp.normal.z, mat);
+        let (pts, len, area) = tessellate_poly_ocs_world(&raw, closed, lp.normal, lp.elevation, mat);
         let bbox = bbox_from_points(&pts)?;
         self.push_entity(
             SceneEntity {
@@ -2940,7 +3147,7 @@ impl<'a> BuildCtx<'a> {
                 && (raw[0].0 .0 - raw[raw.len() - 1].0 .0)
                     .hypot(raw[0].0 .1 - raw[raw.len() - 1].0 .1)
                     < 1e-6);
-        let (pts, len, area) = tessellate_poly_world(&raw, closed, p2.normal.z, mat);
+        let (pts, len, area) = tessellate_poly_ocs_world(&raw, closed, p2.normal, p2.elevation, mat);
         let bbox = bbox_from_points(&pts)?;
         self.push_entity(
             SceneEntity {
@@ -2999,14 +3206,25 @@ impl<'a> BuildCtx<'a> {
         } else {
             t.insertion_point
         };
-        let (ox, oy) = ocs_xy(t.normal.z, pt.x, pt.y);
+        let (ox, oy) = crate::ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
         let rot_rad = effective_text_rotation_rad(mat, t.normal.z, t.rotation);
         let h = (t.height.abs() * mat.scale_est()).max(0.0);
-        let bbox = [wx, wy, wx, wy];
+        let bbox = crate::text_visual_corners_2d(t)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
         self.push_entity(
             SceneEntity {
                 handle,
@@ -3047,7 +3265,7 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let (ox, oy) = ocs_xy(m.normal.z, m.insertion_point.x, m.insertion_point.y);
+        let (ox, oy) = crate::ocs_to_wcs_xy(m.normal, m.insertion_point.x, m.insertion_point.y, m.insertion_point.z);
         let (wx, wy) = mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
@@ -3055,7 +3273,18 @@ impl<'a> BuildCtx<'a> {
         let rot_rad = effective_text_rotation_rad(mat, m.normal.z, m.rotation);
         let h = (m.height.abs() * mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
-        let bbox = [wx, wy, wx, wy];
+        let bbox = crate::mtext_visual_corners_2d(m)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
         self.push_entity(
             SceneEntity {
                 handle,
@@ -3109,14 +3338,25 @@ impl<'a> BuildCtx<'a> {
         } else {
             att.insertion_point
         };
-        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+        let (ox, oy) = crate::ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
         let rot_rad = effective_text_rotation_rad(mat, att.normal.z, att.rotation);
         let h = (att.height.abs() * mat.scale_est()).max(0.0);
-        let bbox = [wx, wy, wx, wy];
+        let bbox = crate::attrib_visual_corners_2d(att)
+            .and_then(|corners| {
+                let wpts: Vec<[f64; 2]> = corners
+                    .into_iter()
+                    .map(|(cx, cy)| {
+                        let (x, y) = mat.apply(cx, cy);
+                        [x, y]
+                    })
+                    .collect();
+                bbox_from_points(&wpts)
+            })
+            .unwrap_or([wx, wy, wx, wy]);
         self.push_entity(
             SceneEntity {
                 handle,

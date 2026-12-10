@@ -1367,6 +1367,207 @@ pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
     }
 }
 
+/// Full AutoCAD Arbitrary Axis Algorithm: map an OCS point `(x, y, elevation)` with
+/// extrusion `normal` to 2D world `(wx, wy)` (fast-pathing standard `(0, 0, ±1)` normals).
+#[inline]
+pub fn ocs_to_wcs_xy(normal: acadrust::types::Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
+    let nx = normal.x;
+    let ny = normal.y;
+    let nz = normal.z;
+    if nx.abs() < 1e-6 && ny.abs() < 1e-6 {
+        return ocs_xy(nz, x, y);
+    }
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if !len_sq.is_finite() || len_sq <= 1e-18 {
+        return (x, y);
+    }
+    let inv = 1.0 / len_sq.sqrt();
+    let (azx, azy, azz) = (nx * inv, ny * inv, nz * inv);
+    let (rx, ry, rz) = if azx.abs() < (1.0 / 64.0) && azy.abs() < (1.0 / 64.0) {
+        (0.0, 1.0, 0.0)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    let ax0 = ry * azz - rz * azy;
+    let ay0 = rz * azx - rx * azz;
+    let az0 = rx * azy - ry * azx;
+    let alen = (ax0 * ax0 + ay0 * ay0 + az0 * az0).sqrt();
+    if alen <= 1e-12 {
+        return ocs_xy(nz, x, y);
+    }
+    let (axx, axy, axz) = (ax0 / alen, ay0 / alen, az0 / alen);
+    let ayx = azy * axz - azz * axy;
+    let ayy = azz * axx - azx * axz;
+    let wx = x * axx + y * ayx + elevation * azx;
+    let wy = x * axy + y * ayy + elevation * azy;
+    (wx, wy)
+}
+
+/// Canonical entity type label for text recovered from `ACAD_PROXY_ENTITY` AcGi streams.
+#[inline]
+pub(crate) fn proxy_text_etype(class_name: &str) -> &'static str {
+    let up = class_name.trim().to_ascii_uppercase();
+    if up == "ACDBMLEADER" || up == "MULTILEADER" || up == "MLEADER" {
+        "MULTILEADER"
+    } else {
+        "ACAD_PROXY_TEXT"
+    }
+}
+
+/// Sample a single bulge segment `(p0 -> p1, bulge)` in OCS 2D, appending intermediate points
+/// (excluding `p0`, including `p1`) into `out`.
+pub(crate) fn push_ocs_bulge_segment(
+    out: &mut Vec<(f64, f64)>,
+    p0: (f64, f64),
+    p1: (f64, f64),
+    bulge: f64,
+) {
+    if !bulge.is_finite() || bulge.abs() < 1e-6 {
+        out.push(p1);
+        return;
+    }
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let chord = dx.hypot(dy);
+    if chord < 1e-9 {
+        out.push(p1);
+        return;
+    }
+    let theta = 4.0 * bulge.atan();
+    let half = 0.5 * theta;
+    let sin_h = half.sin();
+    if sin_h.abs() < 1e-9 {
+        out.push(p1);
+        return;
+    }
+    let r = (chord / (2.0 * sin_h)).abs();
+    let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
+    let mx = 0.5 * (p0.0 + p1.0);
+    let my = 0.5 * (p0.1 + p1.1);
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let cx = mx + nx * d_perp;
+    let cy = my + ny * d_perp;
+    let a0 = (p0.1 - cy).atan2(p0.0 - cx);
+    let steps = ((theta.abs() / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 32);
+    for s in 1..=steps {
+        let a = a0 + theta * (s as f64) / (steps as f64);
+        out.push((cx + r * a.cos(), cy + r * a.sin()));
+    }
+}
+
+/// Sample exact 2D WCS boundary points for a `HATCH` entity without inflating partial circular
+/// or elliptic arcs into full `center ± radius` circles.
+pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f64, f64)> {
+    use acadrust::entities::BoundaryEdge;
+    use std::f64::consts::TAU;
+
+    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut push_ocs = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            let (wx, wy) = ocs_to_wcs_xy(h.normal, x, y, h.elevation);
+            if wx.is_finite() && wy.is_finite() {
+                pts.push((wx, wy));
+            }
+        }
+    };
+
+    for path in &h.paths {
+        for edge in &path.edges {
+            match edge {
+                BoundaryEdge::Polyline(hp) => {
+                    let n = hp.vertices.len();
+                    if n == 0 {
+                        continue;
+                    }
+                    let mut local: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+                    local.push((hp.vertices[0].x, hp.vertices[0].y));
+                    let segs = if hp.is_closed { n } else { n.saturating_sub(1) };
+                    for i in 0..segs {
+                        let v0 = hp.vertices[i];
+                        let v1 = hp.vertices[(i + 1) % n];
+                        push_ocs_bulge_segment(&mut local, (v0.x, v0.y), (v1.x, v1.y), v0.z);
+                    }
+                    for (lx, ly) in local {
+                        push_ocs(lx, ly);
+                    }
+                }
+                BoundaryEdge::Line(l) => {
+                    push_ocs(l.start.x, l.start.y);
+                    push_ocs(l.end.x, l.end.y);
+                }
+                BoundaryEdge::CircularArc(a) => {
+                    let r = a.radius.abs();
+                    if !r.is_finite() || r <= 1e-12 || !a.start_angle.is_finite() || !a.end_angle.is_finite() {
+                        continue;
+                    }
+                    let raw_span = a.end_angle - a.start_angle;
+                    let mut sweep = raw_span.rem_euclid(TAU);
+                    if raw_span.abs() >= TAU - 1e-6 || (sweep < 1e-9 && raw_span.abs() > 1e-9) {
+                        sweep = TAU;
+                    }
+                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 32);
+                    for s in 0..=steps {
+                        let frac = (s as f64) / (steps as f64);
+                        let ang = if a.counter_clockwise {
+                            a.start_angle + sweep * frac
+                        } else {
+                            -a.start_angle - sweep * frac
+                        };
+                        push_ocs(a.center.x + r * ang.cos(), a.center.y + r * ang.sin());
+                    }
+                }
+                BoundaryEdge::EllipticArc(el) => {
+                    let a_len = el.major_axis_endpoint.x.hypot(el.major_axis_endpoint.y);
+                    if !a_len.is_finite()
+                        || a_len <= 1e-12
+                        || !el.minor_axis_ratio.is_finite()
+                        || !el.start_angle.is_finite()
+                        || !el.end_angle.is_finite()
+                    {
+                        continue;
+                    }
+                    let b_len = a_len * el.minor_axis_ratio.abs();
+                    let rot = el.major_axis_endpoint.y.atan2(el.major_axis_endpoint.x);
+                    let (cr, sr) = (rot.cos(), rot.sin());
+                    let raw_span = el.end_angle - el.start_angle;
+                    let mut sweep = raw_span.rem_euclid(TAU);
+                    if raw_span.abs() >= TAU - 1e-6 || (sweep < 1e-9 && raw_span.abs() > 1e-9) {
+                        sweep = TAU;
+                    }
+                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 32);
+                    for s in 0..=steps {
+                        let frac = (s as f64) / (steps as f64);
+                        let t = if el.counter_clockwise {
+                            el.start_angle + sweep * frac
+                        } else {
+                            -el.start_angle - sweep * frac
+                        };
+                        let ex = a_len * t.cos();
+                        let ey = b_len * t.sin();
+                        push_ocs(
+                            el.center.x + ex * cr - ey * sr,
+                            el.center.y + ex * sr + ey * cr,
+                        );
+                    }
+                }
+                BoundaryEdge::Spline(sp) => {
+                    if !sp.control_points.is_empty() {
+                        for p in &sp.control_points {
+                            push_ocs(p.x, p.y);
+                        }
+                    } else {
+                        for p in &sp.fit_points {
+                            push_ocs(p.x, p.y);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pts
+}
+
 pub fn dxftype_name(e: &EntityType) -> &'static str {
     match e {
         EntityType::Point(_) => "POINT",
@@ -1724,7 +1925,7 @@ fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
     if is_finite_box(b) { Some(b) } else { None }
 }
 
-fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4]> {
+pub(crate) fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4]> {
     let txt = decode_cad_text_rs(&t.value);
     let trimmed = txt.trim();
     if trimmed.is_empty() {
@@ -1774,7 +1975,7 @@ fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4
             (0.0, v_align_default, pt, est_w)
         }
     };
-    let (ox, oy) = ocs_xy(t.normal.z, anchor.x, anchor.y);
+    let (ox, oy) = ocs_to_wcs_xy(t.normal, anchor.x, anchor.y, anchor.z);
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
@@ -1789,7 +1990,7 @@ fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4
     ])
 }
 
-fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[(f64, f64); 4]> {
+pub(crate) fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[(f64, f64); 4]> {
     let txt = strip_mtext_formatting(&m.value);
     let trimmed = txt.trim();
     if trimmed.is_empty() {
@@ -1837,30 +2038,101 @@ fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[(f64, f64);
     ])
 }
 
+pub(crate) fn attrib_visual_corners_2d(
+    att: &acadrust::entities::AttributeEntity,
+) -> Option<[(f64, f64); 4]> {
+    if att.flags.invisible {
+        return None;
+    }
+    let txt = decode_cad_text_rs(&att.value);
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let h = att.height.abs().max(1e-4);
+    let w = estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25);
+    let use_align = (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
+        || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
+        && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+    let pt = if use_align {
+        att.alignment_point
+    } else {
+        att.insertion_point
+    };
+    let align_x = match att.horizontal_alignment {
+        acadrust::entities::HorizontalAlignment::Center
+        | acadrust::entities::HorizontalAlignment::Middle => 0.5,
+        acadrust::entities::HorizontalAlignment::Right => 1.0,
+        _ => 0.0,
+    };
+    let align_y = match att.vertical_alignment {
+        acadrust::entities::VerticalAlignment::Top => 1.0,
+        acadrust::entities::VerticalAlignment::Middle => 0.5,
+        _ => 0.0,
+    };
+    let (ox, oy) = ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
+    let lx0 = -align_x * w;
+    let lx1 = (1.0 - align_x) * w;
+    let ly0 = -align_y * h;
+    let ly1 = (1.0 - align_y) * h;
+    let cr = att.rotation.cos();
+    let sr = att.rotation.sin();
+    Some([
+        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
+        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
+        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
+        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
+    ])
+}
+
 fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     match e {
         EntityType::Ray(_) | EntityType::XLine(_) | EntityType::Viewport(_) => return None,
+        EntityType::Point(p) => {
+            let b = (p.location.x, p.location.y, p.location.x, p.location.y);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
         EntityType::Text(t) => return text_visual_corners_2d(t).and_then(|pts| aabb_of_4(&pts)),
         EntityType::MText(m) => return mtext_visual_corners_2d(m).and_then(|pts| aabb_of_4(&pts)),
         EntityType::Circle(c) => {
-            let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
             let r = c.radius.abs();
-            let b = (cx - r, cy - r, cx + r, cy + r);
+            if !r.is_finite() || r <= 1e-12 {
+                return None;
+            }
+            if c.normal.x.abs() < 1e-6 && c.normal.y.abs() < 1e-6 {
+                let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+                let b = (cx - r, cy - r, cx + r, cy + r);
+                return if is_finite_box(b) { Some(b) } else { None };
+            }
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for k in 0..32 {
+                let ang = std::f64::consts::TAU * (k as f64) / 32.0;
+                let (wx, wy) = ocs_to_wcs_xy(
+                    c.normal,
+                    c.center.x + r * ang.cos(),
+                    c.center.y + r * ang.sin(),
+                    c.center.z,
+                );
+                xmin = xmin.min(wx);
+                ymin = ymin.min(wy);
+                xmax = xmax.max(wx);
+                ymax = ymax.max(wy);
+            }
+            let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::Arc(a) => {
-            let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
             let r = a.radius.abs();
+            if !r.is_finite() || r <= 1e-12 {
+                return None;
+            }
             let mut sweep = (a.end_angle - a.start_angle).rem_euclid(std::f64::consts::TAU);
             if sweep < 1e-9 {
                 sweep = std::f64::consts::TAU;
             }
-            let mirror = a.normal.z < -0.999;
-            let pt_at = |ang: f64| -> (f64, f64) {
-                let dx = r * ang.cos();
-                let dy = r * ang.sin();
-                (cx + if mirror { -dx } else { dx }, cy + dy)
-            };
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
             let mut xmax = f64::NEG_INFINITY;
@@ -1871,21 +2143,41 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
                 xmax = xmax.max(x);
                 ymax = ymax.max(y);
             };
-            acc(pt_at(a.start_angle));
-            acc(pt_at(a.start_angle + sweep));
-            let sa = a.start_angle.rem_euclid(std::f64::consts::TAU);
-            for k in 0..4 {
-                let card = (k as f64) * std::f64::consts::FRAC_PI_2;
-                let diff = (card - sa).rem_euclid(std::f64::consts::TAU);
-                if diff <= sweep + 1e-9 {
-                    acc(pt_at(card));
+            if a.normal.x.abs() < 1e-6 && a.normal.y.abs() < 1e-6 {
+                let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+                let mirror = a.normal.z < -0.999;
+                let pt_at = |ang: f64| -> (f64, f64) {
+                    let dx = r * ang.cos();
+                    let dy = r * ang.sin();
+                    (cx + if mirror { -dx } else { dx }, cy + dy)
+                };
+                acc(pt_at(a.start_angle));
+                acc(pt_at(a.start_angle + sweep));
+                let sa = a.start_angle.rem_euclid(std::f64::consts::TAU);
+                for k in 0..4 {
+                    let card = (k as f64) * std::f64::consts::FRAC_PI_2;
+                    let diff = (card - sa).rem_euclid(std::f64::consts::TAU);
+                    if diff <= sweep + 1e-9 {
+                        acc(pt_at(card));
+                    }
+                }
+            } else {
+                let steps = ((sweep * 8.0).ceil() as usize).clamp(8, 32);
+                for s in 0..=steps {
+                    let ang = a.start_angle + sweep * (s as f64) / (steps as f64);
+                    acc(ocs_to_wcs_xy(
+                        a.normal,
+                        a.center.x + r * ang.cos(),
+                        a.center.y + r * ang.sin(),
+                        a.center.z,
+                    ));
                 }
             }
             let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::Insert(ins) => {
-            let (x, y) = ocs_xy(ins.normal.z, ins.insert_point.x, ins.insert_point.y);
+            let (x, y) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
             let b = (x, y, x, y);
             return if is_finite_box(b) { Some(b) } else { None };
         }
@@ -1917,23 +2209,32 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::AttributeEntity(att) => {
-            if decode_cad_text_rs(&att.value).trim().is_empty() {
-                return None;
-            }
-            let (x, y) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
-            let b = (x, y, x, y);
-            return if is_finite_box(b) { Some(b) } else { None };
+            return attrib_visual_corners_2d(att).and_then(|pts| aabb_of_4(&pts));
         }
         EntityType::LwPolyline(lp) => {
-            if lp.vertices.is_empty() {
+            let n = lp.vertices.len();
+            if n == 0 {
                 return None;
+            }
+            let mut local: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+            local.push((lp.vertices[0].location.x, lp.vertices[0].location.y));
+            let segs = if lp.is_closed { n } else { n.saturating_sub(1) };
+            for i in 0..segs {
+                let v0 = &lp.vertices[i];
+                let v1 = &lp.vertices[(i + 1) % n];
+                push_ocs_bulge_segment(
+                    &mut local,
+                    (v0.location.x, v0.location.y),
+                    (v1.location.x, v1.location.y),
+                    v0.bulge,
+                );
             }
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
             let mut xmax = f64::NEG_INFINITY;
             let mut ymax = f64::NEG_INFINITY;
-            for v in &lp.vertices {
-                let (x, y) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+            for (lx, ly) in local {
+                let (x, y) = ocs_to_wcs_xy(lp.normal, lx, ly, lp.elevation);
                 xmin = xmin.min(x);
                 ymin = ymin.min(y);
                 xmax = xmax.max(x);
@@ -1941,6 +2242,87 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
             }
             let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Polyline2D(p) => {
+            let n = p.vertices.len();
+            if n == 0 {
+                return None;
+            }
+            let mut local: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+            local.push((p.vertices[0].location.x, p.vertices[0].location.y));
+            let segs = if p.flags.is_closed() { n } else { n.saturating_sub(1) };
+            for i in 0..segs {
+                let v0 = &p.vertices[i];
+                let v1 = &p.vertices[(i + 1) % n];
+                push_ocs_bulge_segment(
+                    &mut local,
+                    (v0.location.x, v0.location.y),
+                    (v1.location.x, v1.location.y),
+                    v0.bulge,
+                );
+            }
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for (lx, ly) in local {
+                let (x, y) = ocs_to_wcs_xy(p.normal, lx, ly, p.elevation);
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Hatch(h) => {
+            let pts = hatch_boundary_points_2d(h);
+            if pts.is_empty() {
+                return None;
+            }
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for (x, y) in pts {
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Solid3D(_)
+        | EntityType::Region(_)
+        | EntityType::Surface(_)
+        | EntityType::Body(_)
+        | EntityType::MLine(_) => {
+            let exploded = crate::rich_ir::explode_bridge::explode_acis_or_mline(e);
+            if exploded.is_empty() {
+                return None;
+            }
+            let cam = crate::rich_ir::explode_bridge::OrthoCamera3D::top_down();
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            let mut any = false;
+            for sub in &exploded {
+                for (pts2d, _) in crate::rich_ir::explode_bridge::project_exploded_entity_2d(sub, &cam) {
+                    for p in pts2d {
+                        if p[0].is_finite() && p[1].is_finite() {
+                            xmin = xmin.min(p[0]);
+                            ymin = ymin.min(p[1]);
+                            xmax = xmax.max(p[0]);
+                            ymax = ymax.max(p[1]);
+                            any = true;
+                        }
+                    }
+                }
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if any && is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::Unknown(_) | EntityType::Extended(_) => {
             if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
@@ -1950,10 +2332,32 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
                     }
                 }
             }
+            if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
+                if !pf.is_placeholder {
+                    if let Some(((x0, y0), (x1, y1))) = pf.bounds {
+                        let b = (x0, y0, x1, y1);
+                        let is_zero = x0.abs() < 1e-12
+                            && y0.abs() < 1e-12
+                            && x1.abs() < 1e-12
+                            && y1.abs() < 1e-12;
+                        if !is_zero && is_finite_box(b) {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+            return None;
         }
         _ => {}
     }
     let bb = e.bounding_box();
+    let is_zero = bb.min.x.abs() < 1e-12
+        && bb.min.y.abs() < 1e-12
+        && bb.max.x.abs() < 1e-12
+        && bb.max.y.abs() < 1e-12;
+    if is_zero {
+        return None;
+    }
     let b = (bb.min.x, bb.min.y, bb.max.x, bb.max.y);
     if is_finite_box(b) {
         Some(b)
@@ -1962,39 +2366,200 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
-pub(crate) fn compute_block_bboxes(
+fn transform_insert_local_box(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    blk_box: Option<(f64, f64, f64, f64)>,
+    xclip_map: Option<&XClipMap>,
+) -> Option<(f64, f64, f64, f64)> {
+    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+    let sx = mir * ins.x_scale();
+    let sy = ins.y_scale();
+    let eff_rot = mir * ins.rotation;
+    let cr = eff_rot.cos();
+    let sr = eff_rot.sin();
+    let (ix, iy) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
+    let cols = ins.column_count.max(1).min(200) as usize;
+    let rows = ins.row_count.max(1).min(200) as usize;
+    let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
+    let row_idxs: &[usize] = if rows > 1 { &[0, rows - 1] } else { &[0] };
+
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut any = false;
+
+    if let Some((bx0, by0, bx1, by1)) = blk_box {
+        let (bpx, bpy) = doc
+            .block_records
+            .get(&ins.block_name)
+            .map(|br| (br.base_point.x, br.base_point.y))
+            .unwrap_or((0.0, 0.0));
+        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+        for &r in row_idxs {
+            for &c in col_idxs {
+                let gx = (c as f64) * ins.column_spacing;
+                let gy = (r as f64) * ins.row_spacing;
+                let ox = ix + gx * cr - gy * sr;
+                let oy = iy + gx * sr + gy * cr;
+                for &(lx, ly) in &corners {
+                    let tx = (lx - bpx) * sx;
+                    let ty = (ly - bpy) * sy;
+                    let wx = ox + tx * cr - ty * sr;
+                    let wy = oy + tx * sr + ty * cr;
+                    if wx.is_finite() && wy.is_finite() {
+                        xmin = xmin.min(wx);
+                        ymin = ymin.min(wy);
+                        xmax = xmax.max(wx);
+                        ymax = ymax.max(wy);
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if any {
+        let xclip = match xclip_map {
+            Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
+            None => resolve_insert_xclip_wcs(doc, ins),
+        };
+        if let Some((cx0, cy0, cx1, cy1)) = xclip {
+            let ix0 = xmin.max(cx0);
+            let iy0 = ymin.max(cy0);
+            let ix1 = xmax.min(cx1);
+            let iy1 = ymax.min(cy1);
+            if ix1 >= ix0 && iy1 >= iy0 {
+                xmin = ix0;
+                ymin = iy0;
+                xmax = ix1;
+                ymax = iy1;
+            } else {
+                any = false;
+                xmin = f64::INFINITY;
+                ymin = f64::INFINITY;
+                xmax = f64::NEG_INFINITY;
+                ymax = f64::NEG_INFINITY;
+            }
+        }
+    }
+
+    for att in &ins.attributes {
+        if let Some(pts) = attrib_visual_corners_2d(att) {
+            if let Some((ax0, ay0, ax1, ay1)) = aabb_of_4(&pts) {
+                xmin = xmin.min(ax0);
+                ymin = ymin.min(ay0);
+                xmax = xmax.max(ax1);
+                ymax = ymax.max(ay1);
+                any = true;
+            }
+        }
+    }
+
+    if any && is_finite_box((xmin, ymin, xmax, ymax)) {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    }
+}
+
+fn compute_block_bbox_rec(
+    doc: &CadDocument,
+    block_name: &str,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_map: Option<&XClipMap>,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+    memo: &mut HashMap<String, Option<(f64, f64, f64, f64)>>,
+) -> Option<(f64, f64, f64, f64)> {
+    if let Some(&cached) = memo.get(block_name) {
+        return cached;
+    }
+    if depth >= MAX_BLOCK_DEPTH || !visiting.insert(block_name.to_string()) {
+        return None;
+    }
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut count = 0usize;
+
+    if let Some(br) = doc.block_records.get(block_name) {
+        for h in &br.entity_handles {
+            let Some(e) = doc.get_entity(*h) else {
+                continue;
+            };
+            if !entity_is_visible(e, layer_states) {
+                continue;
+            }
+            let bb_opt = match e {
+                EntityType::Insert(sub) => {
+                    let sub_blk_box = compute_block_bbox_rec(
+                        doc,
+                        &sub.block_name,
+                        layer_states,
+                        xclip_map,
+                        depth + 1,
+                        visiting,
+                        memo,
+                    );
+                    transform_insert_local_box(doc, sub, sub_blk_box, xclip_map)
+                }
+                _ => entity_raw_bbox_2d(e),
+            };
+            if let Some((x0, y0, x1, y1)) = bb_opt {
+                xmin = xmin.min(x0);
+                ymin = ymin.min(y0);
+                xmax = xmax.max(x1);
+                ymax = ymax.max(y1);
+                count += 1;
+            }
+        }
+    }
+    visiting.remove(block_name);
+    let res = if count > 0 && is_finite_box((xmin, ymin, xmax, ymax)) {
+        Some((xmin, ymin, xmax, ymax))
+    } else {
+        None
+    };
+    memo.insert(block_name.to_string(), res);
+    res
+}
+
+pub(crate) fn compute_block_bboxes_with_xclip(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
+    xclip_map: Option<&XClipMap>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
+    let mut memo: HashMap<String, Option<(f64, f64, f64, f64)>> = HashMap::new();
+    let mut visiting: HashSet<String> = HashSet::new();
     let mut out = HashMap::new();
     for br in doc.block_records.iter() {
         if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
             continue;
         }
-        let mut xmin = f64::INFINITY;
-        let mut ymin = f64::INFINITY;
-        let mut xmax = f64::NEG_INFINITY;
-        let mut ymax = f64::NEG_INFINITY;
-        let mut count = 0usize;
-        for h in &br.entity_handles {
-            if let Some(e) = doc.get_entity(*h) {
-                if !entity_is_visible(e, layer_states) {
-                    continue;
-                }
-                if let Some((x0, y0, x1, y1)) = entity_raw_bbox_2d(e) {
-                    xmin = xmin.min(x0);
-                    ymin = ymin.min(y0);
-                    xmax = xmax.max(x1);
-                    ymax = ymax.max(y1);
-                    count += 1;
-                }
-            }
-        }
-        if count > 0 && is_finite_box((xmin, ymin, xmax, ymax)) {
-            out.insert(br.name.clone(), (xmin, ymin, xmax, ymax));
+        if let Some(bb) = compute_block_bbox_rec(
+            doc,
+            &br.name,
+            layer_states,
+            xclip_map,
+            0,
+            &mut visiting,
+            &mut memo,
+        ) {
+            out.insert(br.name.clone(), bb);
         }
     }
     out
+}
+
+pub(crate) fn compute_block_bboxes(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+) -> HashMap<String, (f64, f64, f64, f64)> {
+    let xclip_map = XClipMap::from_doc(doc);
+    compute_block_bboxes_with_xclip(doc, layer_states, Some(&xclip_map))
 }
 
 #[derive(Clone, Default)]
@@ -2291,69 +2856,17 @@ pub(crate) fn entity_bbox_rotated_indexed(
             return mtext_visual_corners_2d(m).and_then(|pts| box_of_pts(&pts));
         }
         EntityType::Insert(ins) => {
-            let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-            let sx = mir * ins.x_scale();
-            let sy = ins.y_scale();
-            let eff_rot = mir * ins.rotation;
-            let cr = eff_rot.cos();
-            let sr = eff_rot.sin();
-            let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-            let cols = ins.column_count.max(1).min(200) as usize;
-            let rows = ins.row_count.max(1).min(200) as usize;
-            let mut wpts: Vec<(f64, f64)> = Vec::with_capacity(if cols > 1 || rows > 1 { 16 } else { 4 });
-            // Only need 4 extreme grid cells (0,0), (cols-1,0), (0,rows-1), (cols-1,rows-1) for exact MINSERT bbox
-            let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
-            let row_idxs: &[usize] = if rows > 1 { &[0, rows - 1] } else { &[0] };
             let blk_box_opt = blk_bboxes.get(&ins.block_name).copied();
-            if let Some((bx0, by0, bx1, by1)) = blk_box_opt {
-                let (bpx, bpy) = doc
-                    .block_records
-                    .get(&ins.block_name)
-                    .map(|br| (br.base_point.x, br.base_point.y))
-                    .unwrap_or((0.0, 0.0));
-                let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                for &r in row_idxs {
-                    for &c in col_idxs {
-                        let gx = (c as f64) * ins.column_spacing;
-                        let gy = (r as f64) * ins.row_spacing;
-                        let ox = ix + gx * cr - gy * sr;
-                        let oy = iy + gx * sr + gy * cr;
-                        for &(lx, ly) in &corners {
-                            let tx = (lx - bpx) * sx;
-                            let ty = (ly - bpy) * sy;
-                            wpts.push((ox + tx * cr - ty * sr, oy + tx * sr + ty * cr));
-                        }
-                    }
-                }
-            } else {
-                for &r in row_idxs {
-                    for &c in col_idxs {
-                        let gx = (c as f64) * ins.column_spacing;
-                        let gy = (r as f64) * ins.row_spacing;
-                        wpts.push((ix + gx * cr - gy * sr, iy + gx * sr + gy * cr));
-                    }
-                }
+            let raw_box = transform_insert_local_box(doc, ins, blk_box_opt, xclip_map)?;
+            if !do_rot {
+                return Some(raw_box);
             }
-            let mut wbox = box_of_pts(&wpts)?;
-            let xclip = match xclip_map {
-                Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
-                None => resolve_insert_xclip_wcs(doc, ins),
-            };
-            if let Some((cx0, cy0, cx1, cy1)) = xclip {
-                let cbox = box_of_pts(&[(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)])?;
-                let ix0 = wbox.0.max(cbox.0);
-                let iy0 = wbox.1.max(cbox.1);
-                let ix1 = wbox.2.min(cbox.2);
-                let iy1 = wbox.3.min(cbox.3);
-                if ix1 >= ix0 && iy1 >= iy0 {
-                    wbox = (ix0, iy0, ix1, iy1);
-                } else if blk_box_opt.is_some() {
-                    return None;
-                } else {
-                    wbox = cbox;
-                }
-            }
-            return Some(wbox);
+            return box_of_pts(&[
+                (raw_box.0, raw_box.1),
+                (raw_box.2, raw_box.1),
+                (raw_box.2, raw_box.3),
+                (raw_box.0, raw_box.3),
+            ]);
         }
         EntityType::Line(l) if do_rot => {
             return box_of_pts(&[(l.start.x, l.start.y), (l.end.x, l.end.y)]);
@@ -2362,7 +2875,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
             let pts: Vec<(f64, f64)> = lp
                 .vertices
                 .iter()
-                .map(|v| ocs_xy(lp.normal.z, v.location.x, v.location.y))
+                .map(|v| ocs_to_wcs_xy(lp.normal, v.location.x, v.location.y, lp.elevation))
                 .collect();
             return box_of_pts(&pts);
         }
@@ -2370,7 +2883,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
             let pts: Vec<(f64, f64)> = p
                 .vertices
                 .iter()
-                .map(|v| ocs_xy(p.normal.z, v.location.x, v.location.y))
+                .map(|v| ocs_to_wcs_xy(p.normal, v.location.x, v.location.y, p.elevation))
                 .collect();
             return box_of_pts(&pts);
         }
@@ -2383,11 +2896,25 @@ pub(crate) fn entity_bbox_rotated_indexed(
             return box_of_pts(&pts);
         }
         EntityType::Circle(c) if do_rot => {
-            let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-            let (rx, ry) = apply_r(cx, cy);
+            if c.normal.x.abs() < 1e-6 && c.normal.y.abs() < 1e-6 {
+                let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+                let (rx, ry) = apply_r(cx, cy);
+                let r = c.radius.abs();
+                let b = (rx - r, ry - r, rx + r, ry + r);
+                return if is_finite_box(b) { Some(b) } else { None };
+            }
             let r = c.radius.abs();
-            let b = (rx - r, ry - r, rx + r, ry + r);
-            return if is_finite_box(b) { Some(b) } else { None };
+            let mut pts = Vec::with_capacity(32);
+            for k in 0..32 {
+                let ang = std::f64::consts::TAU * (k as f64) / 32.0;
+                pts.push(ocs_to_wcs_xy(
+                    c.normal,
+                    c.center.x + r * ang.cos(),
+                    c.center.y + r * ang.sin(),
+                    c.center.z,
+                ));
+            }
+            return box_of_pts(&pts);
         }
         EntityType::Arc(a) if do_rot => {
             let r = a.radius.abs();
@@ -2398,20 +2925,21 @@ pub(crate) fn entity_bbox_rotated_indexed(
             let mut pts = Vec::with_capacity(9);
             for s in 0..=8 {
                 let ang = a.start_angle + sweep * (s as f64) / 8.0;
-                pts.push(ocs_xy(
-                    a.normal.z,
+                pts.push(ocs_to_wcs_xy(
+                    a.normal,
                     a.center.x + r * ang.cos(),
                     a.center.y + r * ang.sin(),
+                    a.center.z,
                 ));
             }
             return box_of_pts(&pts);
         }
         EntityType::Solid(s) if do_rot => {
             let pts = [
-                ocs_xy(s.normal.z, s.first_corner.x, s.first_corner.y),
-                ocs_xy(s.normal.z, s.second_corner.x, s.second_corner.y),
-                ocs_xy(s.normal.z, s.third_corner.x, s.third_corner.y),
-                ocs_xy(s.normal.z, s.fourth_corner.x, s.fourth_corner.y),
+                ocs_to_wcs_xy(s.normal, s.first_corner.x, s.first_corner.y, s.first_corner.z),
+                ocs_to_wcs_xy(s.normal, s.second_corner.x, s.second_corner.y, s.second_corner.z),
+                ocs_to_wcs_xy(s.normal, s.third_corner.x, s.third_corner.y, s.third_corner.z),
+                ocs_to_wcs_xy(s.normal, s.fourth_corner.x, s.fourth_corner.y, s.fourth_corner.z),
             ];
             return box_of_pts(&pts);
         }
@@ -2425,6 +2953,13 @@ pub(crate) fn entity_bbox_rotated_indexed(
     box_of_pts(&[(raw.0, raw.1), (raw.2, raw.1), (raw.2, raw.3), (raw.0, raw.3)])
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SmartBBoxResult {
+    pub sheet: (f64, f64, f64, f64),
+    pub extents: (f64, f64, f64, f64),
+    pub outliers_excluded: usize,
+}
+
 pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BBoxDict> {
     compute_smart_bbox_unrounded_rs(boxes)
         .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax))
@@ -2433,24 +2968,35 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
 pub(crate) fn compute_smart_bbox_unrounded_rs(
     boxes: &[(f64, f64, f64, f64)],
 ) -> Option<(f64, f64, f64, f64)> {
+    compute_smart_bbox_with_stats(boxes).map(|r| r.sheet)
+}
+
+pub(crate) fn compute_smart_bbox_with_stats(
+    boxes: &[(f64, f64, f64, f64)],
+) -> Option<SmartBBoxResult> {
     use rstar::primitives::{GeomWithData, Rectangle};
     use rstar::{RTree, AABB};
 
     if boxes.is_empty() {
         return None;
     }
+    let mut raw_xmin = f64::INFINITY;
+    let mut raw_ymin = f64::INFINITY;
+    let mut raw_xmax = f64::NEG_INFINITY;
+    let mut raw_ymax = f64::NEG_INFINITY;
+    for &(x0, y0, x1, y1) in boxes {
+        raw_xmin = raw_xmin.min(x0);
+        raw_ymin = raw_ymin.min(y0);
+        raw_xmax = raw_xmax.max(x1);
+        raw_ymax = raw_ymax.max(y1);
+    }
+    let extents = (raw_xmin, raw_ymin, raw_xmax, raw_ymax);
     if boxes.len() < 8 {
-        let mut xmin = f64::INFINITY;
-        let mut ymin = f64::INFINITY;
-        let mut xmax = f64::NEG_INFINITY;
-        let mut ymax = f64::NEG_INFINITY;
-        for &(x0, y0, x1, y1) in boxes {
-            xmin = xmin.min(x0);
-            ymin = ymin.min(y0);
-            xmax = xmax.max(x1);
-            ymax = ymax.max(y1);
-        }
-        return Some((xmin, ymin, xmax, ymax));
+        return Some(SmartBBoxResult {
+            sheet: extents,
+            extents,
+            outliers_excluded: 0,
+        });
     }
 
     // Rotation-invariant isolated far-outlier filter:
@@ -2609,6 +3155,7 @@ pub(crate) fn compute_smart_bbox_unrounded_rs(
     let mut xmax = f64::NEG_INFINITY;
     let mut ymax = f64::NEG_INFINITY;
     let mut kept = 0usize;
+    let mut excluded = 0usize;
     for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
         let root = uf_find(&mut parent, box_to_seed[i]);
         let comp = &comps[&root];
@@ -2618,6 +3165,7 @@ pub(crate) fn compute_smart_bbox_unrounded_rs(
             && comp.count * 8 <= main_count
             && rect_dist(comp.bb, main_bb) > remote_island_thresh;
         if is_tiny_far || is_remote_stray_island {
+            excluded += 1;
             continue;
         }
         xmin = xmin.min(x0);
@@ -2626,13 +3174,16 @@ pub(crate) fn compute_smart_bbox_unrounded_rs(
         ymax = ymax.max(y1);
         kept += 1;
     }
-    if kept == 0 {
-        return Some(main_bb);
-    }
-    if (xmax - xmin) < 1e-9 || (ymax - ymin) < 1e-9 {
-        return Some(main_bb);
-    }
-    Some((xmin, ymin, xmax, ymax))
+    let sheet = if kept == 0 || (xmax - xmin) < 1e-9 || (ymax - ymin) < 1e-9 {
+        main_bb
+    } else {
+        (xmin, ymin, xmax, ymax)
+    };
+    Some(SmartBBoxResult {
+        sheet,
+        extents,
+        outliers_excluded: excluded,
+    })
 }
 
 /// True Cox-de Boor rational/non-rational B-spline evaluator for DXF/DWG `SPLINE` entities.
@@ -3812,6 +4363,12 @@ pub struct InspectOutput {
     pub ucs_deg: f64,
     pub visible_entities: usize,
     pub bbox: Option<BBoxDict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_bbox: Option<BBoxDict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extents_bbox: Option<BBoxDict>,
+    #[serde(default)]
+    pub bbox_outliers_excluded: usize,
     pub layouts: Vec<LayoutSummary>,
     pub rich_other_layouts: Vec<LayoutSummary>,
     pub entity_types: HashMap<String, usize>,
@@ -3989,9 +4546,11 @@ pub fn inspect_doc_rs(
     let do_rot = ucs_deg.abs() > 1.0;
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let blk_bboxes = compute_block_bboxes(doc, &layer_states);
+    let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_map));
 
     let mut visible_entities = 0usize;
+    let mut proxy_fallback_extracted_count = 0usize;
+    let mut unextracted_proxy_count = 0usize;
     let mut entity_types: HashMap<String, usize> = HashMap::new();
     let mut layers_counts: HashMap<String, usize> = HashMap::new();
     let mut aci_counts: HashMap<u16, usize> = HashMap::new();
@@ -4690,6 +5249,42 @@ pub fn inspect_doc_rs(
                         }
                     }
                 }
+                EntityType::Unknown(_) | EntityType::Extended(_) => {
+                    if crate::protocol::decode_single_tarch_dxf_entity(be).is_none() {
+                        if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(be) {
+                            if !pf.is_placeholder {
+                                let p_etype = proxy_text_etype(&pf.class_name);
+                                for (tx, ty, th, raw_txt) in pf.texts {
+                                    let txt = strip_mtext_formatting(&raw_txt);
+                                    if txt.is_empty() {
+                                        continue;
+                                    }
+                                    let (wx, wy) = affine_apply(parent_mat, tx, ty);
+                                    if !wx.is_finite() || !wy.is_finite() || !in_clip(wx, wy) {
+                                        continue;
+                                    }
+                                    let (rx, ry) = if do_rot {
+                                        rot_xy(wx, wy, cos_a, sin_a)
+                                    } else {
+                                        (wx, wy)
+                                    };
+                                    out_texts.push(TextItem {
+                                        x: r2(rx),
+                                        y: r2(ry),
+                                        cx: rx,
+                                        cy: ry,
+                                        text: txt,
+                                        etype: p_etype.to_string(),
+                                        layer: ly.clone(),
+                                        aci,
+                                        height: r2((th * sc).abs()),
+                                        handle: h_hex.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -4980,6 +5575,65 @@ pub fn inspect_doc_rs(
             | EntityType::PolygonMesh(_) => {
                 *has_3d.entry(dt.to_string()).or_insert(0) += 1;
             }
+            EntityType::Unknown(_) | EntityType::Extended(_) => {
+                let is_tarch = crate::protocol::decode_single_tarch_dxf_entity(e).is_some();
+                if !is_tarch {
+                    let is_opaque_proxy = match e {
+                        EntityType::Unknown(_) => true,
+                        EntityType::Extended(ext) => {
+                            matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
+                        }
+                        _ => false,
+                    };
+                    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
+                        if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
+                            if is_opaque_proxy {
+                                proxy_fallback_extracted_count += 1;
+                            }
+                            let p_etype = proxy_text_etype(&pf.class_name);
+                            for (tx, ty, th, raw_txt) in pf.texts {
+                                let txt = strip_mtext_formatting(&raw_txt);
+                                if txt.is_empty() || !tx.is_finite() || !ty.is_finite() {
+                                    continue;
+                                }
+                                let (rx, ry) = if do_rot {
+                                    rot_xy(tx, ty, cos_a, sin_a)
+                                } else {
+                                    (tx, ty)
+                                };
+                                texts.push(TextItem {
+                                    x: r2(rx),
+                                    y: r2(ry),
+                                    cx: rx,
+                                    cy: ry,
+                                    text: txt,
+                                    etype: p_etype.to_string(),
+                                    layer: ly.clone(),
+                                    aci,
+                                    height: r2(th.abs()),
+                                    handle: Some(h_hex_str.clone()),
+                                });
+                            }
+                        } else if is_opaque_proxy {
+                            unextracted_proxy_count += 1;
+                            let samples = warning_samples
+                                .entry("ACAD_PROXY_UNEXTRACTED".to_string())
+                                .or_default();
+                            if samples.len() < 5 {
+                                samples.push(format!("{} (layer={}, handle={})", pf.class_name, ly, h_hex_str));
+                            }
+                        }
+                    } else if is_opaque_proxy {
+                        unextracted_proxy_count += 1;
+                        let samples = warning_samples
+                            .entry("ACAD_PROXY_UNEXTRACTED".to_string())
+                            .or_default();
+                        if samples.len() < 5 {
+                            samples.push(format!("layer={}, handle={}", ly, h_hex_str));
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -4995,9 +5649,9 @@ pub fn inspect_doc_rs(
         .map(|b| b.name.clone())
         .collect();
 
-    // Canonical sheet bbox reusing already-collected `boxes` (matches PreparedLayout::prepare
-    // across inspect, render, pdf, tiles without duplicating SortOrderIndex/ordered_ents on 486k docs).
-    let bbox = rich_ir::normalize::compute_smart_bbox_for_inspect(
+    // Canonical sheet bbox + full extents bbox reusing already-collected `boxes` (matches
+    // PreparedLayout::prepare across inspect, render, pdf, tiles without duplicating SortOrderIndex).
+    let bbox_details = rich_ir::normalize::compute_smart_bbox_details_for_inspect(
         doc,
         path,
         &raw_layout,
@@ -5010,8 +5664,13 @@ pub fn inspect_doc_rs(
         do_rot,
         visible_entities,
         &mut boxes,
-    )
-    .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax));
+    );
+    let sheet_bbox = bbox_details
+        .map(|r| BBoxDict::from_bounds(r.sheet.0, r.sheet.1, r.sheet.2, r.sheet.3));
+    let extents_bbox = bbox_details
+        .map(|r| BBoxDict::from_bounds(r.extents.0, r.extents.1, r.extents.2, r.extents.3));
+    let bbox_outliers_excluded = bbox_details.map(|r| r.outliers_excluded).unwrap_or(0);
+    let bbox = sheet_bbox.clone();
     drop(boxes);
     bind_dim_targets_rs(&mut dims, &geom_anchors, &dedup_texts, bbox.as_ref());
 
@@ -5344,6 +6003,18 @@ pub fn inspect_doc_rs(
         .map(|(_, info)| info)
         .collect();
     let stitched_tables = advanced_tables::stitch_split_tables_rs(&grid_tables, &native_tables);
+    if proxy_fallback_extracted_count > 0 {
+        warning_counts.insert(
+            "ACAD_PROXY_FALLBACK".to_string(),
+            proxy_fallback_extracted_count,
+        );
+    }
+    if unextracted_proxy_count > 0 {
+        warning_counts.insert(
+            "ACAD_PROXY_UNEXTRACTED".to_string(),
+            unextracted_proxy_count,
+        );
+    }
     let unrendered_ole = ole_tables.iter().filter(|o| !o.extracted).count();
     let (needs_oda_fallback, oda_fallback_reason) = if needs_oda_fallback {
         (needs_oda_fallback, oda_fallback_reason)
@@ -5355,6 +6026,13 @@ pub fn inspect_doc_rs(
         (
             true,
             Some(format!("unknown_entities({})", probe.unknown_entities)),
+        )
+    } else if unextracted_proxy_count > 0 {
+        (
+            true,
+            Some(format!(
+                "unextracted_proxy_entities({unextracted_proxy_count})"
+            )),
         )
     } else {
         (false, None)
@@ -5410,6 +6088,9 @@ pub fn inspect_doc_rs(
         ucs_deg,
         visible_entities,
         bbox,
+        sheet_bbox,
+        extents_bbox,
+        bbox_outliers_excluded,
         layouts,
         rich_other_layouts,
         entity_types,
@@ -8369,6 +9050,8 @@ pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &Has
                 | "stitched_token"
                 | "tolerance"
                 | "multileader"
+                | "acad_table_cell"
+                | "acad_proxy_text"
                 | "vertical_label"
                 | "callout_cluster"
                 | "design_note"
@@ -9856,6 +10539,9 @@ mod tests {
             ucs_deg: 0.0,
             visible_entities: 5,
             bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
+            sheet_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
+            extents_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
+            bbox_outliers_excluded: 0,
             layouts: Vec::new(),
             rich_other_layouts: Vec::new(),
             entity_types: HashMap::new(),
@@ -10785,5 +11471,213 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
+        use acadrust::entities::{
+            BoundaryEdge, BoundaryPath, CircularArcEdge, EntityCommon, ExtendedEntity,
+            ExtendedEntityData, Hatch, Insert, Line, LwPolyline, LwVertex, ProxyEntityData, Region,
+            Solid3D, Text,
+        };
+        use acadrust::objects::ProxyPayload;
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::{Vector2, Vector3};
+
+        // 1. Partial circular arc HATCH with huge radius must NOT inflate to full circle
+        let mut h = Hatch::new();
+        let mut path = BoundaryPath::new();
+        path.edges.push(BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(-50_000.0, 100.0),
+            radius: 50_100.0,
+            start_angle: -0.001,
+            end_angle: 0.001,
+            counter_clockwise: true,
+        }));
+        h.paths.push(path);
+        let h_bb = entity_raw_bbox_2d(&EntityType::Hatch(Box::new(h))).expect("hatch bbox");
+        assert!(
+            h_bb.0 > 50.0 && h_bb.2 < 150.0 && h_bb.1 > 40.0 && h_bb.3 < 160.0,
+            "partial circular arc hatch inflated to full circle: {h_bb:?}"
+        );
+
+        // 2. Empty-wire Solid3D & Region must return None (never (0,0,0,0) sentinel)
+        assert!(entity_raw_bbox_2d(&EntityType::Solid3D(Solid3D::new())).is_none());
+        assert!(entity_raw_bbox_2d(&EntityType::Region(Region::new())).is_none());
+
+        // 3. Recursive compute_block_bboxes on nested INSERT + empty-wire REGION inside block
+        let mut doc = CadDocument::new();
+        let child_br = BlockRecord::new("CHILD_OFFSET");
+        let _ = doc.block_records.add(child_br);
+        let h_line = doc
+            .add_entity(EntityType::Line(Line::from_coords(
+                100_000.0, 500.0, 0.0, 100_050.0, 520.0, 0.0,
+            )))
+            .unwrap();
+        let h_reg = doc.add_entity(EntityType::Region(Region::new())).unwrap();
+        if let Some(br) = doc.block_records.get_mut("CHILD_OFFSET") {
+            br.entity_handles.push(h_line);
+            br.entity_handles.push(h_reg);
+        }
+        let mut parent_br = BlockRecord::new("PARENT_WRAP");
+        parent_br.base_point = Vector3::ZERO;
+        let _ = doc.block_records.add(parent_br);
+        let nested_ins = Insert::new("CHILD_OFFSET", Vector3::new(-99_900.0, -400.0, 0.0));
+        let h_ins = doc.add_entity(EntityType::Insert(nested_ins)).unwrap();
+        if let Some(br) = doc.block_records.get_mut("PARENT_WRAP") {
+            br.entity_handles.push(h_ins);
+        }
+
+        let ls = build_layer_states(&doc);
+        let blk_bb = compute_block_bboxes(&doc, &ls);
+        let pbb = blk_bb.get("PARENT_WRAP").copied().expect("parent block bbox");
+        assert!(
+            (pbb.0 - 100.0).abs() < 1e-3 && (pbb.2 - 150.0).abs() < 1e-3,
+            "nested insert / empty region polluted block bbox: {pbb:?}"
+        );
+
+        // 4. 3D vertical LWPOLYLINE Arbitrary Axis OCS -> WCS
+        let mut vpl = LwPolyline::new();
+        vpl.normal = Vector3::new(-0.819686779574583, -0.5728119965491724, 0.0);
+        vpl.elevation = -2_241_911.525783664;
+        vpl.vertices = vec![
+            LwVertex::from_coords(-2_313_954.130805902, 2132.0),
+            LwVertex::from_coords(-2_314_022.830805901, 2132.0),
+        ];
+        let vbb = entity_raw_bbox_2d(&EntityType::LwPolyline(vpl)).expect("3d ocs lwpoly bbox");
+        assert!(
+            vbb.0 > 512_000.0 && vbb.2 < 512_300.0 && vbb.1 > 3_180_800.0 && vbb.3 < 3_181_100.0,
+            "3D vertical LWPOLYLINE OCS->WCS wrong: {vbb:?}"
+        );
+
+        // 5. AcGi proxy text fallback + unextracted proxy warning + sheet_bbox/extents_bbox + TEXT non-zero bbox
+        let dir = std::env::temp_dir().join(format!("cadpeek_oracle_fixes_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mut tdoc = CadDocument::new();
+        // Dense main cluster (10 lines in [100..200, 100..200]) + 1 tiny far outlier at (50000, 50000)
+        for i in 0..10 {
+            let y = 100.0 + (i as f64) * 10.0;
+            tdoc.add_entity(EntityType::Line(Line::from_coords(
+                100.0, y, 0.0, 200.0, y, 0.0,
+            )))
+            .unwrap();
+        }
+        tdoc.add_entity(EntityType::Line(Line::from_coords(
+            50_000.0, 50_000.0, 0.0, 50_000.1, 50_000.1, 0.0,
+        )))
+        .unwrap();
+        let mut tx = Text::new();
+        tx.value = "Pump Station A1".to_string();
+        tx.insertion_point = Vector3::new(110.0, 150.0, 0.0);
+        tx.height = 5.0;
+        tx.width_factor = 1.0;
+        tdoc.add_entity(EntityType::Text(tx)).unwrap();
+
+        // Build an AcGi UnicodeText (rec_type 36) proxy payload
+        let mut stream = Vec::new();
+        let mut rec = Vec::new();
+        // pos (120, 160, 0)
+        for v in [120.0_f64, 160.0, 0.0] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        // normal + direction (48 bytes)
+        rec.extend_from_slice(&[0u8; 48]);
+        // height at offset 72
+        rec.extend_from_slice(&4.0_f64.to_le_bytes());
+        // pad to offset 96 (16 bytes)
+        rec.extend_from_slice(&[0u8; 16]);
+        for u in "JTP1.6 Winch".encode_utf16() {
+            rec.extend_from_slice(&u.to_le_bytes());
+        }
+        rec.extend_from_slice(&[0u8, 0u8]);
+        while rec.len() % 4 != 0 {
+            rec.push(0);
+        }
+        let rec_size = (8 + rec.len()) as u32;
+        let total_size = 8 + rec_size;
+        stream.extend_from_slice(&total_size.to_le_bytes());
+        stream.extend_from_slice(&1u32.to_le_bytes());
+        stream.extend_from_slice(&rec_size.to_le_bytes());
+        stream.extend_from_slice(&36u32.to_le_bytes());
+        stream.extend_from_slice(&rec);
+
+        let proxy_good = EntityType::Extended(Box::new(ExtendedEntity {
+            common: EntityCommon::new(),
+            data: ExtendedEntityData::Proxy(ProxyEntityData {
+                proxy_id: 498,
+                class_id: 500,
+                dxf_subclass: "AcDbMLeader".to_string(),
+                version: 0,
+                dwg_version: 21,
+                maintenance_version: 0,
+                from_dxf: false,
+                graphics: ProxyPayload::from_bytes(&stream),
+                payload: ProxyPayload::default(),
+                text_payload: ProxyPayload::default(),
+                object_ids: Vec::new(),
+                dxf_data: Vec::new(),
+            }),
+        }));
+        let proxy_empty = EntityType::Extended(Box::new(ExtendedEntity {
+            common: EntityCommon::new(),
+            data: ExtendedEntityData::Proxy(ProxyEntityData {
+                proxy_id: 498,
+                class_id: 501,
+                dxf_subclass: "AcDbOpaqueCustom".to_string(),
+                version: 0,
+                dwg_version: 21,
+                maintenance_version: 0,
+                from_dxf: false,
+                graphics: ProxyPayload::default(),
+                payload: ProxyPayload::default(),
+                text_payload: ProxyPayload::default(),
+                object_ids: Vec::new(),
+                dxf_data: Vec::new(),
+            }),
+        }));
+        tdoc.add_entity(proxy_good).unwrap();
+        tdoc.add_entity(proxy_empty).unwrap();
+
+        let p_dwg = dir.join("oracle_fixes.dwg");
+        acadrust::DwgWriter::write_to_file(&p_dwg, &tdoc).unwrap();
+
+        let ins = inspect_impl(p_dwg.to_str().unwrap(), "Model", false).expect("inspect dwg");
+        assert!(
+            ins.texts.iter().any(|t| t.text.contains("JTP1.6 Winch")),
+            "inspect missed AcGi proxy text: {:?}",
+            ins.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        assert_eq!(ins.warning_counts.get("ACAD_PROXY_FALLBACK").copied(), Some(1));
+        assert_eq!(ins.warning_counts.get("ACAD_PROXY_UNEXTRACTED").copied(), Some(1));
+        assert!(ins.needs_oda_fallback, "unextracted proxy must trigger needs_oda_fallback");
+        assert_eq!(ins.bbox_outliers_excluded, 1);
+        let sb = ins.sheet_bbox.as_ref().unwrap();
+        let eb = ins.extents_bbox.as_ref().unwrap();
+        assert!(sb.xmax < 300.0 && eb.xmax > 49_000.0, "sheet={sb:?}, extents={eb:?}");
+
+        let q = scene_ir::query_scene_entities_rs(
+            p_dwg.to_str().unwrap(),
+            "Model",
+            None,
+            &[],
+            &["ANY_TEXT".to_string()],
+            None,
+            false,
+            100,
+        )
+        .expect("query ANY_TEXT");
+        assert!(q.entities.iter().any(|e| e.text.as_deref() == Some("JTP1.6 Winch")));
+        let pump = q
+            .entities
+            .iter()
+            .find(|e| e.text.as_deref() == Some("Pump Station A1"))
+            .expect("pump text in query");
+        assert!(
+            (pump.bbox[2] - pump.bbox[0]) > 10.0 && (pump.bbox[3] - pump.bbox[1]) >= 4.0,
+            "TEXT bbox in query must have real width and height, got {:?}",
+            pump.bbox
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
