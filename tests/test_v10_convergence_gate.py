@@ -84,11 +84,15 @@ def test_v10_dim_anchors_sub_views_and_layout_all_e2e(tmp_path: Path):
     assert ins.get("multi_layout") is True
     assert ins.get("active_layout") == "all"
     assert ins.get("layout_count", 0) >= 3
-    all_texts = [t["text"] for lay in ins.get("layouts_data", [ins]) for t in lay.get("texts", [])]
+    assert "layouts_data" not in ins
+    assert "text_rows" not in ins and "entity_rows" not in ins
+    layouts = ins.get("layouts_inspected", [])
+    assert len(layouts) >= 3
+    all_texts = [t["text"] for lay in layouts for t in lay.get("texts", [])]
     assert any("LAYOUT1_UNIQUE_NOTE" in t for t in all_texts), f"missing Layout1 under --layout all: {all_texts}"
     assert any("LAYOUT2_UNIQUE_NOTE" in t for t in all_texts), f"missing Layout2 under --layout all: {all_texts}"
 
-    dims = ins.get("dims", [])
+    dims = [d for lay in layouts for d in lay.get("dims", [])]
     assert len(dims) >= 1
     d0 = dims[0]
     assert d0.get("dim_type") is not None
@@ -109,7 +113,7 @@ def test_v10_dim_anchors_sub_views_and_layout_all_e2e(tmp_path: Path):
     assert a_all.get("ok") is True
 
     # Frame & sub-view decoupling
-    frames_obj = ins.get("frames", {})
+    frames_obj = layouts[0].get("frames", {})
     frame_rows = frames_obj.get("frames", []) if isinstance(frames_obj, dict) else frames_obj
     if frame_rows:
         assert any("dims_count" in f and "sub_views" in f for f in frame_rows)
@@ -351,3 +355,44 @@ def test_v10_real_title_block_35deg_attrib_audit_schematic_and_mline(tmp_path: P
     mdoc.saveas(str(ml_p))
     m_meas = _run_cli("measure", str(ml_p), "--json")
     assert float(m_meas.get("total_linear_length") or 0.0) > 100.0, f"MLINE length zeroed: {m_meas}"
+
+
+def test_v10_slim_cursor_pagination_and_lexicon_free_design_notes(tmp_path: Path):
+    # 1. Lexicon-free paragraph clustering ("【施工特别规定】" with 4 left-aligned lines, zero "说明"/"NOTES")
+    note_p = tmp_path / "no_lexicon_notes.dxf"
+    ndoc = ezdxf.new("R2010")
+    nmsp = ndoc.modelspace()
+    lines = [
+        "【施工特别规定】",
+        "1. 开挖前应复测围岩地质与地下水动态。",
+        "2. 初喷厚度不得小于设计要求且及时封闭掌子面。",
+        "3. 各作业班组必须落实量测预警联动机制。",
+    ]
+    for idx, line in enumerate(lines):
+        nmsp.add_text(line, dxfattribs={"insert": (50.0, 200.0 - idx * 8.0), "height": 5.0})
+    # Plus extra entities so we can test query --offset / --limit cursor pagination
+    for i in range(12):
+        nmsp.add_line((300.0 + i * 10.0, 0.0), (300.0 + i * 10.0, 40.0))
+    ndoc.saveas(str(note_p))
+
+    ins_wrap = _run_cli("inspect", str(note_p), "--json")
+    ins = ins_wrap["inspect"]
+    assert "text_rows" not in ins
+    assert "entity_rows" not in ins
+    notes = ins.get("design_notes", [])
+    assert any("【施工特别规定】" in n.get("text", "") and n.get("line_count", 0) >= 4 for n in notes), (
+        f"Lexicon-free 4-line paragraph missed in design_notes: {notes}"
+    )
+
+    # 2. Query --offset cursor pagination completeness
+    p1 = _run_cli("query", str(note_p), "--type", "LINE", "--offset", "0", "--limit", "5", "--json")
+    p2 = _run_cli("query", str(note_p), "--type", "LINE", "--offset", "5", "--limit", "5", "--json")
+    p3 = _run_cli("query", str(note_p), "--type", "LINE", "--offset", "10", "--limit", "5", "--json")
+    assert p1["total"] == p2["total"] == p3["total"] == 12
+    assert p1["offset"] == 0 and p1["returned"] == 5 and p1["truncated"] is True and p1["next_offset"] == 5
+    assert p2["offset"] == 5 and p2["returned"] == 5 and p2["truncated"] is True and p2["next_offset"] == 10
+    assert p3["offset"] == 10 and p3["returned"] == 2 and p3["truncated"] is False and p3["next_offset"] is None
+    h1 = {e["handle_hex"] for e in p1["entities"]}
+    h2 = {e["handle_hex"] for e in p2["entities"]}
+    h3 = {e["handle_hex"] for e in p3["entities"]}
+    assert h1.isdisjoint(h2) and h2.isdisjoint(h3) and len(h1 | h2 | h3) == 12

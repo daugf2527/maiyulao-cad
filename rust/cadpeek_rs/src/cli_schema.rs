@@ -118,7 +118,7 @@ pub fn build_top_schema() -> Value {
         ],
         "agent_invariants": [
             "Always pass --json on commands for pure machine-readable JSON on stdout (failures emit {ok:false,error_code,message,hint}).",
-            "inspect --json defaults to context-safe summary_mode: entity_rows omitted, texts/text_rows/dims capped at 150; pass a directory to inspect to build a searchable catalog.",
+            "inspect --json defaults to context-safe summary_mode: entity_rows omitted, texts/dims/callout_clusters capped at 80; pass a directory to inspect to build a searchable catalog.",
             "query supports spatial RTree filters, --text <pattern> (file or catalog directory), and --instances; measure handles BOM stats and --loops; render routes by -o extension (.pdf/.svg/.jpg) or --tiles.",
             "--norm expects [0..1] fractions (u0,v0,u1,v1), NOT 0..1000; --bbox xmin,ymin,xmax,ymax accepts negative coordinates directly.",
             "Keep VLM crops <=100KB (--max-kb 100 --max-px 1200) and always check needs_oda_fallback in inspect output."
@@ -158,9 +158,9 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--max-px", None, "integer", Some(json!(980)), None, false, "Max image edge in pixels for --preview"),
                 flag("--max-kb", None, "integer", Some(json!(98)), None, false, "Target max JPEG file size in KB for --preview"),
                 flag("--fields", None, "csv", None, None, false, "Comma-separated top-level inspect fields to project"),
-                flag("--full", None, "bool", Some(json!(false)), None, false, "Include full unfiltered entity_rows, texts, text_rows & dims"),
-                flag("--include-entities", None, "bool", Some(json!(false)), None, false, "Include entity_rows in summary mode"),
-                flag("--max-texts", None, "integer", Some(json!(150)), None, false, "Cap texts, text_rows & dims in summary mode"),
+                flag("--full", None, "bool", Some(json!(false)), None, false, "Include full unfiltered texts, dims & callout_clusters (entity_rows still requires --include-entities)"),
+                flag("--include-entities", None, "bool", Some(json!(false)), None, false, "Include entity_rows (omitted by default even in --full mode)"),
+                flag("--max-texts", None, "integer", Some(json!(80)), None, false, "Cap texts, dims & callout_clusters in summary mode"),
                 flag("--out", Some("-o"), "path", None, None, false, "Catalog output directory when <path> is a directory (default: <path>/.cadpeek_catalog)"),
                 flag("--recursive", None, "bool", Some(json!(true)), None, false, "Recursively scan subdirectories when <path> is a directory"),
                 flag("--no-recursive", None, "bool", Some(json!(false)), None, false, "Disable recursive subdirectory scanning in directory mode"),
@@ -174,8 +174,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 "inspect.texts", "inspect.dims", "inspect.geodata", "inspect.xref_status",
                 "inspect.needs_oda_fallback", "inspect.summary_mode", "inspect.texts_total",
                 "inspect.texts_truncated", "inspect.dims_total", "inspect.dims_truncated",
-                "inspect.text_rows_total", "inspect.text_rows_truncated",
-                "inspect.entity_rows_total", "inspect.hint"
+                "inspect.entity_rows_total", "inspect.entity_rows_omitted", "inspect.hint"
             ],
             "examples": [
                 "maiyulao-cad inspect drawing.dwg --json",
@@ -222,10 +221,11 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--allow-scale", None, "bool", Some(json!(false)), None, false, "Allow scaled copies (0.5x..2.0x) when matching --like-bbox"),
                 flag("--allow-mirror", None, "bool", Some(json!(false)), None, false, "Allow mirrored copies when matching --like-bbox"),
                 flag("--with-axes", None, "bool", Some(json!(false)), None, false, "Attach structural axis grid coordinates (e.g. '2-3轴交B-C轴') to every item"),
+                flag("--offset", None, "integer", Some(json!(0)), None, false, "Zero-based cursor offset for pagination"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Maximum number of items to return (0 = unlimited for geometry/instances)"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
-            "json_output_keys": ["ok", "active_layout", "units", "total", "returned", "truncated", "entities", "hits", "instances", "results", "template", "total_matches", "matches"],
+            "json_output_keys": ["ok", "active_layout", "units", "total", "offset", "returned", "truncated", "next_offset", "entities", "hits", "instances", "results", "template", "total_matches", "matches"],
             "examples": [
                 "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
                 "maiyulao-cad query drawing.dwg --bbox -100,-100,500,500 --include-points --json",

@@ -1381,6 +1381,7 @@ pub fn detect_frames_from_loaded(
             &frame_texts,
             &frame_grid_tables,
             &frame_native_tables,
+            &inspect.ole_tables,
             matched_tb.as_ref(),
         );
         let mut table_titles: Vec<String> = frame_grid_tables

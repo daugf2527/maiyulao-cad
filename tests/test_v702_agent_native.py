@@ -46,11 +46,12 @@ def test_fix1_inspect_summary_mode_and_projection(tmp_path: Path):
     assert ins["summary_mode"] is True
     assert ins["entity_rows_omitted"] is True
     assert "entity_rows" not in ins
+    assert "text_rows" not in ins
     assert ins["entity_rows_total"] >= 480
     assert ins["texts_total"] == 220
     assert ins["texts_truncated"] is True
-    assert len(ins["texts"]) == 150
-    assert "hint" in ins
+    assert len(ins["texts"]) == 80
+    assert "cad_query" in ins["hint"]
 
     # --max-texts 15
     res_15 = subprocess.run(
@@ -74,7 +75,7 @@ def test_fix1_inspect_summary_mode_and_projection(tmp_path: Path):
     assert ins_ent["entity_rows_omitted"] is False
     assert len(ins_ent["entity_rows"]) >= 480
 
-    # --full
+    # --full (entity_rows still omitted unless --include-entities is explicitly passed)
     res_full = subprocess.run(
         [str(BIN), "inspect", str(dxf), "--full", "--json"],
         capture_output=True,
@@ -83,7 +84,9 @@ def test_fix1_inspect_summary_mode_and_projection(tmp_path: Path):
     )
     ins_full = json.loads(res_full.stdout)["inspect"]
     assert len(ins_full["texts"]) == 220
-    assert len(ins_full["entity_rows"]) >= 480
+    assert ins_full["entity_rows_omitted"] is True
+    assert "entity_rows" not in ins_full
+    assert "text_rows" not in ins_full
 
     # --fields projection
     res_fields = subprocess.run(

@@ -3818,6 +3818,7 @@ pub struct InspectOutput {
     pub layers_counts: HashMap<String, usize>,
     pub aci_counts: HashMap<u16, usize>,
     pub texts: Vec<TextItem>,
+    #[serde(skip_serializing)]
     pub text_rows: Vec<TextRowItem>,
     pub vertical_labels: Vec<VerticalLabelItem>,
     #[serde(default)]
@@ -3840,6 +3841,7 @@ pub struct InspectOutput {
     pub warning_counts: HashMap<String, usize>,
     pub warning_samples: HashMap<String, Vec<String>>,
     /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
+    #[serde(skip_serializing)]
     pub entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)>,
     pub geodata: Option<tiles::GeoDataInfo>,
     pub diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo>,
@@ -5029,8 +5031,14 @@ pub fn inspect_doc_rs(
             sin_a,
         );
     let mut title_block = extract_title_block_rs(&dedup_texts, &grid_tables, bbox.as_ref());
-    let mut design_notes =
-        extract_design_notes_rs(&dedup_texts, &grid_tables, &native_tables, title_block.as_ref());
+    let ole_tables = advanced_tables::extract_ole_tables_for_layout_rs(doc, &raw_layout, &layer_states);
+    let mut design_notes = extract_design_notes_rs(
+        &dedup_texts,
+        &grid_tables,
+        &native_tables,
+        &ole_tables,
+        title_block.as_ref(),
+    );
     let callout_clusters = extract_callout_clusters_rs(
         &ents,
         &layer_states,
@@ -5241,6 +5249,7 @@ pub fn inspect_doc_rs(
                 &ps_texts,
                 &ps_grid_tables,
                 &ps_native_tables,
+                &[],
                 ps_tb.as_ref(),
             );
             for dn in &mut ps_notes {
@@ -5335,7 +5344,6 @@ pub fn inspect_doc_rs(
         .map(|(_, info)| info)
         .collect();
     let stitched_tables = advanced_tables::stitch_split_tables_rs(&grid_tables, &native_tables);
-    let ole_tables = advanced_tables::extract_ole_tables_for_layout_rs(doc, &raw_layout, &layer_states);
     let unrendered_ole = ole_tables.iter().filter(|o| !o.extracted).count();
     let (needs_oda_fallback, oda_fallback_reason) = if needs_oda_fallback {
         (needs_oda_fallback, oda_fallback_reason)
@@ -5486,14 +5494,17 @@ pub fn format_inspect_obj_value(
     let mut val = serde_json::to_value(res).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), serde_json::Value::Bool(true));
+        let entity_rows_total = res.entity_rows.len();
+        let entity_rows_omitted = !include_entities;
+        if include_entities {
+            obj.insert("entity_rows".into(), serde_json::json!(res.entity_rows));
+        }
         if full {
             obj.insert("summary_mode".into(), serde_json::Value::Bool(false));
             obj.insert("texts_total".into(), serde_json::json!(res.texts.len()));
             obj.insert("texts_truncated".into(), serde_json::Value::Bool(false));
             obj.insert("dims_total".into(), serde_json::json!(res.dims.len()));
             obj.insert("dims_truncated".into(), serde_json::Value::Bool(false));
-            obj.insert("text_rows_total".into(), serde_json::json!(res.text_rows.len()));
-            obj.insert("text_rows_truncated".into(), serde_json::Value::Bool(false));
             obj.insert(
                 "callout_clusters_total".into(),
                 serde_json::json!(res.callout_clusters.len()),
@@ -5504,24 +5515,17 @@ pub fn format_inspect_obj_value(
             );
             obj.insert(
                 "entity_rows_total".into(),
-                serde_json::json!(res.entity_rows.len()),
+                serde_json::json!(entity_rows_total),
             );
-            obj.insert("entity_rows_omitted".into(), serde_json::Value::Bool(false));
+            obj.insert(
+                "entity_rows_omitted".into(),
+                serde_json::Value::Bool(entity_rows_omitted),
+            );
         } else {
-            let entity_rows_total = res.entity_rows.len();
-            let entity_rows_omitted = !include_entities;
-            if entity_rows_omitted {
-                obj.remove("entity_rows");
-            }
             let (texts_total, texts_truncated) =
                 truncate_json_array(obj.get_mut("texts"), max_texts);
             let (dims_total, dims_truncated) =
                 truncate_json_array(obj.get_mut("dims"), max_texts);
-            let (text_rows_total, mut text_rows_truncated) =
-                truncate_json_array(obj.get_mut("text_rows"), max_texts);
-            if max_texts <= 150 && cap_text_rows_byte_budget(obj.get_mut("text_rows"), 24_000) {
-                text_rows_truncated = true;
-            }
             let (callout_clusters_total, callout_clusters_truncated) =
                 truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
 
@@ -5530,11 +5534,6 @@ pub fn format_inspect_obj_value(
             obj.insert("texts_truncated".into(), serde_json::Value::Bool(texts_truncated));
             obj.insert("dims_total".into(), serde_json::json!(dims_total));
             obj.insert("dims_truncated".into(), serde_json::Value::Bool(dims_truncated));
-            obj.insert("text_rows_total".into(), serde_json::json!(text_rows_total));
-            obj.insert(
-                "text_rows_truncated".into(),
-                serde_json::Value::Bool(text_rows_truncated),
-            );
             obj.insert(
                 "callout_clusters_total".into(),
                 serde_json::json!(callout_clusters_total),
@@ -5553,7 +5552,7 @@ pub fn format_inspect_obj_value(
             );
             obj.insert(
                 "hint".into(),
-                serde_json::json!("Use --full, --include-entities, --max-texts N, --fields ..., or `search` for targeted lookups."),
+                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'TEXT'], offset=0, limit=200) or cad_query(file, text='关键词') for lossless retrieval."),
             );
         }
         if let Some(csv) = fields {
@@ -7842,12 +7841,16 @@ fn extract_title_block_rs(
     })
 }
 
-/// Extract clean spatial `design_notes` blocks anchored by `说明：` / `注：` / `设计说明` / `施工说明` / `技术要求` / `NOTES:`
-/// while strictly excluding table cells, title blocks, and unrelated diagram labels.
+/// Extract language-agnostic paragraph text blocks via pure layout & geometry:
+/// 1) Standalone multi-line `MTEXT` blocks with >= 24 non-whitespace chars;
+/// 2) >= 3 consecutive left-aligned vertical lines (X deviation <= 1.5 * med_h,
+///    uniform line spacing within 0.8 * med_h .. 3.0 * med_h),
+/// strictly excluding texts inside `grid_tables`, `native_tables`, `ole_tables`, or `title_block`.
 pub(crate) fn extract_design_notes_rs(
     texts: &[TextItem],
     grid_tables: &[GridTableItem],
     native_tables: &[NativeTableItem],
+    ole_tables: &[advanced_tables::OleTableItem],
     title_block: Option<&TitleBlockInfo>,
 ) -> Vec<DesignNoteBlock> {
     let mut hs: Vec<f64> = texts
@@ -7864,183 +7867,203 @@ pub(crate) fn extract_design_notes_rs(
     let in_any_table = |x: f64, y: f64| -> bool {
         grid_tables.iter().any(|g| in_box(x, y, g.bbox, table_pad))
             || native_tables.iter().any(|n| in_box(x, y, n.bbox, table_pad))
+            || ole_tables.iter().any(|o| in_box(x, y, o.bbox, table_pad))
             || title_block
                 .map(|tb| in_box(x, y, tb.bbox, table_pad))
                 .unwrap_or(false)
-    };
-    let is_note_header = |s: &str| -> bool {
-        let t = s.trim();
-        let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-        compact.starts_with("说明：")
-            || compact.starts_with("说明:")
-            || compact == "说明"
-            || compact.starts_with("设计说明")
-            || compact.starts_with("施工说明")
-            || compact.starts_with("技术说明")
-            || compact.starts_with("技术要求")
-            || compact.starts_with("注：")
-            || compact.starts_with("注:")
-            || compact.to_ascii_uppercase().starts_with("NOTES:")
-            || compact.to_ascii_uppercase().starts_with("NOTE:")
-            || compact.to_ascii_uppercase().starts_with("GENERALNOTES")
-            || compact.to_ascii_uppercase().starts_with("GENERALNOTE")
     };
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut out: Vec<DesignNoteBlock> = Vec::new();
     let mut used: Vec<bool> = vec![false; texts.len()];
 
-    for (hi, hdr) in texts.iter().enumerate() {
-        if used[hi] || hdr.etype == "ACAD_TABLE_CELL" || hdr.etype == "ACAD_TABLE_FIELD" {
+    // Rule 1: Standalone MTEXT paragraphs (>= 24 non-whitespace chars) outside tables/title_block
+    for (idx, item) in texts.iter().enumerate() {
+        if used[idx] || item.etype == "ACAD_TABLE_CELL" || item.etype == "ACAD_TABLE_FIELD" {
             continue;
         }
-        if in_any_table(hdr.x, hdr.y) || !is_note_header(&hdr.text) {
+        if in_any_table(item.x, item.y) || item.etype != "MTEXT" {
             continue;
         }
-        used[hi] = true;
-        let h_ref = hdr.height.abs().max(2.0);
-        let trimmed = hdr.text.trim();
-
-        // Case 1: Self-contained multi-line MTEXT note block (e.g. "说明： 1、... 2、...")
-        if hdr.etype == "MTEXT" && (trimmed.chars().count() >= 24 || trimmed.contains("1、") || trimmed.contains("1.")) {
-            let mut lines: Vec<String> = Vec::new();
-            for seg in trimmed.split('\n') {
-                let s = seg.trim();
-                if !s.is_empty() {
-                    lines.push(s.to_string());
-                }
-            }
-            if lines.len() == 1 {
-                // Split inline numbered clauses ` 1、` / ` 2、` / ` 1.` into readable lines
-                let body = &lines[0];
-                let mut split_lines = Vec::new();
-                let mut cur = String::new();
-                let chars: Vec<char> = body.chars().collect();
-                let mut ci = 0;
-                while ci < chars.len() {
-                    if ci > 2
-                        && chars[ci - 1].is_whitespace()
-                        && chars[ci].is_ascii_digit()
-                        && ci + 1 < chars.len()
-                        && (chars[ci + 1] == '、' || chars[ci + 1] == '.' || chars[ci + 1] == '）')
-                    {
-                        if !cur.trim().is_empty() {
-                            split_lines.push(cur.trim().to_string());
-                            cur.clear();
-                        }
-                    }
-                    cur.push(chars[ci]);
-                    ci += 1;
-                }
-                if !cur.trim().is_empty() {
-                    split_lines.push(cur.trim().to_string());
-                }
-                if split_lines.len() > 1 {
-                    lines = split_lines;
-                }
-            }
-            let text_joined = lines.join("\n");
-            let hdr_title = lines.first().cloned().unwrap_or_else(|| "说明".to_string());
-            out.push(DesignNoteBlock {
-                header: hdr_title,
-                bbox: [r2(hdr.x), r2(hdr.y), r2(hdr.x), r2(hdr.y)],
-                line_count: lines.len(),
-                lines,
-                text: text_joined,
-                space: None,
-            });
+        let trimmed = item.text.trim();
+        let non_ws_chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+        if non_ws_chars < 24 {
             continue;
         }
-
-        // Case 2: Standalone TEXT header ("说明：") + spatially stacked TEXT lines strictly below it
-        let x_left = hdr.x - h_ref * 4.5;
-        // Stop horizontally before any table/title block sitting to the right of the header
-        let mut x_right = hdr.x + h_ref * 65.0;
-        for g in grid_tables {
-            if g.bbox[0] > hdr.x + h_ref * 6.0 && g.bbox[1] <= hdr.y + h_ref * 2.0 && g.bbox[3] >= hdr.y - h_ref * 40.0 {
-                x_right = x_right.min(g.bbox[0] - 1.0);
-            }
-        }
-        if let Some(tb) = title_block {
-            if tb.bbox[0] > hdr.x + h_ref * 6.0 && tb.bbox[1] <= hdr.y + h_ref * 2.0 && tb.bbox[3] >= hdr.y - h_ref * 40.0 {
-                x_right = x_right.min(tb.bbox[0] - 1.0);
-            }
-        }
-
-        let mut cands: Vec<(usize, &TextItem)> = texts
-            .iter()
-            .enumerate()
-            .filter(|&(idx, t)| {
-                !used[idx]
-                    && t.etype != "ACAD_TABLE_CELL"
-                    && t.etype != "ACAD_TABLE_FIELD"
-                    && !in_any_table(t.x, t.y)
-                    && t.x >= x_left
-                    && t.x <= x_right
-                    && t.y <= hdr.y + h_ref * 0.6
-                    && t.y >= hdr.y - h_ref * 45.0
-                    && (t.height.abs() < 1e-4 || t.height.abs() <= h_ref * 1.65)
-            })
+        used[idx] = true;
+        let mut lines: Vec<String> = trimmed
+            .split('\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .collect();
-        cands.sort_by(|a, b| b.1.y.total_cmp(&a.1.y).then_with(|| a.1.x.total_cmp(&b.1.x)));
-
-        // Group candidates into visual rows below header, stopping on large vertical gap
-        let mut row_groups: Vec<(f64, Vec<(usize, &TextItem)>)> = Vec::new();
-        let mut prev_y = hdr.y;
-        let mut est_step = h_ref * 1.8;
-        for (idx, t) in cands {
-            if let Some(last) = row_groups.last_mut() {
-                if (last.0 - t.y).abs() <= h_ref * 0.65 {
-                    last.1.push((idx, t));
-                    continue;
+        if lines.len() == 1 {
+            let body = &lines[0];
+            let mut split_lines = Vec::new();
+            let mut cur = String::new();
+            let chars: Vec<char> = body.chars().collect();
+            for ci in 0..chars.len() {
+                if ci > 2
+                    && chars[ci - 1].is_whitespace()
+                    && chars[ci].is_ascii_digit()
+                    && ci + 1 < chars.len()
+                    && (chars[ci + 1] == '、' || chars[ci + 1] == '.' || chars[ci + 1] == '）')
+                {
+                    if !cur.trim().is_empty() {
+                        split_lines.push(cur.trim().to_string());
+                        cur.clear();
+                    }
                 }
+                cur.push(chars[ci]);
             }
-            let gap = prev_y - t.y;
-            let max_gap = (est_step * 2.4).max(h_ref * 3.8);
-            if gap > max_gap {
+            if !cur.trim().is_empty() {
+                split_lines.push(cur.trim().to_string());
+            }
+            if split_lines.len() > 1 {
+                lines = split_lines;
+            }
+        }
+        let text_joined = lines.join("\n");
+        let hdr_title = lines.first().cloned().unwrap_or_default();
+        out.push(DesignNoteBlock {
+            header: hdr_title,
+            bbox: [r2(item.x), r2(item.y), r2(item.x), r2(item.y)],
+            line_count: lines.len(),
+            lines,
+            text: text_joined,
+            space: None,
+        });
+    }
+
+    // Rule 2: >= 3 consecutive left-aligned vertical lines with uniform spacing
+    #[derive(Clone)]
+    struct LineRow {
+        x: f64,
+        y: f64,
+        x_end: f64,
+        h: f64,
+        text: String,
+    }
+
+    let mut remaining: Vec<(usize, &TextItem)> = texts
+        .iter()
+        .enumerate()
+        .filter(|&(idx, t)| {
+            !used[idx]
+                && t.etype != "ACAD_TABLE_CELL"
+                && t.etype != "ACAD_TABLE_FIELD"
+                && !in_any_table(t.x, t.y)
+                && !t.text.trim().is_empty()
+        })
+        .collect();
+    remaining.sort_by(|a, b| b.1.y.total_cmp(&a.1.y).then_with(|| a.1.x.total_cmp(&b.1.x)));
+
+    // Merge short horizontal continuations on the same baseline (e.g. "1." + body text)
+    let mut rows: Vec<LineRow> = Vec::new();
+    for (_idx, t) in remaining {
+        let th = if t.height.is_finite() && t.height.abs() > 1e-6 {
+            t.height.abs()
+        } else {
+            med_th
+        };
+        let txt = t.text.trim();
+        let est_w = (txt.chars().count() as f64) * th * 0.7;
+        if let Some(last) = rows.iter_mut().rev().find(|r| {
+            let ref_h = r.h.max(th).max(med_th);
+            (r.y - t.y).abs() <= ref_h * 0.45
+                && t.x >= r.x
+                && (t.x - r.x_end) <= ref_h * 6.0
+        }) {
+            if !last.text.is_empty() {
+                last.text.push(' ');
+            }
+            last.text.push_str(txt);
+            last.x_end = last.x_end.max(t.x + est_w);
+        } else {
+            rows.push(LineRow {
+                x: t.x,
+                y: t.y,
+                x_end: t.x + est_w,
+                h: th,
+                text: txt.to_string(),
+            });
+        }
+    }
+
+    let mut row_used = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        if row_used[i] {
+            continue;
+        }
+        let anchor_x = rows[i].x;
+        let x_tol = (med_th * 1.5).max(1e-4);
+        let step_min = (med_th * 0.8).max(1e-4);
+        let step_max = (med_th * 3.0).max(1e-3);
+
+        let mut cluster_indices = vec![i];
+        let mut prev_y = rows[i].y;
+        let mut prev_dy: Option<f64> = None;
+
+        for (j, rj) in rows.iter().enumerate().skip(i + 1) {
+            if row_used[j] {
+                continue;
+            }
+            let dy = prev_y - rj.y;
+            if dy > step_max {
                 break;
             }
-            if gap > h_ref * 0.8 && row_groups.len() <= 3 {
-                est_step = est_step.max(gap);
+            if dy < step_min {
+                continue;
             }
-            prev_y = t.y;
-            row_groups.push((t.y, vec![(idx, t)]));
+            if (rj.x - anchor_x).abs() > x_tol {
+                continue;
+            }
+            if let Some(pdy) = prev_dy {
+                if dy > pdy * 1.85 || dy < pdy * 0.55 {
+                    continue;
+                }
+            } else {
+                prev_dy = Some(dy);
+            }
+            cluster_indices.push(j);
+            prev_y = rj.y;
         }
 
-        let mut lines = vec![trimmed.to_string()];
-        let mut bx0 = hdr.x;
-        let mut by0 = hdr.y;
-        let mut bx1 = hdr.x;
-        let mut by1 = hdr.y;
-        for (_ry, mut grp) in row_groups {
-            grp.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
-            let mut s = String::new();
-            for (idx, t) in grp {
-                used[idx] = true;
-                bx0 = bx0.min(t.x);
-                by0 = by0.min(t.y);
-                bx1 = bx1.max(t.x);
-                by1 = by1.max(t.y);
-                if !s.is_empty() {
-                    s.push(' ');
-                }
-                s.push_str(t.text.trim());
-            }
-            if !s.is_empty() {
-                lines.push(s);
-            }
+        if cluster_indices.len() < 3 {
+            continue;
         }
-        if lines.len() >= 2 || trimmed.chars().count() >= 10 {
-            let text_joined = lines.join("\n");
-            out.push(DesignNoteBlock {
-                header: trimmed.to_string(),
-                bbox: [r2(bx0), r2(by0), r2(bx1), r2(by1)],
-                line_count: lines.len(),
-                lines,
-                text: text_joined,
-                space: None,
-            });
+        let non_ws_total: usize = cluster_indices
+            .iter()
+            .map(|&k| rows[k].text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        if non_ws_total < 12 {
+            continue;
         }
+
+        let mut lines = Vec::with_capacity(cluster_indices.len());
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        for &k in &cluster_indices {
+            row_used[k] = true;
+            let r = &rows[k];
+            bx0 = bx0.min(r.x);
+            by0 = by0.min(r.y);
+            bx1 = bx1.max(r.x);
+            by1 = by1.max(r.y);
+            lines.push(r.text.clone());
+        }
+        let text_joined = lines.join("\n");
+        let hdr_title = lines.first().cloned().unwrap_or_default();
+        out.push(DesignNoteBlock {
+            header: hdr_title,
+            bbox: [r2(bx0), r2(by0), r2(bx1), r2(by1)],
+            line_count: lines.len(),
+            lines,
+            text: text_joined,
+            space: None,
+        });
     }
     out
 }
@@ -8309,16 +8332,21 @@ pub struct SearchOutput {
     pub active_layout: String,
     pub hit_count: usize,
     pub returned_hits: usize,
+    pub total: usize,
+    pub offset: usize,
+    pub returned: usize,
     pub truncated: bool,
+    pub next_offset: Option<usize>,
     pub hits: Vec<SearchHit>,
 }
 
 /// Search an inspected CAD document across texts, vertical labels, dimensions,
 /// native tables, grid tables, and design notes, returning every matching row/line.
-pub fn search_inspect_output(
+pub fn search_inspect_output_paged(
     res: &InspectOutput,
     pattern: &str,
     is_regex: bool,
+    offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
     let span = res
@@ -8525,21 +8553,55 @@ pub fn search_inspect_output(
     }
 
     let hit_count = hits.len();
-    let cap = limit.max(1);
-    let truncated = hit_count > cap;
-    if truncated {
-        hits.truncate(cap);
-    }
-    let returned_hits = hits.len();
+    let slice_start = offset.min(hit_count);
+    let cap = if limit == 0 {
+        hit_count - slice_start
+    } else {
+        limit.max(1)
+    };
+    let paged_hits: Vec<SearchHit> = hits.into_iter().skip(slice_start).take(cap).collect();
+    let returned_hits = paged_hits.len();
+    let truncated = slice_start + returned_hits < hit_count;
+    let next_offset = if truncated {
+        Some(slice_start + returned_hits)
+    } else {
+        None
+    };
     Ok(SearchOutput {
         ok: true,
         query: pattern.to_string(),
         active_layout: res.active_layout.clone(),
         hit_count,
         returned_hits,
+        total: hit_count,
+        offset: slice_start,
+        returned: returned_hits,
         truncated,
-        hits,
+        next_offset,
+        hits: paged_hits,
     })
+}
+
+pub fn search_inspect_output(
+    res: &InspectOutput,
+    pattern: &str,
+    is_regex: bool,
+    limit: usize,
+) -> Result<SearchOutput, String> {
+    search_inspect_output_paged(res, pattern, is_regex, 0, limit)
+}
+
+pub fn search_file_rs_paged(
+    path: &str,
+    pattern: &str,
+    is_regex: bool,
+    layout: &str,
+    auto_rotate: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchOutput, String> {
+    let res = inspect_impl(path, layout, auto_rotate)?;
+    search_inspect_output_paged(&res, pattern, is_regex, offset, limit)
 }
 
 pub fn search_file_rs(
@@ -8550,8 +8612,7 @@ pub fn search_file_rs(
     auto_rotate: bool,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    let res = inspect_impl(path, layout, auto_rotate)?;
-    search_inspect_output(&res, pattern, is_regex, limit)
+    search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
 }
 
 #[cfg(feature = "python")]
@@ -9350,7 +9411,7 @@ fn annotate_review_dxf_json(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -9363,6 +9424,7 @@ fn query_file(
     include_points: bool,
     limit: usize,
     auto_rotate: bool,
+    offset: usize,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -9377,7 +9439,7 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::query_scene_entities_rs_opts(
+            scene_ir::query_scene_entities_rs_paged(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -9386,6 +9448,7 @@ fn query_file(
                 &type_vec,
                 block_name.as_deref(),
                 include_points,
+                offset,
                 limit,
             )
         }));
@@ -9400,7 +9463,7 @@ fn query_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", block_filter=None, bbox=None, layer_filter=None, limit=500, auto_rotate=true))]
+#[pyo3(signature = (path, layout="auto", block_filter=None, bbox=None, layer_filter=None, limit=500, auto_rotate=true, offset=0))]
 #[allow(clippy::too_many_arguments)]
 fn block_instances_file(
     py: Python<'_>,
@@ -9411,6 +9474,7 @@ fn block_instances_file(
     layer_filter: Option<String>,
     limit: usize,
     auto_rotate: bool,
+    offset: usize,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -9423,13 +9487,14 @@ fn block_instances_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::list_block_instances_rs_opts(
+            scene_ir::list_block_instances_rs_paged(
                 &path,
                 &layout_owned,
                 auto_rotate,
                 block_filter.as_deref(),
                 bb,
                 layer_filter.as_deref(),
+                offset,
                 limit,
             )
         }));

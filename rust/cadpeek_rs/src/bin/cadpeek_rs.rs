@@ -30,7 +30,7 @@ use _rust_core::render::{
 };
 use _rust_core::scene_ir::{
     clear_scene_cache, extract_closed_loops_rs_with_unit_scale, list_block_instances_rs_opts,
-    query_scene_entities_rs_opts, BlockInstancesResult,
+    list_block_instances_rs_paged, query_scene_entities_rs_paged, BlockInstancesResult,
 };
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use _rust_core::symbol_match::match_symbol_file_rs;
@@ -39,7 +39,8 @@ use _rust_core::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use _rust_core::{
     attach_frames_to_inspect_obj, clear_cad_doc_cache, format_inspect_obj_value, inspect_doc_rs,
     inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
-    load_cad_doc_cached_with_hit, maybe_trim_heap, search_file_rs, stats_impl_with_measure_opts,
+    load_cad_doc_cached_with_hit, maybe_trim_heap, search_file_rs_paged,
+    stats_impl_with_measure_opts,
     InspectOutput, CORE_VERSION,
 };
 use clap::{Args, Parser, Subcommand};
@@ -349,14 +350,14 @@ AI AGENT NOTES:
         /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)
         #[arg(long)]
         fields: Option<String>,
-        /// Include full unfiltered entity_rows, texts, text_rows, and dims in --json output
+        /// Include full unfiltered texts and dims in --json output (entity_rows still requires --include-entities)
         #[arg(long)]
         full: bool,
-        /// Include entity_rows in compact summary --json output (omitted by default)
+        /// Include entity_rows in --json output (omitted by default even with --full)
         #[arg(long)]
         include_entities: bool,
-        /// Max items for texts, text_rows, and dims in default summary --json mode
-        #[arg(long, default_value_t = 150)]
+        /// Max items for texts, dims, and callout_clusters in default summary --json mode
+        #[arg(long, default_value_t = 80)]
         max_texts: usize,
         /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
         #[arg(short = 'o', long = "out")]
@@ -467,6 +468,9 @@ AI AGENT NOTES:
         /// Automatically attach human-readable structural axis grid coordinates (e.g. "2-3轴交B-C轴") to every result
         #[arg(long)]
         with_axes: bool,
+        /// Zero-based cursor offset for pagination
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         /// Maximum number of items to return (0 = unlimited for geometry/instances)
         #[arg(long, default_value_t = 200)]
         limit: usize,
@@ -1272,8 +1276,7 @@ fn inspect_all_layouts_payload(
         Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
     };
     let mut primary_res: Option<InspectOutput> = None;
-    let mut primary_val: Option<Value> = None;
-    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+    let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
         let res = inspect_impl(file, lay, !no_rotate)?;
         let mut obj_val =
@@ -1287,19 +1290,17 @@ fn inspect_all_layouts_payload(
         }
         if primary_res.is_none() {
             primary_res = Some(res);
-            primary_val = Some(obj_val.clone());
         }
-        layouts_data.push(obj_val);
+        layouts_inspected.push(obj_val);
     }
     let res0 = primary_res.ok_or_else(|| "EmptyFile: no inspectable layouts found".to_string())?;
-    let mut top_obj = primary_val.unwrap_or_else(|| json!({}));
-    if let Some(m) = top_obj.as_object_mut() {
-        m.insert("multi_layout".into(), Value::Bool(true));
-        m.insert("active_layout".into(), json!("all"));
-        m.insert("layout_count".into(), json!(layouts_data.len()));
-        m.insert("layouts_inspected".into(), Value::Array(layouts_data.clone()));
-        m.insert("layouts_data".into(), Value::Array(layouts_data));
-    }
+    let top_obj = json!({
+        "ok": true,
+        "multi_layout": true,
+        "active_layout": "all",
+        "layout_count": layouts_inspected.len(),
+        "layouts_inspected": layouts_inspected,
+    });
     Ok((
         res0,
         json!({
@@ -1407,8 +1408,6 @@ fn print_inspect_full_streaming(
         texts_truncated: bool,
         dims_total: usize,
         dims_truncated: bool,
-        text_rows_total: usize,
-        text_rows_truncated: bool,
         callout_clusters_total: usize,
         callout_clusters_truncated: bool,
         entity_rows_total: usize,
@@ -1435,12 +1434,10 @@ fn print_inspect_full_streaming(
         texts_truncated: false,
         dims_total: res.dims.len(),
         dims_truncated: false,
-        text_rows_total: res.text_rows.len(),
-        text_rows_truncated: false,
         callout_clusters_total: res.callout_clusters.len(),
         callout_clusters_truncated: false,
         entity_rows_total: res.entity_rows.len(),
-        entity_rows_omitted: false,
+        entity_rows_omitted: true,
         multi_frame: frames_out.map(|fr| fr.frame_count > 1),
         frames: frames_out.map(|fr| FramesSection {
             frame_count: fr.frame_count,
@@ -1497,6 +1494,45 @@ fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
     dir_str.to_string()
 }
 
+fn list_block_instances_multi_layer_paged(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    offset: usize,
+    limit: usize,
+) -> Result<BlockInstancesResult, String> {
+    if layers.len() <= 1 {
+        return list_block_instances_rs_paged(
+            file,
+            layout,
+            auto_rotate,
+            block_filter,
+            bbox,
+            layers.first().map(|s| s.as_str()),
+            offset,
+            limit,
+        );
+    }
+    let mut res = list_block_instances_rs_opts(file, layout, auto_rotate, block_filter, bbox, None, 0)?;
+    let wanted: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    res.instances
+        .retain(|inst| wanted.contains(&inst.layer.to_ascii_lowercase()));
+    res.total = res.instances.len();
+    let slice_start = offset.min(res.total);
+    let remain = res.total - slice_start;
+    let cap = if limit == 0 { remain } else { limit.min(remain) };
+    res.instances = res.instances.into_iter().skip(slice_start).take(cap).collect();
+    res.offset = slice_start;
+    res.returned = res.instances.len();
+    let has_more = slice_start + res.returned < res.total;
+    res.truncated = has_more;
+    res.next_offset = if has_more { Some(slice_start + res.returned) } else { None };
+    Ok(res)
+}
+
 fn list_block_instances_multi_layer(
     file: &str,
     layout: &str,
@@ -1506,30 +1542,16 @@ fn list_block_instances_multi_layer(
     layers: &[String],
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    if layers.len() <= 1 {
-        return list_block_instances_rs_opts(
-            file,
-            layout,
-            auto_rotate,
-            block_filter,
-            bbox,
-            layers.first().map(|s| s.as_str()),
-            limit,
-        );
-    }
-    let mut res = list_block_instances_rs_opts(file, layout, auto_rotate, block_filter, bbox, None, 0)?;
-    let wanted: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    res.instances
-        .retain(|inst| wanted.contains(&inst.layer.to_ascii_lowercase()));
-    res.total = res.instances.len();
-    if limit > 0 && res.instances.len() > limit {
-        res.instances.truncate(limit);
-        res.truncated = true;
-    } else {
-        res.truncated = false;
-    }
-    res.returned = res.instances.len();
-    Ok(res)
+    list_block_instances_multi_layer_paged(
+        file,
+        layout,
+        auto_rotate,
+        block_filter,
+        bbox,
+        layers,
+        0,
+        limit,
+    )
 }
 
 fn execute_batch_cmd(
@@ -1563,22 +1585,23 @@ fn execute_batch_cmd(
     Ok(())
 }
 
-fn execute_search_file_cmd(
+fn execute_search_file_cmd_paged(
     file: &str,
     pattern: &str,
     regex: bool,
     layout: &str,
     no_rotate: bool,
+    offset: usize,
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    let out = search_file_rs(file, pattern, regex, layout, !no_rotate, limit)?;
+    let out = search_file_rs_paged(file, pattern, regex, layout, !no_rotate, offset, limit)?;
     if json {
         print_json_pretty(&out)?;
     } else {
         println!(
-            "Layout: {} | Hits: {} (returned {}, truncated={})",
-            out.active_layout, out.hit_count, out.returned_hits, out.truncated
+            "Layout: {} | Hits: {} (offset={}, returned={}, truncated={})",
+            out.active_layout, out.hit_count, out.offset, out.returned_hits, out.truncated
         );
         for (i, h) in out.hits.iter().take(50).enumerate() {
             println!(
@@ -1594,6 +1617,18 @@ fn execute_search_file_cmd(
         }
     }
     Ok(())
+}
+
+fn execute_search_file_cmd(
+    file: &str,
+    pattern: &str,
+    regex: bool,
+    layout: &str,
+    no_rotate: bool,
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    execute_search_file_cmd_paged(file, pattern, regex, layout, no_rotate, 0, limit, json)
 }
 
 fn execute_catalog_search_cmd(
@@ -1627,31 +1662,33 @@ fn execute_catalog_search_cmd(
     Ok(())
 }
 
-fn execute_instances_cmd(
+fn execute_instances_cmd_paged(
     file: &str,
     layout: &str,
     no_rotate: bool,
     block: Option<&str>,
     bb: Option<[f64; 4]>,
     layers: &[String],
+    offset: usize,
     limit: usize,
     json: bool,
 ) -> Result<(), String> {
-    let res = list_block_instances_multi_layer(
+    let res = list_block_instances_multi_layer_paged(
         file,
         layout,
         !no_rotate,
         block,
         bb,
         layers,
+        offset,
         limit,
     )?;
     if json {
         print_json_pretty(&res)?;
     } else {
         println!(
-            "Layout: {} | Instances: {} (returned={}, truncated={})",
-            res.active_layout, res.total, res.returned, res.truncated
+            "Layout: {} | Instances: {} (offset={}, returned={}, truncated={})",
+            res.active_layout, res.total, res.offset, res.returned, res.truncated
         );
         for (i, inst) in res.instances.iter().take(50).enumerate() {
             println!(
@@ -1670,6 +1707,19 @@ fn execute_instances_cmd(
         }
     }
     Ok(())
+}
+
+fn execute_instances_cmd(
+    file: &str,
+    layout: &str,
+    no_rotate: bool,
+    block: Option<&str>,
+    bb: Option<[f64; 4]>,
+    layers: &[String],
+    limit: usize,
+    json: bool,
+) -> Result<(), String> {
+    execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
 }
 
 fn execute_stats_cmd(
@@ -2310,7 +2360,7 @@ fn run() -> Result<(), String> {
                 clear_scene_cache();
                 maybe_trim_heap(100_000);
                 if json {
-                    if full && fields.is_none() {
+                    if full && fields.is_none() && !include_entities {
                         print_inspect_full_streaming(&res, preview_out.as_ref(), frames_out.as_ref())?;
                     } else {
                         let mut val = format_inspect_json(
@@ -2446,6 +2496,7 @@ fn run() -> Result<(), String> {
             allow_scale,
             allow_mirror,
             with_axes,
+            offset,
             limit,
             json,
         } => {
@@ -2518,34 +2569,38 @@ fn run() -> Result<(), String> {
                     }
                 } else if layout.eq_ignore_ascii_case("all") && !Path::new(&file).is_dir() {
                     let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut hits_all: Vec<Value> = Vec::new();
-                    let mut total_hits = 0usize;
-                    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+                    let mut all_hits: Vec<Value> = Vec::new();
                     for lay in &layout_names {
-                        let out = search_file_rs(&file, pattern, regex, lay, !no_rotate, limit.max(1))?;
-                        total_hits += out.hit_count;
+                        let out = search_file_rs_paged(&file, pattern, regex, lay, !no_rotate, 0, 0)?;
                         for h in &out.hits {
-                            if hits_all.len() < limit.max(1) {
-                                if let Ok(mut hv) = serde_json::to_value(h) {
-                                    if let Some(hm) = hv.as_object_mut() {
-                                        hm.insert("layout".into(), json!(out.active_layout));
-                                    }
-                                    hits_all.push(hv);
+                            if let Ok(mut hv) = serde_json::to_value(h) {
+                                if let Some(hm) = hv.as_object_mut() {
+                                    hm.insert("layout".into(), json!(out.active_layout));
                                 }
+                                all_hits.push(hv);
                             }
                         }
-                        layouts_data.push(serde_json::to_value(&out).unwrap_or_else(|_| json!({})));
                     }
+                    let total_hits = all_hits.len();
+                    let slice_start = offset.min(total_hits);
+                    let eff_limit = if limit == 0 { total_hits - slice_start } else { limit.max(1) };
+                    let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(eff_limit).collect();
+                    let returned = hits_all.len();
+                    let truncated = slice_start + returned < total_hits;
+                    let next_offset = if truncated { Some(slice_start + returned) } else { None };
                     let val = json!({
                         "ok": true,
                         "multi_layout": true,
                         "active_layout": "all",
-                        "layout_count": layouts_data.len(),
+                        "layout_count": layout_names.len(),
                         "hit_count": total_hits,
-                        "returned_hits": hits_all.len(),
-                        "truncated": total_hits > hits_all.len(),
+                        "returned_hits": returned,
+                        "total": total_hits,
+                        "offset": slice_start,
+                        "returned": returned,
+                        "truncated": truncated,
+                        "next_offset": next_offset,
                         "hits": hits_all,
-                        "layouts_data": layouts_data,
                     });
                     if json {
                         print_json_pretty(&val)?;
@@ -2553,19 +2608,20 @@ fn run() -> Result<(), String> {
                         println!("Layout: all ({} layouts) | Total hits: {}", layout_names.len(), total_hits);
                     }
                 } else if json && with_axes {
-                    let res = search_file_rs(&file, pattern, regex, &layout, !no_rotate, limit.max(1))?;
+                    let res = search_file_rs_paged(&file, pattern, regex, &layout, !no_rotate, offset, limit.max(1))?;
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing search result: {e}"))?;
                     attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                     print_json_pretty(&val)?;
                 } else {
-                    execute_search_file_cmd(
+                    execute_search_file_cmd_paged(
                         &file,
                         pattern,
                         regex,
                         &layout,
                         no_rotate,
-                        limit.max(1),
+                        offset,
+                        if limit == 0 { 0 } else { limit.max(1) },
                         json,
                     )?;
                 }
@@ -2573,9 +2629,7 @@ fn run() -> Result<(), String> {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
                 let etypes = parse_csv_list(&entity_type);
-                let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                let mut merged_items: Vec<Value> = Vec::new();
-                let mut total_matched = 0usize;
+                let mut all_items: Vec<Value> = Vec::new();
                 for lay in &layout_names {
                     let bb = resolve_bbox_or_norm_opts(
                         &file,
@@ -2587,29 +2641,26 @@ fn run() -> Result<(), String> {
                     )?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                     if instances {
-                        let res = list_block_instances_multi_layer(
+                        let res = list_block_instances_multi_layer_paged(
                             &file,
                             lay,
                             !no_rotate,
                             block.as_deref(),
                             bb,
                             &layers,
-                            limit,
+                            0,
+                            0,
                         )?;
-                        total_matched += res.total;
                         for it in &res.instances {
-                            if merged_items.len() < limit.max(1) {
-                                if let Ok(mut iv) = serde_json::to_value(it) {
-                                    if let Some(im) = iv.as_object_mut() {
-                                        im.insert("layout".into(), json!(res.active_layout));
-                                    }
-                                    merged_items.push(iv);
+                            if let Ok(mut iv) = serde_json::to_value(it) {
+                                if let Some(im) = iv.as_object_mut() {
+                                    im.insert("layout".into(), json!(res.active_layout));
                                 }
+                                all_items.push(iv);
                             }
                         }
-                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
                     } else {
-                        let res = query_scene_entities_rs_opts(
+                        let res = query_scene_entities_rs_paged(
                             &file,
                             lay,
                             !no_rotate,
@@ -2618,45 +2669,52 @@ fn run() -> Result<(), String> {
                             &etypes,
                             block.as_deref(),
                             include_points,
-                            limit,
+                            0,
+                            0,
                         )?;
-                        total_matched += res.total;
                         for it in &res.entities {
-                            if merged_items.len() < limit.max(1) {
-                                if let Ok(mut iv) = serde_json::to_value(it) {
-                                    if let Some(im) = iv.as_object_mut() {
-                                        im.insert("layout".into(), json!(res.active_layout));
-                                    }
-                                    merged_items.push(iv);
+                            if let Ok(mut iv) = serde_json::to_value(it) {
+                                if let Some(im) = iv.as_object_mut() {
+                                    im.insert("layout".into(), json!(res.active_layout));
                                 }
+                                all_items.push(iv);
                             }
                         }
-                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
                     }
                 }
+                let total_matched = all_items.len();
+                let slice_start = offset.min(total_matched);
+                let remain = total_matched - slice_start;
+                let cap = if limit == 0 { remain } else { limit.min(remain) };
+                let merged_items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
+                let returned = merged_items.len();
+                let truncated = slice_start + returned < total_matched;
+                let next_offset = if truncated { Some(slice_start + returned) } else { None };
                 let val = if instances {
                     json!({
                         "ok": true,
                         "multi_layout": true,
                         "active_layout": "all",
-                        "layout_count": layouts_data.len(),
+                        "layout_count": layout_names.len(),
                         "total": total_matched,
-                        "returned": merged_items.len(),
-                        "truncated": total_matched > merged_items.len(),
+                        "offset": slice_start,
+                        "returned": returned,
+                        "truncated": truncated,
+                        "next_offset": next_offset,
                         "instances": merged_items,
-                        "layouts_data": layouts_data,
                     })
                 } else {
                     json!({
                         "ok": true,
                         "multi_layout": true,
                         "active_layout": "all",
-                        "layout_count": layouts_data.len(),
+                        "layout_count": layout_names.len(),
                         "total": total_matched,
-                        "returned": merged_items.len(),
-                        "truncated": total_matched > merged_items.len(),
+                        "offset": slice_start,
+                        "returned": returned,
+                        "truncated": truncated,
+                        "next_offset": next_offset,
                         "entities": merged_items,
-                        "layouts_data": layouts_data,
                     })
                 };
                 if json {
@@ -2677,13 +2735,14 @@ fn run() -> Result<(), String> {
                 let layers = parse_csv_list(&layer);
                 if instances {
                     if json && with_axes {
-                        let res = list_block_instances_multi_layer(
+                        let res = list_block_instances_multi_layer_paged(
                             &file,
                             &layout,
                             !no_rotate,
                             block.as_deref(),
                             bb,
                             &layers,
+                            offset,
                             limit,
                         )?;
                         let mut val = serde_json::to_value(&res)
@@ -2691,20 +2750,21 @@ fn run() -> Result<(), String> {
                         attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                         print_json_pretty(&val)?;
                     } else {
-                        execute_instances_cmd(
+                        execute_instances_cmd_paged(
                             &file,
                             &layout,
                             no_rotate,
                             block.as_deref(),
                             bb,
                             &layers,
+                            offset,
                             limit,
                             json,
                         )?;
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
-                    let res = query_scene_entities_rs_opts(
+                    let res = query_scene_entities_rs_paged(
                         &file,
                         &layout,
                         !no_rotate,
@@ -2713,6 +2773,7 @@ fn run() -> Result<(), String> {
                         &etypes,
                         block.as_deref(),
                         include_points,
+                        offset,
                         limit,
                     )?;
                     if json {

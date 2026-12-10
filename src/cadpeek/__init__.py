@@ -38,24 +38,24 @@ def inspect_cad(path: str | Path, *, layout: str = "auto", auto_rotate: bool = T
 def query_entities(
     path: str | Path, *, layout: str = "auto", bbox: tuple[float, float, float, float] | None = None,
     layers: list[str] | None = None, types: list[str] | None = None, block_name: str | None = None,
-    include_points: bool = False, limit: int = 200, auto_rotate: bool = True,
+    include_points: bool = False, offset: int = 0, limit: int = 200, auto_rotate: bool = True,
 ) -> dict[str, Any]:
     """Query exact entity coordinates, handles, and properties within a CAD file."""
     return _call_json(
         _rust_core.query_file, str(path), layout=layout, bbox=bbox, layers=layers,
-        types=types, block_name=block_name, include_points=include_points, limit=limit, auto_rotate=auto_rotate,
+        types=types, block_name=block_name, include_points=include_points, limit=limit, auto_rotate=auto_rotate, offset=offset,
     )
 
 
 def block_instances(
     path: str | Path, *, layout: str = "auto", block_filter: str | None = None,
     bbox: tuple[float, float, float, float] | None = None, layer_filter: str | None = None,
-    limit: int = 500, auto_rotate: bool = True,
+    offset: int = 0, limit: int = 500, auto_rotate: bool = True,
 ) -> dict[str, Any]:
     """List INSERT block instances with world bbox and decoded attributes."""
     return _call_json(
         _rust_core.block_instances_file, str(path), layout=layout, block_filter=block_filter,
-        bbox=bbox, layer_filter=layer_filter, limit=limit, auto_rotate=auto_rotate,
+        bbox=bbox, layer_filter=layer_filter, limit=limit, auto_rotate=auto_rotate, offset=offset,
     )
 
 

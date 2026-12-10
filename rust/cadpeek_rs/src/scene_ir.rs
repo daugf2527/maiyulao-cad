@@ -1141,8 +1141,10 @@ pub struct QueryResult {
     pub units: DrawingUnits,
     pub missing_shx_fonts: Vec<String>,
     pub total: usize,
+    pub offset: usize,
     pub returned: usize,
     pub truncated: bool,
+    pub next_offset: Option<usize>,
     #[serde(default)]
     pub depth_truncated_count: usize,
     pub entities: Vec<SceneEntity>,
@@ -1154,8 +1156,10 @@ pub struct BlockInstancesResult {
     pub active_layout: String,
     pub units: DrawingUnits,
     pub total: usize,
+    pub offset: usize,
     pub returned: usize,
     pub truncated: bool,
+    pub next_offset: Option<usize>,
     pub instances: Vec<BlockInstanceRow>,
 }
 
@@ -4126,14 +4130,16 @@ fn polygon_edges_intersect_bbox(poly: &[[f64; 2]], bbox: [f64; 4]) -> bool {
     false
 }
 
-/// Query entities inside an already-built `NormalizedScene`.
-pub fn query_scene_entities_in_scene(
+/// Query entities inside an already-built `NormalizedScene` with cursor pagination.
+#[allow(clippy::too_many_arguments)]
+pub fn query_scene_entities_in_scene_paged(
     scene: &NormalizedScene,
     bbox: Option<[f64; 4]>,
     layers: &[String],
     etypes: &[String],
     block_name: Option<&str>,
     include_points: bool,
+    offset: usize,
     limit: usize,
 ) -> QueryResult {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -4176,9 +4182,11 @@ pub fn query_scene_entities_in_scene(
     }
 
     let total = matched_indices.len();
-    let cap = if limit == 0 { total } else { limit.min(total) };
+    let slice_start = offset.min(total);
+    let remain = total - slice_start;
+    let cap = if limit == 0 { remain } else { limit.min(remain) };
     let mut entities = Vec::with_capacity(cap);
-    for &idx in matched_indices.iter().take(cap) {
+    for &idx in matched_indices.iter().skip(slice_start).take(cap) {
         let mut row = scene.entities[idx].clone();
         if !include_points {
             row.points.clear();
@@ -4186,17 +4194,69 @@ pub fn query_scene_entities_in_scene(
         entities.push(row);
     }
     let returned = entities.len();
+    let has_more = slice_start + returned < total;
     QueryResult {
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
         missing_shx_fonts: scene.missing_shx_fonts.clone(),
         total,
+        offset: slice_start,
         returned,
-        truncated: returned < total || scene.truncated,
+        truncated: has_more || scene.truncated,
+        next_offset: if has_more { Some(slice_start + returned) } else { None },
         depth_truncated_count: scene.depth_truncated_count,
         entities,
     }
+}
+
+/// Query entities inside an already-built `NormalizedScene`.
+pub fn query_scene_entities_in_scene(
+    scene: &NormalizedScene,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    etypes: &[String],
+    block_name: Option<&str>,
+    include_points: bool,
+    limit: usize,
+) -> QueryResult {
+    query_scene_entities_in_scene_paged(
+        scene,
+        bbox,
+        layers,
+        etypes,
+        block_name,
+        include_points,
+        0,
+        limit,
+    )
+}
+
+/// Public API 1 (explicit `auto_rotate` + cursor `offset`): Query normalized entities with RTree spatial filter.
+#[allow(clippy::too_many_arguments)]
+pub fn query_scene_entities_rs_paged(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<[f64; 4]>,
+    layers: &[String],
+    etypes: &[String],
+    block_name: Option<&str>,
+    include_points: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<QueryResult, String> {
+    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
+    Ok(query_scene_entities_in_scene_paged(
+        &scene,
+        bbox,
+        layers,
+        etypes,
+        block_name,
+        include_points,
+        offset,
+        limit,
+    ))
 }
 
 /// Public API 1 (explicit `auto_rotate`): Query normalized entities with RTree spatial filter.
@@ -4212,16 +4272,18 @@ pub fn query_scene_entities_rs_opts(
     include_points: bool,
     limit: usize,
 ) -> Result<QueryResult, String> {
-    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(query_scene_entities_in_scene(
-        &scene,
+    query_scene_entities_rs_paged(
+        path,
+        layout,
+        auto_rotate,
         bbox,
         layers,
         etypes,
         block_name,
         include_points,
+        0,
         limit,
-    ))
+    )
 }
 
 /// Public API 1: Query normalized entities with RTree spatial filter (`auto_rotate = true`).
@@ -4249,12 +4311,13 @@ pub fn query_scene_entities_rs(
     )
 }
 
-/// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) in an already-built scene.
-pub fn list_block_instances_in_scene(
+/// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) with cursor pagination.
+pub fn list_block_instances_in_scene_paged(
     scene: &NormalizedScene,
     block_filter: Option<&str>,
     bbox: Option<[f64; 4]>,
     layer_filter: Option<&str>,
+    offset: usize,
     limit: usize,
 ) -> BlockInstancesResult {
     let blk_pat = block_filter.map(|s| s.to_ascii_lowercase());
@@ -4293,22 +4356,62 @@ pub fn list_block_instances_in_scene(
     }
 
     let total = matched.len();
-    let cap = if limit == 0 { total } else { limit.min(total) };
+    let slice_start = offset.min(total);
+    let remain = total - slice_start;
+    let cap = if limit == 0 { remain } else { limit.min(remain) };
     let instances: Vec<BlockInstanceRow> = matched
         .iter()
+        .skip(slice_start)
         .take(cap)
         .map(|&idx| scene.block_instances[idx].clone())
         .collect();
     let returned = instances.len();
+    let has_more = slice_start + returned < total;
     BlockInstancesResult {
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
         total,
+        offset: slice_start,
         returned,
-        truncated: returned < total || scene.truncated,
+        truncated: has_more || scene.truncated,
+        next_offset: if has_more { Some(slice_start + returned) } else { None },
         instances,
     }
+}
+
+/// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) in an already-built scene.
+pub fn list_block_instances_in_scene(
+    scene: &NormalizedScene,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    limit: usize,
+) -> BlockInstancesResult {
+    list_block_instances_in_scene_paged(scene, block_filter, bbox, layer_filter, 0, limit)
+}
+
+/// Public API 2 (explicit `auto_rotate` + cursor `offset`): List expanded block instances.
+#[allow(clippy::too_many_arguments)]
+pub fn list_block_instances_rs_paged(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    block_filter: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    layer_filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<BlockInstancesResult, String> {
+    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
+    Ok(list_block_instances_in_scene_paged(
+        &scene,
+        block_filter,
+        bbox,
+        layer_filter,
+        offset,
+        limit,
+    ))
 }
 
 /// Public API 2 (explicit `auto_rotate`): List expanded block instances (including MINSERT & ATTRIBs).
@@ -4322,14 +4425,16 @@ pub fn list_block_instances_rs_opts(
     layer_filter: Option<&str>,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(list_block_instances_in_scene(
-        &scene,
+    list_block_instances_rs_paged(
+        path,
+        layout,
+        auto_rotate,
         block_filter,
         bbox,
         layer_filter,
+        0,
         limit,
-    ))
+    )
 }
 
 /// Public API 2: List expanded block instances (`auto_rotate = true`).

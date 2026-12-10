@@ -57,7 +57,9 @@ def test_h01_rebar_and_control_codes_rust(tmp_path: Path, monkeypatch: pytest.Mo
     doc.saveas(str(p))
 
     info = inspect_cad(p)
-    joined = " ".join(r["line"] for r in info["text_rows"])
+    assert "text_rows" not in info
+    assert "entity_rows" not in info
+    joined = " ".join(t["text"] for t in info["texts"])
     for expected in ("Φ(Ⅰ)12", "Φ(Ⅱ)16", "Φ(Ⅲ)25", "Φ(Ⅳ)28", "Φ(R)10", "下划线", "上划线", "Ø50", "°90", "±5", "混凝土"):
         assert expected in joined, f"Missing {expected!r} in {joined!r}"
     assert "%%" not in joined
