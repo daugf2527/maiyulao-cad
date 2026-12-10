@@ -1043,6 +1043,45 @@ pub fn extract_spreadsheet_from_bytes(
         .map(|(kind, sheet_name, grid, _)| (kind, sheet_name, grid))
 }
 
+/// Extract compact content summary + 64-bit FNV-1a fingerprint from an `Ole2Frame`
+/// so revision `diff` detects internal Excel/bitmap payload changes even when bbox stays unchanged.
+pub(crate) fn ole_content_summary_and_hash(ole: &acadrust::entities::Ole2Frame) -> (String, u64) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let fnv_bytes_fn = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= b as u64;
+            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let src_app = fix_mojibake_cjk_latin1(&ole.source_application);
+    fnv_bytes_fn(&mut h, src_app.as_bytes());
+    fnv_bytes_fn(&mut h, &[ole.ole_object_type as u8]);
+    let raw_payload = ole.encoded_payload();
+    fnv_bytes_fn(&mut h, &raw_payload);
+    if let Some((grid, _merges)) = extract_primary_ole_grid_with_merges(ole) {
+        let mut cells: Vec<String> = Vec::new();
+        for row in &grid {
+            for c in row {
+                let t = c.trim();
+                fnv_bytes_fn(&mut h, t.as_bytes());
+                fnv_bytes_fn(&mut h, b"\x1f");
+                if !t.is_empty() && cells.len() < 12 {
+                    cells.push(t.to_string());
+                }
+            }
+            fnv_bytes_fn(&mut h, b"\n");
+        }
+        let summary = if cells.is_empty() {
+            format!("OLE:{src_app}")
+        } else {
+            format!("OLE:{src_app}:{}", cells.join("|"))
+        };
+        (summary, h)
+    } else {
+        (format!("OLE:{src_app}:{}B", raw_payload.len()), h)
+    }
+}
+
 /// Extract the primary (active/visible) compacted & number-formatted grid from a single `Ole2Frame`
 /// for deterministic visual rendering fallback inside `RichSceneIR`.
 pub(crate) fn extract_primary_ole_grid_with_merges(
@@ -3136,13 +3175,13 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                     0x0214 if rec_bytes >= 10 => {
                         // META_MOVETO (y, x)
                         if let (Some(y), Some(x)) = (rd_i16(off + 6), rd_i16(off + 8)) {
-                            cur_pt = (x as f64, -(y as f64));
+                            cur_pt = ((x as f64) - win_org.0, -((y as f64) - win_org.1));
                         }
                     }
                     0x0213 if rec_bytes >= 10 => {
                         // META_LINETO (y, x)
                         if let (Some(y), Some(x)) = (rd_i16(off + 6), rd_i16(off + 8)) {
-                            let np = (x as f64, -(y as f64));
+                            let np = ((x as f64) - win_org.0, -((y as f64) - win_org.1));
                             if !pen_null {
                                 polylines.push((
                                     vec![[cur_pt.0, cur_pt.1], [np.0, np.1]],
@@ -3156,10 +3195,10 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                     0x041B if rec_bytes >= 14 => {
                         // META_RECTANGLE (b, r, t, l)
                         if !pen_null {
-                            let b = rd_i16(off + 6).unwrap_or(0) as f64;
-                            let r = rd_i16(off + 8).unwrap_or(0) as f64;
-                            let t = rd_i16(off + 10).unwrap_or(0) as f64;
-                            let l = rd_i16(off + 12).unwrap_or(0) as f64;
+                            let b = (rd_i16(off + 6).unwrap_or(0) as f64) - win_org.1;
+                            let r = (rd_i16(off + 8).unwrap_or(0) as f64) - win_org.0;
+                            let t = (rd_i16(off + 10).unwrap_or(0) as f64) - win_org.1;
+                            let l = (rd_i16(off + 12).unwrap_or(0) as f64) - win_org.0;
                             polylines.push((
                                 vec![[l, -t], [r, -t], [r, -b], [l, -b]],
                                 true,
@@ -3174,8 +3213,8 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                         if !pen_null && cnt >= 2 && 8 + cnt * 4 <= rec_bytes {
                             let mut pts = Vec::with_capacity(cnt.min(4096));
                             for k in 0..cnt.min(4096) {
-                                let x = rd_i16(off + 8 + k * 4).unwrap_or(0) as f64;
-                                let y = rd_i16(off + 10 + k * 4).unwrap_or(0) as f64;
+                                let x = (rd_i16(off + 8 + k * 4).unwrap_or(0) as f64) - win_org.0;
+                                let y = (rd_i16(off + 10 + k * 4).unwrap_or(0) as f64) - win_org.1;
                                 pts.push([x, -y]);
                             }
                             if pts.len() >= 2 {
@@ -3194,8 +3233,8 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                                 .0
                                 .trim()
                                 .to_string();
-                            let y = rd_i16(off + xy_off).unwrap_or(0) as f64;
-                            let x = rd_i16(off + xy_off + 2).unwrap_or(0) as f64;
+                            let y = (rd_i16(off + xy_off).unwrap_or(0) as f64) - win_org.1;
+                            let x = (rd_i16(off + xy_off + 2).unwrap_or(0) as f64) - win_org.0;
                             if !txt.is_empty() {
                                 texts.push((txt, [x, -y], font_h, text_color));
                             }
@@ -3206,8 +3245,8 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                         let rop = rd_u32(off + 6).unwrap_or(0);
                         let cy = rd_i16(off + 10).unwrap_or(0).abs() as f64;
                         let cx = rd_i16(off + 12).unwrap_or(0).abs() as f64;
-                        let dy = rd_i16(off + 14).unwrap_or(0) as f64;
-                        let dx = rd_i16(off + 16).unwrap_or(0) as f64;
+                        let dy = (rd_i16(off + 14).unwrap_or(0) as f64) - win_org.1;
+                        let dx = (rd_i16(off + 16).unwrap_or(0) as f64) - win_org.0;
                         let draw_col = if rop == 0x0000_0042 {
                             Some([0u8, 0, 0])
                         } else if rop == 0x00F0_0021 && !brush_null && brush_color != [255, 255, 255] {
@@ -3253,8 +3292,8 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                 let rop = rd_u32(off + 6).unwrap_or(0);
                 let cy = rd_i16(off + 16).unwrap_or(0).abs() as f64;
                 let cx = rd_i16(off + 18).unwrap_or(0).abs() as f64;
-                let dy = rd_i16(off + 20).unwrap_or(0) as f64;
-                let dx = rd_i16(off + 22).unwrap_or(0) as f64;
+                let dy = (rd_i16(off + 20).unwrap_or(0) as f64) - win_org.1;
+                let dx = (rd_i16(off + 22).unwrap_or(0) as f64) - win_org.0;
                 let draw_col = if rop == 0x0000_0042 {
                     Some([0u8, 0, 0])
                 } else if rop == 0x00F0_0021 && !brush_null && brush_color != [255, 255, 255] {
@@ -3272,8 +3311,8 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
             }
             0x0A32 if rec_bytes >= 14 => {
                 // META_EXTTEXTOUT: y (i16), x (i16), n (u16), fwOpts (u16), optional rect, string
-                let y = rd_i16(off + 6).unwrap_or(0) as f64;
-                let x = rd_i16(off + 8).unwrap_or(0) as f64;
+                let y = (rd_i16(off + 6).unwrap_or(0) as f64) - win_org.1;
+                let x = (rd_i16(off + 8).unwrap_or(0) as f64) - win_org.0;
                 let n = rd_u16(off + 10).unwrap_or(0) as usize;
                 let opts = rd_u16(off + 12).unwrap_or(0);
                 let str_start = off + if (opts & 0x0006) != 0 { 22 } else { 14 };
@@ -3292,7 +3331,7 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
         }
         off += rec_bytes;
     }
-    let _ = (win_org, win_ext_y);
+    let _ = win_ext_y;
     finish_ole_vector_cmds(None, polylines, texts)
 }
 
@@ -3644,6 +3683,7 @@ mod tests {
             }],
             handle: None,
             space: None,
+            angle_deg: None,
         }
     }
 
@@ -4250,5 +4290,28 @@ mod tests {
         assert_eq!(parsed.polylines.len(), 2, "expected horiz + vert grid lines");
         assert_eq!(parsed.texts.len(), 1);
         assert_eq!(parsed.texts[0].0, "CELL");
+
+        // Non-zero META_SETWINDOWORG (0x020B) must shift coordinates by -win_org
+        let mut wmf_org = vec![0u8; 18];
+        wmf_org[0..2].copy_from_slice(&1u16.to_le_bytes());
+        wmf_org[2..4].copy_from_slice(&9u16.to_le_bytes());
+        wmf_org[4..6].copy_from_slice(&0x0300u16.to_le_bytes());
+        // META_SETWINDOWORG(y_org=100, x_org=50)
+        let mut org_p = Vec::new();
+        org_p.extend_from_slice(&100i16.to_le_bytes());
+        org_p.extend_from_slice(&50i16.to_le_bytes());
+        push_wmf(&mut wmf_org, 0x020B, &org_p);
+        let mut eto2 = Vec::new();
+        eto2.extend_from_slice(&120i16.to_le_bytes()); // y=120 -> 20
+        eto2.extend_from_slice(&80i16.to_le_bytes());  // x=80 -> 30
+        eto2.extend_from_slice(&2u16.to_le_bytes());
+        eto2.extend_from_slice(&0u16.to_le_bytes());
+        eto2.extend_from_slice(b"OK");
+        push_wmf(&mut wmf_org, 0x0A32, &eto2);
+        push_wmf(&mut wmf_org, 0x0000, &[]);
+        let parsed_org = parse_wmf_bytes(&wmf_org).expect("WMF with META_SETWINDOWORG should parse");
+        assert_eq!(parsed_org.texts.len(), 1);
+        assert!((parsed_org.texts[0].1[0] - 30.0).abs() < 1e-6);
+        assert!((parsed_org.texts[0].1[1] - (-20.0)).abs() < 1e-6);
     }
 }

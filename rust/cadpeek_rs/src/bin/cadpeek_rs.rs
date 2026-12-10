@@ -15,8 +15,9 @@ use _rust_core::domains::{
 };
 
 use _rust_core::batch_frames::{
-    batch_catalog_rs, detect_frames_rs, export_frames_unified_with_cad_rs, search_catalog_rs,
-    search_dir_or_catalog_rs, split_frames_export_rs, split_frames_export_with_shx_rs,
+    batch_catalog_rs, detect_frames_from_loaded, detect_frames_rs,
+    export_frames_unified_with_cad_rs, search_catalog_rs, search_dir_or_catalog_rs,
+    split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
 use _rust_core::health_annotate::{
     annotate_review_dxf_with_opts, compute_health_filtered_rs, compute_health_rs, ReviewAnnotation,
@@ -28,24 +29,29 @@ use _rust_core::render::{
     RenderOutcome,
 };
 use _rust_core::scene_ir::{
-    extract_closed_loops_rs_opts, list_block_instances_rs_opts, query_scene_entities_rs_opts,
-    BlockInstancesResult,
+    clear_scene_cache, extract_closed_loops_rs_with_unit_scale, list_block_instances_rs_opts,
+    query_scene_entities_rs_opts, BlockInstancesResult,
 };
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use _rust_core::symbol_match::match_symbol_file_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use _rust_core::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use _rust_core::{
-    inspect_impl, load_cad_doc_cached, search_file_rs, stats_impl, InspectOutput, CORE_VERSION,
+    attach_frames_to_inspect_obj, clear_cad_doc_cache, format_inspect_obj_value, inspect_doc_rs,
+    inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
+    load_cad_doc_cached_with_hit, maybe_trim_heap, search_file_rs, stats_impl_with_measure_opts,
+    InspectOutput, CORE_VERSION,
 };
 use clap::{Args, Parser, Subcommand};
 
 #[cfg(not(target_os = "android"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -79,7 +85,7 @@ AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
        maiyulao-cad render drawing.dwg -o drawing.svg --theme dark --json
        maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
 
-  5. audit / diff / annotate — QA audit (with embedded health score), revision diff & review markup:
+  5. audit / diff / annotate — QA audit (with objective hygiene findings), revision diff & review markup:
        maiyulao-cad audit drawing.dwg --json
        maiyulao-cad diff rev1.dwg rev2.dwg -o redline.jpg --json
        maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
@@ -545,6 +551,12 @@ AI AGENT NOTES:
         /// Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes
         #[arg(long)]
         instances: bool,
+        /// Optional explicit unit override for physical area/length reporting (auto|mm|cm|m|in|ft)
+        #[arg(long)]
+        unit: Option<String>,
+        /// Optional linear scale multiplier (e.g. --scale 20 for 1:20 detail views)
+        #[arg(long)]
+        scale: Option<f64>,
         /// Optional directory to export blocks.csv & layers.csv
         #[arg(long)]
         csv_dir: Option<String>,
@@ -735,14 +747,14 @@ EXAMPLES:
         #[arg(long)]
         json: bool,
     },
-    /// Unified engineering QA audit (with embedded 0-100 health score & grade)
+    /// Unified engineering QA audit (with objective hygiene findings)
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad audit drawing.dwg --json
 AI AGENT NOTES:
   Flags tampered/overridden dimensions (where displayed text disagrees with true CAD geometry),
   binds callout leaders to nearby geometry, computes closed-loop polygon areas, and embeds
-  the 0-100 `health` score/grade/findings object directly in --json output.")]
+  the objective `health` findings object directly in --json output.")]
     Audit {
         /// Path to .dwg or .dxf file
         file: String,
@@ -1014,7 +1026,7 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Compute 0-100 CAD drawing engineering hygiene score & A-F grade with diagnostics
+    /// Report objective CAD drawing engineering hygiene findings and advisories
     #[command(hide = true, after_long_help = "\
 EXAMPLES:
   maiyulao-cad health drawing.dwg --json
@@ -1230,44 +1242,6 @@ fn parse_csv_list(items: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn truncate_json_array(val: Option<&mut Value>, cap: usize) -> (usize, bool) {
-    let Some(Value::Array(arr)) = val else {
-        return (0, false);
-    };
-    let total = arr.len();
-    if total > cap {
-        arr.truncate(cap);
-        (total, true)
-    } else {
-        (total, false)
-    }
-}
-
-fn cap_text_rows_byte_budget(val: Option<&mut Value>, max_bytes: usize) -> bool {
-    let Some(Value::Array(arr)) = val else {
-        return false;
-    };
-    if arr.is_empty() {
-        return false;
-    }
-    let current_bytes = serde_json::to_string_pretty(arr).map(|s| s.len()).unwrap_or(0);
-    if current_bytes <= max_bytes {
-        return false;
-    }
-    let mut kept = 0usize;
-    let mut acc_bytes = 4usize;
-    for item in arr.iter() {
-        let item_len = serde_json::to_string_pretty(item).map(|s| s.len() + 4).unwrap_or(64);
-        if kept > 0 && acc_bytes + item_len > max_bytes {
-            break;
-        }
-        acc_bytes += item_len;
-        kept += 1;
-    }
-    arr.truncate(kept.max(1));
-    true
-}
-
 fn format_inspect_json(
     res: &InspectOutput,
     preview_out: Option<&RenderOutcome>,
@@ -1276,80 +1250,63 @@ fn format_inspect_json(
     include_entities: bool,
     max_texts: usize,
 ) -> Value {
-    let mut val = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("ok".into(), Value::Bool(true));
-        if full {
-            obj.insert("summary_mode".into(), Value::Bool(false));
-            obj.insert("texts_total".into(), json!(res.texts.len()));
-            obj.insert("texts_truncated".into(), Value::Bool(false));
-            obj.insert("dims_total".into(), json!(res.dims.len()));
-            obj.insert("dims_truncated".into(), Value::Bool(false));
-            obj.insert("text_rows_total".into(), json!(res.text_rows.len()));
-            obj.insert("text_rows_truncated".into(), Value::Bool(false));
-            obj.insert(
-                "callout_clusters_total".into(),
-                json!(res.callout_clusters.len()),
-            );
-            obj.insert("callout_clusters_truncated".into(), Value::Bool(false));
-            obj.insert("entity_rows_total".into(), json!(res.entity_rows.len()));
-            obj.insert("entity_rows_omitted".into(), Value::Bool(false));
-        } else {
-            let entity_rows_total = res.entity_rows.len();
-            let entity_rows_omitted = !include_entities;
-            if entity_rows_omitted {
-                obj.remove("entity_rows");
-            }
-            let (texts_total, texts_truncated) =
-                truncate_json_array(obj.get_mut("texts"), max_texts);
-            let (dims_total, dims_truncated) =
-                truncate_json_array(obj.get_mut("dims"), max_texts);
-            let (text_rows_total, mut text_rows_truncated) =
-                truncate_json_array(obj.get_mut("text_rows"), max_texts);
-            if max_texts <= 150 && cap_text_rows_byte_budget(obj.get_mut("text_rows"), 24_000) {
-                text_rows_truncated = true;
-            }
-            let (callout_clusters_total, callout_clusters_truncated) =
-                truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
-
-            obj.insert("summary_mode".into(), Value::Bool(true));
-            obj.insert("texts_total".into(), json!(texts_total));
-            obj.insert("texts_truncated".into(), json!(texts_truncated));
-            obj.insert("dims_total".into(), json!(dims_total));
-            obj.insert("dims_truncated".into(), json!(dims_truncated));
-            obj.insert("text_rows_total".into(), json!(text_rows_total));
-            obj.insert("text_rows_truncated".into(), json!(text_rows_truncated));
-            obj.insert("callout_clusters_total".into(), json!(callout_clusters_total));
-            obj.insert("callout_clusters_truncated".into(), json!(callout_clusters_truncated));
-            obj.insert("entity_rows_total".into(), json!(entity_rows_total));
-            obj.insert("entity_rows_omitted".into(), json!(entity_rows_omitted));
-            obj.insert(
-                "hint".into(),
-                json!("Use --full, --include-entities, --max-texts N, --fields ..., or `search` for targeted lookups."),
-            );
-        }
-
-        if let Some(csv) = fields {
-            let wanted: HashSet<&str> = csv
-                .split(',')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !wanted.is_empty() {
-                obj.retain(|k, _| {
-                    k == "ok"
-                        || k.ends_with("_truncated")
-                        || k.ends_with("_total")
-                        || wanted.contains(k.as_str())
-                });
-            }
-        }
-    }
-
+    let val = format_inspect_obj_value(res, fields, full, max_texts, include_entities);
     json!({
         "inspect": val,
         "preview": preview_out,
     })
+}
+
+fn inspect_all_layouts_payload(
+    file: &str,
+    preview_out: Option<&RenderOutcome>,
+    fields: Option<&str>,
+    full: bool,
+    include_entities: bool,
+    max_texts: usize,
+    no_rotate: bool,
+) -> Result<(InspectOutput, Value), String> {
+    let layout_names = list_target_layouts_for_all_file(file)?;
+    let wants_frames = match fields {
+        None => true,
+        Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
+    };
+    let mut primary_res: Option<InspectOutput> = None;
+    let mut primary_val: Option<Value> = None;
+    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+    for lay in &layout_names {
+        let res = inspect_impl(file, lay, !no_rotate)?;
+        let mut obj_val =
+            format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
+        if wants_frames && res.visible_entities > 0 {
+            if let Ok(fr) = detect_frames_rs(file, lay, !no_rotate) {
+                if let Some(m) = obj_val.as_object_mut() {
+                    attach_frames_to_inspect_obj(m, &fr);
+                }
+            }
+        }
+        if primary_res.is_none() {
+            primary_res = Some(res);
+            primary_val = Some(obj_val.clone());
+        }
+        layouts_data.push(obj_val);
+    }
+    let res0 = primary_res.ok_or_else(|| "EmptyFile: no inspectable layouts found".to_string())?;
+    let mut top_obj = primary_val.unwrap_or_else(|| json!({}));
+    if let Some(m) = top_obj.as_object_mut() {
+        m.insert("multi_layout".into(), Value::Bool(true));
+        m.insert("active_layout".into(), json!("all"));
+        m.insert("layout_count".into(), json!(layouts_data.len()));
+        m.insert("layouts_inspected".into(), Value::Array(layouts_data.clone()));
+        m.insert("layouts_data".into(), Value::Array(layouts_data));
+    }
+    Ok((
+        res0,
+        json!({
+            "inspect": top_obj,
+            "preview": preview_out,
+        }),
+    ))
 }
 
 fn classify_error(msg: &str) -> (&'static str, &'static str) {
@@ -1412,15 +1369,94 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
 }
 
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let s = serde_json::to_string_pretty(val).map_err(|e| format!("json serialize: {e}"))?;
-    println!("{s}");
-    Ok(())
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
+    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
+    writer.flush().map_err(|e| format!("json flush: {e}"))
 }
 
 fn print_json_compact<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let s = serde_json::to_string(val).map_err(|e| format!("json serialize: {e}"))?;
-    println!("{s}");
-    Ok(())
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
+    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
+    writer.flush().map_err(|e| format!("json flush: {e}"))
+}
+
+fn print_inspect_full_streaming(
+    res: &InspectOutput,
+    preview_out: Option<&RenderOutcome>,
+    frames_out: Option<&FramesOutput>,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct FramesSection {
+        frame_count: usize,
+        total_frames_detected: usize,
+        frames_truncated: bool,
+        frames: Value,
+    }
+
+    #[derive(Serialize)]
+    struct InspectFullInner<'a> {
+        ok: bool,
+        #[serde(flatten)]
+        base: &'a InspectOutput,
+        summary_mode: bool,
+        texts_total: usize,
+        texts_truncated: bool,
+        dims_total: usize,
+        dims_truncated: bool,
+        text_rows_total: usize,
+        text_rows_truncated: bool,
+        callout_clusters_total: usize,
+        callout_clusters_truncated: bool,
+        entity_rows_total: usize,
+        entity_rows_omitted: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        multi_frame: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        frames: Option<FramesSection>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sub_views: Option<Value>,
+    }
+
+    #[derive(Serialize)]
+    struct InspectFullEnvelope<'a> {
+        inspect: InspectFullInner<'a>,
+        preview: Option<&'a RenderOutcome>,
+    }
+
+    let inner = InspectFullInner {
+        ok: true,
+        base: res,
+        summary_mode: false,
+        texts_total: res.texts.len(),
+        texts_truncated: false,
+        dims_total: res.dims.len(),
+        dims_truncated: false,
+        text_rows_total: res.text_rows.len(),
+        text_rows_truncated: false,
+        callout_clusters_total: res.callout_clusters.len(),
+        callout_clusters_truncated: false,
+        entity_rows_total: res.entity_rows.len(),
+        entity_rows_omitted: false,
+        multi_frame: frames_out.map(|fr| fr.frame_count > 1),
+        frames: frames_out.map(|fr| FramesSection {
+            frame_count: fr.frame_count,
+            total_frames_detected: fr.total_frames_detected,
+            frames_truncated: fr.frames_truncated,
+            frames: serde_json::to_value(&fr.frames).unwrap_or(Value::Null),
+        }),
+        sub_views: frames_out
+            .filter(|fr| !fr.sub_views.is_empty())
+            .and_then(|fr| serde_json::to_value(&fr.sub_views).ok()),
+    };
+    let env = InspectFullEnvelope {
+        inspect: inner,
+        preview: preview_out,
+    };
+    print_json_pretty(&env)
 }
 
 fn build_doctor_json() -> Value {
@@ -1642,10 +1678,12 @@ fn execute_stats_cmd(
     no_rotate: bool,
     layer: Option<&str>,
     bb: Option<(f64, f64, f64, f64)>,
+    unit: Option<&str>,
+    scale: Option<f64>,
     csv_dir: Option<&str>,
     json: bool,
 ) -> Result<(), String> {
-    let res = stats_impl(file, layout, !no_rotate, layer, bb)?;
+    let res = stats_impl_with_measure_opts(file, layout, !no_rotate, layer, bb, unit, scale)?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
         fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
@@ -1711,9 +1749,11 @@ fn execute_loops_cmd(
     min_area: f64,
     no_vertices: bool,
     limit: usize,
+    unit: Option<&str>,
+    scale: Option<f64>,
     json: bool,
 ) -> Result<(), String> {
-    let res = extract_closed_loops_rs_opts(
+    let res = extract_closed_loops_rs_with_unit_scale(
         file,
         layout,
         !no_rotate,
@@ -1722,6 +1762,8 @@ fn execute_loops_cmd(
         min_area,
         !no_vertices,
         limit,
+        unit,
+        scale,
     )?;
     if json {
         print_json_pretty(&res)?;
@@ -2186,8 +2228,57 @@ fn run() -> Result<(), String> {
                     max_files,
                     json,
                 )?;
+            } else if layout.eq_ignore_ascii_case("all") {
+                let preview_out = if let Some(ref p) = preview {
+                    Some(render_file_ex(
+                        &file,
+                        p,
+                        "auto",
+                        !no_rotate,
+                        &theme,
+                        None,
+                        max_px,
+                        max_kb,
+                        None,
+                        ctb.as_deref(),
+                        grid,
+                    )?)
+                } else {
+                    None
+                };
+                let (res, val) = inspect_all_layouts_payload(
+                    &file,
+                    preview_out.as_ref(),
+                    fields.as_deref(),
+                    full,
+                    include_entities,
+                    max_texts,
+                    no_rotate,
+                )?;
+                if json {
+                    if full || fields.is_some() {
+                        print_json_pretty(&val)?;
+                    } else {
+                        print_json_compact(&val)?;
+                    }
+                } else {
+                    let lc = val
+                        .get("inspect")
+                        .and_then(|v| v.get("layout_count"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1);
+                    println!("File         : {} (multi_layout=all, layouts={})", file, lc);
+                    println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
+                }
             } else {
-                let res = inspect_impl(&file, &layout, !no_rotate)?;
+                let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
+                let res = inspect_doc_rs(
+                    &file,
+                    &cached.doc,
+                    cached.probe.clone(),
+                    &layout,
+                    !no_rotate,
+                )?;
                 let preview_out = if let Some(ref p) = preview {
                     Some(render_file_ex(
                         &file,
@@ -2210,37 +2301,37 @@ fn run() -> Result<(), String> {
                     Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
                 };
                 let frames_out = if wants_frames && res.visible_entities > 0 {
-                    detect_frames_rs(&file, &layout, !no_rotate).ok()
+                    detect_frames_from_loaded(&file, &cached.doc, &res, &layout, !no_rotate).ok()
                 } else {
                     None
                 };
+                drop(cached);
+                clear_cad_doc_cache();
+                clear_scene_cache();
+                maybe_trim_heap(100_000);
                 if json {
-                    let mut val = format_inspect_json(
-                        &res,
-                        preview_out.as_ref(),
-                        fields.as_deref(),
-                        full,
-                        include_entities,
-                        max_texts,
-                    );
-                    if let Some(ref fr) = frames_out {
-                        if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
-                        {
-                            ins_obj.insert(
-                                "frames".into(),
-                                json!({
-                                    "frame_count": fr.frame_count,
-                                    "total_frames_detected": fr.total_frames_detected,
-                                    "frames_truncated": fr.frames_truncated,
-                                    "frames": fr.frames,
-                                }),
-                            );
-                        }
-                    }
-                    if full || fields.is_some() {
-                        print_json_pretty(&val)?;
+                    if full && fields.is_none() {
+                        print_inspect_full_streaming(&res, preview_out.as_ref(), frames_out.as_ref())?;
                     } else {
-                        print_json_compact(&val)?;
+                        let mut val = format_inspect_json(
+                            &res,
+                            preview_out.as_ref(),
+                            fields.as_deref(),
+                            full,
+                            include_entities,
+                            max_texts,
+                        );
+                        if let Some(ref fr) = frames_out {
+                            if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
+                            {
+                                attach_frames_to_inspect_obj(ins_obj, fr);
+                            }
+                        }
+                        if full || fields.is_some() {
+                            print_json_pretty(&val)?;
+                        } else {
+                            print_json_compact(&val)?;
+                        }
                     }
                 } else {
                     println!("File         : {}", file);
@@ -2425,6 +2516,42 @@ fn run() -> Result<(), String> {
                             );
                         }
                     }
+                } else if layout.eq_ignore_ascii_case("all") && !Path::new(&file).is_dir() {
+                    let layout_names = list_target_layouts_for_all_file(&file)?;
+                    let mut hits_all: Vec<Value> = Vec::new();
+                    let mut total_hits = 0usize;
+                    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+                    for lay in &layout_names {
+                        let out = search_file_rs(&file, pattern, regex, lay, !no_rotate, limit.max(1))?;
+                        total_hits += out.hit_count;
+                        for h in &out.hits {
+                            if hits_all.len() < limit.max(1) {
+                                if let Ok(mut hv) = serde_json::to_value(h) {
+                                    if let Some(hm) = hv.as_object_mut() {
+                                        hm.insert("layout".into(), json!(out.active_layout));
+                                    }
+                                    hits_all.push(hv);
+                                }
+                            }
+                        }
+                        layouts_data.push(serde_json::to_value(&out).unwrap_or_else(|_| json!({})));
+                    }
+                    let val = json!({
+                        "ok": true,
+                        "multi_layout": true,
+                        "active_layout": "all",
+                        "layout_count": layouts_data.len(),
+                        "hit_count": total_hits,
+                        "returned_hits": hits_all.len(),
+                        "truncated": total_hits > hits_all.len(),
+                        "hits": hits_all,
+                        "layouts_data": layouts_data,
+                    });
+                    if json {
+                        print_json_pretty(&val)?;
+                    } else {
+                        println!("Layout: all ({} layouts) | Total hits: {}", layout_names.len(), total_hits);
+                    }
                 } else if json && with_axes {
                     let res = search_file_rs(&file, pattern, regex, &layout, !no_rotate, limit.max(1))?;
                     let mut val = serde_json::to_value(&res)
@@ -2441,6 +2568,101 @@ fn run() -> Result<(), String> {
                         limit.max(1),
                         json,
                     )?;
+                }
+            } else if layout.eq_ignore_ascii_case("all") {
+                let layout_names = list_target_layouts_for_all_file(&file)?;
+                let layers = parse_csv_list(&layer);
+                let etypes = parse_csv_list(&entity_type);
+                let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+                let mut merged_items: Vec<Value> = Vec::new();
+                let mut total_matched = 0usize;
+                for lay in &layout_names {
+                    let bb = resolve_bbox_or_norm_opts(
+                        &file,
+                        lay,
+                        !no_rotate,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        true,
+                    )?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                    if instances {
+                        let res = list_block_instances_multi_layer(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            block.as_deref(),
+                            bb,
+                            &layers,
+                            limit,
+                        )?;
+                        total_matched += res.total;
+                        for it in &res.instances {
+                            if merged_items.len() < limit.max(1) {
+                                if let Ok(mut iv) = serde_json::to_value(it) {
+                                    if let Some(im) = iv.as_object_mut() {
+                                        im.insert("layout".into(), json!(res.active_layout));
+                                    }
+                                    merged_items.push(iv);
+                                }
+                            }
+                        }
+                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                    } else {
+                        let res = query_scene_entities_rs_opts(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            bb,
+                            &layers,
+                            &etypes,
+                            block.as_deref(),
+                            include_points,
+                            limit,
+                        )?;
+                        total_matched += res.total;
+                        for it in &res.entities {
+                            if merged_items.len() < limit.max(1) {
+                                if let Ok(mut iv) = serde_json::to_value(it) {
+                                    if let Some(im) = iv.as_object_mut() {
+                                        im.insert("layout".into(), json!(res.active_layout));
+                                    }
+                                    merged_items.push(iv);
+                                }
+                            }
+                        }
+                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                    }
+                }
+                let val = if instances {
+                    json!({
+                        "ok": true,
+                        "multi_layout": true,
+                        "active_layout": "all",
+                        "layout_count": layouts_data.len(),
+                        "total": total_matched,
+                        "returned": merged_items.len(),
+                        "truncated": total_matched > merged_items.len(),
+                        "instances": merged_items,
+                        "layouts_data": layouts_data,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "multi_layout": true,
+                        "active_layout": "all",
+                        "layout_count": layouts_data.len(),
+                        "total": total_matched,
+                        "returned": merged_items.len(),
+                        "truncated": total_matched > merged_items.len(),
+                        "entities": merged_items,
+                        "layouts_data": layouts_data,
+                    })
+                };
+                if json {
+                    print_json_pretty(&val)?;
+                } else {
+                    println!("Layout: all ({} layouts) | Matched: {}", layout_names.len(), total_matched);
                 }
             } else {
                 let bb = resolve_bbox_or_norm_opts(
@@ -2560,54 +2782,139 @@ fn run() -> Result<(), String> {
             min_area,
             no_vertices,
             instances,
+            unit,
+            scale,
             csv_dir,
             limit,
             json,
         } => {
-            let bb = resolve_bbox_or_norm_opts(
-                &file,
-                &layout,
-                !no_rotate,
-                bbox.as_deref(),
-                norm.as_deref(),
-                true,
-            )?;
-            let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let layers = parse_csv_list(&layer);
-            if loops {
-                execute_loops_cmd(
-                    &file,
-                    &layout,
-                    no_rotate,
-                    &layers,
-                    bb_arr,
-                    min_area,
-                    no_vertices,
-                    limit,
-                    json,
-                )?;
-            } else if instances {
-                execute_instances_cmd(
-                    &file,
-                    &layout,
-                    no_rotate,
-                    block.as_deref(),
-                    bb_arr,
-                    &layers,
-                    limit,
-                    json,
-                )?;
-            } else {
+            if layout.eq_ignore_ascii_case("all") {
+                let layout_names = list_target_layouts_for_all_file(&file)?;
+                let layers = parse_csv_list(&layer);
                 let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-                execute_stats_cmd(
+                let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+                let mut total_net_area_cad = 0.0_f64;
+                let mut total_linear_length = 0.0_f64;
+                for lay in &layout_names {
+                    let bb = resolve_bbox_or_norm_opts(
+                        &file,
+                        lay,
+                        !no_rotate,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        true,
+                    )?;
+                    let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                    if loops {
+                        let res = extract_closed_loops_rs_with_unit_scale(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            &layers,
+                            bb_arr,
+                            min_area,
+                            !no_vertices,
+                            limit,
+                            unit.as_deref(),
+                            scale,
+                        )?;
+                        total_net_area_cad += res.total_net_area;
+                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                    } else if instances {
+                        let res = list_block_instances_multi_layer(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            block.as_deref(),
+                            bb_arr,
+                            &layers,
+                            limit,
+                        )?;
+                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                    } else {
+                        let res = stats_impl_with_measure_opts(
+                            &file,
+                            lay,
+                            !no_rotate,
+                            layer_csv.as_deref(),
+                            bb,
+                            unit.as_deref(),
+                            scale,
+                        )?;
+                        total_net_area_cad += res.total_net_area;
+                        total_linear_length += res.total_linear_length;
+                        layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
+                    }
+                }
+                let val = json!({
+                    "ok": true,
+                    "multi_layout": true,
+                    "active_layout": "all",
+                    "layout_count": layouts_data.len(),
+                    "total_net_area": total_net_area_cad,
+                    "total_linear_length": total_linear_length,
+                    "layouts_data": layouts_data,
+                });
+                if json {
+                    print_json_pretty(&val)?;
+                } else {
+                    println!(
+                        "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:.2}",
+                        layout_names.len(),
+                        total_linear_length,
+                        total_net_area_cad
+                    );
+                }
+            } else {
+                let bb = resolve_bbox_or_norm_opts(
                     &file,
                     &layout,
-                    no_rotate,
-                    layer_csv.as_deref(),
-                    bb,
-                    csv_dir.as_deref(),
-                    json,
+                    !no_rotate,
+                    bbox.as_deref(),
+                    norm.as_deref(),
+                    true,
                 )?;
+                let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                let layers = parse_csv_list(&layer);
+                if loops {
+                    execute_loops_cmd(
+                        &file,
+                        &layout,
+                        no_rotate,
+                        &layers,
+                        bb_arr,
+                        min_area,
+                        no_vertices,
+                        limit,
+                        unit.as_deref(),
+                        scale,
+                        json,
+                    )?;
+                } else if instances {
+                    execute_instances_cmd(
+                        &file,
+                        &layout,
+                        no_rotate,
+                        block.as_deref(),
+                        bb_arr,
+                        &layers,
+                        limit,
+                        json,
+                    )?;
+                } else {
+                    let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
+                    execute_stats_cmd(
+                        &file,
+                        &layout,
+                        no_rotate,
+                        layer_csv.as_deref(),
+                        bb,
+                        unit.as_deref(),
+                        scale,
+                        csv_dir.as_deref(),
+                        json,
+                    )?;
+                }
             }
         }
         Commands::Render(boxed) => {
@@ -2779,6 +3086,8 @@ fn run() -> Result<(), String> {
                 min_area,
                 no_vertices,
                 limit,
+                None,
+                None,
                 json,
             )?;
         }
@@ -2960,6 +3269,8 @@ fn run() -> Result<(), String> {
                     no_rotate,
                     layer.as_deref(),
                     bb,
+                    None,
+                    None,
                     csv_dir.as_deref(),
                     json,
                 )?;
@@ -2977,62 +3288,120 @@ fn run() -> Result<(), String> {
             json,
         } => {
             let layers = parse_csv_list(&layer);
-            let bbox_arr = resolve_bbox_or_norm_opts(
-                &file,
-                &layout,
-                !no_rotate,
-                bbox.as_deref(),
-                norm.as_deref(),
-                true,
-            )?
-            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let res = audit_impl_opts(&file, &layout, !no_rotate, bbox_arr, &layers)?;
-            let health = compute_health_filtered_rs(&file, &layout, !no_rotate, bbox_arr, &layers)?;
-            if json {
-                let health_val = serde_json::to_value(&health)
-                    .map_err(|e| format!("Failed serializing health result: {e}"))?;
-                let mut val = serde_json::to_value(&res)
-                    .map_err(|e| format!("Failed serializing audit result: {e}"))?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("domain".into(), json!(domain));
-                    obj.insert("health".into(), health_val);
-                    enrich_audit_json_with_domain_filtered(
-                        obj, &file, &layout, !no_rotate, &domain, bbox_arr, &layers,
-                    )?;
+            if layout.eq_ignore_ascii_case("all") {
+                let layout_names = list_target_layouts_for_all_file(&file)?;
+                let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
+                let mut total_dims = 0usize;
+                let mut total_anomalies = 0usize;
+                for lay in &layout_names {
+                    let bbox_arr = resolve_bbox_or_norm_opts(
+                        &file,
+                        lay,
+                        !no_rotate,
+                        bbox.as_deref(),
+                        norm.as_deref(),
+                        true,
+                    )?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                    let res = audit_impl_opts(&file, lay, !no_rotate, bbox_arr, &layers)?;
+                    let health = compute_health_filtered_rs(&file, lay, !no_rotate, bbox_arr, &layers)?;
+                    total_dims += res.total_dims;
+                    total_anomalies += res.dim_anomalies.len();
+                    let health_val = serde_json::to_value(&health)
+                        .map_err(|e| format!("Failed serializing health result: {e}"))?;
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("domain".into(), json!(domain));
+                        obj.insert("health".into(), health_val);
+                        enrich_audit_json_with_domain_filtered(
+                            obj, &file, lay, !no_rotate, &domain, bbox_arr, &layers,
+                        )?;
+                    }
+                    if with_axes {
+                        attach_axis_locations_to_json(&mut val, &file, lay, !no_rotate)?;
+                    }
+                    layouts_data.push(val);
                 }
-                if with_axes {
-                    attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                let out_val = json!({
+                    "ok": true,
+                    "multi_layout": true,
+                    "active_layout": "all",
+                    "layout_count": layouts_data.len(),
+                    "domain": domain,
+                    "total_dims": total_dims,
+                    "dim_anomalies_total": total_anomalies,
+                    "layouts_data": layouts_data,
+                });
+                if json {
+                    print_json_pretty(&out_val)?;
+                } else {
+                    println!(
+                        "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={}",
+                        layout_names.len(),
+                        domain,
+                        total_dims,
+                        total_anomalies
+                    );
                 }
-                print_json_pretty(&val)?;
             } else {
-                println!(
-                    "Audit Layout: {} [domain={}] | Health: {}/100 (Grade {}) | Dims: {} (anomalies: {}) | Leaders bound: {}",
-                    res.active_layout,
-                    domain,
-                    health.score,
-                    health.grade,
-                    res.total_dims,
-                    res.dim_anomalies.len(),
-                    res.leader_bindings.len()
-                );
-                println!(
-                    "Topology    : {} open segments -> {} stitched cycles | i_overlay shapes: {} | net area: {:.2}",
-                    res.open_segments_processed,
-                    res.stitched_open_cycles,
-                    res.overlay_shapes_count,
-                    res.total_net_area_cad
-                );
-                for a in res.dim_anomalies.iter().take(15) {
+                let bbox_arr = resolve_bbox_or_norm_opts(
+                    &file,
+                    &layout,
+                    !no_rotate,
+                    bbox.as_deref(),
+                    norm.as_deref(),
+                    true,
+                )?
+                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                let res = audit_impl_opts(&file, &layout, !no_rotate, bbox_arr, &layers)?;
+                let health = compute_health_filtered_rs(&file, &layout, !no_rotate, bbox_arr, &layers)?;
+                if json {
+                    let health_val = serde_json::to_value(&health)
+                        .map_err(|e| format!("Failed serializing health result: {e}"))?;
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("domain".into(), json!(domain));
+                        obj.insert("health".into(), health_val);
+                        enrich_audit_json_with_domain_filtered(
+                            obj, &file, &layout, !no_rotate, &domain, bbox_arr, &layers,
+                        )?;
+                    }
+                    if with_axes {
+                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                    }
+                    print_json_pretty(&val)?;
+                } else {
                     println!(
-                        "  [DIM {}] handle={} shown=\"{}\" measured={:.2} ratio={:?}",
-                        a.severity, a.handle, a.shown, a.measured_cad, a.ratio
+                        "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                        res.active_layout,
+                        domain,
+                        health.status,
+                        health.finding_count,
+                        res.total_dims,
+                        res.dim_anomalies.len(),
+                        res.leader_bindings.len()
                     );
-                }
-                for ac in res.area_checks.iter().take(10) {
                     println!(
-                        "  [AREA {}] claimed={:.2} m2 matched={:?} diff={:?}% ({})",
-                        ac.status, ac.claimed_m2, ac.matched_loop_area_m2, ac.rel_diff_pct, ac.text
+                        "Topology    : {} open segments -> {} stitched cycles | i_overlay shapes: {} | net area: {:.2}",
+                        res.open_segments_processed,
+                        res.stitched_open_cycles,
+                        res.overlay_shapes_count,
+                        res.total_net_area_cad
                     );
+                    for a in res.dim_anomalies.iter().take(15) {
+                        println!(
+                            "  [DIM {}] handle={} shown=\"{}\" measured={:.2} ratio={:?}",
+                            a.severity, a.handle, a.shown, a.measured_cad, a.ratio
+                        );
+                    }
+                    for ac in res.area_checks.iter().take(10) {
+                        println!(
+                            "  [AREA {}] claimed={:.2} m2 matched={:?} diff={:?}% ({})",
+                            ac.status, ac.claimed_m2, ac.matched_loop_area_m2, ac.rel_diff_pct, ac.text
+                        );
+                    }
                 }
             }
         }
@@ -3344,10 +3713,10 @@ fn run() -> Result<(), String> {
                 print_json_pretty(&res)?;
             } else {
                 println!(
-                    "Health [{}]: {}/100 (Grade {}) | visible={}, texts={}, tables={}, oda_fallback={}",
+                    "Health [{}]: {} ({} findings) | visible={}, texts={}, tables={}, oda_fallback={}",
                     res.layout,
-                    res.score,
-                    res.grade,
+                    res.status,
+                    res.finding_count,
                     res.visible_entities,
                     res.text_count,
                     res.table_count,
@@ -3355,8 +3724,8 @@ fn run() -> Result<(), String> {
                 );
                 for f in &res.findings {
                     println!(
-                        "  [{} | {} | -{}] {} -> {}",
-                        f.severity, f.code, f.deduction, f.message, f.recommendation
+                        "  [{} | {} | count={}] {} -> {}",
+                        f.severity, f.code, f.count, f.message, f.recommendation
                     );
                 }
             }
@@ -3685,6 +4054,7 @@ mod tests {
                     layer: "0".to_string(),
                     aci: 7,
                     handle: None,
+                    ..Default::default()
                 })
                 .collect(),
             native_tables: Vec::new(),
@@ -3709,6 +4079,7 @@ mod tests {
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
+            dynamic_fields: Vec::new(),
         };
 
         let val = format_inspect_json(&out, None, Some("bbox"), false, false, 2);

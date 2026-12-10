@@ -15,6 +15,7 @@ pub(crate) mod hatch_table;
 pub mod health_annotate;
 pub mod mcp_stdio;
 pub mod pdf_export;
+pub mod protocol;
 pub mod render;
 pub mod rich_ir;
 pub mod scene_ir;
@@ -300,6 +301,76 @@ pub(crate) fn resolve_field_object_text(doc: &CadDocument, h: Handle, depth: usi
         }
         _ => String::new(),
     }
+}
+
+/// Resolve an `INSERT`'s effective block definition name, recovering the parent
+/// dynamic block name for anonymous `*U...` instances via `AcDbBlockRepBTag` /
+/// `dynamic_definition_for_insert` / `dynamic_block_definition`.
+pub(crate) fn resolve_effective_block_name_rs(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+) -> (String, bool) {
+    let find_name_by_handle = |h: Handle| -> Option<String> {
+        doc.block_records
+            .iter()
+            .find(|br| br.handle == h)
+            .map(|br| br.name.clone())
+            .filter(|n| !n.trim().is_empty())
+    };
+    if let Some(def_h) = doc.dynamic_definition_for_insert(ins.common.handle) {
+        if let Some(name) = find_name_by_handle(def_h) {
+            return (name, true);
+        }
+    }
+    if let Some(br) = doc.block_records.get(&ins.block_name) {
+        if let Some(def_h) = doc.dynamic_block_definition(br.handle) {
+            if let Some(name) = find_name_by_handle(def_h) {
+                return (name, true);
+            }
+        }
+        if doc.is_dynamic_block(br.handle)
+            || (br.is_anonymous() && ins.block_name.starts_with("*U"))
+        {
+            return (ins.block_name.clone(), true);
+        }
+    }
+    let is_anon_dyn = ins.block_name.starts_with("*U");
+    (ins.block_name.clone(), is_anon_dyn)
+}
+
+/// Extract structured `ACAD_FIELD` formula/reference records from `doc.objects`.
+pub(crate) fn collect_dynamic_fields_rs(doc: &CadDocument) -> Vec<DynamicFieldItem> {
+    const MAX_FIELDS: usize = 4096;
+    let mut out = Vec::new();
+    for obj in doc.objects.values() {
+        let ObjectType::Field(f) = obj else {
+            continue;
+        };
+        let value = resolve_field_object_text(doc, f.handle, 0);
+        let code = f.code.trim().to_string();
+        if value.is_empty() && code.is_empty() {
+            continue;
+        }
+        let owner_handle = (!f.owner.is_null()).then(|| format!("{:X}", f.owner.value()));
+        let referenced_handles: Vec<String> = f
+            .referenced_objects
+            .iter()
+            .filter(|h| !h.is_null())
+            .map(|h| format!("{:X}", h.value()))
+            .collect();
+        out.push(DynamicFieldItem {
+            handle: format!("{:X}", f.handle.value()),
+            owner_handle,
+            evaluator_id: f.evaluator_id.clone(),
+            code,
+            format: f.format.clone(),
+            value,
+            referenced_handles,
+        });
+    }
+    out.sort_by(|a, b| a.handle.cmp(&b.handle));
+    out.truncate(MAX_FIELDS);
+    out
 }
 
 pub(crate) fn resolve_table_cell_text(
@@ -858,7 +929,7 @@ pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
 // ---------------------------------------------------------------------------
 // Document loading (native DWG or DXF) with panic guard & Tianzheng probe
 // ---------------------------------------------------------------------------
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 pub struct ProbeInfo {
     pub version_code: Option<String>,
     pub tianzheng_suspected: bool,
@@ -1374,6 +1445,32 @@ pub fn layout_entities<'a>(doc: &'a CadDocument, block_handle: Handle) -> Vec<&'
         .collect()
 }
 
+pub fn list_target_layouts_for_all(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (raw_name, br_h) in collect_layouts(doc) {
+        let vis = layout_entities(doc, br_h)
+            .into_iter()
+            .filter(|e| entity_is_visible(e, layer_states))
+            .count();
+        if vis > 0 {
+            out.push(raw_name);
+        }
+    }
+    if out.is_empty() {
+        out.push("Model".to_string());
+    }
+    out
+}
+
+pub fn list_target_layouts_for_all_file(path_str: &str) -> Result<Vec<String>, String> {
+    let cached = load_cad_doc_cached(path_str)?;
+    let ls = build_layer_states(&cached.doc);
+    Ok(list_target_layouts_for_all(&cached.doc, &ls))
+}
+
 pub fn resolve_active_layout<'a>(
     doc: &'a CadDocument,
     layout_arg: &str,
@@ -1846,7 +1943,7 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::Unknown(_) | EntityType::Extended(_) => {
-            if let Some(dec) = crate::domains::tarch::decode_single_tarch_dxf_entity(e) {
+            if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
                 if let Some(b) = dec.bbox_2d() {
                     if is_finite_box(b) {
                         return Some(b);
@@ -2336,10 +2433,13 @@ pub(crate) fn compute_smart_bbox_rs(boxes: &[(f64, f64, f64, f64)]) -> Option<BB
 pub(crate) fn compute_smart_bbox_unrounded_rs(
     boxes: &[(f64, f64, f64, f64)],
 ) -> Option<(f64, f64, f64, f64)> {
+    use rstar::primitives::{GeomWithData, Rectangle};
+    use rstar::{RTree, AABB};
+
     if boxes.is_empty() {
         return None;
     }
-    if boxes.len() < 12 {
+    if boxes.len() < 8 {
         let mut xmin = f64::INFINITY;
         let mut ymin = f64::INFINITY;
         let mut xmax = f64::NEG_INFINITY;
@@ -2353,243 +2453,184 @@ pub(crate) fn compute_smart_bbox_unrounded_rs(
         return Some((xmin, ymin, xmax, ymax));
     }
 
-    // Match Python cadpeek.geometry.compute_smart_bbox: P10-P90 fence + 5-iter gap trim on endpoint coords
-    let mut pts_x: Vec<f64> = Vec::with_capacity(boxes.len() * 2);
-    let mut pts_y: Vec<f64> = Vec::with_capacity(boxes.len() * 2);
+    // Rotation-invariant isolated far-outlier filter:
+    // 1) Measure median entity diagonal span & dense P10..P90 core diagonal.
+    // 2) Cluster entities into 2D connected components via R*-Tree.
+    // 3) Reject ONLY tiny isolated dots/slivers (`diag < median_entity_span * 0.05`) that lie
+    //    `> 8 * main_cluster_diag` outside the main cluster. Any continuous geometry or rotated
+    //    frame border (even rotated 35 deg or spanning 85% blank space) is 100% preserved.
+    let n = boxes.len();
+    let mut diags: Vec<f64> = Vec::with_capacity(n);
+    let mut pts_x: Vec<f64> = Vec::with_capacity(n * 2);
+    let mut pts_y: Vec<f64> = Vec::with_capacity(n * 2);
     for &(x0, y0, x1, y1) in boxes {
+        let d = (x1 - x0).hypot(y1 - y0);
+        if d.is_finite() && d > 1e-9 {
+            diags.push(d);
+        }
         pts_x.push(x0);
         pts_x.push(x1);
         pts_y.push(y0);
         pts_y.push(y1);
     }
+    let median_entity_span = if diags.is_empty() {
+        1e-6
+    } else {
+        diags.sort_by(|a, b| a.total_cmp(b));
+        diags[diags.len() / 2]
+    };
+
     pts_x.sort_by(|a, b| a.total_cmp(b));
     pts_y.sort_by(|a, b| a.total_cmp(b));
+    let p25_x = pts_x[pts_x.len() / 4];
+    let p75_x = pts_x[((pts_x.len() * 3) / 4).min(pts_x.len() - 1)];
+    let p25_y = pts_y[pts_y.len() / 4];
+    let p75_y = pts_y[((pts_y.len() * 3) / 4).min(pts_y.len() - 1)];
+    let core_diag = (p75_x - p25_x).hypot(p75_y - p25_y).max(median_entity_span);
 
-    // Spatially deduplicate 1D endpoint projections before P10..P90 so a dense cluster of
-    // 3,000 overlapping hatches/rebar polylines in one corner cannot outvote the rest of the sheet!
-    let dedup_1d = |sorted: &[f64]| -> Vec<f64> {
-        let len = sorted.len();
-        if len < 24 {
-            return sorted.to_vec();
-        }
-        let q02 = sorted[len / 50];
-        let q98 = sorted[((len * 49) / 50).min(len - 1)];
-        let tol = ((q98 - q02) * 0.004).max(1e-9);
-        let mut out = Vec::with_capacity(256);
-        let mut last = f64::NEG_INFINITY;
-        for &v in sorted {
-            if v - last >= tol {
-                out.push(v);
-                last = v;
-            }
-        }
-        if out.len() >= 10 {
-            out
+    let cluster_tol = (core_diag * 0.25).max(median_entity_span * 10.0).max(1e-6);
+    let cell_sz = (cluster_tol * 0.25).max(1e-6);
+    struct SeedAcc {
+        count: usize,
+        bb: (f64, f64, f64, f64),
+    }
+    let mut seed_map: HashMap<(u8, i64, i64, i64, i64), usize> = HashMap::new();
+    let mut seeds: Vec<SeedAcc> = Vec::new();
+    let mut box_to_seed: Vec<usize> = Vec::with_capacity(n);
+    let q_cell = |v: f64| -> i64 { (v / cell_sz).floor().clamp(-1e12, 1e12) as i64 };
+    for &(x0, y0, x1, y1) in boxes {
+        let key = if (x1 - x0).max(y1 - y0) <= cell_sz {
+            let cx = 0.5 * (x0 + x1);
+            let cy = 0.5 * (y0 + y1);
+            (0u8, q_cell(cx), q_cell(cy), 0i64, 0i64)
         } else {
-            sorted.to_vec()
+            (1u8, q_cell(x0), q_cell(y0), q_cell(x1), q_cell(y1))
+        };
+        let sid = match seed_map.get(&key) {
+            Some(&idx) => {
+                let s = &mut seeds[idx];
+                s.count += 1;
+                s.bb.0 = s.bb.0.min(x0);
+                s.bb.1 = s.bb.1.min(y0);
+                s.bb.2 = s.bb.2.max(x1);
+                s.bb.3 = s.bb.3.max(y1);
+                idx
+            }
+            None => {
+                let idx = seeds.len();
+                seed_map.insert(key, idx);
+                seeds.push(SeedAcc {
+                    count: 1,
+                    bb: (x0, y0, x1, y1),
+                });
+                idx
+            }
+        };
+        box_to_seed.push(sid);
+    }
+    let m = seeds.len();
+    let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = seeds
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            GeomWithData::new(Rectangle::from_corners([s.bb.0, s.bb.1], [s.bb.2, s.bb.3]), i)
+        })
+        .collect();
+    let rt = RTree::bulk_load(rt_items);
+    let mut parent: Vec<usize> = (0..m).collect();
+    fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
         }
+        x
+    }
+    for (i, s) in seeds.iter().enumerate() {
+        let (x0, y0, x1, y1) = s.bb;
+        let env = AABB::from_corners([x0 - cluster_tol, y0 - cluster_tol], [x1 + cluster_tol, y1 + cluster_tol]);
+        for hit in rt.locate_in_envelope_intersecting(env) {
+            let j = hit.data;
+            if j > i {
+                let ri = uf_find(&mut parent, i);
+                let rj = uf_find(&mut parent, j);
+                if ri != rj {
+                    parent[rj] = ri;
+                }
+            }
+        }
+    }
+
+    struct CompBox {
+        count: usize,
+        bb: (f64, f64, f64, f64),
+    }
+    let mut comps: HashMap<usize, CompBox> = HashMap::new();
+    for (i, s) in seeds.iter().enumerate() {
+        let root = uf_find(&mut parent, i);
+        let ent = comps.entry(root).or_insert(CompBox {
+            count: 0,
+            bb: s.bb,
+        });
+        ent.count += s.count;
+        ent.bb.0 = ent.bb.0.min(s.bb.0);
+        ent.bb.1 = ent.bb.1.min(s.bb.1);
+        ent.bb.2 = ent.bb.2.max(s.bb.2);
+        ent.bb.3 = ent.bb.3.max(s.bb.3);
+    }
+
+    let (main_count, main_bb) = comps
+        .values()
+        .max_by(|a, b| {
+            a.count.cmp(&b.count).then_with(|| {
+                let aa = (a.bb.2 - a.bb.0) * (a.bb.3 - a.bb.1);
+                let ba = (b.bb.2 - b.bb.0) * (b.bb.3 - b.bb.1);
+                aa.total_cmp(&ba)
+            })
+        })
+        .map(|c| (c.count, c.bb))
+        .unwrap_or((n, (p25_x, p25_y, p75_x, p75_y)));
+    let main_cluster_diag = (main_bb.2 - main_bb.0)
+        .hypot(main_bb.3 - main_bb.1)
+        .max(core_diag)
+        .max(1e-6);
+
+    let rect_dist = |b: (f64, f64, f64, f64), m: (f64, f64, f64, f64)| -> f64 {
+        let dx = (m.0 - b.2).max(0.0).max(b.0 - m.2);
+        let dy = (m.1 - b.3).max(0.0).max(b.1 - m.3);
+        dx.hypot(dy)
     };
-    let ux = dedup_1d(&pts_x);
-    let uy = dedup_1d(&pts_y);
-    let nx = ux.len();
-    let ny = uy.len();
-    let p10_x = ux[nx / 10];
-    let p90_x = ux[((nx * 9) / 10).min(nx - 1)];
-    let p10_y = uy[ny / 10];
-    let p90_y = uy[((ny * 9) / 10).min(ny - 1)];
-    let raw_w = (pts_x[pts_x.len() - 1] - pts_x[0]).abs();
-    let raw_h = (pts_y[pts_y.len() - 1] - pts_y[0]).abs();
-    let span_x = (p90_x - p10_x).max(raw_w * 0.01).max(1e-9);
-    let span_y = (p90_y - p10_y).max(raw_h * 0.01).max(1e-9);
-    // Preserve standard drawing frames/title blocks around elongated horizontal/vertical diagrams
-    let ref_span_x = span_x.max(span_y * 0.45);
-    let ref_span_y = span_y.max(span_x * 0.45);
 
-    let mut lo_x = p10_x - ref_span_x * 1.8;
-    let mut hi_x = p90_x + ref_span_x * 1.8;
-    let mut lo_y = p10_y - ref_span_y * 1.8;
-    let mut hi_y = p90_y + ref_span_y * 1.8;
+    let tiny_diag_thresh = median_entity_span * 0.05;
+    let far_dist_thresh = 8.0 * main_cluster_diag;
+    let remote_island_thresh = 20.0 * main_cluster_diag;
 
-    // Preserve enclosing sheet borders around sparse-corner sheets (e.g. right-aligned title-block templates)
-    // when >= 2 widely separated edge lines bridge from the dense core across [lo_x..hi_x] / [lo_y..hi_y].
-    let core_h = (p90_y - p10_y).max(raw_h * 0.5).max(1e-9);
-    let core_w = (p90_x - p10_x).max(raw_w * 0.5).max(1e-9);
-    let max_frame_w = core_h.max(span_y) * 6.0;
-    let max_frame_h = core_w.max(span_x) * 6.0;
-    let mut left_br = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
-    let mut right_br = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut bot_br = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
-    let mut top_br = (f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &(bx0, by0, bx1, by1) in boxes {
-        if by1 >= lo_y && by0 <= hi_y && (bx1 - bx0) <= max_frame_w && (by1 - by0) <= core_h * 0.15 {
-            if bx0 < lo_x && bx1 >= p10_x {
-                left_br.0 = left_br.0.min(by0);
-                left_br.1 = left_br.1.max(by1);
-                left_br.2 = left_br.2.min(bx0);
-            }
-            if bx1 > hi_x && bx0 <= p90_x {
-                right_br.0 = right_br.0.min(by0);
-                right_br.1 = right_br.1.max(by1);
-                right_br.2 = right_br.2.max(bx1);
-            }
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut kept = 0usize;
+    for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+        let root = uf_find(&mut parent, box_to_seed[i]);
+        let comp = &comps[&root];
+        let d = (x1 - x0).hypot(y1 - y0);
+        let is_tiny_far = d < tiny_diag_thresh && rect_dist((x0, y0, x1, y1), main_bb) > far_dist_thresh;
+        let is_remote_stray_island = comp.count <= 2
+            && comp.count * 8 <= main_count
+            && rect_dist(comp.bb, main_bb) > remote_island_thresh;
+        if is_tiny_far || is_remote_stray_island {
+            continue;
         }
-        if bx1 >= lo_x && bx0 <= hi_x && (by1 - by0) <= max_frame_h && (bx1 - bx0) <= core_w * 0.15 {
-            if by0 < lo_y && by1 >= p10_y {
-                bot_br.0 = bot_br.0.min(bx0);
-                bot_br.1 = bot_br.1.max(bx1);
-                bot_br.2 = bot_br.2.min(by0);
-            }
-            if by1 > hi_y && by0 <= p90_y {
-                top_br.0 = top_br.0.min(bx0);
-                top_br.1 = top_br.1.max(bx1);
-                top_br.2 = top_br.2.max(by1);
-            }
-        }
+        xmin = xmin.min(x0);
+        ymin = ymin.min(y0);
+        xmax = xmax.max(x1);
+        ymax = ymax.max(y1);
+        kept += 1;
     }
-    if left_br.2.is_finite() && (left_br.1 - left_br.0) >= core_h * 0.65 {
-        lo_x = lo_x.min(left_br.2);
+    if kept == 0 {
+        return Some(main_bb);
     }
-    if right_br.2.is_finite() && (right_br.1 - right_br.0) >= core_h * 0.65 {
-        hi_x = hi_x.max(right_br.2);
-    }
-    if bot_br.2.is_finite() && (bot_br.1 - bot_br.0) >= core_w * 0.65 {
-        lo_y = lo_y.min(bot_br.2);
-    }
-    if top_br.2.is_finite() && (top_br.1 - top_br.0) >= core_w * 0.65 {
-        hi_y = hi_y.max(top_br.2);
-    }
-
-    let mut cur_x: Vec<f64> = pts_x.iter().copied().filter(|&x| x >= lo_x && x <= hi_x).collect();
-    if cur_x.len() < 4 {
-        cur_x = pts_x;
-    }
-    let mut cur_y: Vec<f64> = pts_y.iter().copied().filter(|&y| y >= lo_y && y <= hi_y).collect();
-    if cur_y.len() < 4 {
-        cur_y = pts_y;
-    }
-
-    for _ in 0..5 {
-        if cur_x.len() < 6 || cur_y.len() < 6 {
-            break;
-        }
-        let w = cur_x[cur_x.len() - 1] - cur_x[0];
-        let h = cur_y[cur_y.len() - 1] - cur_y[0];
-        if w <= 1e-9 || h <= 1e-9 {
-            break;
-        }
-        let mut changed = false;
-
-        let mut gx = 0.0f64;
-        let mut ix = 0usize;
-        for i in 0..(cur_x.len() - 1) {
-            let g = cur_x[i + 1] - cur_x[i];
-            if g > gx {
-                gx = g;
-                ix = i + 1;
-            }
-        }
-        let lx = ix;
-        let rx = cur_x.len() - ix;
-        let maj_x = (lx.max(rx) as f64) / (cur_x.len() as f64);
-        if (w / h > 7.0 && gx > w * 0.35)
-            || (gx > w * 0.45 && maj_x >= 0.72)
-            || (gx > w * 0.28 && maj_x >= 0.88)
-            || (gx > w * 0.14 && maj_x >= 0.985)
-        {
-            let gap_lo = cur_x[ix - 1];
-            let gap_hi = cur_x[ix];
-            let cy0 = cur_y[0];
-            let cy1 = cur_y[cur_y.len() - 1];
-            let ch = (cy1 - cy0).max(1e-9);
-            let mut br_y_min = f64::INFINITY;
-            let mut br_y_max = f64::NEG_INFINITY;
-            let mut br_count = 0usize;
-            for &(bx0, by0, bx1, by1) in boxes {
-                if by1 < cy0 - ch * 0.05 || by0 > cy1 + ch * 0.05 {
-                    continue;
-                }
-                if bx0 <= gap_lo + 1e-6
-                    && bx1 >= gap_hi - 1e-6
-                    && (bx1 - bx0) >= w * 0.65
-                {
-                    br_count += 1;
-                    br_y_min = br_y_min.min(by0);
-                    br_y_max = br_y_max.max(by1);
-                }
-            }
-            let frame_enclosing_x =
-                br_count >= 1 && (br_y_max - br_y_min) >= ch * 0.65;
-            if !frame_enclosing_x {
-                if lx >= rx {
-                    cur_x.truncate(ix);
-                } else {
-                    cur_x = cur_x.split_off(ix);
-                }
-                changed = true;
-            }
-        }
-
-        let mut gy = 0.0f64;
-        let mut iy = 0usize;
-        for i in 0..(cur_y.len() - 1) {
-            let g = cur_y[i + 1] - cur_y[i];
-            if g > gy {
-                gy = g;
-                iy = i + 1;
-            }
-        }
-        let by = iy;
-        let ty = cur_y.len() - iy;
-        let maj_y = (by.max(ty) as f64) / (cur_y.len() as f64);
-        if (h / w > 7.0 && gy > h * 0.35)
-            || (gy > h * 0.45 && maj_y >= 0.72)
-            || (gy > h * 0.28 && maj_y >= 0.88)
-            || (gy > h * 0.14 && maj_y >= 0.985)
-        {
-            let gap_lo = cur_y[iy - 1];
-            let gap_hi = cur_y[iy];
-            let cx0 = cur_x[0];
-            let cx1 = cur_x[cur_x.len() - 1];
-            let cw = (cx1 - cx0).max(1e-9);
-            let mut br_x_min = f64::INFINITY;
-            let mut br_x_max = f64::NEG_INFINITY;
-            let mut br_count = 0usize;
-            for &(bx0, by0, bx1, by1) in boxes {
-                if bx1 < cx0 - cw * 0.05 || bx0 > cx1 + cw * 0.05 {
-                    continue;
-                }
-                if by0 <= gap_lo + 1e-6
-                    && by1 >= gap_hi - 1e-6
-                    && (by1 - by0) >= h * 0.65
-                {
-                    br_count += 1;
-                    br_x_min = br_x_min.min(bx0);
-                    br_x_max = br_x_max.max(bx1);
-                }
-            }
-            let frame_enclosing_y =
-                br_count >= 1 && (br_x_max - br_x_min) >= cw * 0.65;
-            if !frame_enclosing_y {
-                if by >= ty {
-                    cur_y.truncate(iy);
-                } else {
-                    cur_y = cur_y.split_off(iy);
-                }
-                changed = true;
-            }
-        }
-
-        if !changed {
-            break;
-        }
-    }
-
-    let xmin = cur_x[0];
-    let xmax = cur_x[cur_x.len() - 1];
-    let ymin = cur_y[0];
-    let ymax = cur_y[cur_y.len() - 1];
     if (xmax - xmin) < 1e-9 || (ymax - ymin) < 1e-9 {
-        return None;
+        return Some(main_bb);
     }
     Some((xmin, ymin, xmax, ymax))
 }
@@ -2679,7 +2720,7 @@ pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
 // ---------------------------------------------------------------------------
 // Serializable JSON outputs
 // ---------------------------------------------------------------------------
-#[derive(Serialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 pub struct BBoxDict {
     pub xmin: f64,
     pub ymin: f64,
@@ -2736,7 +2777,17 @@ pub struct TextItem {
     pub handle: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
+pub struct DimBoundTarget {
+    pub anchor: &'static str,
+    pub handle: String,
+    pub etype: String,
+    pub layer: String,
+    pub match_kind: &'static str,
+    pub dist: f64,
+}
+
+#[derive(Serialize, Clone, Default)]
 pub struct DimItem {
     pub x: f64,
     pub y: f64,
@@ -2748,6 +2799,543 @@ pub struct DimItem {
     pub aci: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defpoint1: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defpoint2: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_line_point: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimlfac: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_scale_linear: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_targets: Vec<DimBoundTarget>,
+}
+
+enum GeomAnchorShape {
+    Point([f64; 2], &'static str),
+    Segment([f64; 2], [f64; 2]),
+}
+
+struct GeomAnchorEntry {
+    handle: String,
+    etype: &'static str,
+    layer: String,
+    shape: GeomAnchorShape,
+}
+
+pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dimension) -> Option<f64> {
+    use acadrust::xdata::XDataValue;
+    let base = d.base();
+    if let Some(rec) = base
+        .common
+        .extended_data
+        .records()
+        .iter()
+        .find(|r| r.application_name.eq_ignore_ascii_case("ACAD"))
+    {
+        let mut in_dstyle = false;
+        let vals = &rec.values;
+        for i in 0..vals.len() {
+            if matches!(&vals[i], XDataValue::String(s) if s.eq_ignore_ascii_case("DSTYLE")) {
+                in_dstyle = true;
+                continue;
+            }
+            if in_dstyle {
+                if let XDataValue::Integer16(144) = vals[i] {
+                    if let Some(next) = vals.get(i + 1) {
+                        let v = match next {
+                            XDataValue::Real(f)
+                            | XDataValue::Distance(f)
+                            | XDataValue::ScaleFactor(f) => Some(*f),
+                            _ => None,
+                        };
+                        if let Some(f) = v.filter(|x| x.is_finite() && *x > 0.0) {
+                            return Some((f * 10_000.0).round() / 10_000.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let f = doc
+        .dim_styles
+        .get(&base.style_name)
+        .map(|s| s.dimlfac)
+        .unwrap_or(doc.header.dim_linear_scale);
+    if f.is_finite() && f > 0.0 {
+        Some((f * 10_000.0).round() / 10_000.0)
+    } else {
+        None
+    }
+}
+
+fn build_dim_item_rs(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    parent_mat: [f64; 6],
+    sc: f64,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    ly: String,
+    aci: u16,
+    handle: Option<String>,
+) -> Option<DimItem> {
+    use acadrust::entities::Dimension;
+    let base = d.base();
+    let ov = decode_cad_text_rs(&base.text).trim().to_string();
+    let is_angular = base.is_angular();
+    let meas = d.measurement() * if is_angular { 1.0 } else { sc };
+    let meas_opt = if meas.is_finite() {
+        Some((meas * 1000.0).round() / 1000.0)
+    } else {
+        None
+    };
+    let mut blk_shown = String::new();
+    if !base.block_name.is_empty() {
+        if let Some(dbr) = doc.block_records.get(&base.block_name) {
+            for dh in &dbr.entity_handles {
+                if let Some(de) = doc.get_entity(*dh) {
+                    match de {
+                        EntityType::MText(m) => {
+                            let s = strip_mtext_formatting(&m.value);
+                            if !s.is_empty() {
+                                blk_shown = s;
+                                break;
+                            }
+                        }
+                        EntityType::Text(t) => {
+                            let s = decode_cad_text_rs(&t.value).trim().to_string();
+                            if !s.is_empty() {
+                                blk_shown = s;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let shown = if !blk_shown.is_empty() {
+        blk_shown
+    } else {
+        format_dim_override_text(&ov, meas)
+    };
+    if shown.is_empty() {
+        return None;
+    }
+
+    let xform_pt = |vx: f64, vy: f64| -> Option<[f64; 2]> {
+        if !vx.is_finite() || !vy.is_finite() {
+            return None;
+        }
+        let wx = parent_mat[0] * vx + parent_mat[1] * vy + parent_mat[4];
+        let wy = parent_mat[2] * vx + parent_mat[3] * vy + parent_mat[5];
+        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+        if rx.is_finite() && ry.is_finite() {
+            Some([
+                (rx * 10_000.0).round() / 10_000.0,
+                (ry * 10_000.0).round() / 10_000.0,
+            ])
+        } else {
+            None
+        }
+    };
+    let xform_dir = |dx: f64, dy: f64| -> Option<[f64; 2]> {
+        let wx = parent_mat[0] * dx + parent_mat[1] * dy;
+        let wy = parent_mat[2] * dx + parent_mat[3] * dy;
+        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+        let len = rx.hypot(ry);
+        if len.is_finite() && len > 1e-12 {
+            let ux = rx / len;
+            let uy = ry / len;
+            Some([
+                (ux * 1_000_000.0).round() / 1_000_000.0,
+                (uy * 1_000_000.0).round() / 1_000_000.0,
+            ])
+        } else {
+            None
+        }
+    };
+
+    let (dim_type, raw_p1, raw_p2, raw_lp, raw_dir, ang_deg) = match d {
+        Dimension::Linear(dl) => {
+            let (rx, ry) = (dl.rotation.cos(), dl.rotation.sin());
+            let dir = xform_dir(rx, ry);
+            let deg = dir.map(|[ux, uy]| {
+                ((uy.atan2(ux).to_degrees().rem_euclid(360.0)) * 1000.0).round() / 1000.0
+            });
+            (
+                "linear",
+                Some((dl.first_point.x, dl.first_point.y)),
+                Some((dl.second_point.x, dl.second_point.y)),
+                Some((dl.definition_point.x, dl.definition_point.y)),
+                dir,
+                deg,
+            )
+        }
+        Dimension::Aligned(da) => {
+            let dir = xform_dir(
+                da.second_point.x - da.first_point.x,
+                da.second_point.y - da.first_point.y,
+            );
+            let deg = dir.map(|[ux, uy]| {
+                ((uy.atan2(ux).to_degrees().rem_euclid(360.0)) * 1000.0).round() / 1000.0
+            });
+            (
+                "aligned",
+                Some((da.first_point.x, da.first_point.y)),
+                Some((da.second_point.x, da.second_point.y)),
+                Some((da.definition_point.x, da.definition_point.y)),
+                dir,
+                deg,
+            )
+        }
+        Dimension::Radius(dr) => (
+            "radius",
+            Some((dr.angle_vertex.x, dr.angle_vertex.y)),
+            Some((dr.definition_point.x, dr.definition_point.y)),
+            Some((dr.definition_point.x, dr.definition_point.y)),
+            xform_dir(
+                dr.definition_point.x - dr.angle_vertex.x,
+                dr.definition_point.y - dr.angle_vertex.y,
+            ),
+            None,
+        ),
+        Dimension::Diameter(dd) => (
+            "diameter",
+            Some((dd.angle_vertex.x, dd.angle_vertex.y)),
+            Some((dd.definition_point.x, dd.definition_point.y)),
+            Some((dd.definition_point.x, dd.definition_point.y)),
+            xform_dir(
+                dd.definition_point.x - dd.angle_vertex.x,
+                dd.definition_point.y - dd.angle_vertex.y,
+            ),
+            None,
+        ),
+        Dimension::Angular2Ln(da2) => (
+            "angular_2ln",
+            Some((da2.first_point.x, da2.first_point.y)),
+            Some((da2.second_point.x, da2.second_point.y)),
+            Some((da2.dimension_arc.x, da2.dimension_arc.y)),
+            None,
+            Some(((d.measurement().to_degrees()) * 1000.0).round() / 1000.0),
+        ),
+        Dimension::Angular3Pt(da3) => (
+            "angular_3pt",
+            Some((da3.first_point.x, da3.first_point.y)),
+            Some((da3.second_point.x, da3.second_point.y)),
+            Some((da3.definition_point.x, da3.definition_point.y)),
+            None,
+            Some(((d.measurement().to_degrees()) * 1000.0).round() / 1000.0),
+        ),
+        Dimension::Ordinate(do_) => {
+            let (x_ax, y_ax) = do_.local_axes();
+            let ax = if do_.is_ordinate_type_x { x_ax } else { y_ax };
+            (
+                if do_.is_ordinate_type_x {
+                    "ordinate_x"
+                } else {
+                    "ordinate_y"
+                },
+                Some((do_.feature_location.x, do_.feature_location.y)),
+                Some((do_.leader_endpoint.x, do_.leader_endpoint.y)),
+                Some((do_.leader_endpoint.x, do_.leader_endpoint.y)),
+                xform_dir(ax.x, ax.y),
+                None,
+            )
+        }
+        Dimension::Arc(da) => (
+            "arc",
+            Some((da.first_extension_point.x, da.first_extension_point.y)),
+            Some((da.second_extension_point.x, da.second_extension_point.y)),
+            Some((da.definition_point.x, da.definition_point.y)),
+            xform_dir(
+                da.second_extension_point.x - da.first_extension_point.x,
+                da.second_extension_point.y - da.first_extension_point.y,
+            ),
+            None,
+        ),
+        Dimension::LargeRadial(dlr) => (
+            "large_radial",
+            Some((dlr.override_center.x, dlr.override_center.y)),
+            Some((dlr.chord_point.x, dlr.chord_point.y)),
+            Some((dlr.definition_point.x, dlr.definition_point.y)),
+            xform_dir(
+                dlr.chord_point.x - dlr.override_center.x,
+                dlr.chord_point.y - dlr.override_center.y,
+            ),
+            None,
+        ),
+    };
+
+    let mp = xform_pt(base.text_middle_point.x, base.text_middle_point.y).unwrap_or([0.0, 0.0]);
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let resolved_dimlfac = if is_angular {
+        None
+    } else {
+        resolve_dimlfac_rs(doc, d)
+    };
+    Some(DimItem {
+        x: r2(mp[0]),
+        y: r2(mp[1]),
+        shown,
+        override_txt: ov,
+        measured_cad: meas_opt,
+        layer: ly,
+        aci,
+        handle,
+        dim_type: Some(dim_type.to_string()),
+        defpoint1: raw_p1.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        defpoint2: raw_p2.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        dim_line_point: raw_lp.and_then(|(vx, vy)| xform_pt(vx, vy)),
+        direction: raw_dir,
+        angle_deg: ang_deg.filter(|v| v.is_finite()),
+        dimlfac: resolved_dimlfac,
+        dim_scale_linear: resolved_dimlfac,
+        bound_targets: Vec::new(),
+    })
+}
+
+fn push_geom_anchors_for_entity(
+    e: &EntityType,
+    handle: &str,
+    layer: &str,
+    mat: [f64; 6],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    out: &mut Vec<GeomAnchorEntry>,
+) {
+    const MAX_GEOM_ANCHORS: usize = 80_000;
+    if out.len() >= MAX_GEOM_ANCHORS {
+        return;
+    }
+    let xf = |x: f64, y: f64| -> Option<[f64; 2]> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let wx = mat[0] * x + mat[1] * y + mat[4];
+        let wy = mat[2] * x + mat[3] * y + mat[5];
+        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+        (rx.is_finite() && ry.is_finite()).then_some([rx, ry])
+    };
+    let mut push_poly_pts = |etype: &'static str, pts: &[[f64; 2]], closed: bool| {
+        if pts.is_empty() || out.len() >= MAX_GEOM_ANCHORS {
+            return;
+        }
+        for p in pts {
+            if out.len() >= MAX_GEOM_ANCHORS {
+                return;
+            }
+            out.push(GeomAnchorEntry {
+                handle: handle.to_string(),
+                etype,
+                layer: layer.to_string(),
+                shape: GeomAnchorShape::Point(*p, "vertex"),
+            });
+        }
+        let seg_n = if closed && pts.len() > 2 {
+            pts.len()
+        } else {
+            pts.len().saturating_sub(1)
+        };
+        for i in 0..seg_n {
+            if out.len() >= MAX_GEOM_ANCHORS {
+                return;
+            }
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            out.push(GeomAnchorEntry {
+                handle: handle.to_string(),
+                etype,
+                layer: layer.to_string(),
+                shape: GeomAnchorShape::Segment(a, b),
+            });
+        }
+    };
+    match e {
+        EntityType::Line(ln) => {
+            if let (Some(a), Some(b)) = (xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y)) {
+                push_poly_pts("LINE", &[a, b], false);
+            }
+        }
+        EntityType::LwPolyline(lp) => {
+            let pts: Vec<[f64; 2]> = lp
+                .vertices
+                .iter()
+                .filter_map(|v| {
+                    let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                    xf(ox, oy)
+                })
+                .collect();
+            push_poly_pts("LWPOLYLINE", &pts, lp.is_closed);
+        }
+        EntityType::Polyline2D(p2) => {
+            let pts: Vec<[f64; 2]> = p2
+                .vertices
+                .iter()
+                .filter_map(|v| {
+                    let (ox, oy) = ocs_xy(p2.normal.z, v.location.x, v.location.y);
+                    xf(ox, oy)
+                })
+                .collect();
+            push_poly_pts("POLYLINE", &pts, p2.flags.is_closed());
+        }
+        EntityType::Circle(c) => {
+            let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
+            if let Some(cp) = xf(ox, oy) {
+                out.push(GeomAnchorEntry {
+                    handle: handle.to_string(),
+                    etype: "CIRCLE",
+                    layer: layer.to_string(),
+                    shape: GeomAnchorShape::Point(cp, "center"),
+                });
+            }
+        }
+        EntityType::Arc(a) => {
+            let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
+            if let Some(cp) = xf(ox, oy) {
+                out.push(GeomAnchorEntry {
+                    handle: handle.to_string(),
+                    etype: "ARC",
+                    layer: layer.to_string(),
+                    shape: GeomAnchorShape::Point(cp, "center"),
+                });
+            }
+            for ang in [a.start_angle, a.end_angle] {
+                if out.len() >= MAX_GEOM_ANCHORS {
+                    break;
+                }
+                let (epx, epy) = ocs_xy(
+                    a.normal.z,
+                    a.center.x + a.radius * ang.cos(),
+                    a.center.y + a.radius * ang.sin(),
+                );
+                if let Some(ep) = xf(epx, epy) {
+                    out.push(GeomAnchorEntry {
+                        handle: handle.to_string(),
+                        etype: "ARC",
+                        layer: layer.to_string(),
+                        shape: GeomAnchorShape::Point(ep, "vertex"),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn point_to_segment_dist(px: f64, py: f64, a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        return (px - a[0]).hypot(py - a[1]);
+    }
+    let t = (((px - a[0]) * dx + (py - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let qx = a[0] + t * dx;
+    let qy = a[1] + t * dy;
+    (px - qx).hypot(py - qy)
+}
+
+fn bind_dim_targets_rs(
+    dims: &mut [DimItem],
+    anchors: &[GeomAnchorEntry],
+    texts: &[TextItem],
+    bbox: Option<&BBoxDict>,
+) {
+    use rstar::primitives::GeomWithData;
+    use rstar::{RTree, AABB};
+    if dims.is_empty() || anchors.is_empty() {
+        return;
+    }
+    let diag = bbox
+        .map(|b| b.width.hypot(b.height))
+        .unwrap_or(1.0)
+        .max(1e-6);
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|h| *h > 1e-6)
+        .collect();
+    let med_h = if hs.is_empty() {
+        0.0
+    } else {
+        hs.sort_by(f64::total_cmp);
+        hs[hs.len() / 2]
+    };
+    let snap_tol = (diag * 0.0025).max(med_h * 0.25).max(1e-5);
+
+    let items: Vec<GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> = anchors
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (x0, y0, x1, y1) = match a.shape {
+                GeomAnchorShape::Point(p, _) => (p[0], p[1], p[0], p[1]),
+                GeomAnchorShape::Segment(p0, p1) => (
+                    p0[0].min(p1[0]),
+                    p0[1].min(p1[1]),
+                    p0[0].max(p1[0]),
+                    p0[1].max(p1[1]),
+                ),
+            };
+            GeomWithData::new(
+                rstar::primitives::Rectangle::from_corners([x0, y0], [x1, y1]),
+                i,
+            )
+        })
+        .collect();
+    let tree = RTree::bulk_load(items);
+
+    for d in dims.iter_mut() {
+        let mut out: Vec<DimBoundTarget> = Vec::new();
+        for (anchor_name, pt_opt) in [("defpoint1", d.defpoint1), ("defpoint2", d.defpoint2)] {
+            let Some([px, py]) = pt_opt else {
+                continue;
+            };
+            let env = AABB::from_corners([px - snap_tol, py - snap_tol], [px + snap_tol, py + snap_tol]);
+            let mut hits: Vec<(u8, f64, &GeomAnchorEntry, &'static str)> = Vec::new();
+            for item in tree.locate_in_envelope_intersecting(env) {
+                let ent = &anchors[item.data];
+                let (dist, kind, rank) = match ent.shape {
+                    GeomAnchorShape::Point(p, k) => ((px - p[0]).hypot(py - p[1]), k, 0u8),
+                    GeomAnchorShape::Segment(a, b) => (point_to_segment_dist(px, py, a, b), "edge", 1u8),
+                };
+                if dist <= snap_tol {
+                    hits.push((rank, dist, ent, kind));
+                }
+            }
+            hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            let mut seen_h: HashSet<String> = HashSet::new();
+            for (_, dist, ent, kind) in hits {
+                if !seen_h.insert(ent.handle.clone()) {
+                    continue;
+                }
+                out.push(DimBoundTarget {
+                    anchor: anchor_name,
+                    handle: ent.handle.clone(),
+                    etype: ent.etype.to_string(),
+                    layer: ent.layer.clone(),
+                    match_kind: kind,
+                    dist: (dist * 10_000.0).round() / 10_000.0,
+                });
+                if seen_h.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        d.bound_targets = out;
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -2793,6 +3381,8 @@ pub struct TitleBlockInfo {
     pub raw_rows: Vec<String>,
     #[serde(default)]
     pub title_block_raw_cells: Vec<(String, String)>,
+    #[serde(default)]
+    pub grid: Vec<Vec<String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -2858,6 +3448,8 @@ pub struct GridTableItem {
     pub handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
 }
 
 pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
@@ -3142,28 +3734,74 @@ pub fn detect_unit_mismatch_for_doc(
     doc: &CadDocument,
     ents: &[&EntityType],
 ) -> Option<UnitMismatchWarning> {
-    let mut snippets: Vec<String> = Vec::new();
-    for &e in ents {
+    fn collect_unit_texts_rec(
+        doc: &CadDocument,
+        e: &EntityType,
+        depth: usize,
+        stack: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        if depth > MAX_BLOCK_DEPTH || out.len() >= 2000 {
+            return;
+        }
         match e {
             EntityType::MText(m) => {
                 let s = strip_mtext_formatting(&m.value);
                 if !s.is_empty() {
-                    snippets.push(s);
+                    out.push(s);
                 }
             }
             EntityType::Text(t) => {
                 let s = decode_cad_text_rs(&t.value);
                 if !s.is_empty() {
-                    snippets.push(s);
+                    out.push(s);
+                }
+            }
+            EntityType::Insert(ins) => {
+                for att in &ins.attributes {
+                    let s = decode_cad_text_rs(&att.value);
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                }
+                if !stack.iter().any(|s| s == &ins.block_name) {
+                    if let Some(br) = doc.block_records.get(&ins.block_name) {
+                        stack.push(ins.block_name.clone());
+                        for &bh in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                collect_unit_texts_rec(doc, be, depth + 1, stack, out);
+                            }
+                        }
+                        stack.pop();
+                    }
                 }
             }
             _ => {}
         }
     }
+
+    let mut snippets: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    for &e in ents {
+        collect_unit_texts_rec(doc, e, 0, &mut stack, &mut snippets);
+    }
     detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
         snippets.iter().map(|s| s.as_str()),
     )
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct DynamicFieldItem {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_handle: Option<String>,
+    pub evaluator_id: String,
+    pub code: String,
+    pub format: String,
+    pub value: String,
+    #[serde(default)]
+    pub referenced_handles: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -3214,11 +3852,15 @@ pub struct InspectOutput {
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
     #[serde(default)]
     pub depth_truncated_count: usize,
+    #[serde(default)]
+    pub dynamic_fields: Vec<DynamicFieldItem>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct BlockStatRow {
     pub block: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_block: Option<String>,
     pub count: usize,
     pub layers: Vec<String>,
     pub dynamic_count: usize,
@@ -3255,6 +3897,10 @@ pub struct StatsOutput {
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
     #[serde(default)]
     pub depth_truncated_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_scale: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3356,6 +4002,7 @@ pub fn inspect_doc_rs(
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
     let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
         Vec::with_capacity(ents.len());
+    let mut geom_anchors: Vec<GeomAnchorEntry> = Vec::with_capacity(ents.len().min(8192));
     let mut referenced_styles: HashSet<String> = HashSet::new();
 
     #[inline]
@@ -3748,6 +4395,7 @@ pub fn inspect_doc_rs(
         out_texts: &mut Vec<TextItem>,
         out_dims: &mut Vec<DimItem>,
         out_tables: &mut Vec<NativeTableItem>,
+        out_anchors: &mut Option<&mut Vec<GeomAnchorEntry>>,
     ) {
         if depth > MAX_BLOCK_DEPTH || bname.is_empty() || stack.iter().any(|s| s == bname) {
             return;
@@ -3935,58 +4583,41 @@ pub fn inspect_doc_rs(
                 }
                 EntityType::Dimension(d) => {
                     let base = d.base();
-                    let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                    let meas = d.measurement() * sc;
-                    let meas_opt = if meas.is_finite() {
-                        Some((meas * 1000.0).round() / 1000.0)
-                    } else {
-                        None
-                    };
-                    let mut blk_shown = String::new();
-                    if !base.block_name.is_empty() {
-                        if let Some(dbr) = doc.block_records.get(&base.block_name) {
-                            for dh in &dbr.entity_handles {
-                                if let Some(de) = doc.get_entity(*dh) {
-                                    match de {
-                                        EntityType::MText(m) => {
-                                            let s = strip_mtext_formatting(&m.value);
-                                            if !s.is_empty() {
-                                                blk_shown = s;
-                                                break;
-                                            }
-                                        }
-                                        EntityType::Text(t) => {
-                                            let s = decode_cad_text_rs(&t.value).trim().to_string();
-                                            if !s.is_empty() {
-                                                blk_shown = s;
-                                                break;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
+                    let (wx, wy) = affine_apply(parent_mat, base.text_middle_point.x, base.text_middle_point.y);
+                    if in_clip(wx, wy) {
+                        if let Some(item) = build_dim_item_rs(
+                            doc,
+                            d,
+                            parent_mat,
+                            sc,
+                            do_rot,
+                            cos_a,
+                            sin_a,
+                            ly,
+                            aci,
+                            h_hex,
+                        ) {
+                            out_dims.push(item);
                         }
                     }
-                    let shown = if !blk_shown.is_empty() {
-                        blk_shown
-                    } else {
-                        format_dim_override_text(&ov, meas)
-                    };
-                    if !shown.is_empty() {
-                        let (wx, wy) = affine_apply(parent_mat, base.text_middle_point.x, base.text_middle_point.y);
-                        if in_clip(wx, wy) {
-                            let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                            out_dims.push(DimItem {
-                                x: r2(rx),
-                                y: r2(ry),
-                                shown,
-                                override_txt: ov,
-                                measured_cad: meas_opt,
-                                layer: ly,
-                                aci,
-                                handle: h_hex,
-                            });
+                }
+                EntityType::Line(_)
+                | EntityType::LwPolyline(_)
+                | EntityType::Polyline2D(_)
+                | EntityType::Circle(_)
+                | EntityType::Arc(_) => {
+                    if let Some(ref mut anchors_vec) = *out_anchors {
+                        if let Some(ref h) = h_hex {
+                            push_geom_anchors_for_entity(
+                                be,
+                                h,
+                                &ly,
+                                parent_mat,
+                                do_rot,
+                                cos_a,
+                                sin_a,
+                                anchors_vec,
+                            );
                         }
                     }
                 }
@@ -4052,6 +4683,7 @@ pub fn inspect_doc_rs(
                                 out_texts,
                                 out_dims,
                                 out_tables,
+                                out_anchors,
                             );
                         }
                     }
@@ -4160,59 +4792,36 @@ pub fn inspect_doc_rs(
                     });
                 }
             }
+            EntityType::Line(_)
+            | EntityType::LwPolyline(_)
+            | EntityType::Polyline2D(_)
+            | EntityType::Circle(_)
+            | EntityType::Arc(_) => {
+                push_geom_anchors_for_entity(
+                    e,
+                    &h_hex_str,
+                    &ly,
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    do_rot,
+                    cos_a,
+                    sin_a,
+                    &mut geom_anchors,
+                );
+            }
             EntityType::Dimension(d) => {
-                let base = d.base();
-                let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                let meas = d.measurement();
-                let meas_opt = if meas.is_finite() {
-                    Some((meas * 1000.0).round() / 1000.0)
-                } else {
-                    None
-                };
-                let mut blk_shown = String::new();
-                if !base.block_name.is_empty() {
-                    if let Some(br) = doc.block_records.get(&base.block_name) {
-                        for h in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(*h) {
-                                match be {
-                                    EntityType::MText(m) => {
-                                        let s = strip_mtext_formatting(&m.value);
-                                        if !s.is_empty() {
-                                            blk_shown = s;
-                                            break;
-                                        }
-                                    }
-                                    EntityType::Text(t) => {
-                                        let s = decode_cad_text_rs(&t.value).trim().to_string();
-                                        if !s.is_empty() {
-                                            blk_shown = s;
-                                            break;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                let shown = if !blk_shown.is_empty() {
-                    blk_shown
-                } else {
-                    format_dim_override_text(&ov, meas)
-                };
-                if !shown.is_empty() {
-                    let mp = base.text_middle_point;
-                    let (rx, ry) = if do_rot { rot_xy(mp.x, mp.y, cos_a, sin_a) } else { (mp.x, mp.y) };
-                    dims.push(DimItem {
-                        x: r2(rx),
-                        y: r2(ry),
-                        shown,
-                        override_txt: ov,
-                        measured_cad: meas_opt,
-                        layer: ly,
-                        aci,
-                        handle: Some(h_hex_str),
-                    });
+                if let Some(item) = build_dim_item_rs(
+                    doc,
+                    d,
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    1.0,
+                    do_rot,
+                    cos_a,
+                    sin_a,
+                    ly,
+                    aci,
+                    Some(h_hex_str),
+                ) {
+                    dims.push(item);
                 }
             }
             EntityType::Table(tb) => {
@@ -4325,6 +4934,7 @@ pub fn inspect_doc_rs(
                             &mut texts,
                             &mut dims,
                             &mut native_tables,
+                            &mut Some(&mut geom_anchors),
                         );
                     }
                 }
@@ -4383,15 +4993,25 @@ pub fn inspect_doc_rs(
         .map(|b| b.name.clone())
         .collect();
 
-    // Canonical sheet bbox from PreparedLayout (unified across inspect, render, pdf, tiles —
-    // includes resolved XREFs, PaperSpace viewports, and child-expanded single-INSERT drawings).
-    let _ = boxes;
-    let prepared_for_bbox =
-        rich_ir::PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true).ok();
-    let bbox = prepared_for_bbox
-        .as_ref()
-        .and_then(|p| p.smart_bbox)
-        .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax));
+    // Canonical sheet bbox reusing already-collected `boxes` (matches PreparedLayout::prepare
+    // across inspect, render, pdf, tiles without duplicating SortOrderIndex/ordered_ents on 486k docs).
+    let bbox = rich_ir::normalize::compute_smart_bbox_for_inspect(
+        doc,
+        path,
+        &raw_layout,
+        &ents,
+        &layer_states,
+        &blk_bboxes,
+        &xclip_map,
+        cos_a,
+        sin_a,
+        do_rot,
+        visible_entities,
+        &mut boxes,
+    )
+    .map(|(xmin, ymin, xmax, ymax)| BBoxDict::from_bounds(xmin, ymin, xmax, ymax));
+    drop(boxes);
+    bind_dim_targets_rs(&mut dims, &geom_anchors, &dedup_texts, bbox.as_ref());
 
     // Pure-Rust reading-order rows, vertical single-char CJK stitching & line-drawn grid tables
     let text_rows = build_text_rows_rs(&dedup_texts);
@@ -4586,6 +5206,7 @@ pub fn inspect_doc_rs(
                                     &mut ps_texts,
                                     &mut ps_dims,
                                     &mut ps_native_tables,
+                                    &mut None,
                                 );
                             }
                         }
@@ -4772,6 +5393,7 @@ pub fn inspect_doc_rs(
     if depth_truncated_count > 0 {
         warning_counts.insert("block_depth_truncated".to_string(), depth_truncated_count);
     }
+    let dynamic_fields = collect_dynamic_fields_rs(doc);
 
     Ok(InspectOutput {
         probe,
@@ -4812,7 +5434,164 @@ pub fn inspect_doc_rs(
         missing_shx_fonts,
         unit_mismatch_warning,
         depth_truncated_count,
+        dynamic_fields,
     })
+}
+
+pub fn truncate_json_array(val: Option<&mut serde_json::Value>, cap: usize) -> (usize, bool) {
+    let Some(serde_json::Value::Array(arr)) = val else {
+        return (0, false);
+    };
+    let total = arr.len();
+    if total > cap {
+        arr.truncate(cap);
+        (total, true)
+    } else {
+        (total, false)
+    }
+}
+
+pub fn cap_text_rows_byte_budget(val: Option<&mut serde_json::Value>, max_bytes: usize) -> bool {
+    let Some(serde_json::Value::Array(arr)) = val else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let current_bytes = serde_json::to_string(arr).map(|s| s.len()).unwrap_or(0);
+    if current_bytes <= max_bytes {
+        return false;
+    }
+    let mut kept = 0usize;
+    let mut acc_bytes = 2usize;
+    for item in arr.iter() {
+        let item_len = serde_json::to_string(item).map(|s| s.len() + 1).unwrap_or(64);
+        if kept > 0 && acc_bytes + item_len > max_bytes {
+            break;
+        }
+        acc_bytes += item_len;
+        kept += 1;
+    }
+    arr.truncate(kept.max(1));
+    true
+}
+
+pub fn format_inspect_obj_value(
+    res: &InspectOutput,
+    fields: Option<&str>,
+    full: bool,
+    max_texts: usize,
+    include_entities: bool,
+) -> serde_json::Value {
+    let mut val = serde_json::to_value(res).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), serde_json::Value::Bool(true));
+        if full {
+            obj.insert("summary_mode".into(), serde_json::Value::Bool(false));
+            obj.insert("texts_total".into(), serde_json::json!(res.texts.len()));
+            obj.insert("texts_truncated".into(), serde_json::Value::Bool(false));
+            obj.insert("dims_total".into(), serde_json::json!(res.dims.len()));
+            obj.insert("dims_truncated".into(), serde_json::Value::Bool(false));
+            obj.insert("text_rows_total".into(), serde_json::json!(res.text_rows.len()));
+            obj.insert("text_rows_truncated".into(), serde_json::Value::Bool(false));
+            obj.insert(
+                "callout_clusters_total".into(),
+                serde_json::json!(res.callout_clusters.len()),
+            );
+            obj.insert(
+                "callout_clusters_truncated".into(),
+                serde_json::Value::Bool(false),
+            );
+            obj.insert(
+                "entity_rows_total".into(),
+                serde_json::json!(res.entity_rows.len()),
+            );
+            obj.insert("entity_rows_omitted".into(), serde_json::Value::Bool(false));
+        } else {
+            let entity_rows_total = res.entity_rows.len();
+            let entity_rows_omitted = !include_entities;
+            if entity_rows_omitted {
+                obj.remove("entity_rows");
+            }
+            let (texts_total, texts_truncated) =
+                truncate_json_array(obj.get_mut("texts"), max_texts);
+            let (dims_total, dims_truncated) =
+                truncate_json_array(obj.get_mut("dims"), max_texts);
+            let (text_rows_total, mut text_rows_truncated) =
+                truncate_json_array(obj.get_mut("text_rows"), max_texts);
+            if max_texts <= 150 && cap_text_rows_byte_budget(obj.get_mut("text_rows"), 24_000) {
+                text_rows_truncated = true;
+            }
+            let (callout_clusters_total, callout_clusters_truncated) =
+                truncate_json_array(obj.get_mut("callout_clusters"), max_texts);
+
+            obj.insert("summary_mode".into(), serde_json::Value::Bool(true));
+            obj.insert("texts_total".into(), serde_json::json!(texts_total));
+            obj.insert("texts_truncated".into(), serde_json::Value::Bool(texts_truncated));
+            obj.insert("dims_total".into(), serde_json::json!(dims_total));
+            obj.insert("dims_truncated".into(), serde_json::Value::Bool(dims_truncated));
+            obj.insert("text_rows_total".into(), serde_json::json!(text_rows_total));
+            obj.insert(
+                "text_rows_truncated".into(),
+                serde_json::Value::Bool(text_rows_truncated),
+            );
+            obj.insert(
+                "callout_clusters_total".into(),
+                serde_json::json!(callout_clusters_total),
+            );
+            obj.insert(
+                "callout_clusters_truncated".into(),
+                serde_json::Value::Bool(callout_clusters_truncated),
+            );
+            obj.insert(
+                "entity_rows_total".into(),
+                serde_json::json!(entity_rows_total),
+            );
+            obj.insert(
+                "entity_rows_omitted".into(),
+                serde_json::Value::Bool(entity_rows_omitted),
+            );
+            obj.insert(
+                "hint".into(),
+                serde_json::json!("Use --full, --include-entities, --max-texts N, --fields ..., or `search` for targeted lookups."),
+            );
+        }
+        if let Some(csv) = fields {
+            let wanted: HashSet<&str> = csv
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !wanted.is_empty() {
+                obj.retain(|k, _| {
+                    k == "ok"
+                        || k.ends_with("_truncated")
+                        || k.ends_with("_total")
+                        || wanted.contains(k.as_str())
+                });
+            }
+        }
+    }
+    val
+}
+
+pub fn attach_frames_to_inspect_obj(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    fr: &batch_frames::FramesOutput,
+) {
+    obj.insert("multi_frame".into(), serde_json::Value::Bool(fr.frame_count > 1));
+    obj.insert(
+        "frames".into(),
+        serde_json::json!({
+            "frame_count": fr.frame_count,
+            "total_frames_detected": fr.total_frames_detected,
+            "frames_truncated": fr.frames_truncated,
+            "frames": fr.frames,
+        }),
+    );
+    if !fr.sub_views.is_empty() {
+        obj.insert("sub_views".into(), serde_json::json!(fr.sub_views));
+    }
 }
 
 fn is_single_numeric_token_char(s: &str) -> bool {
@@ -4837,14 +5616,18 @@ fn looks_like_stitched_numeric_value(s: &str) -> bool {
     if !(first.is_ascii_digit() || first == '+' || first == '-') {
         return false;
     }
-    (body.contains('.') || body.contains(':') || digits >= 3)
+    let dot_cnt = body.matches('.').count();
+    let colon_cnt = body.matches(':').count();
+    dot_cnt <= 1
+        && colon_cnt <= 1
+        && (dot_cnt == 1 || colon_cnt == 1 || digits >= 3)
         && body
             .chars()
             .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':'))
 }
 
-fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
-    let single_indices: Vec<usize> = texts
+pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>, Vec<TextItem>) {
+    let mut single_indices: Vec<usize> = texts
         .iter()
         .enumerate()
         .filter_map(|(i, t)| {
@@ -4854,38 +5637,55 @@ fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
             .then_some(i)
         })
         .collect();
-    if single_indices.len() < 3 {
-        return;
-    }
     let mut consumed = vec![false; texts.len()];
     let mut added: Vec<TextItem> = Vec::new();
+    if single_indices.len() < 3 {
+        return (consumed, added);
+    }
+    single_indices.sort_by(|&a, &b| {
+        texts[a]
+            .x
+            .total_cmp(&texts[b].x)
+            .then_with(|| texts[a].y.total_cmp(&texts[b].y))
+    });
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let compatible = |a: usize, b: usize| -> Option<(f64, f64)> {
+        let ta = &texts[a];
+        let tb = &texts[b];
+        if !tb.layer.eq_ignore_ascii_case(&ta.layer) {
+            return None;
+        }
+        let ha = ta.height.abs();
+        let hb = tb.height.abs();
+        if hb < ha * 0.82 || hb > ha * 1.22 {
+            return None;
+        }
+        let h_avg = 0.5 * (ha + hb);
+        let d = (tb.x - ta.x).hypot(tb.y - ta.y);
+        if d >= h_avg * 0.08 && d <= h_avg * 2.25 {
+            Some((d, h_avg))
+        } else {
+            None
+        }
+    };
+    let window_for = |curr: usize| -> &[usize] {
+        let x0 = texts[curr].x;
+        let span = texts[curr].height.abs() * 3.6;
+        let lo = single_indices.partition_point(|&idx| texts[idx].x < x0 - span);
+        let hi = single_indices.partition_point(|&idx| texts[idx].x <= x0 + span);
+        &single_indices[lo..hi]
+    };
 
     for &i in &single_indices {
         if consumed[i] {
             continue;
         }
-        let ti = &texts[i];
-        let hi = ti.height.abs();
-        let max_step = hi * 1.85;
-        let min_step = hi * 0.15;
-
-        // Find nearest compatible neighbor to establish baseline ray direction
         let mut best_j: Option<(usize, f64)> = None;
-        for &j in &single_indices {
+        for &j in window_for(i) {
             if j == i || consumed[j] {
                 continue;
             }
-            let tj = &texts[j];
-            if !tj.layer.eq_ignore_ascii_case(&ti.layer) {
-                continue;
-            }
-            let hj = tj.height.abs();
-            if hj < hi * 0.65 || hj > hi * 1.55 {
-                continue;
-            }
-            let d = (tj.x - ti.x).hypot(tj.y - ti.y);
-            if d >= min_step && d <= max_step {
+            if let Some((d, _)) = compatible(i, j) {
                 if best_j.is_none_or(|(_, bd)| d < bd) {
                     best_j = Some((j, d));
                 }
@@ -4894,66 +5694,131 @@ fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
         let Some((j, d0)) = best_j else {
             continue;
         };
-        let mut ux = (texts[j].x - ti.x) / d0;
-        let mut uy = (texts[j].y - ti.y) / d0;
-        // Canonicalize direction to reading order: left-to-right (or bottom-to-top when vertical)
-        if ux < -0.1 || (ux.abs() <= 0.1 && uy < 0.0) {
+        let mut ux = (texts[j].x - texts[i].x) / d0;
+        let mut uy = (texts[j].y - texts[i].y) / d0;
+        let flip = ux < -0.1 || (ux.abs() <= 0.1 && uy < 0.0);
+        if flip {
             ux = -ux;
             uy = -uy;
         }
-        let perp_tol = hi * 0.38;
-
-        let mut candidates: Vec<(usize, f64)> = single_indices
+        let (mut head, mut tail) = if flip { (j, i) } else { (i, j) };
+        let mut front = vec![head];
+        let mut back = vec![tail];
+        let mut in_chain: HashSet<usize> = [i, j].into_iter().collect();
+        let mut sep_cnt = [i, j]
             .iter()
-            .copied()
-            .filter_map(|k| {
-                if consumed[k] {
-                    return None;
-                }
-                let tk = &texts[k];
-                if !tk.layer.eq_ignore_ascii_case(&ti.layer) {
-                    return None;
-                }
-                let hk = tk.height.abs();
-                if hk < hi * 0.65 || hk > hi * 1.55 {
-                    return None;
-                }
-                let dx = tk.x - ti.x;
-                let dy = tk.y - ti.y;
-                let proj = dx * ux + dy * uy;
-                let perp = (dx * (-uy) + dy * ux).abs();
-                (perp <= perp_tol).then_some((k, proj))
-            })
-            .collect();
-        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+            .filter(|&&idx| matches!(texts[idx].text.trim(), "." | ":"))
+            .count();
 
-        let Some(pos_i) = candidates.iter().position(|&(k, _)| k == i) else {
-            continue;
+        let step_dir = |from: usize, to: usize, d: f64| -> (f64, f64) {
+            ((texts[to].x - texts[from].x) / d, (texts[to].y - texts[from].y) / d)
         };
-        let mut lo = pos_i;
-        while lo > 0 && (candidates[lo].1 - candidates[lo - 1].1) <= max_step
-            && (candidates[lo].1 - candidates[lo - 1].1) >= min_step
-        {
-            lo -= 1;
+        let pick_neighbor = |curr: usize,
+                             anchor: usize,
+                             cur_dir: (f64, f64),
+                             forbid_unit: bool,
+                             sep_cnt: usize,
+                             in_chain: &HashSet<usize>|
+         -> Option<(usize, (f64, f64))> {
+            let mut best: Option<(usize, f64, (f64, f64))> = None;
+            for &k in window_for(curr) {
+                if consumed[k] || in_chain.contains(&k) {
+                    continue;
+                }
+                let Some((d, h_avg)) = compatible(curr, k) else {
+                    continue;
+                };
+                let kt = texts[k].text.trim();
+                if forbid_unit && matches!(kt, "m" | "M" | "%") {
+                    continue;
+                }
+                if matches!(kt, "." | ":") && sep_cnt >= 1 {
+                    continue;
+                }
+                let step_u = step_dir(curr, k, d);
+                let dot = step_u.0 * cur_dir.0 + step_u.1 * cur_dir.1;
+                if dot < 0.20 {
+                    continue;
+                }
+                let cx = texts[k].x - texts[anchor].x;
+                let cy = texts[k].y - texts[anchor].y;
+                let clen = cx.hypot(cy);
+                if clen > 1e-6 && ((cx / clen) * step_u.0 + (cy / clen) * step_u.1) < 0.0 {
+                    continue;
+                }
+                let score = d + (1.0 - dot) * (0.65 * h_avg);
+                if best.is_none_or(|(_, bs, _)| score < bs) {
+                    best = Some((k, score, step_u));
+                }
+            }
+            best.map(|(k, _, u)| (k, u))
+        };
+
+        let mut fwd_dir = (ux, uy);
+        while front.len() + back.len() < 24 {
+            if matches!(texts[tail].text.trim(), "m" | "M" | "%") {
+                break;
+            }
+            let Some((nk, step_u)) =
+                pick_neighbor(tail, head, fwd_dir, false, sep_cnt, &in_chain)
+            else {
+                break;
+            };
+            if matches!(texts[nk].text.trim(), "." | ":") {
+                sep_cnt += 1;
+            }
+            in_chain.insert(nk);
+            back.push(nk);
+            tail = nk;
+            let nx = 0.55 * fwd_dir.0 + 0.45 * step_u.0;
+            let ny = 0.55 * fwd_dir.1 + 0.45 * step_u.1;
+            let nl = nx.hypot(ny).max(1e-9);
+            fwd_dir = (nx / nl, ny / nl);
         }
-        let mut hi_idx = pos_i;
-        while hi_idx + 1 < candidates.len()
-            && (candidates[hi_idx + 1].1 - candidates[hi_idx].1) <= max_step
-            && (candidates[hi_idx + 1].1 - candidates[hi_idx].1) >= min_step
-        {
-            hi_idx += 1;
+        let mut back_dir = (-ux, -uy);
+        while front.len() + back.len() < 24 {
+            if matches!(texts[head].text.trim(), "+" | "-") {
+                break;
+            }
+            let Some((pk, step_u)) =
+                pick_neighbor(head, tail, back_dir, true, sep_cnt, &in_chain)
+            else {
+                break;
+            };
+            if matches!(texts[pk].text.trim(), "." | ":") {
+                sep_cnt += 1;
+            }
+            in_chain.insert(pk);
+            front.push(pk);
+            head = pk;
+            let nx = 0.55 * back_dir.0 + 0.45 * step_u.0;
+            let ny = 0.55 * back_dir.1 + 0.45 * step_u.1;
+            let nl = nx.hypot(ny).max(1e-9);
+            back_dir = (nx / nl, ny / nl);
         }
-        if hi_idx - lo + 1 < 3 {
+
+        front.reverse();
+        front.extend(back);
+        if front.len() < 3 {
             continue;
         }
-        let run = &candidates[lo..=hi_idx];
-        let joined: String = run.iter().map(|&(k, _)| texts[k].text.trim()).collect();
+        let f0 = &texts[front[0]];
+        let f1 = &texts[front[front.len() - 1]];
+        let cdx = f1.x - f0.x;
+        let cdy = f1.y - f0.y;
+        let clen = cdx.hypot(cdy).max(1e-9);
+        let cu_x = cdx / clen;
+        let cu_y = cdy / clen;
+        if cu_x < -0.1 || (cu_x.abs() <= 0.1 && cu_y < 0.0) {
+            front.reverse();
+        }
+        let joined: String = front.iter().map(|&k| texts[k].text.trim()).collect();
         if !looks_like_stitched_numeric_value(&joined) {
             continue;
         }
-        let first = &texts[run[0].0];
-        let last = &texts[run[run.len() - 1].0];
-        for &(k, _) in run {
+        let first = &texts[front[0]];
+        let last = &texts[front[front.len() - 1]];
+        for &k in &front {
             consumed[k] = true;
         }
         added.push(TextItem {
@@ -4969,7 +5834,11 @@ fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
             handle: first.handle.clone(),
         });
     }
+    (consumed, added)
+}
 
+fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
+    let (consumed, added) = collect_stitched_numeric_tokens(texts);
     if added.is_empty() {
         return;
     }
@@ -5556,8 +6425,9 @@ fn extract_grid_tables_rs(
         None
     };
 
-    // (p0, p1, is_horizontal)
+    // (p0, p1, is_horizontal) + non-orthogonal straight segments for rotated table discovery
     let mut ortho_segs: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
+    let mut oblique_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn collect_ortho_recursive(
@@ -5574,6 +6444,7 @@ fn extract_grid_tables_rs(
         stack: &mut Vec<String>,
         text_filter: Option<(&RTree<[f64; 2]>, f64, f64)>,
         out: &mut Vec<((f64, f64), (f64, f64), bool)>,
+        out_oblique: &mut Vec<((f64, f64), (f64, f64))>,
     ) {
         if depth > MAX_BLOCK_DEPTH || out.len() >= 120_000 {
             return;
@@ -5611,9 +6482,6 @@ fn extract_grid_tables_rs(
             }
             let is_h = dy <= len * 0.015 && dx >= min_len;
             let is_v = !is_h && dx <= len * 0.015 && dy >= min_len;
-            if !is_h && !is_v {
-                return;
-            }
             if let Some((ttree, pad, _)) = text_filter {
                 let env = AABB::from_corners(
                     [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
@@ -5622,6 +6490,12 @@ fn extract_grid_tables_rs(
                 if ttree.locate_in_envelope_intersecting(env).next().is_none() {
                     return;
                 }
+            }
+            if !is_h && !is_v {
+                if out_oblique.len() < 120_000 {
+                    out_oblique.push((p0, p1));
+                }
+                return;
             }
             if is_h {
                 let y = 0.5 * (p0.1 + p1.1);
@@ -5722,6 +6596,7 @@ fn extract_grid_tables_rs(
                                             stack,
                                             text_filter,
                                             out,
+                                            out_oblique,
                                         );
                                     }
                                 }
@@ -5752,11 +6627,23 @@ fn extract_grid_tables_rs(
             &mut ortho_stack,
             tf_ref,
             &mut ortho_segs,
+            &mut oblique_segs,
         );
     }
-    if ortho_segs.len() < 6 {
+    if ortho_segs.len() < 6 && oblique_segs.len() < 6 {
         return (Vec::new(), 0, false, None);
     }
+
+    fn build_from_ortho(
+        ortho_segs: &[((f64, f64), (f64, f64), bool)],
+        texts: &[TextItem],
+        native_tables: &[NativeTableItem],
+        smart_bbox: Option<&BBoxDict>,
+        med_th: f64,
+    ) -> Vec<GridTableItem> {
+        if ortho_segs.len() < 6 {
+            return Vec::new();
+        }
 
     // Sheet extents for outer-border face discarding
     let mut s_xmin = f64::INFINITY;
@@ -5764,7 +6651,7 @@ fn extract_grid_tables_rs(
     let mut s_xmax = f64::NEG_INFINITY;
     let mut s_ymax = f64::NEG_INFINITY;
     let mut lens = Vec::with_capacity(ortho_segs.len());
-    for &(a, b, _) in &ortho_segs {
+    for &(a, b, _) in ortho_segs {
         s_xmin = s_xmin.min(a.0).min(b.0);
         s_ymin = s_ymin.min(a.1).min(b.1);
         s_xmax = s_xmax.max(a.0).max(b.0);
@@ -5900,7 +6787,7 @@ fn extract_grid_tables_rs(
         }
     }
     if raw_cells.len() < 4 {
-        return (Vec::new(), 0, false, None);
+        return Vec::new();
     }
 
     // Discard giant outer sheet border faces against full raw sheet bbox (detaches titleblocks from outer frame)
@@ -5952,7 +6839,7 @@ fn extract_grid_tables_rs(
         cell_boxes.push((cx0, cy0, cx1, cy1));
     }
     if cell_boxes.len() < 4 {
-        return (Vec::new(), 0, false, None);
+        return Vec::new();
     }
 
     // Group adjacent cells into individual tables
@@ -6360,14 +7247,8 @@ fn extract_grid_tables_rs(
                 }
             }
             let bbox_arr = [r2(tx0), r2(ty0), r2(tx1), r2(ty1)];
-            let first_blob = rows_str.first().map(|s| s.as_str()).unwrap_or("");
-            let is_tb_like = first_blob.contains("有限公司") || first_blob.contains("工程局") || first_blob.contains("设计院");
             let avg_rh = (ty1 - ty0) / (n_rows.max(1) as f64);
-            let table_title = if is_tb_like {
-                None
-            } else {
-                find_table_title_rs(texts, bbox_arr, avg_rh)
-            };
+            let table_title = find_table_title_rs(texts, bbox_arr, avg_rh);
             tables_out.push(GridTableItem {
                 source: "line_grid",
                 table_title,
@@ -6380,9 +7261,164 @@ fn extract_grid_tables_rs(
                 cells: cells_meta,
                 handle: None,
                 space: None,
+                angle_deg: None,
             });
         }
     }
+        tables_out
+    }
+
+    let mut tables_out = build_from_ortho(&ortho_segs, texts, native_tables, smart_bbox, med_th);
+
+    // Orientation-invariant pass: recover line-grid tables drawn at arbitrary non-orthogonal angles (3 deg .. 87 deg)
+    if oblique_segs.len() >= 6 {
+        let mut bins: [Vec<usize>; 90] = std::array::from_fn(|_| Vec::new());
+        let mut seg_angles: Vec<f64> = Vec::with_capacity(oblique_segs.len());
+        for (i, &(a, b)) in oblique_segs.iter().enumerate() {
+            let ang = (b.1 - a.1)
+                .atan2(b.0 - a.0)
+                .rem_euclid(std::f64::consts::FRAC_PI_2);
+            seg_angles.push(ang);
+            let deg = ((ang.to_degrees()).floor() as usize).min(89);
+            if (3..=87).contains(&deg) {
+                bins[deg].push(i);
+            }
+        }
+        let mut peak_bins: Vec<(usize, usize)> = bins
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.len() >= 6)
+            .map(|(d, v)| (d, v.len()))
+            .collect();
+        peak_bins.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut picked_angles: Vec<usize> = Vec::new();
+        for (d, _) in peak_bins {
+            if picked_angles
+                .iter()
+                .all(|&pd| (pd as isize - d as isize).abs() > 3)
+            {
+                picked_angles.push(d);
+                if picked_angles.len() >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let iou_bboxes = |a: [f64; 4], b: [f64; 4]| -> f64 {
+            let ix0 = a[0].max(b[0]);
+            let iy0 = a[1].max(b[1]);
+            let ix1 = a[2].min(b[2]);
+            let iy1 = a[3].min(b[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return 0.0;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
+                + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
+                - inter;
+            inter / uni.max(1e-6)
+        };
+
+        for bin_d in picked_angles {
+            let target_rad = (bin_d as f64 + 0.5).to_radians();
+            let tol_rad = 2.0_f64.to_radians();
+            let mut sum_a = 0.0_f64;
+            let mut cnt_a = 0usize;
+            for &ang in &seg_angles {
+                if (ang - target_rad).abs() <= tol_rad {
+                    sum_a += ang;
+                    cnt_a += 1;
+                }
+            }
+            if cnt_a < 6 {
+                continue;
+            }
+            let theta = sum_a / (cnt_a as f64);
+            let (cn, sn) = ((-theta).cos(), (-theta).sin());
+            let (cp, sp) = (theta.cos(), theta.sin());
+
+            let mut rot_ortho: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
+            for &(a, b) in &oblique_segs {
+                let ra = rot_xy(a.0, a.1, cn, sn);
+                let rb = rot_xy(b.0, b.1, cn, sn);
+                let dx = (rb.0 - ra.0).abs();
+                let dy = (rb.1 - ra.1).abs();
+                let len = dx.hypot(dy);
+                if len < min_seg_len {
+                    continue;
+                }
+                if dy <= len * 0.015 && dx >= min_seg_len {
+                    let y = 0.5 * (ra.1 + rb.1);
+                    rot_ortho.push(((ra.0.min(rb.0), y), (ra.0.max(rb.0), y), true));
+                } else if dx <= len * 0.015 && dy >= min_seg_len {
+                    let x = 0.5 * (ra.0 + rb.0);
+                    rot_ortho.push(((x, ra.1.min(rb.1)), (x, ra.1.max(rb.1)), false));
+                }
+            }
+            if rot_ortho.len() < 6 {
+                continue;
+            }
+
+            let rot_texts: Vec<TextItem> = texts
+                .iter()
+                .map(|t| {
+                    let (rx, ry) = rot_xy(t.x, t.y, cn, sn);
+                    let (rcx, rcy) = rot_xy(t.cx, t.cy, cn, sn);
+                    let mut nt = t.clone();
+                    nt.x = rx;
+                    nt.y = ry;
+                    nt.cx = rcx;
+                    nt.cy = rcy;
+                    nt
+                })
+                .collect();
+            let rot_smart_bbox = smart_bbox.map(|bb| {
+                let pts = [
+                    rot_xy(bb.xmin, bb.ymin, cn, sn),
+                    rot_xy(bb.xmax, bb.ymin, cn, sn),
+                    rot_xy(bb.xmax, bb.ymax, cn, sn),
+                    rot_xy(bb.xmin, bb.ymax, cn, sn),
+                ];
+                let x0 = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let y0 = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let x1 = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let y1 = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                BBoxDict::from_bounds(x0, y0, x1, y1)
+            });
+
+            let rot_tables = build_from_ortho(
+                &rot_ortho,
+                &rot_texts,
+                &[],
+                rot_smart_bbox.as_ref(),
+                med_th,
+            );
+            let r2 = |v: f64| (v * 100.0).round() / 100.0;
+            let ang_deg = r2(theta.to_degrees());
+            for mut gt in rot_tables {
+                let corners = [
+                    rot_xy(gt.bbox[0], gt.bbox[1], cp, sp),
+                    rot_xy(gt.bbox[2], gt.bbox[1], cp, sp),
+                    rot_xy(gt.bbox[2], gt.bbox[3], cp, sp),
+                    rot_xy(gt.bbox[0], gt.bbox[3], cp, sp),
+                ];
+                let wx0 = r2(corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min));
+                let wy0 = r2(corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min));
+                let wx1 = r2(corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max));
+                let wy1 = r2(corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max));
+                gt.bbox = [wx0, wy0, wx1, wy1];
+                gt.angle_deg = Some(ang_deg);
+
+                let dup = native_tables.iter().any(|nt| iou_bboxes(gt.bbox, nt.bbox) > 0.45)
+                    || tables_out.iter().any(|ex| iou_bboxes(gt.bbox, ex.bbox) > 0.45);
+                if !dup {
+                    tables_out.push(gt);
+                }
+            }
+        }
+    }
+
     tables_out.sort_by(|a, b| b.bbox[3].total_cmp(&a.bbox[3]).then_with(|| a.bbox[0].total_cmp(&b.bbox[0])));
     let total_tables = tables_out.len();
     let truncated = total_tables > 64;
@@ -6569,10 +7605,13 @@ fn extract_title_block_rs(
                 .any(|&kl| en_compact == kl || en_compact.starts_with(&format!("{kl} ")))
     };
 
+    let mut tb_grid: Vec<Vec<String>> = Vec::new();
     if let Some(gt) = best_gt {
         tb_bbox = gt.bbox;
         raw_rows = gt.rows.clone();
-        for row in &gt.grid {
+        tb_grid = gt.grid.clone();
+        for r_idx in 0..gt.grid.len() {
+            let row = &gt.grid[r_idx];
             let mut c = 0usize;
             while c < row.len() {
                 let cell_txt = row[c].trim();
@@ -6616,7 +7655,6 @@ fn extract_title_block_rs(
                                 && rest.starts_with(|ch: char| ch.is_whitespace() || ch == ':')
                                 && (kl != "DATE" || is_plausible_date(rest_trim))
                             {
-                                // Preserve original casing from cell_txt after prefix length
                                 let orig_val = cell_txt
                                     .get(cell_txt.len().saturating_sub(rest_trim.len())..)
                                     .unwrap_or(rest_trim)
@@ -6628,6 +7666,7 @@ fn extract_title_block_rs(
                     }
                 }
                 if let Some(kl) = matched_key {
+                    let mut filled_left = false;
                     for nc in (c + 1)..row.len() {
                         let v = row[nc].trim();
                         if v.is_empty() {
@@ -6641,7 +7680,19 @@ fn extract_title_block_rs(
                         }
                         fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
                         raw_cells.push((kl.to_string(), v.to_string()));
+                        filled_left = true;
                         break;
+                    }
+                    // Also check vertical top-label neighbor (r_idx, c) -> (r_idx + 1, c)
+                    if !filled_left && r_idx + 1 < gt.grid.len() && c < gt.grid[r_idx + 1].len() {
+                        let below = gt.grid[r_idx + 1][c].trim();
+                        if !below.is_empty()
+                            && !is_any_key_label(below)
+                            && (!is_date_key || is_plausible_date(below))
+                        {
+                            fields.entry(kl.to_string()).or_insert_with(|| below.to_string());
+                            raw_cells.push((kl.to_string(), below.to_string()));
+                        }
                     }
                 }
                 c += 1;
@@ -6740,35 +7791,24 @@ fn extract_title_block_rs(
     let first_field = |keys: &[&str]| -> Option<String> {
         keys.iter().find_map(|k| fields.get(*k).cloned())
     };
-    let all_cells_iter = || raw_rows.iter().flat_map(|r| r.split("  |  ")).map(str::trim);
-
-    let company = first_field(&["设计单位", "COMPANY", "CLIENT"])
-        .or_else(|| {
-            all_cells_iter()
-                .find(|s| {
-                    let su = s.to_ascii_uppercase();
-                    s.contains("有限公司")
-                        || s.contains("设计院")
-                        || s.contains("工程局")
-                        || su.contains("CO., LTD")
-                        || su.contains("LTD.")
-                        || su.contains("INC.")
-                        || su.contains("CORP.")
-                        || su.contains("GMBH")
-                })
-                .map(String::from)
-        });
-    let project = first_field(&["工程名称", "项目名称", "PROJECT", "工程"]).or_else(|| {
-        all_cells_iter()
-            .find(|s| {
-                let su = s.to_ascii_uppercase();
-                (s.contains("工程") || su.contains("PROJECT"))
-                    && !s.contains("有限公司")
-                    && !s.contains("工程局")
-                    && !is_any_key_label(s)
+    if tb_grid.is_empty() {
+        tb_grid = raw_rows
+            .iter()
+            .map(|r| {
+                r.split("  |  ")
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
             })
-            .map(String::from)
-    });
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+
+    // Deterministic label-neighbor contract only (zero domain keyword/length heuristics):
+    // When no explicit label cell matches, fields faithfully return None while full `grid` &
+    // `title_block_raw_cells` are exposed for upstream LLM/VLM interpretation.
+    let company = first_field(&["设计单位", "COMPANY", "CLIENT"]);
+    let project = first_field(&["工程名称", "项目名称", "PROJECT", "工程"]);
     let is_title_boilerplate = |s: &str| -> bool {
         let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
         let inner = compact.trim_matches(&['(', ')', '（', '）', '[', ']', '【', '】'][..]);
@@ -6777,132 +7817,11 @@ fn extract_title_block_rs(
             || (inner.contains('第') && inner.contains('张'))
             || (inner.contains('共') && inner.contains('页'))
             || (inner.contains('第') && inner.contains('页'))
-            || inner.contains("见图")
-            || inner.contains("年月日")
-            || inner.contains("签名")
             || (cu.contains("SHEET") && cu.contains("OF"))
             || (cu.contains("PAGE") && cu.contains("OF"))
-            || matches!(
-                cu.as_str(),
-                "AUTOCAD"
-                    | "MODEL"
-                    | "LAYOUT"
-                    | "CAD"
-                    | "标记"
-                    | "图样标记"
-                    | "材料标记"
-                    | "重量"
-                    | "比例"
-                    | "阶段标记"
-                    | "分区"
-                    | "签名"
-                    | "文件号"
-                    | "更改文件号"
-                    | "处数"
-                    | "标准化"
-                    | "审核"
-                    | "工艺"
-                    | "批准"
-            )
     };
-    let is_valid_title_candidate = |s: &str, min_chars: usize| -> bool {
-        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        let cc = compact.chars().count();
-        cc >= min_chars
-            && !is_any_key_label(s)
-            && !is_title_boilerplate(s)
-            && !s.contains("有限公司")
-            && !s.contains("设计院")
-            && !s.contains("工程局")
-            && !s.starts_with("1:")
-            && !s.starts_with("1：")
-            && !is_plausible_date(s)
-            && !compact
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '/' || c == ':')
-            && Some(s) != company.as_deref()
-            && Some(s) != project.as_deref()
-    };
-    let mut merged_grid_titles: Vec<String> = Vec::new();
-    if let Some(gt) = best_gt {
-        for r in 0..gt.grid.len().saturating_sub(1) {
-            for c in 0..gt.grid[r].len().min(gt.grid[r + 1].len()) {
-                let top = gt.grid[r][c].trim();
-                let bot = gt.grid[r + 1][c].trim();
-                if top.is_empty()
-                    || bot.is_empty()
-                    || top == bot
-                    || is_any_key_label(top)
-                    || is_any_key_label(bot)
-                    || is_title_boilerplate(top)
-                    || is_title_boilerplate(bot)
-                    || is_plausible_date(top)
-                    || is_plausible_date(bot)
-                    || bot.chars().any(|ch| ch.is_ascii_digit())
-                {
-                    continue;
-                }
-                let prev_left_empty = c == 0 || gt.grid[r + 1][c - 1].trim().is_empty();
-                let bot_ends_title = bot.ends_with('图')
-                    || bot.ends_with("示意图")
-                    || bot.ends_with("布置图")
-                    || bot.ends_with("结构图");
-                if (prev_left_empty || bot_ends_title)
-                    && is_valid_title_candidate(top, 2)
-                    && is_valid_title_candidate(bot, 2)
-                {
-                    let combined = format!("{}{}", top, bot);
-                    if is_valid_title_candidate(&combined, 4) {
-                        merged_grid_titles.push(combined);
-                    }
-                }
-            }
-        }
-    }
     let drawing_title = first_field(&["图名", "DRAWING TITLE", "TITLE"])
-        .filter(|s| !is_title_boilerplate(s))
-        .or_else(|| {
-            merged_grid_titles
-                .iter()
-                .filter(|s| s.ends_with('图'))
-                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
-                .cloned()
-        })
-        .or_else(|| {
-            all_cells_iter()
-                .find(|s| {
-                    s.ends_with("图")
-                        && s.chars().count() >= 4
-                        && !s.contains("见图")
-                        && !s.contains("制图")
-                        && !s.contains("图号")
-                        && !is_title_boilerplate(s)
-                })
-                .map(String::from)
-        })
-        .or_else(|| {
-            merged_grid_titles
-                .into_iter()
-                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
-        })
-        .or_else(|| {
-            all_cells_iter()
-                .filter(|s| is_valid_title_candidate(s, 4))
-                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
-                .map(String::from)
-        })
-        .or_else(|| {
-            // Fallback for concise GB/T 10609.1 mechanical part names (e.g. "低速轴", "大齿轮", "端盖");
-            // material grades (e.g. "45钢", "Q235B", "HT200") contain ASCII digits and are excluded structurally.
-            all_cells_iter()
-                .filter(|s| {
-                    is_valid_title_candidate(s, 2)
-                        && s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-                        && !s.chars().any(|c| c.is_ascii_digit())
-                })
-                .max_by_key(|s| s.chars().filter(|c| !c.is_whitespace()).count())
-                .map(String::from)
-        });
+        .filter(|s| !is_title_boilerplate(s));
     let drawing_no = first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]);
     let scale = first_field(&["比例", "SCALE"]);
     let date = first_field(&["日期", "DATE"]);
@@ -6919,12 +7838,13 @@ fn extract_title_block_rs(
         fields,
         raw_rows,
         title_block_raw_cells: raw_cells,
+        grid: tb_grid,
     })
 }
 
 /// Extract clean spatial `design_notes` blocks anchored by `说明：` / `注：` / `设计说明` / `施工说明` / `技术要求` / `NOTES:`
 /// while strictly excluding table cells, title blocks, and unrelated diagram labels.
-fn extract_design_notes_rs(
+pub(crate) fn extract_design_notes_rs(
     texts: &[TextItem],
     grid_tables: &[GridTableItem],
     native_tables: &[NativeTableItem],
@@ -7125,6 +8045,25 @@ fn extract_design_notes_rs(
     out
 }
 
+pub(crate) fn parse_explicit_unit_to_meters(unit: Option<&str>) -> Result<Option<f64>, String> {
+    let Some(raw) = unit else {
+        return Ok(None);
+    };
+    let u = raw.trim().to_ascii_lowercase();
+    match u.as_str() {
+        "" | "auto" => Ok(None),
+        "mm" | "millimeter" | "millimeters" => Ok(Some(0.001)),
+        "cm" | "centimeter" | "centimeters" => Ok(Some(0.01)),
+        "m" | "meter" | "meters" => Ok(Some(1.0)),
+        "in" | "inch" | "inches" => Ok(Some(0.0254)),
+        "ft" | "foot" | "feet" => Ok(Some(0.3048)),
+        _ => Err(format!(
+            "InvalidUnit: unsupported --unit '{}', expected auto|mm|cm|m|in|ft",
+            raw
+        )),
+    }
+}
+
 pub fn stats_impl(
     path_str: &str,
     layout_arg: &str,
@@ -7132,6 +8071,24 @@ pub fn stats_impl(
     layer_filter: Option<&str>,
     region_bbox: Option<(f64, f64, f64, f64)>,
 ) -> Result<StatsOutput, String> {
+    stats_impl_with_measure_opts(path_str, layout_arg, auto_rotate, layer_filter, region_bbox, None, None)
+}
+
+pub fn stats_impl_with_measure_opts(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    layer_filter: Option<&str>,
+    region_bbox: Option<(f64, f64, f64, f64)>,
+    unit_arg: Option<&str>,
+    scale_arg: Option<f64>,
+) -> Result<StatsOutput, String> {
+    let explicit_to_m = parse_explicit_unit_to_meters(unit_arg)?;
+    let s_mult = match scale_arg {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
+        None => 1.0,
+    };
     let cached = load_cad_doc_cached(path_str)?;
     let probe = cached.probe.clone();
     let unit_mismatch_warning = {
@@ -7196,9 +8153,24 @@ pub fn stats_impl(
             continue;
         }
         vis_entities += 1;
-        let elen = if matches!(
+        let elen = if !matches!(
             ent.etype.as_str(),
-            "LINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "LWPOLYLINE" | "POLYLINE" | "SPLINE"
+            "DIMENSION"
+                | "LEADER"
+                | "MLEADER"
+                | "ACAD_TABLE"
+                | "HATCH"
+                | "SOLID"
+                | "3DFACE"
+                | "WIPEOUT"
+                | "RAY"
+                | "XLINE"
+                | "TEXT"
+                | "MTEXT"
+                | "ATTRIB"
+                | "ATTDEF"
+                | "POINT"
+                | "STITCHED_TOKEN"
         ) {
             ent.length
         } else {
@@ -7233,7 +8205,9 @@ pub fn stats_impl(
             continue;
         }
         total_inserts += 1;
-        let is_dyn = bi.block_name.starts_with("*U");
+        let is_dyn = bi.is_dynamic_block
+            || bi.block_name.starts_with("*U")
+            || bi.raw_block_name.starts_with("*U");
         let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
             count: 0,
             layers: HashSet::new(),
@@ -7251,18 +8225,26 @@ pub fn stats_impl(
     }
 
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-    let total_net_area = r3(loop_summary.total_net_area);
-    let total_net_area_m2 = loop_summary.total_net_area_m2.map(r3);
+    let area_scale = s_mult * s_mult;
+    let total_net_area = r3(loop_summary.total_net_area * area_scale);
+    let eff_to_m = explicit_to_m.or(scene.units.to_meters);
+    let total_net_area_m2 = eff_to_m.map(|m| r3(total_net_area * m * m));
     let total_net_area_m2_declared = unit_mismatch_warning
         .as_ref()
-        .map(|w| r3(loop_summary.total_net_area * w.suggested_area_scale_to_m2));
+        .map(|w| r3(total_net_area * w.suggested_area_scale_to_m2));
     let mut by_block: Vec<BlockStatRow> = blk_map
         .into_iter()
         .map(|(block, acc)| {
             let mut layers: Vec<String> = acc.layers.into_iter().collect();
             layers.sort();
+            let canonical_block = if acc.dynamic_count > 0 && !block.starts_with("*U") {
+                Some(block.clone())
+            } else {
+                None
+            };
             BlockStatRow {
                 block,
+                canonical_block,
                 count: acc.count,
                 layers,
                 dynamic_count: acc.dynamic_count,
@@ -7277,8 +8259,8 @@ pub fn stats_impl(
         .map(|(layer, acc)| LayerStatRow {
             layer,
             entity_count: acc.entity_count,
-            total_length: r3(acc.total_length),
-            closed_area: r3(acc.closed_area),
+            total_length: r3(acc.total_length * s_mult),
+            closed_area: r3(acc.closed_area * area_scale),
             types: acc.types,
         })
         .collect();
@@ -7294,7 +8276,7 @@ pub fn stats_impl(
         ucs_deg: scene.ucs_deg,
         total_visible_entities: vis_entities,
         total_inserts,
-        total_linear_length: r3(total_length),
+        total_linear_length: r3(total_length * s_mult),
         total_closed_area: total_net_area,
         total_net_area,
         total_net_area_m2,
@@ -7303,6 +8285,8 @@ pub fn stats_impl(
         by_layer,
         unit_mismatch_warning,
         depth_truncated_count: scene.depth_truncated_count,
+        measure_unit: unit_arg.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+        measure_scale: scale_arg,
     })
 }
 
@@ -7624,7 +8608,7 @@ fn inspect_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None))]
 fn stats_file(
     py: Python<'_>,
     path: String,
@@ -7632,10 +8616,21 @@ fn stats_file(
     auto_rotate: bool,
     layer_filter: Option<String>,
     region_bbox: Option<(f64, f64, f64, f64)>,
+    unit: Option<String>,
+    scale: Option<f64>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
+    let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
-        let res = stats_impl(&path, &layout_owned, auto_rotate, layer_filter.as_deref(), region_bbox)?;
+        let res = stats_impl_with_measure_opts(
+            &path,
+            &layout_owned,
+            auto_rotate,
+            layer_filter.as_deref(),
+            region_bbox,
+            unit_owned.as_deref(),
+            scale,
+        )?;
         let vis = res.total_visible_entities;
         let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
         drop(res);
@@ -7787,18 +8782,19 @@ fn frames_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, gap_tol=0.5))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, gap_tol=None))]
 fn audit_file(
     py: Python<'_>,
     path: String,
     layout: &str,
     auto_rotate: bool,
-    gap_tol: f64,
+    gap_tol: Option<f64>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let out = py.allow_threads(|| {
-        let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            topology::audit_impl_ex(&path, &layout_owned, auto_rotate, gap_tol)
+        let res = panic::catch_unwind(AssertUnwindSafe(|| match gap_tol {
+            Some(gt) => topology::audit_impl_ex(&path, &layout_owned, auto_rotate, gt),
+            None => topology::audit_impl(&path, &layout_owned, auto_rotate),
         }));
         match res {
             Err(_) => Err("Rust audit panicked safely inside catch_unwind".to_string()),
@@ -7811,7 +8807,7 @@ fn audit_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path_a, path_b, layout="auto", auto_rotate=true, tol=5.0, redline_pdf=None, redline_jpg=None, auto_align=false))]
+#[pyo3(signature = (path_a, path_b, layout="auto", auto_rotate=true, tol=None, redline_pdf=None, redline_jpg=None, auto_align=false))]
 #[allow(clippy::too_many_arguments)]
 fn diff_files(
     py: Python<'_>,
@@ -7819,7 +8815,7 @@ fn diff_files(
     path_b: String,
     layout: &str,
     auto_rotate: bool,
-    tol: f64,
+    tol: Option<f64>,
     redline_pdf: Option<String>,
     redline_jpg: Option<String>,
     auto_align: bool,
@@ -7827,7 +8823,7 @@ fn diff_files(
     let layout_owned = layout.to_string();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            topology::diff_impl_with_opts(
+            topology::diff_impl_opts(
                 &path_a,
                 &path_b,
                 &layout_owned,
@@ -8450,7 +9446,7 @@ fn block_instances_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true))]
+#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None))]
 #[allow(clippy::too_many_arguments)]
 fn loops_file(
     py: Python<'_>,
@@ -8462,6 +9458,8 @@ fn loops_file(
     include_vertices: bool,
     limit: usize,
     auto_rotate: bool,
+    unit: Option<String>,
+    scale: Option<f64>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -8473,9 +9471,10 @@ fn loops_file(
     let layout_owned = layout.to_string();
     let layer_vec = layers.unwrap_or_default();
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
+    let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs_opts(
+            scene_ir::extract_closed_loops_rs_with_unit_scale(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -8484,6 +9483,8 @@ fn loops_file(
                 min_area,
                 include_vertices,
                 limit,
+                unit_owned.as_deref(),
+                scale,
             )
         }));
         match res {
@@ -8627,6 +9628,7 @@ mod tests {
             cells: Vec::new(),
             handle: None,
             space: None,
+            angle_deg: None,
         };
         let sheet_bb = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
         let tb = extract_title_block_rs(&[], &[gt], Some(&sheet_bb)).expect("English title block");
@@ -8687,6 +9689,7 @@ mod tests {
                 layer: "A-DIM".to_string(),
                 aci: 3,
                 handle: Some("2B".to_string()),
+                ..Default::default()
             }],
             native_tables: vec![NativeTableItem {
                 source: "ACAD_TABLE",
@@ -8718,6 +9721,7 @@ mod tests {
                 cells: Vec::new(),
                 handle: Some("4D".to_string()),
                 space: Some("Model".to_string()),
+                angle_deg: None,
             }],
             grid_tables_total: 1,
             grid_tables_truncated: false,
@@ -8749,6 +9753,7 @@ mod tests {
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
+            dynamic_fields: Vec::new(),
         };
 
         let full = search_inspect_output(&out, "M10", false, 100).unwrap();
@@ -9116,7 +10121,7 @@ mod tests {
         assert!((w.area_ratio_vs_header - 100.0).abs() < 1e-6);
         assert!(detect_unit_mismatch_from_texts(5, ["图中尺寸均以cm计"]).is_none());
 
-        // GB/T 10609.1 title block with page-count cell "共   张     第   张" and part name "低速轴"
+        // Unlabeled title block must return drawing_title = None while exposing complete 2D grid
         let gt = GridTableItem {
             source: "line_grid",
             bbox: [200.0, 0.0, 420.0, 60.0],
@@ -9137,10 +10142,84 @@ mod tests {
             cells: vec![],
             handle: None,
             space: None,
+            angle_deg: None,
         };
         let bb = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.0);
         let tb = extract_title_block_rs(&[], &[gt], Some(&bb)).expect("title block");
-        assert_eq!(tb.drawing_title.as_deref(), Some("低速轴"));
+        assert!(tb.drawing_title.is_none(), "unlabeled cell must not guess drawing_title: {:?}", tb.drawing_title);
+        assert_eq!(tb.grid.len(), 3);
+        assert_eq!(tb.grid[0][2], "低速轴");
+
+        // Adversarial Case 1: English 2-row unlabeled title block -> drawing_title == None + grid retained
+        let en_unlabeled = GridTableItem {
+            source: "line_grid",
+            bbox: [600.0, 0.0, 840.0, 80.0],
+            table_title: None,
+            row_count: 2,
+            col_count: 2,
+            cell_count: 4,
+            rows: vec![
+                "ACME HYDROPOWER STATION  |  REV A".to_string(),
+                "GENERAL ARRANGEMENT PLAN  |  SHEET 1 OF 2".to_string(),
+            ],
+            grid: vec![
+                vec!["ACME HYDROPOWER STATION".into(), "REV A".into()],
+                vec!["GENERAL ARRANGEMENT PLAN".into(), "SHEET 1 OF 2".into()],
+            ],
+            cells: vec![],
+            handle: None,
+            space: None,
+            angle_deg: None,
+        };
+        let bb2 = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
+        let tb2 = extract_title_block_rs(&[], &[en_unlabeled], Some(&bb2)).expect("english unlabeled");
+        assert!(tb2.drawing_title.is_none());
+        assert_eq!(tb2.grid.len(), 2);
+        assert_eq!(tb2.grid[1][0], "GENERAL ARRANGEMENT PLAN");
+    }
+
+    #[test]
+    fn test_rotated_35deg_sparse_frame_not_clipped_by_smart_bbox() {
+        use acadrust::entities::{Line, Text};
+        use acadrust::types::Vector3;
+        let mut doc = CadDocument::new();
+        let theta = 35.0_f64.to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let rot = |x: f64, y: f64| -> (f64, f64) { (x * ct - y * st, x * st + y * ct) };
+
+        // Wide title-block sheet [0..1000, 0..700] with geometry dense only on right edge [780..980]
+        // rotated 35 deg and evaluated with auto_rotate=false (--no-rotate)
+        let corners = [rot(0.0, 0.0), rot(1000.0, 0.0), rot(1000.0, 700.0), rot(0.0, 700.0)];
+        for i in 0..4 {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            doc.add_entity(EntityType::Line(Line::from_coords(a.0, a.1, 0.0, b.0, b.1, 0.0)))
+                .unwrap();
+        }
+        // 15 dense cells at right bottom corner
+        for k in 0..15 {
+            let (x0, y0) = rot(800.0, (k as f64) * 12.0);
+            let (x1, y1) = rot(980.0, (k as f64) * 12.0);
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+            let (tx, ty) = rot(820.0, (k as f64) * 12.0 + 3.0);
+            doc.add_entity(EntityType::Text(
+                Text::with_value(format!("ROW-{k}"), Vector3::new(tx, ty, 0.0)).with_height(4.0),
+            ))
+            .unwrap();
+        }
+
+        let probe = ProbeInfo::default();
+        let out = inspect_doc_rs("rotated_tb_35.dxf", &doc, probe, "Model", false).expect("inspect");
+        let bb = out.bbox.expect("bbox");
+        let exp_xmin = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let exp_xmax = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let exp_ymin = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let exp_ymax = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            bb.xmin <= exp_xmin + 1.0 && bb.xmax >= exp_xmax - 1.0 && bb.ymin <= exp_ymin + 1.0 && bb.ymax >= exp_ymax - 1.0,
+            "rotated 35deg border was clipped! got={bb:?} expected=[{exp_xmin}, {exp_ymin}, {exp_xmax}, {exp_ymax}]"
+        );
     }
 
     #[test]
@@ -9285,5 +10364,230 @@ mod tests {
         assert!((aud.total_net_area_cad - 8600.0).abs() < 1e-3, "audit net_area={}", aud.total_net_area_cad);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_dim_anchors_dimlfac_and_bound_targets() {
+        use acadrust::entities::{Dimension, DimensionLinear, Line, LwPolyline, LwVertex};
+        use acadrust::tables::DimStyle;
+        use acadrust::types::Vector3;
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let mut doc = CadDocument::new();
+        let mut ds = DimStyle::new("MY_5X".to_string());
+        ds.dimlfac = 5.0;
+        let _ = doc.dim_styles.add(ds);
+
+        // Two distinct boundary layers measured at defpoint1=(100,200) and defpoint2=(945,200)
+        let mut poly_outer = LwPolyline::new();
+        poly_outer.common.layer = "EXCAV_OUTER".to_string();
+        poly_outer.vertices = vec![
+            LwVertex::from_coords(100.0, 0.0),
+            LwVertex::from_coords(100.0, 400.0),
+        ];
+        let outer_h = doc.add_entity(EntityType::LwPolyline(poly_outer)).unwrap();
+
+        let mut line_center = Line::from_coords(945.0, 0.0, 0.0, 945.0, 400.0, 0.0);
+        line_center.common.layer = "CENTERLINE".to_string();
+        let center_h = doc.add_entity(EntityType::Line(line_center)).unwrap();
+
+        let mut dim = DimensionLinear::horizontal(
+            Vector3::new(100.0, 200.0, 0.0),
+            Vector3::new(945.0, 200.0, 0.0),
+        );
+        dim.definition_point = Vector3::new(945.0, 260.0, 0.0);
+        dim.base.text_middle_point = Vector3::new(522.5, 270.0, 0.0);
+        dim.base.style_name = "MY_5X".to_string();
+        // Also verify XDATA DSTYLE 144 per-entity override takes precedence over DimStyle
+        let mut rec = ExtendedDataRecord::new("ACAD");
+        rec.add_value(XDataValue::String("DSTYLE".to_string()));
+        rec.add_value(XDataValue::ControlString("{".to_string()));
+        rec.add_value(XDataValue::Integer16(144));
+        rec.add_value(XDataValue::Real(2.5));
+        rec.add_value(XDataValue::ControlString("}".to_string()));
+        dim.base.common.extended_data.add_record(rec);
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+
+        let probe = ProbeInfo::default();
+        let out = inspect_doc_rs("synthetic_dims.dxf", &doc, probe, "Model", false).expect("inspect");
+        assert_eq!(out.dims.len(), 1);
+        let d = &out.dims[0];
+        assert_eq!(d.dim_type.as_deref(), Some("linear"));
+        assert_eq!(d.defpoint1, Some([100.0, 200.0]));
+        assert_eq!(d.defpoint2, Some([945.0, 200.0]));
+        assert_eq!(d.dim_line_point, Some([945.0, 260.0]));
+        assert_eq!(d.direction, Some([1.0, 0.0]));
+        assert_eq!(d.angle_deg, Some(0.0));
+        assert_eq!(d.dimlfac, Some(2.5));
+        let outer_hex = format!("{:X}", outer_h.value());
+        let center_hex = format!("{:X}", center_h.value());
+        assert!(
+            d.bound_targets.iter().any(|t| t.anchor == "defpoint1" && t.handle == outer_hex && t.layer == "EXCAV_OUTER"),
+            "missing defpoint1 target: {:?}",
+            d.bound_targets.iter().map(|t| (&t.handle, &t.layer, t.anchor, t.match_kind)).collect::<Vec<_>>()
+        );
+        assert!(
+            d.bound_targets.iter().any(|t| t.anchor == "defpoint2" && t.handle == center_hex && t.layer == "CENTERLINE"),
+            "missing defpoint2 target: {:?}",
+            d.bound_targets.iter().map(|t| (&t.handle, &t.layer, t.anchor, t.match_kind)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
+        use acadrust::entities::{Insert, Line, Text};
+        use acadrust::objects::{Dictionary, Field, XRecord};
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector3;
+        use acadrust::DxfWriter;
+
+        let mut doc = CadDocument::new();
+
+        // 1. Dynamic block definition "Door_Single" referenced by anonymous block "*U12" via
+        // INSERT's extension dictionary -> AcDbBlockRepresentation -> block_representations
+        let mut dyn_def = BlockRecord::new("Door_Single");
+        let dyn_def_h = doc.allocate_handle();
+        dyn_def.handle = dyn_def_h;
+        doc.block_records.add(dyn_def).unwrap();
+
+        let mut anon_br = BlockRecord::new("*U12");
+        let anon_h = doc.allocate_handle();
+        anon_br.handle = anon_h;
+        doc.block_records.add(anon_br).unwrap();
+        let door_line = Line::from_coords(0.0, 0.0, 0.0, 900.0, 0.0, 0.0);
+        let dl_h = doc.add_entity(EntityType::Line(door_line)).unwrap();
+        doc.block_records
+            .get_mut("*U12")
+            .unwrap()
+            .entity_handles
+            .push(dl_h);
+
+        let mut ins = Insert::new("*U12", Vector3::new(1000.0, 1000.0, 0.0));
+        let xdict_h = doc.allocate_handle();
+        let rep_h = doc.allocate_handle();
+        ins.common.xdictionary_handle = Some(xdict_h);
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let mut xdict = Dictionary::default();
+        xdict.handle = xdict_h;
+        xdict.owner = ins_h;
+        xdict.entries.push(("AcDbBlockRepresentation".to_string(), rep_h));
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+
+        let mut xrec = XRecord::default();
+        xrec.handle = rep_h;
+        xrec.owner = xdict_h;
+        doc.objects.insert(rep_h, ObjectType::XRecord(xrec));
+        doc.block_representations.insert(rep_h, dyn_def_h);
+
+        // 2. ACAD_FIELD object in doc.objects
+        let mut fld = Field::default();
+        fld.handle = doc.allocate_handle();
+        fld.code = "%<\\AcObjProp Object(%<\\_ObjId 42>%).Area>%".to_string();
+        fld.evaluator_id = "AcObjProp".to_string();
+        fld.format = "%lu2%pr2".to_string();
+        fld.value_string = "36.50".to_string();
+        fld.referenced_objects.push(dyn_def_h);
+        doc.objects.insert(fld.handle, ObjectType::Field(fld));
+
+        // Verify direct dynamic-block name recovery + field extraction on in-memory CadDocument
+        let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+        assert_eq!(scene.block_instances.len(), 1);
+        assert_eq!(scene.block_instances[0].block_name, "Door_Single");
+        assert_eq!(scene.block_instances[0].raw_block_name, "*U12");
+        assert!(scene.block_instances[0].is_dynamic_block);
+        let insts = crate::scene_ir::list_block_instances_in_scene(&scene, Some("*U12"), None, None, 0);
+        assert_eq!(insts.instances.len(), 1);
+        assert_eq!(insts.instances[0].block_name, "Door_Single");
+        let fields = collect_dynamic_fields_rs(&doc);
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.value == "36.50" && f.evaluator_id == "AcObjProp" && f.referenced_handles.len() == 1),
+            "missing dynamic_fields: {:?}",
+            fields
+        );
+
+        // 3. 2x2 grid table rotated by 22.5 degrees (no orthogonal segments at 0 deg) via DXF roundtrip
+        let theta = 22.5_f64.to_radians();
+        let (ct, st) = (theta.cos(), theta.sin());
+        let rot_pt = |lx: f64, ly: f64| -> (f64, f64) {
+            (5000.0 + lx * ct - ly * st, 2000.0 + lx * st + ly * ct)
+        };
+        for y in [0.0_f64, 50.0, 100.0] {
+            let (x0, y0) = rot_pt(0.0, y);
+            let (x1, y1) = rot_pt(200.0, y);
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+        }
+        for x in [0.0_f64, 100.0, 200.0] {
+            let (x0, y0) = rot_pt(x, 0.0);
+            let (x1, y1) = rot_pt(x, 100.0);
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+        }
+        for (txt, lx, ly) in [
+            ("ITEM", 50.0, 75.0),
+            ("QTY", 150.0, 75.0),
+            ("BOLT", 50.0, 25.0),
+            ("24", 150.0, 25.0),
+        ] {
+            let (tx, ty) = rot_pt(lx, ly);
+            doc.add_entity(EntityType::Text(
+                Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0)).with_height(8.0),
+            ))
+            .unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_v10_s3_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("dyn_field_rot.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let out = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect");
+        assert!(
+            out.grid_tables
+                .iter()
+                .any(|t| t.row_count == 2
+                    && t.col_count == 2
+                    && t.rows.iter().any(|r| r.contains("BOLT") && r.contains("24"))
+                    && t.angle_deg.is_some_and(|a| (a - 22.5).abs() < 0.5)),
+            "missing 22.5-deg rotated grid_table: {:?}",
+            out.grid_tables
+                .iter()
+                .map(|t| (&t.rows, t.angle_deg))
+                .collect::<Vec<_>>()
+        );
+
+        let st_out = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats");
+        assert!(st_out.by_block.iter().any(|b| b.count == 1 && b.dynamic_count == 1));
+
+        // Explicit --unit m & --scale 20 unit/scale differential test on 2m x 2m structure
+        let dir2 = std::env::temp_dir().join(format!("cadpeek_v10_unit_scale_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir2);
+        let up = dir2.join("small_2x2m.dxf");
+        let mut udoc = CadDocument::new();
+        udoc.header.insertion_units = 4; // header mistakenly left as mm
+        let mut pl = acadrust::entities::LwPolyline::new();
+        pl.is_closed = true;
+        pl.vertices = vec![
+            acadrust::entities::LwVertex::from_coords(0.0, 0.0),
+            acadrust::entities::LwVertex::from_coords(2.0, 0.0),
+            acadrust::entities::LwVertex::from_coords(2.0, 2.0),
+            acadrust::entities::LwVertex::from_coords(0.0, 2.0),
+        ];
+        udoc.add_entity(EntityType::LwPolyline(pl)).unwrap();
+        DxfWriter::new(&udoc).write_to_file(&up).unwrap();
+
+        let auto_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, None, None).unwrap();
+        let m_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, Some("m"), None).unwrap();
+        let sc_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, Some("m"), Some(20.0)).unwrap();
+        assert!((auto_st.total_net_area_m2.unwrap_or(0.0) - 0.0).abs() < 1e-6);
+        assert!((m_st.total_net_area_m2.unwrap_or(0.0) - 4.0).abs() < 1e-3);
+        assert!((sc_st.total_net_area - 1600.0).abs() < 1e-3);
+        assert!((sc_st.total_net_area_m2.unwrap_or(0.0) - 1600.0).abs() < 1e-3);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

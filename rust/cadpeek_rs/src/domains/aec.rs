@@ -63,11 +63,34 @@ pub struct AxisLocation {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ObliqueAxisLine {
+    pub label: String,
+    pub angle_deg: f64,
+    pub p0: [f64; 2],
+    pub p1: [f64; 2],
+    pub layer: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArcAxisLine {
+    pub label: String,
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub start_angle_deg: f64,
+    pub end_angle_deg: f64,
+    pub layer: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AxisGrid {
     pub ok: bool,
     pub layout: String,
     pub x_axes: Vec<AxisLine>,
     pub y_axes: Vec<AxisLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oblique_axes: Vec<ObliqueAxisLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arc_axes: Vec<ArcAxisLine>,
     pub intersections: Vec<AxisIntersection>,
     pub span_bbox: Option<[f64; 4]>,
 }
@@ -164,12 +187,61 @@ struct AxisBubble {
     layer: String,
 }
 
+fn fit_polyline_as_arc(pts: &[[f64; 2]]) -> Option<([f64; 2], f64, f64, f64)> {
+    let n = pts.len();
+    if n < 6 {
+        return None;
+    }
+    let a = pts[0];
+    let b = pts[n / 2];
+    let c = pts[n - 1];
+    let chord = (c[0] - a[0]).hypot(c[1] - a[1]);
+    if chord < 1e-4 {
+        return None;
+    }
+    let sagitta = (((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs()) / chord;
+    if sagitta <= chord * 0.015 {
+        return None;
+    }
+    let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+    if d.abs() < 1e-9 {
+        return None;
+    }
+    let a2 = a[0] * a[0] + a[1] * a[1];
+    let b2 = b[0] * b[0] + b[1] * b[1];
+    let c2 = c[0] * c[0] + c[1] * c[1];
+    let ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / d;
+    let uy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / d;
+    if !ux.is_finite() || !uy.is_finite() {
+        return None;
+    }
+    let r = (a[0] - ux).hypot(a[1] - uy);
+    if !r.is_finite() || r < 1e-3 {
+        return None;
+    }
+    let rad_tol = (r * 0.025).max(1e-3);
+    if !pts
+        .iter()
+        .all(|p| ((p[0] - ux).hypot(p[1] - uy) - r).abs() <= rad_tol)
+    {
+        return None;
+    }
+    let ang0 = (a[1] - uy).atan2(a[0] - ux).to_degrees();
+    let ang1 = (c[1] - uy).atan2(c[0] - ux).to_degrees();
+    Some(([ux, uy], r, ang0, ang1))
+}
+
+#[allow(clippy::type_complexity)]
 fn detect_bubbles_and_segments(
     ir: &RichSceneIR,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
-) -> (Vec<AxisBubble>, Vec<([f64; 2], [f64; 2], String, bool)>) {
+) -> (
+    Vec<AxisBubble>,
+    Vec<([f64; 2], [f64; 2], String, bool)>,
+    Vec<([f64; 2], f64, f64, f64, [f64; 2], [f64; 2], String, bool)>,
+) {
     let xf = |p: [f64; 2]| -> [f64; 2] {
         if do_rot {
             let (rx, ry) = rot_xy(p[0], p[1], cos_a, sin_a);
@@ -182,6 +254,7 @@ fn detect_bubbles_and_segments(
     let mut circles: Vec<([f64; 2], f64, String)> = Vec::new();
     let mut labels: Vec<([f64; 2], String)> = Vec::new();
     let mut segs: Vec<([f64; 2], [f64; 2], String, bool)> = Vec::new();
+    let mut arcs: Vec<([f64; 2], f64, f64, f64, [f64; 2], [f64; 2], String, bool)> = Vec::new();
     let mut seen_groups: HashSet<u32> = HashSet::new();
 
     for prim in &ir.primitives {
@@ -233,6 +306,21 @@ fn detect_bubbles_and_segments(
                             circles.push(([cx, cy], r, layer.clone()));
                             continue;
                         }
+                    }
+                }
+                if !*closed && pts.len() >= 6 {
+                    let xpts: Vec<[f64; 2]> = pts.iter().map(|&p| xf(p)).collect();
+                    if let Some((center, radius, ang0, ang1)) = fit_polyline_as_arc(&xpts) {
+                        arcs.push((
+                            center,
+                            radius,
+                            ang0,
+                            ang1,
+                            xpts[0],
+                            xpts[xpts.len() - 1],
+                            layer.clone(),
+                            hint,
+                        ));
                     }
                 }
                 if pts.len() >= 2 {
@@ -325,7 +413,7 @@ fn detect_bubbles_and_segments(
         }
     }
 
-    (bubbles, segs)
+    (bubbles, segs, arcs)
 }
 
 fn cluster_axis_lines(
@@ -382,7 +470,7 @@ pub fn extract_axis_grid_from_ir(
     sin_a: f64,
     tarch_axes: &[([f64; 2], [f64; 2], Option<String>, String)],
 ) -> AxisGrid {
-    let (bubbles, mut segs) = detect_bubbles_and_segments(ir, do_rot, cos_a, sin_a);
+    let (bubbles, mut segs, arc_cands) = detect_bubbles_and_segments(ir, do_rot, cos_a, sin_a);
     for (a, b, _lbl, ly) in tarch_axes {
         let xa = if do_rot {
             let (rx, ry) = rot_xy(a[0], a[1], cos_a, sin_a);
@@ -430,9 +518,10 @@ pub fn extract_axis_grid_from_ir(
     let coord_tol = (median_bubble_r * 0.6).max(span * 0.002);
     let endpoint_tol = (median_bubble_r * 4.5).max(span * 0.03);
 
-    // Collect vertical & horizontal axis line candidates linked to bubbles (or on axis layer)
+    // Collect vertical, horizontal, and oblique axis line candidates linked to bubbles (or on axis layer)
     let mut raw_v: Vec<(f64, f64, f64, String, String, Vec<[f64; 2]>)> = Vec::new();
     let mut raw_h: Vec<(f64, f64, f64, String, String, Vec<[f64; 2]>)> = Vec::new();
+    let mut oblique_axes: Vec<ObliqueAxisLine> = Vec::new();
 
     for (a, b, layer, layer_hint) in &segs {
         let dx = (b[0] - a[0]).abs();
@@ -496,6 +585,95 @@ pub fn extract_axis_grid_from_ir(
                     raw_h.push((ym, x0, x1, normalize_axis_label(lbl), layer.clone(), vec![]));
                 }
             }
+        } else {
+            // Non-orthogonal / oblique axis line candidate linked to bubbles or labeled TianZheng axis
+            let ux = (b[0] - a[0]) / len;
+            let uy = (b[1] - a[1]) / len;
+            let mut matched_lbl = String::new();
+            for bub in &bubbles {
+                let vx = bub.center[0] - a[0];
+                let vy = bub.center[1] - a[1];
+                let perp = (vx * uy - vy * ux).abs();
+                let d0 = vx.hypot(vy);
+                let d1 = (bub.center[0] - b[0]).hypot(bub.center[1] - b[1]);
+                if perp <= (bub.radius * 0.85).max(coord_tol)
+                    && (d0 <= endpoint_tol || d1 <= endpoint_tol)
+                {
+                    matched_lbl = bub.label.clone();
+                    break;
+                }
+            }
+            if matched_lbl.is_empty() && *layer_hint {
+                if let Some((_, _, Some(lbl), _)) = tarch_axes.iter().find(|(ta, tb, _, _)| {
+                    (ta[0] - a[0]).hypot(ta[1] - a[1]) <= coord_tol
+                        || (tb[0] - b[0]).hypot(tb[1] - b[1]) <= coord_tol
+                }) {
+                    matched_lbl = normalize_axis_label(lbl);
+                }
+            }
+            if !matched_lbl.is_empty() {
+                let mut angle_deg = uy.atan2(ux).to_degrees().rem_euclid(180.0);
+                if angle_deg >= 180.0 - 1e-4 {
+                    angle_deg = 0.0;
+                }
+                let already = oblique_axes.iter().any(|ex| {
+                    let adiff = (ex.angle_deg - angle_deg).abs();
+                    let ad = adiff.min(180.0 - adiff);
+                    ad < 1.5
+                        && ex.label == matched_lbl
+                        && (((a[0] - ex.p0[0]) * uy - (a[1] - ex.p0[1]) * ux).abs() <= coord_tol)
+                });
+                if !already {
+                    oblique_axes.push(ObliqueAxisLine {
+                        label: matched_lbl,
+                        angle_deg: r2(angle_deg),
+                        p0: [r2(a[0]), r2(a[1])],
+                        p1: [r2(b[0]), r2(b[1])],
+                        layer: layer.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Collect curved circular-arc axes linked to axis bubbles
+    let mut arc_axes: Vec<ArcAxisLine> = Vec::new();
+    for (center, radius, ang0, ang1, p_start, p_end, layer, _hint) in &arc_cands {
+        let arc_span = ((ang1 - ang0).rem_euclid(360.0)).to_radians() * radius;
+        if arc_span.max((p_end[0] - p_start[0]).hypot(p_end[1] - p_start[1])) < min_axis_len * 0.25
+        {
+            continue;
+        }
+        let mut matched_lbl = String::new();
+        for bub in &bubbles {
+            let radial_err =
+                ((bub.center[0] - center[0]).hypot(bub.center[1] - center[1]) - radius).abs();
+            let d0 = (bub.center[0] - p_start[0]).hypot(bub.center[1] - p_start[1]);
+            let d1 = (bub.center[0] - p_end[0]).hypot(bub.center[1] - p_end[1]);
+            if radial_err <= (bub.radius * 0.9).max(coord_tol)
+                && (d0 <= endpoint_tol || d1 <= endpoint_tol)
+            {
+                matched_lbl = bub.label.clone();
+                break;
+            }
+        }
+        if matched_lbl.is_empty() {
+            continue;
+        }
+        let dup = arc_axes.iter().any(|ex| {
+            ex.label == matched_lbl
+                && (ex.center[0] - center[0]).hypot(ex.center[1] - center[1]) <= coord_tol
+                && (ex.radius - radius).abs() <= coord_tol
+        });
+        if !dup {
+            arc_axes.push(ArcAxisLine {
+                label: matched_lbl,
+                center: [r2(center[0]), r2(center[1])],
+                radius: r2(*radius),
+                start_angle_deg: r2(ang0.rem_euclid(360.0)),
+                end_angle_deg: r2(ang1.rem_euclid(360.0)),
+                layer: layer.clone(),
+            });
         }
     }
 
@@ -570,6 +748,39 @@ pub fn extract_axis_grid_from_ir(
         }
     }
 
+    for i in 0..oblique_axes.len() {
+        if intersections.len() >= 2500 {
+            break;
+        }
+        let ob = &oblique_axes[i];
+        let a1 = [ob.p0[0], ob.p0[1]];
+        let a2 = [ob.p1[0], ob.p1[1]];
+        let dxa = a2[0] - a1[0];
+        let dya = a2[1] - a1[1];
+        for ob2 in oblique_axes.iter().skip(i + 1) {
+            if intersections.len() >= 2500 {
+                break;
+            }
+            let b1 = [ob2.p0[0], ob2.p0[1]];
+            let b2 = [ob2.p1[0], ob2.p1[1]];
+            let dxb = b2[0] - b1[0];
+            let dyb = b2[1] - b1[1];
+            let denom = dxa * dyb - dya * dxb;
+            if denom.abs() <= 1e-6 {
+                continue;
+            }
+            let t = ((b1[0] - a1[0]) * dyb - (b1[1] - a1[1]) * dxb) / denom;
+            let u = ((b1[0] - a1[0]) * dya - (b1[1] - a1[1]) * dxa) / denom;
+            if (-0.1..=1.1).contains(&t) && (-0.1..=1.1).contains(&u) {
+                intersections.push(AxisIntersection {
+                    x_label: ob.label.clone(),
+                    y_label: ob2.label.clone(),
+                    xy: [r2(a1[0] + t * dxa), r2(a1[1] + t * dya)],
+                });
+            }
+        }
+    }
+
     let span_bbox = if !x_axes.is_empty() && !y_axes.is_empty() {
         Some([
             x_axes[0].coord,
@@ -577,6 +788,8 @@ pub fn extract_axis_grid_from_ir(
             x_axes[x_axes.len() - 1].coord,
             y_axes[y_axes.len() - 1].coord,
         ])
+    } else if !oblique_axes.is_empty() || !arc_axes.is_empty() {
+        Some([r2(gx0), r2(gy0), r2(gx1), r2(gy1)])
     } else {
         None
     };
@@ -586,6 +799,8 @@ pub fn extract_axis_grid_from_ir(
         layout: ir.active_layout.clone(),
         x_axes,
         y_axes,
+        oblique_axes,
+        arc_axes,
         intersections,
         span_bbox,
     }
@@ -593,7 +808,10 @@ pub fn extract_axis_grid_from_ir(
 
 impl AxisGrid {
     pub fn has_grid(&self) -> bool {
-        !self.x_axes.is_empty() || !self.y_axes.is_empty()
+        !self.x_axes.is_empty()
+            || !self.y_axes.is_empty()
+            || !self.oblique_axes.is_empty()
+            || !self.arc_axes.is_empty()
     }
 
     fn locate_1d(axes: &[AxisLine], val: f64, snap_tol: f64) -> Option<(String, String, f64)> {
@@ -1425,7 +1643,7 @@ pub fn overlay_check_rs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::{Circle, Line, Table, Text};
+    use acadrust::entities::{Arc, Circle, Line, Table, Text};
     use acadrust::{CadDocument, DxfWriter, EntityType, Vector3};
     use std::fs;
 
@@ -1576,5 +1794,86 @@ mod tests {
 
         let _ = fs::remove_file(&arch_p);
         let _ = fs::remove_file(&mep_p);
+    }
+
+    #[test]
+    fn test_oblique_and_arc_axis_grid() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_aec_oblique_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("oblique_arc.dxf");
+        let mut doc = CadDocument::new();
+
+        // Oblique grid at 30 deg / 120 deg labeled "1" and "A"
+        let th = 30.0_f64.to_radians();
+        let (c, s) = (th.cos(), th.sin());
+        let l1 = Line::from_coords(0.0, 0.0, 0.0, 10000.0 * c, 10000.0 * s, 0.0);
+        doc.add_entity(EntityType::Line(l1)).unwrap();
+        let mut c1 = Circle::new();
+        c1.center = Vector3::new(-400.0 * c, -400.0 * s, 0.0);
+        c1.radius = 400.0;
+        doc.add_entity(EntityType::Circle(c1)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value(
+                "1".to_string(),
+                Vector3::new(-400.0 * c, -400.0 * s, 0.0),
+            )
+            .with_height(300.0),
+        ))
+        .unwrap();
+
+        let th2 = 120.0_f64.to_radians();
+        let (c2, s2) = (th2.cos(), th2.sin());
+        let l2 = Line::from_coords(0.0, 0.0, 0.0, 10000.0 * c2, 10000.0 * s2, 0.0);
+        doc.add_entity(EntityType::Line(l2)).unwrap();
+        let mut c2_bub = Circle::new();
+        c2_bub.center = Vector3::new(-400.0 * c2, -400.0 * s2, 0.0);
+        c2_bub.radius = 400.0;
+        doc.add_entity(EntityType::Circle(c2_bub)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value(
+                "A".to_string(),
+                Vector3::new(-400.0 * c2, -400.0 * s2, 0.0),
+            )
+            .with_height(300.0),
+        ))
+        .unwrap();
+
+        // Curved arc axis centered at (5000, 0), radius 4000, sweep 0..90 deg labeled "R1"
+        let mut arc = Arc::new();
+        arc.center = Vector3::new(5000.0, 0.0, 0.0);
+        arc.radius = 4000.0;
+        arc.start_angle = 0.0;
+        arc.end_angle = std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        let mut ca = Circle::new();
+        ca.center = Vector3::new(9000.0, -400.0, 0.0);
+        ca.radius = 400.0;
+        doc.add_entity(EntityType::Circle(ca)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("R1".to_string(), Vector3::new(9000.0, -400.0, 0.0)).with_height(300.0),
+        ))
+        .unwrap();
+
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+        let grid = extract_axis_grid_rs(p.to_str().unwrap(), "Model", false).unwrap();
+        assert!(
+            grid.oblique_axes.iter().any(|ax| ax.label == "1"),
+            "missing oblique axis 1: {:?}",
+            grid.oblique_axes
+        );
+        assert!(
+            grid.oblique_axes.iter().any(|ax| ax.label == "A"),
+            "missing oblique axis A: {:?}",
+            grid.oblique_axes
+        );
+        assert!(
+            grid.arc_axes
+                .iter()
+                .any(|ax| ax.label == "R1" && (ax.radius - 4000.0).abs() < 2.0),
+            "missing arc axis R1: {:?}",
+            grid.arc_axes
+        );
+        assert!(grid.has_grid());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,8 +13,9 @@ use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
 use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
-    extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc, maybe_trim_heap, ocs_xy,
-    resolve_active_layout, rot_xy, search_file_rs, BBoxDict, InspectOutput, LayerState, TextItem,
+    extract_design_notes_rs, extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc,
+    maybe_trim_heap, ocs_xy, resolve_active_layout, rot_xy, search_file_rs, BBoxDict,
+    DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem, TextItem,
     TitleBlockInfo,
 };
 use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType, Handle, Vector3};
@@ -28,11 +29,28 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // ===========================================================================
 // Public Output & Index Types
 // ===========================================================================
+
+#[derive(Serialize, Clone)]
+pub struct SubViewRegion {
+    pub sub_view_id: usize,
+    pub frame_id: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub bbox: [f64; 4],
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_scale: Option<f64>,
+    pub entity_count: usize,
+    pub text_count: usize,
+    pub dims_count: usize,
+}
 
 #[derive(Serialize, Clone)]
 pub struct FrameInfo {
@@ -47,7 +65,23 @@ pub struct FrameInfo {
     pub drawing_title: Option<String>,
     pub text_count: usize,
     pub table_count: usize,
+    #[serde(default)]
+    pub dims_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_titles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub design_notes: Vec<DesignNoteBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub design_note_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_views: Vec<SubViewRegion>,
     pub matched_title_block: Option<TitleBlockInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_block: Option<TitleBlockInfo>,
 }
 
 #[derive(Serialize, Clone)]
@@ -62,6 +96,8 @@ pub struct FramesOutput {
     #[serde(default)]
     pub frames_truncated: bool,
     pub frames: Vec<FrameInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_views: Vec<SubViewRegion>,
 }
 
 #[derive(Serialize, Clone)]
@@ -486,6 +522,369 @@ fn deduplicate_nested_frames(cands: Vec<FrameCandidate>) -> Vec<FrameCandidate> 
     deduplicate_nested_frames_with_stats(cands).0
 }
 
+fn is_subview_title_text(
+    t: &TextItem,
+    frame_lines: &[&[f64; 4]],
+    med_h: f64,
+) -> bool {
+    let s = t.text.trim();
+    let cc = s.chars().count();
+    if cc < 2 || cc > 48 {
+        return false;
+    }
+    if s.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ',' | '+' | '%' | 'm' | 'M'))
+    {
+        return false;
+    }
+    let up = s.to_ascii_uppercase();
+    // Structural section-cut identifier: e.g. A-A, B-B, I-I, 1-1, Ⅱ-Ⅱ
+    let section_pair = {
+        let parts: Vec<&str> = up.split(['-', '－', '—']).collect();
+        parts.len() == 2
+            && !parts[0].is_empty()
+            && parts[0].len() <= 3
+            && parts[0] == parts[1]
+            && parts[0].chars().all(|c| c.is_alphanumeric())
+    };
+    // Pure numeric scale ratio syntax: e.g. 1:50, 1:100
+    let scale_ratio = up.split_once(':').is_some_and(|(lhs, rhs)| {
+        let l = lhs.trim_start_matches(|c: char| !c.is_ascii_digit());
+        let r = rhs.trim_end_matches(|c: char| !c.is_ascii_digit());
+        !l.is_empty()
+            && !r.is_empty()
+            && l.chars().all(|c| c.is_ascii_digit())
+            && r.chars().all(|c| c.is_ascii_digit())
+    });
+    if section_pair || scale_ratio || t.height.abs() >= med_h * 1.25 {
+        return true;
+    }
+    // Structural underline detector: horizontal line directly below the text baseline covering >=45% width
+    let h = t.height.abs().max(med_h).max(1e-4);
+    let est_w = (cc as f64 * h * 0.65).max(h * 1.5);
+    frame_lines.iter().any(|b| {
+        let lw = b[2] - b[0];
+        let lh = b[3] - b[1];
+        lh <= h * 0.15
+            && lw >= est_w * 0.45
+            && lw <= est_w * 2.8
+            && b[1] <= t.cy + h * 0.2
+            && b[1] >= t.cy - h * 1.8
+            && b[0] <= t.cx + est_w * 0.5
+            && b[2] >= t.cx - est_w * 0.5
+    })
+}
+
+fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
+    static NUM_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let num_re = NUM_RE
+        .get_or_init(|| Regex::new(r"[-+]?\d+(?:\.\d+)?").ok())
+        .as_ref()?;
+    let std_scales = [
+        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
+        1000.0,
+    ];
+    let mut counts: Vec<(f64, usize)> = Vec::new();
+    for d in sub_dims {
+        let Some(m) = d.measured_cad.filter(|v| v.is_finite() && v.abs() > 1e-6) else {
+            continue;
+        };
+        let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
+        let Some(cap) = num_re.find(&d.shown).and_then(|mm| mm.as_str().parse::<f64>().ok()) else {
+            continue;
+        };
+        if !cap.is_finite() || cap <= 0.0 {
+            continue;
+        }
+        let r = cap / eff_m;
+        if !(1e-4..=1e5).contains(&r) {
+            continue;
+        }
+        let snapped = std_scales
+            .iter()
+            .copied()
+            .find(|&s| (r - s).abs() / s <= 0.025)
+            .unwrap_or_else(|| (r * 100.0).round() / 100.0);
+        if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
+            entry.1 += 1;
+        } else {
+            counts.push((snapped, 1));
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    counts.first().map(|(s, _)| *s)
+}
+
+fn extract_sub_views_in_frame(
+    frame_id: usize,
+    frame_bbox: [f64; 4],
+    entity_rows: &[(String, String, String, u16, f64, f64, f64, f64)],
+    frame_texts: &[TextItem],
+    frame_dims: &[&DimItem],
+    exclude_boxes: &[[f64; 4]],
+) -> Vec<SubViewRegion> {
+    let fw = (frame_bbox[2] - frame_bbox[0]).abs();
+    let fh = (frame_bbox[3] - frame_bbox[1]).abs();
+    let frame_area = fw * fh;
+    if fw <= 1e-6 || fh <= 1e-6 || frame_area <= 1e-9 {
+        return Vec::new();
+    }
+    let frame_diag = fw.hypot(fh);
+    let mut hs: Vec<f64> = frame_texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    hs.sort_by(f64::total_cmp);
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(frame_diag * 0.005);
+    let pad = frame_diag * 0.005;
+
+    let in_excluded = |x0: f64, y0: f64, x1: f64, y1: f64| -> bool {
+        let cx = 0.5 * (x0 + x1);
+        let cy = 0.5 * (y0 + y1);
+        exclude_boxes.iter().any(|eb| {
+            cx >= eb[0] - med_h && cx <= eb[2] + med_h && cy >= eb[1] - med_h && cy <= eb[3] + med_h
+        })
+    };
+
+    let mut geom_boxes: Vec<[f64; 4]> = Vec::new();
+    let mut horiz_lines: Vec<[f64; 4]> = Vec::new();
+    for (_h, et, _ly, _aci, x0, y0, x1, y1) in entity_rows {
+        let (bx0, by0, bx1, by1) = (x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1));
+        if bx1 < frame_bbox[0] - pad
+            || bx0 > frame_bbox[2] + pad
+            || by1 < frame_bbox[1] - pad
+            || by0 > frame_bbox[3] + pad
+        {
+            continue;
+        }
+        let ew = bx1 - bx0;
+        let eh = by1 - by0;
+        // Skip outer frame border rectangles & full-width border lines
+        if (ew >= fw * 0.68 && eh >= fh * 0.68) || (ew >= fw * 0.85 && eh <= fw * 0.02) || (eh >= fh * 0.85 && ew <= fh * 0.02) {
+            continue;
+        }
+        if matches!(
+            et.as_str(),
+            "VIEWPORT" | "TEXT" | "MTEXT" | "ATTDEF" | "ATTRIB" | "DIMENSION"
+        ) {
+            continue;
+        }
+        if in_excluded(bx0, by0, bx1, by1) {
+            continue;
+        }
+        if et == "LINE" && eh <= med_h * 0.2 && ew >= med_h {
+            horiz_lines.push([bx0, by0, bx1, by1]);
+        }
+        geom_boxes.push([bx0, by0, bx1, by1]);
+    }
+    if geom_boxes.len() < 3 {
+        return Vec::new();
+    }
+    if geom_boxes.len() > 8000 {
+        geom_boxes.truncate(8000);
+    }
+
+    let gap = (frame_diag * 0.015).max(med_h * 2.8);
+    let n = geom_boxes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let union = |p: &mut [usize], a: usize, b: usize| {
+        let ra = find(p, a);
+        let rb = find(p, b);
+        if ra != rb {
+            p[rb] = ra;
+        }
+    };
+
+    let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = geom_boxes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i))
+        .collect();
+    let rt = RTree::bulk_load(rt_items);
+    for (i, b) in geom_boxes.iter().enumerate() {
+        let env = AABB::from_corners([b[0] - gap, b[1] - gap], [b[2] + gap, b[3] + gap]);
+        for hit in rt.locate_in_envelope_intersecting(env) {
+            if hit.data > i {
+                union(&mut parent, i, hit.data);
+            }
+        }
+    }
+
+    struct CompAcc {
+        bbox: [f64; 4],
+        count: usize,
+    }
+    let mut comps: HashMap<usize, CompAcc> = HashMap::new();
+    for (i, b) in geom_boxes.iter().enumerate() {
+        let root = find(&mut parent, i);
+        let entry = comps.entry(root).or_insert_with(|| CompAcc {
+            bbox: *b,
+            count: 0,
+        });
+        entry.bbox[0] = entry.bbox[0].min(b[0]);
+        entry.bbox[1] = entry.bbox[1].min(b[1]);
+        entry.bbox[2] = entry.bbox[2].max(b[2]);
+        entry.bbox[3] = entry.bbox[3].max(b[3]);
+        entry.count += 1;
+    }
+
+    let min_area = frame_area * 0.003;
+    let valid_comps: Vec<CompAcc> = comps
+        .into_values()
+        .filter(|c| {
+            let cw = c.bbox[2] - c.bbox[0];
+            let ch = c.bbox[3] - c.bbox[1];
+            c.count >= 3 && (cw * ch >= min_area || (cw > med_h * 4.0 && ch > med_h * 3.0))
+        })
+        .collect();
+    if valid_comps.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect view title candidates excluding tables/titleblocks
+    let line_refs: Vec<&[f64; 4]> = horiz_lines.iter().collect();
+    let mut title_cands: Vec<&TextItem> = frame_texts
+        .iter()
+        .filter(|t| {
+            t.etype != "ACAD_TABLE_CELL"
+                && !in_excluded(t.cx, t.cy, t.cx, t.cy)
+                && is_subview_title_text(t, &line_refs, med_h)
+        })
+        .collect();
+    title_cands.sort_by(|a, b| b.height.total_cmp(&a.height));
+
+    // Attach titles to matching component (CAD typically puts section title directly ABOVE or BELOW the view)
+    let mut comp_titles: Vec<Option<String>> = vec![None; valid_comps.len()];
+    let max_title_gap = fh * 0.22;
+    for t in title_cands {
+        let mut best: Option<(f64, usize)> = None;
+        for (idx, comp) in valid_comps.iter().enumerate() {
+            if comp_titles[idx].is_some() {
+                continue;
+            }
+            let b = comp.bbox;
+            let cw = (b[2] - b[0]).max(med_h);
+            let x_ok = t.cx >= b[0] - cw * 0.15 && t.cx <= b[2] + cw * 0.15;
+            if !x_ok {
+                continue;
+            }
+            let dist = if t.cy >= b[1] && t.cy <= b[3] {
+                0.0
+            } else if t.cy > b[3] {
+                t.cy - b[3]
+            } else {
+                b[1] - t.cy
+            };
+            if dist <= max_title_gap {
+                if best.as_ref().map(|(bd, _)| dist < *bd).unwrap_or(true) {
+                    best = Some((dist, idx));
+                }
+            }
+        }
+        if let Some((_, idx)) = best {
+            comp_titles[idx] = Some(t.text.trim().to_string());
+        }
+    }
+    // Geometric caption fallback: for still-untitled components, bind compact standalone
+    // non-numeric labels centered directly above or below the component extents.
+    let cap_gap = (med_h * 4.0).min(max_title_gap).max(med_h);
+    for (idx, comp) in valid_comps.iter().enumerate() {
+        if comp_titles[idx].is_some() {
+            continue;
+        }
+        let b = comp.bbox;
+        let cw = (b[2] - b[0]).max(med_h);
+        let mut best: Option<(f64, &str)> = None;
+        for t in frame_texts {
+            if t.etype == "ACAD_TABLE_CELL" || in_excluded(t.cx, t.cy, t.cx, t.cy) {
+                continue;
+            }
+            let s = t.text.trim();
+            let cc = s.chars().count();
+            if cc < 2
+                || cc > 32
+                || s.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ',' | '+' | '%' | 'm' | 'M'))
+            {
+                continue;
+            }
+            if t.cx < b[0] - cw * 0.15 || t.cx > b[2] + cw * 0.15 {
+                continue;
+            }
+            let dist = if t.cy > b[3] {
+                t.cy - b[3]
+            } else if t.cy < b[1] {
+                b[1] - t.cy
+            } else {
+                continue;
+            };
+            if dist <= cap_gap && best.as_ref().map(|(bd, _)| dist < *bd).unwrap_or(true) {
+                best = Some((dist, s));
+            }
+        }
+        if let Some((_, title)) = best {
+            comp_titles[idx] = Some(title.to_string());
+        }
+    }
+
+    let mut pairs: Vec<(CompAcc, Option<String>)> = valid_comps
+        .into_iter()
+        .zip(comp_titles.into_iter())
+        .collect();
+    sort_frames_reading_order(&mut pairs, |(c, _)| c.bbox);
+    pairs.truncate(24);
+
+    let mut out = Vec::with_capacity(pairs.len());
+    for (idx, (comp, title)) in pairs.into_iter().enumerate() {
+        let b = comp.bbox;
+        let sub_pad = gap * 0.6;
+        let tc = frame_texts
+            .iter()
+            .filter(|t| {
+                t.cx >= b[0] - sub_pad
+                    && t.cx <= b[2] + sub_pad
+                    && t.cy >= b[1] - sub_pad
+                    && t.cy <= b[3] + sub_pad
+            })
+            .count();
+        let sub_dims: Vec<&DimItem> = frame_dims
+            .iter()
+            .copied()
+            .filter(|d| {
+                d.x >= b[0] - sub_pad
+                    && d.x <= b[2] + sub_pad
+                    && d.y >= b[1] - sub_pad
+                    && d.y <= b[3] + sub_pad
+            })
+            .collect();
+        let scale = infer_subview_scale(&sub_dims);
+        let cw = b[2] - b[0];
+        let ch = b[3] - b[1];
+        let span = cw.max(ch);
+        out.push(SubViewRegion {
+            sub_view_id: idx + 1,
+            frame_id,
+            title,
+            bbox: round_bbox_array((b[0], b[1], b[2], b[3])),
+            width: round_coord(cw, span),
+            height: round_coord(ch, span),
+            inferred_scale: scale,
+            entity_count: comp.count,
+            text_count: tc,
+            dims_count: sub_dims.len(),
+        });
+    }
+    out
+}
+
 /// Sort frames in reading order: top-to-bottom rows, left-to-right within each row.
 fn sort_frames_reading_order<T>(items: &mut Vec<T>, get_bbox: impl Fn(&T) -> [f64; 4]) {
     if items.len() <= 1 {
@@ -519,33 +918,6 @@ fn sort_frames_reading_order<T>(items: &mut Vec<T>, get_bbox: impl Fn(&T) -> [f6
         row.sort_by(|a, b| get_bbox(a)[0].total_cmp(&get_bbox(b)[0]));
         items.extend(row);
     }
-}
-
-fn infer_frame_title(texts: &[TextItem], bb: (f64, f64, f64, f64)) -> Option<String> {
-    let w = bb.2 - bb.0;
-    let h = bb.3 - bb.1;
-    let mut best: Option<(f64, String)> = None;
-    for t in texts {
-        if t.etype == "ACAD_TABLE_CELL" {
-            continue;
-        }
-        let s = t.text.trim();
-        let cc = s.chars().count();
-        if cc < 2 || cc > 64 {
-            continue;
-        }
-        if s.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '/') {
-            continue;
-        }
-        let in_br = t.cx >= bb.0 + w * 0.55 && t.cy <= bb.1 + h * 0.30;
-        let score = t.height.abs()
-            + if in_br { 45.0 } else { 0.0 }
-            + (cc.min(24) as f64);
-        if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
-            best = Some((score, s.to_string()));
-        }
-    }
-    best.map(|(_, s)| s)
 }
 
 /// Merge collinear touching/overlapping axis-aligned segments `(coord, start, end, layer)`
@@ -847,7 +1219,7 @@ fn collect_raw_frame_candidates(
     raw_cands
 }
 
-fn detect_frames_from_loaded(
+pub fn detect_frames_from_loaded(
     path_str: &str,
     doc: &CadDocument,
     inspect: &InspectOutput,
@@ -935,26 +1307,51 @@ fn detect_frames_from_loaded(
             frame_texts.push(inspect.texts[item.data].clone());
         }
 
-        let frame_grid_tables: Vec<_> = inspect
+        let frame_grid_with_idx: Vec<(usize, &GridTableItem)> = inspect
             .grid_tables
             .iter()
-            .filter(|gt| {
+            .enumerate()
+            .filter(|(_, gt)| {
                 let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
                 let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
                 cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
             })
-            .cloned()
+            .collect();
+        let frame_grid_tables: Vec<GridTableItem> = frame_grid_with_idx
+            .iter()
+            .map(|(_, gt)| (*gt).clone())
             .collect();
 
-        let native_table_count = inspect
+        let frame_native_with_idx: Vec<(usize, &NativeTableItem)> = inspect
             .native_tables
             .iter()
-            .filter(|nt| {
+            .enumerate()
+            .filter(|(_, nt)| {
                 let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
                 let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
                 cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
             })
-            .count();
+            .collect();
+        let frame_native_tables: Vec<NativeTableItem> = frame_native_with_idx
+            .iter()
+            .map(|(_, nt)| (*nt).clone())
+            .collect();
+        let table_indices: Vec<usize> = frame_native_with_idx
+            .iter()
+            .map(|(idx, _)| *idx)
+            .chain(frame_grid_with_idx.iter().map(|(idx, _)| inspect.native_tables.len() + *idx))
+            .collect();
+        let design_note_indices: Vec<usize> = inspect
+            .design_notes
+            .iter()
+            .enumerate()
+            .filter(|(_, dn)| {
+                let cx = 0.5 * (dn.bbox[0] + dn.bbox[2]);
+                let cy = 0.5 * (dn.bbox[1] + dn.bbox[3]);
+                cx >= xmin - pad && cx <= xmax + pad && cy >= ymin - pad && cy <= ymax + pad
+            })
+            .map(|(idx, _)| idx)
+            .collect();
 
         let frame_bbox_dict = BBoxDict {
             xmin,
@@ -975,15 +1372,44 @@ fn detect_frames_from_loaded(
             continue;
         }
 
+        let frame_dims: Vec<&DimItem> = inspect
+            .dims
+            .iter()
+            .filter(|d| d.x >= xmin - pad && d.x <= xmax + pad && d.y >= ymin - pad && d.y <= ymax + pad)
+            .collect();
+        let frame_notes = extract_design_notes_rs(
+            &frame_texts,
+            &frame_grid_tables,
+            &frame_native_tables,
+            matched_tb.as_ref(),
+        );
+        let mut table_titles: Vec<String> = frame_grid_tables
+            .iter()
+            .filter_map(|t| t.table_title.clone())
+            .chain(frame_native_tables.iter().filter_map(|t| t.table_title.clone()))
+            .collect();
+        table_titles.dedup();
+        let mut excl: Vec<[f64; 4]> = Vec::new();
+        if let Some(ref tb) = matched_tb {
+            excl.push(tb.bbox);
+        }
+        for gt in &frame_grid_tables {
+            excl.push(gt.bbox);
+        }
+        for nt in &frame_native_tables {
+            excl.push(nt.bbox);
+        }
+
         let drawing_no = matched_tb
             .as_ref()
             .and_then(|tb| tb.drawing_no.clone().or_else(|| tb.fields.get("图号").cloned()));
         let drawing_title = matched_tb
             .as_ref()
-            .and_then(|tb| tb.drawing_title.clone().or_else(|| tb.fields.get("图名").cloned()))
-            .or_else(|| infer_frame_title(&frame_texts, cand.bbox));
+            .and_then(|tb| tb.drawing_title.clone().or_else(|| tb.fields.get("图名").cloned()));
+        let frame_inferred_scale = infer_subview_scale(&frame_dims);
 
         let span = w.max(h);
+        let _ = (&frame_dims, &excl);
         frames.push(FrameInfo {
             index: 0,
             bbox: round_bbox_array(cand.bbox),
@@ -995,8 +1421,16 @@ fn detect_frames_from_loaded(
             drawing_no,
             drawing_title,
             text_count: frame_texts.len(),
-            table_count: frame_grid_tables.len() + native_table_count,
-            matched_title_block: matched_tb,
+            table_count: frame_grid_tables.len() + frame_native_tables.len(),
+            dims_count: frame_dims.len(),
+            table_titles,
+            table_indices,
+            design_notes: frame_notes,
+            design_note_indices,
+            inferred_scale: frame_inferred_scale,
+            sub_views: Vec::new(),
+            matched_title_block: matched_tb.clone(),
+            title_block: matched_tb,
         });
     }
 
@@ -1009,8 +1443,37 @@ fn detect_frames_from_loaded(
                 .and_then(|t| t.drawing_no.clone().or_else(|| t.fields.get("图号").cloned()));
             let drawing_title = tb
                 .as_ref()
-                .and_then(|t| t.drawing_title.clone().or_else(|| t.fields.get("图名").cloned()))
-                .or_else(|| infer_frame_title(&inspect.texts, (sb.xmin, sb.ymin, sb.xmax, sb.ymax)));
+                .and_then(|t| t.drawing_title.clone().or_else(|| t.fields.get("图名").cloned()));
+            let fallback_table_indices: Vec<usize> =
+                (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
+            let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
+            let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
+            let fallback_scale = infer_subview_scale(&dim_refs);
+            let mut table_titles: Vec<String> = inspect
+                .grid_tables
+                .iter()
+                .filter_map(|t| t.table_title.clone())
+                .chain(inspect.native_tables.iter().filter_map(|t| t.table_title.clone()))
+                .collect();
+            table_titles.dedup();
+            let mut excl: Vec<[f64; 4]> = Vec::new();
+            if let Some(ref t) = tb {
+                excl.push(t.bbox);
+            }
+            for gt in &inspect.grid_tables {
+                excl.push(gt.bbox);
+            }
+            for nt in &inspect.native_tables {
+                excl.push(nt.bbox);
+            }
+            let sub_views = extract_sub_views_in_frame(
+                1,
+                [sb.xmin, sb.ymin, sb.xmax, sb.ymax],
+                &inspect.entity_rows,
+                &inspect.texts,
+                &dim_refs,
+                &excl,
+            );
             frames.push(FrameInfo {
                 index: 1,
                 bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
@@ -1023,16 +1486,71 @@ fn detect_frames_from_loaded(
                 drawing_title,
                 text_count: inspect.texts.len(),
                 table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
-                matched_title_block: tb,
+                dims_count: inspect.dims.len(),
+                table_titles,
+                table_indices: fallback_table_indices,
+                design_notes: inspect.design_notes.clone(),
+                design_note_indices: fallback_note_indices,
+                inferred_scale: fallback_scale,
+                sub_views,
+                matched_title_block: tb.clone(),
+                title_block: tb,
             });
         }
     } else {
         sort_frames_reading_order(&mut frames, |f| f.bbox);
         for (i, f) in frames.iter_mut().enumerate() {
             f.index = i + 1;
+            let fpad = f.width.max(f.height) * 0.01;
+            let [xmin, ymin, xmax, ymax] = f.bbox;
+            let f_texts: Vec<TextItem> = inspect
+                .texts
+                .iter()
+                .filter(|t| {
+                    t.cx >= xmin - fpad && t.cx <= xmax + fpad && t.cy >= ymin - fpad && t.cy <= ymax + fpad
+                })
+                .cloned()
+                .collect();
+            let f_dims: Vec<&DimItem> = inspect
+                .dims
+                .iter()
+                .filter(|d| {
+                    d.x >= xmin - fpad && d.x <= xmax + fpad && d.y >= ymin - fpad && d.y <= ymax + fpad
+                })
+                .collect();
+            let mut excl: Vec<[f64; 4]> = Vec::new();
+            if let Some(ref t) = f.matched_title_block {
+                excl.push(t.bbox);
+            }
+            for gt in &inspect.grid_tables {
+                let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
+                let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
+                if cx >= xmin - fpad && cx <= xmax + fpad && cy >= ymin - fpad && cy <= ymax + fpad {
+                    excl.push(gt.bbox);
+                }
+            }
+            for nt in &inspect.native_tables {
+                let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
+                let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
+                if cx >= xmin - fpad && cx <= xmax + fpad && cy >= ymin - fpad && cy <= ymax + fpad {
+                    excl.push(nt.bbox);
+                }
+            }
+            f.sub_views = extract_sub_views_in_frame(
+                f.index,
+                f.bbox,
+                &inspect.entity_rows,
+                &f_texts,
+                &f_dims,
+                &excl,
+            );
         }
     }
 
+    let sub_views: Vec<SubViewRegion> = frames
+        .iter()
+        .flat_map(|f| f.sub_views.iter().cloned())
+        .collect();
     let total_frames_detected = if frames_truncated {
         total_frames_detected_raw
     } else {
@@ -1047,6 +1565,7 @@ fn detect_frames_from_loaded(
         total_frames_detected,
         frames_truncated,
         frames,
+        sub_views,
     })
 }
 
@@ -2648,6 +3167,7 @@ mod tests {
                 fields,
                 raw_rows: vec![],
                 title_block_raw_cells: vec![],
+                grid: vec![],
             }),
             table_titles: table_titles.into_iter().map(String::from).collect(),
             design_notes_preview: vec!["1. 混凝土强度等级C30".to_string()],
@@ -2970,5 +3490,72 @@ mod tests {
 
         let _ = fs::remove_file(&src_dxf);
         let _ = fs::remove_dir_all(&out_dwg_dir);
+    }
+
+    #[test]
+    fn test_sub_views_in_frame_and_scale_separation() {
+        use acadrust::entities::{Dimension, DimensionAligned, Line, LwPolyline, LwVertex, Text};
+        let mut doc = CadDocument::new();
+
+        // Sheet border [0,0]..[1000,700]
+        let mut border = LwPolyline::new();
+        border.is_closed = true;
+        border.vertices = vec![
+            LwVertex::from_coords(0.0, 0.0),
+            LwVertex::from_coords(1000.0, 0.0),
+            LwVertex::from_coords(1000.0, 700.0),
+            LwVertex::from_coords(0.0, 700.0),
+        ];
+        doc.add_entity(EntityType::LwPolyline(border)).unwrap();
+
+        // Left sub-view A-A [50..350, 200..600] with 1:100 dim
+        let mut rect_a = LwPolyline::new();
+        rect_a.is_closed = true;
+        rect_a.vertices = vec![
+            LwVertex::from_coords(50.0, 220.0),
+            LwVertex::from_coords(350.0, 220.0),
+            LwVertex::from_coords(350.0, 560.0),
+            LwVertex::from_coords(50.0, 560.0),
+        ];
+        doc.add_entity(EntityType::LwPolyline(rect_a)).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(50.0, 390.0, 0.0, 350.0, 390.0, 0.0))).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(200.0, 220.0, 0.0, 200.0, 560.0, 0.0))).unwrap();
+        let mut dim_a = DimensionAligned::new(Vector3::new(50.0, 220.0, 0.0), Vector3::new(350.0, 220.0, 0.0));
+        dim_a.base.text = "30000".to_string(); // 100x
+        dim_a.base.text_middle_point = Vector3::new(200.0, 250.0, 0.0);
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_a)))).unwrap();
+        doc.add_entity(EntityType::Text(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0))).unwrap();
+
+        // Right sub-view 键槽大样图 [600..900, 220..560] with 1:10 dim
+        let mut rect_b = LwPolyline::new();
+        rect_b.is_closed = true;
+        rect_b.vertices = vec![
+            LwVertex::from_coords(600.0, 220.0),
+            LwVertex::from_coords(900.0, 220.0),
+            LwVertex::from_coords(900.0, 560.0),
+            LwVertex::from_coords(600.0, 560.0),
+        ];
+        doc.add_entity(EntityType::LwPolyline(rect_b)).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(600.0, 390.0, 0.0, 900.0, 390.0, 0.0))).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(750.0, 220.0, 0.0, 750.0, 560.0, 0.0))).unwrap();
+        let mut dim_b = DimensionAligned::new(Vector3::new(600.0, 220.0, 0.0), Vector3::new(900.0, 220.0, 0.0));
+        dim_b.base.text = "3000".to_string(); // 10x
+        dim_b.base.text_middle_point = Vector3::new(750.0, 250.0, 0.0);
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
+        doc.add_entity(EntityType::Text(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0))).unwrap();
+
+        let probe = crate::ProbeInfo::default();
+        let ins = inspect_doc_rs("subview_test.dxf", &doc, probe, "Model", false).unwrap();
+        let fr = detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap();
+        assert_eq!(fr.frame_count, 1);
+        assert!(
+            fr.sub_views.len() >= 2,
+            "expected >=2 decoupled sub_views in frame, got {:?}",
+            fr.sub_views.iter().map(|s| (&s.title, s.inferred_scale)).collect::<Vec<_>>()
+        );
+        let sv_a = fr.sub_views.iter().find(|s| s.title.as_deref() == Some("A-A")).expect("subview A-A");
+        let sv_b = fr.sub_views.iter().find(|s| s.title.as_deref() == Some("键槽大样图")).expect("subview 键槽大样图");
+        assert_eq!(sv_a.inferred_scale, Some(100.0));
+        assert_eq!(sv_b.inferred_scale, Some(10.0));
     }
 }

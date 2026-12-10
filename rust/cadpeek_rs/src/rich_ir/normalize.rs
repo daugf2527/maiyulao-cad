@@ -307,6 +307,151 @@ impl<'a> PreparedLayout<'a> {
     }
 }
 
+/// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
+/// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_smart_bbox_for_inspect<'a>(
+    doc: &'a CadDocument,
+    path: &Path,
+    raw_layout: &str,
+    ents: &[&'a EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    xclip_map: &XClipMap,
+    cos_a: f64,
+    sin_a: f64,
+    do_rot: bool,
+    visible_entities: usize,
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64, f64, f64)> {
+    let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
+    let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
+        .iter()
+        .map(|x| (x.block_name.to_ascii_lowercase(), x))
+        .collect();
+    let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
+    let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+    let mut xref_boxes_all: Vec<(f64, f64, f64, f64)> = Vec::new();
+
+    if !xref_map.is_empty() || is_ps {
+        for &e in ents {
+            if is_ps {
+                if let EntityType::Viewport(vpe) = e {
+                    if is_renderable_ps_viewport(vpe) {
+                        ps_viewports.push(vpe);
+                    }
+                }
+            }
+            if !entity_is_visible(e, layer_states) {
+                continue;
+            }
+            if let EntityType::Insert(ins) = e {
+                if xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
+                    let eb_opt = entity_bbox_rotated_indexed(
+                        doc,
+                        e,
+                        blk_bboxes,
+                        Some(xclip_map),
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                    );
+                    let tiny_or_none = eb_opt
+                        .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
+                        .unwrap_or(true);
+                    if tiny_or_none {
+                        let mut xboxes = Vec::new();
+                        let mut xstack = Vec::new();
+                        collect_xref_insert_boxes(
+                            doc,
+                            ins,
+                            &xref_map,
+                            Mat2D::identity(),
+                            cos_a,
+                            sin_a,
+                            do_rot,
+                            0,
+                            &mut xstack,
+                            &mut xboxes,
+                        );
+                        if !xboxes.is_empty() {
+                            if let Some(eb) = eb_opt {
+                                if let Some(pos) = boxes.iter().position(|&b| {
+                                    (b.0 - eb.0).abs() < 1e-9
+                                        && (b.1 - eb.1).abs() < 1e-9
+                                        && (b.2 - eb.2).abs() < 1e-9
+                                        && (b.3 - eb.3).abs() < 1e-9
+                                }) {
+                                    boxes.swap_remove(pos);
+                                }
+                            }
+                            boxes.extend(xboxes.iter().copied());
+                            xref_boxes_all.extend(xboxes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if is_ps && !ps_viewports.is_empty() {
+        for vpe in &ps_viewports {
+            let hw = vpe.width * 0.5;
+            let hh = vpe.height * 0.5;
+            boxes.push((
+                vpe.center.x - hw,
+                vpe.center.y - hh,
+                vpe.center.x + hw,
+                vpe.center.y + hh,
+            ));
+        }
+    }
+    if visible_entities <= 4 {
+        let mut expanded = Vec::new();
+        for &e in ents {
+            if !entity_is_visible(e, layer_states) {
+                continue;
+            }
+            if let EntityType::Insert(ins) = e {
+                if resolve_insert_xclip_wcs_indexed(doc, xclip_map, ins).is_none() {
+                    expand_insert_boxes_for_smart_bbox(
+                        doc,
+                        ins,
+                        layer_states,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        0,
+                        &mut expanded,
+                    );
+                }
+            }
+        }
+        if expanded.len() >= 12 {
+            *boxes = expanded;
+            boxes.extend(xref_boxes_all);
+        }
+    }
+
+    let mut sb_opt = compute_smart_bbox_unrounded_rs(boxes);
+    if is_ps && !ps_viewports.is_empty() {
+        for vpe in &ps_viewports {
+            let hw = vpe.width * 0.5;
+            let hh = vpe.height * 0.5;
+            let (vx0, vy0, vx1, vy1) = (
+                vpe.center.x - hw,
+                vpe.center.y - hh,
+                vpe.center.x + hw,
+                vpe.center.y + hh,
+            );
+            sb_opt = Some(match sb_opt {
+                Some((x0, y0, x1, y1)) => (x0.min(vx0), y0.min(vy0), x1.max(vx1), y1.max(vy1)),
+                None => (vx0, vy0, vx1, vy1),
+            });
+        }
+    }
+    sb_opt
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_xref_insert_boxes(
     parent_doc: &CadDocument,
@@ -1187,7 +1332,7 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        use crate::domains::tarch::{decode_single_tarch_dxf_entity, TarchEntityKind};
+        use crate::protocol::{decode_single_tarch_dxf_entity, TarchEntityKind};
         let Some(dec) = decode_single_tarch_dxf_entity(e) else {
             return false;
         };
@@ -2803,8 +2948,85 @@ impl<'a> RichBuildCtx<'a> {
                     });
                 }
             }
+            EntityType::AttributeDefinition(attdef) => {
+                // Only standalone template ATTDEF entities (depth == 0) should be drawn as text;
+                // block-internal ATTDEFs are templates overridden by Insert::attributes.
+                if depth == 0 && !attdef.flags.invisible {
+                    let raw_val = if !attdef.default_value.trim().is_empty() {
+                        &attdef.default_value
+                    } else {
+                        &attdef.tag
+                    };
+                    let underlined = cad_text_has_underline(raw_val);
+                    let txt = decode_cad_text_with_font_rs(
+                        raw_val,
+                        self.style_font_name(&attdef.text_style),
+                    )
+                    .trim()
+                    .to_string();
+                    if !txt.is_empty() {
+                        let (wf, eff_h) = resolve_style_wf_h(
+                            &self.text_styles,
+                            &attdef.text_style,
+                            Some(attdef.width_factor),
+                            attdef.height,
+                            0.88,
+                        );
+                        let v_align = match attdef.vertical_alignment {
+                            AttVAlign::Top => 1.0f32,
+                            AttVAlign::Middle => 0.5f32,
+                            _ => 0.0f32,
+                        };
+                        let (align_x, align_y, use_ap) = match attdef.horizontal_alignment {
+                            AttHAlign::Center => (0.5f32, v_align, true),
+                            AttHAlign::Middle => (0.5f32, 0.5f32, true),
+                            AttHAlign::Right => (1.0f32, v_align, true),
+                            _ => (
+                                0.0f32,
+                                v_align,
+                                matches!(
+                                    attdef.vertical_alignment,
+                                    AttVAlign::Top | AttVAlign::Middle
+                                ),
+                            ),
+                        };
+                        let ap_ok = use_ap
+                            && (attdef.alignment_point.x.abs() > 1e-6
+                                || attdef.alignment_point.y.abs() > 1e-6);
+                        let pt = if ap_ok {
+                            attdef.alignment_point
+                        } else {
+                            attdef.insertion_point
+                        };
+                        let (ox, oy) = ocs_xy(attdef.normal.z, pt.x, pt.y);
+                        let (wx, wy) = mat.apply(ox, oy);
+                        let arot = effective_text_rot(attdef.rotation, attdef.normal.z, &mat);
+                        let (pf, bf) = self.style_font_pair(&attdef.text_style);
+                        self.primitives.push(RichPrimitive::PositionedText {
+                            text: txt,
+                            anchor_world: [wx, wy],
+                            height_world: eff_h * mat_scale,
+                            width_factor: wf,
+                            rotation_rad: arot,
+                            align_x,
+                            align_y,
+                            underlined,
+                            primary_font: pf,
+                            big_font: bf,
+                            etype: "ATTDEF",
+                            handle: handle_hex,
+                            is_label: true,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                }
+            }
             EntityType::Tolerance(tol) => {
-                let gdt_rows = crate::domains::mcad::parse_gdt_tolerance_text(&tol.text);
+                let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
                 let base_rot = tol.direction.y.atan2(tol.direction.x);
                 let cr = base_rot.cos();
                 let sr = base_rot.sin();
@@ -3411,6 +3633,127 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Underlay(_) => self.note_unsupported("UNDERLAY"),
+            EntityType::Helix(hx) => {
+                let mut eval_pts = crate::eval_spline_2d(&hx.spline);
+                if eval_pts.len() < 2 && hx.radius.abs() > 1e-6 {
+                    let turns = hx.turns.abs().clamp(0.25, 64.0);
+                    let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
+                    let r0 = (hx.start_point.x - hx.axis_base_point.x)
+                        .hypot(hx.start_point.y - hx.axis_base_point.y)
+                        .max(1e-6);
+                    let r1 = hx.radius.abs();
+                    let a0 = (hx.start_point.y - hx.axis_base_point.y)
+                        .atan2(hx.start_point.x - hx.axis_base_point.x);
+                    let dir = if hx.handedness { 1.0 } else { -1.0 };
+                    eval_pts = (0..=steps)
+                        .map(|i| {
+                            let t = i as f64 / steps as f64;
+                            let r = r0 + (r1 - r0) * t;
+                            let ang = a0 + dir * t * turns * std::f64::consts::TAU;
+                            (
+                                hx.axis_base_point.x + r * ang.cos(),
+                                hx.axis_base_point.y + r * ang.sin(),
+                            )
+                        })
+                        .collect();
+                }
+                if eval_pts.len() >= 2 {
+                    let wpts: Vec<[f64; 2]> = eval_pts
+                        .into_iter()
+                        .map(|(x, y)| {
+                            let (wx, wy) = mat.apply(x, y);
+                            [wx, wy]
+                        })
+                        .collect();
+                    self.emit_polyline_with_linetype(
+                        wpts,
+                        false,
+                        style_id,
+                        &lt_name,
+                        c.linetype_scale,
+                        1.0,
+                        0.0,
+                        clip_id,
+                    );
+                }
+            }
+            EntityType::Shape(shp) => {
+                let sz = shp.size.abs().max(1e-4);
+                let wf = if shp.relative_x_scale.is_finite() && shp.relative_x_scale > 0.05 {
+                    shp.relative_x_scale
+                } else {
+                    1.0
+                };
+                let (cr, sr) = (shp.rotation.cos(), shp.rotation.sin());
+                let (ox, oy) = ocs_xy(shp.normal.z, shp.insertion_point.x, shp.insertion_point.y);
+                let xf_shape = |lx: f64, ly: f64| -> [f64; 2] {
+                    let sx = lx * sz * wf;
+                    let sy = ly * sz;
+                    let (wx, wy) = mat.apply(ox + sx * cr - sy * sr, oy + sx * sr + sy * cr);
+                    [wx, wy]
+                };
+                if let Some(glyph) =
+                    super::builtin_shx::decode_builtin_ltype_shape(shp.shape_number.clamp(0, i16::MAX as i32) as i16, 1.0)
+                {
+                    for poly in glyph.polylines {
+                        let pts: Vec<[f64; 2]> = poly.into_iter().map(|(lx, ly)| xf_shape(lx, ly)).collect();
+                        if pts.len() >= 2 {
+                            self.primitives.push(RichPrimitive::StrokePolyline {
+                                pts,
+                                closed: false,
+                                style: style_id,
+                                width_mul: 1.0,
+                                constant_width_world: 0.0,
+                                force_solid: false,
+                                explicit_dash_px: None,
+                                clip_id,
+                            });
+                        }
+                    }
+                } else {
+                    // Fallback engineering symbol diamond + center mark so SHAPE never renders invisible
+                    let diamond = vec![
+                        xf_shape(0.0, -0.45),
+                        xf_shape(0.45, 0.0),
+                        xf_shape(0.0, 0.45),
+                        xf_shape(-0.45, 0.0),
+                    ];
+                    self.primitives.push(RichPrimitive::StrokePolyline {
+                        pts: diamond,
+                        closed: true,
+                        style: style_id,
+                        width_mul: 1.0,
+                        constant_width_world: 0.0,
+                        force_solid: false,
+                        explicit_dash_px: None,
+                        clip_id,
+                    });
+                    if !shp.shape_name.trim().is_empty() {
+                        let [wx, wy] = xf_shape(0.0, 0.0);
+                        let (pf, bf) = self.style_font_pair(&shp.style_name);
+                        self.primitives.push(RichPrimitive::PositionedText {
+                            text: shp.shape_name.trim().to_string(),
+                            anchor_world: [wx, wy],
+                            height_world: (sz * mat_scale * 0.7).max(0.1),
+                            width_factor: 0.85,
+                            rotation_rad: effective_text_rot(shp.rotation, shp.normal.z, &mat),
+                            align_x: 0.5,
+                            align_y: 0.5,
+                            underlined: false,
+                            primary_font: pf,
+                            big_font: bf,
+                            etype: "SHAPE",
+                            handle: handle_hex,
+                            is_label: true,
+                            label_group: None,
+                            group_full_text: None,
+                            group_anchor_world: None,
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                }
+            }
             EntityType::Extended(_) => {
                 // For PROXYGRAPHICS=0 TianZheng custom entities, prefer deterministic TArch
                 // architectural geometry (double-line walls/columns/openings) before generic

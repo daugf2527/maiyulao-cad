@@ -1,7 +1,7 @@
-//! Drawing Health Score & Non-Destructive AI Review Annotator (`health` / `annotate`).
+//! Drawing Engineering Hygiene & Non-Destructive AI Review Annotator (`health` / `annotate`).
 //!
-//! Pure-Rust, zero-new-dependency engineering hygiene evaluator and non-destructive
-//! DXF revision-cloud annotator powered by `acadrust` (`DxfWriter` / `DxfReader`).
+//! Pure-Rust, zero-new-dependency objective hygiene reporter and non-destructive
+//! DWG/DXF revision-cloud annotator powered by `acadrust`.
 
 use crate::fidelity_ext::{extract_proxy_fallback, resolve_external_image_path};
 use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
@@ -23,14 +23,13 @@ use std::fs;
 use std::path::Path;
 
 // ===========================================================================
-// 1. DRAWING HEALTH SCORE (`compute_health_rs`)
+// 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
 // ===========================================================================
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct HealthFinding {
     pub code: String,
     pub severity: String,
-    pub deduction: i32,
     pub count: usize,
     pub message: String,
     pub recommendation: String,
@@ -41,8 +40,11 @@ pub struct DrawingHealthReport {
     pub ok: bool,
     pub file: String,
     pub layout: String,
-    pub score: i32,
-    pub grade: String,
+    pub status: String,
+    pub finding_count: usize,
+    pub critical_count: usize,
+    pub warning_count: usize,
+    pub info_count: usize,
     pub visible_entities: usize,
     pub text_count: usize,
     pub table_count: usize,
@@ -55,16 +57,6 @@ pub struct DrawingHealthReport {
     pub missing_shx_fonts: Vec<String>,
     #[serde(default)]
     pub advisories: Vec<String>,
-}
-
-fn score_to_grade(score: i32) -> &'static str {
-    match score {
-        90..=100 => "A",
-        80..=89 => "B",
-        70..=79 => "C",
-        60..=69 => "D",
-        _ => "F",
-    }
 }
 
 struct HealthInputs<'a> {
@@ -88,24 +80,19 @@ struct HealthInputs<'a> {
 }
 
 fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
-    let mut score: i32 = 100;
     let mut findings: Vec<HealthFinding> = Vec::new();
     let mut advisories: Vec<String> = Vec::new();
 
     if inputs.visible_entities == 0 {
-        score = 0;
         findings.push(HealthFinding {
             code: "UNBOUND_EMPTY_DRAWING".to_string(),
             severity: "critical".to_string(),
-            deduction: 100,
             count: 0,
             message: "Active layout contains 0 visible entities.".to_string(),
             recommendation: "Inspect another layout (e.g. PaperSpace/Model) or verify the source CAD file is not empty/all-frozen.".to_string(),
         });
     } else {
         if inputs.overridden_dim_count > 0 {
-            let ded = ((inputs.overridden_dim_count as i32) * 4).min(20);
-            score -= ded;
             findings.push(HealthFinding {
                 code: "OVERRIDDEN_DIMENSIONS".to_string(),
                 severity: if inputs.overridden_dim_count >= 3 {
@@ -114,7 +101,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
                     "warning"
                 }
                 .to_string(),
-                deduction: ded,
                 count: inputs.overridden_dim_count,
                 message: format!(
                     "{} dimension(s) have displayed text disagreeing with CAD geometry.",
@@ -126,8 +112,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
 
         if !inputs.missing_xref_names.is_empty() {
             let cnt = inputs.missing_xref_names.len();
-            let ded = ((cnt as i32) * 10).min(25);
-            score -= ded;
             let sample = inputs
                 .missing_xref_names
                 .iter()
@@ -138,7 +122,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             findings.push(HealthFinding {
                 code: "MISSING_XREFS".to_string(),
                 severity: "critical".to_string(),
-                deduction: ded,
                 count: cnt,
                 message: format!("{cnt} external reference(s) could not be resolved ({sample})."),
                 recommendation: "Bind missing XREFs or place referenced DWG/DXF files beside the host drawing.".to_string(),
@@ -146,12 +129,9 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         }
 
         if inputs.missing_image_count > 0 {
-            let ded = ((inputs.missing_image_count as i32) * 5).min(15);
-            score -= ded;
             findings.push(HealthFinding {
                 code: "MISSING_EXTERNAL_IMAGES".to_string(),
                 severity: "warning".to_string(),
-                deduction: ded,
                 count: inputs.missing_image_count,
                 message: format!(
                     "{} referenced raster IMAGE / UNDERLAY file(s) not found on disk.",
@@ -162,12 +142,9 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         }
 
         if inputs.zero_length_count > 0 {
-            let ded = (inputs.zero_length_count as i32).min(5);
-            score -= ded;
             findings.push(HealthFinding {
                 code: "ZERO_LENGTH_ENTITIES".to_string(),
                 severity: "warning".to_string(),
-                deduction: ded,
                 count: inputs.zero_length_count,
                 message: format!(
                     "{} zero-length or degenerate geometric entity(s) detected.",
@@ -178,12 +155,9 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         }
 
         if inputs.unexploded_proxy_count > 0 {
-            let ded = ((inputs.unexploded_proxy_count as i32) * 2).min(10);
-            score -= ded;
             findings.push(HealthFinding {
                 code: "UNEXPLODED_PROXY_WITHOUT_GRAPHICS".to_string(),
                 severity: "warning".to_string(),
-                deduction: ded,
                 count: inputs.unexploded_proxy_count,
                 message: format!(
                     "{} proxy/custom entity(s) lack embedded fallback graphics.",
@@ -205,7 +179,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             findings.push(HealthFinding {
                 code: "MISSING_SHX_FONTS".to_string(),
                 severity: "info".to_string(),
-                deduction: 0,
                 count: inputs.missing_shx_fonts.len(),
                 message: format!(
                     "{} referenced SHX font file(s) not found on disk ({sample}); text rendering falls back to system TTF.",
@@ -221,7 +194,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             findings.push(HealthFinding {
                 code: "PROPRIETARY_OR_3D_FALLBACK".to_string(),
                 severity: "info".to_string(),
-                deduction: 0,
                 count: 1,
                 message: format!("Drawing includes proprietary/3D geometry ({reason}); parser advisory only."),
                 recommendation: "Use ODA File Converter or AutoCAD if full 3D ACIS/custom-object fidelity is required.".to_string(),
@@ -233,7 +205,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             findings.push(HealthFinding {
                 code: "MISSING_TITLE_BLOCK".to_string(),
                 severity: "info".to_string(),
-                deduction: 0,
                 count: 1,
                 message: format!(
                     "No standard title block detected among {} text annotations (advisory).",
@@ -248,7 +219,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             findings.push(HealthFinding {
                 code: "MISSING_DESIGN_NOTES".to_string(),
                 severity: "info".to_string(),
-                deduction: 0,
                 count: 1,
                 message: format!(
                     "No structured general-notes block identified among {} text annotations (advisory).",
@@ -261,12 +231,10 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         if inputs.visible_entities >= 50
             && inputs.layer_zero_count * 100 > inputs.visible_entities * 75
         {
-            score -= 8;
             let pct = (inputs.layer_zero_count as f64) * 100.0 / (inputs.visible_entities as f64);
             findings.push(HealthFinding {
                 code: "HEAVY_LAYER_ZERO".to_string(),
                 severity: "warning".to_string(),
-                deduction: 8,
                 count: inputs.layer_zero_count,
                 message: format!(
                     "{pct:.1}% of visible entities ({}/{}) are placed on layer \"0\".",
@@ -280,7 +248,6 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             findings.push(HealthFinding {
                 code: "UNBOUND_ENTITY_EXTENTS".to_string(),
                 severity: "info".to_string(),
-                deduction: 0,
                 count: inputs.visible_entities,
                 message: "Visible entities yielded no finite 2D bounding box.".to_string(),
                 recommendation: "Check for degenerate/zero-extent entities or entities placed far from origin.".to_string(),
@@ -288,10 +255,25 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         }
     }
 
-    score = score.clamp(0, 100);
-    let grade = score_to_grade(score).to_string();
+    let critical_count = findings.iter().filter(|f| f.severity == "critical").count();
+    let warning_count = findings.iter().filter(|f| f.severity == "warning").count();
+    let info_count = findings.iter().filter(|f| f.severity == "info").count();
+    let finding_count = findings.len();
+    let status = if inputs.visible_entities == 0 {
+        "empty"
+    } else if critical_count > 0 {
+        "critical"
+    } else if warning_count > 0 {
+        "warning"
+    } else if info_count > 0 {
+        "advisory"
+    } else {
+        "clean"
+    }
+    .to_string();
+
     let summary = if findings.is_empty() {
-        format!("Score {score}/100 (Grade {grade}): no engineering hygiene issues detected.")
+        "Clean: no engineering hygiene findings detected.".to_string()
     } else {
         let codes = findings
             .iter()
@@ -299,8 +281,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "Score {score}/100 (Grade {grade}): {} finding(s) [{codes}]",
-            findings.len()
+            "{finding_count} hygiene finding(s) (critical={critical_count}, warning={warning_count}, info={info_count}) [{codes}]"
         )
     };
 
@@ -308,8 +289,11 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         ok: true,
         file: inputs.file.to_string(),
         layout: inputs.layout.to_string(),
-        score,
-        grade,
+        status,
+        finding_count,
+        critical_count,
+        warning_count,
+        info_count,
         visible_entities: inputs.visible_entities,
         text_count: inputs.text_count,
         table_count: inputs.table_count,
@@ -476,7 +460,15 @@ fn evaluate_health_from_inspect(
     } else {
         0
     };
-    let overridden_dim_count = audit.map(|a| a.dim_anomalies.len()).unwrap_or(0);
+    let overridden_dim_count = audit
+        .as_ref()
+        .map(|a| {
+            a.dim_anomalies
+                .iter()
+                .filter(|d| d.severity != "info" && d.severity != "low")
+                .count()
+        })
+        .unwrap_or(0);
     let table_count = inspect.grid_tables.len() + inspect.native_tables.len();
 
     let inputs = HealthInputs {
@@ -498,10 +490,16 @@ fn evaluate_health_from_inspect(
         zero_length_count: hygiene.zero_length_count,
         unexploded_proxy_count: hygiene.unexploded_proxy_count,
     };
-    evaluate_health_inputs(&inputs)
+    let mut report = evaluate_health_inputs(&inputs);
+    if let Some(a) = audit {
+        if a.drawing_regime == "schematic_or_diagram" {
+            report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
+        }
+    }
+    report
 }
 
-/// Evaluate CAD drawing engineering hygiene and compute a 0..=100 health score & A..F grade.
+/// Evaluate objective CAD drawing engineering hygiene findings without subjective scoring.
 pub fn compute_health_rs(
     path_str: &str,
     layout_arg: &str,
@@ -585,7 +583,15 @@ pub fn compute_health_filtered_rs(
         .filter(|x| !x.found)
         .map(|x| x.block_name.as_str())
         .collect();
-    let overridden_dim_count = audit.map(|a| a.dim_anomalies.len()).unwrap_or(0);
+    let overridden_dim_count = audit
+        .as_ref()
+        .map(|a| {
+            a.dim_anomalies
+                .iter()
+                .filter(|d| d.severity != "info" && d.severity != "low")
+                .count()
+        })
+        .unwrap_or(0);
     let table_count = inspect.grid_tables.len() + inspect.native_tables.len();
     let inputs = HealthInputs {
         file: path_str,
@@ -606,7 +612,13 @@ pub fn compute_health_filtered_rs(
         zero_length_count: zero_len_filtered,
         unexploded_proxy_count: hygiene.unexploded_proxy_count,
     };
-    Ok(evaluate_health_inputs(&inputs))
+    let mut report = evaluate_health_inputs(&inputs);
+    if let Some(a) = audit {
+        if a.drawing_regime == "schematic_or_diagram" {
+            report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
+        }
+    }
+    Ok(report)
 }
 
 // ===========================================================================
@@ -1301,19 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn test_health_grade_boundaries_and_clamping() {
-        assert_eq!(score_to_grade(100), "A");
-        assert_eq!(score_to_grade(90), "A");
-        assert_eq!(score_to_grade(89), "B");
-        assert_eq!(score_to_grade(80), "B");
-        assert_eq!(score_to_grade(79), "C");
-        assert_eq!(score_to_grade(70), "C");
-        assert_eq!(score_to_grade(69), "D");
-        assert_eq!(score_to_grade(60), "D");
-        assert_eq!(score_to_grade(59), "F");
-        assert_eq!(score_to_grade(0), "F");
-
-        // Maximum deductions across objective rules should clamp cleanly without subjective AEC penalties.
+    fn test_health_objective_finding_counts_and_severities() {
         let worst = HealthInputs {
             file: "worst.dwg",
             layout: "Model",
@@ -1325,25 +1325,26 @@ mod tests {
             design_notes_empty: true,
             needs_oda_fallback: true,
             oda_fallback_reason: Some("3d_solid_dominant"),
-            overridden_dim_count: 10, // cap -20
-            missing_xref_names: vec!["X1", "X2", "X3", "X4"], // cap -25
-            missing_image_count: 5,   // cap -15
-            layer_zero_count: 190,    // -8
-            missing_shx_fonts: vec!["romans.shx".to_string()], // info (0)
-            zero_length_count: 2,     // -2
-            unexploded_proxy_count: 3, // -6
+            overridden_dim_count: 10,
+            missing_xref_names: vec!["X1", "X2", "X3", "X4"],
+            missing_image_count: 5,
+            layer_zero_count: 190,
+            missing_shx_fonts: vec!["romans.shx".to_string()],
+            zero_length_count: 2,
+            unexploded_proxy_count: 3,
         };
         let rep = evaluate_health_inputs(&worst);
-        // 100 - 20 - 25 - 15 - 8 - 2 - 6 = 24 (MISSING_TITLE_BLOCK/MISSING_DESIGN_NOTES/PROPRIETARY_OR_3D_FALLBACK/MISSING_SHX_FONTS are info, deduction=0)
-        assert_eq!(rep.score, 24);
-        assert_eq!(rep.grade, "F");
-        assert_eq!(rep.findings.len(), 10);
+        assert_eq!(rep.status, "critical");
+        assert_eq!(rep.finding_count, 10);
+        assert_eq!(rep.critical_count, 2);
+        assert_eq!(rep.warning_count, 4);
+        assert_eq!(rep.info_count, 4);
         assert!(!rep.has_title_block);
         assert_eq!(rep.missing_shx_fonts, vec!["romans.shx".to_string()]);
     }
 
     #[test]
-    fn test_health_deductions_caps_and_clean() {
+    fn test_health_objective_classification_without_noise() {
         let partial = HealthInputs {
             file: "partial.dwg",
             layout: "Model",
@@ -1355,17 +1356,18 @@ mod tests {
             design_notes_empty: true, // ignored because text_count < 20
             needs_oda_fallback: false,
             oda_fallback_reason: None,
-            overridden_dim_count: 2,          // -8
-            missing_xref_names: vec!["BASE"], // -10
-            missing_image_count: 1,           // -5
+            overridden_dim_count: 2,
+            missing_xref_names: vec!["BASE"],
+            missing_image_count: 1,
             layer_zero_count: 40,             // ignored because visible_entities < 50
             missing_shx_fonts: Vec::new(),
             zero_length_count: 0,
             unexploded_proxy_count: 0,
         };
         let rep = evaluate_health_inputs(&partial);
-        assert_eq!(rep.score, 77);
-        assert_eq!(rep.grade, "C");
+        assert_eq!(rep.status, "critical");
+        assert_eq!(rep.critical_count, 1);
+        assert_eq!(rep.warning_count, 2);
         let codes: Vec<&str> = rep.findings.iter().map(|f| f.code.as_str()).collect();
         assert_eq!(
             codes,
@@ -1384,18 +1386,18 @@ mod tests {
         let messy_p = temp_dxf_path("messy");
         let _guard = TempGuard(vec![empty_p.clone(), clean_p.clone(), messy_p.clone()]);
 
-        // 1. Empty drawing => score 0, Grade F, UNBOUND_EMPTY_DRAWING
+        // 1. Empty drawing => status="empty", UNBOUND_EMPTY_DRAWING
         let empty_doc = CadDocument::new();
         DxfWriter::new(&empty_doc).write_to_file(&empty_p).unwrap();
         let rep_empty = compute_health_rs(empty_p.to_str().unwrap(), "auto", false).unwrap();
-        assert_eq!(rep_empty.score, 0);
-        assert_eq!(rep_empty.grade, "F");
+        assert_eq!(rep_empty.status, "empty");
+        assert_eq!(rep_empty.critical_count, 1);
         assert!(rep_empty
             .findings
             .iter()
             .any(|f| f.code == "UNBOUND_EMPTY_DRAWING" && f.severity == "critical"));
 
-        // 2. Clean drawing on named layer => score 100, Grade A
+        // 2. Clean drawing on named layer => status="clean"
         let mut clean_doc = CadDocument::new();
         clean_doc
             .layers
@@ -1406,8 +1408,8 @@ mod tests {
         clean_doc.add_entity(EntityType::Line(line)).unwrap();
         DxfWriter::new(&clean_doc).write_to_file(&clean_p).unwrap();
         let rep_clean = compute_health_rs(clean_p.to_str().unwrap(), "auto", false).unwrap();
-        assert_eq!(rep_clean.score, 100);
-        assert_eq!(rep_clean.grade, "A");
+        assert_eq!(rep_clean.status, "clean");
+        assert_eq!(rep_clean.finding_count, 0);
         assert!(rep_clean.findings.is_empty());
 
         // 3. Heavy layer "0" (>=50 entities) + >=20 texts with no title block or design notes
@@ -1427,9 +1429,7 @@ mod tests {
         }
         DxfWriter::new(&messy_doc).write_to_file(&messy_p).unwrap();
         let rep_messy = compute_health_rs(messy_p.to_str().unwrap(), "auto", false).unwrap();
-        // 100 - 8 (HEAVY_LAYER_ZERO) = 92 (Grade A); MISSING_TITLE_BLOCK & MISSING_DESIGN_NOTES are info (deduction=0)
-        assert_eq!(rep_messy.score, 92);
-        assert_eq!(rep_messy.grade, "A");
+        assert_eq!(rep_messy.status, "warning");
         assert!(rep_messy
             .findings
             .iter()
@@ -1437,11 +1437,11 @@ mod tests {
         assert!(rep_messy
             .findings
             .iter()
-            .any(|f| f.code == "MISSING_TITLE_BLOCK" && f.deduction == 0 && f.severity == "info"));
+            .any(|f| f.code == "MISSING_TITLE_BLOCK" && f.severity == "info"));
         assert!(rep_messy
             .findings
             .iter()
-            .any(|f| f.code == "MISSING_DESIGN_NOTES" && f.deduction == 0 && f.severity == "info"));
+            .any(|f| f.code == "MISSING_DESIGN_NOTES" && f.severity == "info"));
     }
 
     #[test]
@@ -1878,14 +1878,15 @@ mod tests {
         build_img_dxf(&dxf_miss, "nonexistent_photo.png");
 
         let rep_ok = compute_health_rs(dxf_ok.to_str().unwrap(), "auto", false).unwrap();
-        assert_eq!(rep_ok.score, 100);
+        assert_eq!(rep_ok.status, "clean");
         assert!(
             !rep_ok.findings.iter().any(|f| f.code == "MISSING_EXTERNAL_IMAGES"),
             "Image exists on disk, must not penalize!"
         );
 
         let rep_miss = compute_health_rs(dxf_miss.to_str().unwrap(), "auto", false).unwrap();
-        assert_eq!(rep_miss.score, 95);
+        assert_eq!(rep_miss.status, "warning");
+        assert_eq!(rep_miss.warning_count, 1);
         assert!(rep_miss
             .findings
             .iter()

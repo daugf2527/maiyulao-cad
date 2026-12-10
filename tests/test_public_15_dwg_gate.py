@@ -1,0 +1,154 @@
+# -*- coding: utf-8 -*-
+"""CI-ready 15-DWG license-clean public truth gate (MIT / Autodesk Public Samples only)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from cadpeek import (
+    annotate_drawing,
+    audit_drawing,
+    crop_cad,
+    diff_drawings,
+    export_pdf,
+    export_svg,
+    extract_loops,
+    inspect_cad,
+    query_entities,
+    stats_drawing,
+)
+
+PUBLIC_DIR = Path(__file__).resolve().parent / "fixtures" / "public_dwgs"
+TRUTH_JSON = PUBLIC_DIR / "public_truth.json"
+NOTICES_MD = PUBLIC_DIR / "THIRD_PARTY_NOTICES.md"
+RUST_BIN = Path(
+    shutil.which("maiyulao-cad")
+    or str(Path(__file__).resolve().parent.parent / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
+
+
+def _run_cli(*args: str, timeout: int = 30) -> dict:
+    if not RUST_BIN.is_file():
+        pytest.skip(f"maiyulao-cad CLI binary not found at {RUST_BIN}")
+    proc = subprocess.run([str(RUST_BIN), *args], capture_output=True, text=True, timeout=timeout)
+    assert proc.returncode == 0, f"CLI failed ({proc.returncode}): {proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+def test_public_dwgs_license_clean_and_manifest_complete():
+    assert PUBLIC_DIR.is_dir(), f"Missing {PUBLIC_DIR}"
+    assert NOTICES_MD.is_file(), f"Missing {NOTICES_MD}"
+    assert TRUTH_JSON.is_file(), f"Missing {TRUTH_JSON}"
+
+    dwgs = sorted(p.relative_to(PUBLIC_DIR).as_posix() for p in PUBLIC_DIR.rglob("*.dwg"))
+    assert len(dwgs) == 15, f"Expected 15 public DWGs, got {len(dwgs)}: {dwgs}"
+
+    # Zero GPLv3 libredwg contamination allowed under tests/
+    bad_gpl = [p for p in (Path(__file__).resolve().parent).rglob("*") if "libredwg" in p.name.lower()]
+    assert not bad_gpl, f"GPLv3 LibreDWG fixture forbidden in public repo: {bad_gpl}"
+
+
+def test_public_15_dwgs_match_frozen_truth(tmp_path: Path):
+    truth = json.loads(TRUTH_JSON.read_text(encoding="utf-8"))
+    entries = truth["files"]
+    assert len(entries) == 15
+
+    by_name = {e["file"]: e for e in entries}
+    for rel, exp in by_name.items():
+        dwg = PUBLIC_DIR / rel
+        assert dwg.is_file(), f"Missing public DWG: {dwg}"
+
+        ins = inspect_cad(dwg)
+        assert (ins.get("probe") or {}).get("version_code") == exp["version_code"], rel
+        assert ins.get("active_layout") == exp["active_layout"], rel
+        assert ins.get("visible_entities") == exp["visible_entities"], rel
+        assert (ins.get("bbox") is not None) == exp["has_bbox"], rel
+        assert (ins.get("geodata") is not None) == exp["has_geodata"], rel
+        assert (ins.get("title_block") is not None) == exp["has_title_block"], rel
+        assert (ins.get("title_block") or {}).get("drawing_title") == exp["title_block_title"], rel
+
+        st = stats_drawing(dwg)
+        lp = extract_loops(dwg, include_vertices=False, limit=50)
+        aud = audit_drawing(dwg)
+        net_stats = float(st.get("total_net_area") or 0.0)
+        net_loops = float(lp.get("total_net_area") or 0.0)
+        net_audit = float(aud.get("total_net_area_cad") or 0.0)
+
+        assert net_stats == pytest.approx(exp["total_net_area"], rel=1e-4, abs=1e-2), rel
+        assert net_loops == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops"
+        assert net_audit == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit"
+        assert float(st.get("total_linear_length") or 0.0) == pytest.approx(exp["total_linear_length"], rel=1e-4, abs=1e-2), rel
+        assert aud.get("total_dims") == exp["audit_total_dims"], rel
+        assert aud.get("drawing_regime") == exp["drawing_regime"], rel
+
+        # Self-diff stability
+        self_diff = diff_drawings(dwg, dwg)
+        assert self_diff.get("changes") == [], f"{rel} self-diff non-empty"
+
+        if exp["has_bbox"]:
+            out_jpg = tmp_path / f"{dwg.stem}.jpg"
+            out_pdf = tmp_path / f"{dwg.stem}.pdf"
+            out_svg = tmp_path / f"{dwg.stem}.svg"
+            jpg_res = crop_cad(dwg, out_jpg, max_px=800, max_kb=100)
+            pdf_res = export_pdf(dwg, out_pdf)
+            svg_res = export_svg(dwg, out_svg, max_px=800)
+
+            assert out_jpg.is_file() and 0 < out_jpg.stat().st_size <= 102_400, f"{rel} exceeded max_kb"
+            assert out_pdf.is_file() and out_pdf.read_bytes().startswith(b"%PDF-"), f"{rel} invalid PDF"
+            assert out_svg.is_file() and "<svg" in out_svg.read_text(encoding="utf-8", errors="ignore"), f"{rel} invalid SVG"
+
+            # Cross-pipeline framed bbox conservation: crop == pdf == svg
+            bb_jpg = jpg_res.get("bbox")
+            bb_svg = svg_res.get("bbox")
+            bb_pdf = (pdf_res.get("pages") or [{}])[0].get("bbox")
+            assert bb_jpg and bb_svg and bb_pdf, f"{rel} missing bbox in render/svg/pdf"
+            assert bb_jpg == pytest.approx(bb_svg, rel=1e-4, abs=1e-2), f"{rel} jpg!=svg bbox"
+            assert bb_jpg == pytest.approx(bb_pdf, rel=1e-4, abs=1e-2), f"{rel} jpg!=pdf bbox"
+
+            # Unpadded inspect.bbox stays strictly contained within padded render bbox
+            ibb = ins["bbox"]
+            assert bb_jpg[0] <= ibb["xmin"] + 1e-3 and bb_jpg[1] <= ibb["ymin"] + 1e-3, rel
+            assert bb_jpg[2] >= ibb["xmax"] - 1e-3 and bb_jpg[3] >= ibb["ymax"] - 1e-3, rel
+
+            # Query unbounded == --norm 0,0,1,1 invariance + bbox query returns entities
+            q_py = query_entities(dwg, bbox=(ibb["xmin"], ibb["ymin"], ibb["xmax"], ibb["ymax"]), limit=50)
+            assert q_py.get("total", 0) >= 1, f"{rel} query_entities returned 0"
+            if RUST_BIN.is_file():
+                q_all = _run_cli("query", str(dwg), "--json")
+                q_norm = _run_cli("query", str(dwg), "--norm", "0,0,1,1", "--json")
+                assert q_norm.get("total") == q_all.get("total") and q_all.get("total", 0) >= 1, f"{rel} norm!=query"
+
+    # Cross-version invariance: AC1014 == AC1015 == AC1018 on geometry counts & net area;
+    # AC1014 == AC1015 also matches on ASCII SAT 3DSOLID exploded wire length
+    for metric in ("visible_entities", "texts_count", "dims_count", "total_net_area"):
+        assert by_name["sample_AC1014.dwg"][metric] == by_name["sample_AC1015.dwg"][metric]
+        assert by_name["sample_AC1015.dwg"][metric] == by_name["sample_AC1018.dwg"][metric]
+    assert by_name["sample_AC1014.dwg"]["total_linear_length"] == by_name["sample_AC1015.dwg"]["total_linear_length"]
+
+    d14_18 = diff_drawings(PUBLIC_DIR / "sample_AC1014.dwg", PUBLIC_DIR / "sample_AC1018.dwg")
+    assert d14_18.get("ok") is True and isinstance(d14_18.get("changes"), list)
+
+
+def test_public_native_dwg_annotate_and_xref_bbox(tmp_path: Path):
+    src = PUBLIC_DIR / "sample_AC1018.dwg"
+    out_dwg = tmp_path / "annotated_AC1018.dwg"
+    before = inspect_cad(src)
+    res = annotate_drawing(
+        src,
+        out_dwg,
+        notes=[{"x": 100.0, "y": 100.0, "message": "PUBLIC_GATE_NOTE"}],
+    )
+    assert res.get("ok") is True and out_dwg.is_file()
+    after = inspect_cad(out_dwg)
+    assert after["visible_entities"] > before["visible_entities"]
+    assert any("PUBLIC_GATE_NOTE" in (t.get("text") or "") for t in after.get("texts") or [])
+
+    # Ensure sparse title-block DWG does NOT clip left 85% (~420.25 x 296.09 A3 sheet)
+    tb_dwg = PUBLIC_DIR / "xref_office" / "title-block.dwg"
+    tb_ins = inspect_cad(tb_dwg, auto_rotate=False)
+    assert tb_ins["bbox"]["width"] >= 400.0, f"title-block.dwg clipped: {tb_ins['bbox']}"

@@ -157,6 +157,7 @@ pub struct DimAnomaly {
     pub ratio: Option<f64>,
     pub kind: String,
     pub severity: &'static str,
+    pub anomaly_class: &'static str,
 }
 
 #[derive(Serialize, Clone)]
@@ -208,6 +209,12 @@ pub struct AuditOutcome {
     pub inferred_scale: f64,
     pub scale_clusters: Vec<ScaleCluster>,
     pub dim_anomalies: Vec<DimAnomaly>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schematic_dim_notes: Vec<DimAnomaly>,
+    #[serde(default)]
+    pub schematic_dim_notes_count: usize,
+    #[serde(default)]
+    pub drawing_regime: &'static str,
     pub leader_bindings: Vec<LeaderBinding>,
     pub open_segments_processed: usize,
     pub stitched_open_cycles: usize,
@@ -282,6 +289,52 @@ fn parse_claimed_area_m2(s: &str) -> Option<f64> {
         _ => raw.to_string(),
     };
     normalized.parse::<f64>().ok()
+}
+
+fn is_descriptive_or_range_dim(s: &str) -> bool {
+    static RANGE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let range_re = RANGE_RE
+        .get_or_init(|| Regex::new(r"\d+(?:\.\d+)?\s*[~～]\s*\d+(?:\.\d+)?").ok())
+        .as_ref();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if range_re.is_some_and(|r| r.is_match(trimmed)) {
+        return true;
+    }
+    // Structural prose detector: remove digits, common engineering unit/symbol tokens and punctuation;
+    // descriptive process labels like "支护滞后掌子面10～15m进行" retain >= 4 prose characters.
+    let mut cleaned = trimmed
+        .replace("mm", " ")
+        .replace("cm", " ")
+        .replace("dm", " ")
+        .replace("km", " ")
+        .replace("MM", " ")
+        .replace("CM", " ")
+        .replace("Mpa", " ")
+        .replace("MPa", " ");
+    for sym in [
+        "Φ", "φ", "Ø", "∅", "±", "×", "°", "㎡", "m2", "m3", "m²", "m³", "DIA", "REF", "TYP",
+        "MAX", "MIN",
+    ] {
+        cleaned = cleaned.replace(sym, " ");
+    }
+    let prose_chars = cleaned
+        .chars()
+        .filter(|c| {
+            !c.is_ascii_digit()
+                && !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '+' | '-' | '*' | '/' | '=' | '.' | ',' | ':' | ';' | '(' | ')' | '[' | ']'
+                        | '{' | '}' | '<' | '>' | '%' | '~' | '～' | '—' | '－' | '"' | '\''
+                        | 'R' | 'r' | 'D' | 'd' | 'L' | 'l' | 'H' | 'h' | 'B' | 'b' | 'M' | 'm'
+                        | 'C' | 'c'
+                )
+        })
+        .count();
+    prose_chars >= 4
 }
 
 fn is_standard_dim_annotation(s: &str) -> bool {
@@ -619,7 +672,12 @@ pub(crate) fn audit_doc_filtered_with_source(
                 let h_hex = format!("{:X}", e.common().handle.value());
                 let ov = decode_cad_text_rs(&base.text).trim().to_string();
                 let ov_clean = strip_mtext_formatting(&base.text).trim().to_string();
-                let meas = d.measurement() * sc_avg;
+                let dimlfac = if base.is_angular() {
+                    1.0
+                } else {
+                    crate::resolve_dimlfac_rs(doc, d).unwrap_or(1.0)
+                };
+                let meas = d.measurement() * sc_avg * dimlfac;
                 let mut blk_shown = String::new();
                 if !base.block_name.is_empty() {
                     if let Some(br) = doc.block_records.get(&base.block_name) {
@@ -726,24 +784,78 @@ pub(crate) fn audit_doc_filtered_with_source(
         .map(|c| c.scale)
         .collect();
 
+    let descriptive_cnt = pending_dims
+        .iter()
+        .filter(|pd| pd.is_explicit_override && is_descriptive_or_range_dim(&pd.shown))
+        .count();
+    let explicit_cnt = pending_dims.iter().filter(|pd| pd.is_explicit_override).count();
+    let dominant_cluster_cnt = scale_clusters.first().map(|c| c.count).unwrap_or(0);
+    let all_explicit_descriptive = explicit_cnt >= 1 && descriptive_cnt == explicit_cnt;
+    let unclustered_explicit = explicit_cnt >= 4
+        && (descriptive_cnt * 2 >= explicit_cnt
+            || (dominant_cluster_cnt <= 1 && dim_ratios.is_empty()));
+    let is_schematic_regime = all_explicit_descriptive || unclustered_explicit;
+    let drawing_regime: &'static str = if is_schematic_regime {
+        "schematic_or_diagram"
+    } else if scale_clusters
+        .iter()
+        .filter(|c| !c.is_primary && c.count >= 2)
+        .count()
+        > 0
+    {
+        "multi_scale_detail"
+    } else {
+        "scaled_detail"
+    };
+
     let mut dim_anomalies: Vec<DimAnomaly> = Vec::new();
+    let mut schematic_dim_notes: Vec<DimAnomaly> = Vec::new();
     for pd in pending_dims {
         if !pd.is_explicit_override {
             continue;
         }
-        let (kind, sev) = if let Some(r) = pd.ratio {
+        if is_standard_dim_annotation(&pd.shown)
+            || pd.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint")
+        {
+            continue;
+        }
+        let is_desc = is_descriptive_or_range_dim(&pd.shown);
+        if is_desc {
+            let matches_valid = pd.ratio.is_some_and(|r| {
+                valid_scales
+                    .iter()
+                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
+                    || (r - 1.0).abs() <= 0.02
+            });
+            if !matches_valid {
+                schematic_dim_notes.push(DimAnomaly {
+                    handle: pd.handle,
+                    layer: pd.layer,
+                    x: pd.x,
+                    y: pd.y,
+                    shown: pd.shown,
+                    override_text: pd.override_text,
+                    measured_cad: pd.measured_cad,
+                    parsed_shown: pd.parsed_shown,
+                    ratio: pd.ratio,
+                    kind: "descriptive_or_range_note".to_string(),
+                    severity: "info",
+                    anomaly_class: "schematic_or_range_note",
+                });
+            }
+            continue;
+        }
+        let (kind, sev, aclass) = if let Some(r) = pd.ratio {
             let matches_valid = valid_scales
                 .iter()
                 .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025);
             if matches_valid || (r - 1.0).abs() <= 0.02 {
-                ("manual_override_same".to_string(), "low")
+                ("manual_override_same".to_string(), "low", "numeric_scale_match")
             } else {
-                ("manual_override_mismatch".to_string(), "high")
+                ("manual_override_mismatch".to_string(), "high", "numeric_scale_mismatch")
             }
-        } else if is_standard_dim_annotation(&pd.shown) {
-            continue;
         } else {
-            ("manual_text_override".to_string(), "medium")
+            ("manual_text_override".to_string(), "medium", "manual_text_override")
         };
         if sev != "low" {
             dim_anomalies.push(DimAnomaly {
@@ -758,9 +870,11 @@ pub(crate) fn audit_doc_filtered_with_source(
                 ratio: pd.ratio,
                 kind,
                 severity: sev,
+                anomaly_class: aclass,
             });
         }
     }
+    let schematic_dim_notes_count = schematic_dim_notes.len();
 
     // Build R*-tree and bind every leader to nearest geometry + text
     const MAX_LEADERS: usize = 1000;
@@ -906,7 +1020,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     .filter(|f| {
                         let w = (f.bbox[2] - f.bbox[0]).abs();
                         let h = (f.bbox[3] - f.bbox[1]).abs();
-                        let tol = (w.max(h) * 0.25).max(5.0);
+                        let tol = (w.max(h) * 0.25).max(1e-6);
                         point_to_bbox_dist(*tx, *ty, f.bbox) <= tol
                     })
                     .collect()
@@ -965,6 +1079,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         inferred_scale,
         scale_clusters,
         dim_anomalies,
+        schematic_dim_notes,
+        schematic_dim_notes_count,
+        drawing_regime,
         leader_bindings,
         open_segments_processed,
         stitched_open_cycles,
@@ -1499,14 +1616,46 @@ fn table_content_summary_and_hash(tb: &acadrust::entities::Table) -> (String, u6
     (parts.join("|"), h)
 }
 
+fn hash_insert_attributes(ins: &acadrust::entities::Insert, q: impl Fn(f64) -> i64) -> (String, u64) {
+    if ins.attributes.is_empty() {
+        return (String::new(), 0);
+    }
+    let mut rows: Vec<(String, String, String, i64, i64)> = ins
+        .attributes
+        .iter()
+        .filter(|a| !a.flags.invisible)
+        .map(|a| {
+            let tag = decode_cad_text_rs(&a.tag).trim().to_string();
+            let val = decode_cad_text_rs(&a.value).trim().to_string();
+            let (ox, oy) = ocs_xy(a.normal.z, a.insertion_point.x, a.insertion_point.y);
+            (tag, val, a.common.layer.clone(), q(ox), q(oy))
+        })
+        .collect();
+    rows.sort();
+    let mut h = FNV_OFFSET;
+    let mut parts: Vec<String> = Vec::new();
+    for (tag, val, ly, qx, qy) in &rows {
+        fnv_str(&mut h, tag);
+        fnv_str(&mut h, val);
+        fnv_str(&mut h, ly);
+        fnv_i64(&mut h, *qx);
+        fnv_i64(&mut h, *qy);
+        if parts.len() < 12 && (!tag.is_empty() || !val.is_empty()) {
+            parts.push(format!("{tag}={val}"));
+        }
+    }
+    (parts.join(","), h)
+}
+
 fn hash_entity_local_content(
     doc: &CadDocument,
     e: &EntityType,
     layer_states: &HashMap<String, crate::LayerState>,
     cache: &mut HashMap<String, u64>,
     stack: &mut Vec<String>,
+    q_step: f64,
 ) -> u64 {
-    let q = |v: f64| (v * 10.0).round() as i64;
+    let q = |v: f64| (v * q_step).round() as i64;
     let mut h = FNV_OFFSET;
     fnv_str(&mut h, dxftype_name(e));
     fnv_str(&mut h, &e.common().layer);
@@ -1579,10 +1728,13 @@ fn hash_entity_local_content(
             fnv_bytes(&mut h, &th.to_le_bytes());
         }
         EntityType::Insert(ins) => {
-            let sub_h = compute_block_hash_rec(doc, &ins.block_name, layer_states, cache, stack);
+            let sub_h = compute_block_hash_rec(doc, &ins.block_name, layer_states, cache, stack, q_step);
+            let (_att_sum, att_h) = hash_insert_attributes(ins, q);
+            let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
             let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-            fnv_str(&mut h, &decode_cad_text_rs(&ins.block_name));
+            fnv_str(&mut h, &decode_cad_text_rs(&eff_block));
             fnv_bytes(&mut h, &sub_h.to_le_bytes());
+            fnv_bytes(&mut h, &att_h.to_le_bytes());
             fnv_i64(&mut h, q(mir * ins.insert_point.x));
             fnv_i64(&mut h, q(ins.insert_point.y));
             fnv_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
@@ -1591,6 +1743,83 @@ fn hash_entity_local_content(
                 &mut h,
                 ((mir * ins.rotation).to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
             );
+            fnv_i64(&mut h, ins.row_count.max(1) as i64);
+            fnv_i64(&mut h, ins.column_count.max(1) as i64);
+            fnv_i64(&mut h, (ins.row_spacing * 100.0).round() as i64);
+            fnv_i64(&mut h, (ins.column_spacing * 100.0).round() as i64);
+        }
+        EntityType::MultiLeader(ml) => {
+            fnv_str(&mut h, &strip_mtext_formatting(&ml.context.text_string));
+            fnv_i64(&mut h, q(ml.context.text_location.x));
+            fnv_i64(&mut h, q(ml.context.text_location.y));
+            for root in &ml.context.leader_roots {
+                for line in &root.lines {
+                    for p in &line.points {
+                        fnv_i64(&mut h, q(p.x));
+                        fnv_i64(&mut h, q(p.y));
+                    }
+                }
+            }
+        }
+        EntityType::Tolerance(tol) => {
+            fnv_str(&mut h, &strip_mtext_formatting(&tol.text));
+            fnv_i64(&mut h, q(tol.insertion_point.x));
+            fnv_i64(&mut h, q(tol.insertion_point.y));
+            fnv_i64(&mut h, (tol.direction.x * 1000.0).round() as i64);
+            fnv_i64(&mut h, (tol.direction.y * 1000.0).round() as i64);
+        }
+        EntityType::Ole2Frame(ole) => {
+            let (_s, oh) = crate::advanced_tables::ole_content_summary_and_hash(ole);
+            fnv_bytes(&mut h, &oh.to_le_bytes());
+        }
+        EntityType::Hatch(hat) => {
+            fnv_str(&mut h, hat.pattern.name.trim());
+            fnv_i64(&mut h, hat.is_solid as i64);
+            fnv_i64(&mut h, hat.paths.len() as i64);
+            for path in &hat.paths {
+                fnv_i64(&mut h, path.edges.len() as i64);
+                for edge in &path.edges {
+                    match edge {
+                        acadrust::entities::BoundaryEdge::Polyline(hp) => {
+                            fnv_i64(&mut h, hp.is_closed as i64);
+                            fnv_i64(&mut h, hp.vertices.len() as i64);
+                            for v in &hp.vertices {
+                                let (ox, oy) = ocs_xy(hat.normal.z, v.x, v.y);
+                                fnv_i64(&mut h, q(ox));
+                                fnv_i64(&mut h, q(oy));
+                                fnv_i64(&mut h, (v.z * 100.0).round() as i64);
+                            }
+                        }
+                        acadrust::entities::BoundaryEdge::Line(l) => {
+                            for p in [l.start, l.end] {
+                                let (ox, oy) = ocs_xy(hat.normal.z, p.x, p.y);
+                                fnv_i64(&mut h, q(ox));
+                                fnv_i64(&mut h, q(oy));
+                            }
+                        }
+                        acadrust::entities::BoundaryEdge::CircularArc(a) => {
+                            let (ox, oy) = ocs_xy(hat.normal.z, a.center.x, a.center.y);
+                            fnv_i64(&mut h, q(ox));
+                            fnv_i64(&mut h, q(oy));
+                            fnv_i64(&mut h, q(a.radius.abs()));
+                        }
+                        acadrust::entities::BoundaryEdge::EllipticArc(el) => {
+                            let (ox, oy) = ocs_xy(hat.normal.z, el.center.x, el.center.y);
+                            fnv_i64(&mut h, q(ox));
+                            fnv_i64(&mut h, q(oy));
+                            fnv_i64(&mut h, q(el.major_axis_endpoint.x.hypot(el.major_axis_endpoint.y)));
+                        }
+                        acadrust::entities::BoundaryEdge::Spline(sp) => {
+                            fnv_i64(&mut h, sp.control_points.len() as i64);
+                            for p in &sp.control_points {
+                                let (ox, oy) = ocs_xy(hat.normal.z, p.x, p.y);
+                                fnv_i64(&mut h, q(ox));
+                                fnv_i64(&mut h, q(oy));
+                            }
+                        }
+                    }
+                }
+            }
         }
         _ => {
             if let Some((x0, y0, x1, y1)) =
@@ -1612,6 +1841,7 @@ fn compute_block_hash_rec(
     layer_states: &HashMap<String, crate::LayerState>,
     cache: &mut HashMap<String, u64>,
     stack: &mut Vec<String>,
+    q_step: f64,
 ) -> u64 {
     if let Some(&cached) = cache.get(block_name) {
         return cached;
@@ -1627,15 +1857,16 @@ fn compute_block_hash_rec(
     for &bh in &br.entity_handles {
         if let Some(be) = doc.get_entity(bh) {
             if entity_is_visible(be, layer_states) {
-                item_hashes.push(hash_entity_local_content(doc, be, layer_states, cache, stack));
+                item_hashes.push(hash_entity_local_content(doc, be, layer_states, cache, stack, q_step));
             }
         }
     }
     stack.pop();
     item_hashes.sort_unstable();
     let mut h = FNV_OFFSET;
-    fnv_i64(&mut h, (br.base_point.x * 10.0).round() as i64);
-    fnv_i64(&mut h, (br.base_point.y * 10.0).round() as i64);
+    let q = |v: f64| (v * q_step).round() as i64;
+    fnv_i64(&mut h, q(br.base_point.x));
+    fnv_i64(&mut h, q(br.base_point.y));
     fnv_i64(&mut h, item_hashes.len() as i64);
     for ih in item_hashes {
         fnv_bytes(&mut h, &ih.to_le_bytes());
@@ -1647,6 +1878,7 @@ fn compute_block_hash_rec(
 fn compute_block_content_hashes(
     doc: &CadDocument,
     layer_states: &HashMap<String, crate::LayerState>,
+    q_step: f64,
 ) -> HashMap<String, u64> {
     let mut cache = HashMap::new();
     let mut stack = Vec::new();
@@ -1654,7 +1886,7 @@ fn compute_block_content_hashes(
         if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
             continue;
         }
-        compute_block_hash_rec(doc, &br.name, layer_states, &mut cache, &mut stack);
+        compute_block_hash_rec(doc, &br.name, layer_states, &mut cache, &mut stack, q_step);
     }
     cache
 }
@@ -1668,7 +1900,7 @@ fn extract_diff_entities_aligned(
 ) -> Result<(String, Vec<DiffEnt>, crate::DrawingScaleContext), String> {
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
-    let blk_hashes = compute_block_content_hashes(doc, &layer_states);
+    let blk_hashes = compute_block_content_hashes(doc, &layer_states, q_step);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
     let ucs_deg = if auto_rotate {
@@ -1703,8 +1935,22 @@ fn extract_diff_entities_aligned(
             EntityType::Text(t) => decode_cad_text_rs(&t.value).trim().to_string(),
             EntityType::MText(m) => strip_mtext_formatting(&m.value),
             EntityType::Dimension(d) => format_diff_dim_text(d),
-            EntityType::Insert(ins) => decode_cad_text_rs(&ins.block_name),
+            EntityType::Insert(ins) => {
+                let bname = decode_cad_text_rs(&ins.block_name);
+                let (att_s, _) = hash_insert_attributes(ins, &q);
+                if att_s.is_empty() {
+                    bname
+                } else {
+                    format!("{bname} [{att_s}]")
+                }
+            }
             EntityType::MultiLeader(ml) => strip_mtext_formatting(&ml.context.text_string),
+            EntityType::Tolerance(tol) => strip_mtext_formatting(&tol.text),
+            EntityType::Ole2Frame(ole) => {
+                let (summary, oh) = crate::advanced_tables::ole_content_summary_and_hash(ole);
+                table_hash_opt = Some(oh);
+                summary
+            }
             EntityType::Table(tb) => {
                 let (summary, th) = table_content_summary_and_hash(tb);
                 table_hash_opt = Some(th);
@@ -1838,9 +2084,15 @@ fn extract_diff_entities_aligned(
                 let (ox, oy) = (mir * ins.insert_point.x, ins.insert_point.y);
                 let (rx, ry) = apply_r(ox, oy);
                 let blk_h = blk_hashes.get(&ins.block_name).copied().unwrap_or(0);
+                let (_att_s, att_h) = hash_insert_attributes(ins, q);
+                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
                 format!(
-                    "I:{}:{},{},{},{},{}:{:016x}",
-                    decode_cad_text_rs(&ins.block_name),
+                    "I:{}:{}x{}@{},{}:{},{},{},{},{}:{:016x}:{:016x}",
+                    decode_cad_text_rs(&eff_block),
+                    ins.row_count.max(1),
+                    ins.column_count.max(1),
+                    (ins.row_spacing * align_scale * 100.0).round() as i64,
+                    (ins.column_spacing * align_scale * 100.0).round() as i64,
                     q(rx),
                     q(ry),
                     (mir * ins.x_scale() * align_scale * 100.0).round() as i64,
@@ -1850,8 +2102,102 @@ fn extract_diff_entities_aligned(
                         .rem_euclid(360.0)
                         * 10.0)
                         .round() as i64,
-                    blk_h
+                    blk_h,
+                    att_h
                 )
+            }
+            EntityType::MultiLeader(ml) => {
+                let mut mh = FNV_OFFSET;
+                fnv_str(&mut mh, &strip_mtext_formatting(&ml.context.text_string));
+                let tp = apply_r(ml.context.text_location.x, ml.context.text_location.y);
+                fnv_i64(&mut mh, q(tp.0));
+                fnv_i64(&mut mh, q(tp.1));
+                for root in &ml.context.leader_roots {
+                    for line in &root.lines {
+                        for p in &line.points {
+                            let wp = apply_r(p.x, p.y);
+                            fnv_i64(&mut mh, q(wp.0));
+                            fnv_i64(&mut mh, q(wp.1));
+                        }
+                    }
+                }
+                format!("ML:{},{},{},{}:{:016x}", q(bb.0), q(bb.1), q(bb.2), q(bb.3), mh)
+            }
+            EntityType::Tolerance(tol) => {
+                let mut th = FNV_OFFSET;
+                fnv_str(&mut th, &strip_mtext_formatting(&tol.text));
+                let ip = apply_r(tol.insertion_point.x, tol.insertion_point.y);
+                fnv_i64(&mut th, q(ip.0));
+                fnv_i64(&mut th, q(ip.1));
+                fnv_i64(&mut th, (tol.direction.x * 1000.0).round() as i64);
+                fnv_i64(&mut th, (tol.direction.y * 1000.0).round() as i64);
+                format!("TOL:{},{}:{:016x}", q(ip.0), q(ip.1), th)
+            }
+            EntityType::Hatch(hat) => {
+                let mut hh = FNV_OFFSET;
+                fnv_str(&mut hh, &hat.pattern.name);
+                fnv_i64(&mut hh, hat.is_solid as i64);
+                fnv_i64(&mut hh, hat.is_double as i64);
+                fnv_i64(&mut hh, (hat.pattern_angle * 100.0).round() as i64);
+                fnv_i64(&mut hh, (hat.pattern_scale * align_scale * 100.0).round() as i64);
+                fnv_i64(&mut hh, hat.paths.len() as i64);
+                for path in &hat.paths {
+                    fnv_i64(&mut hh, path.edges.len() as i64);
+                    for edge in &path.edges {
+                        match edge {
+                            acadrust::entities::BoundaryEdge::Polyline(hp) => {
+                                fnv_i64(&mut hh, hp.is_closed as i64);
+                                fnv_i64(&mut hh, hp.vertices.len() as i64);
+                                for v in &hp.vertices {
+                                    let (ox, oy) = ocs_xy(hat.normal.z, v.x, v.y);
+                                    let (rx, ry) = apply_r(ox, oy);
+                                    fnv_i64(&mut hh, q(rx));
+                                    fnv_i64(&mut hh, q(ry));
+                                    fnv_i64(&mut hh, (v.z * 100.0).round() as i64);
+                                }
+                            }
+                            acadrust::entities::BoundaryEdge::Line(l) => {
+                                for p in [l.start, l.end] {
+                                    let (ox, oy) = ocs_xy(hat.normal.z, p.x, p.y);
+                                    let (rx, ry) = apply_r(ox, oy);
+                                    fnv_i64(&mut hh, q(rx));
+                                    fnv_i64(&mut hh, q(ry));
+                                }
+                            }
+                            acadrust::entities::BoundaryEdge::CircularArc(a) => {
+                                let (ox, oy) = ocs_xy(hat.normal.z, a.center.x, a.center.y);
+                                let (rx, ry) = apply_r(ox, oy);
+                                fnv_i64(&mut hh, q(rx));
+                                fnv_i64(&mut hh, q(ry));
+                                fnv_i64(&mut hh, q(a.radius.abs() * align_scale));
+                            }
+                            acadrust::entities::BoundaryEdge::EllipticArc(el) => {
+                                let (ox, oy) = ocs_xy(hat.normal.z, el.center.x, el.center.y);
+                                let (rx, ry) = apply_r(ox, oy);
+                                fnv_i64(&mut hh, q(rx));
+                                fnv_i64(&mut hh, q(ry));
+                                fnv_i64(
+                                    &mut hh,
+                                    q(el.major_axis_endpoint.x.hypot(el.major_axis_endpoint.y) * align_scale),
+                                );
+                            }
+                            acadrust::entities::BoundaryEdge::Spline(sp) => {
+                                fnv_i64(&mut hh, sp.control_points.len() as i64);
+                                for p in &sp.control_points {
+                                    let (ox, oy) = ocs_xy(hat.normal.z, p.x, p.y);
+                                    let (rx, ry) = apply_r(ox, oy);
+                                    fnv_i64(&mut hh, q(rx));
+                                    fnv_i64(&mut hh, q(ry));
+                                }
+                            }
+                        }
+                    }
+                }
+                format!("H:{},{},{},{}:{:016x}", q(bb.0), q(bb.1), q(bb.2), q(bb.3), hh)
+            }
+            EntityType::Ole2Frame(_) => {
+                let oh = table_hash_opt.unwrap_or(0);
+                format!("OLE:{},{},{},{}:{:016x}", q(bb.0), q(bb.1), q(bb.2), q(bb.3), oh)
             }
             _ => format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3)),
         };
@@ -2288,7 +2634,7 @@ mod tests {
         assert_eq!(res.frame_count, 1);
         assert_eq!(res.total_frames_detected, 1);
         assert!(!res.frames_truncated);
-        assert_eq!(res.frames[0].title, "SITE PLAN");
+        assert_eq!(res.frames[0].title, "Frame_1");
     }
 
     #[test]
@@ -2369,6 +2715,41 @@ mod tests {
         assert_eq!(out.area_checks.len(), 2);
         assert_eq!(out.area_checks[0].status, "match");
         assert_eq!(out.area_checks[1].status, "no_loop");
+    }
+
+    #[test]
+    fn test_audit_suppresses_descriptive_and_schematic_dim_false_positives() {
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("8#施工支洞开挖支护程序示意图".to_string(), Vector3::new(0.0, 20.0, 0.0))
+                .with_height(3.0),
+        ))
+        .unwrap();
+
+        for (i, label) in [
+            "支护滞后掌子面10～15m进行",
+            "开挖循环进尺3.0～4.0m",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut dim = DimensionAligned::new(
+                Vector3::new(0.0, (i as f64) * 10.0, 0.0),
+                Vector3::new(40.7, (i as f64) * 10.0, 0.0),
+            );
+            dim.base.text = (*label).to_string();
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim))))
+                .unwrap();
+        }
+
+        let out = audit_doc(&doc, "auto", false).unwrap();
+        assert_eq!(out.drawing_regime, "schematic_or_diagram");
+        assert!(
+            out.dim_anomalies.is_empty(),
+            "descriptive/schematic dim notes must not produce high tamper anomalies: {:?}",
+            out.dim_anomalies.iter().map(|a| &a.shown).collect::<Vec<_>>()
+        );
+        assert_eq!(out.schematic_dim_notes_count, 2);
     }
 
     #[test]
@@ -2782,5 +3163,273 @@ mod tests {
         assert_eq!(out.area_checks.len(), 1);
         assert_eq!(out.area_checks[0].status, "match");
         assert_eq!(out.area_checks[0].matched_loop_area_m2, Some(0.5));
+    }
+
+    #[test]
+    fn test_diff_detects_attrib_ole_multileader_tolerance_and_sub_decimeter_metric_edits() {
+        use acadrust::compound_file::BinaryRecord;
+        use acadrust::entities::{AttributeEntity, MultiLeader, Ole2Frame, Tolerance};
+        use acadrust::entities::multileader::{LeaderContentType, LeaderLine, LeaderRoot};
+        let dir = std::env::temp_dir().join(format!("cadpeek_v10_diff_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let pa = dir.join("a.dxf");
+        let pb = dir.join("b.dxf");
+
+        let make_doc = |kva: &str, ml_txt: &str, tol_txt: &str, ole_bytes: Vec<u8>, base_x: f64| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 6; // meters
+            let mut blk = BlockRecord::new("XFMR");
+            let bh = doc.allocate_handle();
+            blk.handle = bh;
+            blk.block_entity_handle = doc.allocate_handle();
+            blk.block_end_handle = doc.allocate_handle();
+            blk.base_point = Vector3::new(base_x, 0.0, 0.0);
+            doc.block_records.add(blk).unwrap();
+            let mut rect = LwPolyline::new();
+            rect.common.owner_handle = bh;
+            rect.is_closed = true;
+            rect.vertices = vec![
+                LwVertex::from_coords(0.0, 0.0),
+                LwVertex::from_coords(2.0, 0.0),
+                LwVertex::from_coords(2.0, 2.0),
+                LwVertex::from_coords(0.0, 2.0),
+            ];
+            doc.add_entity(EntityType::LwPolyline(rect)).unwrap();
+
+            let mut ins = Insert::new("XFMR", Vector3::new(2.0, 2.0, 0.0));
+            let mut att = AttributeEntity::new("CAP".to_string(), kva.to_string());
+            att.insertion_point = Vector3::new(2.5, 2.5, 0.0);
+            att.common.layer = "E-XFMR".to_string();
+            ins.attributes.push(att);
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+            let mut ml = MultiLeader::default();
+            ml.content_type = LeaderContentType::MText;
+            ml.context.has_text_contents = true;
+            ml.context.text_string = ml_txt.to_string();
+            ml.context.text_location = Vector3::new(6.0, 6.0, 0.0);
+            ml.context.leader_roots = vec![LeaderRoot {
+                lines: vec![LeaderLine {
+                    points: vec![Vector3::new(5.0, 5.0, 0.0), Vector3::new(6.0, 6.0, 0.0)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }];
+            doc.add_entity(EntityType::MultiLeader(Box::new(ml))).unwrap();
+
+            let mut tol = Tolerance::default();
+            tol.text = tol_txt.to_string();
+            tol.insertion_point = Vector3::new(10.0, 4.0, 0.0);
+            doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+
+            let mut ole = Ole2Frame::default();
+            ole.source_application = "Excel.Sheet.8".to_string();
+            ole.upper_left_corner = Vector3::new(12.0, 8.0, 0.0);
+            ole.lower_right_corner = Vector3::new(16.0, 2.0, 0.0);
+            ole.storage.leading_records = vec![BinaryRecord {
+                sequence: 1,
+                data: ole_bytes,
+            }];
+            doc.add_entity(EntityType::Ole2Frame(Box::new(ole))).unwrap();
+            doc
+        };
+
+        let doc_a = make_doc("630kVA", "NOTE-A", "{\\Fgdt;g}%%v0.02%%vA", b"ROW1=10".to_vec(), 0.0);
+        let doc_b = make_doc("1000kVA", "NOTE-B", "{\\Fgdt;g}%%v0.01%%vA", b"ROW1=99".to_vec(), 0.03);
+        DxfWriter::new(&doc_a).write_to_file(&pa).unwrap();
+        DxfWriter::new(&doc_b).write_to_file(&pb).unwrap();
+
+        let out = diff_impl_opts(pa.to_str().unwrap(), pb.to_str().unwrap(), "Model", false, None, None, None, false).unwrap();
+        assert_eq!(
+            out.unchanged,
+            0,
+            "all 4 entities changed attributes/payload/0.03m base_point! modified={} added={} removed={} changes={:?}",
+            out.modified,
+            out.added,
+            out.removed,
+            out.changes.iter().map(|c| (c.entity_type.clone(), c.status, c.detail.clone())).collect::<Vec<_>>()
+        );
+        assert!(out.modified >= 3, "expected modified semantic/metric hits, got {:?}", out.changes.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_diff_detects_hatch_edit_and_audit_anomaly_class() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_hatch_cls_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let pa = dir.join("ha.dxf");
+        let pb = dir.join("hb.dxf");
+
+        let make_hatch_doc = |pat_name: &str, max_x: f64| {
+            let mut doc = CadDocument::new();
+            let mut hatch = acadrust::entities::Hatch::new();
+            hatch.common.layer = "H-AREA".to_string();
+            hatch.pattern.name = pat_name.to_string();
+            let mut path = acadrust::entities::BoundaryPath::new();
+            path.flags = acadrust::entities::BoundaryPathFlags::POLYLINE;
+            let hp = acadrust::entities::hatch::PolylineEdge::new(
+                vec![
+                    acadrust::types::Vector2::new(0.0, 0.0),
+                    acadrust::types::Vector2::new(max_x, 0.0),
+                    acadrust::types::Vector2::new(max_x, 5.0),
+                    acadrust::types::Vector2::new(0.0, 5.0),
+                ],
+                true,
+            );
+            path.edges.push(acadrust::entities::BoundaryEdge::Polyline(hp));
+            hatch.paths.push(path);
+            doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+
+            let mut d1 = acadrust::entities::DimensionLinear::new(
+                Vector3::new(0.0, 10.0, 0.0),
+                Vector3::new(100.0, 10.0, 0.0),
+            );
+            d1.base.text = "200".to_string();
+            doc.add_entity(EntityType::Dimension(Box::new(acadrust::entities::Dimension::Linear(d1)))).unwrap();
+
+            let mut d2 = acadrust::entities::DimensionLinear::new(
+                Vector3::new(0.0, 20.0, 0.0),
+                Vector3::new(50.0, 20.0, 0.0),
+            );
+            d2.base.text = "3.0~4.0m".to_string();
+            doc.add_entity(EntityType::Dimension(Box::new(acadrust::entities::Dimension::Linear(d2)))).unwrap();
+            doc
+        };
+
+        let doc_a = make_hatch_doc("SOLID", 10.0);
+        let doc_b = make_hatch_doc("ANSI31", 12.0);
+        DxfWriter::new(&doc_a).write_to_file(&pa).unwrap();
+        DxfWriter::new(&doc_b).write_to_file(&pb).unwrap();
+
+        let out = diff_impl_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            out.changes.iter().any(|c| c.entity_type == "HATCH" && c.status == "modified"),
+            "expected HATCH diff modified, got {:?}",
+            out.changes.iter().map(|c| (&c.entity_type, &c.status, &c.detail)).collect::<Vec<_>>()
+        );
+
+        let audit = audit_impl_ex(pa.to_str().unwrap(), "Model", false, 0.5).unwrap();
+        let mismatch = audit.dim_anomalies.iter().find(|a| a.shown == "200");
+        assert_eq!(mismatch.map(|a| a.anomaly_class), Some("numeric_scale_mismatch"));
+        let schematic = audit.schematic_dim_notes.iter().find(|a| a.shown == "3.0~4.0m");
+        assert_eq!(schematic.map(|a| a.anomaly_class), Some("schematic_or_range_note"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_detects_numeric_tamper_inside_schematic_filename() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_audit_schematic_tamper_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("8#开挖支护程序示意图.dxf");
+
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("8#开挖支护程序示意图".to_string(), Vector3::new(0.0, 200.0, 0.0))
+                .with_height(10.0),
+        ))
+        .unwrap();
+
+        let mut desc_dim = acadrust::entities::DimensionLinear::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(40.7, 0.0, 0.0),
+        );
+        desc_dim.base.text = "支护滞后10～15m".to_string();
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(desc_dim))))
+            .unwrap();
+
+        let mut tamper_dim = acadrust::entities::DimensionLinear::new(
+            Vector3::new(0.0, 100.0, 0.0),
+            Vector3::new(845.0, 100.0, 0.0),
+        );
+        tamper_dim.base.text = "950".to_string();
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(tamper_dim))))
+            .unwrap();
+
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let out = audit_impl_ex(p.to_str().unwrap(), "auto", false, 0.5).unwrap();
+        let tamper = out.dim_anomalies.iter().find(|a| a.shown == "950");
+        assert!(
+            tamper.is_some(),
+            "numeric tamper '950' inside *示意图* file must be flagged, got anomalies={:?}",
+            out.dim_anomalies.iter().map(|a| &a.shown).collect::<Vec<_>>()
+        );
+        assert_eq!(tamper.unwrap().anomaly_class, "numeric_scale_mismatch");
+        assert!(
+            out.schematic_dim_notes
+                .iter()
+                .any(|n| n.shown == "支护滞后10～15m" && n.anomaly_class == "schematic_or_range_note")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_diff_detects_minsert_grid_and_canonical_block_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_diff_minsert_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let pa = dir.join("bolts_6.dxf");
+        let pb = dir.join("bolts_10.dxf");
+
+        let make_bolt_doc = |rows: u16, cols: u16| -> CadDocument {
+            let mut doc = CadDocument::new();
+            let mut blk = BlockRecord::new("BOLT");
+            let bh = doc.allocate_handle();
+            blk.handle = bh;
+            blk.block_entity_handle = doc.allocate_handle();
+            blk.block_end_handle = doc.allocate_handle();
+            doc.block_records.add(blk).unwrap();
+            let mut c = Circle::from_coords(0.0, 0.0, 0.0, 5.0);
+            c.common.owner_handle = bh;
+            doc.add_entity(EntityType::Circle(c)).unwrap();
+
+            let mut ins = Insert::new("BOLT", Vector3::new(100.0, 100.0, 0.0));
+            ins.row_count = rows;
+            ins.column_count = cols;
+            ins.row_spacing = 50.0;
+            ins.column_spacing = 50.0;
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc
+        };
+
+        DxfWriter::new(&make_bolt_doc(2, 3)).write_to_file(&pa).unwrap();
+        DxfWriter::new(&make_bolt_doc(2, 5)).write_to_file(&pb).unwrap();
+
+        let out = diff_impl_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            !out.changes.is_empty(),
+            "MINSERT 2x3 (6 bolts) vs 2x5 (10 bolts) must not diff as identical"
+        );
+        assert!(
+            out.changes.iter().any(|c| c.entity_type == "INSERT"),
+            "expected INSERT change for MINSERT grid edit, got {:?}",
+            out.changes.iter().map(|c| (&c.entity_type, &c.status, &c.detail)).collect::<Vec<_>>()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

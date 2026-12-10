@@ -1,6 +1,6 @@
 {
   "name": "maiyulao-cad",
-  "version": "9.1.0",
+  "version": "10.0.0",
   "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero-dependency pure-Rust DWG/DXF viewer, renderer, vector PDF exporter & engineering audit CLI",
   "keywords": [
     "cad",

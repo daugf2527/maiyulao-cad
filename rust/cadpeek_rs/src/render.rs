@@ -1430,21 +1430,38 @@ impl<'a> RasterEmitter<'a> {
         if chars.is_empty() {
             return;
         }
+        let mut is_multi_sp = vec![false; chars.len()];
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if chars[idx] == ' ' {
+                let st = idx;
+                while idx < chars.len() && chars[idx] == ' ' {
+                    idx += 1;
+                }
+                if idx - st >= 2 {
+                    for slot in &mut is_multi_sp[st..idx] {
+                        *slot = true;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
         let mut total_w = 0.0f32;
-        let cad_adv = |ch: char, adv: f32| -> f32 {
+        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
             let scaled = adv * wf;
-            if ch == ' ' {
+            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
                 scaled.max((quant_h as f32) * 0.56 * wf)
             } else {
                 scaled
             }
         };
-        for &ch in &chars {
+        for (i, &ch) in chars.iter().enumerate() {
             let (m, _) = self
                 .glyph_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += cad_adv(ch, m.advance_width);
+            total_w += cad_adv(i, ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -1510,7 +1527,7 @@ impl<'a> RasterEmitter<'a> {
 
         if use_halo {
             let mut hpen_x = -total_w * align_x;
-            for &ch in &chars {
+            for (i, &ch) in chars.iter().enumerate() {
                 let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
                 let gw = metrics.width;
                 let gh = metrics.height;
@@ -1565,11 +1582,11 @@ impl<'a> RasterEmitter<'a> {
                         }
                     }
                 }
-                hpen_x += cad_adv(ch, metrics.advance_width);
+                hpen_x += cad_adv(i, ch, metrics.advance_width);
             }
         }
 
-        for ch in chars {
+        for (i, ch) in chars.into_iter().enumerate() {
             let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
             let gw = metrics.width;
             let gh = metrics.height;
@@ -1619,7 +1636,7 @@ impl<'a> RasterEmitter<'a> {
                     }
                 }
             }
-            pen_x += cad_adv(ch, metrics.advance_width);
+            pen_x += cad_adv(i, ch, metrics.advance_width);
         }
 
         if underlined && total_w > 1.5 {
@@ -2060,14 +2077,40 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
     }
     let max_bytes = max_kb * 1024;
     let mut best = Vec::new();
-    for &q in &[84u8, 76, 68, 60, 52] {
+    for &q in &[84u8, 76, 68, 60, 52, 44, 36, 28] {
         let mut buf = Vec::with_capacity(65536);
         let enc = Encoder::new(&mut buf, q);
         enc.encode(&rgb, w, h, ColorType::Rgb)
             .map_err(|e| format!("jpeg encode failed: {e}"))?;
         best = buf;
-        if best.len() <= max_bytes {
+        if max_bytes == 0 || best.len() <= max_bytes {
             break;
+        }
+    }
+    if max_bytes > 0 && best.len() > max_bytes && w >= 64 && h >= 64 {
+        // Gentle 0.75x bilinear/nearest downsample fallback if dense vector CAD exceeds max_kb at q=28
+        let nw = (((w as f64) * 0.75).round() as usize).max(32);
+        let nh = (((h as f64) * 0.75).round() as usize).max(32);
+        let mut ds = Vec::with_capacity(nw * nh * 3);
+        let ww = w as usize;
+        let hh = h as usize;
+        for ny in 0..nh {
+            let sy = (ny * hh / nh).min(hh - 1);
+            for nx in 0..nw {
+                let sx = (nx * ww / nw).min(ww - 1);
+                let idx = (sy * ww + sx) * 3;
+                ds.extend_from_slice(&rgb[idx..idx + 3]);
+            }
+        }
+        for &q in &[56u8, 44, 32] {
+            let mut buf = Vec::with_capacity(65536);
+            let enc = Encoder::new(&mut buf, q);
+            enc.encode(&ds, nw as u16, nh as u16, ColorType::Rgb)
+                .map_err(|e| format!("jpeg encode failed: {e}"))?;
+            best = buf;
+            if best.len() <= max_bytes {
+                break;
+            }
         }
     }
     fs::write(out_path, &best).map_err(|e| format!("write jpg failed: {e}"))?;

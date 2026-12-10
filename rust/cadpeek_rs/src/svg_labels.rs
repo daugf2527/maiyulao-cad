@@ -413,21 +413,38 @@ impl<'a> LabelMeasurer<'a> {
             return None;
         }
 
+        let mut is_multi_sp = vec![false; chars.len()];
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if chars[idx] == ' ' {
+                let st = idx;
+                while idx < chars.len() && chars[idx] == ' ' {
+                    idx += 1;
+                }
+                if idx - st >= 2 {
+                    for slot in &mut is_multi_sp[st..idx] {
+                        *slot = true;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
         let mut total_w = 0.0f32;
-        let cad_adv = |ch: char, adv: f32| -> f32 {
+        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
             let scaled = adv * wf;
-            if ch == ' ' {
+            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
                 scaled.max((quant_h as f32) * 0.56 * wf)
             } else {
                 scaled
             }
         };
-        for &ch in &chars {
+        for (i, &ch) in chars.iter().enumerate() {
             let m = *self
                 .glyph_metrics_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.metrics(ch, quant_h as f32));
-            total_w += cad_adv(ch, m.advance_width);
+            total_w += cad_adv(i, ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -436,7 +453,7 @@ impl<'a> LabelMeasurer<'a> {
         let mut lx_max = pen_x + total_w;
         let mut ly_min = f32::INFINITY;
         let mut ly_max = f32::NEG_INFINITY;
-        for &ch in &chars {
+        for (i, &ch) in chars.iter().enumerate() {
             let m = self.glyph_metrics_cache[&(ch, quant_h)];
             let gw = m.width;
             let gh = m.height;
@@ -450,7 +467,7 @@ impl<'a> LabelMeasurer<'a> {
                 ly_min = ly_min.min(gy0);
                 ly_max = ly_max.max(gy1);
             }
-            pen_x += cad_adv(ch, m.advance_width);
+            pen_x += cad_adv(i, ch, m.advance_width);
         }
         if !ly_min.is_finite() || !ly_max.is_finite() {
             ly_min = y_shift - px_h * 0.85;
@@ -746,6 +763,65 @@ pub fn export_labels_json_rs(
         });
         if !dup {
             dedup.push(item);
+        }
+    }
+
+    let scale_inv = 1.0 / vp.scale.max(1e-9);
+    let as_text_items: Vec<crate::TextItem> = dedup
+        .iter()
+        .map(|it| crate::TextItem {
+            x: it.world_xy[0],
+            y: it.world_xy[1],
+            cx: it.world_xy[0],
+            cy: it.world_xy[1],
+            text: it.text.clone(),
+            etype: it.etype.clone(),
+            layer: it.layer.clone(),
+            aci: 7,
+            height: (it.height_px * scale_inv).max(1e-3),
+            handle: it.handle.clone(),
+        })
+        .collect();
+    let (_consumed, added) = crate::collect_stitched_numeric_tokens(&as_text_items);
+    if !added.is_empty() {
+        let mut seen_labels: std::collections::HashSet<(i64, i64, String)> = dedup
+            .iter()
+            .map(|d| {
+                (
+                    (d.world_xy[0] * 10.0).round() as i64,
+                    (d.world_xy[1] * 10.0).round() as i64,
+                    d.text.clone(),
+                )
+            })
+            .collect();
+        let rw = (rendered_width as f64).max(1.0);
+        let rh = (rendered_height as f64).max(1.0);
+        for st in added {
+            let k = (
+                (st.cx * 10.0).round() as i64,
+                (st.cy * 10.0).round() as i64,
+                st.text.clone(),
+            );
+            if !seen_labels.insert(k) {
+                continue;
+            }
+            let h_px = (st.height * vp.scale).max(1.0);
+            let half_w_px = (st.text.len() as f64) * h_px * 0.35;
+            let (px, py) = vp.to_px(st.cx, st.cy);
+            let x0 = (px - half_w_px).clamp(0.0, rw);
+            let y0 = (py - 0.5 * h_px).clamp(0.0, rh);
+            let x1 = (px + half_w_px).clamp(0.0, rw);
+            let y1 = (py + 0.5 * h_px).clamp(0.0, rh);
+            dedup.push(PixelLabelItem {
+                text: st.text,
+                etype: "STITCHED_TOKEN".to_string(),
+                layer: st.layer,
+                handle: st.handle,
+                world_xy: [st.cx, st.cy],
+                pixel_bbox: [x0, y0, x1, y1],
+                norm_bbox: [x0 / rw, y0 / rh, x1 / rw, y1 / rh],
+                height_px: h_px,
+            });
         }
     }
 
