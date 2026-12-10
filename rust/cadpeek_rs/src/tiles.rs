@@ -1328,7 +1328,7 @@ enum TileProj<'a> {
 
 impl<'a> TileProj<'a> {
     #[inline]
-    fn to_px(&self, wx: f64, wy: f64) -> (f32, f32) {
+    fn to_px_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
         match *self {
             TileProj::LocalDeepZoom {
                 xmin,
@@ -1340,9 +1340,7 @@ impl<'a> TileProj<'a> {
                 ..
             } => {
                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                let px = ((rx - xmin) * scale).clamp(-100_000.0, 100_000.0);
-                let py = ((ymax - ry) * scale).clamp(-100_000.0, 100_000.0);
-                (px as f32, py as f32)
+                ((rx - xmin) * scale, (ymax - ry) * scale)
             }
             TileProj::GeoMercator {
                 mapper,
@@ -1352,11 +1350,24 @@ impl<'a> TileProj<'a> {
                 ..
             } => {
                 let (mx, my) = mapper.cad_to_mercator(wx, wy);
-                let px = ((mx - mx_min) * m_scale).clamp(-100_000.0, 100_000.0);
-                let py = ((my_max - my) * m_scale).clamp(-100_000.0, 100_000.0);
-                (px as f32, py as f32)
+                ((mx - mx_min) * m_scale, (my_max - my) * m_scale)
             }
         }
+    }
+
+    #[inline]
+    fn clip_rect(&self) -> [f64; 4] {
+        let (tw, th) = self.dims();
+        [-256.0, -256.0, tw as f64 + 256.0, th as f64 + 256.0]
+    }
+
+    #[inline]
+    fn to_px(&self, wx: f64, wy: f64) -> (f32, f32) {
+        let (px, py) = self.to_px_f64(wx, wy);
+        (
+            px.clamp(-100_000.0, 100_000.0) as f32,
+            py.clamp(-100_000.0, 100_000.0) as f32,
+        )
     }
 
     #[inline]
@@ -1418,21 +1429,18 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         let parent_mask = self.clip_mask_for(reg.parent_clip);
         let built = if reg.polygon_world.len() >= 3 {
             let (tw, th) = self.proj.dims();
-            let mut pb = PathBuilder::new();
-            let mut any = false;
-            for (i, pt) in reg.polygon_world.iter().enumerate() {
-                let (px, py) = self.proj.to_px(pt[0], pt[1]);
-                if !px.is_finite() || !py.is_finite() {
-                    continue;
+            let raw: Vec<(f64, f64)> = reg
+                .polygon_world
+                .iter()
+                .map(|pt| self.proj.to_px_f64(pt[0], pt[1]))
+                .collect();
+            let clipped = crate::render::clip_polygon_f64(&raw, self.proj.clip_rect());
+            if clipped.len() >= 3 {
+                let mut pb = PathBuilder::new();
+                pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                for &(px, py) in &clipped[1..] {
+                    pb.line_to(px as f32, py as f32);
                 }
-                if i == 0 || !any {
-                    pb.move_to(px, py);
-                    any = true;
-                } else {
-                    pb.line_to(px, py);
-                }
-            }
-            if any {
                 pb.close();
                 if let (Some(cpath), Some(mut mask)) = (pb.finish(), Mask::new(tw, th)) {
                     mask.fill_path(&cpath, FillRule::Winding, true, Transform::identity());
@@ -1503,26 +1511,35 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         if pts.len() < 2 {
             return;
         }
+        let clip_rect = self.proj.clip_rect();
         crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            let raw: Vec<(f64, f64)> = chunk
+                .iter()
+                .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            let (runs, keep_closed) =
+                crate::render::clip_polyline_f64(&raw, chunk_closed, clip_rect);
+            if runs.is_empty() {
+                return;
+            }
             let mut pb = PathBuilder::new();
             let mut moved = false;
-            for p in chunk {
-                let (px, py) = self.proj.to_px(p[0], p[1]);
-                if !px.is_finite() || !py.is_finite() {
+            for run in &runs {
+                if run.len() < 2 {
                     continue;
                 }
-                if !moved {
-                    pb.move_to(px, py);
-                    moved = true;
-                } else {
-                    pb.line_to(px, py);
+                pb.move_to(run[0].0 as f32, run[0].1 as f32);
+                moved = true;
+                for &(px, py) in &run[1..] {
+                    pb.line_to(px as f32, py as f32);
+                }
+                if keep_closed {
+                    pb.close();
                 }
             }
             if !moved {
                 return;
-            }
-            if chunk_closed {
-                pb.close();
             }
             if let Some(path) = pb.finish() {
                 let mut paint = Paint::default();
@@ -1560,6 +1577,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         if segments.is_empty() {
             return;
         }
+        let clip_rect = self.proj.clip_rect();
         let local_hatch_mask: Option<Mask> = if let Some((loops, rule)) = hatch_clip {
             let (tw, th) = self.proj.dims();
             let mut bpb = PathBuilder::new();
@@ -1568,16 +1586,18 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
                 if ring.len() < 3 {
                     continue;
                 }
-                let (x0, y0) = self.proj.to_px(ring[0][0], ring[0][1]);
-                if !x0.is_finite() || !y0.is_finite() {
+                let raw: Vec<(f64, f64)> = ring
+                    .iter()
+                    .take(65536)
+                    .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                    .collect();
+                let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
+                if clipped.len() < 3 {
                     continue;
                 }
-                bpb.move_to(x0, y0);
-                for p in ring.iter().skip(1).take(65535) {
-                    let (px, py) = self.proj.to_px(p[0], p[1]);
-                    if px.is_finite() && py.is_finite() {
-                        bpb.line_to(px, py);
-                    }
+                bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                for &(px, py) in &clipped[1..] {
+                    bpb.line_to(px as f32, py as f32);
                 }
                 bpb.close();
                 any_b = true;
@@ -1630,11 +1650,11 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
             let mut pb = PathBuilder::new();
             let mut any = false;
             for &(a, b) in chunk {
-                let (s0x, s0y) = self.proj.to_px(a[0], a[1]);
-                let (s1x, s1y) = self.proj.to_px(b[0], b[1]);
-                if s0x.is_finite() && s0y.is_finite() && s1x.is_finite() && s1y.is_finite() {
-                    pb.move_to(s0x, s0y);
-                    pb.line_to(s1x, s1y);
+                let p0 = self.proj.to_px_f64(a[0], a[1]);
+                let p1 = self.proj.to_px_f64(b[0], b[1]);
+                if let Some((c0, c1)) = crate::render::clip_segment_f64(p0, p1, clip_rect) {
+                    pb.move_to(c0.0 as f32, c0.1 as f32);
+                    pb.line_to(c1.0 as f32, c1.1 as f32);
                     any = true;
                 }
             }
@@ -1656,22 +1676,25 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         rule: RichFillRule,
         clip_mask: Option<&Mask>,
     ) {
+        let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
         for ring in contours {
             if ring.len() < 3 {
                 continue;
             }
-            let (x0, y0) = self.proj.to_px(ring[0][0], ring[0][1]);
-            if !x0.is_finite() || !y0.is_finite() {
+            let raw: Vec<(f64, f64)> = ring
+                .iter()
+                .take(65536)
+                .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                .collect();
+            let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
+            if clipped.len() < 3 {
                 continue;
             }
-            pb.move_to(x0, y0);
-            for p in ring.iter().skip(1).take(65535) {
-                let (px, py) = self.proj.to_px(p[0], p[1]);
-                if px.is_finite() && py.is_finite() {
-                    pb.line_to(px, py);
-                }
+            pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+            for &(px, py) in &clipped[1..] {
+                pb.line_to(px as f32, py as f32);
             }
             pb.close();
             any = true;

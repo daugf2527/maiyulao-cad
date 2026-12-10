@@ -1958,7 +1958,7 @@ fn parse_cfb_excel_sheets_with_merges(data: &[u8]) -> Vec<ExtractedSheet> {
 }
 
 fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    if data.len() < 512 || data[..8] != CFB_MAGIC {
+    if data.len() < 512 || data.len() > crate::DEFAULT_MAX_OLE_BYTES || data[..8] != CFB_MAGIC {
         return None;
     }
     let major = u16::from_le_bytes([data[26], data[27]]);
@@ -2010,7 +2010,7 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     }
 
     let mut fat = Vec::new();
-    for sec in fat_sectors.into_iter().take(num_fat) {
+    for sec in fat_sectors.into_iter().take(num_fat.min(16_384)) {
         let buf = read_sector(sec)?;
         for chunk in buf.chunks_exact(4) {
             if let Ok(arr) = chunk.try_into() {

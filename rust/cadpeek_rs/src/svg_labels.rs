@@ -189,11 +189,23 @@ impl SvgViewport {
     }
 
     #[inline]
-    fn to_px(&self, wx: f64, wy: f64) -> (f64, f64) {
+    fn to_px_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (rx, ry) = self.world_to_rotated(wx, wy);
-        let px = (self.ox + (rx - self.xmin) * self.scale).clamp(-100_000.0, 100_000.0);
-        let py = (self.oy + (self.ymax - ry) * self.scale).clamp(-100_000.0, 100_000.0);
-        (px, py)
+        (
+            self.ox + (rx - self.xmin) * self.scale,
+            self.oy + (self.ymax - ry) * self.scale,
+        )
+    }
+
+    #[inline]
+    fn clip_rect(&self) -> [f64; 4] {
+        [-256.0, -256.0, self.width as f64 + 256.0, self.height as f64 + 256.0]
+    }
+
+    #[inline]
+    fn to_px(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let (px, py) = self.to_px_f64(wx, wy);
+        (px.clamp(-100_000.0, 100_000.0), py.clamp(-100_000.0, 100_000.0))
     }
 
     #[inline]
@@ -1008,40 +1020,18 @@ impl<'a> SvgEmitter<'a> {
         if pts.len() < 2 {
             return;
         }
-        let mut px_pts: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for p in pts {
-            let (px, py) = self.vp.to_px(p[0], p[1]);
-            if !px.is_finite() || !py.is_finite() {
-                continue;
-            }
-            min_x = min_x.min(px);
-            min_y = min_y.min(py);
-            max_x = max_x.max(px);
-            max_y = max_y.max(py);
-            if self.mega_guard {
-                if let Some(&(lx, ly)) = px_pts.last() {
-                    if (px - lx).hypot(py - ly) < 0.25 {
-                        continue;
-                    }
-                }
-            }
-            px_pts.push((px, py));
-        }
-        if px_pts.len() < 2 {
-            return;
-        }
-        if (self.mega_guard || self.subpixel_cull) && (max_x - min_x) < 0.25 && (max_y - min_y) < 0.25 {
+        let clip_rect = self.vp.clip_rect();
+        let raw_pts: Vec<(f64, f64)> = pts
+            .iter()
+            .map(|p| self.vp.to_px_f64(p[0], p[1]))
+            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        let (runs, keep_closed) = crate::render::clip_polyline_f64(&raw_pts, closed, clip_rect);
+        if runs.is_empty() {
             return;
         }
         let wf = self.vp.width as f64;
         let hf = self.vp.height as f64;
-        if max_x < -32.0 || min_x > wf + 32.0 || max_y < -32.0 || min_y > hf + 32.0 {
-            return;
-        }
         let hex = fmt_hex(rgb);
         let sw = (self.base_stroke_w * lw_mul).max(0.45);
         let dash_attr = Self::fmt_dash_attr(dash);
@@ -1051,28 +1041,61 @@ impl<'a> SvgEmitter<'a> {
             String::new()
         };
         let clip_attr = self.clip_attr(clip_id, None);
-        if px_pts.len() == 2 && !closed {
-            let line = format!(
-                "  <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n",
-                fmt_coord(px_pts[0].0),
-                fmt_coord(px_pts[0].1),
-                fmt_coord(px_pts[1].0),
-                fmt_coord(px_pts[1].1),
-            );
-            self.layer_buf_mut(layer).push_str(&line);
-        } else {
-            let mut d = String::with_capacity(px_pts.len() * 14);
-            let _ = write!(d, "M{} {}", fmt_coord(px_pts[0].0), fmt_coord(px_pts[0].1));
-            for &(px, py) in &px_pts[1..] {
-                let _ = write!(d, " L{} {}", fmt_coord(px), fmt_coord(py));
+        for run in runs {
+            let mut px_pts: Vec<(f64, f64)> = Vec::with_capacity(run.len());
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for (px, py) in run {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+                if self.mega_guard {
+                    if let Some(&(lx, ly)) = px_pts.last() {
+                        if (px - lx).hypot(py - ly) < 0.25 {
+                            continue;
+                        }
+                    }
+                }
+                px_pts.push((px, py));
             }
-            if closed {
-                d.push('Z');
+            if px_pts.len() < 2 {
+                continue;
             }
-            let elem = format!(
-                "  <path d=\"{d}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n"
-            );
-            self.layer_buf_mut(layer).push_str(&elem);
+            if (self.mega_guard || self.subpixel_cull)
+                && (max_x - min_x) < 0.25
+                && (max_y - min_y) < 0.25
+            {
+                continue;
+            }
+            if max_x < -32.0 || min_x > wf + 32.0 || max_y < -32.0 || min_y > hf + 32.0 {
+                continue;
+            }
+            if px_pts.len() == 2 && !keep_closed {
+                let line = format!(
+                    "  <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n",
+                    fmt_coord(px_pts[0].0),
+                    fmt_coord(px_pts[0].1),
+                    fmt_coord(px_pts[1].0),
+                    fmt_coord(px_pts[1].1),
+                );
+                self.layer_buf_mut(layer).push_str(&line);
+            } else {
+                let mut d = String::with_capacity(px_pts.len() * 14);
+                let _ = write!(d, "M{} {}", fmt_coord(px_pts[0].0), fmt_coord(px_pts[0].1));
+                for &(px, py) in &px_pts[1..] {
+                    let _ = write!(d, " L{} {}", fmt_coord(px), fmt_coord(py));
+                }
+                if keep_closed {
+                    d.push('Z');
+                }
+                let elem = format!(
+                    "  <path d=\"{d}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n"
+                );
+                self.layer_buf_mut(layer).push_str(&elem);
+            }
         }
         self.elements_written += 1;
     }
@@ -1092,6 +1115,7 @@ impl<'a> SvgEmitter<'a> {
         if segments.is_empty() {
             return;
         }
+        let clip_rect = self.vp.clip_rect();
         let mut override_clip_id: Option<String> = None;
         if let Some((loops, rule)) = hatch_clip {
             let mut bd = String::new();
@@ -1099,16 +1123,18 @@ impl<'a> SvgEmitter<'a> {
                 if ring.len() < 3 {
                     continue;
                 }
-                for (i, p) in ring.iter().take(65536).enumerate() {
-                    let (px, py) = self.vp.to_px(p[0], p[1]);
-                    if !px.is_finite() || !py.is_finite() {
-                        continue;
-                    }
-                    if i == 0 {
-                        let _ = write!(bd, "M{} {}", fmt_coord(px), fmt_coord(py));
-                    } else {
-                        let _ = write!(bd, " L{} {}", fmt_coord(px), fmt_coord(py));
-                    }
+                let raw: Vec<(f64, f64)> = ring
+                    .iter()
+                    .take(65536)
+                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                    .collect();
+                let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
+                if clipped.len() < 3 {
+                    continue;
+                }
+                let _ = write!(bd, "M{} {}", fmt_coord(clipped[0].0), fmt_coord(clipped[0].1));
+                for &(px, py) in &clipped[1..] {
+                    let _ = write!(bd, " L{} {}", fmt_coord(px), fmt_coord(py));
                 }
                 bd.push_str("Z ");
             }
@@ -1133,11 +1159,11 @@ impl<'a> SvgEmitter<'a> {
         let mut d = String::with_capacity(segments.len().min(4096) * 24);
         let mut count = 0usize;
         for &(a, b) in segments {
-            let (s0x, s0y) = self.vp.to_px(a[0], a[1]);
-            let (s1x, s1y) = self.vp.to_px(b[0], b[1]);
-            if !s0x.is_finite() || !s0y.is_finite() || !s1x.is_finite() || !s1y.is_finite() {
+            let p0 = self.vp.to_px_f64(a[0], a[1]);
+            let p1 = self.vp.to_px_f64(b[0], b[1]);
+            let Some(((s0x, s0y), (s1x, s1y))) = crate::render::clip_segment_f64(p0, p1, clip_rect) else {
                 continue;
-            }
+            };
             if self.mega_guard && (s1x - s0x).hypot(s1y - s0y) < 0.25 {
                 continue;
             }
@@ -1190,16 +1216,22 @@ impl<'a> SvgEmitter<'a> {
         let mut g_max_x = f64::NEG_INFINITY;
         let mut g_max_y = f64::NEG_INFINITY;
 
+        let clip_rect = self.vp.clip_rect();
         for ring in contours {
             if ring.len() < 3 {
                 continue;
             }
-            let mut kept: Vec<(f64, f64)> = Vec::with_capacity(ring.len().min(65536));
-            for p in ring.iter().take(65536) {
-                let (px, py) = self.vp.to_px(p[0], p[1]);
-                if !px.is_finite() || !py.is_finite() {
-                    continue;
-                }
+            let raw: Vec<(f64, f64)> = ring
+                .iter()
+                .take(65536)
+                .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                .collect();
+            let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
+            if clipped.len() < 3 {
+                continue;
+            }
+            let mut kept: Vec<(f64, f64)> = Vec::with_capacity(clipped.len());
+            for (px, py) in clipped {
                 g_min_x = g_min_x.min(px);
                 g_min_y = g_min_y.min(py);
                 g_max_x = g_max_x.max(px);

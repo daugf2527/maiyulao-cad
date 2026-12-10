@@ -98,6 +98,8 @@ CASES = {
     "exp_fanout_4x12": dxf(insert("F0"), blocks="".join(block(f"F{i}", "".join(insert(f"F{i+1}", k, 0) for k in range(4)) if i < 12 else line(0, 0, 1, 0)) for i in range(13))),
     "lwpoly_count_2e9": dxf("0\nLWPOLYLINE\n8\n0\n90\n2000000000\n70\n1\n10\n0\n20\n0\n10\n1\n20\n0\n10\n1\n20\n1\n"),
     "ltype_negative_73": dxf(base, tables="0\nTABLE\n2\nLTYPE\n70\n1\n0\nLTYPE\n2\nBAD\n70\n0\n3\nbad\n72\n65\n73\n-5\n40\n1.0\n0\nENDTAB\n"),
+    "dxf_count_bomb": HDR + "0\nSECTION\n2\nOBJECTS\n0\nACDBASSOCNETWORK\n90\n500000000\n0\nENDSEC\n0\nEOF\n",
+    "ole_declared_bomb": dxf(base + "0\nOLE2FRAME\n8\n0\n90\n500000000\n"),
     "hatch_selfintersect_bowtie": dxf(base + "0\nHATCH\n8\n0\n10\n0\n20\n0\n30\n0\n2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n2\n72\n0\n73\n1\n93\n4\n10\n0\n20\n0\n10\n10\n20\n10\n10\n10\n20\n0\n10\n0\n20\n10\n97\n0\n75\n0\n76\n1\n98\n0\n"),
     "giant_text_height": dxf(base + text(0, 0, "HUGE", h=1e9)),
     "mtext_10k_lines": dxf(base + "0\nMTEXT\n8\n0\n10\n0\n20\n0\n30\n0\n40\n2.5\n41\n100\n1\n" + ("行" * 50 + "\\P") * 10000 + "\n"),

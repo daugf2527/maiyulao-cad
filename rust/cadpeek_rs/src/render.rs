@@ -30,7 +30,90 @@ use tiny_skia::{
 // ---------------------------------------------------------------------------
 // Global CJK Font cache + SHX Registry cache + CadDocument cache wrapper
 // ---------------------------------------------------------------------------
-static FONT_CACHE: OnceLock<Mutex<HashMap<String, Arc<Font>>>> = OnceLock::new();
+static FONT_CACHE: OnceLock<Mutex<HashMap<String, (Arc<Font>, String)>>> = OnceLock::new();
+static FC_MATCH_ZH_CACHE: OnceLock<Option<String>> = OnceLock::new();
+
+#[derive(Serialize, Clone, Default, Debug)]
+pub struct MissingGlyphsReport {
+    pub count: usize,
+    pub unique_chars: usize,
+    pub samples: Vec<String>,
+    pub font_used: Option<String>,
+}
+
+pub(crate) fn merge_missing_glyphs(
+    reports: impl IntoIterator<Item = MissingGlyphsReport>,
+) -> Option<MissingGlyphsReport> {
+    let mut total_count = 0usize;
+    let mut uniq: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut font_used: Option<String> = None;
+    for r in reports {
+        if r.count == 0 {
+            continue;
+        }
+        total_count += r.count;
+        if font_used.is_none() {
+            font_used = r.font_used;
+        }
+        for s in r.samples {
+            uniq.insert(s);
+        }
+    }
+    if total_count == 0 {
+        return None;
+    }
+    let unique_chars = uniq.len();
+    let samples: Vec<String> = uniq.into_iter().take(16).collect();
+    Some(MissingGlyphsReport {
+        count: total_count,
+        unique_chars,
+        samples,
+        font_used,
+    })
+}
+
+pub(crate) fn scan_ir_missing_glyphs(
+    ir: &RichSceneIR,
+    font: Option<&Font>,
+    font_source: Option<&str>,
+) -> Option<MissingGlyphsReport> {
+    let mut total_missing = 0usize;
+    let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
+    for prim in &ir.primitives {
+        if let RichPrimitive::PositionedText { text, .. } = prim {
+            for ch in text.chars() {
+                if ch.is_whitespace() || ch.is_control() {
+                    continue;
+                }
+                let missing = match font {
+                    Some(f) => f.lookup_glyph_index(ch) == 0,
+                    None => true,
+                };
+                if missing {
+                    total_missing += 1;
+                    uniq.insert(ch);
+                }
+            }
+        }
+    }
+    if total_missing == 0 {
+        return None;
+    }
+    let unique_chars = uniq.len();
+    let samples: Vec<String> = uniq.into_iter().take(16).map(|c| c.to_string()).collect();
+    Some(MissingGlyphsReport {
+        count: total_missing,
+        unique_chars,
+        samples,
+        font_used: font_source.map(String::from),
+    })
+}
+
+pub(crate) fn font_cache_key(font_path: Option<&str>) -> String {
+    let env_a = std::env::var("MAIYULAO_CAD_FONT").unwrap_or_default();
+    let env_b = std::env::var("CADPEEK_CJK_FONT").unwrap_or_default();
+    format!("{}|{}|{}", font_path.unwrap_or("__default__"), env_a, env_b)
+}
 static SHX_REGISTRY_CACHE: OnceLock<Mutex<HashMap<String, Arc<crate::shx_font::ShxFontRegistry>>>> =
     OnceLock::new();
 
@@ -90,15 +173,15 @@ pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool
     Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
 }
 
-pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
-    let key = font_path.unwrap_or("__default__").to_string();
+pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
+    let key = font_cache_key(font_path);
     let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
-        if let Some(f) = g.get(&key) {
-            return Some(Arc::clone(f));
+        if let Some((f, src)) = g.get(&key) {
+            return Some((Arc::clone(f), src.clone()));
         }
     }
-    let (bytes, idx) = load_font_bytes(font_path)?;
+    let (bytes, idx, src) = load_font_bytes_with_source(font_path)?;
     let font = Font::from_bytes(
         bytes.as_slice(),
         FontSettings {
@@ -120,9 +203,13 @@ pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
     .ok()?;
     let arc = Arc::new(font);
     if let Ok(mut g) = cache.lock() {
-        g.insert(key, Arc::clone(&arc));
+        g.insert(key, (Arc::clone(&arc), src.clone()));
     }
-    Some(arc)
+    Some((arc, src))
+}
+
+pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
+    load_font_with_source(font_path).map(|(f, _)| f)
 }
 
 // ---------------------------------------------------------------------------
@@ -241,8 +328,30 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
     )
 }
 
-pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
-    let mut candidates: Vec<String> = Vec::with_capacity(24);
+#[cfg(target_os = "linux")]
+fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
+    FC_MATCH_ZH_CACHE
+        .get_or_init(|| {
+            let out = std::process::Command::new("fc-match")
+                .args(["-f", "%{file}\n", ":lang=zh"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!p.is_empty() && Path::new(&p).is_file()).then_some(p)
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
+    None
+}
+
+pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, u32, String)> {
+    let mut candidates: Vec<String> = Vec::with_capacity(28);
     if let Some(p) = font_path {
         if !p.is_empty() {
             candidates.push(p.to_string());
@@ -279,14 +388,12 @@ pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
         "/system/fonts/NotoSansCJK-Regular.ttc",
         "/system/fonts/NotoSansSC-Regular.otf",
         "/system/fonts/DroidSansFallback.ttf",
-        // Latin fallbacks
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
     ] {
         candidates.push(p.to_string());
+    }
+    // Linux fontconfig discovery before falling back to Latin-only fonts
+    if let Some(fc) = discover_linux_cjk_font_via_fc_match() {
+        candidates.push(fc);
     }
     for cand in candidates {
         let p = Path::new(&cand);
@@ -296,11 +403,48 @@ pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
         if let Ok(bytes) = fs::read(p) {
             if !bytes.is_empty() {
                 let idx = if cand.contains("NotoSansCJK") { 2 } else { 0 };
-                return Some((bytes, idx));
+                return Some((bytes, idx, cand));
+            }
+        }
+    }
+    #[cfg(feature = "embedded-cjk-font")]
+    {
+        const EMBEDDED_CJK_BYTES: &[u8] =
+            include_bytes!(concat!(env!("OUT_DIR"), "/embedded_cjk_font.bin"));
+        const EMBEDDED_CJK_IDX_STR: &str =
+            include_str!(concat!(env!("OUT_DIR"), "/embedded_cjk_font_idx.txt"));
+        if !EMBEDDED_CJK_BYTES.is_empty() {
+            let idx = EMBEDDED_CJK_IDX_STR.trim().parse::<u32>().unwrap_or(0);
+            return Some((
+                EMBEDDED_CJK_BYTES.to_vec(),
+                idx,
+                "<embedded-cjk-font>".to_string(),
+            ));
+        }
+    }
+    for cand in [
+        // Latin fallbacks
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+    ] {
+        let p = Path::new(cand);
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(p) {
+            if !bytes.is_empty() {
+                return Some((bytes, 0, cand.to_string()));
             }
         }
     }
     None
+}
+
+pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
+    load_font_bytes_with_source(font_path).map(|(b, i, _)| (b, i))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -641,16 +785,206 @@ impl Viewport {
     }
 
     #[inline]
-    fn to_px(&self, wx: f64, wy: f64) -> (f32, f32) {
+    fn to_px_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (rx, ry) = if self.do_rot {
             rot_xy(wx, wy, self.cos_a, self.sin_a)
         } else {
             (wx, wy)
         };
-        let px = (self.ox + (rx - self.xmin) * self.scale).clamp(-100_000.0, 100_000.0);
-        let py = (self.oy + (self.ymax - ry) * self.scale).clamp(-100_000.0, 100_000.0);
-        (px as f32, py as f32)
+        (
+            self.ox + (rx - self.xmin) * self.scale,
+            self.oy + (self.ymax - ry) * self.scale,
+        )
     }
+
+    #[inline]
+    fn clip_rect(&self) -> [f64; 4] {
+        [-256.0, -256.0, self.width as f64 + 256.0, self.height as f64 + 256.0]
+    }
+
+    #[inline]
+    fn to_px(&self, wx: f64, wy: f64) -> (f32, f32) {
+        let (px, py) = self.to_px_f64(wx, wy);
+        (
+            px.clamp(-100_000.0, 100_000.0) as f32,
+            py.clamp(-100_000.0, 100_000.0) as f32,
+        )
+    }
+}
+
+/// Liang-Barsky 2D segment clip in `f64` so long lines crossing the viewport keep exact slope
+/// before conversion to `f32` (never distorting angles by per-endpoint coordinate clamping).
+#[inline]
+pub(crate) fn clip_segment_f64(
+    p0: (f64, f64),
+    p1: (f64, f64),
+    rect: [f64; 4],
+) -> Option<((f64, f64), (f64, f64))> {
+    if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+        return None;
+    }
+    let [xmin, ymin, xmax, ymax] = rect;
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, p0.0 - xmin),
+        (dx, xmax - p0.0),
+        (-dy, p0.1 - ymin),
+        (dy, ymax - p0.1),
+    ] {
+        if p.abs() < 1e-18 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        (p0.0 + t0 * dx, p0.1 + t0 * dy),
+        (p0.0 + t1 * dx, p0.1 + t1 * dy),
+    ))
+}
+
+/// Clip a polyline in `f64` device coordinates against `rect`.
+/// Fast path: when every point already sits inside a generous safe box (`rect` ± 4096), returns
+/// the original polyline untouched so `line_join` and `close()` semantics are 100% preserved.
+pub(crate) fn clip_polyline_f64(
+    pts: &[(f64, f64)],
+    closed: bool,
+    rect: [f64; 4],
+) -> (Vec<Vec<(f64, f64)>>, bool) {
+    if pts.len() < 2 {
+        return (Vec::new(), false);
+    }
+    let safe = [
+        rect[0] - 4096.0,
+        rect[1] - 4096.0,
+        rect[2] + 4096.0,
+        rect[3] + 4096.0,
+    ];
+    let all_safe = pts.iter().all(|&(x, y)| {
+        x.is_finite() && y.is_finite() && x >= safe[0] && x <= safe[2] && y >= safe[1] && y <= safe[3]
+    });
+    if all_safe {
+        return (vec![pts.to_vec()], closed);
+    }
+    let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    for i in 0..seg_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let Some((ca, cb)) = clip_segment_f64(a, b, rect) else {
+            continue;
+        };
+        if let Some(last_run) = runs.last_mut() {
+            if let Some(&(lx, ly)) = last_run.last() {
+                if (lx - ca.0).abs() <= 1e-4 && (ly - ca.1).abs() <= 1e-4 {
+                    last_run.push(cb);
+                    continue;
+                }
+            }
+        }
+        runs.push(vec![ca, cb]);
+    }
+    (runs, false)
+}
+
+/// Sutherland-Hodgman 2D polygon clip in `f64` against axis-aligned `rect`.
+pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> Vec<(f64, f64)> {
+    if ring.len() < 3 {
+        return Vec::new();
+    }
+    let safe = [
+        rect[0] - 4096.0,
+        rect[1] - 4096.0,
+        rect[2] + 4096.0,
+        rect[3] + 4096.0,
+    ];
+    let all_safe = ring.iter().all(|&(x, y)| {
+        x.is_finite() && y.is_finite() && x >= safe[0] && x <= safe[2] && y >= safe[1] && y <= safe[3]
+    });
+    if all_safe {
+        return ring.to_vec();
+    }
+    let mut cur: Vec<(f64, f64)> = ring
+        .iter()
+        .copied()
+        .filter(|&(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if cur.len() < 3 {
+        return Vec::new();
+    }
+    let [xmin, ymin, xmax, ymax] = rect;
+    for edge in 0..4u8 {
+        if cur.len() < 3 {
+            return Vec::new();
+        }
+        let inside = |p: (f64, f64)| -> bool {
+            match edge {
+                0 => p.0 >= xmin,
+                1 => p.0 <= xmax,
+                2 => p.1 >= ymin,
+                _ => p.1 <= ymax,
+            }
+        };
+        let intersect = |a: (f64, f64), b: (f64, f64)| -> (f64, f64) {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            match edge {
+                0 => {
+                    let t = if dx.abs() > 1e-18 { (xmin - a.0) / dx } else { 0.0 };
+                    (xmin, a.1 + t * dy)
+                }
+                1 => {
+                    let t = if dx.abs() > 1e-18 { (xmax - a.0) / dx } else { 0.0 };
+                    (xmax, a.1 + t * dy)
+                }
+                2 => {
+                    let t = if dy.abs() > 1e-18 { (ymin - a.1) / dy } else { 0.0 };
+                    (a.0 + t * dx, ymin)
+                }
+                _ => {
+                    let t = if dy.abs() > 1e-18 { (ymax - a.1) / dy } else { 0.0 };
+                    (a.0 + t * dx, ymax)
+                }
+            }
+        };
+        let mut next = Vec::with_capacity(cur.len() + 4);
+        let mut prev = *cur.last().unwrap();
+        let mut prev_in = inside(prev);
+        for &curr in &cur {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    next.push(intersect(prev, curr));
+                }
+                next.push(curr);
+            } else if prev_in {
+                next.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        cur = next;
+    }
+    if cur.len() >= 3 { cur } else { Vec::new() }
 }
 
 pub(crate) fn append_bulge_arc(
@@ -924,54 +1258,66 @@ impl<'a> RasterEmitter<'a> {
             Vec::with_capacity(ir.clips.len());
         let pw = vp.width as f32;
         let ph = vp.height as f32;
+        let clip_rect = vp.clip_rect();
         for reg in &ir.clips {
             let built = if reg.polygon_world.len() >= 3 {
-                let mut pb = PathBuilder::new();
-                let (x0, y0) = vp.to_px(reg.polygon_world[0][0], reg.polygon_world[0][1]);
-                pb.move_to(x0, y0);
-                let (mut bx0, mut by0, mut bx1, mut by1) = (x0, y0, x0, y0);
-                for p in &reg.polygon_world[1..] {
-                    let (px, py) = vp.to_px(p[0], p[1]);
-                    pb.line_to(px, py);
-                    bx0 = bx0.min(px);
-                    by0 = by0.min(py);
-                    bx1 = bx1.max(px);
-                    by1 = by1.max(py);
-                }
-                pb.close();
-                if bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph {
+                let raw_ring: Vec<(f64, f64)> = reg
+                    .polygon_world
+                    .iter()
+                    .map(|p| vp.to_px_f64(p[0], p[1]))
+                    .collect();
+                let clipped = clip_polygon_f64(&raw_ring, clip_rect);
+                if clipped.len() < 3 {
                     // Completely outside viewport -> empty mask
                     Mask::new(vp.width, vp.height).map(|m| (m, (0.0, 0.0, 0.0, 0.0)))
-                } else if let (Some(cpath), Some(mut mask)) =
-                    (pb.finish(), Mask::new(vp.width, vp.height))
-                {
-                    let aa = reg.polygon_world.len() != 4;
-                    mask.fill_path(&cpath, FillRule::Winding, aa, Transform::identity());
-                    if reg.inverted {
-                        mask.invert();
-                    }
-                    let mut rect = (
-                        bx0.clamp(0.0, pw),
-                        by0.clamp(0.0, ph),
-                        bx1.clamp(0.0, pw),
-                        by1.clamp(0.0, ph),
-                    );
-                    if let Some(pid) = reg.parent_clip {
-                        if let Some(Some((ref outer, orect))) = clip_masks.get(pid as usize) {
-                            for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
-                                *m = ((*m as u16 * o as u16) / 255) as u8;
-                            }
-                            rect = (
-                                rect.0.max(orect.0),
-                                rect.1.max(orect.1),
-                                rect.2.min(orect.2),
-                                rect.3.min(orect.3),
-                            );
-                        }
-                    }
-                    Some((mask, rect))
                 } else {
-                    None
+                    let mut pb = PathBuilder::new();
+                    let (x0, y0) = (clipped[0].0 as f32, clipped[0].1 as f32);
+                    pb.move_to(x0, y0);
+                    let (mut bx0, mut by0, mut bx1, mut by1) = (x0, y0, x0, y0);
+                    for &(cx, cy) in &clipped[1..] {
+                        let (px, py) = (cx as f32, cy as f32);
+                        pb.line_to(px, py);
+                        bx0 = bx0.min(px);
+                        by0 = by0.min(py);
+                        bx1 = bx1.max(px);
+                        by1 = by1.max(py);
+                    }
+                    pb.close();
+                    if bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph {
+                        // Completely outside viewport -> empty mask
+                        Mask::new(vp.width, vp.height).map(|m| (m, (0.0, 0.0, 0.0, 0.0)))
+                    } else if let (Some(cpath), Some(mut mask)) =
+                        (pb.finish(), Mask::new(vp.width, vp.height))
+                    {
+                        let aa = reg.polygon_world.len() != 4;
+                        mask.fill_path(&cpath, FillRule::Winding, aa, Transform::identity());
+                        if reg.inverted {
+                            mask.invert();
+                        }
+                        let mut rect = (
+                            bx0.clamp(0.0, pw),
+                            by0.clamp(0.0, ph),
+                            bx1.clamp(0.0, pw),
+                            by1.clamp(0.0, ph),
+                        );
+                        if let Some(pid) = reg.parent_clip {
+                            if let Some(Some((ref outer, orect))) = clip_masks.get(pid as usize) {
+                                for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
+                                    *m = ((*m as u16 * o as u16) / 255) as u8;
+                                }
+                                rect = (
+                                    rect.0.max(orect.0),
+                                    rect.1.max(orect.1),
+                                    rect.2.min(orect.2),
+                                    rect.3.min(orect.3),
+                                );
+                            }
+                        }
+                        Some((mask, rect))
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
@@ -1063,26 +1409,34 @@ impl<'a> RasterEmitter<'a> {
         if pts.len() < 2 {
             return;
         }
+        let clip_rect = self.vp.clip_rect();
         crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            let raw: Vec<(f64, f64)> = chunk
+                .iter()
+                .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            let (runs, keep_closed) = clip_polyline_f64(&raw, chunk_closed, clip_rect);
+            if runs.is_empty() {
+                return;
+            }
             let mut pb = PathBuilder::new();
             let mut moved = false;
-            for p in chunk {
-                let (px, py) = self.vp.to_px(p[0], p[1]);
-                if !px.is_finite() || !py.is_finite() {
+            for run in &runs {
+                if run.len() < 2 {
                     continue;
                 }
-                if !moved {
-                    pb.move_to(px, py);
-                    moved = true;
-                } else {
-                    pb.line_to(px, py);
+                pb.move_to(run[0].0 as f32, run[0].1 as f32);
+                moved = true;
+                for &(px, py) in &run[1..] {
+                    pb.line_to(px as f32, py as f32);
+                }
+                if keep_closed {
+                    pb.close();
                 }
             }
             if !moved {
                 return;
-            }
-            if chunk_closed {
-                pb.close();
             }
             if let Some(path) = pb.finish() {
                 let mut paint = Paint::default();
@@ -1125,6 +1479,7 @@ impl<'a> RasterEmitter<'a> {
         if segments.is_empty() {
             return;
         }
+        let clip_rect = self.vp.clip_rect();
         let local_hatch_mask: Option<Mask> = if let Some((loops, rule)) = hatch_clip {
             let mut bpb = PathBuilder::new();
             let mut any_b = false;
@@ -1132,16 +1487,18 @@ impl<'a> RasterEmitter<'a> {
                 if ring.len() < 3 {
                     continue;
                 }
-                let (x0, y0) = self.vp.to_px(ring[0][0], ring[0][1]);
-                if !x0.is_finite() || !y0.is_finite() {
+                let raw: Vec<(f64, f64)> = ring
+                    .iter()
+                    .take(65536)
+                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                    .collect();
+                let clipped = clip_polygon_f64(&raw, clip_rect);
+                if clipped.len() < 3 {
                     continue;
                 }
-                bpb.move_to(x0, y0);
-                for p in ring.iter().skip(1).take(65535) {
-                    let (px, py) = self.vp.to_px(p[0], p[1]);
-                    if px.is_finite() && py.is_finite() {
-                        bpb.line_to(px, py);
-                    }
+                bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                for &(px, py) in &clipped[1..] {
+                    bpb.line_to(px as f32, py as f32);
                 }
                 bpb.close();
                 any_b = true;
@@ -1194,11 +1551,11 @@ impl<'a> RasterEmitter<'a> {
             let mut pb = PathBuilder::new();
             let mut any = false;
             for &(a, b) in chunk {
-                let (s0x, s0y) = self.vp.to_px(a[0], a[1]);
-                let (s1x, s1y) = self.vp.to_px(b[0], b[1]);
-                if s0x.is_finite() && s0y.is_finite() && s1x.is_finite() && s1y.is_finite() {
-                    pb.move_to(s0x, s0y);
-                    pb.line_to(s1x, s1y);
+                let p0 = self.vp.to_px_f64(a[0], a[1]);
+                let p1 = self.vp.to_px_f64(b[0], b[1]);
+                if let Some((c0, c1)) = clip_segment_f64(p0, p1, clip_rect) {
+                    pb.move_to(c0.0 as f32, c0.1 as f32);
+                    pb.line_to(c1.0 as f32, c1.1 as f32);
                     any = true;
                 }
             }
@@ -1229,22 +1586,25 @@ impl<'a> RasterEmitter<'a> {
         rule: RichFillRule,
         clip_id: Option<u32>,
     ) {
+        let clip_rect = self.vp.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
         for ring in contours {
             if ring.len() < 3 {
                 continue;
             }
-            let (x0, y0) = self.vp.to_px(ring[0][0], ring[0][1]);
-            if !x0.is_finite() || !y0.is_finite() {
+            let raw: Vec<(f64, f64)> = ring
+                .iter()
+                .take(65536)
+                .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                .collect();
+            let clipped = clip_polygon_f64(&raw, clip_rect);
+            if clipped.len() < 3 {
                 continue;
             }
-            pb.move_to(x0, y0);
-            for p in ring.iter().skip(1).take(65535) {
-                let (px, py) = self.vp.to_px(p[0], p[1]);
-                if px.is_finite() && py.is_finite() {
-                    pb.line_to(px, py);
-                }
+            pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+            for &(px, py) in &clipped[1..] {
+                pb.line_to(px as f32, py as f32);
             }
             pb.close();
             any = true;
@@ -2060,6 +2420,8 @@ pub struct RenderOutcome {
     pub unsupported_kinds: Vec<String>,
     pub recommend_fallback: bool,
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_glyphs: Option<MissingGlyphsReport>,
 }
 
 fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<f64, String> {
@@ -2370,7 +2732,13 @@ pub fn render_file_with_layers(
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
 
-    let font = load_font(font_path);
+    let font_pair = load_font_with_source(font_path);
+    let missing_glyphs = scan_ir_missing_glyphs(
+        &ir,
+        font_pair.as_ref().map(|(f, _)| f.as_ref()),
+        font_pair.as_ref().map(|(_, s)| s.as_str()),
+    );
+    let font = font_pair.map(|(f, _)| f);
     let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
     let mut emitter = RasterEmitter::new(
         &ir,
@@ -2469,6 +2837,7 @@ pub fn render_file_with_layers(
         unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
         fallback_reason,
+        missing_glyphs,
     })
 }
 

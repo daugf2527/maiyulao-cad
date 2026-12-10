@@ -1038,6 +1038,10 @@ pub struct QueryResult {
     pub next_offset: Option<usize>,
     #[serde(default)]
     pub depth_truncated_count: usize,
+    #[serde(default)]
+    pub cycle_refs_count: usize,
+    #[serde(default)]
+    pub invalid_entities_skipped: usize,
     pub entities: Vec<SceneEntity>,
 }
 
@@ -1090,6 +1094,8 @@ pub struct NormalizedScene {
     pub space_scales: HashMap<String, f64>,
     pub truncated: bool,
     pub depth_truncated_count: usize,
+    pub cycle_refs_count: usize,
+    pub invalid_entities_skipped: usize,
     cached_all_loops: OnceLock<(Vec<ClosedLoopRow>, f64, bool)>,
 }
 
@@ -1554,6 +1560,8 @@ struct BuildCtx<'a> {
     insert_handle_stack: Vec<String>,
     truncated: bool,
     depth_truncated_count: usize,
+    cycle_refs_count: usize,
+    invalid_entities_skipped: usize,
 }
 
 impl<'a> BuildCtx<'a> {
@@ -1592,6 +1600,14 @@ impl<'a> BuildCtx<'a> {
     }
 
     fn push_entity(&mut self, mut ent: SceneEntity, clips: &[ActiveClip<'a>]) {
+        if !ent.bbox.iter().all(|&v| crate::coord_is_valid(v))
+            || !ent.length.is_finite()
+            || ent.length > crate::MAX_SAFE_COORD * 4.0
+            || !ent.area.is_finite()
+        {
+            self.invalid_entities_skipped += 1;
+            return;
+        }
         if !clips.is_empty() {
             if ent.points.len() == 1 {
                 if !self.point_passes_clips(clips, ent.points[0][0], ent.points[0][1]) {
@@ -1633,20 +1649,38 @@ impl<'a> BuildCtx<'a> {
         let handle_hex = format!("{:X}", handle);
         let etype = dxftype_name(e).to_string();
 
+        if let EntityType::Insert(ins) = e {
+            return self.visit_insert(
+                ins,
+                mat,
+                &eff_layer,
+                space,
+                block_path,
+                vp_frozen,
+                clips,
+                depth,
+                stack,
+            );
+        }
+        self.visit_leaf_entity(e, mat, eff_layer, space, block_path, clips, handle, handle_hex, etype)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn visit_leaf_entity(
+        &mut self,
+        e: &'a EntityType,
+        mat: SceneMat2D,
+        eff_layer: String,
+        space: &str,
+        block_path: &[String],
+        clips: &[ActiveClip<'a>],
+        handle: u64,
+        handle_hex: String,
+        etype: String,
+    ) -> Option<[f64; 4]> {
         match e {
-            EntityType::Insert(ins) => {
-                return self.visit_insert(
-                    ins,
-                    mat,
-                    &eff_layer,
-                    space,
-                    block_path,
-                    vp_frozen,
-                    clips,
-                    depth,
-                    stack,
-                );
-            }
+            EntityType::Insert(_) => return None,
             EntityType::Line(ln) => {
                 let (x0, y0) = mat.apply(ln.start.x, ln.start.y);
                 let (x1, y1) = mat.apply(ln.end.x, ln.end.y);
@@ -3354,8 +3388,12 @@ impl<'a> BuildCtx<'a> {
                 self.depth_truncated_count += 1;
                 return None;
             }
-            crate::BlockExpandGuard::CycleDetected | crate::BlockExpandGuard::EmptyName => {
+            crate::BlockExpandGuard::CycleDetected => {
                 self.truncated = true;
+                self.cycle_refs_count += 1;
+                return None;
+            }
+            crate::BlockExpandGuard::EmptyName => {
                 return None;
             }
         }
@@ -3440,6 +3478,8 @@ impl<'a> BuildCtx<'a> {
                         insert_handle_stack: self.insert_handle_stack.clone(),
                         truncated: false,
                         depth_truncated_count: 0,
+                        cycle_refs_count: 0,
+                        invalid_entities_skipped: 0,
                     };
                     if let Some(xms) = xref.doc.block_records.get("*Model_Space") {
                         let insbase = xref.doc.header.model_space_insertion_base;
@@ -3476,6 +3516,8 @@ impl<'a> BuildCtx<'a> {
                         self.truncated = true;
                     }
                     self.depth_truncated_count += xctx.depth_truncated_count;
+                    self.cycle_refs_count += xctx.cycle_refs_count;
+                    self.invalid_entities_skipped += xctx.invalid_entities_skipped;
                     for ent in xctx.entities {
                         let ebb = ent.bbox;
                         if next_clips.is_empty()
@@ -3890,6 +3932,8 @@ pub fn build_normalized_scene_with_opts(
         insert_handle_stack: Vec::with_capacity(MAX_BLOCK_DEPTH + 1),
         truncated: false,
         depth_truncated_count: 0,
+        cycle_refs_count: 0,
+        invalid_entities_skipped: 0,
     };
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
@@ -4021,6 +4065,8 @@ pub fn build_normalized_scene_with_opts(
     let block_instances = ctx.block_instances;
     let truncated = ctx.truncated;
     let depth_truncated_count = ctx.depth_truncated_count;
+    let cycle_refs_count = ctx.cycle_refs_count;
+    let invalid_entities_skipped = ctx.invalid_entities_skipped;
 
     let entity_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = entities
         .iter()
@@ -4076,6 +4122,8 @@ pub fn build_normalized_scene_with_opts(
         space_scales,
         truncated,
         depth_truncated_count,
+        cycle_refs_count,
+        invalid_entities_skipped,
         cached_all_loops: OnceLock::new(),
     })
 }
@@ -4111,7 +4159,7 @@ fn bbox_from_points(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
     }
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for &[x, y] in pts {
-        if !x.is_finite() || !y.is_finite() {
+        if !crate::coord_is_valid(x) || !crate::coord_is_valid(y) {
             return None;
         }
         b[0] = b[0].min(x);
@@ -4355,6 +4403,8 @@ pub fn query_scene_entities_in_scene_paged(
         truncated: has_more || scene.truncated,
         next_offset: if has_more { Some(slice_start + returned) } else { None },
         depth_truncated_count: scene.depth_truncated_count,
+        cycle_refs_count: scene.cycle_refs_count,
+        invalid_entities_skipped: scene.invalid_entities_skipped,
         entities,
     }
 }

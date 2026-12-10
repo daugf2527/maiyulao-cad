@@ -961,6 +961,89 @@ pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
 // ---------------------------------------------------------------------------
 // Document loading (native DWG or DXF) with panic guard & Tianzheng probe
 // ---------------------------------------------------------------------------
+pub const MAX_SAFE_COORD: f64 = 1e15;
+pub const DEFAULT_MAX_OLE_BYTES: usize = 64 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn coord_is_valid(v: f64) -> bool {
+    v.is_finite() && v.abs() <= MAX_SAFE_COORD
+}
+
+#[inline]
+fn vec3_is_valid(v: &acadrust::Vector3) -> bool {
+    coord_is_valid(v.x) && coord_is_valid(v.y) && coord_is_valid(v.z)
+}
+
+#[inline]
+fn vec2_is_valid(v: &acadrust::Vector2) -> bool {
+    coord_is_valid(v.x) && coord_is_valid(v.y)
+}
+
+pub(crate) fn entity_has_invalid_coords(e: &EntityType) -> bool {
+    match e {
+        EntityType::Line(ln) => !vec3_is_valid(&ln.start) || !vec3_is_valid(&ln.end),
+        EntityType::Point(p) => !vec3_is_valid(&p.location),
+        EntityType::Circle(c) => !vec3_is_valid(&c.center) || !coord_is_valid(c.radius),
+        EntityType::Arc(a) => {
+            !vec3_is_valid(&a.center)
+                || !coord_is_valid(a.radius)
+                || !a.start_angle.is_finite()
+                || !a.end_angle.is_finite()
+        }
+        EntityType::Ellipse(el) => {
+            !vec3_is_valid(&el.center)
+                || !vec3_is_valid(&el.major_axis)
+                || !el.minor_axis_ratio.is_finite()
+        }
+        EntityType::LwPolyline(lp) => {
+            !coord_is_valid(lp.elevation)
+                || lp.vertices.iter().any(|v| !vec2_is_valid(&v.location) || !v.bulge.is_finite())
+        }
+        EntityType::Polyline2D(p) => {
+            !coord_is_valid(p.elevation)
+                || p.vertices.iter().any(|v| !vec3_is_valid(&v.location) || !v.bulge.is_finite())
+        }
+        EntityType::Polyline3D(p) => p.vertices.iter().any(|v| !vec3_is_valid(&v.position)),
+        EntityType::Spline(sp) => {
+            sp.control_points.iter().any(|p| !vec3_is_valid(p))
+                || sp.fit_points.iter().any(|p| !vec3_is_valid(p))
+        }
+        EntityType::Text(t) => !vec3_is_valid(&t.insertion_point) || !coord_is_valid(t.height),
+        EntityType::MText(m) => !vec3_is_valid(&m.insertion_point) || !coord_is_valid(m.height),
+        EntityType::AttributeEntity(a) => {
+            !vec3_is_valid(&a.insertion_point) || !coord_is_valid(a.height)
+        }
+        EntityType::AttributeDefinition(a) => {
+            !vec3_is_valid(&a.insertion_point) || !coord_is_valid(a.height)
+        }
+        EntityType::Insert(ins) => {
+            !vec3_is_valid(&ins.insert_point)
+                || !coord_is_valid(ins.x_scale())
+                || !coord_is_valid(ins.y_scale())
+                || !coord_is_valid(ins.z_scale())
+        }
+        EntityType::Solid(s) => {
+            !vec3_is_valid(&s.first_corner)
+                || !vec3_is_valid(&s.second_corner)
+                || !vec3_is_valid(&s.third_corner)
+                || !vec3_is_valid(&s.fourth_corner)
+        }
+        EntityType::Face3D(f) => {
+            !vec3_is_valid(&f.first_corner)
+                || !vec3_is_valid(&f.second_corner)
+                || !vec3_is_valid(&f.third_corner)
+                || !vec3_is_valid(&f.fourth_corner)
+        }
+        EntityType::Leader(ld) => ld.vertices.iter().any(|v| !vec3_is_valid(v)),
+        EntityType::Ray(r) => !vec3_is_valid(&r.base_point) || !vec3_is_valid(&r.direction),
+        EntityType::XLine(x) => !vec3_is_valid(&x.base_point) || !vec3_is_valid(&x.direction),
+        EntityType::Ole2Frame(o) => {
+            !vec3_is_valid(&o.upper_left_corner) || !vec3_is_valid(&o.lower_right_corner)
+        }
+        _ => false,
+    }
+}
+
 #[derive(Serialize, Clone, Default)]
 pub struct ProbeInfo {
     pub version_code: Option<String>,
@@ -972,6 +1055,10 @@ pub struct ProbeInfo {
     pub unknown_entities: usize,
     pub extended_entities: usize,
     pub diag_count: usize,
+    #[serde(default)]
+    pub invalid_entities: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_entity_samples: Vec<String>,
 }
 
 fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64) {
@@ -1088,6 +1175,128 @@ pub fn check_expansion_budget(doc: &CadDocument) -> Result<u64, String> {
     Ok(est)
 }
 
+fn max_ole_bytes() -> usize {
+    std::env::var("MAIYULAO_CAD_MAX_OLE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_OLE_BYTES)
+}
+
+/// Fail fast when an embedded OLE2FRAME payload exceeds the safety byte budget.
+pub fn check_ole_budget(doc: &CadDocument) -> Result<(), String> {
+    let limit = max_ole_bytes();
+    if limit == 0 {
+        return Ok(());
+    }
+    for e in doc.entities() {
+        if let EntityType::Ole2Frame(ole) = e {
+            let n = ole.encoded_payload().len();
+            if n > limit {
+                return Err(format!(
+                    "ResourceLimitExceeded: OLE2FRAME payload size ({n} bytes) exceeds safety budget ({limit} bytes). \
+                     Set MAIYULAO_CAD_MAX_OLE_BYTES to raise or 0 to disable."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fast pre-flight scan of ASCII DXF files to block known upstream `acadrust-0.6.9` crashers /
+/// allocation bombs before handing the file to `DxfReader`:
+/// - Negative LTYPE group 73 (#864 panic via `i16 as usize` capacity overflow)
+/// - Absurd declared counts on LTYPE / ACAD_TABLE / TABLECONTENT / ACDBASSOC* (#862 / #866)
+/// - Oversized OLE2FRAME declared lengths or hex payloads (#980 / #1047)
+fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+
+    let f = File::open(path).map_err(|e| format!("DxfReadError: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut first_line = String::new();
+    let n = reader.read_line(&mut first_line).unwrap_or(0);
+    if n == 0 || first_line.starts_with("AutoCAD Binary DXF") {
+        return Ok(());
+    }
+
+    let ole_limit = max_ole_bytes();
+    const MAX_DECLARED_COUNT: i64 = 1_000_000;
+    const MAX_LTYPE_ELEMS: i64 = 100_000;
+
+    let mut cur_kind = String::new();
+    let mut cur_ole_bytes: usize = 0;
+    let mut code_line = first_line;
+    let mut val_line = String::new();
+
+    loop {
+        val_line.clear();
+        let vn = match reader.read_line(&mut val_line) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if vn == 0 {
+            break;
+        }
+        if let Ok(code) = code_line.trim().parse::<i32>() {
+            let val = val_line.trim();
+            if code == 0 {
+                cur_kind.clear();
+                cur_kind.push_str(&val.to_ascii_uppercase());
+                cur_ole_bytes = 0;
+            } else if cur_kind == "LTYPE" && code == 73 {
+                if let Ok(cnt) = val.parse::<i64>() {
+                    if cnt < 0 {
+                        return Err(format!(
+                            "DxfReadError: invalid negative LTYPE element count (group 73 = {cnt})"
+                        ));
+                    }
+                    if cnt > MAX_LTYPE_ELEMS {
+                        return Err(format!(
+                            "ResourceLimitExceeded: declared LTYPE element count ({cnt}) exceeds safety limit ({MAX_LTYPE_ELEMS})"
+                        ));
+                    }
+                }
+            } else if cur_kind == "OLE2FRAME" {
+                if ole_limit > 0 {
+                    if code == 90 {
+                        if let Ok(declared) = val.parse::<i64>() {
+                            if declared < 0 || (declared as usize) > ole_limit {
+                                return Err(format!(
+                                    "ResourceLimitExceeded: OLE2FRAME declared data length ({declared}) exceeds safety budget ({ole_limit} bytes)"
+                                ));
+                            }
+                        }
+                    } else if code == 310 {
+                        cur_ole_bytes = cur_ole_bytes.saturating_add(val.len() / 2);
+                        if cur_ole_bytes > ole_limit {
+                            return Err(format!(
+                                "ResourceLimitExceeded: OLE2FRAME hex payload exceeds safety budget ({ole_limit} bytes)"
+                            ));
+                        }
+                    }
+                }
+            } else if (cur_kind == "ACAD_TABLE"
+                || cur_kind == "TABLECONTENT"
+                || cur_kind.starts_with("ACDBASSOC"))
+                && matches!(code, 90 | 91 | 92 | 94)
+            {
+                if let Ok(cnt) = val.parse::<i64>() {
+                    if cnt > MAX_DECLARED_COUNT {
+                        return Err(format!(
+                            "ResourceLimitExceeded: declared element count ({cnt}) in DXF {cur_kind} (group {code}) exceeds safety limit ({MAX_DECLARED_COUNT})"
+                        ));
+                    }
+                }
+            }
+        }
+        code_line.clear();
+        match reader.read_line(&mut code_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
     if !path.exists() {
         return Err(format!("FileNotFound: {}", path.display()));
@@ -1101,6 +1310,10 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+
+    if ext == "dxf" {
+        check_dxf_preflight_limits(path)?;
+    }
 
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), String> {
         if ext == "dwg" {
@@ -1135,7 +1348,19 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
             let mut seen_markers: HashSet<String> = markers.iter().cloned().collect();
             let mut unknown_entities = 0usize;
             let mut extended_entities = 0usize;
+            let mut invalid_entities = 0usize;
+            let mut invalid_entity_samples: Vec<String> = Vec::new();
             for e in doc.entities() {
+                if entity_has_invalid_coords(e) {
+                    invalid_entities += 1;
+                    if invalid_entity_samples.len() < 16 {
+                        invalid_entity_samples.push(format!(
+                            "{:X}:{}",
+                            e.common().handle.value(),
+                            dxftype_name(e)
+                        ));
+                    }
+                }
                 match e {
                     EntityType::Unknown(u) => {
                         unknown_entities += 1;
@@ -1180,8 +1405,11 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 unknown_entities,
                 extended_entities,
                 diag_count,
+                invalid_entities,
+                invalid_entity_samples,
             };
             check_expansion_budget(&doc)?;
+            check_ole_budget(&doc)?;
             Ok((doc, probe))
         }
     }
@@ -2024,16 +2252,12 @@ pub fn detect_ucs_deg(
 // Block local bboxes & exact 2D entity bbox
 // ---------------------------------------------------------------------------
 pub(crate) fn is_finite_box(b: (f64, f64, f64, f64)) -> bool {
-    b.0.is_finite()
-        && b.1.is_finite()
-        && b.2.is_finite()
-        && b.3.is_finite()
+    coord_is_valid(b.0)
+        && coord_is_valid(b.1)
+        && coord_is_valid(b.2)
+        && coord_is_valid(b.3)
         && b.0 <= b.2
         && b.1 <= b.3
-        && b.0.abs() < 1e12
-        && b.1.abs() < 1e12
-        && b.2.abs() < 1e12
-        && b.3.abs() < 1e12
 }
 
 fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
@@ -3118,7 +3342,8 @@ pub(crate) fn compute_smart_bbox_with_stats(
         raw_ymax = raw_ymax.max(y1);
     }
     let extents = (raw_xmin, raw_ymin, raw_xmax, raw_ymax);
-    if boxes.len() < 8 {
+    let n = boxes.len();
+    if n < 3 {
         return Some(SmartBBoxResult {
             sheet: extents,
             extents,
@@ -3126,156 +3351,272 @@ pub(crate) fn compute_smart_bbox_with_stats(
         });
     }
 
-    // Rotation-invariant isolated far-outlier filter:
-    // 1) Measure median entity diagonal span & dense P10..P90 core diagonal.
-    // 2) Cluster entities into 2D connected components via R*-Tree.
-    // 3) Reject ONLY tiny isolated dots/slivers (`diag < median_entity_span * 0.05`) that lie
-    //    `> 8 * main_cluster_diag` outside the main cluster. Any continuous geometry or rotated
-    //    frame border (even rotated 35 deg or spanning 85% blank space) is 100% preserved.
-    let n = boxes.len();
-    let mut diags: Vec<f64> = Vec::with_capacity(n);
-    let mut pts_x: Vec<f64> = Vec::with_capacity(n * 2);
-    let mut pts_y: Vec<f64> = Vec::with_capacity(n * 2);
-    for &(x0, y0, x1, y1) in boxes {
-        let d = (x1 - x0).hypot(y1 - y0);
-        if d.is_finite() && d > 1e-9 {
-            diags.push(d);
+    let mut excluded_mask = vec![false; n];
+    let mut fallback_main_bb = extents;
+
+    if n >= 8 {
+        // Rotation-invariant isolated far-outlier filter:
+        // 1) Measure median entity diagonal span & dense P10..P90 core diagonal.
+        // 2) Cluster entities into 2D connected components via R*-Tree.
+        // 3) Reject ONLY tiny isolated dots/slivers (`diag < median_entity_span * 0.05`) that lie
+        //    `> 8 * main_cluster_diag` outside the main cluster. Any continuous geometry or rotated
+        //    frame border (even rotated 35 deg or spanning 85% blank space) is 100% preserved.
+        let mut diags: Vec<f64> = Vec::with_capacity(n);
+        let mut pts_x: Vec<f64> = Vec::with_capacity(n * 2);
+        let mut pts_y: Vec<f64> = Vec::with_capacity(n * 2);
+        for &(x0, y0, x1, y1) in boxes {
+            let d = (x1 - x0).hypot(y1 - y0);
+            if d.is_finite() && d > 1e-9 {
+                diags.push(d);
+            }
+            pts_x.push(x0);
+            pts_x.push(x1);
+            pts_y.push(y0);
+            pts_y.push(y1);
         }
-        pts_x.push(x0);
-        pts_x.push(x1);
-        pts_y.push(y0);
-        pts_y.push(y1);
-    }
-    let median_entity_span = if diags.is_empty() {
-        1e-6
-    } else {
-        diags.sort_by(|a, b| a.total_cmp(b));
-        diags[diags.len() / 2]
-    };
-
-    pts_x.sort_by(|a, b| a.total_cmp(b));
-    pts_y.sort_by(|a, b| a.total_cmp(b));
-    let p25_x = pts_x[pts_x.len() / 4];
-    let p75_x = pts_x[((pts_x.len() * 3) / 4).min(pts_x.len() - 1)];
-    let p25_y = pts_y[pts_y.len() / 4];
-    let p75_y = pts_y[((pts_y.len() * 3) / 4).min(pts_y.len() - 1)];
-    let core_diag = (p75_x - p25_x).hypot(p75_y - p25_y).max(median_entity_span);
-
-    let cluster_tol = (core_diag * 0.25).max(median_entity_span * 10.0).max(1e-6);
-    let cell_sz = (cluster_tol * 0.25).max(1e-6);
-    struct SeedAcc {
-        count: usize,
-        bb: (f64, f64, f64, f64),
-    }
-    let mut seed_map: HashMap<(u8, i64, i64, i64, i64), usize> = HashMap::new();
-    let mut seeds: Vec<SeedAcc> = Vec::new();
-    let mut box_to_seed: Vec<usize> = Vec::with_capacity(n);
-    let q_cell = |v: f64| -> i64 { (v / cell_sz).floor().clamp(-1e12, 1e12) as i64 };
-    for &(x0, y0, x1, y1) in boxes {
-        let key = if (x1 - x0).max(y1 - y0) <= cell_sz {
-            let cx = 0.5 * (x0 + x1);
-            let cy = 0.5 * (y0 + y1);
-            (0u8, q_cell(cx), q_cell(cy), 0i64, 0i64)
+        let median_entity_span = if diags.is_empty() {
+            1e-6
         } else {
-            (1u8, q_cell(x0), q_cell(y0), q_cell(x1), q_cell(y1))
+            diags.sort_by(|a, b| a.total_cmp(b));
+            diags[diags.len() / 2]
         };
-        let sid = match seed_map.get(&key) {
-            Some(&idx) => {
-                let s = &mut seeds[idx];
-                s.count += 1;
-                s.bb.0 = s.bb.0.min(x0);
-                s.bb.1 = s.bb.1.min(y0);
-                s.bb.2 = s.bb.2.max(x1);
-                s.bb.3 = s.bb.3.max(y1);
-                idx
-            }
-            None => {
-                let idx = seeds.len();
-                seed_map.insert(key, idx);
-                seeds.push(SeedAcc {
-                    count: 1,
-                    bb: (x0, y0, x1, y1),
-                });
-                idx
-            }
-        };
-        box_to_seed.push(sid);
-    }
-    let m = seeds.len();
-    let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = seeds
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            GeomWithData::new(Rectangle::from_corners([s.bb.0, s.bb.1], [s.bb.2, s.bb.3]), i)
-        })
-        .collect();
-    let rt = RTree::bulk_load(rt_items);
-    let mut parent: Vec<usize> = (0..m).collect();
-    fn uf_find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
+
+        pts_x.sort_by(|a, b| a.total_cmp(b));
+        pts_y.sort_by(|a, b| a.total_cmp(b));
+        let p25_x = pts_x[pts_x.len() / 4];
+        let p75_x = pts_x[((pts_x.len() * 3) / 4).min(pts_x.len() - 1)];
+        let p25_y = pts_y[pts_y.len() / 4];
+        let p75_y = pts_y[((pts_y.len() * 3) / 4).min(pts_y.len() - 1)];
+        let core_diag = (p75_x - p25_x).hypot(p75_y - p25_y).max(median_entity_span);
+
+        let cluster_tol = (core_diag * 0.25).max(median_entity_span * 10.0).max(1e-6);
+        let cell_sz = (cluster_tol * 0.25).max(1e-6);
+        struct SeedAcc {
+            count: usize,
+            bb: (f64, f64, f64, f64),
         }
-        x
-    }
-    for (i, s) in seeds.iter().enumerate() {
-        let (x0, y0, x1, y1) = s.bb;
-        let env = AABB::from_corners([x0 - cluster_tol, y0 - cluster_tol], [x1 + cluster_tol, y1 + cluster_tol]);
-        for hit in rt.locate_in_envelope_intersecting(env) {
-            let j = hit.data;
-            if j > i {
-                let ri = uf_find(&mut parent, i);
-                let rj = uf_find(&mut parent, j);
-                if ri != rj {
-                    parent[rj] = ri;
+        let mut seed_map: HashMap<(u8, i64, i64, i64, i64), usize> = HashMap::new();
+        let mut seeds: Vec<SeedAcc> = Vec::new();
+        let mut box_to_seed: Vec<usize> = Vec::with_capacity(n);
+        let q_cell = |v: f64| -> i64 { (v / cell_sz).floor().clamp(-1e12, 1e12) as i64 };
+        for &(x0, y0, x1, y1) in boxes {
+            let key = if (x1 - x0).max(y1 - y0) <= cell_sz {
+                let cx = 0.5 * (x0 + x1);
+                let cy = 0.5 * (y0 + y1);
+                (0u8, q_cell(cx), q_cell(cy), 0i64, 0i64)
+            } else {
+                (1u8, q_cell(x0), q_cell(y0), q_cell(x1), q_cell(y1))
+            };
+            let sid = match seed_map.get(&key) {
+                Some(&idx) => {
+                    let s = &mut seeds[idx];
+                    s.count += 1;
+                    s.bb.0 = s.bb.0.min(x0);
+                    s.bb.1 = s.bb.1.min(y0);
+                    s.bb.2 = s.bb.2.max(x1);
+                    s.bb.3 = s.bb.3.max(y1);
+                    idx
+                }
+                None => {
+                    let idx = seeds.len();
+                    seed_map.insert(key, idx);
+                    seeds.push(SeedAcc {
+                        count: 1,
+                        bb: (x0, y0, x1, y1),
+                    });
+                    idx
+                }
+            };
+            box_to_seed.push(sid);
+        }
+        let m = seeds.len();
+        let rt_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = seeds
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                GeomWithData::new(Rectangle::from_corners([s.bb.0, s.bb.1], [s.bb.2, s.bb.3]), i)
+            })
+            .collect();
+        let rt = RTree::bulk_load(rt_items);
+        let mut parent: Vec<usize> = (0..m).collect();
+        fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        for (i, s) in seeds.iter().enumerate() {
+            let (x0, y0, x1, y1) = s.bb;
+            let env = AABB::from_corners(
+                [x0 - cluster_tol, y0 - cluster_tol],
+                [x1 + cluster_tol, y1 + cluster_tol],
+            );
+            for hit in rt.locate_in_envelope_intersecting(env) {
+                let j = hit.data;
+                if j > i {
+                    let ri = uf_find(&mut parent, i);
+                    let rj = uf_find(&mut parent, j);
+                    if ri != rj {
+                        parent[rj] = ri;
+                    }
                 }
             }
         }
-    }
 
-    struct CompBox {
-        count: usize,
-        bb: (f64, f64, f64, f64),
-    }
-    let mut comps: HashMap<usize, CompBox> = HashMap::new();
-    for (i, s) in seeds.iter().enumerate() {
-        let root = uf_find(&mut parent, i);
-        let ent = comps.entry(root).or_insert(CompBox {
-            count: 0,
-            bb: s.bb,
-        });
-        ent.count += s.count;
-        ent.bb.0 = ent.bb.0.min(s.bb.0);
-        ent.bb.1 = ent.bb.1.min(s.bb.1);
-        ent.bb.2 = ent.bb.2.max(s.bb.2);
-        ent.bb.3 = ent.bb.3.max(s.bb.3);
-    }
+        struct CompBox {
+            count: usize,
+            bb: (f64, f64, f64, f64),
+        }
+        let mut comps: HashMap<usize, CompBox> = HashMap::new();
+        for (i, s) in seeds.iter().enumerate() {
+            let root = uf_find(&mut parent, i);
+            let ent = comps.entry(root).or_insert(CompBox {
+                count: 0,
+                bb: s.bb,
+            });
+            ent.count += s.count;
+            ent.bb.0 = ent.bb.0.min(s.bb.0);
+            ent.bb.1 = ent.bb.1.min(s.bb.1);
+            ent.bb.2 = ent.bb.2.max(s.bb.2);
+            ent.bb.3 = ent.bb.3.max(s.bb.3);
+        }
 
-    let (main_count, main_bb) = comps
-        .values()
-        .max_by(|a, b| {
-            a.count.cmp(&b.count).then_with(|| {
-                let aa = (a.bb.2 - a.bb.0) * (a.bb.3 - a.bb.1);
-                let ba = (b.bb.2 - b.bb.0) * (b.bb.3 - b.bb.1);
-                aa.total_cmp(&ba)
+        let (main_count, main_bb) = comps
+            .values()
+            .max_by(|a, b| {
+                a.count.cmp(&b.count).then_with(|| {
+                    let aa = (a.bb.2 - a.bb.0) * (a.bb.3 - a.bb.1);
+                    let ba = (b.bb.2 - b.bb.0) * (b.bb.3 - b.bb.1);
+                    aa.total_cmp(&ba)
+                })
             })
-        })
-        .map(|c| (c.count, c.bb))
-        .unwrap_or((n, (p25_x, p25_y, p75_x, p75_y)));
-    let main_cluster_diag = (main_bb.2 - main_bb.0)
-        .hypot(main_bb.3 - main_bb.1)
-        .max(core_diag)
-        .max(1e-6);
+            .map(|c| (c.count, c.bb))
+            .unwrap_or((n, (p25_x, p25_y, p75_x, p75_y)));
+        fallback_main_bb = main_bb;
+        let main_cluster_diag = (main_bb.2 - main_bb.0)
+            .hypot(main_bb.3 - main_bb.1)
+            .max(core_diag)
+            .max(1e-6);
 
-    let rect_dist = |b: (f64, f64, f64, f64), m: (f64, f64, f64, f64)| -> f64 {
-        let dx = (m.0 - b.2).max(0.0).max(b.0 - m.2);
-        let dy = (m.1 - b.3).max(0.0).max(b.1 - m.3);
-        dx.hypot(dy)
-    };
+        let rect_dist = |b: (f64, f64, f64, f64), m: (f64, f64, f64, f64)| -> f64 {
+            let dx = (m.0 - b.2).max(0.0).max(b.0 - m.2);
+            let dy = (m.1 - b.3).max(0.0).max(b.1 - m.3);
+            dx.hypot(dy)
+        };
 
-    let tiny_diag_thresh = median_entity_span * 0.05;
-    let far_dist_thresh = 8.0 * main_cluster_diag;
-    let remote_island_thresh = 20.0 * main_cluster_diag;
+        let tiny_diag_thresh = median_entity_span * 0.05;
+        let far_dist_thresh = 8.0 * main_cluster_diag;
+        let remote_island_thresh = 20.0 * main_cluster_diag;
+
+        for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+            let root = uf_find(&mut parent, box_to_seed[i]);
+            let comp = &comps[&root];
+            let d = (x1 - x0).hypot(y1 - y0);
+            let is_tiny_far =
+                d < tiny_diag_thresh && rect_dist((x0, y0, x1, y1), main_bb) > far_dist_thresh;
+            let is_remote_stray_island = comp.count <= 2
+                && comp.count * 8 <= main_count
+                && rect_dist(comp.bb, main_bb) > remote_island_thresh;
+            if is_tiny_far || is_remote_stray_island {
+                excluded_mask[i] = true;
+            }
+        }
+    }
+
+    // Single-entity giant-blowup outlier guard (O(N), works even on small drawings with N >= 3,
+    // e.g. a single giant_text_height=1e9 overlapping the origin). Only excludes a lone extreme
+    // entity that inflates the sheet bbox area by >100x AND linear span by >10x.
+    for _ in 0..4 {
+        let mut active_cnt = 0usize;
+        let mut min_x = (f64::INFINITY, usize::MAX);
+        let mut min_x2 = f64::INFINITY;
+        let mut min_y = (f64::INFINITY, usize::MAX);
+        let mut min_y2 = f64::INFINITY;
+        let mut max_x = (f64::NEG_INFINITY, usize::MAX);
+        let mut max_x2 = f64::NEG_INFINITY;
+        let mut max_y = (f64::NEG_INFINITY, usize::MAX);
+        let mut max_y2 = f64::NEG_INFINITY;
+
+        for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
+            if excluded_mask[i] {
+                continue;
+            }
+            active_cnt += 1;
+            if x0 < min_x.0 {
+                min_x2 = min_x.0;
+                min_x = (x0, i);
+            } else if x0 < min_x2 {
+                min_x2 = x0;
+            }
+            if y0 < min_y.0 {
+                min_y2 = min_y.0;
+                min_y = (y0, i);
+            } else if y0 < min_y2 {
+                min_y2 = y0;
+            }
+            if x1 > max_x.0 {
+                max_x2 = max_x.0;
+                max_x = (x1, i);
+            } else if x1 > max_x2 {
+                max_x2 = x1;
+            }
+            if y1 > max_y.0 {
+                max_y2 = max_y.0;
+                max_y = (y1, i);
+            } else if y1 > max_y2 {
+                max_y2 = y1;
+            }
+        }
+        if active_cnt < 3 {
+            break;
+        }
+        let full_w = (max_x.0 - min_x.0).max(0.0);
+        let full_h = (max_y.0 - min_y.0).max(0.0);
+        let full_diag = full_w.hypot(full_h);
+        if !full_diag.is_finite() || full_diag <= 1e-6 {
+            break;
+        }
+        let full_area =
+            full_w.max(full_diag * 1e-3).max(1e-6) * full_h.max(full_diag * 1e-3).max(1e-6);
+
+        let mut cands = [min_x.1, min_y.1, max_x.1, max_y.1];
+        cands.sort_unstable();
+        let mut worst: Option<(usize, f64)> = None;
+        let mut prev_c = usize::MAX;
+        for c in cands {
+            if c == usize::MAX || c == prev_c {
+                continue;
+            }
+            prev_c = c;
+            let rx0 = if c == min_x.1 { min_x2 } else { min_x.0 };
+            let ry0 = if c == min_y.1 { min_y2 } else { min_y.0 };
+            let rx1 = if c == max_x.1 { max_x2 } else { max_x.0 };
+            let ry1 = if c == max_y.1 { max_y2 } else { max_y.0 };
+            if !(rx0.is_finite() && ry0.is_finite() && rx1.is_finite() && ry1.is_finite()) {
+                continue;
+            }
+            let rw = (rx1 - rx0).max(0.0);
+            let rh = (ry1 - ry0).max(0.0);
+            let rdiag = rw.hypot(rh);
+            if rdiag <= 1e-6 {
+                continue;
+            }
+            let rarea = rw.max(rdiag * 1e-3).max(1e-6) * rh.max(rdiag * 1e-3).max(1e-6);
+            let area_ratio = full_area / rarea;
+            let diag_ratio = full_diag / rdiag;
+            if area_ratio > 100.0 && diag_ratio > 10.0 {
+                if worst.map(|(_, r)| area_ratio > r).unwrap_or(true) {
+                    worst = Some((c, area_ratio));
+                }
+            }
+        }
+        if let Some((idx, _)) = worst {
+            excluded_mask[idx] = true;
+        } else {
+            break;
+        }
+    }
 
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
@@ -3284,14 +3625,7 @@ pub(crate) fn compute_smart_bbox_with_stats(
     let mut kept = 0usize;
     let mut excluded = 0usize;
     for (i, &(x0, y0, x1, y1)) in boxes.iter().enumerate() {
-        let root = uf_find(&mut parent, box_to_seed[i]);
-        let comp = &comps[&root];
-        let d = (x1 - x0).hypot(y1 - y0);
-        let is_tiny_far = d < tiny_diag_thresh && rect_dist((x0, y0, x1, y1), main_bb) > far_dist_thresh;
-        let is_remote_stray_island = comp.count <= 2
-            && comp.count * 8 <= main_count
-            && rect_dist(comp.bb, main_bb) > remote_island_thresh;
-        if is_tiny_far || is_remote_stray_island {
+        if excluded_mask[i] {
             excluded += 1;
             continue;
         }
@@ -3302,7 +3636,7 @@ pub(crate) fn compute_smart_bbox_with_stats(
         kept += 1;
     }
     let sheet = if kept == 0 || (xmax - xmin) < 1e-9 || (ymax - ymin) < 1e-9 {
-        main_bb
+        fallback_main_bb
     } else {
         (xmin, ymin, xmax, ymax)
     };
@@ -4539,6 +4873,8 @@ pub struct InspectOutput {
     #[serde(default)]
     pub depth_truncated_count: usize,
     #[serde(default)]
+    pub cycle_refs_count: usize,
+    #[serde(default)]
     pub stitched_tokens_total: usize,
     #[serde(default)]
     pub dynamic_fields: Vec<DynamicFieldItem>,
@@ -4585,6 +4921,10 @@ pub struct StatsOutput {
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
     #[serde(default)]
     pub depth_truncated_count: usize,
+    #[serde(default)]
+    pub cycle_refs_count: usize,
+    #[serde(default)]
+    pub invalid_entities_skipped: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure_unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4599,23 +4939,25 @@ pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Resu
     inspect_doc_rs(path_str, &cached.doc, cached.probe.clone(), layout_arg, auto_rotate)
 }
 
-fn count_block_depth_truncated_rec(
+fn count_block_limits_rec(
     doc: &CadDocument,
     block_name: &str,
     layer_states: &HashMap<String, LayerState>,
     depth: usize,
     stack: &mut Vec<String>,
-) -> usize {
+) -> (usize, usize) {
     match check_block_expand(depth, block_name, stack) {
-        BlockExpandGuard::DepthExceeded => return 1,
-        BlockExpandGuard::CycleDetected | BlockExpandGuard::EmptyName => return 0,
+        BlockExpandGuard::DepthExceeded => return (1, 0),
+        BlockExpandGuard::CycleDetected => return (0, 1),
+        BlockExpandGuard::EmptyName => return (0, 0),
         BlockExpandGuard::Allow => {}
     }
     let Some(br) = doc.block_records.get(block_name) else {
-        return 0;
+        return (0, 0);
     };
     stack.push(block_name.to_string());
     let mut trunc = 0usize;
+    let mut cycles = 0usize;
     for &h in &br.entity_handles {
         let Some(e) = doc.get_entity(h) else {
             continue;
@@ -4624,32 +4966,37 @@ fn count_block_depth_truncated_rec(
             continue;
         }
         if let EntityType::Insert(ins) = e {
-            trunc += count_block_depth_truncated_rec(
+            let (t, c) = count_block_limits_rec(
                 doc,
                 &ins.block_name,
                 layer_states,
                 depth + 1,
                 stack,
             );
+            trunc += t;
+            cycles += c;
         }
     }
     stack.pop();
-    trunc
+    (trunc, cycles)
 }
 
-fn count_block_depth_truncated(
+fn count_block_limits(
     doc: &CadDocument,
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
-) -> usize {
+) -> (usize, usize) {
     let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
     let mut trunc = 0usize;
+    let mut cycles = 0usize;
     for &e in ents {
         if let EntityType::Insert(ins) = e {
-            trunc += count_block_depth_truncated_rec(doc, &ins.block_name, layer_states, 0, &mut stack);
+            let (t, c) = count_block_limits_rec(doc, &ins.block_name, layer_states, 0, &mut stack);
+            trunc += t;
+            cycles += c;
         }
     }
-    trunc
+    (trunc, cycles)
 }
 
 /// Inspect an already-loaded [`CadDocument`] without inserting it into [`CORE_DOC_CACHE`].
@@ -6246,9 +6593,21 @@ pub fn inspect_doc_rs(
             .chain(dedup_texts.iter().map(|t| t.text.as_str())),
     );
 
-    let depth_truncated_count = count_block_depth_truncated(doc, &ents, &layer_states);
+    let (depth_truncated_count, cycle_refs_count) = count_block_limits(doc, &ents, &layer_states);
     if depth_truncated_count > 0 {
         warning_counts.insert("block_depth_truncated".to_string(), depth_truncated_count);
+    }
+    if cycle_refs_count > 0 {
+        warning_counts.insert("block_cycle_refs".to_string(), cycle_refs_count);
+    }
+    if probe.invalid_entities > 0 {
+        warning_counts.insert("invalid_coordinates".to_string(), probe.invalid_entities);
+        if !probe.invalid_entity_samples.is_empty() {
+            warning_samples.insert(
+                "invalid_coordinates".to_string(),
+                probe.invalid_entity_samples.clone(),
+            );
+        }
     }
     let dynamic_fields = collect_dynamic_fields_rs(doc);
 
@@ -6294,6 +6653,7 @@ pub fn inspect_doc_rs(
         missing_shx_fonts,
         unit_mismatch_warning,
         depth_truncated_count,
+        cycle_refs_count,
         stitched_tokens_total,
         dynamic_fields,
     })
@@ -9062,6 +9422,7 @@ pub fn stats_impl_with_measure_opts(
     let mut vis_entities = 0usize;
     let mut total_inserts = 0usize;
     let mut total_length = 0.0_f64;
+    let mut skipped_nonfinite_len = 0usize;
 
     let intersects_nb = |bb: [f64; 4]| -> bool {
         if let Some(nb) = norm_region {
@@ -9079,7 +9440,7 @@ pub fn stats_impl_with_measure_opts(
             continue;
         }
         vis_entities += 1;
-        let elen = if !matches!(
+        let raw_len = if !matches!(
             ent.etype.as_str(),
             "DIMENSION"
                 | "LEADER"
@@ -9100,6 +9461,12 @@ pub fn stats_impl_with_measure_opts(
         ) {
             ent.length
         } else {
+            0.0
+        };
+        let elen = if raw_len.is_finite() && raw_len >= 0.0 && raw_len <= MAX_SAFE_COORD * 4.0 {
+            raw_len
+        } else {
+            skipped_nonfinite_len += 1;
             0.0
         };
         total_length += elen;
@@ -9150,7 +9517,18 @@ pub fn stats_impl_with_measure_opts(
         }
     }
 
-    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let r3 = |v: f64| {
+        if v.is_finite() {
+            let scaled = v * 1000.0;
+            if scaled.is_finite() {
+                scaled.round() / 1000.0
+            } else {
+                v
+            }
+        } else {
+            0.0
+        }
+    };
     let area_scale = s_mult * s_mult;
     let total_net_area = r3(loop_summary.total_net_area * area_scale);
     let eff_to_m = explicit_to_m.or(scene.units.to_meters);
@@ -9211,6 +9589,8 @@ pub fn stats_impl_with_measure_opts(
         by_layer,
         unit_mismatch_warning,
         depth_truncated_count: scene.depth_truncated_count,
+        cycle_refs_count: scene.cycle_refs_count,
+        invalid_entities_skipped: scene.invalid_entities_skipped + skipped_nonfinite_len,
         measure_unit: unit_arg.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
         measure_scale: scale_arg,
     })
@@ -10906,6 +11286,8 @@ mod tests {
             unknown_entities: 0,
             extended_entities: 0,
             diag_count: 0,
+            invalid_entities: 0,
+            invalid_entity_samples: Vec::new(),
         };
         let out = InspectOutput {
             probe,
@@ -11010,6 +11392,7 @@ mod tests {
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
+            cycle_refs_count: 0,
             stitched_tokens_total: 0,
             dynamic_fields: Vec::new(),
         };
@@ -11271,6 +11654,8 @@ mod tests {
                 unknown_entities: 0,
                 extended_entities: 0,
                 diag_count: 0,
+                invalid_entities: 0,
+                invalid_entity_samples: Vec::new(),
             };
             DocCacheEntry {
                 canon_path: name.to_string(),
@@ -12053,6 +12438,144 @@ mod tests {
             "TEXT bbox in query must have real width and height, got {:?}",
             pump.bbox
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase2_clip_missing_glyphs_bad_coords_cycles_and_preflight() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_phase2_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        // 2.1: Exact f64 Liang-Barsky clipping preserves slope 0.3 at far = 1e7
+        let clipped = render::clip_segment_f64((0.0, 0.0), (1e7, 3e6), [-10.0, -10.0, 110.0, 110.0])
+            .expect("clipped segment");
+        let dx = clipped.1.0 - clipped.0.0;
+        let dy = clipped.1.1 - clipped.0.1;
+        assert!(dx > 100.0 && ((dy / dx) - 0.3).abs() < 1e-9, "clipped={clipped:?}");
+
+        // 2.2: Missing-glyph report when rendering CJK text with Latin-only font
+        let latin_font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        if Path::new(latin_font).is_file() {
+            let cjk_dxf = dir.join("cjk_missing.dxf");
+            let cjk_body = concat!(
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+                "0\nSECTION\n2\nENTITIES\n",
+                "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n31\n0\n",
+                "0\nTEXT\n8\n0\n10\n10\n20\n10\n30\n0\n40\n5\n1\n总平面布置图\n",
+                "0\nENDSEC\n0\nEOF\n",
+            );
+            fs::write(&cjk_dxf, cjk_body).unwrap();
+            let jpg_p = dir.join("cjk_missing.jpg");
+            let pdf_p = dir.join("cjk_missing.pdf");
+            let ro = render::render_file_impl(
+                cjk_dxf.to_str().unwrap(),
+                jpg_p.to_str().unwrap(),
+                "Model",
+                false,
+                "light",
+                None,
+                400,
+                100,
+                Some(latin_font),
+            )
+            .expect("render jpg");
+            let mg_jpg = ro.missing_glyphs.expect("jpg must report missing CJK glyphs");
+            assert_eq!(mg_jpg.count, 6);
+            assert_eq!(mg_jpg.unique_chars, 6);
+
+            let po = pdf_export::export_pdf_impl(
+                cjk_dxf.to_str().unwrap(),
+                pdf_p.to_str().unwrap(),
+                "Model",
+                false,
+                "light",
+                None,
+                Some(latin_font),
+                None,
+                false,
+            )
+            .expect("render pdf");
+            let mg_pdf = po.missing_glyphs.expect("pdf must report missing CJK glyphs");
+            assert_eq!(mg_pdf.count, 6);
+        }
+
+        // 2.3: Bad coords (1e308, NaN) + giant_text_height=1e9
+        let bad_dxf = dir.join("bad_coords.dxf");
+        let bad_body = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n100\n20\n0\n30\n0\n11\n100\n21\n50\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n1e308\n20\n0\n30\n0\n11\n-1e308\n21\n10\n31\n0\n",
+            "0\nLINE\n8\n0\n10\nnan\n20\n0\n30\n0\n11\n10\n21\n10\n31\n0\n",
+            "0\nTEXT\n8\n0\n10\n0\n20\n0\n30\n0\n40\n1e9\n1\nHUGE\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        fs::write(&bad_dxf, bad_body).unwrap();
+        let ins = inspect_impl(bad_dxf.to_str().unwrap(), "Model", false).expect("inspect bad");
+        assert_eq!(ins.probe.invalid_entities, 2);
+        assert_eq!(ins.warning_counts.get("invalid_coordinates").copied(), Some(2));
+        assert_eq!(ins.bbox_outliers_excluded, 1);
+        let sb = ins.sheet_bbox.as_ref().unwrap();
+        assert!(sb.xmax <= 101.0 && sb.ymax <= 51.0, "sheet_bbox inflated: {sb:?}");
+        let st = stats_impl(bad_dxf.to_str().unwrap(), "Model", false, None, None)
+            .expect("stats bad");
+        assert!((st.total_linear_length - 150.0).abs() < 1e-3, "len={}", st.total_linear_length);
+
+        // 2.4: Mutual recursion cycle_refs_count >= 1
+        let cyc_dxf = dir.join("mutual_cycle.dxf");
+        let cyc_body = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nBLOCKS\n",
+            "0\nBLOCK\n8\n0\n2\nA\n70\n0\n10\n0\n20\n0\n30\n0\n3\nA\n1\n\n",
+            "0\nINSERT\n8\n0\n2\nB\n10\n1\n20\n0\n30\n0\n0\nENDBLK\n8\n0\n",
+            "0\nBLOCK\n8\n0\n2\nB\n70\n0\n10\n0\n20\n0\n30\n0\n3\nB\n1\n\n",
+            "0\nINSERT\n8\n0\n2\nA\n10\n0\n20\n1\n30\n0\n0\nENDBLK\n8\n0\n",
+            "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nINSERT\n8\n0\n2\nA\n10\n0\n20\n0\n30\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        fs::write(&cyc_dxf, cyc_body).unwrap();
+        let cins = inspect_impl(cyc_dxf.to_str().unwrap(), "Model", false).expect("inspect cycle");
+        assert!(cins.cycle_refs_count >= 1);
+        assert_eq!(cins.warning_counts.get("block_cycle_refs").copied(), Some(cins.cycle_refs_count));
+        let cq = scene_ir::query_scene_entities_rs(
+            cyc_dxf.to_str().unwrap(), "Model", None, &[], &[], None, false, 50,
+        )
+        .expect("query cycle");
+        assert!(cq.cycle_refs_count >= 1);
+        let cs = stats_impl(cyc_dxf.to_str().unwrap(), "Model", false, None, None)
+            .expect("stats cycle");
+        assert!(cs.cycle_refs_count >= 1);
+
+        // 2.5: Pre-flight guards against negative LTYPE 73, DXF count bomb, OLE bomb
+        let neg73 = dir.join("neg73.dxf");
+        fs::write(
+            &neg73,
+            "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n0\nLTYPE\n2\nBAD\n73\n-5\n0\nENDTAB\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let e1 = load_cad_doc(&neg73).err().expect("neg73 must fail cleanly");
+        assert!(e1.contains("DxfReadError"), "err={e1}");
+
+        let cnt_bomb = dir.join("cnt_bomb.dxf");
+        fs::write(
+            &cnt_bomb,
+            "0\nSECTION\n2\nOBJECTS\n0\nACDBASSOCNETWORK\n90\n500000000\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let e2 = load_cad_doc(&cnt_bomb).err().expect("count bomb must fail");
+        assert!(e2.contains("ResourceLimitExceeded"), "err={e2}");
+
+        let ole_bomb = dir.join("ole_bomb.dxf");
+        fs::write(
+            &ole_bomb,
+            "0\nSECTION\n2\nENTITIES\n0\nOLE2FRAME\n8\n0\n90\n500000000\n0\nENDSEC\n0\nEOF\n",
+        )
+        .unwrap();
+        let e3 = load_cad_doc(&ole_bomb).err().expect("ole bomb must fail");
+        assert!(e3.contains("ResourceLimitExceeded"), "err={e3}");
 
         let _ = fs::remove_dir_all(&dir);
     }

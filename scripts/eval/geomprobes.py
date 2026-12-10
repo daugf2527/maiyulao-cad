@@ -89,29 +89,29 @@ def main():
         row.update(jpg_dark=d, frame_only_jpg_dark=d2, dots_visible_in_jpg=d > d2 + 5)
     rows.append(row)
 
-    # PDF clamp: long line whose far end lies outside the [-5000,15000] px clamp
-    doc = ezdxf.new("R2010"); msp = doc.modelspace()
-    rect(msp, 0, 0, 100, 100)
-    msp.add_line((0, 0), (1_000_000, 300_000))  # slope 0.3
-    p = os.path.join(td, "clamp.dxf"); doc.saveas(p)
-    pdf = os.path.join(td, "clamp.pdf"); jpg = os.path.join(td, "clamp.jpg")
-    rp, _ = cad("render", p, "-o", pdf, "--bbox", "0,0,100,100", "--json")
-    rj, _ = cad("render", p, "-o", jpg, "--bbox", "0,0,100,100", "--json")
-    row = {"case": "pdf_clamp_long_line_slope0.3", "pdf_rc": rp["rc"], "jpg_rc": rj["rc"], "pdf_err": rp["err"][-200:]}
-
+    # PDF/JPG clamp: long line across 5 far distances whose far end lies outside pixel clamps
     def slope_of(im):
         w, h = im.size
-        pts = [(x, y) for y in range(h) for x in range(w) if im.getpixel((x, y)) < 128 and 0.1 * w < x < 0.9 * w and 0.1 * h < y < 0.9 * h]
+        pts = [(x, y) for y in range(int(0.2 * h), int(0.8 * h)) for x in range(int(0.25 * w), int(0.75 * w)) if im.getpixel((x, y)) < 128]
         if len(pts) < 10:
             return None
         n = len(pts); mx = sum(p[0] for p in pts) / n; my = sum(p[1] for p in pts) / n
         sxx = sum((p[0] - mx) ** 2 for p in pts); sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
-        return round(-sxy / sxx, 3) if sxx else None
-    if rp["rc"] == 0:
-        _, _, im = pdf_ink(pdf); row["pdf_slope"] = slope_of(im)
-    if rj["rc"] == 0:
-        row["jpg_slope"] = slope_of(Image.open(jpg).convert("L"))
-    rows.append(row)
+        return round(-sxy / sxx, 4) if sxx else None
+
+    for far in (150, 1_000, 10_000, 100_000, 10_000_000):
+        doc = ezdxf.new("R2010"); msp = doc.modelspace()
+        msp.add_line((0, 0), (far, far * 0.3))  # slope 0.3
+        p = os.path.join(td, f"clamp_{far}.dxf"); doc.saveas(p)
+        pdf = os.path.join(td, f"clamp_{far}.pdf"); jpg = os.path.join(td, f"clamp_{far}.jpg")
+        rp, _ = cad("render", p, "-o", pdf, "--bbox", "0,0,100,100", "--json")
+        rj, _ = cad("render", p, "-o", jpg, "--bbox", "0,0,100,100", "--json")
+        row = {"case": f"pdf_clamp_long_line_slope0.3_far{far}", "far": far, "pdf_rc": rp["rc"], "jpg_rc": rj["rc"], "pdf_err": rp["err"][-200:]}
+        if rp["rc"] == 0:
+            _, _, im = pdf_ink(pdf); row["pdf_slope"] = slope_of(im)
+        if rj["rc"] == 0:
+            row["jpg_slope"] = slope_of(Image.open(jpg).convert("L"))
+        rows.append(row)
     with open(OUT / "geom_traits.jsonl", "w") as fh:
         for r in rows:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")

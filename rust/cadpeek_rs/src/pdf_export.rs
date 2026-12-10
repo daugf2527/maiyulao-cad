@@ -11,8 +11,9 @@
 
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::render::{
-    elems_to_dash_vec, load_cached_doc, load_font_bytes, name_fallback_dash_px,
-    scalloped_revcloud_pts, PaletteLut, ThemeMode,
+    elems_to_dash_vec, font_cache_key, load_cached_doc, load_font_bytes, load_font_with_source,
+    merge_missing_glyphs, name_fallback_dash_px, scan_ir_missing_glyphs, scalloped_revcloud_pts,
+    MissingGlyphsReport, PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -56,7 +57,7 @@ pub fn clear_krilla_font_cache() {
 }
 
 pub(crate) fn load_krilla_font(custom_path: Option<&str>) -> Option<KrillaFont> {
-    let key = custom_path.unwrap_or("__default__").to_string();
+    let key = font_cache_key(custom_path);
     let cache = KRILLA_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some(f) = g.get(&key) {
@@ -82,6 +83,8 @@ pub struct PdfPageInfo {
     pub visible_entities: usize,
     pub drawn_primitives: usize,
     pub text_drawn: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_glyphs: Option<MissingGlyphsReport>,
 }
 
 #[derive(Serialize, Clone)]
@@ -92,6 +95,8 @@ pub struct PdfExportOutcome {
     pub total_pages: usize,
     pub size_kb: f64,
     pub doc_cache_hit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_glyphs: Option<MissingGlyphsReport>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +152,7 @@ impl PdfViewport {
     }
 
     #[inline]
-    fn world_to_pt(&self, wx: f64, wy: f64) -> (f32, f32) {
+    fn world_to_pt_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (rx, ry) = if self.do_rot {
             rot_xy(wx, wy, self.cos_a, self.sin_a)
         } else {
@@ -155,6 +160,22 @@ impl PdfViewport {
         };
         let px = self.pad + (rx - self.xmin) * self.scale;
         let py = (self.height_pt as f64) - self.pad - (ry - self.ymin) * self.scale;
+        (px, py)
+    }
+
+    #[inline]
+    fn clip_rect(&self) -> [f64; 4] {
+        [
+            -256.0,
+            -256.0,
+            self.width_pt as f64 + 256.0,
+            self.height_pt as f64 + 256.0,
+        ]
+    }
+
+    #[inline]
+    fn world_to_pt(&self, wx: f64, wy: f64) -> (f32, f32) {
+        let (px, py) = self.world_to_pt_f64(wx, wy);
         (px.clamp(-5000.0, 15000.0) as f32, py.clamp(-5000.0, 15000.0) as f32)
     }
 
@@ -162,12 +183,19 @@ impl PdfViewport {
         if reg.inverted || reg.polygon_world.len() < 3 {
             return None;
         }
+        let raw: Vec<(f64, f64)> = reg
+            .polygon_world
+            .iter()
+            .map(|pt| self.world_to_pt_f64(pt[0], pt[1]))
+            .collect();
+        let clipped = crate::render::clip_polygon_f64(&raw, self.clip_rect());
+        if clipped.len() < 3 {
+            return None;
+        }
         let mut pb = PathBuilder::new();
-        let (x0, y0) = self.world_to_pt(reg.polygon_world[0][0], reg.polygon_world[0][1]);
-        pb.move_to(x0, y0);
-        for pt in &reg.polygon_world[1..] {
-            let (px, py) = self.world_to_pt(pt[0], pt[1]);
-            pb.line_to(px, py);
+        pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+        for &(px, py) in &clipped[1..] {
+            pb.line_to(px as f32, py as f32);
         }
         pb.close();
         pb.finish()
@@ -542,25 +570,34 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         if pts.len() < 2 {
             return;
         }
+        let clip_rect = self.vp.clip_rect();
         crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            let raw: Vec<(f64, f64)> = chunk
+                .iter()
+                .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            let (runs, keep_closed) =
+                crate::render::clip_polyline_f64(&raw, chunk_closed, clip_rect);
+            if runs.is_empty() {
+                return;
+            }
             let mut pb = PathBuilder::new();
             let mut moved = false;
-            for p in chunk {
-                let (px, py) = self.vp.world_to_pt(p[0], p[1]);
-                if !px.is_finite() || !py.is_finite() {
+            for run in &runs {
+                if run.len() < 2 {
                     continue;
                 }
-                if !moved {
-                    pb.move_to(px, py);
-                    moved = true;
-                } else {
-                    pb.line_to(px, py);
+                pb.move_to(run[0].0 as f32, run[0].1 as f32);
+                moved = true;
+                for &(px, py) in &run[1..] {
+                    pb.line_to(px as f32, py as f32);
+                }
+                if keep_closed {
+                    pb.close();
                 }
             }
             if moved {
-                if chunk_closed {
-                    pb.close();
-                }
                 if let Some(path) = pb.finish() {
                     self.stroke_path(&path, rgb_col, width, alpha, dash.clone());
                 }
@@ -717,6 +754,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
                     let dash = self.resolve_dash(style, *force_solid, None);
+                    let clip_rect = self.vp.clip_rect();
                     let mut pushed_hatch_clip = false;
                     if let Some((loops, rule)) = hatch_clip_loops {
                         let mut bpb = PathBuilder::new();
@@ -725,11 +763,18 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                             if ring.len() < 3 {
                                 continue;
                             }
-                            let (x0, y0) = self.vp.world_to_pt(ring[0][0], ring[0][1]);
-                            bpb.move_to(x0, y0);
-                            for p in ring.iter().skip(1).take(65535) {
-                                let (px, py) = self.vp.world_to_pt(p[0], p[1]);
-                                bpb.line_to(px, py);
+                            let raw: Vec<(f64, f64)> = ring
+                                .iter()
+                                .take(65536)
+                                .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
+                                .collect();
+                            let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
+                            if clipped.len() < 3 {
+                                continue;
+                            }
+                            bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                            for &(px, py) in &clipped[1..] {
+                                bpb.line_to(px as f32, py as f32);
                             }
                             bpb.close();
                             any_b = true;
@@ -749,11 +794,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         let mut pb = PathBuilder::new();
                         let mut any = false;
                         for &(a, b) in chunk {
-                            let (x0, y0) = self.vp.world_to_pt(a[0], a[1]);
-                            let (x1, y1) = self.vp.world_to_pt(b[0], b[1]);
-                            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-                                pb.move_to(x0, y0);
-                                pb.line_to(x1, y1);
+                            let p0 = self.vp.world_to_pt_f64(a[0], a[1]);
+                            let p1 = self.vp.world_to_pt_f64(b[0], b[1]);
+                            if let Some((c0, c1)) = crate::render::clip_segment_f64(p0, p1, clip_rect) {
+                                pb.move_to(c0.0 as f32, c0.1 as f32);
+                                pb.line_to(c1.0 as f32, c1.1 as f32);
                                 any = true;
                             }
                         }
@@ -786,17 +831,25 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         RichFillRule::EvenOdd => FillRule::EvenOdd,
                         RichFillRule::Winding => FillRule::NonZero,
                     };
+                    let clip_rect = self.vp.clip_rect();
                     let mut pb = PathBuilder::new();
                     let mut any = false;
                     for ring in contours {
                         if ring.len() < 3 {
                             continue;
                         }
-                        let (x0, y0) = self.vp.world_to_pt(ring[0][0], ring[0][1]);
-                        pb.move_to(x0, y0);
-                        for p in ring.iter().skip(1).take(65535) {
-                            let (px, py) = self.vp.world_to_pt(p[0], p[1]);
-                            pb.line_to(px, py);
+                        let raw: Vec<(f64, f64)> = ring
+                            .iter()
+                            .take(65536)
+                            .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
+                            .collect();
+                        let clipped = crate::render::clip_polygon_f64(&raw, clip_rect);
+                        if clipped.len() < 3 {
+                            continue;
+                        }
+                        pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                        for &(px, py) in &clipped[1..] {
+                            pb.line_to(px as f32, py as f32);
                         }
                         pb.close();
                         any = true;
@@ -809,16 +862,21 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 }
                 RichPrimitive::WipeoutMask { polygon, .. } => {
                     if polygon.len() >= 3 {
-                        let mut pb = PathBuilder::new();
-                        let (x0, y0) = self.vp.world_to_pt(polygon[0][0], polygon[0][1]);
-                        pb.move_to(x0, y0);
-                        for p in &polygon[1..] {
-                            let (px, py) = self.vp.world_to_pt(p[0], p[1]);
-                            pb.line_to(px, py);
-                        }
-                        pb.close();
-                        if let Some(path) = pb.finish() {
-                            self.fill_path(&path, bg_rgb, 1.0, FillRule::NonZero);
+                        let raw: Vec<(f64, f64)> = polygon
+                            .iter()
+                            .map(|p| self.vp.world_to_pt_f64(p[0], p[1]))
+                            .collect();
+                        let clipped = crate::render::clip_polygon_f64(&raw, self.vp.clip_rect());
+                        if clipped.len() >= 3 {
+                            let mut pb = PathBuilder::new();
+                            pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                            for &(px, py) in &clipped[1..] {
+                                pb.line_to(px as f32, py as f32);
+                            }
+                            pb.close();
+                            if let Some(path) = pb.finish() {
+                                self.fill_path(&path, bg_rgb, 1.0, FillRule::NonZero);
+                            }
                         }
                     }
                 }
@@ -954,6 +1012,7 @@ fn render_prepared_into_pdf_doc<'a>(
     ctb: Option<&CtbMap>,
     bbox_opt: Option<(f64, f64, f64, f64)>,
     font: Option<KrillaFont>,
+    font_scan: Option<(&fontdue::Font, &str)>,
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&std::collections::HashSet<String>>,
@@ -992,6 +1051,11 @@ fn render_prepared_into_pdf_doc<'a>(
         layer_filter: layer_filter.cloned(),
     };
     let ir = build_rich_scene_ir_prepared(doc, parent_path, prepared, &opts);
+    let missing_glyphs = scan_ir_missing_glyphs(
+        &ir,
+        font_scan.map(|(f, _)| f),
+        font_scan.map(|(_, s)| s),
+    );
 
     let mut page = pdf_doc.start_page_with(
         PageSettings::from_wh(vp.width_pt, vp.height_pt)
@@ -1084,6 +1148,7 @@ fn render_prepared_into_pdf_doc<'a>(
         visible_entities: prepared.visible_entities,
         drawn_primitives: drawn,
         text_drawn,
+        missing_glyphs,
     })
 }
 
@@ -1167,6 +1232,10 @@ pub fn export_pdf_impl_with_layers(
         _ => None,
     };
     let font = load_krilla_font(font_path);
+    let font_scan_pair = load_font_with_source(font_path);
+    let font_scan = font_scan_pair
+        .as_ref()
+        .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = Document::new();
     let mut pages = Vec::new();
     let mut layer_names: Vec<String> = Vec::new();
@@ -1202,6 +1271,7 @@ pub fn export_pdf_impl_with_layers(
                 ctb.as_ref(),
                 None,
                 font.clone(),
+                font_scan,
                 coord_grid,
                 &[],
                 layer_filter.as_ref(),
@@ -1227,6 +1297,7 @@ pub fn export_pdf_impl_with_layers(
             ctb.as_ref(),
             bbox_opt,
             font,
+            font_scan,
             coord_grid,
             &[],
             layer_filter.as_ref(),
@@ -1250,6 +1321,9 @@ pub fn export_pdf_impl_with_layers(
     fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing PDF: {e}"))?;
     let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
     let total_pages = pages.len();
+    let missing_glyphs = merge_missing_glyphs(
+        pages.iter().filter_map(|p| p.missing_glyphs.clone()),
+    );
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -1257,6 +1331,7 @@ pub fn export_pdf_impl_with_layers(
         total_pages,
         size_kb,
         doc_cache_hit: doc_hit,
+        missing_glyphs,
     })
 }
 
@@ -1293,6 +1368,10 @@ pub fn export_pdf_frames(
         _ => None,
     };
     let font = load_krilla_font(font_path);
+    let font_scan_pair = load_font_with_source(font_path);
+    let font_scan = font_scan_pair
+        .as_ref()
+        .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = Document::new();
     let mut pages = Vec::with_capacity(frames.len());
     let mut layer_names: Vec<String> = Vec::new();
@@ -1309,6 +1388,7 @@ pub fn export_pdf_frames(
             ctb.as_ref(),
             Some(*bbox),
             font.clone(),
+            font_scan,
             false,
             &[],
             None,
@@ -1332,6 +1412,9 @@ pub fn export_pdf_frames(
     fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing PDF: {e}"))?;
     let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
     let total_pages = pages.len();
+    let missing_glyphs = merge_missing_glyphs(
+        pages.iter().filter_map(|p| p.missing_glyphs.clone()),
+    );
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -1339,6 +1422,7 @@ pub fn export_pdf_frames(
         total_pages,
         size_kb,
         doc_cache_hit: doc_hit,
+        missing_glyphs,
     })
 }
 
@@ -1358,6 +1442,10 @@ pub fn export_diff_redline_pdf(
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
     let theme = parse_theme(theme_str);
     let font = load_krilla_font(font_path);
+    let font_scan_pair = load_font_with_source(font_path);
+    let font_scan = font_scan_pair
+        .as_ref()
+        .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = Document::new();
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
@@ -1371,6 +1459,7 @@ pub fn export_diff_redline_pdf(
         None,
         None,
         font,
+        font_scan,
         false,
         revcloud_boxes,
         None,
@@ -1389,6 +1478,7 @@ pub fn export_diff_redline_pdf(
     }
     fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing diff PDF: {e}"))?;
     let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+    let missing_glyphs = info.missing_glyphs.clone();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -1396,6 +1486,7 @@ pub fn export_diff_redline_pdf(
         total_pages: 1,
         size_kb,
         doc_cache_hit: doc_hit,
+        missing_glyphs,
     })
 }
 

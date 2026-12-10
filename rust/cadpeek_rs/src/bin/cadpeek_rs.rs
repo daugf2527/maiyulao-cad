@@ -1353,14 +1353,18 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
             "UNSUPPORTED_FORMAT",
             "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
         )
-    } else if msg.contains("ExpansionBudgetExceeded") {
+    } else if msg.contains("ExpansionBudgetExceeded") || msg.contains("ResourceLimitExceeded") {
         (
             "RESOURCE_LIMIT",
-            "Block expansion exceeds the safety budget (possible nested-block bomb); raise MAIYULAO_CAD_MAX_EXPANDED only for trusted files.",
+            "Input exceeds a safety resource budget (possible nested-block, DXF count, or OLE bomb); raise MAIYULAO_CAD_MAX_EXPANDED / MAIYULAO_CAD_MAX_OLE_BYTES only for trusted files.",
+        )
+    } else if msg.contains("acadrust panicked") {
+        (
+            "UPSTREAM_PANIC",
+            "Upstream CAD parser panicked on malformed or unsupported structure; try converting the drawing to DXF (e.g. via ODA File Converter) and retry.",
         )
     } else if msg.contains("DwgReadError")
         || msg.contains("DxfReadError")
-        || msg.contains("acadrust panicked")
         || msg.contains("Invalid regex")
         || low.contains("parse")
     {
@@ -4003,6 +4007,9 @@ mod tests {
         assert_eq!(classify_error("EmptyFile: /tmp/empty.dwg").0, "EMPTY_DRAWING");
         assert_eq!(classify_error("Unsupported extension: .txt").0, "UNSUPPORTED_FORMAT");
         assert_eq!(classify_error("Invalid regex: unclosed group").0, "PARSE_ERROR");
+        assert_eq!(classify_error("ResourceLimitExceeded: OLE payload").0, "RESOURCE_LIMIT");
+        assert_eq!(classify_error("ExpansionBudgetExceeded: 16M").0, "RESOURCE_LIMIT");
+        assert_eq!(classify_error("acadrust panicked while reading CAD file").0, "UPSTREAM_PANIC");
         assert_eq!(classify_error("something unexpected").0, "RUNTIME_ERROR");
     }
 
@@ -4198,7 +4205,6 @@ mod tests {
     #[test]
     fn test_format_inspect_json_preserves_dims_and_safety_flags_with_fields() {
         use _rust_core::{BBoxDict, DimItem, ProbeInfo};
-        use std::collections::HashMap;
         let out = InspectOutput {
             probe: ProbeInfo {
                 version_code: None,
@@ -4210,6 +4216,8 @@ mod tests {
                 unknown_entities: 0,
                 extended_entities: 0,
                 diag_count: 0,
+                invalid_entities: 0,
+                invalid_entity_samples: Vec::new(),
             },
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),
@@ -4284,6 +4292,7 @@ mod tests {
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
+            cycle_refs_count: 0,
             stitched_tokens_total: 0,
             dynamic_fields: Vec::new(),
         };

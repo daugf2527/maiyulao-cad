@@ -746,6 +746,10 @@ fn classify_mcp_error(msg: &str) -> &'static str {
         || low.contains("unsupported")
     {
         "UNSUPPORTED_FORMAT"
+    } else if msg.contains("ExpansionBudgetExceeded") || msg.contains("ResourceLimitExceeded") {
+        "RESOURCE_LIMIT"
+    } else if msg.contains("acadrust panicked") {
+        "UPSTREAM_PANIC"
     } else if msg.contains("DwgReadError")
         || msg.contains("DxfReadError")
         || msg.contains("Invalid regex")
