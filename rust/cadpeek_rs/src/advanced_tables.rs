@@ -445,7 +445,9 @@ fn collect_segments_in_bbox(
             }
         }
         EntityType::Insert(ins) => {
-            if stack.iter().any(|s| s == &ins.block_name) {
+            if crate::check_block_expand(depth, &ins.block_name, stack)
+                != crate::BlockExpandGuard::Allow
+            {
                 return;
             }
             if let Some(br) = doc.block_records.get(&ins.block_name) {
@@ -954,7 +956,9 @@ fn collect_ole_tables_rec(
             }
         }
         EntityType::Insert(ins) => {
-            if stack.iter().any(|s| s == &ins.block_name) {
+            if crate::check_block_expand(depth, &ins.block_name, stack)
+                != crate::BlockExpandGuard::Allow
+            {
                 return;
             }
             if let Some(br) = doc.block_records.get(&ins.block_name) {

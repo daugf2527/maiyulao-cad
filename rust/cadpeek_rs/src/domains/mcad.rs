@@ -653,7 +653,9 @@ pub fn extract_pmi_from_doc(
                     }
                 }
                 // 2. Recurse into block definition for nested Text/MText/Tolerance/Dimension/Insert
-                if stack.iter().any(|s| s == &ins.block_name) {
+                if crate::check_block_expand(depth, &ins.block_name, stack)
+                    != crate::BlockExpandGuard::Allow
+                {
                     return;
                 }
                 if let Some(br) = doc.block_records.get(&ins.block_name) {

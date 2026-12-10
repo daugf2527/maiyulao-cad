@@ -99,7 +99,14 @@ def p_determinism(f):
 def p_paginate(f):
     full = cad("query", f, "--type", "ANY_TEXT", "--limit", "100000")
     paged, total = q_all(f, "ANY_TEXT", limit=13)
-    key = lambda e: (e.get("handle_hex"), e.get("etype"), e.get("text"), tuple(e.get("block_path") or []))
+    key = lambda e: (
+        e.get("handle_hex"),
+        e.get("etype"),
+        e.get("text"),
+        tuple(e.get("block_path") or []),
+        tuple(e.get("insert_handle_path") or []),
+        e.get("sub_id"),
+    )
     fk, pk = [key(e) for e in full["entities"]], [key(e) for e in paged]
     ins = cad("inspect", f)["inspect"]
     raw_types = collections.Counter(e["etype"] for e in full["entities"])

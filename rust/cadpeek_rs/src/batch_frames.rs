@@ -3138,7 +3138,7 @@ mod tests {
     use super::*;
 
     fn mk_entry(idx: usize, no: &str, title: &str, table_titles: Vec<&str>) -> CatalogEntry {
-        let mut fields = HashMap::new();
+        let mut fields = std::collections::BTreeMap::new();
         fields.insert("设计".to_string(), "张三".to_string());
         fields.insert("校核".to_string(), "李四".to_string());
         CatalogEntry {

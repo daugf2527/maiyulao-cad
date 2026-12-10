@@ -611,9 +611,9 @@ pub(crate) fn audit_doc_filtered_with_source(
     }
     let mut pending_dims: Vec<PendingDim> = Vec::new();
     let id_mat = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<&str>)> =
-        ents.iter().map(|&e| (e, id_mat, 1.0, 0, None)).collect();
-    while let Some((e, mat, sc_avg, depth, parent_ly)) = stack_mats.pop() {
+    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<&str>, Vec<String>)> =
+        ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
+    while let Some((e, mat, sc_avg, depth, parent_ly, ancestors)) = stack_mats.pop() {
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
@@ -623,7 +623,12 @@ pub(crate) fn audit_doc_filtered_with_source(
             e.common().layer.clone()
         };
         match e {
-            EntityType::Insert(ins) if depth < crate::MAX_BLOCK_DEPTH => {
+            EntityType::Insert(ins) => {
+                if crate::check_block_expand(depth, &ins.block_name, &ancestors)
+                    != crate::BlockExpandGuard::Allow
+                {
+                    continue;
+                }
                 if let Some(br) = doc.block_records.get(&ins.block_name) {
                     let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
                     let sx = mir * ins.x_scale();
@@ -648,9 +653,18 @@ pub(crate) fn audit_doc_filtered_with_source(
                         mat[2] * tx + mat[3] * ty + mat[5],
                     ];
                     let nsc = sc_avg * (0.5 * (sx.abs() + sy.abs()));
+                    let mut next_ancestors = ancestors;
+                    next_ancestors.push(ins.block_name.clone());
                     for &bh in &br.entity_handles {
                         if let Some(be) = doc.get_entity(bh) {
-                            stack_mats.push((be, nmat, nsc, depth + 1, Some(e.common().layer.as_str())));
+                            stack_mats.push((
+                                be,
+                                nmat,
+                                nsc,
+                                depth + 1,
+                                Some(e.common().layer.as_str()),
+                                next_ancestors.clone(),
+                            ));
                         }
                     }
                 }

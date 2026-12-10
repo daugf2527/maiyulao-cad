@@ -517,7 +517,7 @@ fn collect_xref_insert_boxes(
     stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    if depth >= crate::MAX_BLOCK_DEPTH || stack.iter().any(|s| s == &ins.block_name) {
+    if crate::check_block_expand(depth, &ins.block_name, stack) != crate::BlockExpandGuard::Allow {
         return;
     }
     let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
@@ -1625,14 +1625,15 @@ impl<'a> RichBuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) {
-        if depth >= crate::MAX_BLOCK_DEPTH || bname.is_empty() {
-            if depth >= crate::MAX_BLOCK_DEPTH {
+        match crate::check_block_expand(depth, bname, stack) {
+            crate::BlockExpandGuard::Allow => {}
+            crate::BlockExpandGuard::DepthExceeded => {
                 self.depth_truncated_count += 1;
+                return;
             }
-            return;
-        }
-        if stack.iter().any(|s| s == bname) {
-            return;
+            crate::BlockExpandGuard::CycleDetected | crate::BlockExpandGuard::EmptyName => {
+                return;
+            }
         }
         let br_opt = self.doc.block_records.get(bname);
         let is_xref_or_empty = br_opt

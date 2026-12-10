@@ -33,7 +33,7 @@ use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
@@ -45,6 +45,38 @@ pub const MAX_MINSERT_GRID: usize = 200;
 
 /// Unified nested BLOCK / XREF recursion depth cap across all traversal pipelines.
 pub const MAX_BLOCK_DEPTH: usize = 64;
+
+/// Result of the single-source-of-truth block recursion guard (`check_block_expand`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockExpandGuard {
+    Allow,
+    EmptyName,
+    DepthExceeded,
+    CycleDetected,
+}
+
+/// Unified depth & case-insensitive cycle check before descending into a block definition.
+///
+/// Convention: `depth` is the number of INSERT levels already entered (Model/PaperSpace = 0).
+/// Expanding levels `0..MAX_BLOCK_DEPTH` allows exactly `MAX_BLOCK_DEPTH` (64) nested INSERTs
+/// across every pipeline (`inspect`, `query`, `measure`, `render`, `audit`, domain packs).
+#[inline]
+pub(crate) fn check_block_expand(
+    depth: usize,
+    block_name: &str,
+    stack: &[String],
+) -> BlockExpandGuard {
+    if block_name.is_empty() {
+        return BlockExpandGuard::EmptyName;
+    }
+    if depth >= MAX_BLOCK_DEPTH {
+        return BlockExpandGuard::DepthExceeded;
+    }
+    if stack.iter().any(|s| s.eq_ignore_ascii_case(block_name)) {
+        return BlockExpandGuard::CycleDetected;
+    }
+    BlockExpandGuard::Allow
+}
 
 /// Normalized scale & unit context computed for a drawing sheet so thresholds scale cleanly
 /// from meter/inch layouts to millimeter detail sheets without hardcoded world-unit constants.
@@ -148,7 +180,7 @@ impl DrawingScaleContext {
                             out.push(att.height.abs() * scale_est);
                         }
                     }
-                    if depth < MAX_BLOCK_DEPTH && !stack.iter().any(|b| b == &ins.block_name) {
+                    if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                         if let Some(br) = doc.block_records.get(&ins.block_name) {
                             let child_s = scale_est
                                 * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
@@ -1005,11 +1037,12 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
         memo: &mut HashMap<String, u64>,
         visiting: &mut HashSet<String>,
     ) -> u64 {
-        if let Some(&v) = memo.get(name) {
+        let key = name.to_ascii_lowercase();
+        if let Some(&v) = memo.get(&key) {
             return v;
         }
         // Depth-limited or cyclic references are truncated by every pipeline; count them as 1.
-        if depth > MAX_BLOCK_DEPTH || !visiting.insert(name.to_string()) {
+        if depth > MAX_BLOCK_DEPTH || !visiting.insert(key.clone()) {
             return 1;
         }
         let mut total: u64 = 0;
@@ -1020,8 +1053,8 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
                 }
             }
         }
-        visiting.remove(name);
-        memo.insert(name.to_string(), total);
+        visiting.remove(&key);
+        memo.insert(key, total);
         total
     }
     let mut memo: HashMap<String, u64> = HashMap::new();
@@ -1934,7 +1967,7 @@ pub fn detect_ucs_deg(
                         vis_rots.push((att.rotation + parent_rot_rad).to_degrees().rem_euclid(360.0).round());
                     }
                 }
-                if depth < MAX_BLOCK_DEPTH && !stack.iter().any(|s| s == &ins.block_name) {
+                if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = doc.block_records.get(&ins.block_name) {
                         stack.push(ins.block_name.clone());
                         for &h in &br.entity_handles {
@@ -2569,7 +2602,8 @@ fn compute_block_bbox_rec(
     if let Some(&cached) = memo.get(block_name) {
         return cached;
     }
-    if depth >= MAX_BLOCK_DEPTH || !visiting.insert(block_name.to_string()) {
+    let visit_key = block_name.to_ascii_lowercase();
+    if depth >= MAX_BLOCK_DEPTH || !visiting.insert(visit_key.clone()) {
         return None;
     }
     let mut xmin = f64::INFINITY;
@@ -2610,7 +2644,7 @@ fn compute_block_bbox_rec(
             }
         }
     }
-    visiting.remove(block_name);
+    visiting.remove(&visit_key);
     let res = if count > 0 && is_finite_box((xmin, ymin, xmax, ymax)) {
         Some((xmin, ymin, xmax, ymax))
     } else {
@@ -2783,7 +2817,7 @@ fn expand_insert_boxes_rec(
     stack: &mut Vec<String>,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
-    if depth > MAX_BLOCK_DEPTH || stack.iter().any(|s| s == &ins.block_name) {
+    if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
         return;
     }
     let Some(br) = doc.block_records.get(&ins.block_name) else {
@@ -4021,7 +4055,7 @@ pub struct TitleBlockInfo {
     pub drawing_no: Option<String>,
     pub scale: Option<String>,
     pub date: Option<String>,
-    pub fields: HashMap<String, String>,
+    pub fields: BTreeMap<String, String>,
     pub raw_rows: Vec<String>,
     #[serde(default)]
     pub title_block_raw_cells: Vec<(String, String)>,
@@ -4408,7 +4442,7 @@ pub fn detect_unit_mismatch_for_doc(
                         out.push(s);
                     }
                 }
-                if !stack.iter().any(|s| s == &ins.block_name) {
+                if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = doc.block_records.get(&ins.block_name) {
                         stack.push(ins.block_name.clone());
                         for &bh in &br.entity_handles {
@@ -4464,9 +4498,9 @@ pub struct InspectOutput {
     pub bbox_outliers_excluded: usize,
     pub layouts: Vec<LayoutSummary>,
     pub rich_other_layouts: Vec<LayoutSummary>,
-    pub entity_types: HashMap<String, usize>,
-    pub layers_counts: HashMap<String, usize>,
-    pub aci_counts: HashMap<u16, usize>,
+    pub entity_types: BTreeMap<String, usize>,
+    pub layers_counts: BTreeMap<String, usize>,
+    pub aci_counts: BTreeMap<u16, usize>,
     pub texts: Vec<TextItem>,
     #[serde(skip_serializing)]
     pub text_rows: Vec<TextRowItem>,
@@ -4485,11 +4519,11 @@ pub struct InspectOutput {
     pub design_notes: Vec<DesignNoteBlock>,
     pub title_block: Option<TitleBlockInfo>,
     pub xrefs: Vec<String>,
-    pub has_3d: HashMap<String, usize>,
+    pub has_3d: BTreeMap<String, usize>,
     pub needs_oda_fallback: bool,
     pub oda_fallback_reason: Option<String>,
-    pub warning_counts: HashMap<String, usize>,
-    pub warning_samples: HashMap<String, Vec<String>>,
+    pub warning_counts: BTreeMap<String, usize>,
+    pub warning_samples: BTreeMap<String, Vec<String>>,
     /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
     #[serde(skip_serializing)]
     pub entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)>,
@@ -4505,6 +4539,8 @@ pub struct InspectOutput {
     #[serde(default)]
     pub depth_truncated_count: usize,
     #[serde(default)]
+    pub stitched_tokens_total: usize,
+    #[serde(default)]
     pub dynamic_fields: Vec<DynamicFieldItem>,
 }
 
@@ -4516,7 +4552,7 @@ pub struct BlockStatRow {
     pub count: usize,
     pub layers: Vec<String>,
     pub dynamic_count: usize,
-    pub sample_attribs: Vec<HashMap<String, String>>,
+    pub sample_attribs: Vec<BTreeMap<String, String>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -4525,7 +4561,7 @@ pub struct LayerStatRow {
     pub entity_count: usize,
     pub total_length: f64,
     pub closed_area: f64,
-    pub types: HashMap<String, usize>,
+    pub types: BTreeMap<String, usize>,
 }
 
 #[derive(Serialize, Clone)]
@@ -4570,11 +4606,10 @@ fn count_block_depth_truncated_rec(
     depth: usize,
     stack: &mut Vec<String>,
 ) -> usize {
-    if depth >= MAX_BLOCK_DEPTH {
-        return 1;
-    }
-    if stack.iter().any(|s| s.eq_ignore_ascii_case(block_name)) {
-        return 0;
+    match check_block_expand(depth, block_name, stack) {
+        BlockExpandGuard::DepthExceeded => return 1,
+        BlockExpandGuard::CycleDetected | BlockExpandGuard::EmptyName => return 0,
+        BlockExpandGuard::Allow => {}
     }
     let Some(br) = doc.block_records.get(block_name) else {
         return 0;
@@ -4644,15 +4679,15 @@ pub fn inspect_doc_rs(
     let mut visible_entities = 0usize;
     let mut proxy_fallback_extracted_count = 0usize;
     let mut unextracted_proxy_count = 0usize;
-    let mut entity_types: HashMap<String, usize> = HashMap::new();
-    let mut layers_counts: HashMap<String, usize> = HashMap::new();
-    let mut aci_counts: HashMap<u16, usize> = HashMap::new();
+    let mut entity_types: BTreeMap<String, usize> = BTreeMap::new();
+    let mut layers_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut aci_counts: BTreeMap<u16, usize> = BTreeMap::new();
     let mut texts: Vec<TextItem> = Vec::new();
     let mut dims: Vec<DimItem> = Vec::new();
     let mut native_tables: Vec<NativeTableItem> = Vec::new();
-    let mut has_3d: HashMap<String, usize> = HashMap::new();
-    let mut warning_counts: HashMap<String, usize> = HashMap::new();
-    let mut warning_samples: HashMap<String, Vec<String>> = HashMap::new();
+    let mut has_3d: BTreeMap<String, usize> = BTreeMap::new();
+    let mut warning_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut warning_samples: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
     let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
         Vec::with_capacity(ents.len());
@@ -5051,7 +5086,10 @@ pub fn inspect_doc_rs(
         out_tables: &mut Vec<NativeTableItem>,
         out_anchors: &mut Option<&mut Vec<GeomAnchorEntry>>,
     ) {
-        if depth > MAX_BLOCK_DEPTH || bname.is_empty() || stack.iter().any(|s| s == bname) {
+        if depth > MAX_BLOCK_DEPTH
+            || bname.is_empty()
+            || stack.iter().any(|s| s.eq_ignore_ascii_case(bname))
+        {
             return;
         }
         let Some(br) = doc.block_records.get(bname) else {
@@ -5554,6 +5592,42 @@ pub fn inspect_doc_rs(
                     });
                 }
             }
+            EntityType::AttributeDefinition(attdef) => {
+                if !attdef.flags.invisible {
+                    referenced_styles.insert(attdef.text_style.to_ascii_lowercase());
+                    let raw_val = if !attdef.default_value.trim().is_empty() {
+                        &attdef.default_value
+                    } else {
+                        &attdef.tag
+                    };
+                    let txt = decode_cad_text_with_font_rs(
+                        raw_val,
+                        style_font_name(&text_style_fonts, &attdef.text_style),
+                    )
+                    .trim()
+                    .to_string();
+                    if !txt.is_empty() {
+                        let (ox, oy) = ocs_xy(attdef.normal.z, attdef.insertion_point.x, attdef.insertion_point.y);
+                        let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
+                        let h_abs = attdef.height.abs().max(1e-4);
+                        let w_est = estimate_cad_text_width(&txt, h_abs, attdef.width_factor.abs().max(0.1));
+                        let cx = rx + 0.5 * w_est.max(h_abs * 0.5);
+                        let cy = ry + 0.5 * h_abs;
+                        texts.push(TextItem {
+                            x: r2(rx),
+                            y: r2(ry),
+                            cx,
+                            cy,
+                            text: txt,
+                            etype: "ATTDEF".to_string(),
+                            layer: ly,
+                            aci,
+                            height: r2(attdef.height),
+                            handle: Some(h_hex_str),
+                        });
+                    }
+                }
+            }
             EntityType::Insert(ins) => {
                 for att in &ins.attributes {
                     if att.flags.invisible {
@@ -5731,8 +5805,12 @@ pub fn inspect_doc_rs(
         }
     }
 
-    // Deduplicate nearby identical texts (scale-adaptive to glyph height) & stitch collinear single-char numeric tokens
-    let dedup_texts = dedup_and_stitch_texts_rs(texts);
+    // Deduplicate nearby identical texts & replace consumed single-char tokens for semantic
+    // analyzers (title block, grid tables, design notes, callouts), while keeping the lossless
+    // physical-entity + appended STITCHED_TOKEN list for `inspect.texts` so `inspect.texts_total`
+    // matches `query --type ANY_TEXT` losslessly.
+    let dedup_texts = dedup_and_stitch_texts_rs(texts.clone());
+    let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(texts);
     dims.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
 
     let xrefs: Vec<String> = doc
@@ -6189,7 +6267,7 @@ pub fn inspect_doc_rs(
         entity_types,
         layers_counts,
         aci_counts,
-        texts: dedup_texts,
+        texts: lossless_texts,
         text_rows,
         vertical_labels,
         callout_clusters,
@@ -6216,6 +6294,7 @@ pub fn inspect_doc_rs(
         missing_shx_fonts,
         unit_mismatch_warning,
         depth_truncated_count,
+        stitched_tokens_total,
         dynamic_fields,
     })
 }
@@ -6399,12 +6478,20 @@ fn looks_like_stitched_numeric_value(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':'))
 }
 
+#[inline]
+pub(crate) fn is_stitchable_text_etype(etype: &str) -> bool {
+    matches!(
+        etype,
+        "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "ACAD_PROXY_TEXT"
+    )
+}
+
 pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>, Vec<TextItem>) {
     let mut single_indices: Vec<usize> = texts
         .iter()
         .enumerate()
         .filter_map(|(i, t)| {
-            (t.etype != "ACAD_TABLE_CELL"
+            (is_stitchable_text_etype(&t.etype)
                 && t.height.abs() > 1e-6
                 && is_single_numeric_token_char(&t.text))
             .then_some(i)
@@ -6420,6 +6507,7 @@ pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>,
             .x
             .total_cmp(&texts[b].x)
             .then_with(|| texts[a].y.total_cmp(&texts[b].y))
+            .then_with(|| texts[a].handle.cmp(&texts[b].handle))
     });
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let compatible = |a: usize, b: usize| -> Option<(f64, f64)> {
@@ -6627,6 +6715,39 @@ fn stitch_collinear_numeric_tokens(texts: &mut Vec<TextItem>) {
             .then_with(|| a.handle.cmp(&b.handle))
     });
     *texts = kept;
+}
+
+fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextItem>, usize) {
+    let mut existing_set: HashSet<(i64, i64, String)> = HashSet::with_capacity(texts.len());
+    for t in &texts {
+        let s = t.text.trim();
+        if !s.is_empty() {
+            existing_set.insert((
+                (t.cx * 10.0).round() as i64,
+                (t.cy * 10.0).round() as i64,
+                s.to_string(),
+            ));
+        }
+    }
+    let (_, added) = collect_stitched_numeric_tokens(&texts);
+    let mut stitched_added = 0usize;
+    for st in added {
+        let key = (
+            (st.cx * 10.0).round() as i64,
+            (st.cy * 10.0).round() as i64,
+            st.text.clone(),
+        );
+        if existing_set.insert(key) {
+            texts.push(st);
+            stitched_added += 1;
+        }
+    }
+    texts.sort_by(|a, b| {
+        b.y.total_cmp(&a.y)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.handle.cmp(&b.handle))
+    });
+    (texts, stitched_added)
 }
 
 fn dedup_and_stitch_texts_rs(mut texts: Vec<TextItem>) -> Vec<TextItem> {
@@ -7320,7 +7441,7 @@ fn extract_grid_tables_rs(
                 }
             }
             EntityType::Insert(ins) => {
-                if stack.iter().any(|s| s == &ins.block_name) {
+                if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
                     return;
                 }
                 if let Some(br) = doc.block_records.get(&ins.block_name) {
@@ -8337,7 +8458,7 @@ fn extract_title_block_rs(
         }
     }
 
-    let mut fields: HashMap<String, String> = HashMap::new();
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_cells: Vec<(String, String)> = Vec::new();
     let raw_rows: Vec<String>;
     let tb_bbox: [f64; 4];
@@ -8927,13 +9048,13 @@ pub fn stats_impl_with_measure_opts(
         count: usize,
         layers: HashSet<String>,
         dynamic_count: usize,
-        sample_attribs: Vec<HashMap<String, String>>,
+        sample_attribs: Vec<BTreeMap<String, String>>,
     }
     struct LyAcc {
         entity_count: usize,
         total_length: f64,
         closed_area: f64,
-        types: HashMap<String, usize>,
+        types: BTreeMap<String, usize>,
     }
 
     let mut blk_map: HashMap<String, BlkAcc> = HashMap::new();
@@ -8986,7 +9107,7 @@ pub fn stats_impl_with_measure_opts(
             entity_count: 0,
             total_length: 0.0,
             closed_area: 0.0,
-            types: HashMap::new(),
+            types: BTreeMap::new(),
         });
         lacc.entity_count += 1;
         lacc.total_length += elen;
@@ -9122,17 +9243,22 @@ pub struct SearchOutput {
     pub hits: Vec<SearchHit>,
 }
 
+#[inline]
+pub(crate) fn canonical_entity_type(raw: &str) -> &str {
+    match raw {
+        "dim" => "dimension",
+        "mleader" => "multileader",
+        "native_table" => "acad_table",
+        other => other,
+    }
+}
+
 pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &HashSet<String>) -> bool {
     if allowed_types.is_empty() {
         return true;
     }
     let actual = actual_etype.trim().to_ascii_lowercase();
-    let canonical = match actual.as_str() {
-        "dim" => "dimension",
-        "mleader" => "multileader",
-        "native_table" => "acad_table",
-        other => other,
-    };
+    let canonical = canonical_entity_type(&actual);
     if allowed_types.contains("any_text")
         && matches!(
             canonical,
@@ -9144,6 +9270,7 @@ pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &Has
                 | "tolerance"
                 | "multileader"
                 | "acad_table_cell"
+                | "acad_table_field"
                 | "acad_proxy_text"
                 | "vertical_label"
                 | "callout_cluster"
@@ -9153,12 +9280,8 @@ pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &Has
         return true;
     }
     allowed_types.iter().any(|t| {
-        let want = match t.trim().to_ascii_lowercase().as_str() {
-            "dim" => "dimension".to_string(),
-            "mleader" => "multileader".to_string(),
-            "native_table" => "acad_table".to_string(),
-            other => other.to_string(),
-        };
+        let low = t.trim().to_ascii_lowercase();
+        let want = canonical_entity_type(&low);
         want == canonical || want == actual
     })
 }
@@ -10550,6 +10673,124 @@ mod tests {
     }
 
     #[test]
+    fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_phase1_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1. Repeated block insertions -> distinct insert_handle_path, plus multiline MTEXT parity
+        let blk_dxf = dir.join("instances_and_mtext.dxf");
+        let dxf_body = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nBLOCKS\n",
+            "0\nBLOCK\n8\n0\n2\nUNIT_BLK\n70\n0\n10\n0\n20\n0\n30\n0\n3\nUNIT_BLK\n1\n\n",
+            "0\nTEXT\n8\n0\n10\n1\n20\n1\n30\n0\n40\n2.5\n1\nPUMP\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n",
+            "0\nENDBLK\n8\n0\n",
+            "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            "0\nINSERT\n8\n0\n2\nUNIT_BLK\n10\n0\n20\n0\n30\n0\n",
+            "0\nINSERT\n8\n0\n2\nUNIT_BLK\n10\n50\n20\n0\n30\n0\n",
+            "0\nMTEXT\n8\n0\n10\n0\n20\n30\n30\n0\n40\n3.0\n1\nLineA\\PLineB\n",
+            // Two overlapping identical TEXTs (distinct handles) must remain lossless in both inspect & query
+            "0\nTEXT\n8\n0\n10\n20\n20\n20\n30\n0\n40\n2.5\n1\nDUP_LABEL\n",
+            "0\nTEXT\n8\n0\n10\n20\n20\n20\n30\n0\n40\n2.5\n1\nDUP_LABEL\n",
+            // Collinear DIMENSION entities (6, 5, 5) must NOT be fabricated into STITCHED_TOKEN "655"
+            "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n10\n31\n0\n70\n32\n1\n6\n13\n0\n23\n0\n33\n0\n14\n6\n24\n0\n34\n0\n",
+            "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n13\n31\n0\n70\n32\n1\n5\n13\n0\n23\n0\n33\n0\n14\n5\n24\n0\n34\n0\n",
+            "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n16\n31\n0\n70\n32\n1\n5\n13\n0\n23\n0\n33\n0\n14\n5\n24\n0\n34\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        std::fs::write(&blk_dxf, dxf_body).unwrap();
+        let p_str = blk_dxf.to_string_lossy().to_string();
+
+        let ins = inspect_impl(&p_str, "Model", false).unwrap();
+        let q = crate::scene_ir::query_scene_entities_rs_opts(
+            &p_str,
+            "Model",
+            false,
+            None,
+            &[],
+            &["ANY_TEXT".to_string()],
+            None,
+            false,
+            1000,
+        )
+        .unwrap();
+
+        // inspect.texts.len() == query ANY_TEXT total (2 PUMP + 1 MTEXT + 2 DUP_LABEL = 5)
+        assert_eq!(ins.texts.len(), q.total, "inspect.texts vs query ANY_TEXT total mismatch");
+        assert_eq!(q.total, 5);
+        // No fabricated "655" from DIMENSIONs
+        assert!(
+            !q.entities.iter().any(|e| e.etype == "STITCHED_TOKEN"),
+            "DIMENSIONs must not be stitched into STITCHED_TOKEN: {:?}",
+            q.entities
+        );
+        // Multiline MTEXT preserves '\n' identically in inspect and query
+        assert!(ins.texts.iter().any(|t| t.text == "LineA\nLineB"));
+        assert!(q.entities.iter().any(|e| e.text.as_deref() == Some("LineA\nLineB")));
+        // Repeated block instances have distinct insert_handle_path
+        let pump_paths: HashSet<Vec<String>> = q
+            .entities
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("PUMP"))
+            .map(|e| e.insert_handle_path.clone())
+            .collect();
+        assert_eq!(pump_paths.len(), 2, "repeated INSERTs must yield distinct insert_handle_path");
+        assert!(pump_paths.iter().all(|p| p.len() == 1 && !p[0].is_empty()));
+
+        // 2. Measure serialization is byte-for-byte deterministic across runs
+        let s1 = serde_json::to_string(&stats_impl(&p_str, "Model", false, None, None).unwrap()).unwrap();
+        let s2 = serde_json::to_string(&stats_impl(&p_str, "Model", false, None, None).unwrap()).unwrap();
+        assert_eq!(s1, s2);
+
+        // 3. Deep block nesting (200 levels) agrees across inspect.bbox, query, and measure (all 64 levels)
+        let mut blocks = String::new();
+        for i in 0..200usize {
+            let next = if i < 199 {
+                format!("0\nINSERT\n8\n0\n2\nN{}\n10\n0.1\n20\n0\n30\n0\n", i + 1)
+            } else {
+                String::new()
+            };
+            blocks.push_str(&format!(
+                "0\nBLOCK\n8\n0\n2\nN{i}\n70\n0\n10\n0\n20\n0\n30\n0\n3\nN{i}\n1\n\n\
+                 0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n{next}0\nENDBLK\n8\n0\n"
+            ));
+        }
+        let deep_dxf = dir.join("deep200.dxf");
+        std::fs::write(
+            &deep_dxf,
+            format!(
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
+                 0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+                 0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nN0\n10\n0\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n"
+            ),
+        )
+        .unwrap();
+        let dp = deep_dxf.to_string_lossy().to_string();
+        let dins = inspect_impl(&dp, "Model", false).unwrap();
+        let dq = crate::scene_ir::query_scene_entities_rs_opts(
+            &dp, "Model", false, None, &[], &[], None, false, 1000,
+        )
+        .unwrap();
+        let dstat = stats_impl(&dp, "Model", false, None, None).unwrap();
+        assert_eq!(dq.total, MAX_BLOCK_DEPTH);
+        assert!((dstat.total_linear_length - (MAX_BLOCK_DEPTH as f64)).abs() < 1e-3);
+        let expected_w = (MAX_BLOCK_DEPTH - 1) as f64 * 0.1 + 1.0; // 6.3 + 1.0 = 7.3
+        let bb = dins.bbox.expect("deep bbox");
+        assert!(
+            (bb.width - expected_w).abs() < 1e-3,
+            "inspect.bbox width {} != expected 64-level width {}",
+            bb.width,
+            expected_w
+        );
+        assert_eq!(dins.depth_truncated_count, 1);
+        assert_eq!(dq.depth_truncated_count, 1);
+        assert_eq!(dstat.depth_truncated_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_single_text_and_mtext_visual_bbox() {
         let doc = CadDocument::new();
         let blk_bboxes = HashMap::new();
@@ -10678,9 +10919,9 @@ mod tests {
             bbox_outliers_excluded: 0,
             layouts: Vec::new(),
             rich_other_layouts: Vec::new(),
-            entity_types: HashMap::new(),
-            layers_counts: HashMap::new(),
-            aci_counts: HashMap::new(),
+            entity_types: BTreeMap::new(),
+            layers_counts: BTreeMap::new(),
+            aci_counts: BTreeMap::new(),
             texts: vec![TextItem {
                 x: 10.0,
                 y: 20.0,
@@ -10755,11 +10996,11 @@ mod tests {
             }],
             title_block: None,
             xrefs: Vec::new(),
-            has_3d: HashMap::new(),
+            has_3d: BTreeMap::new(),
             needs_oda_fallback: false,
             oda_fallback_reason: None,
-            warning_counts: HashMap::new(),
-            warning_samples: HashMap::new(),
+            warning_counts: BTreeMap::new(),
+            warning_samples: BTreeMap::new(),
             entity_rows: Vec::new(),
             geodata: None,
             diagonal_headers: Vec::new(),
@@ -10769,6 +11010,7 @@ mod tests {
             missing_shx_fonts: Vec::new(),
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
+            stitched_tokens_total: 0,
             dynamic_fields: Vec::new(),
         };
 

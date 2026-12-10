@@ -26,7 +26,7 @@ use i_overlay::float::overlay::FloatOverlay;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -825,182 +825,11 @@ pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {
     crate::decode_cad_text_with_font_rs(raw, font_name)
 }
 
-fn map_unicode_superscript(s: &str) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        let mapped = match ch {
-            '0' => '⁰',
-            '1' => '¹',
-            '2' => '²',
-            '3' => '³',
-            '4' => '⁴',
-            '5' => '⁵',
-            '6' => '⁶',
-            '7' => '⁷',
-            '8' => '⁸',
-            '9' => '⁹',
-            '+' => '⁺',
-            '-' => '⁻',
-            '=' => '⁼',
-            '(' => '⁽',
-            ')' => '⁾',
-            'n' => 'ⁿ',
-            'i' => 'ⁱ',
-            _ => return None,
-        };
-        out.push(mapped);
-    }
-    Some(out)
-}
-
-fn map_unicode_subscript(s: &str) -> Option<String> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        let mapped = match ch {
-            '0' => '₀',
-            '1' => '₁',
-            '2' => '₂',
-            '3' => '₃',
-            '4' => '₄',
-            '5' => '₅',
-            '6' => '₆',
-            '7' => '₇',
-            '8' => '₈',
-            '9' => '₉',
-            '+' => '₊',
-            '-' => '₋',
-            '=' => '₌',
-            '(' => '₍',
-            ')' => '₎',
-            _ => return None,
-        };
-        out.push(mapped);
-    }
-    Some(out)
-}
-
 /// Strip MTEXT control codes while decoding CAD escapes using `font_name`.
+/// Delegates to `crate::strip_mtext_formatting_with_font` as the single source of truth so
+/// `inspect` and `query` agree on `\P` line breaks, `\S` stacked tolerances, and lowercase codes.
 pub fn strip_mtext_formatting_for_font(raw: &str, font_name: &str) -> String {
-    let decoded = decode_cad_text_for_font(raw, font_name);
-    let chars: Vec<char> = decoded.chars().collect();
-    let mut out = String::with_capacity(decoded.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '{' || c == '}' {
-            i += 1;
-            continue;
-        }
-        if c == '\\' && i + 1 < chars.len() {
-            let n = chars[i + 1];
-            match n {
-                'P' | 'p' => {
-                    if n == 'p' {
-                        i += 2;
-                        while i < chars.len() && chars[i] != ';' {
-                            i += 1;
-                        }
-                        if i < chars.len() {
-                            i += 1;
-                        }
-                    } else {
-                        out.push(' ');
-                        i += 2;
-                    }
-                    continue;
-                }
-                '~' => {
-                    out.push(' ');
-                    i += 2;
-                    continue;
-                }
-                '\\' | '{' | '}' => {
-                    out.push(n);
-                    i += 2;
-                    continue;
-                }
-                'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {
-                    i += 2;
-                    continue;
-                }
-                'S' => {
-                    i += 2;
-                    let start = i;
-                    while i < chars.len() && chars[i] != ';' {
-                        i += 1;
-                    }
-                    let frac: String = chars[start..i].iter().collect();
-                    let cleaned = if let Some((num, den)) = frac.split_once('^') {
-                        let nt = num.trim();
-                        let dt = den.trim();
-                        if dt.is_empty() {
-                            map_unicode_superscript(nt).unwrap_or_else(|| nt.to_string())
-                        } else if nt.is_empty() {
-                            map_unicode_subscript(dt).unwrap_or_else(|| dt.to_string())
-                        } else if let (Some(pos), Some(neg)) =
-                            (nt.strip_prefix('+'), dt.strip_prefix('-'))
-                        {
-                            if !pos.is_empty() && pos == neg {
-                                format!("±{}", pos)
-                            } else {
-                                format!("{}/{}", nt, dt)
-                            }
-                        } else {
-                            format!("{}/{}", nt, dt)
-                        }
-                    } else if let Some((num, den)) = frac.split_once('#') {
-                        let nt = num.trim();
-                        let dt = den.trim();
-                        if dt.is_empty() {
-                            map_unicode_superscript(nt).unwrap_or_else(|| nt.to_string())
-                        } else {
-                            format!("{}/{}", nt, dt)
-                        }
-                    } else {
-                        frac.trim().to_string()
-                    };
-                    out.push_str(&cleaned);
-                    if i < chars.len() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                'f' | 'F' | 'H' | 'C' | 'c' | 'W' | 'T' | 'Q' | 'A' | 'N' => {
-                    i += 2;
-                    while i < chars.len() && chars[i] != ';' {
-                        i += 1;
-                    }
-                    if i < chars.len() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    let mut collapsed = String::with_capacity(out.len());
-    let mut prev_ws = true;
-    for ch in out.chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                collapsed.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            collapsed.push(ch);
-            prev_ws = false;
-        }
-    }
-    collapsed.trim().to_string()
+    crate::strip_mtext_formatting_with_font(raw, font_name)
 }
 
 fn format_cad_num(v: f64) -> String {
@@ -1131,7 +960,7 @@ pub fn collect_missing_shx_fonts(doc: &CadDocument, shx_dirs: &[PathBuf]) -> Vec
 // 6. NormalizedScene + SceneRTree + 8-Slot LRU Cache (SCENE_CACHE)
 // ===========================================================================
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SceneEntity {
     pub handle: u64,
     pub handle_hex: String,
@@ -1139,6 +968,14 @@ pub struct SceneEntity {
     pub layer: String,
     pub space: String,
     pub block_path: Vec<String>,
+    /// Chain of INSERT instance handles from outermost to innermost (with `[row,col]` for MINSERT
+    /// grids) so repeated insertions of the same block are uniquely identifiable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insert_handle_path: Vec<String>,
+    /// Sub-entity discriminator when one CAD entity emits multiple logical items (e.g.
+    /// `ACAD_TABLE_CELL` -> `"r{row}c{col}"`, `ACAD_PROXY_TEXT` -> `"t{idx}"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_id: Option<String>,
     pub bbox: [f64; 4],
     pub text: Option<String>,
     pub points: Vec<[f64; 2]>,
@@ -1171,7 +1008,7 @@ pub struct BlockInstanceRow {
     pub minsert_row: u16,
     pub minsert_col: u16,
     pub bbox: [f64; 4],
-    pub attribs: HashMap<String, String>,
+    pub attribs: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1714,6 +1551,7 @@ struct BuildCtx<'a> {
     xrefs: &'a HashMap<String, &'a crate::fidelity_ext::ResolvedXref>,
     entities: Vec<SceneEntity>,
     block_instances: Vec<BlockInstanceRow>,
+    insert_handle_stack: Vec<String>,
     truncated: bool,
     depth_truncated_count: usize,
 }
@@ -1753,7 +1591,7 @@ impl<'a> BuildCtx<'a> {
         true
     }
 
-    fn push_entity(&mut self, ent: SceneEntity, clips: &[ActiveClip<'a>]) {
+    fn push_entity(&mut self, mut ent: SceneEntity, clips: &[ActiveClip<'a>]) {
         if !clips.is_empty() {
             if ent.points.len() == 1 {
                 if !self.point_passes_clips(clips, ent.points[0][0], ent.points[0][1]) {
@@ -1762,6 +1600,9 @@ impl<'a> BuildCtx<'a> {
             } else if !self.passes_clips(clips, self.xclip, ent.bbox) {
                 return;
             }
+        }
+        if ent.insert_handle_path.is_empty() && !self.insert_handle_stack.is_empty() {
+            ent.insert_handle_path = self.insert_handle_stack.clone();
         }
         self.entities.push(ent);
     }
@@ -1832,6 +1673,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: rot_deg,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -1859,6 +1701,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -1918,6 +1761,7 @@ impl<'a> BuildCtx<'a> {
                         closed,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -1959,6 +1803,7 @@ impl<'a> BuildCtx<'a> {
                         closed,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2011,6 +1856,7 @@ impl<'a> BuildCtx<'a> {
                         closed: true,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2066,6 +1912,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2125,6 +1972,7 @@ impl<'a> BuildCtx<'a> {
                         closed,
                         height: 0.0,
                         rotation_deg: rot.to_degrees(),
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2168,6 +2016,7 @@ impl<'a> BuildCtx<'a> {
                         closed,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2207,6 +2056,7 @@ impl<'a> BuildCtx<'a> {
                         closed: true,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2243,6 +2093,7 @@ impl<'a> BuildCtx<'a> {
                         closed: true,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2273,6 +2124,7 @@ impl<'a> BuildCtx<'a> {
                         closed: true,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2352,6 +2204,7 @@ impl<'a> BuildCtx<'a> {
                                 closed: false,
                                 height: h,
                                 rotation_deg: effective_text_rotation_rad(&mat, attdef.normal.z, attdef.rotation).to_degrees(),
+                                ..Default::default()
                             },
                             clips,
                         );
@@ -2412,6 +2265,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2441,6 +2295,7 @@ impl<'a> BuildCtx<'a> {
                         closed: true,
                         height: 0.0,
                         rotation_deg: shp.rotation.to_degrees(),
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2490,6 +2345,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2525,6 +2381,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2549,6 +2406,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2573,6 +2431,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2601,6 +2460,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: 0.0,
                         rotation_deg: 0.0,
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2639,7 +2499,6 @@ impl<'a> BuildCtx<'a> {
                             let cell_bb = bbox_from_points(&c_pts).unwrap_or(bbox);
                             let cx = 0.5 * (cell_bb[0] + cell_bb[2]);
                             let cy = 0.5 * (cell_bb[1] + cell_bb[3]);
-                            let _ = r_idx;
                             self.push_entity(
                                 SceneEntity {
                                     handle,
@@ -2648,6 +2507,7 @@ impl<'a> BuildCtx<'a> {
                                     layer: eff_layer.clone(),
                                     space: space.to_string(),
                                     block_path: block_path.to_vec(),
+                                    sub_id: Some(format!("r{r_idx}c{c_idx}")),
                                     bbox: cell_bb,
                                     text: Some(ctxt),
                                     points: vec![[cx, cy]],
@@ -2656,6 +2516,7 @@ impl<'a> BuildCtx<'a> {
                                     closed: false,
                                     height: (rh * mat.scale_est()).abs(),
                                     rotation_deg: 0.0,
+                                    ..Default::default()
                                 },
                                 clips,
                             );
@@ -2737,6 +2598,7 @@ impl<'a> BuildCtx<'a> {
                                 closed: is_closed,
                                 height: 0.0,
                                 rotation_deg: 0.0,
+                                ..Default::default()
                             },
                             clips,
                         );
@@ -2795,6 +2657,7 @@ impl<'a> BuildCtx<'a> {
                         closed: false,
                         height: h,
                         rotation_deg: rot_rad.to_degrees(),
+                        ..Default::default()
                     },
                     clips,
                 );
@@ -2894,6 +2757,7 @@ impl<'a> BuildCtx<'a> {
                                 closed,
                                 height: 0.0,
                                 rotation_deg: dec.rotation_deg.unwrap_or(0.0),
+                                ..Default::default()
                             },
                             clips,
                         );
@@ -2942,6 +2806,7 @@ impl<'a> BuildCtx<'a> {
                                             closed: false,
                                             height: 0.0,
                                             rotation_deg: 0.0,
+                                            ..Default::default()
                                         },
                                         clips,
                                     );
@@ -2949,7 +2814,7 @@ impl<'a> BuildCtx<'a> {
                             }
                         }
                         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
-                        for (tx, ty, th, raw_txt) in &pf.texts {
+                        for (t_idx, (tx, ty, th, raw_txt)) in pf.texts.iter().enumerate() {
                             let clean = strip_mtext_formatting_for_font(raw_txt, "");
                             if clean.is_empty() || !tx.is_finite() || !ty.is_finite() {
                                 continue;
@@ -2971,6 +2836,7 @@ impl<'a> BuildCtx<'a> {
                                     layer: eff_layer.clone(),
                                     space: space.to_string(),
                                     block_path: block_path.to_vec(),
+                                    sub_id: Some(format!("t{t_idx}")),
                                     bbox: tb,
                                     text: Some(clean),
                                     points: vec![[wx, wy]],
@@ -2979,6 +2845,7 @@ impl<'a> BuildCtx<'a> {
                                     closed: false,
                                     height: h,
                                     rotation_deg: 0.0,
+                                    ..Default::default()
                                 },
                                 clips,
                             );
@@ -3016,6 +2883,7 @@ impl<'a> BuildCtx<'a> {
                                                 closed: false,
                                                 height: 0.0,
                                                 rotation_deg: 0.0,
+                                                ..Default::default()
                                             },
                                             clips,
                                         );
@@ -3060,6 +2928,7 @@ impl<'a> BuildCtx<'a> {
                                 closed: false,
                                 height: 0.0,
                                 rotation_deg: 0.0,
+                                ..Default::default()
                             },
                             clips,
                         );
@@ -3115,6 +2984,7 @@ impl<'a> BuildCtx<'a> {
                 closed,
                 height: 0.0,
                 rotation_deg: 0.0,
+                ..Default::default()
             },
             clips,
         );
@@ -3165,6 +3035,7 @@ impl<'a> BuildCtx<'a> {
                 closed,
                 height: 0.0,
                 rotation_deg: 0.0,
+                ..Default::default()
             },
             clips,
         );
@@ -3241,6 +3112,7 @@ impl<'a> BuildCtx<'a> {
                 closed: false,
                 height: h,
                 rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
             },
             clips,
         );
@@ -3301,6 +3173,7 @@ impl<'a> BuildCtx<'a> {
                 closed: false,
                 height: h,
                 rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
             },
             clips,
         );
@@ -3373,6 +3246,7 @@ impl<'a> BuildCtx<'a> {
                 closed: false,
                 height: h,
                 rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
             },
             clips,
         );
@@ -3453,6 +3327,7 @@ impl<'a> BuildCtx<'a> {
                 closed: false,
                 height: 0.0,
                 rotation_deg: rot_rad.to_degrees(),
+                ..Default::default()
             },
             clips,
         );
@@ -3472,13 +3347,17 @@ impl<'a> BuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) -> Option<[f64; 4]> {
-        if depth >= MAX_BLOCK_DEPTH || stack.iter().any(|s| s.eq_ignore_ascii_case(&ins.block_name))
-        {
-            self.truncated = true;
-            if depth >= MAX_BLOCK_DEPTH {
+        match crate::check_block_expand(depth, &ins.block_name, stack) {
+            crate::BlockExpandGuard::Allow => {}
+            crate::BlockExpandGuard::DepthExceeded => {
+                self.truncated = true;
                 self.depth_truncated_count += 1;
+                return None;
             }
-            return None;
+            crate::BlockExpandGuard::CycleDetected | crate::BlockExpandGuard::EmptyName => {
+                self.truncated = true;
+                return None;
+            }
         }
         let br = self.doc.block_records.get(&ins.block_name)?;
         let base_pt = (br.base_point.x, br.base_point.y);
@@ -3492,7 +3371,7 @@ impl<'a> BuildCtx<'a> {
         let rows = raw_rows.min(MAX_MINSERT_DIM);
         let cols = raw_cols.min(MAX_MINSERT_DIM);
 
-        let mut attribs_map: HashMap<String, String> = HashMap::new();
+        let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
         for att in &ins.attributes {
             let font = resolve_style_font(self.style_fonts, &att.text_style);
             let val = decode_cad_text_for_font(&att.value, font)
@@ -3530,6 +3409,12 @@ impl<'a> BuildCtx<'a> {
 
         for r in 0..rows {
             for c in 0..cols {
+                let inst_id = if rows > 1 || cols > 1 {
+                    format!("{handle_hex}[{r},{c}]")
+                } else {
+                    handle_hex.clone()
+                };
+                self.insert_handle_stack.push(inst_id);
                 let sub_mat = parent_mat.mul(&SceneMat2D::from_insert(ins, base_pt, r, c));
                 let (wx, wy) = sub_mat.apply(base_pt.0, base_pt.1);
                 let mut inst_bb: Option<[f64; 4]> = None;
@@ -3552,6 +3437,7 @@ impl<'a> BuildCtx<'a> {
                         xrefs: &child_xref_map,
                         entities: Vec::new(),
                         block_instances: Vec::new(),
+                        insert_handle_stack: self.insert_handle_stack.clone(),
                         truncated: false,
                         depth_truncated_count: 0,
                     };
@@ -3698,6 +3584,7 @@ impl<'a> BuildCtx<'a> {
                     bbox: final_bb,
                     attribs: attribs_map.clone(),
                 });
+                self.insert_handle_stack.pop();
             }
         }
 
@@ -3869,7 +3756,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
         let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
         let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
         existing_set.insert(((cx * 10.0).round() as i64, (cy * 10.0).round() as i64, t.to_string()));
-        if crate::is_single_numeric_token_char(t) {
+        if crate::is_stitchable_text_etype(&ent.etype) && crate::is_single_numeric_token_char(t) {
             let h = if ent.height.is_finite() && ent.height.abs() > 1e-6 {
                 ent.height.abs()
             } else {
@@ -3934,6 +3821,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
             closed: false,
             height: h,
             rotation_deg: 0.0,
+            ..Default::default()
         });
     }
 }
@@ -3999,6 +3887,7 @@ pub fn build_normalized_scene_with_opts(
         xrefs: &xref_map,
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),
+        insert_handle_stack: Vec::with_capacity(MAX_BLOCK_DEPTH + 1),
         truncated: false,
         depth_truncated_count: 0,
     };
@@ -4436,6 +4325,8 @@ pub fn query_scene_entities_in_scene_paged(
         by.total_cmp(&ay)
             .then_with(|| ax.total_cmp(&bx))
             .then_with(|| ea.handle_hex.cmp(&eb.handle_hex))
+            .then_with(|| ea.insert_handle_path.cmp(&eb.insert_handle_path))
+            .then_with(|| ea.sub_id.cmp(&eb.sub_id))
             .then_with(|| ia.cmp(&ib))
     });
 
