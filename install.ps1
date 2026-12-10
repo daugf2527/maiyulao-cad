@@ -9,10 +9,18 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Repo = "daugf2527/maiyulao-cad"
-$FallbackVersion = "v8.0.2"
+$FallbackVersion = "v10.0.0"
 
 # Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
 $BuiltinSha256 = @{
+    "v10.0.0" = @{
+        "maiyulao-cad-v10.0.0-android-aarch64.tar.gz" = "e3c78bd2b06e663435a0c7fb0e71de0ffa3de89826da74852c88764a83ebc660"
+        "maiyulao-cad-v10.0.0-darwin-arm64.tar.gz"    = "27818a793faabd08303aea69d6b9092287f630af20284d5664ec4a92b9edf458"
+        "maiyulao-cad-v10.0.0-darwin-x86_64.tar.gz"   = "507dbca89badb061a1f56db407adb4e780cb5ca8605464416bee91e088bafb4f"
+        "maiyulao-cad-v10.0.0-linux-aarch64.tar.gz"   = "5432a27931f2875d140984ad0ca9e0df26f1fa143ae68ac57e368f8b4db578b9"
+        "maiyulao-cad-v10.0.0-linux-x86_64.tar.gz"    = "e74c7681962760e3b4344418d71ee81bade0e4f3211d122bbb4606f65253e474"
+        "maiyulao-cad-v10.0.0-windows-x86_64.zip"     = "8b0bb3e43e72c0cb8c16513380a5a09be245aadc471206ea21eba430fe5022ea"
+    }
     "v8.0.2" = @{
         "maiyulao-cad-v8.0.2-android-aarch64.tar.gz" = "3f5e0e6c3c0e4b758c29288aac3ff675a5265f80c951776656fd07c0d3ba8feb"
         "maiyulao-cad-v8.0.2-darwin-arm64.tar.gz"    = "8fc2b9ec07bc067d35519883dca3e6ef1dabe5ec2364c21b7954c35cd6666ebe"
