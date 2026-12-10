@@ -19,3 +19,4 @@ outputs/
 node_modules/
 npm/vendor/
 dist_release/
+.oracle_eval/
