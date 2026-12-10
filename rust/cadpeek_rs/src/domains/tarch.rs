@@ -19,84 +19,10 @@ use acadrust::entities::ExtendedEntityData;
 use acadrust::{CadDocument, EntityType};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TarchEntityKind {
-    Axis,
-    Wall,
-    Opening,
-    Column,
-    Elevation,
-    Other,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TarchDecodedEntity {
-    pub handle: String,
-    pub dxf_class: String,
-    pub kind: TarchEntityKind,
-    pub layer: String,
-    pub has_proxy_graphics: bool,
-    pub decoded_from: &'static str,
-    pub experimental_heuristic: bool,
-    pub start: Option<[f64; 2]>,
-    pub end: Option<[f64; 2]>,
-    pub center: Option<[f64; 2]>,
-    pub width: Option<f64>,
-    pub height: Option<f64>,
-    pub thickness: Option<f64>,
-    pub rotation_deg: Option<f64>,
-    pub label: Option<String>,
-}
-
-impl TarchDecodedEntity {
-    /// Compute a conservative 2D world bounding box for this decoded TianZheng entity.
-    pub fn bbox_2d(&self) -> Option<(f64, f64, f64, f64)> {
-        match self.kind {
-            TarchEntityKind::Wall => {
-                let (a, b) = (self.start?, self.end?);
-                let pad = self.thickness.unwrap_or(200.0).abs().max(1.0) * 0.5;
-                Some((
-                    a[0].min(b[0]) - pad,
-                    a[1].min(b[1]) - pad,
-                    a[0].max(b[0]) + pad,
-                    a[1].max(b[1]) + pad,
-                ))
-            }
-            TarchEntityKind::Axis => {
-                let (a, b) = (self.start?, self.end?);
-                Some((a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])))
-            }
-            TarchEntityKind::Column => {
-                let c = self.center?;
-                let hw = self.width.unwrap_or(400.0).abs().max(1.0) * 0.5;
-                let hh = self.height.unwrap_or(hw * 2.0).abs().max(1.0) * 0.5;
-                let r = hw.hypot(hh);
-                Some((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
-            }
-            TarchEntityKind::Opening => {
-                let c = self.center?;
-                let hw = self.width.unwrap_or(900.0).abs().max(1.0) * 0.5;
-                let hh = self.thickness.unwrap_or(200.0).abs().max(1.0) * 0.5;
-                let r = hw.hypot(hh);
-                Some((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
-            }
-            TarchEntityKind::Elevation => {
-                let c = self.center?;
-                let s = self.height.unwrap_or(300.0).abs().max(50.0);
-                Some((c[0] - s, c[1] - s, c[0] + s, c[1] + s))
-            }
-            TarchEntityKind::Other => {
-                if let (Some(a), Some(b)) = (self.start, self.end) {
-                    Some((a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])))
-                } else {
-                    let c = self.center?;
-                    Some((c[0] - 100.0, c[1] - 100.0, c[0] + 100.0, c[1] + 100.0))
-                }
-            }
-        }
-    }
-}
+pub use crate::protocol::{
+    classify_tarch_class, decode_from_dxf_codes, decode_single_tarch_dxf_entity,
+    TarchDecodedEntity, TarchEntityKind,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TarchDecodeReport {
@@ -110,61 +36,20 @@ pub struct TarchDecodeReport {
     pub elevations: usize,
     pub others: usize,
     pub entities: Vec<TarchDecodedEntity>,
+    #[serde(skip)]
+    pub unit_scale: f64,
 }
 
-/// Classify a DXF/DWG class or subclass name into a TianZheng family.
-pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
-    let up = name.trim().to_ascii_uppercase();
-    if up.is_empty() {
-        return None;
+fn mm_to_doc_scale(doc: &CadDocument) -> f64 {
+    match doc.header.insertion_units {
+        1 => 1.0 / 25.4,   // inches
+        2 => 1.0 / 304.8,  // feet
+        5 => 0.1,          // centimeters
+        6 => 0.001,        // meters
+        7 => 1e-6,         // kilometers
+        14 => 0.01,        // decimeters
+        _ => 1.0,          // mm / unitless
     }
-    let is_tarch = up.starts_with("TCH_")
-        || up.starts_with("TDB")
-        || up.starts_with("TARCH")
-        || up.contains("TCH_")
-        || up.contains("TDBWALL")
-        || up.contains("TDBOPENING")
-        || up.contains("TDBAXIS")
-        || up.contains("TDBCOLUMN")
-        || up.contains("TDBELEV");
-    if !is_tarch {
-        return None;
-    }
-    if up.contains("AXIS") || up.contains("GRID") {
-        Some(TarchEntityKind::Axis)
-    } else if up.contains("WALL") {
-        Some(TarchEntityKind::Wall)
-    } else if up.contains("OPENING") || up.contains("DOOR") || up.contains("WINDOW") {
-        Some(TarchEntityKind::Opening)
-    } else if up.contains("COL") {
-        Some(TarchEntityKind::Column)
-    } else if up.contains("ELEV") || up.contains("LEVEL") {
-        Some(TarchEntityKind::Elevation)
-    } else {
-        Some(TarchEntityKind::Other)
-    }
-}
-
-fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
-    codes
-        .iter()
-        .find(|(c, _)| *c == target)
-        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-}
-
-fn parse_str_code(codes: &[(i32, String)], targets: &[i32]) -> Option<String> {
-    for &t in targets {
-        if let Some((_, v)) = codes.iter().find(|(c, v)| *c == t && !v.trim().is_empty()) {
-            let trimmed = v.trim();
-            // Skip AutoCAD subclass marker strings
-            if t == 100 || trimmed.starts_with("AcDb") || trimmed.starts_with("TDb") {
-                continue;
-            }
-            return Some(trimmed.to_string());
-        }
-    }
-    None
 }
 
 /// Scan a binary proxy payload for plausible finite IEEE-754 f64 coordinate pairs `(x, y)`
@@ -278,97 +163,10 @@ fn scan_binary_payload_heuristics(
     (p0, p1, thickness, label)
 }
 
-fn decode_from_dxf_codes(
-    handle: String,
-    dxf_class: String,
-    kind: TarchEntityKind,
-    layer: String,
-    has_proxy_graphics: bool,
-    codes: &[(i32, String)],
-) -> Option<TarchDecodedEntity> {
-    let p0 = match (parse_f64_code(codes, 10), parse_f64_code(codes, 20)) {
-        (Some(x), Some(y)) => Some([x, y]),
-        _ => None,
-    };
-    let p1 = match (parse_f64_code(codes, 11), parse_f64_code(codes, 21)) {
-        (Some(x), Some(y)) => Some([x, y]),
-        _ => None,
-    };
-    let w = parse_f64_code(codes, 40).or_else(|| parse_f64_code(codes, 41));
-    let h = parse_f64_code(codes, 41).or_else(|| parse_f64_code(codes, 42));
-    let thickness = parse_f64_code(codes, 43)
-        .or_else(|| parse_f64_code(codes, 40))
-        .or_else(|| {
-            if kind == TarchEntityKind::Wall {
-                Some(200.0)
-            } else {
-                None
-            }
-        });
-    let rotation_deg = parse_f64_code(codes, 50);
-    let label = parse_str_code(codes, &[1, 300, 301, 302, 2]);
-
-    if p0.is_none() && p1.is_none() && label.is_none() {
-        return None;
-    }
-
-    let (start, end, center) = match kind {
-        TarchEntityKind::Axis | TarchEntityKind::Wall => (p0, p1, None),
-        TarchEntityKind::Opening | TarchEntityKind::Column | TarchEntityKind::Elevation => {
-            (None, None, p0)
-        }
-        TarchEntityKind::Other => (p0, p1, p0),
-    };
-
-    Some(TarchDecodedEntity {
-        handle,
-        dxf_class,
-        kind,
-        layer,
-        has_proxy_graphics,
-        decoded_from: "dxf_group_codes",
-        experimental_heuristic: false,
-        start,
-        end,
-        center,
-        width: w,
-        height: h,
-        thickness,
-        rotation_deg,
-        label,
-    })
-}
-
-/// Deterministically decode a single TianZheng (`TCH_*` / `TDb*`) entity from DXF group codes
-/// (`Unknown.raw_dxf_codes` or `Extended(Proxy).dxf_data`) for safe injection into `RichSceneIR`.
-/// Deliberately excludes experimental binary heuristics so rendering never draws false geometry.
-pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
-    let handle = format!("{:X}", ent.common().handle.value());
-    let layer = ent.common().layer.clone();
-    match ent {
-        EntityType::Unknown(u) => {
-            let kind = classify_tarch_class(&u.dxf_name)?;
-            let codes = u.raw_dxf_codes.as_ref()?;
-            decode_from_dxf_codes(handle, u.dxf_name.clone(), kind, layer, false, codes)
-        }
-        EntityType::Extended(ext) => {
-            let ExtendedEntityData::Proxy(p) = &ext.data else {
-                return None;
-            };
-            let kind = classify_tarch_class(&p.dxf_subclass)?;
-            let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
-            if has_gfx || p.dxf_data.is_empty() {
-                return None;
-            }
-            decode_from_dxf_codes(handle, p.dxf_subclass.clone(), kind, layer, false, &p.dxf_data)
-        }
-        _ => None,
-    }
-}
-
 /// Scan a `CadDocument` for TianZheng (`TCH_*` / `TDb*`) custom entities and decode
 /// their core geometric & semantic records (especially when `PROXYGRAPHICS=0`).
 pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
+    let unit_scale = mm_to_doc_scale(doc);
     let mut entities: Vec<TarchDecodedEntity> = Vec::new();
     let mut total_tarch_entities = 0usize;
     let mut proxy_graphics_missing = 0usize;
@@ -402,6 +200,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         layer.clone(),
                         false,
                         codes,
+                        unit_scale,
                     ) {
                         entities.push(dec);
                         continue;
@@ -442,6 +241,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         layer.clone(),
                         has_gfx,
                         &p.dxf_data,
+                        unit_scale,
                     ) {
                         entities.push(dec);
                         continue;
@@ -467,6 +267,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
         elevations,
         others,
         entities,
+        unit_scale,
     }
 }
 
@@ -476,6 +277,12 @@ pub fn synthesize_tarch_primitives(
     report: &TarchDecodeReport,
     styles: &mut StyleTable,
 ) -> Vec<RichPrimitive> {
+    let s = if report.unit_scale.is_finite() && report.unit_scale > 1e-9 {
+        report.unit_scale
+    } else {
+        1.0
+    };
+    let min_dim = (1.0 * s).max(1e-6);
     let mut out = Vec::new();
     for ent in &report.entities {
         if ent.has_proxy_graphics {
@@ -508,7 +315,7 @@ pub fn synthesize_tarch_primitives(
                     let dy = b[1] - a[1];
                     let len = dx.hypot(dy);
                     if len > 1e-6 {
-                        let half_t = ent.thickness.unwrap_or(200.0).max(1.0) * 0.5;
+                        let half_t = ent.thickness.unwrap_or(200.0 * s).max(min_dim) * 0.5;
                         let nx = -dy / len * half_t;
                         let ny = dx / len * half_t;
                         out.push(RichPrimitive::StrokePolyline {
@@ -545,8 +352,8 @@ pub fn synthesize_tarch_primitives(
             }
             TarchEntityKind::Column => {
                 if let Some(c) = ent.center {
-                    let hw = ent.width.unwrap_or(400.0).max(1.0) * 0.5;
-                    let hh = ent.height.unwrap_or(hw * 2.0).max(1.0) * 0.5;
+                    let hw = ent.width.unwrap_or(400.0 * s).max(min_dim) * 0.5;
+                    let hh = ent.height.unwrap_or(hw * 2.0).max(min_dim) * 0.5;
                     let rad = ent.rotation_deg.unwrap_or(0.0).to_radians();
                     let (cr, sr) = (rad.cos(), rad.sin());
                     let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
@@ -567,7 +374,7 @@ pub fn synthesize_tarch_primitives(
             }
             TarchEntityKind::Opening => {
                 if let Some(c) = ent.center {
-                    let hw = ent.width.unwrap_or(900.0).max(1.0) * 0.5;
+                    let hw = ent.width.unwrap_or(900.0 * s).max(min_dim) * 0.5;
                     let rad = ent.rotation_deg.unwrap_or(0.0).to_radians();
                     let (cr, sr) = (rad.cos(), rad.sin());
                     out.push(RichPrimitive::StrokePolyline {
@@ -587,7 +394,7 @@ pub fn synthesize_tarch_primitives(
             }
             TarchEntityKind::Elevation => {
                 if let Some(c) = ent.center {
-                    let sz = ent.height.unwrap_or(300.0).max(1.0);
+                    let sz = ent.height.unwrap_or(300.0 * s).max(min_dim);
                     out.push(RichPrimitive::StrokePolyline {
                         pts: vec![
                             c,

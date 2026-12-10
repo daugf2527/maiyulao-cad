@@ -292,40 +292,35 @@ def test_golden_parity_gate_freeze_verify_and_regression_detection(tmp_path: Pat
     assert "inspect.visible_entities" in p_struct.stdout
 
 
-def test_python_cli_v9_measure_and_render_smoke(tmp_path: Path):
-    """Smoke-test Python CLI v9.0 unified measure/render commands with --json."""
-    env = dict(**__import__("os").environ)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+def test_cli_v9_measure_and_render_smoke(tmp_path: Path):
+    """Smoke-test native CLI v9.0 unified measure/render commands with --json."""
+    if not CAD_BIN.is_file():
+        pytest.skip(f"maiyulao-cad binary missing at {CAD_BIN}")
 
-    # 1. measure (default stats mode + --layer + --loops)
     p_ms = subprocess.run(
-        [sys.executable, "-m", "cadpeek.cli", "measure", str(FIXTURE_DXF), "--json"],
+        [str(CAD_BIN), "measure", str(FIXTURE_DXF), "--json"],
         capture_output=True,
         text=True,
-        env=env,
         check=True,
     )
     ms_data = json.loads(p_ms.stdout)
-    assert "summary" in ms_data and ms_data["summary"]["total_visible_entities"] > 0
+    assert ms_data["total_visible_entities"] > 0
 
     p_ms_loops = subprocess.run(
-        [sys.executable, "-m", "cadpeek.cli", "measure", str(FIXTURE_DXF), "--loops", "--json"],
+        [str(CAD_BIN), "measure", str(FIXTURE_DXF), "--loops", "--json"],
         capture_output=True,
         text=True,
-        env=env,
         check=True,
     )
     loops_data = json.loads(p_ms_loops.stdout)
     assert "loops" in loops_data
 
-    # 2. render -> .jpg, .pdf, .svg with --json
     for ext in (".jpg", ".pdf", ".svg"):
         out_f = tmp_path / f"out{ext}"
         p_rn = subprocess.run(
-            [sys.executable, "-m", "cadpeek.cli", "render", str(FIXTURE_DXF), "-o", str(out_f), "--json"],
+            [str(CAD_BIN), "render", str(FIXTURE_DXF), "-o", str(out_f), "--json"],
             capture_output=True,
             text=True,
-            env=env,
             check=True,
         )
         rn_data = json.loads(p_rn.stdout)

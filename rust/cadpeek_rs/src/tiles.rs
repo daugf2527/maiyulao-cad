@@ -1831,13 +1831,38 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         if chars.is_empty() {
             return;
         }
+        let mut is_multi_sp = vec![false; chars.len()];
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if chars[idx] == ' ' {
+                let st = idx;
+                while idx < chars.len() && chars[idx] == ' ' {
+                    idx += 1;
+                }
+                if idx - st >= 2 {
+                    for slot in &mut is_multi_sp[st..idx] {
+                        *slot = true;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
         let mut total_w = 0.0f32;
-        for &ch in &chars {
+        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
+            let scaled = adv * wf;
+            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
+                scaled.max((quant_h as f32) * 0.56 * wf)
+            } else {
+                scaled
+            }
+        };
+        for (i, &ch) in chars.iter().enumerate() {
             let (m, _) = self
                 .glyph_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += m.advance_width * wf;
+            total_w += cad_adv(i, ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -1846,7 +1871,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         let clip_data = clip_mask.map(|m| m.data());
         let data = self.pixmap.data_mut();
 
-        for ch in chars {
+        for (i, ch) in chars.into_iter().enumerate() {
             let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
             let gw = metrics.width;
             let gh = metrics.height;
@@ -1900,7 +1925,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
                     }
                 }
             }
-            pen_x += metrics.advance_width * wf;
+            pen_x += cad_adv(i, ch, metrics.advance_width);
         }
 
         if underlined && total_w > 1.5 {
@@ -3146,7 +3171,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         }
         if matches!(prim, RichPrimitive::PositionedText { .. }) {
             let tpad = if mapper.is_some() {
-                ((ib.2 - ib.0).abs().max((ib.3 - ib.1).abs()) * 0.25).max(5.0)
+                ((ib.2 - ib.0).abs().max((ib.3 - ib.1).abs()) * 0.25).max(1e-6)
             } else {
                 cad_span_max * 0.004
             };

@@ -1,0 +1,437 @@
+//! Kernel-level CAD protocol decoders for proprietary proxy DXF group codes and
+//! AutoCAD `TOLERANCE` (GD&T Feature Control Frame) formatting strings.
+//!
+//! Kept strictly inside the kernel layer so `lib.rs`, `scene_ir.rs`, and `rich_ir/`
+//! never import back into vertical `domains/*` modules (preserving one-way dependency flow).
+
+use acadrust::entities::ExtendedEntityData;
+use acadrust::EntityType;
+use regex::Regex;
+use serde::Serialize;
+use std::sync::OnceLock;
+
+// ===========================================================================
+// 1. Custom Proxy DXF Group-Code Geometry Decoder (TCH_* / TDb*)
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TarchEntityKind {
+    Axis,
+    Wall,
+    Opening,
+    Column,
+    Elevation,
+    Other,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TarchDecodedEntity {
+    pub handle: String,
+    pub dxf_class: String,
+    pub kind: TarchEntityKind,
+    pub layer: String,
+    pub has_proxy_graphics: bool,
+    pub decoded_from: &'static str,
+    pub experimental_heuristic: bool,
+    pub start: Option<[f64; 2]>,
+    pub end: Option<[f64; 2]>,
+    pub center: Option<[f64; 2]>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub thickness: Option<f64>,
+    pub rotation_deg: Option<f64>,
+    pub label: Option<String>,
+}
+
+impl TarchDecodedEntity {
+    /// Compute a conservative 2D world bounding box using a drawing unit scale (`1.0` for mm).
+    pub fn bbox_2d_scaled(&self, unit_scale: f64) -> Option<(f64, f64, f64, f64)> {
+        let s = if unit_scale.is_finite() && unit_scale > 1e-9 {
+            unit_scale
+        } else {
+            1.0
+        };
+        let min_pad = (1.0 * s).max(1e-6);
+        match self.kind {
+            TarchEntityKind::Wall => {
+                let (a, b) = (self.start?, self.end?);
+                let pad = self.thickness.unwrap_or(200.0 * s).abs().max(min_pad) * 0.5;
+                Some((
+                    a[0].min(b[0]) - pad,
+                    a[1].min(b[1]) - pad,
+                    a[0].max(b[0]) + pad,
+                    a[1].max(b[1]) + pad,
+                ))
+            }
+            TarchEntityKind::Axis => {
+                let (a, b) = (self.start?, self.end?);
+                Some((a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])))
+            }
+            TarchEntityKind::Column => {
+                let c = self.center?;
+                let hw = self.width.unwrap_or(400.0 * s).abs().max(min_pad) * 0.5;
+                let hh = self.height.unwrap_or(hw * 2.0).abs().max(min_pad) * 0.5;
+                let r = hw.hypot(hh);
+                Some((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
+            }
+            TarchEntityKind::Opening => {
+                let c = self.center?;
+                let hw = self.width.unwrap_or(900.0 * s).abs().max(min_pad) * 0.5;
+                let hh = self.thickness.unwrap_or(200.0 * s).abs().max(min_pad) * 0.5;
+                let r = hw.hypot(hh);
+                Some((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
+            }
+            TarchEntityKind::Elevation => {
+                let c = self.center?;
+                let sz = self.height.unwrap_or(300.0 * s).abs().max(50.0 * s);
+                Some((c[0] - sz, c[1] - sz, c[0] + sz, c[1] + sz))
+            }
+            TarchEntityKind::Other => {
+                if let (Some(a), Some(b)) = (self.start, self.end) {
+                    Some((a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])))
+                } else {
+                    let c = self.center?;
+                    let half = 100.0 * s;
+                    Some((c[0] - half, c[1] - half, c[0] + half, c[1] + half))
+                }
+            }
+        }
+    }
+
+    /// Compute a conservative 2D world bounding box for this decoded custom entity.
+    pub fn bbox_2d(&self) -> Option<(f64, f64, f64, f64)> {
+        self.bbox_2d_scaled(1.0)
+    }
+}
+
+/// Classify a DXF/DWG class or subclass name into a parametric custom-object family.
+pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
+    let up = name.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return None;
+    }
+    let is_tarch = up.starts_with("TCH_")
+        || up.starts_with("TDB")
+        || up.starts_with("TARCH")
+        || up.contains("TCH_")
+        || up.contains("TDBWALL")
+        || up.contains("TDBOPENING")
+        || up.contains("TDBAXIS")
+        || up.contains("TDBCOLUMN")
+        || up.contains("TDBELEV");
+    if !is_tarch {
+        return None;
+    }
+    if up.contains("AXIS") || up.contains("GRID") {
+        Some(TarchEntityKind::Axis)
+    } else if up.contains("WALL") {
+        Some(TarchEntityKind::Wall)
+    } else if up.contains("OPENING") || up.contains("DOOR") || up.contains("WINDOW") {
+        Some(TarchEntityKind::Opening)
+    } else if up.contains("COL") {
+        Some(TarchEntityKind::Column)
+    } else if up.contains("ELEV") || up.contains("LEVEL") {
+        Some(TarchEntityKind::Elevation)
+    } else {
+        Some(TarchEntityKind::Other)
+    }
+}
+
+fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
+    codes
+        .iter()
+        .find(|(c, _)| *c == target)
+        .and_then(|(_, v)| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn parse_str_code(codes: &[(i32, String)], targets: &[i32]) -> Option<String> {
+    for &t in targets {
+        if let Some((_, v)) = codes.iter().find(|(c, v)| *c == t && !v.trim().is_empty()) {
+            let trimmed = v.trim();
+            if t == 100 || trimmed.starts_with("AcDb") || trimmed.starts_with("TDb") {
+                continue;
+            }
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+pub fn decode_from_dxf_codes(
+    handle: String,
+    dxf_class: String,
+    kind: TarchEntityKind,
+    layer: String,
+    has_proxy_graphics: bool,
+    codes: &[(i32, String)],
+    unit_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    let p0 = match (parse_f64_code(codes, 10), parse_f64_code(codes, 20)) {
+        (Some(x), Some(y)) => Some([x, y]),
+        _ => None,
+    };
+    let p1 = match (parse_f64_code(codes, 11), parse_f64_code(codes, 21)) {
+        (Some(x), Some(y)) => Some([x, y]),
+        _ => None,
+    };
+    let w = parse_f64_code(codes, 40).or_else(|| parse_f64_code(codes, 41));
+    let h = parse_f64_code(codes, 41).or_else(|| parse_f64_code(codes, 42));
+    let thickness = parse_f64_code(codes, 43)
+        .or_else(|| parse_f64_code(codes, 40))
+        .or_else(|| {
+            if kind == TarchEntityKind::Wall {
+                Some(200.0 * unit_scale)
+            } else {
+                None
+            }
+        });
+    let rotation_deg = parse_f64_code(codes, 50);
+    let label = parse_str_code(codes, &[1, 300, 301, 302, 2]);
+
+    if p0.is_none() && p1.is_none() && label.is_none() {
+        return None;
+    }
+
+    let (start, end, center) = match kind {
+        TarchEntityKind::Axis | TarchEntityKind::Wall => (p0, p1, None),
+        TarchEntityKind::Opening | TarchEntityKind::Column | TarchEntityKind::Elevation => {
+            (None, None, p0)
+        }
+        TarchEntityKind::Other => (p0, p1, p0),
+    };
+
+    Some(TarchDecodedEntity {
+        handle,
+        dxf_class,
+        kind,
+        layer,
+        has_proxy_graphics,
+        decoded_from: "dxf_group_codes",
+        experimental_heuristic: false,
+        start,
+        end,
+        center,
+        width: w,
+        height: h,
+        thickness,
+        rotation_deg,
+        label,
+    })
+}
+
+/// Deterministically decode a single custom (`TCH_*` / `TDb*`) entity from DXF group codes
+/// (`Unknown.raw_dxf_codes` or `Extended(Proxy).dxf_data`) for kernel SceneIR/normalize use.
+pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    let handle = format!("{:X}", ent.common().handle.value());
+    let layer = ent.common().layer.clone();
+    match ent {
+        EntityType::Unknown(u) => {
+            let kind = classify_tarch_class(&u.dxf_name)?;
+            let codes = u.raw_dxf_codes.as_ref()?;
+            decode_from_dxf_codes(handle, u.dxf_name.clone(), kind, layer, false, codes, 1.0)
+        }
+        EntityType::Extended(ext) => {
+            let ExtendedEntityData::Proxy(p) = &ext.data else {
+                return None;
+            };
+            let kind = classify_tarch_class(&p.dxf_subclass)?;
+            let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
+            if has_gfx || p.dxf_data.is_empty() {
+                return None;
+            }
+            decode_from_dxf_codes(
+                handle,
+                p.dxf_subclass.clone(),
+                kind,
+                layer,
+                false,
+                &p.dxf_data,
+                1.0,
+            )
+        }
+        _ => None,
+    }
+}
+
+// ===========================================================================
+// 2. GD&T Feature Control Frame Parser (ASME Y14.5 / ISO 1101 / `TOLERANCE`)
+// ===========================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GdtRow {
+    pub characteristic: String,
+    pub symbol: String,
+    pub diameter_zone: bool,
+    pub tolerance_value: Option<f64>,
+    pub raw_tolerance: String,
+    pub material_modifier: Option<String>,
+    pub datums: Vec<String>,
+}
+
+fn map_gdt_char_symbol(ch: char) -> Option<(&'static str, &'static str)> {
+    match ch {
+        'a' | '∠' => Some(("angularity", "∠")),
+        'b' | '⊥' => Some(("perpendicularity", "⊥")),
+        'c' | '⏥' => Some(("flatness", "⏥")),
+        'd' | '⌓' => Some(("profile_of_a_surface", "⌓")),
+        'e' | '○' => Some(("circularity", "○")),
+        'f' | '∥' => Some(("parallelism", "∥")),
+        'g' | '⌭' => Some(("cylindricity", "⌭")),
+        'h' | '↗' => Some(("circular_runout", "↗")),
+        'i' | '≡' => Some(("symmetry", "≡")),
+        'j' | '⌖' => Some(("position", "⌖")),
+        'k' | '⌒' => Some(("profile_of_a_line", "⌒")),
+        'r' | '◎' => Some(("concentricity", "◎")),
+        't' | '⌰' => Some(("total_runout", "⌰")),
+        'u' | '⏤' => Some(("straightness", "⏤")),
+        _ => None,
+    }
+}
+
+fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
+    static GDT_SPAN_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = GDT_SPAN_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
+    let mut diameter = false;
+    let mut modifier: Option<String> = None;
+    let decoded = if let Some(re) = re {
+        re.replace_all(raw, |caps: &regex::Captures| {
+            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let mut out = String::new();
+            for ch in inner.chars() {
+                match ch {
+                    'n' => {
+                        diameter = true;
+                        out.push('⌀');
+                    }
+                    'm' => {
+                        modifier = Some("MMC".to_string());
+                        out.push('Ⓜ');
+                    }
+                    'l' => {
+                        modifier = Some("LMC".to_string());
+                        out.push('Ⓛ');
+                    }
+                    'p' => {
+                        modifier = Some("P".to_string());
+                        out.push('Ⓟ');
+                    }
+                    's' => {
+                        modifier = Some("RFS".to_string());
+                        out.push('Ⓢ');
+                    }
+                    other => {
+                        if let Some((_, sym)) = map_gdt_char_symbol(other) {
+                            out.push_str(sym);
+                        } else {
+                            out.push(other);
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .into_owned()
+    } else {
+        raw.to_string()
+    };
+
+    if decoded.contains('⌀')
+        || decoded.contains('Ø')
+        || decoded.contains('Φ')
+        || decoded.contains("%%c")
+    {
+        diameter = true;
+    }
+    if modifier.is_none() {
+        if decoded.contains('Ⓜ') {
+            modifier = Some("MMC".to_string());
+        } else if decoded.contains('Ⓛ') {
+            modifier = Some("LMC".to_string());
+        } else if decoded.contains('Ⓟ') {
+            modifier = Some("P".to_string());
+        }
+    }
+    (decoded, diameter, modifier)
+}
+
+/// Parse an AutoCAD `TOLERANCE` feature control frame string (`{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%vA%%vB%%vC^J...`).
+pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
+    static GDT_CODE_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let gdt_re = GDT_CODE_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
+
+    let mut rows = Vec::new();
+    let normalized = raw.replace("^J", "\n").replace("\\P", "\n");
+    for line in normalized.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = if line.contains("%%v") || line.contains("%%V") {
+            line.split("%%v")
+                .flat_map(|p| p.split("%%V"))
+                .collect()
+        } else if line.contains('|') {
+            line.split('|').collect()
+        } else {
+            vec![line]
+        };
+        if parts.is_empty() {
+            continue;
+        }
+
+        let first = parts[0].trim();
+        let mut char_hit: Option<(&'static str, &'static str)> = None;
+        if let Some(re) = gdt_re {
+            if let Some(c) = re.captures(first).and_then(|m| m.get(1)) {
+                if let Some(ch) = c.as_str().chars().next() {
+                    char_hit = map_gdt_char_symbol(ch);
+                }
+            }
+        }
+        if char_hit.is_none() {
+            for ch in first.chars() {
+                if let Some(hit) = map_gdt_char_symbol(ch) {
+                    if !ch.is_ascii_alphabetic() {
+                        char_hit = Some(hit);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((characteristic, symbol)) = char_hit else {
+            continue;
+        };
+
+        let tol_raw = parts.get(1).copied().unwrap_or("").trim();
+        let (tol_decoded, diameter_zone, material_modifier) = decode_gdt_modifiers(tol_raw);
+        let tol_num: Option<f64> = tol_decoded
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect::<String>()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite());
+
+        let mut datums = Vec::new();
+        for &d_part in parts.iter().skip(2) {
+            let (d_dec, _, _) = decode_gdt_modifiers(d_part.trim());
+            let clean = d_dec.trim();
+            if !clean.is_empty() {
+                datums.push(clean.to_string());
+            }
+        }
+
+        rows.push(GdtRow {
+            characteristic: characteristic.to_string(),
+            symbol: symbol.to_string(),
+            diameter_zone,
+            tolerance_value: tol_num,
+            raw_tolerance: tol_decoded.trim().to_string(),
+            material_modifier,
+            datums,
+        });
+    }
+    rows
+}

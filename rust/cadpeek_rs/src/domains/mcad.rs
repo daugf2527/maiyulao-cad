@@ -408,19 +408,10 @@ pub fn parse_iso286_fit(text: &str) -> Option<Iso286FitResult> {
 }
 
 // ============================================================================
-// 2. GD&T Feature Control Frame Parser (ASME Y14.5 / ISO 1101)
+// 2. GD&T Feature Control Frame Parser (re-exported from kernel `protocol`)
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize)]
-pub struct GdtRow {
-    pub characteristic: String,
-    pub symbol: String,
-    pub diameter_zone: bool,
-    pub tolerance_value: Option<f64>,
-    pub raw_tolerance: String,
-    pub material_modifier: Option<String>,
-    pub datums: Vec<String>,
-}
+pub use crate::protocol::{parse_gdt_tolerance_text, GdtRow};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GdtFrame {
@@ -435,173 +426,6 @@ pub struct GdtFrame {
     pub bound_feature_layer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_distance: Option<f64>,
-}
-
-fn map_gdt_char_symbol(ch: char) -> Option<(&'static str, &'static str)> {
-    match ch {
-        'a' | '∠' => Some(("angularity", "∠")),
-        'b' | '⊥' => Some(("perpendicularity", "⊥")),
-        'c' | '⏥' => Some(("flatness", "⏥")),
-        'd' | '⌓' => Some(("profile_of_a_surface", "⌓")),
-        'e' | '○' => Some(("circularity", "○")),
-        'f' | '∥' => Some(("parallelism", "∥")),
-        'g' | '⌭' => Some(("cylindricity", "⌭")),
-        'h' | '↗' => Some(("circular_runout", "↗")),
-        'i' | '≡' => Some(("symmetry", "≡")),
-        'j' | '⌖' => Some(("position", "⌖")),
-        'k' | '⌒' => Some(("profile_of_a_line", "⌒")),
-        'r' | '◎' => Some(("concentricity", "◎")),
-        't' | '⌰' => Some(("total_runout", "⌰")),
-        'u' | '⏤' => Some(("straightness", "⏤")),
-        _ => None,
-    }
-}
-
-fn decode_gdt_modifiers(raw: &str) -> (String, bool, Option<String>) {
-    static GDT_SPAN_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = GDT_SPAN_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
-    let mut diameter = false;
-    let mut modifier: Option<String> = None;
-    let decoded = if let Some(re) = re {
-        re.replace_all(raw, |caps: &regex::Captures| {
-            let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let mut out = String::new();
-            for ch in inner.chars() {
-                match ch {
-                    'n' => {
-                        diameter = true;
-                        out.push('⌀');
-                    }
-                    'm' => {
-                        modifier = Some("MMC".to_string());
-                        out.push('Ⓜ');
-                    }
-                    'l' => {
-                        modifier = Some("LMC".to_string());
-                        out.push('Ⓛ');
-                    }
-                    'p' => {
-                        modifier = Some("P".to_string());
-                        out.push('Ⓟ');
-                    }
-                    's' => {
-                        modifier = Some("RFS".to_string());
-                        out.push('Ⓢ');
-                    }
-                    other => {
-                        if let Some((_, sym)) = map_gdt_char_symbol(other) {
-                            out.push_str(sym);
-                        } else {
-                            out.push(other);
-                        }
-                    }
-                }
-            }
-            out
-        })
-        .into_owned()
-    } else {
-        raw.to_string()
-    };
-
-    if decoded.contains('⌀') || decoded.contains('Ø') || decoded.contains('Φ') || decoded.contains("%%c") {
-        diameter = true;
-    }
-    if modifier.is_none() {
-        if decoded.contains('Ⓜ') {
-            modifier = Some("MMC".to_string());
-        } else if decoded.contains('Ⓛ') {
-            modifier = Some("LMC".to_string());
-        } else if decoded.contains('Ⓟ') {
-            modifier = Some("P".to_string());
-        }
-    }
-    (decoded, diameter, modifier)
-}
-
-/// Parse an AutoCAD `TOLERANCE` feature control frame string (`{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%vA%%vB%%vC^J...`).
-pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
-    static GDT_CODE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let gdt_re = GDT_CODE_RE.get_or_init(|| Regex::new(r"\{\\[Ff]gdt;([^}]*)\}").ok());
-
-    let mut rows = Vec::new();
-    let normalized = raw.replace("^J", "\n").replace("\\P", "\n");
-    for line in normalized.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Split compartments on AutoCAD `%%v` (or `|`)
-        let parts: Vec<&str> = if line.contains("%%v") || line.contains("%%V") {
-            line.split("%%v")
-                .flat_map(|p| p.split("%%V"))
-                .collect()
-        } else if line.contains('|') {
-            line.split('|').collect()
-        } else {
-            vec![line]
-        };
-        if parts.is_empty() {
-            continue;
-        }
-
-        // Extract geometric characteristic from compartment 0
-        let first = parts[0].trim();
-        let mut char_hit: Option<(&'static str, &'static str)> = None;
-        if let Some(re) = gdt_re {
-            if let Some(c) = re.captures(first).and_then(|m| m.get(1)) {
-                if let Some(ch) = c.as_str().chars().next() {
-                    char_hit = map_gdt_char_symbol(ch);
-                }
-            }
-        }
-        if char_hit.is_none() {
-            for ch in first.chars() {
-                if let Some(hit) = map_gdt_char_symbol(ch) {
-                    // Only match direct Unicode symbols outside {\Fgdt;...}
-                    if !ch.is_ascii_alphabetic() {
-                        char_hit = Some(hit);
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((characteristic, symbol)) = char_hit else {
-            continue;
-        };
-
-        // Compartment 1: tolerance zone value + diameter/material modifier
-        let tol_raw = parts.get(1).copied().unwrap_or("").trim();
-        let (tol_decoded, diameter_zone, material_modifier) = decode_gdt_modifiers(tol_raw);
-        let tol_num: Option<f64> = tol_decoded
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '.')
-            .collect::<String>()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite());
-
-        // Compartments 2..: primary, secondary, tertiary datums
-        let mut datums = Vec::new();
-        for &d_part in parts.iter().skip(2) {
-            let (d_dec, _, _) = decode_gdt_modifiers(d_part.trim());
-            let clean = d_dec.trim();
-            if !clean.is_empty() {
-                datums.push(clean.to_string());
-            }
-        }
-
-        rows.push(GdtRow {
-            characteristic: characteristic.to_string(),
-            symbol: symbol.to_string(),
-            diameter_zone,
-            tolerance_value: tol_num,
-            raw_tolerance: tol_decoded.trim().to_string(),
-            material_modifier,
-            datums,
-        });
-    }
-    rows
 }
 
 // ============================================================================
@@ -881,14 +705,16 @@ pub fn extract_pmi_from_doc(
                     stack.pop();
                 }
             }
-            EntityType::Leader(ld) if depth == 0 => {
+            EntityType::Leader(ld) => {
                 if let (Some(first), Some(last)) = (ld.vertices.first(), ld.vertices.last()) {
                     leaders.push((xform(first.x, first.y), xform(last.x, last.y)));
                 }
             }
-            EntityType::Circle(c) if depth == 0 => {
+            EntityType::Circle(c) => {
                 let p = xform(c.center.x, c.center.y);
-                let r = c.radius.abs();
+                let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
+                let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
+                let r = c.radius.abs() * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("CIRCLE", layer, p));
                 geom_nodes.push(GeomWithData::new(
@@ -896,7 +722,7 @@ pub fn extract_pmi_from_doc(
                     idx,
                 ));
             }
-            EntityType::Line(ln) if depth == 0 => {
+            EntityType::Line(ln) => {
                 let a = xform(ln.start.x, ln.start.y);
                 let b = xform(ln.end.x, ln.end.y);
                 let idx = geom_meta.len();
@@ -909,9 +735,11 @@ pub fn extract_pmi_from_doc(
                     idx,
                 ));
             }
-            EntityType::Arc(a) if depth == 0 => {
+            EntityType::Arc(a) => {
                 let p = xform(a.center.x, a.center.y);
-                let r = a.radius.abs();
+                let sx = mat[0].hypot(mat[2]).abs().max(1e-9);
+                let sy = mat[1].hypot(mat[3]).abs().max(1e-9);
+                let r = a.radius.abs() * sx.max(sy);
                 let idx = geom_meta.len();
                 geom_meta.push(("ARC", layer, p));
                 geom_nodes.push(GeomWithData::new(

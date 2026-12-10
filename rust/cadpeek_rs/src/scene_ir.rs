@@ -33,7 +33,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const MAX_BLOCK_DEPTH: usize = 10;
+pub const MAX_BLOCK_DEPTH: usize = crate::MAX_BLOCK_DEPTH;
 pub const MAX_MINSERT_DIM: u16 = crate::MAX_MINSERT_GRID as u16;
 const SCENE_CACHE_CAPACITY: usize = 8;
 const DEFAULT_SCENE_CACHE_MB: usize = 128;
@@ -1091,6 +1091,8 @@ pub struct SceneEntity {
     pub length: f64,
     pub area: f64,
     pub closed: bool,
+    #[serde(default)]
+    pub height: f64,
     pub rotation_deg: f64,
 }
 
@@ -1099,6 +1101,12 @@ pub struct BlockInstanceRow {
     pub handle: u64,
     pub handle_hex: String,
     pub block_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_block: Option<String>,
+    #[serde(default)]
+    pub raw_block_name: String,
+    #[serde(default)]
+    pub is_dynamic_block: bool,
     pub layer: String,
     pub space: String,
     pub x: f64,
@@ -1135,6 +1143,8 @@ pub struct QueryResult {
     pub total: usize,
     pub returned: usize,
     pub truncated: bool,
+    #[serde(default)]
+    pub depth_truncated_count: usize,
     pub entities: Vec<SceneEntity>,
 }
 
@@ -1158,7 +1168,10 @@ pub struct ClosedLoopsResult {
     pub returned: usize,
     pub truncated: bool,
     pub total_net_area: f64,
+    #[allow(dead_code)]
     pub total_net_area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_net_area_m2_declared: Option<f64>,
     pub loops: Vec<ClosedLoopRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
@@ -1181,6 +1194,7 @@ pub struct NormalizedScene {
     /// length is `paper_len / scale` and real-world area is `paper_area / (scale * scale)`.
     pub space_scales: HashMap<String, f64>,
     pub truncated: bool,
+    pub depth_truncated_count: usize,
     cached_all_loops: OnceLock<(Vec<ClosedLoopRow>, f64, bool)>,
 }
 
@@ -1643,6 +1657,7 @@ struct BuildCtx<'a> {
     entities: Vec<SceneEntity>,
     block_instances: Vec<BlockInstanceRow>,
     truncated: bool,
+    depth_truncated_count: usize,
 }
 
 impl<'a> BuildCtx<'a> {
@@ -1757,6 +1772,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: rot_deg,
                     },
                     clips,
@@ -1783,6 +1799,7 @@ impl<'a> BuildCtx<'a> {
                         length: 0.0,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -1841,6 +1858,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -1881,6 +1899,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -1922,6 +1941,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed: true,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -1974,6 +1994,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2032,6 +2053,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed,
+                        height: 0.0,
                         rotation_deg: rot.to_degrees(),
                     },
                     clips,
@@ -2051,7 +2073,9 @@ impl<'a> BuildCtx<'a> {
                     })
                     .collect();
                 let bbox = bbox_from_points(&pts)?;
-                let closed = sp.flags.closed;
+                let close_dist = (pts[0][0] - pts[pts.len() - 1][0])
+                    .hypot(pts[0][1] - pts[pts.len() - 1][1]);
+                let closed = sp.flags.closed || (pts.len() >= 3 && close_dist < 1e-3);
                 let len = polyline_perimeter(&pts, closed);
                 let area = if closed {
                     contour_signed_area(&pts).abs()
@@ -2072,6 +2096,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2110,6 +2135,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed: true,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2145,6 +2171,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area,
                         closed: true,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2219,6 +2246,7 @@ impl<'a> BuildCtx<'a> {
                         length: 0.0,
                         area: 0.0,
                         closed: true,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2264,8 +2292,138 @@ impl<'a> BuildCtx<'a> {
                     clips,
                 );
             }
+            EntityType::AttributeDefinition(attdef) => {
+                if block_path.is_empty() && !attdef.flags.invisible {
+                    let raw_val = if !attdef.default_value.trim().is_empty() {
+                        &attdef.default_value
+                    } else {
+                        &attdef.tag
+                    };
+                    let font = resolve_style_font(self.style_fonts, &attdef.text_style);
+                    let txt = decode_cad_text_for_font(raw_val, font).trim().to_string();
+                    if !txt.is_empty() {
+                        let (ox, oy) = ocs_xy(
+                            attdef.normal.z,
+                            attdef.insertion_point.x,
+                            attdef.insertion_point.y,
+                        );
+                        let (wx, wy) = mat.apply(ox, oy);
+                        let h = attdef.height.abs() * mat.scale_est().max(1e-6);
+                        let w = crate::estimate_cad_text_width(&txt, h.max(1e-4), attdef.width_factor.abs().max(0.1));
+                        let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h.max(1e-4)];
+                        self.push_entity(
+                            SceneEntity {
+                                handle,
+                                handle_hex,
+                                etype: "ATTDEF".to_string(),
+                                layer: eff_layer,
+                                space: space.to_string(),
+                                block_path: block_path.to_vec(),
+                                bbox,
+                                text: Some(txt),
+                                points: vec![[wx, wy]],
+                                length: 0.0,
+                                area: 0.0,
+                                closed: false,
+                                height: h,
+                                rotation_deg: effective_text_rotation_rad(&mat, attdef.normal.z, attdef.rotation).to_degrees(),
+                            },
+                            clips,
+                        );
+                        return Some(bbox);
+                    }
+                }
+                return None;
+            }
+            EntityType::Helix(hx) => {
+                let mut local = sample_spline_local(&hx.spline);
+                if local.len() < 2 && hx.radius.abs() > 1e-6 {
+                    let turns = hx.turns.abs().clamp(0.25, 64.0);
+                    let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
+                    let r0 = (hx.start_point.x - hx.axis_base_point.x)
+                        .hypot(hx.start_point.y - hx.axis_base_point.y)
+                        .max(1e-6);
+                    let r1 = hx.radius.abs();
+                    let a0 = (hx.start_point.y - hx.axis_base_point.y)
+                        .atan2(hx.start_point.x - hx.axis_base_point.x);
+                    let dir = if hx.handedness { 1.0 } else { -1.0 };
+                    local = (0..=steps)
+                        .map(|i| {
+                            let t = i as f64 / steps as f64;
+                            let r = r0 + (r1 - r0) * t;
+                            let ang = a0 + dir * t * turns * std::f64::consts::TAU;
+                            (
+                                hx.axis_base_point.x + r * ang.cos(),
+                                hx.axis_base_point.y + r * ang.sin(),
+                            )
+                        })
+                        .collect();
+                }
+                if local.len() < 2 {
+                    return None;
+                }
+                let pts: Vec<[f64; 2]> = local
+                    .into_iter()
+                    .map(|(x, y)| {
+                        let (wx, wy) = mat.apply(x, y);
+                        [wx, wy]
+                    })
+                    .collect();
+                let bbox = bbox_from_points(&pts)?;
+                let len = polyline_perimeter(&pts, false);
+                self.push_entity(
+                    SceneEntity {
+                        handle,
+                        handle_hex,
+                        etype: "HELIX".to_string(),
+                        layer: eff_layer,
+                        space: space.to_string(),
+                        block_path: block_path.to_vec(),
+                        bbox,
+                        text: None,
+                        points: pts,
+                        length: len,
+                        area: 0.0,
+                        closed: false,
+                        height: 0.0,
+                        rotation_deg: 0.0,
+                    },
+                    clips,
+                );
+                return Some(bbox);
+            }
+            EntityType::Shape(shp) => {
+                let (ox, oy) = ocs_xy(shp.normal.z, shp.insertion_point.x, shp.insertion_point.y);
+                let (wx, wy) = mat.apply(ox, oy);
+                let sz = shp.size.abs() * mat.scale_est().max(1e-6);
+                let r = (sz * 0.5).max(1e-4);
+                let pts = vec![[wx, wy - r], [wx + r, wy], [wx, wy + r], [wx - r, wy]];
+                let bbox = [wx - r, wy - r, wx + r, wy + r];
+                let lbl = shp.shape_name.trim();
+                self.push_entity(
+                    SceneEntity {
+                        handle,
+                        handle_hex,
+                        etype: "SHAPE".to_string(),
+                        layer: eff_layer,
+                        space: space.to_string(),
+                        block_path: block_path.to_vec(),
+                        bbox,
+                        text: (!lbl.is_empty()).then(|| lbl.to_string()),
+                        points: pts,
+                        length: 0.0,
+                        area: 0.0,
+                        closed: true,
+                        height: 0.0,
+                        rotation_deg: shp.rotation.to_degrees(),
+                    },
+                    clips,
+                );
+                return Some(bbox);
+            }
             EntityType::Dimension(d) => {
                 return self.visit_dimension(
+                    e,
                     d,
                     handle,
                     handle_hex,
@@ -2305,6 +2463,7 @@ impl<'a> BuildCtx<'a> {
                         length: 0.0,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2339,6 +2498,7 @@ impl<'a> BuildCtx<'a> {
                         length: len,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2362,6 +2522,7 @@ impl<'a> BuildCtx<'a> {
                         length: 0.0,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2385,6 +2546,7 @@ impl<'a> BuildCtx<'a> {
                         length: 0.0,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
@@ -2412,16 +2574,257 @@ impl<'a> BuildCtx<'a> {
                         length: 0.0,
                         area: 0.0,
                         closed: false,
+                        height: 0.0,
                         rotation_deg: 0.0,
                     },
                     clips,
                 );
                 return Some(bbox);
             }
+            EntityType::Solid3D(_)
+            | EntityType::Region(_)
+            | EntityType::Surface(_)
+            | EntityType::Body(_)
+            | EntityType::MLine(_) => {
+                let exploded = crate::rich_ir::explode_bridge::explode_acis_or_mline(e);
+                if exploded.is_empty() {
+                    return None;
+                }
+                let cam = crate::rich_ir::explode_bridge::OrthoCamera3D::top_down();
+                let mut merged_bbox: Option<[f64; 4]> = None;
+                for sub in &exploded {
+                    for (pts2d, sub_closed) in
+                        crate::rich_ir::explode_bridge::project_exploded_entity_2d(sub, &cam)
+                    {
+                        let world_pts: Vec<[f64; 2]> = pts2d
+                            .into_iter()
+                            .filter_map(|p| {
+                                let (wx, wy) = mat.apply(p[0], p[1]);
+                                (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                            })
+                            .collect();
+                        if world_pts.len() < 2 {
+                            continue;
+                        }
+                        let Some(sub_bbox) = bbox_from_points(&world_pts) else {
+                            continue;
+                        };
+                        let mut seg_len = 0.0;
+                        for w in world_pts.windows(2) {
+                            seg_len += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                        }
+                        let is_closed = sub_closed && world_pts.len() >= 3;
+                        if is_closed {
+                            let first = world_pts[0];
+                            let last = world_pts[world_pts.len() - 1];
+                            let d_close = (first[0] - last[0]).hypot(first[1] - last[1]);
+                            if d_close > 1e-9 {
+                                seg_len += d_close;
+                            }
+                        }
+                        let seg_area = if is_closed {
+                            contour_signed_area(&world_pts).abs()
+                        } else {
+                            0.0
+                        };
+                        merged_bbox = Some(match merged_bbox {
+                            Some(cur) => [
+                                cur[0].min(sub_bbox[0]),
+                                cur[1].min(sub_bbox[1]),
+                                cur[2].max(sub_bbox[2]),
+                                cur[3].max(sub_bbox[3]),
+                            ],
+                            None => sub_bbox,
+                        });
+                        self.push_entity(
+                            SceneEntity {
+                                handle,
+                                handle_hex: handle_hex.clone(),
+                                etype: etype.clone(),
+                                layer: eff_layer.clone(),
+                                space: space.to_string(),
+                                block_path: block_path.to_vec(),
+                                bbox: sub_bbox,
+                                text: None,
+                                points: world_pts,
+                                length: seg_len,
+                                area: seg_area,
+                                closed: is_closed,
+                                height: 0.0,
+                                rotation_deg: 0.0,
+                            },
+                            clips,
+                        );
+                    }
+                }
+                return merged_bbox;
+            }
+            EntityType::Tolerance(tol) => {
+                let rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
+                let txt = if !rows.is_empty() {
+                    rows.iter()
+                        .map(|r| {
+                            if r.datums.is_empty() {
+                                format!("{} {}", r.symbol, r.raw_tolerance)
+                            } else {
+                                format!("{} {} | {}", r.symbol, r.raw_tolerance, r.datums.join(" | "))
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                } else {
+                    crate::strip_mtext_formatting_with_font(
+                        &tol.text.replace("%%v", " | ").replace("^J", " / "),
+                        "",
+                    )
+                };
+                let txt = txt.trim().to_string();
+                let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
+                if !wx.is_finite() || !wy.is_finite() {
+                    return None;
+                }
+                let h = (self.doc.header.dim_text_height.abs()
+                    * self.doc.header.dim_scale.abs().max(1.0)
+                    * mat.scale_est())
+                .clamp(1.5, 100.0);
+                let est_w = crate::estimate_cad_text_width(&txt, h, 0.85).max(h);
+                let rot_rad = effective_text_rotation_rad(
+                    &mat,
+                    1.0,
+                    tol.direction.y.atan2(tol.direction.x),
+                );
+                let bbox = [wx, wy - 0.5 * h, wx + est_w, wy + 0.5 * h];
+                self.push_entity(
+                    SceneEntity {
+                        handle,
+                        handle_hex,
+                        etype,
+                        layer: eff_layer,
+                        space: space.to_string(),
+                        block_path: block_path.to_vec(),
+                        bbox,
+                        text: (!txt.is_empty()).then_some(txt),
+                        points: vec![[wx, wy]],
+                        length: 0.0,
+                        area: 0.0,
+                        closed: false,
+                        height: h,
+                        rotation_deg: rot_rad.to_degrees(),
+                    },
+                    clips,
+                );
+                return Some(bbox);
+            }
+            EntityType::Unknown(_) | EntityType::Extended(_) => {
+                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
+                    use crate::protocol::TarchEntityKind;
+                    let mut pts: Vec<[f64; 2]> = Vec::new();
+                    let mut closed = false;
+                    let mut len = 0.0;
+                    let mut area = 0.0;
+                    match dec.kind {
+                        TarchEntityKind::Wall => {
+                            if let (Some(a), Some(b)) = (dec.start, dec.end) {
+                                let dx = b[0] - a[0];
+                                let dy = b[1] - a[1];
+                                let dlen = dx.hypot(dy);
+                                if dlen > 1e-6 {
+                                    let half_t = dec.thickness.unwrap_or(200.0).max(1.0) * 0.5;
+                                    let nx = -dy / dlen * half_t;
+                                    let ny = dx / dlen * half_t;
+                                    for [px, py] in [
+                                        [a[0] + nx, a[1] + ny],
+                                        [b[0] + nx, b[1] + ny],
+                                        [b[0] - nx, b[1] - ny],
+                                        [a[0] - nx, a[1] - ny],
+                                    ] {
+                                        let (wx, wy) = mat.apply(px, py);
+                                        pts.push([wx, wy]);
+                                    }
+                                    closed = true;
+                                    len = polyline_perimeter(&pts, true);
+                                    area = contour_signed_area(&pts).abs();
+                                }
+                            }
+                        }
+                        TarchEntityKind::Axis => {
+                            if let (Some(a), Some(b)) = (dec.start, dec.end) {
+                                let (ax, ay) = mat.apply(a[0], a[1]);
+                                let (bx, by) = mat.apply(b[0], b[1]);
+                                pts = vec![[ax, ay], [bx, by]];
+                                len = (bx - ax).hypot(by - ay);
+                            }
+                        }
+                        TarchEntityKind::Column => {
+                            if let Some(c) = dec.center {
+                                let hw = dec.width.unwrap_or(400.0).max(1.0) * 0.5;
+                                let hh = dec.thickness.unwrap_or(hw * 2.0).max(1.0) * 0.5;
+                                let ang = dec.rotation_deg.unwrap_or(0.0).to_radians();
+                                let (cr, sr) = (ang.cos(), ang.sin());
+                                for (lx, ly) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
+                                    let (wx, wy) = mat.apply(c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr);
+                                    pts.push([wx, wy]);
+                                }
+                                closed = true;
+                                len = polyline_perimeter(&pts, true);
+                                area = contour_signed_area(&pts).abs();
+                            }
+                        }
+                        TarchEntityKind::Opening => {
+                            if let Some(c) = dec.center {
+                                let hw = dec.width.unwrap_or(900.0).max(1.0) * 0.5;
+                                let hh = dec.thickness.unwrap_or(100.0).max(1.0) * 0.5;
+                                let ang = dec.rotation_deg.unwrap_or(0.0).to_radians();
+                                let (cr, sr) = (ang.cos(), ang.sin());
+                                for (lx, ly) in [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)] {
+                                    let (wx, wy) = mat.apply(c[0] + lx * cr - ly * sr, c[1] + lx * sr + ly * cr);
+                                    pts.push([wx, wy]);
+                                }
+                                closed = true;
+                                len = polyline_perimeter(&pts, true);
+                                area = contour_signed_area(&pts).abs();
+                            }
+                        }
+                        TarchEntityKind::Elevation | TarchEntityKind::Other => {
+                            if let Some(c) = dec.center {
+                                let (wx, wy) = mat.apply(c[0], c[1]);
+                                pts.push([wx, wy]);
+                            }
+                        }
+                    }
+                    if let Some(bbox) = bbox_from_points(&pts) {
+                        self.push_entity(
+                            SceneEntity {
+                                handle,
+                                handle_hex,
+                                etype: dec.dxf_class,
+                                layer: eff_layer,
+                                space: space.to_string(),
+                                block_path: block_path.to_vec(),
+                                bbox,
+                                text: dec.label.filter(|s| !s.trim().is_empty()),
+                                points: pts,
+                                length: len,
+                                area,
+                                closed,
+                                height: 0.0,
+                                rotation_deg: dec.rotation_deg.unwrap_or(0.0),
+                            },
+                            clips,
+                        );
+                        return Some(bbox);
+                    }
+                }
+                return None;
+            }
             _ => {
                 let bb = e.bounding_box();
+                let is_zero = bb.min.x.abs() < 1e-12
+                    && bb.min.y.abs() < 1e-12
+                    && bb.max.x.abs() < 1e-12
+                    && bb.max.y.abs() < 1e-12;
                 let raw = [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
-                if raw.iter().all(|v| v.is_finite()) {
+                if !is_zero && raw.iter().all(|v| v.is_finite()) {
                     let corners = [
                         mat.apply(raw[0], raw[1]),
                         mat.apply(raw[2], raw[1]),
@@ -2444,6 +2847,7 @@ impl<'a> BuildCtx<'a> {
                                 length: 0.0,
                                 area: 0.0,
                                 closed: false,
+                                height: 0.0,
                                 rotation_deg: 0.0,
                             },
                             clips,
@@ -2498,6 +2902,7 @@ impl<'a> BuildCtx<'a> {
                 length: len,
                 area,
                 closed,
+                height: 0.0,
                 rotation_deg: 0.0,
             },
             clips,
@@ -2547,6 +2952,7 @@ impl<'a> BuildCtx<'a> {
                 length: len,
                 area,
                 closed,
+                height: 0.0,
                 rotation_deg: 0.0,
             },
             clips,
@@ -2595,6 +3001,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_rad(mat, t.normal.z, t.rotation);
+        let h = (t.height.abs() * mat.scale_est()).max(0.0);
         let bbox = [wx, wy, wx, wy];
         self.push_entity(
             SceneEntity {
@@ -2610,6 +3017,7 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
+                height: h,
                 rotation_deg: rot_rad.to_degrees(),
             },
             clips,
@@ -2641,6 +3049,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_rad(mat, m.normal.z, m.rotation);
+        let h = (m.height.abs() * mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
         let bbox = [wx, wy, wx, wy];
         self.push_entity(
@@ -2657,6 +3066,7 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
+                height: h,
                 rotation_deg: rot_rad.to_degrees(),
             },
             clips,
@@ -2701,6 +3111,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_rad(mat, att.normal.z, att.rotation);
+        let h = (att.height.abs() * mat.scale_est()).max(0.0);
         let bbox = [wx, wy, wx, wy];
         self.push_entity(
             SceneEntity {
@@ -2716,6 +3127,7 @@ impl<'a> BuildCtx<'a> {
                 length: 0.0,
                 area: 0.0,
                 closed: false,
+                height: h,
                 rotation_deg: rot_rad.to_degrees(),
             },
             clips,
@@ -2726,6 +3138,7 @@ impl<'a> BuildCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn visit_dimension(
         &mut self,
+        dim_ent: &EntityType,
         d: &Dimension,
         handle: u64,
         handle_hex: String,
@@ -2748,11 +3161,36 @@ impl<'a> BuildCtx<'a> {
         );
         let (wx, wy) = mat.apply(ox, oy);
         let (dx, dy) = mat.apply(base.definition_point.x, base.definition_point.y);
-        let pts = if dx.is_finite() && dy.is_finite() {
+        let mut pts = if dx.is_finite() && dy.is_finite() {
             vec![[wx, wy], [dx, dy]]
         } else {
             vec![[wx, wy]]
         };
+        if crate::rich_ir::explode_bridge::is_blockless_dimension(self.doc, dim_ent) {
+            for sub in crate::rich_ir::explode_bridge::explode_blockless_dimension(self.doc, dim_ent) {
+                match sub {
+                    EntityType::Line(ln) => {
+                        let (ax, ay) = mat.apply(ln.start.x, ln.start.y);
+                        let (bx, by) = mat.apply(ln.end.x, ln.end.y);
+                        if ax.is_finite() && ay.is_finite() {
+                            pts.push([ax, ay]);
+                        }
+                        if bx.is_finite() && by.is_finite() {
+                            pts.push([bx, by]);
+                        }
+                    }
+                    EntityType::Solid(so) => {
+                        for v in [so.first_corner, so.second_corner, so.third_corner, so.fourth_corner] {
+                            let (vx, vy) = mat.apply(v.x, v.y);
+                            if vx.is_finite() && vy.is_finite() {
+                                pts.push([vx, vy]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let bbox = bbox_from_points(&pts)?;
         let rot_rad = effective_text_rotation_rad(mat, base.normal.z, base.text_rotation);
         self.push_entity(
@@ -2769,6 +3207,7 @@ impl<'a> BuildCtx<'a> {
                 length: if meas.is_finite() { meas } else { 0.0 },
                 area: 0.0,
                 closed: false,
+                height: 0.0,
                 rotation_deg: rot_rad.to_degrees(),
             },
             clips,
@@ -2792,6 +3231,9 @@ impl<'a> BuildCtx<'a> {
         if depth >= MAX_BLOCK_DEPTH || stack.iter().any(|s| s.eq_ignore_ascii_case(&ins.block_name))
         {
             self.truncated = true;
+            if depth >= MAX_BLOCK_DEPTH {
+                self.depth_truncated_count += 1;
+            }
             return None;
         }
         let br = self.doc.block_records.get(&ins.block_name)?;
@@ -2867,6 +3309,7 @@ impl<'a> BuildCtx<'a> {
                         entities: Vec::new(),
                         block_instances: Vec::new(),
                         truncated: false,
+                        depth_truncated_count: 0,
                     };
                     if let Some(xms) = xref.doc.block_records.get("*Model_Space") {
                         let insbase = xref.doc.header.model_space_insertion_base;
@@ -2902,6 +3345,7 @@ impl<'a> BuildCtx<'a> {
                     if xctx.truncated {
                         self.truncated = true;
                     }
+                    self.depth_truncated_count += xctx.depth_truncated_count;
                     for ent in xctx.entities {
                         let ebb = ent.bbox;
                         if next_clips.is_empty()
@@ -2984,10 +3428,20 @@ impl<'a> BuildCtx<'a> {
                 let sx = sub_mat.a.hypot(sub_mat.c);
                 let sy = sub_mat.b.hypot(sub_mat.d);
                 let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
+                let (effective_block_name, is_dyn) =
+                    crate::resolve_effective_block_name_rs(self.doc, ins);
+                let canon_blk = if is_dyn || effective_block_name != ins.block_name {
+                    Some(effective_block_name.clone())
+                } else {
+                    None
+                };
                 self.block_instances.push(BlockInstanceRow {
                     handle,
                     handle_hex: handle_hex.clone(),
-                    block_name: ins.block_name.clone(),
+                    block_name: effective_block_name,
+                    canonical_block: canon_blk,
+                    raw_block_name: ins.block_name.clone(),
+                    is_dynamic_block: is_dyn,
                     layer: eff_layer.to_string(),
                     space: space.to_string(),
                     x: wx,
@@ -3151,6 +3605,95 @@ fn clip_open_polyline_to_rect(pts: &[[f64; 2]], rect: [f64; 4]) -> Vec<Vec<[f64;
     chains
 }
 
+fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
+    let mut text_items: Vec<crate::TextItem> = Vec::new();
+    let mut space_by_handle: HashMap<String, String> = HashMap::new();
+    let mut existing_set: HashSet<(i64, i64, String)> = HashSet::new();
+    let fallback_space = entities
+        .first()
+        .map(|e| e.space.clone())
+        .unwrap_or_else(|| "Model".to_string());
+
+    for ent in entities.iter() {
+        let Some(ref txt) = ent.text else {
+            continue;
+        };
+        let t = txt.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
+        let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
+        existing_set.insert(((cx * 10.0).round() as i64, (cy * 10.0).round() as i64, t.to_string()));
+        if crate::is_single_numeric_token_char(t) {
+            let h = if ent.height.is_finite() && ent.height.abs() > 1e-6 {
+                ent.height.abs()
+            } else {
+                (ent.bbox[3] - ent.bbox[1])
+                    .abs()
+                    .max((ent.bbox[2] - ent.bbox[0]).abs())
+                    .max(1e-3)
+            };
+            let ax = ent.points.first().map(|p| p[0]).unwrap_or(cx);
+            let ay = ent.points.first().map(|p| p[1]).unwrap_or(cy);
+            if !ent.handle_hex.is_empty() {
+                space_by_handle
+                    .entry(ent.handle_hex.clone())
+                    .or_insert_with(|| ent.space.clone());
+            }
+            text_items.push(crate::TextItem {
+                x: ax,
+                y: ay,
+                cx,
+                cy,
+                text: t.to_string(),
+                etype: ent.etype.clone(),
+                layer: ent.layer.clone(),
+                aci: 7,
+                height: h,
+                handle: Some(ent.handle_hex.clone()),
+            });
+        }
+    }
+
+    let (_, added) = crate::collect_stitched_numeric_tokens(&text_items);
+    for st in added {
+        let key = (
+            (st.cx * 10.0).round() as i64,
+            (st.cy * 10.0).round() as i64,
+            st.text.clone(),
+        );
+        if existing_set.contains(&key) {
+            continue;
+        }
+        let h = st.height.abs().max(1e-3);
+        let half_w = (st.text.len() as f64) * h * 0.35;
+        let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
+        let src_space = st
+            .handle
+            .as_deref()
+            .and_then(|hh| space_by_handle.get(hh))
+            .cloned()
+            .unwrap_or_else(|| fallback_space.clone());
+        entities.push(SceneEntity {
+            handle: 0,
+            handle_hex: st.handle.unwrap_or_default(),
+            etype: "STITCHED_TOKEN".to_string(),
+            layer: st.layer,
+            space: src_space,
+            block_path: Vec::new(),
+            bbox,
+            text: Some(st.text),
+            points: vec![[st.cx, st.cy]],
+            length: 0.0,
+            area: 0.0,
+            closed: false,
+            height: h,
+            rotation_deg: 0.0,
+        });
+    }
+}
+
 /// Build a [`NormalizedScene`] directly from an in-memory `CadDocument` with full options.
 pub fn build_normalized_scene_with_opts(
     doc: &CadDocument,
@@ -3213,6 +3756,7 @@ pub fn build_normalized_scene_with_opts(
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),
         truncated: false,
+        depth_truncated_count: 0,
     };
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
@@ -3339,9 +3883,11 @@ pub fn build_normalized_scene_with_opts(
         );
     }
 
-    let entities = ctx.entities;
+    let mut entities = ctx.entities;
+    stitch_collinear_scene_text_tokens(&mut entities);
     let block_instances = ctx.block_instances;
     let truncated = ctx.truncated;
+    let depth_truncated_count = ctx.depth_truncated_count;
 
     let entity_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = entities
         .iter()
@@ -3396,6 +3942,7 @@ pub fn build_normalized_scene_with_opts(
         text_rtree,
         space_scales,
         truncated,
+        depth_truncated_count,
         cached_all_loops: OnceLock::new(),
     })
 }
@@ -3456,15 +4003,23 @@ fn polyline_perimeter(pts: &[[f64; 2]], closed: bool) -> f64 {
     sum
 }
 
-fn contour_signed_area(pts: &[[f64; 2]]) -> f64 {
+pub(crate) fn contour_signed_area(pts: &[[f64; 2]]) -> f64 {
     if pts.len() < 3 {
+        return 0.0;
+    }
+    let ox = pts[0][0];
+    let oy = pts[0][1];
+    if !ox.is_finite() || !oy.is_finite() {
         return 0.0;
     }
     let mut sum = 0.0;
     for i in 0..pts.len() {
-        let a = pts[i];
+        let ax = pts[i][0] - ox;
+        let ay = pts[i][1] - oy;
         let b = pts[(i + 1) % pts.len()];
-        sum += a[0] * b[1] - b[0] * a[1];
+        let bx = b[0] - ox;
+        let by = b[1] - oy;
+        sum += ax * by - bx * ay;
     }
     0.5 * sum
 }
@@ -3473,23 +4028,28 @@ fn polygon_centroid(pts: &[[f64; 2]]) -> [f64; 2] {
     if pts.is_empty() {
         return [0.0, 0.0];
     }
+    let ox = pts[0][0];
+    let oy = pts[0][1];
     let area2 = 2.0 * contour_signed_area(pts);
     if area2.abs() > 1e-9 {
         let mut cx = 0.0;
         let mut cy = 0.0;
         for i in 0..pts.len() {
-            let a = pts[i];
+            let ax = pts[i][0] - ox;
+            let ay = pts[i][1] - oy;
             let b = pts[(i + 1) % pts.len()];
-            let cross = a[0] * b[1] - b[0] * a[1];
-            cx += (a[0] + b[0]) * cross;
-            cy += (a[1] + b[1]) * cross;
+            let bx = b[0] - ox;
+            let by = b[1] - oy;
+            let cross = ax * by - bx * ay;
+            cx += (ax + bx) * cross;
+            cy += (ay + by) * cross;
         }
-        return [cx / (3.0 * area2), cy / (3.0 * area2)];
+        return [ox + cx / (3.0 * area2), oy + cy / (3.0 * area2)];
     }
     let n = pts.len() as f64;
-    let sx: f64 = pts.iter().map(|p| p[0]).sum();
-    let sy: f64 = pts.iter().map(|p| p[1]).sum();
-    [sx / n, sy / n]
+    let sx: f64 = pts.iter().map(|p| p[0] - ox).sum();
+    let sy: f64 = pts.iter().map(|p| p[1] - oy).sum();
+    [ox + sx / n, oy + sy / n]
 }
 
 fn point_on_segment(px: f64, py: f64, a: [f64; 2], b: [f64; 2], eps: f64) -> bool {
@@ -3634,6 +4194,7 @@ pub fn query_scene_entities_in_scene(
         total,
         returned,
         truncated: returned < total || scene.truncated,
+        depth_truncated_count: scene.depth_truncated_count,
         entities,
     }
 }
@@ -3717,7 +4278,9 @@ pub fn list_block_instances_in_scene(
     for idx in candidate_indices {
         let inst = &scene.block_instances[idx];
         if let Some(ref pat) = blk_pat {
-            if !inst.block_name.to_ascii_lowercase().contains(pat) {
+            if !inst.block_name.to_ascii_lowercase().contains(pat)
+                && !inst.raw_block_name.to_ascii_lowercase().contains(pat)
+            {
                 continue;
             }
         }
@@ -4157,7 +4720,7 @@ fn extract_cycles_from_open_segments(
             if hit_cap && !closed {
                 step_truncated = true;
             }
-            if closed && poly.len() >= 3 && contour_signed_area(&poly) > 1e-4 {
+            if closed && poly.len() >= 3 && contour_signed_area(&poly) > 1e-9 {
                 cycles.push((poly, cycle_layer.unwrap_or_else(|| "MIXED".to_string())));
             }
         }
@@ -4165,15 +4728,283 @@ fn extract_cycles_from_open_segments(
     (cycles, noding_truncated || step_truncated)
 }
 
-fn compute_closed_loops_for_entities(
+#[inline]
+fn closest_point_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        return a;
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+    (a.0 + t * dx, a.1 + t * dy)
+}
+
+fn snap_open_segments_with_tol(segments: &[OpenSeg], gap_tol: f64) -> Vec<OpenSeg> {
+    if !gap_tol.is_finite() || gap_tol <= 1e-6 || segments.len() < 2 || segments.len() > 30_000 {
+        return segments
+            .iter()
+            .map(|s| OpenSeg {
+                a: s.a,
+                b: s.b,
+                layer: s.layer.clone(),
+            })
+            .collect();
+    }
+    let n = segments.len();
+    let mut eps: Vec<(f64, f64)> = Vec::with_capacity(n * 2);
+    for s in segments {
+        eps.push(s.a);
+        eps.push(s.b);
+    }
+
+    let ep_items: Vec<GeomWithData<[f64; 2], usize>> = eps
+        .iter()
+        .enumerate()
+        .map(|(idx, &p)| GeomWithData::new([p.0, p.1], idx))
+        .collect();
+    let ep_tree = RTree::bulk_load(ep_items);
+
+    let seg_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            GeomWithData::new(
+                Rectangle::from_corners(
+                    [s.a.0.min(s.b.0), s.a.1.min(s.b.1)],
+                    [s.a.0.max(s.b.0), s.a.1.max(s.b.1)],
+                ),
+                i,
+            )
+        })
+        .collect();
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    let conn_tol = (gap_tol * 0.1).min(1e-3).max(1e-6);
+    let mut connected = vec![false; n * 2];
+    for (ei, &p) in eps.iter().enumerate() {
+        let si = ei / 2;
+        let env = AABB::from_corners([p.0 - conn_tol, p.1 - conn_tol], [p.0 + conn_tol, p.1 + conn_tol]);
+        let mut is_conn = false;
+        for cand in ep_tree.locate_in_envelope_intersecting(env) {
+            let oj = cand.data;
+            if oj / 2 == si {
+                continue;
+            }
+            let q = eps[oj];
+            if (p.0 - q.0).hypot(p.1 - q.1) <= conn_tol {
+                is_conn = true;
+                break;
+            }
+        }
+        if !is_conn {
+            for cand in seg_tree.locate_in_envelope_intersecting(env) {
+                let sj = cand.data;
+                if sj == si {
+                    continue;
+                }
+                let proj = closest_point_on_segment(p, segments[sj].a, segments[sj].b);
+                if (p.0 - proj.0).hypot(p.1 - proj.1) <= conn_tol {
+                    is_conn = true;
+                    break;
+                }
+            }
+        }
+        connected[ei] = is_conn;
+    }
+
+    let mut new_eps = eps.clone();
+    let mut snapped_to_conn = vec![false; n * 2];
+    for (ei, &p) in eps.iter().enumerate() {
+        if connected[ei] {
+            continue;
+        }
+        let si = ei / 2;
+        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
+        let mut best_d = gap_tol;
+        let mut best_pt: Option<(f64, f64)> = None;
+        for cand in ep_tree.locate_in_envelope_intersecting(env) {
+            let oj = cand.data;
+            if oj / 2 == si || !connected[oj] {
+                continue;
+            }
+            let q = eps[oj];
+            let d = (p.0 - q.0).hypot(p.1 - q.1);
+            if d <= best_d {
+                best_d = d;
+                best_pt = Some(q);
+            }
+        }
+        if let Some(q) = best_pt {
+            new_eps[ei] = q;
+            snapped_to_conn[ei] = true;
+        }
+    }
+
+    let mut uf = UnionFind::new(n * 2);
+    for (ei, &p) in eps.iter().enumerate() {
+        if connected[ei] || snapped_to_conn[ei] {
+            continue;
+        }
+        let si = ei / 2;
+        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
+        for cand in ep_tree.locate_in_envelope_intersecting(env) {
+            let oj = cand.data;
+            if oj <= ei || oj / 2 == si || connected[oj] || snapped_to_conn[oj] {
+                continue;
+            }
+            let q = eps[oj];
+            if (p.0 - q.0).hypot(p.1 - q.1) <= gap_tol {
+                uf.union(ei, oj);
+            }
+        }
+    }
+    let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+    for ei in 0..(n * 2) {
+        if connected[ei] || snapped_to_conn[ei] {
+            continue;
+        }
+        let r = uf.find(ei);
+        clusters.entry(r).or_default().push(ei);
+    }
+    let mut matched_open = vec![false; n * 2];
+    for (_root, members) in clusters {
+        if members.len() < 2 {
+            continue;
+        }
+        let (mut sx, mut sy) = (0.0, 0.0);
+        for &ei in &members {
+            sx += eps[ei].0;
+            sy += eps[ei].1;
+        }
+        let cnt = members.len() as f64;
+        let centroid = (sx / cnt, sy / cnt);
+        for &ei in &members {
+            new_eps[ei] = centroid;
+            matched_open[ei] = true;
+        }
+    }
+
+    for (ei, &p) in eps.iter().enumerate() {
+        if connected[ei] || snapped_to_conn[ei] || matched_open[ei] {
+            continue;
+        }
+        let si = ei / 2;
+        let env = AABB::from_corners([p.0 - gap_tol, p.1 - gap_tol], [p.0 + gap_tol, p.1 + gap_tol]);
+        let mut best_d = gap_tol;
+        let mut best_pt: Option<(f64, f64)> = None;
+        for cand in seg_tree.locate_in_envelope_intersecting(env) {
+            let sj = cand.data;
+            if sj == si {
+                continue;
+            }
+            let proj = closest_point_on_segment(p, new_eps[2 * sj], new_eps[2 * sj + 1]);
+            let d = (p.0 - proj.0).hypot(p.1 - proj.1);
+            if d <= best_d {
+                best_d = d;
+                best_pt = Some(proj);
+            }
+        }
+        if let Some(proj) = best_pt {
+            new_eps[ei] = proj;
+        }
+    }
+
+    let mut out = Vec::with_capacity(n);
+    for (i, seg) in segments.iter().enumerate() {
+        let a = new_eps[2 * i];
+        let b = new_eps[2 * i + 1];
+        if (b.0 - a.0).hypot(b.1 - a.1) > 1e-6 {
+            out.push(OpenSeg {
+                a,
+                b,
+                layer: seg.layer.clone(),
+            });
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_cycles_from_point_segments(
+    segments: &[((f64, f64), (f64, f64))],
+    snap_tol: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    let wrapped: Vec<OpenSeg> = segments
+        .iter()
+        .map(|&(a, b)| OpenSeg {
+            a,
+            b,
+            layer: String::new(),
+        })
+        .collect();
+    extract_cycles_from_open_segments(&wrapped, snap_tol)
+        .0
+        .into_iter()
+        .map(|(pts, _)| pts)
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoopOverlaySummary {
+    pub rows: Vec<ClosedLoopRow>,
+    pub total_net_area: f64,
+    #[allow(dead_code)]
+    pub total_net_area_m2: Option<f64>,
+    pub overlay_shapes_count: usize,
+    pub open_segments_processed: usize,
+    pub stitched_open_cycles: usize,
+    pub by_layer_net_area: HashMap<String, f64>,
+    pub truncated: bool,
+}
+
+fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
+    if contours.is_empty() {
+        return (0.0, 0);
+    }
+    // Shift to a local origin before i_overlay quantization so CGCS2000 / Gauss-Kruger
+    // mega-coordinates retain full area precision on small 10m x 10m features.
+    let origin = contours
+        .iter()
+        .flat_map(|c| c.iter())
+        .find(|p| p[0].is_finite() && p[1].is_finite())
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    let shifted: Vec<Vec<[f64; 2]>> = contours
+        .iter()
+        .map(|c| {
+            c.iter()
+                .map(|p| [p[0] - origin[0], p[1] - origin[1]])
+                .collect()
+        })
+        .collect();
+    let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&shifted);
+    let shapes = overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
+    let count = shapes.len();
+    let mut net_total = 0.0_f64;
+    for shape in shapes {
+        if shape.is_empty() {
+            continue;
+        }
+        let mut net = contour_signed_area(&shape[0]).abs();
+        for hole in &shape[1..] {
+            net -= contour_signed_area(hole).abs();
+        }
+        if net > 1e-9 {
+            net_total += net;
+        }
+    }
+    (net_total, count)
+}
+
+pub(crate) fn compute_closed_loops_with_gap_tol(
     scene: &NormalizedScene,
     layers: &[String],
     bbox_filter: Option<[f64; 4]>,
-) -> (Vec<ClosedLoopRow>, f64, bool) {
+    gap_tol_opt: Option<f64>,
+) -> LoopOverlaySummary {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let norm_bbox = bbox_filter.map(normalize_bbox);
 
-    // Group geometry by `space` so PaperSpace viewports never stitch with PaperSpace title blocks
-    // AND each viewport compensates for its linear scale factor (`vp_scale` / `vp_scale²`).
     #[derive(Default)]
     struct SpaceBucket {
         closed_contours: Vec<(Vec<[f64; 2]>, String, &'static str)>,
@@ -4181,11 +5012,8 @@ fn compute_closed_loops_for_entities(
     }
     let mut by_space: HashMap<String, SpaceBucket> = HashMap::new();
 
-    let candidate_indices: Vec<usize> = if let Some(b) = bbox_filter {
-        let nb = normalize_bbox(b);
-        let pad_x = ((nb[2] - nb[0]) * 0.25).max(1.0);
-        let pad_y = ((nb[3] - nb[1]) * 0.25).max(1.0);
-        let env = AABB::from_corners([nb[0] - pad_x, nb[1] - pad_y], [nb[2] + pad_x, nb[3] + pad_y]);
+    let candidate_indices: Vec<usize> = if let Some(nb) = norm_bbox {
+        let env = AABB::from_corners([nb[0], nb[1]], [nb[2], nb[3]]);
         let mut idxs: Vec<usize> = scene
             .entity_rtree
             .locate_in_envelope_intersecting(env)
@@ -4202,13 +5030,19 @@ fn compute_closed_loops_for_entities(
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
         }
+        if let Some(nb) = norm_bbox {
+            if !boxes_intersect(ent.bbox, nb) {
+                continue;
+            }
+        }
         match ent.etype.as_str() {
-            "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" if ent.closed => {
+            "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" if ent.closed => {
                 if ent.points.len() >= 3 {
                     let src = match ent.etype.as_str() {
                         "LWPOLYLINE" => "lwpolyline",
                         "POLYLINE" => "polyline",
                         "CIRCLE" => "circle",
+                        "SPLINE" => "spline",
                         _ => "ellipse",
                     };
                     by_space
@@ -4218,7 +5052,7 @@ fn compute_closed_loops_for_entities(
                         .push((ent.points.clone(), ent.layer.clone(), src));
                 }
             }
-            "LINE" | "ARC" | "LWPOLYLINE" | "POLYLINE" | "ELLIPSE" if !ent.closed => {
+            "LINE" | "ARC" | "LWPOLYLINE" | "POLYLINE" | "ELLIPSE" | "SPLINE" if !ent.closed => {
                 if ent.points.len() >= 2 {
                     let bucket = by_space.entry(ent.space.clone()).or_default();
                     for w in ent.points.windows(2) {
@@ -4245,6 +5079,10 @@ fn compute_closed_loops_for_entities(
     let mut seen_keys: HashSet<(i64, i64, i64, i64)> = HashSet::new();
     let mut rows: Vec<ClosedLoopRow> = Vec::new();
     let mut total_net_area = 0.0_f64;
+    let mut overlay_shapes_count = 0usize;
+    let mut open_segments_processed = 0usize;
+    let mut stitched_open_cycles = 0usize;
+    let mut by_layer_net_area: HashMap<String, f64> = HashMap::new();
     let mut any_truncated = false;
 
     let mut space_names: Vec<String> = by_space.keys().cloned().collect();
@@ -4259,25 +5097,44 @@ fn compute_closed_loops_for_entities(
         let inv_scale2 = inv_scale * inv_scale;
         let snap_tol_space = (base_snap_tol * scale).clamp(1e-7, 1e-1);
 
-        let (stitched, st_trunc) =
-            extract_cycles_from_open_segments(&bucket.open_segments, snap_tol_space);
+        open_segments_processed += bucket.open_segments.len();
+        let snapped_open: Vec<OpenSeg>;
+        let seg_slice: &[OpenSeg] = match gap_tol_opt {
+            Some(gt) if gt.is_finite() && gt * scale > snap_tol_space => {
+                snapped_open = snap_open_segments_with_tol(&bucket.open_segments, gt * scale);
+                &snapped_open
+            }
+            _ => &bucket.open_segments,
+        };
+
+        let (stitched, st_trunc) = extract_cycles_from_open_segments(seg_slice, snap_tol_space);
         if st_trunc {
             any_truncated = true;
         }
+        stitched_open_cycles += stitched.len();
 
         let mut all_overlay_inputs: Vec<Vec<[f64; 2]>> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched.len());
+        let mut by_layer_inputs: HashMap<String, Vec<Vec<[f64; 2]>>> = HashMap::new();
         let mut raw_loops: Vec<(Vec<[f64; 2]>, String, &'static str)> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched.len());
 
         for (pts, ly, src) in bucket.closed_contours {
-            // Canonicalize/split self-intersecting closed polylines via i_overlay
             let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj(&[pts]);
             let shapes = ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
             for shape in shapes {
                 if let Some(outer) = shape.into_iter().next() {
                     if outer.len() >= 3 {
+                        if let Some(nb) = norm_bbox {
+                            if !bbox_from_points(&outer).is_some_and(|bb| boxes_intersect(bb, nb)) {
+                                continue;
+                            }
+                        }
                         all_overlay_inputs.push(outer.clone());
+                        by_layer_inputs
+                            .entry(ly.to_ascii_lowercase())
+                            .or_default()
+                            .push(outer.clone());
                         raw_loops.push((outer, ly.clone(), src));
                     }
                 }
@@ -4285,28 +5142,32 @@ fn compute_closed_loops_for_entities(
         }
         for (pts, ly) in stitched {
             if pts.len() >= 3 {
+                if let Some(nb) = norm_bbox {
+                    if !bbox_from_points(&pts).is_some_and(|bb| boxes_intersect(bb, nb)) {
+                        continue;
+                    }
+                }
                 all_overlay_inputs.push(pts.clone());
+                by_layer_inputs
+                    .entry(ly.to_ascii_lowercase())
+                    .or_default()
+                    .push(pts.clone());
                 raw_loops.push((pts, ly, "stitched_segments"));
             }
         }
 
-        // Exact net union area via i_overlay (NonZero avoids turning nested rooms into holes),
-        // compensated for PaperSpace viewport linear scale squared (`inv_scale2`).
-        if !all_overlay_inputs.is_empty() {
-            let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&all_overlay_inputs);
-            let shapes = overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
-            for shape in shapes {
-                if shape.is_empty() {
-                    continue;
-                }
-                let mut net = contour_signed_area(&shape[0]).abs();
-                for hole in &shape[1..] {
-                    net -= contour_signed_area(hole).abs();
-                }
-                let world_net = net * inv_scale2;
-                if world_net > 1e-6 {
-                    total_net_area += world_net;
-                }
+        let (net_space, shapes_cnt) = net_area_via_overlay(&all_overlay_inputs);
+        let world_net = net_space * inv_scale2;
+        if world_net > 1e-6 {
+            total_net_area += world_net;
+        }
+        overlay_shapes_count += shapes_cnt;
+
+        for (ly_key, ly_contours) in by_layer_inputs {
+            let (ly_net, _) = net_area_via_overlay(&ly_contours);
+            let world_ly = ly_net * inv_scale2;
+            if world_ly > 1e-6 {
+                *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
             }
         }
 
@@ -4331,7 +5192,6 @@ fn compute_closed_loops_for_entities(
                 continue;
             }
 
-            // Exact spatial point-in-polygon containment using text_rtree
             let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
             let mut text_hits: Vec<usize> = scene
                 .text_rtree
@@ -4376,7 +5236,25 @@ fn compute_closed_loops_for_entities(
         row.id = i + 1;
     }
 
-    (rows, total_net_area, any_truncated)
+    LoopOverlaySummary {
+        rows,
+        total_net_area,
+        total_net_area_m2: m2_factor.map(|f| total_net_area * f),
+        overlay_shapes_count,
+        open_segments_processed,
+        stitched_open_cycles,
+        by_layer_net_area,
+        truncated: any_truncated,
+    }
+}
+
+fn compute_closed_loops_for_entities(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox_filter: Option<[f64; 4]>,
+) -> (Vec<ClosedLoopRow>, f64, bool) {
+    let sum = compute_closed_loops_with_gap_tol(scene, layers, bbox_filter, None);
+    (sum.rows, sum.total_net_area, sum.truncated)
 }
 
 /// Extract closed loops from an already-built `NormalizedScene`.
@@ -4425,7 +5303,11 @@ pub fn extract_closed_loops_in_scene(
         loops.push(cloned);
     }
     let returned = loops.len();
-    let total_net_area_m2 = scene.units.to_meters.map(|m| total_net_area * m * m);
+    let total_net_area_r3 = (total_net_area * 1000.0).round() / 1000.0;
+    let total_net_area_m2 = scene
+        .units
+        .to_meters
+        .map(|m| ((total_net_area * m * m) * 1000.0).round() / 1000.0);
 
     let unit_mismatch_warning = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
@@ -4434,6 +5316,9 @@ pub fn extract_closed_loops_in_scene(
             .iter()
             .filter_map(|e| e.text.as_deref()),
     );
+    let total_net_area_m2_declared = unit_mismatch_warning
+        .as_ref()
+        .map(|w| ((total_net_area * w.suggested_area_scale_to_m2) * 1000.0).round() / 1000.0);
     ClosedLoopsResult {
         ok: true,
         active_layout: scene.active_layout.clone(),
@@ -4441,8 +5326,9 @@ pub fn extract_closed_loops_in_scene(
         total,
         returned,
         truncated: returned < total || scene.truncated || loops_truncated,
-        total_net_area,
+        total_net_area: total_net_area_r3,
         total_net_area_m2,
+        total_net_area_m2_declared,
         loops,
         unit_mismatch_warning,
     }
@@ -4460,15 +5346,62 @@ pub fn extract_closed_loops_rs_opts(
     include_vertices: bool,
     limit: usize,
 ) -> Result<ClosedLoopsResult, String> {
+    extract_closed_loops_rs_with_unit_scale(
+        path,
+        layout,
+        auto_rotate,
+        layers,
+        bbox,
+        min_area,
+        include_vertices,
+        limit,
+        None,
+        None,
+    )
+}
+
+/// Extract closed loops with explicit `--unit auto|mm|cm|m|in|ft` and `--scale <f64>` overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_closed_loops_rs_with_unit_scale(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    min_area: f64,
+    include_vertices: bool,
+    limit: usize,
+    unit_arg: Option<&str>,
+    scale_arg: Option<f64>,
+) -> Result<ClosedLoopsResult, String> {
+    let explicit_to_m = crate::parse_explicit_unit_to_meters(unit_arg)?;
+    let s_mult = match scale_arg {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
+        None => 1.0,
+    };
     let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(extract_closed_loops_in_scene(
+    let mut res = extract_closed_loops_in_scene(
         &scene,
         layers,
         bbox,
         min_area,
         include_vertices,
         limit,
-    ))
+    );
+    let eff_to_m = explicit_to_m.or(res.units.to_meters);
+    let area_scale = s_mult * s_mult;
+    if (s_mult - 1.0).abs() > 1e-12 || explicit_to_m.is_some() {
+        let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        res.total_net_area = r3(res.total_net_area * area_scale);
+        res.total_net_area_m2 = eff_to_m.map(|m| r3(res.total_net_area * m * m));
+        for lp in &mut res.loops {
+            lp.area = r3(lp.area * area_scale);
+            lp.perimeter = r3(lp.perimeter * s_mult);
+            lp.area_m2 = eff_to_m.map(|m| r3(lp.area * m * m));
+        }
+    }
+    Ok(res)
 }
 
 /// Public API 3: Extract closed polygon loops (`auto_rotate = true`).
@@ -5091,5 +6024,79 @@ mod tests {
         assert_eq!(evicted_zero.len(), 1);
         assert_eq!(evicted_zero[0].path, "mega");
         assert!(cache.slots.is_empty());
+    }
+
+    #[test]
+    fn test_cgcs2000_mega_coordinate_area_and_centroid_precision() {
+        let ox = 22_500_123.456;
+        let oy = 3_512_789.123;
+        let rect = vec![
+            [ox, oy],
+            [ox + 10.0, oy],
+            [ox + 10.0, oy + 10.0],
+            [ox, oy + 10.0],
+        ];
+        let area = contour_signed_area(&rect).abs();
+        assert!(
+            (area - 100.0).abs() < 1e-6,
+            "expected 100.0 at CGCS2000 mega coords, got {area}"
+        );
+        let centroid = polygon_centroid(&rect);
+        assert!(
+            (centroid[0] - (ox + 5.0)).abs() < 1e-6 && (centroid[1] - (oy + 5.0)).abs() < 1e-6,
+            "unexpected centroid {centroid:?}"
+        );
+        let (overlay_area, count) = net_area_via_overlay(&[rect]);
+        assert_eq!(count, 1);
+        assert!(
+            (overlay_area - 100.0).abs() < 1e-4,
+            "expected FloatOverlay net area ~100.0 at CGCS2000 mega coords, got {overlay_area}"
+        );
+    }
+
+    #[test]
+    fn test_scene_mline_length_and_slanted_single_char_stitching() {
+        use acadrust::entities::MLine;
+        let mut doc = CadDocument::new();
+
+        // MLINE along (0,0) -> (100,0) -> (100,50)
+        let mut ml = MLine::from_points(&[
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(100.0, 0.0, 0.0),
+            acadrust::Vector3::new(100.0, 50.0, 0.0),
+        ]);
+        ml.scale_factor = 10.0;
+        doc.add_entity(EntityType::MLine(ml)).unwrap();
+
+        // Slanted single-char MTEXT tokens like '784.000' with h=3.46
+        let coords = [
+            ("7", 10.0, 10.0),
+            ("8", 13.0, 10.0),
+            ("4", 15.2, 12.0),
+            (".", 17.5, 13.5),
+            ("0", 19.8, 15.0),
+            ("0", 22.1, 16.5),
+            ("0", 24.4, 18.0),
+        ];
+        for (ch, x, y) in coords {
+            let mut mt = MText::with_value(ch.to_string(), acadrust::Vector3::new(x, y, 0.0));
+            mt.height = 3.46;
+            doc.add_entity(EntityType::MText(Box::new(mt))).unwrap();
+        }
+
+        let scene = build_normalized_scene_with_opts(&doc, None, "auto", false, &[]).unwrap();
+        let ml_len: f64 = scene
+            .entities
+            .iter()
+            .filter(|e| e.etype == "MLINE")
+            .map(|e| e.length)
+            .sum();
+        assert!(ml_len > 200.0, "expected positive exploded MLINE length, got {ml_len}");
+        assert!(
+            scene.entities.iter().any(|e| {
+                e.etype == "STITCHED_TOKEN" && e.text.as_deref() == Some("784.000") && e.height > 3.0
+            }),
+            "expected slanted single-char MTEXT to stitch into 784.000 in SceneIR"
+        );
     }
 }

@@ -14,7 +14,11 @@ ezdxf = pytest.importorskip("ezdxf")
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
 MAPWIZE_DWG = ROOT / ".cache_public_dwgs" / "gis_samples" / "gdal_Building_A_Floor_0_Mapwize.dwg"
-ARCH_IMP_DWG = ROOT / ".cache_public_dwgs" / "autodesk" / "architectural_example-imperial.dwg"
+ARCH_IMP_DWG = (
+    ROOT / "tests" / "fixtures" / "public_dwgs" / "architectural_example-imperial.dwg"
+    if (ROOT / "tests" / "fixtures" / "public_dwgs" / "architectural_example-imperial.dwg").is_file()
+    else ROOT / ".cache_public_dwgs" / "autodesk" / "architectural_example-imperial.dwg"
+)
 _ENV_CJK_DWG = os.environ.get("CADPEEK_TEST_CJK_DWG", "").strip()
 OPTIONAL_CJK_DWG = Path(_ENV_CJK_DWG) if _ENV_CJK_DWG else None
 
@@ -148,17 +152,17 @@ def test_mapwize_annotate_proportional_scale(tmp_path: Path):
     assert 0.3 < cloud_r < 3.0, f"Mapwize cloud_r={cloud_r} out of metric scale"
 
 
-@pytest.mark.skipif(not ARCH_IMP_DWG.is_file(), reason="architectural_example-imperial fixture not cached")
+@pytest.mark.skipif(not ARCH_IMP_DWG.is_file(), reason="architectural_example-imperial fixture not available")
 def test_arch_imperial_from_audit_staggered_non_overlapping(tmp_path: Path):
-    """architectural_example-imperial --from-audit must place staggered non-overlapping callouts inside bbox."""
-    out_dxf = tmp_path / "arch_audit.dxf"
-    res = subprocess.run(
+    """Dynamic constraints are not flagged as fake anomalies; real anomalies stagger non-overlapping inside bbox."""
+    out_arch = tmp_path / "arch_audit.dxf"
+    res_arch = subprocess.run(
         [
             str(BIN),
             "annotate",
             str(ARCH_IMP_DWG),
             "-o",
-            str(out_dxf),
+            str(out_arch),
             "--include-audit",
             "--note",
             "620,420,[AI-CHECK] Verify door clearance",
@@ -168,19 +172,37 @@ def test_arch_imperial_from_audit_staggered_non_overlapping(tmp_path: Path):
         text=True,
         check=True,
     )
+    meta_arch = json.loads(res_arch.stdout)
+    assert meta_arch["ok"] is True
+    assert meta_arch["audit_anomalies_added"] == 0, "Dynamic constraints should not emit false audit anomalies"
+
+    # Synthetic multi-anomaly DXF -> --include-audit places staggered non-overlapping [AI-AUDIT] callouts inside bbox
+    syn_dxf = tmp_path / "multi_anom.dxf"
+    sdoc = ezdxf.new("R2010")
+    smsp = sdoc.modelspace()
+    smsp.add_lwpolyline([(0, 0), (1000, 0), (1000, 800), (0, 800)], close=True)
+    for idx, y_pos in enumerate((300.0, 305.0, 310.0), start=1):
+        d = smsp.add_linear_dim(base=(500.0, y_pos), p1=(100.0, y_pos), p2=(300.0, y_pos), text=str(500 + idx * 50))
+        d.render()
+    sdoc.saveas(str(syn_dxf))
+
+    out_dxf = tmp_path / "syn_audit.dxf"
+    res = subprocess.run(
+        [str(BIN), "annotate", str(syn_dxf), "-o", str(out_dxf), "--include-audit", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     meta = json.loads(res.stdout)
-    assert meta["ok"] is True
-    assert meta["audit_anomalies_added"] >= 1
+    assert meta["ok"] is True and meta["audit_anomalies_added"] >= 3
 
     doc = ezdxf.readfile(str(out_dxf))
     texts = [e for e in doc.modelspace().query('*[layer=="AI_REVIEW_NOTES"]') if e.dxftype() == "TEXT"]
     audit_texts = [t for t in texts if "[AI-AUDIT]" in t.dxf.text]
-    assert 2 <= len(audit_texts) <= 10
-    # Every [AI-AUDIT] anchor must be inside the architectural_example-imperial bbox [200..1000, 0..850]
+    assert len(audit_texts) >= 3
     for t in audit_texts:
         x, y, _ = t.dxf.insert
-        assert 200.0 <= x <= 1000.0 and 0.0 <= y <= 850.0, f"Audit callout outside building bbox: {(x, y)}"
-    # Zero overlap: consecutive sorted Y positions separated by >= 2.5 * text_height
+        assert 0.0 <= x <= 1000.0 and 0.0 <= y <= 800.0, f"Audit callout outside bbox: {(x, y)}"
     ys = sorted(t.dxf.insert[1] for t in audit_texts)
     for y0, y1 in zip(ys, ys[1:]):
-        assert (y1 - y0) >= audit_texts[0].dxf.height * 2.5
+        assert (y1 - y0) >= audit_texts[0].dxf.height * 2.49

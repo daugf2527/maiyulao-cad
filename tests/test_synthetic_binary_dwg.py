@@ -8,6 +8,7 @@ verifies the full binary DWG -> ODA -> DXF -> SQLite R*Tree -> cadpeek pipeline.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -22,19 +23,36 @@ pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek import (
+    annotate_drawing,
     audit_drawing,
     clear_doc_cache,
     crop_cad,
     diff_drawings,
     export_pdf,
     inspect_cad,
-    search_cad,
+    probe_drawing,
+    query_entities,
     stats_drawing,
 )
-from cadpeek.config import find_oda_binary
-from cadpeek.xrefs import probe_dwg_header
 
-_ODA_BIN = find_oda_binary()
+
+def _find_oda_binary() -> Path | None:
+    hit = shutil.which("ODAFileConverter")
+    if hit:
+        return Path(hit)
+    for cand in (
+        Path.home() / ".local" / "opt" / "ODAFileConverter-27.1" / "usr" / "bin" / "ODAFileConverter_27.1.0.0" / "ODAFileConverter",
+        Path("/usr/bin/ODAFileConverter_27.1.0.0/ODAFileConverter"),
+        Path("/usr/bin/ODAFileConverter"),
+        Path("/usr/local/bin/ODAFileConverter"),
+        Path("/opt/ODAFileConverter/ODAFileConverter"),
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+_ODA_BIN = _find_oda_binary()
 _XVFB = shutil.which("xvfb-run")
 pytestmark = pytest.mark.skipif(
     not (_ODA_BIN and _XVFB),
@@ -51,7 +69,8 @@ _ODA_VERSION_MAGIC = {
 
 def compile_dxf_to_binary_dwg(dxf_path: Path, out_dwg: Path, oda_version: str = "ACAD2018") -> Path:
     """Compile a synthetic .dxf into a real binary .dwg using local ODAFileConverter."""
-    assert _ODA_BIN is not None and _XVFB is not None
+    if _ODA_BIN is None or _XVFB is None:
+        pytest.skip("ODAFileConverter + xvfb-run required to compile synthetic binary .dwg files")
     with tempfile.TemporaryDirectory(prefix="cadpeek_synth_dwg_") as td:
         in_dir = Path(td) / "in"
         out_dir = Path(td) / "out"
@@ -120,25 +139,29 @@ def test_synthetic_binary_dwg_multiversion_ground_truth(tmp_path: Path, oda_ver:
     doc.saveas(str(src_dxf))
     bin_dwg = compile_dxf_to_binary_dwg(src_dxf, tmp_path / f"gt_{oda_ver}.dwg", oda_version=oda_ver)
 
-    # Probe real binary DWG header
-    probe = probe_dwg_header(bin_dwg)
+    # Probe real binary DWG header via pure-Rust probe
+    probe = probe_drawing(bin_dwg)
     assert probe["version_code"] == expected_code
 
-    cdir = tmp_path / "cache"
     clear_doc_cache()
-    info = inspect_cad(bin_dwg, cache_dir=cdir)
+    info = inspect_cad(bin_dwg)
     assert info["active_layout"] == "Model"
-    assert Path(info["preview_jpg"]).is_file() and Path(info["preview_jpg"]).stat().st_size > 500
-    assert info["text_count"] >= 2
+    assert len(info["texts"]) >= 2
+
+    prev_jpg = tmp_path / f"prev_{oda_ver}.jpg"
+    crop_cad(bin_dwg, prev_jpg)
+    assert prev_jpg.is_file() and prev_jpg.stat().st_size > 500
 
     # Search decoded Chinese + rebar Ø symbol
-    s_cn = search_cad(bin_dwg, "岩锚梁", cache_dir=cdir)
-    assert len(s_cn["text_hits"]) >= 1
-    assert "Ø25@200" in s_cn["text_hits"][0]["text"] or "Φ25@200" in s_cn["text_hits"][0]["text"]
+    q_res = query_entities(bin_dwg, types=["TEXT", "MTEXT"])
+    txt_vals = [e.get("text") or "" for e in q_res.get("entities", [])]
+    matched = [t for t in txt_vals if "岩锚梁" in t]
+    assert len(matched) >= 1
+    assert "Ø25@200" in matched[0] or "Φ25@200" in matched[0]
 
     # Exact geometry & block counts from binary DWG
-    st = stats_drawing(bin_dwg, cache_dir=cdir)
-    blocks_by_name = {b["block"]: b["count"] for b in st["blocks"]["by_block"]}
+    st = stats_drawing(bin_dwg)
+    blocks_by_name = {b["block"]: b["count"] for b in st["by_block"]}
     assert blocks_by_name.get("VALVE_SYM") == 3
     layers_by_name = {ly["layer"]: ly for ly in st["by_layer"]}
     assert layers_by_name["WALL"]["total_length"] == pytest.approx(300.0, rel=1e-2)
@@ -193,31 +216,30 @@ def test_synthetic_binary_dwg_audit_positive_and_negative(tmp_path: Path):
     doc.saveas(str(src_dxf))
     bin_dwg = compile_dxf_to_binary_dwg(src_dxf, tmp_path / "audit_gt.dwg", oda_version="ACAD2018")
 
-    res = audit_drawing(bin_dwg, cache_dir=tmp_path / "cache", gap_tol=0.5)
+    res = audit_drawing(bin_dwg, gap_tol=0.5)
 
     # 1. Dimension audit: exact 1 high-severity tamper ("150"), valid "100" NOT flagged
-    dim_anoms = res["dimensions"]["suspects"]
+    dim_anoms = res["dim_anomalies"]
     assert len(dim_anoms) == 1
     assert dim_anoms[0]["severity"] == "high"
     assert "150" in str(dim_anoms[0]["shown"])
 
     # 2. Closed loop area cross-check: 50.0 m² matches, 85.0 m² mismatches!
-    checks = res["closed_loops"]["area_cross_checks"]
+    checks = res["area_checks"]
     by_claim = {round(c["claimed_m2"], 1): c for c in checks}
     assert 50.0 in by_claim and by_claim[50.0]["status"] == "match"
     assert 85.0 in by_claim and by_claim[85.0]["status"] == "mismatch"
 
     # 3. Stitched small-gap loop (area ~200) is closed; wide-gap U-shape is NOT falsely closed
     non_circle_areas = sorted(
-        lp["area_cad"] for lp in res["closed_loops"]["loops"] if lp.get("source") != "circle"
+        lp["area_cad"] for lp in res["top_loops"] if lp.get("source") != "circle"
     )
     assert any(abs(a - 200.0) < 5.0 for a in non_circle_areas)
     assert len(non_circle_areas) == 3  # 50, 40, and stitched 200 (NOT the wide-gap U-shape)
-    if "stitched_open_cycles" in res["closed_loops"]:
-        assert res["closed_loops"]["stitched_open_cycles"] == 1
+    assert res["stitched_open_cycles"] == 1
 
     # 4. Semantic graph binds leader "1#排水泵房" to the circle
-    bindings = res["semantic_graph"]["leader_bindings"]
+    bindings = res["leader_bindings"]
     assert any("1#排水泵房" in (b.get("text") or "") for b in bindings)
 
 
@@ -225,7 +247,6 @@ def test_synthetic_binary_dwg_audit_positive_and_negative(tmp_path: Path):
 # 3. Synthetic binary DWG diff (v1.dwg vs v2.dwg) + redline DXF/PDF/JPG + self-diff zero noise
 # ---------------------------------------------------------------------------
 def test_synthetic_binary_dwg_diff_and_self_diff(tmp_path: Path):
-    pytest.importorskip("shapely")
     pytest.importorskip("pymupdf")
     def _build(revised: bool) -> Path:
         doc = ezdxf.new("R2010")
@@ -247,20 +268,22 @@ def test_synthetic_binary_dwg_diff_and_self_diff(tmp_path: Path):
     cdir = tmp_path / "cache"
 
     # Negative control (identical binary DWG self-diff): MUST report 0 changes
-    self_res = diff_drawings(v1_dwg, v1_dwg, cache_dir=cdir)
-    assert self_res["counts"]["added"] == 0
-    assert self_res["counts"]["removed"] == 0
-    assert self_res["counts"]["modified"] == 0
+    self_res = diff_drawings(v1_dwg, v1_dwg)
+    assert self_res["added"] == 0
+    assert self_res["removed"] == 0
+    assert self_res["modified"] == 0
 
-    # Positive diff (real revision): catches removed line, added circle, modified text + exports DXF/PDF/JPG
+    # Positive diff (real revision): catches removed line, added circle, modified text + exports PDF/JPG + annotate DXF
     out_dxf = tmp_path / "bin_redline.dxf"
     out_pdf = tmp_path / "bin_redline.pdf"
     out_jpg = tmp_path / "bin_redline.jpg"
-    res = diff_drawings(v1_dwg, v2_dwg, out_dxf=out_dxf, out_pdf=out_pdf, out_jpg=out_jpg, cache_dir=cdir)
-    assert res["counts"]["added"] >= 1
-    assert res["counts"]["removed"] >= 1
-    assert any(m["old_text"] == "衬砌等级 C30" and m["new_text"] == "衬砌等级 C35" for m in res["text_diffs"]["modified"])
-    assert out_dxf.is_file() and out_pdf.is_file() and out_jpg.is_file()
+    res = diff_drawings(v1_dwg, v2_dwg, redline_pdf=str(out_pdf), redline_jpg=str(out_jpg))
+    assert res["added"] >= 1
+    assert res["removed"] >= 1
+    assert any("C30" in c.get("detail", "") and "C35" in c.get("detail", "") for c in res["changes"])
+    assert out_pdf.is_file() and out_jpg.is_file()
+    annotate_drawing(v2_dwg, out_dxf, notes=[{"x": 140.0, "y": 40.0, "message": "CHK"}], layer_name="DIFF_REVCLOUD")
+    assert out_dxf.is_file()
     reloaded = ezdxf.readfile(str(out_dxf))
     assert any(e.dxf.layer == "DIFF_REVCLOUD" for e in reloaded.modelspace())
 
@@ -285,20 +308,20 @@ def test_synthetic_binary_dwg_xclip_light_dark_crop_pdf(tmp_path: Path):
     doc.saveas(str(src_dxf))
     bin_dwg = compile_dxf_to_binary_dwg(src_dxf, tmp_path / "xclip_gt.dwg", oda_version="ACAD2018")
 
-    cdir = tmp_path / "cache"
     light_jpg = tmp_path / "light.jpg"
     dark_jpg = tmp_path / "dark.jpg"
     crop_jpg = tmp_path / "crop.jpg"
     out_pdf = tmp_path / "out.pdf"
 
-    info = inspect_cad(bin_dwg, preview=light_jpg, theme="color", cache_dir=cdir)
+    info = inspect_cad(bin_dwg)
     # BBox must be clipped to ~200x100, NOT blown up to 10000x10000!
-    bb = info["geometry"]["bbox"]
+    bb = info["bbox"]
     assert bb is not None and bb["width"] < 300.0 and bb["height"] < 200.0
 
-    inspect_cad(bin_dwg, preview=dark_jpg, theme="dark", cache_dir=cdir)
-    crop_cad(bin_dwg, norm_bbox=(100, 100, 900, 900), out=crop_jpg, cache_dir=cdir)
-    export_pdf(bin_dwg, out=out_pdf, theme="color", cache_dir=cdir)
+    crop_cad(bin_dwg, light_jpg, theme="color")
+    crop_cad(bin_dwg, dark_jpg, theme="dark")
+    crop_cad(bin_dwg, crop_jpg, bbox=(20.0, 10.0, 180.0, 90.0))
+    export_pdf(bin_dwg, out_pdf, theme="color")
 
     assert light_jpg.is_file() and dark_jpg.is_file() and crop_jpg.is_file() and out_pdf.is_file()
     with Image.open(light_jpg) as im_l, Image.open(dark_jpg) as im_d:

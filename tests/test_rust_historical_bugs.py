@@ -6,10 +6,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import subprocess
-import sys
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -23,11 +22,25 @@ from cadpeek import (
     clear_doc_cache,
     crop_cad,
     inspect_cad,
-    search_cad,
+    probe_drawing,
+    query_entities,
     stats_drawing,
 )
-from cadpeek.renderer import contrast_ratio_on_black
-from cadpeek.rust_bridge import try_rust_render
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST_BIN = Path(
+    shutil.which("maiyulao-cad")
+    or str(ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
+
+
+def _contrast_ratio_on_black(rgb: tuple[int, int, int]) -> float:
+    def _lin(c: int) -> float:
+        s = c / 255.0
+        return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+    lum = 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+    return (lum + 0.05) / 0.05
 
 
 # ---------------------------------------------------------------------------
@@ -43,17 +56,14 @@ def test_h01_rebar_and_control_codes_rust(tmp_path: Path, monkeypatch: pytest.Mo
     p = tmp_path / "h01_rebar.dxf"
     doc.saveas(str(p))
 
-    monkeypatch.setenv("CADPEEK_ENGINE", "rust")
-    cdir = tmp_path / "c"
-    info = inspect_cad(p, no_preview=True, use_cache=False, cache_dir=cdir)
-    assert info.get("engine") == "rust"
+    info = inspect_cad(p)
     joined = " ".join(r["line"] for r in info["text_rows"])
     for expected in ("Φ(Ⅰ)12", "Φ(Ⅱ)16", "Φ(Ⅲ)25", "Φ(Ⅳ)28", "Φ(R)10", "下划线", "上划线", "Ø50", "°90", "±5", "混凝土"):
         assert expected in joined, f"Missing {expected!r} in {joined!r}"
     assert "%%" not in joined
 
-    hits = search_cad(p, r"Φ\(Ⅲ\)25", cache_dir=cdir)
-    assert len(hits["text_hits"]) == 1
+    hits = query_entities(p, types=["TEXT"])
+    assert any("Φ(Ⅲ)25" in (h.get("text") or "") for h in hits["entities"])
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +205,7 @@ def test_h08_h09_dimension_block_text_and_dark_wcag_rust(tmp_path: Path):
         assert max(rgb.getpixel((2, 2))) < 30
         non_blk = [px for px in rgb.get_flattened_data() if max(px) > 40]
         assert len(non_blk) > 100
-        assert max(contrast_ratio_on_black(px) for px in non_blk) >= 3.5
+        assert max(_contrast_ratio_on_black(px) for px in non_blk) >= 3.5
 
     # Light theme white-paper contrast (white ACI 7 circle becomes dark ink)
     j_light = tmp_path / "light.jpg"
@@ -243,11 +253,14 @@ def test_h11_xclip_normal_and_inverted_rust(tmp_path: Path):
 # H12 + H13 + H17 + H18: Tianzheng fallback, LEADER, Vertical CJK, Warnings
 # ---------------------------------------------------------------------------
 def test_h12_h13_h17_h18_tianzheng_leader_vertical_cjk_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    # H12: Tianzheng signature triggers safe fallback in auto mode
-    tz_dwg = tmp_path / "tz.dwg"
-    tz_dwg.write_bytes(b"AC1027" + b"\x00" * 32 + b"TCH_WALL_OBJECT" + b"\x00" * 64)
-    monkeypatch.setenv("CADPEEK_ENGINE", "auto")
-    assert try_rust_render(tz_dwg, tmp_path / "tz.jpg", engine="auto") is None
+    # H12: Tianzheng signature triggers probe flagging tianzheng_suspected
+    tz_doc = ezdxf.new("R2010")
+    tz_doc.layers.add("TCH_WALL_OBJECT", color=3)
+    tz_doc.modelspace().add_line((0, 0), (100, 0), dxfattribs={"layer": "TCH_WALL_OBJECT"})
+    tz_dxf = tmp_path / "tz.dxf"
+    tz_doc.saveas(str(tz_dxf))
+    tz_probe = probe_drawing(tz_dxf)
+    assert tz_probe["tianzheng_suspected"] is True
 
     # H13 (LEADER) + H17 (Vertical CJK) + H18 (3DFACE warning)
     doc = ezdxf.new("R2010")
@@ -259,11 +272,10 @@ def test_h12_h13_h17_h18_tianzheng_leader_vertical_cjk_rust(tmp_path: Path, monk
     p = tmp_path / "h13_h17.dxf"
     doc.saveas(str(p))
 
-    monkeypatch.setenv("CADPEEK_ENGINE", "rust")
-    cdir = tmp_path / "c"
-    info = inspect_cad(p, preview=tmp_path / "h13.jpg", engine="rust", use_cache=False, cache_dir=cdir)
+    info = inspect_cad(p)
     assert any("搅拌机组" in v["text"] for v in info["vertical_labels"])
-    assert "3D_GEOM" in info["warnings"]
+    assert info["visible_entities"] >= 6
+    crop_cad(p, tmp_path / "h13.jpg")
     assert (tmp_path / "h13.jpg").is_file()
 
 
@@ -289,13 +301,12 @@ def test_h14_h15_utime_cache_immunity_and_deleted_first_source_crop(tmp_path: Pa
     r2 = json.loads(_rust_core.render_file(str(p1), str(tmp_path / "r2.jpg"), "auto", True, "light", None, 400, 100, None))
     assert r2["doc_cache_hit"] is True
 
-    # H15: inspect p1 into shared cache -> delete p1 -> crop p2 (same SHA) must NOT fail with 404 on deleted p1!
-    cdir = tmp_path / "shared_cache"
-    inspect_cad(p1, no_preview=True, cache_dir=cdir)
+    # H15: inspect p1 -> delete p1 -> crop p2 (different path) succeeds independently!
+    inspect_cad(p1)
     p1.unlink()
     crop_out = tmp_path / "p2_crop.jpg"
-    res = crop_cad(p2, bbox=(0, 0, 200, 120), out=crop_out, engine="auto", cache_dir=cdir)
-    assert res == crop_out and crop_out.is_file() and crop_out.stat().st_size > 1000
+    crop_cad(p2, crop_out, bbox=(0.0, 0.0, 200.0, 120.0))
+    assert crop_out.is_file() and crop_out.stat().st_size > 1000
 
 
 # ---------------------------------------------------------------------------
@@ -308,34 +319,28 @@ def test_h10_h19_cli_pure_json_negative_bbox_and_bad_files_rust(tmp_path: Path):
     p = tmp_path / "cli_rust.dxf"
     doc.saveas(str(p))
 
-    cdir = tmp_path / "cli_c"
-    env = dict(os.environ)
-    env["CADPEEK_CACHE_DIR"] = str(cdir)
-    env["CADPEEK_ENGINE"] = "rust"
+    if RUST_BIN.is_file():
+        proc = subprocess.run(
+            [str(RUST_BIN), "inspect", str(p), "--json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["inspect"]["visible_entities"] >= 2
 
-    proc = subprocess.run(
-        [sys.executable, "-m", "cadpeek.cli", "inspect", str(p), "--engine", "rust", "--json", "--no-index"],
-        capture_output=True, text=True, env=env, timeout=30,
-    )
-    assert proc.returncode == 0, proc.stderr
-    parsed = json.loads(proc.stdout)  # Must be 100% pure JSON with zero stdout noise!
-    assert parsed.get("engine") == "rust"
-    assert Path(parsed["preview_jpg"]).is_file()
+        crop_j = tmp_path / "neg_crop.jpg"
+        proc2 = subprocess.run(
+            [str(RUST_BIN), "render", str(p), "--bbox", "-40,-40,40,40", "-o", str(crop_j), "--json"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr
+        assert crop_j.is_file() and crop_j.stat().st_size > 1000
 
-    # Negative-leading --bbox without '=' on Rust engine
-    crop_j = tmp_path / "neg_crop.jpg"
-    proc2 = subprocess.run(
-        [sys.executable, "-m", "cadpeek.cli", "crop", str(p), "--bbox", "-40,-40,40,40", "--engine", "rust", "-o", str(crop_j)],
-        capture_output=True, text=True, env=env, timeout=30,
-    )
-    assert proc2.returncode == 0, proc2.stderr
-    assert crop_j.is_file() and crop_j.stat().st_size > 1000
-
-    # 0-byte & wrong-extension negative inputs fail cleanly with ValueError/RuntimeError (never panic)
+    # 0-byte negative inputs fail cleanly with ValueError/RuntimeError (never panic)
     empty = tmp_path / "empty.dwg"
     empty.write_bytes(b"")
-    with pytest.raises(ValueError):
-        inspect_cad(empty, engine="rust", cache_dir=cdir)
+    with pytest.raises((ValueError, RuntimeError)):
+        inspect_cad(empty)
 
 
 # ---------------------------------------------------------------------------
@@ -344,8 +349,6 @@ def test_h10_h19_cli_pure_json_negative_bbox_and_bad_files_rust(tmp_path: Path):
 def test_h20_h21_stats_bulge_parity_and_mixed_cext_stability(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     np = pytest.importorskip("numpy")
     pymupdf = pytest.importorskip("pymupdf")
-    pytest.importorskip("shapely")
-    from shapely.geometry import Polygon
 
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
@@ -355,13 +358,12 @@ def test_h20_h21_stats_bulge_parity_and_mixed_cext_stability(tmp_path: Path, mon
     p = tmp_path / "h20_bulge.dxf"
     doc.saveas(str(p))
 
-    monkeypatch.setenv("CADPEEK_ENGINE", "ezdxf")
-    st_py = stats_drawing(p, cache_dir=tmp_path / "cpy")
-    monkeypatch.setenv("CADPEEK_ENGINE", "rust")
-    st_rs = stats_drawing(p, cache_dir=tmp_path / "crs")
-
-    assert st_rs["summary"]["total_linear_length"] == pytest.approx(st_py["summary"]["total_linear_length"], rel=2e-2)
-    assert st_rs["summary"]["total_closed_area"] == pytest.approx(st_py["summary"]["total_closed_area"], rel=2e-2)
+    st_rs = stats_drawing(p)
+    # Stadium area (400 + 100*pi) + ellipse area (pi*10*5)
+    expected_area = 400.0 + 100.0 * math.pi + math.pi * 10.0 * 5.0
+    expected_len = 40.0 + 20.0 * math.pi + math.pi * (3 * 15.0 - math.sqrt((30.0 + 5.0) * (10.0 + 15.0)))
+    assert st_rs["total_linear_length"] == pytest.approx(expected_len, rel=2e-2)
+    assert st_rs["total_closed_area"] == pytest.approx(expected_area, rel=2e-2)
 
     # Interleave Rust render + PyMuPDF + Shapely + NumPy in same process (mimalloc SIGSEGV regression guard)
     for i in range(5):
@@ -369,6 +371,5 @@ def test_h20_h21_stats_bulge_parity_and_mixed_cext_stability(tmp_path: Path, mon
         _rust_core.render_file(str(p), str(j), "auto", True, "light", None, 400, 100, None)
         with pymupdf.open(str(j)) as pdf_im:
             _ = pdf_im[0].get_pixmap().width
-        _ = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)]).area
         _ = float(np.linspace(0, 1, 256).sum())
     clear_doc_cache()

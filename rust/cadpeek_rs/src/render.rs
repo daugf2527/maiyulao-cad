@@ -1430,13 +1430,38 @@ impl<'a> RasterEmitter<'a> {
         if chars.is_empty() {
             return;
         }
+        let mut is_multi_sp = vec![false; chars.len()];
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if chars[idx] == ' ' {
+                let st = idx;
+                while idx < chars.len() && chars[idx] == ' ' {
+                    idx += 1;
+                }
+                if idx - st >= 2 {
+                    for slot in &mut is_multi_sp[st..idx] {
+                        *slot = true;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
         let mut total_w = 0.0f32;
-        for &ch in &chars {
+        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
+            let scaled = adv * wf;
+            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
+                scaled.max((quant_h as f32) * 0.56 * wf)
+            } else {
+                scaled
+            }
+        };
+        for (i, &ch) in chars.iter().enumerate() {
             let (m, _) = self
                 .glyph_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += m.advance_width * wf;
+            total_w += cad_adv(i, ch, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -1502,7 +1527,7 @@ impl<'a> RasterEmitter<'a> {
 
         if use_halo {
             let mut hpen_x = -total_w * align_x;
-            for &ch in &chars {
+            for (i, &ch) in chars.iter().enumerate() {
                 let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
                 let gw = metrics.width;
                 let gh = metrics.height;
@@ -1557,11 +1582,11 @@ impl<'a> RasterEmitter<'a> {
                         }
                     }
                 }
-                hpen_x += metrics.advance_width * wf;
+                hpen_x += cad_adv(i, ch, metrics.advance_width);
             }
         }
 
-        for ch in chars {
+        for (i, ch) in chars.into_iter().enumerate() {
             let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
             let gw = metrics.width;
             let gh = metrics.height;
@@ -1611,7 +1636,7 @@ impl<'a> RasterEmitter<'a> {
                     }
                 }
             }
-            pen_x += metrics.advance_width * wf;
+            pen_x += cad_adv(i, ch, metrics.advance_width);
         }
 
         if underlined && total_w > 1.5 {
@@ -2052,14 +2077,40 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
     }
     let max_bytes = max_kb * 1024;
     let mut best = Vec::new();
-    for &q in &[84u8, 76, 68, 60, 52] {
+    for &q in &[84u8, 76, 68, 60, 52, 44, 36, 28] {
         let mut buf = Vec::with_capacity(65536);
         let enc = Encoder::new(&mut buf, q);
         enc.encode(&rgb, w, h, ColorType::Rgb)
             .map_err(|e| format!("jpeg encode failed: {e}"))?;
         best = buf;
-        if best.len() <= max_bytes {
+        if max_bytes == 0 || best.len() <= max_bytes {
             break;
+        }
+    }
+    if max_bytes > 0 && best.len() > max_bytes && w >= 64 && h >= 64 {
+        // Gentle 0.75x bilinear/nearest downsample fallback if dense vector CAD exceeds max_kb at q=28
+        let nw = (((w as f64) * 0.75).round() as usize).max(32);
+        let nh = (((h as f64) * 0.75).round() as usize).max(32);
+        let mut ds = Vec::with_capacity(nw * nh * 3);
+        let ww = w as usize;
+        let hh = h as usize;
+        for ny in 0..nh {
+            let sy = (ny * hh / nh).min(hh - 1);
+            for nx in 0..nw {
+                let sx = (nx * ww / nw).min(ww - 1);
+                let idx = (sy * ww + sx) * 3;
+                ds.extend_from_slice(&rgb[idx..idx + 3]);
+            }
+        }
+        for &q in &[56u8, 44, 32] {
+            let mut buf = Vec::with_capacity(65536);
+            let enc = Encoder::new(&mut buf, q);
+            enc.encode(&ds, nw as u16, nh as u16, ColorType::Rgb)
+                .map_err(|e| format!("jpeg encode failed: {e}"))?;
+            best = buf;
+            if best.len() <= max_bytes {
+                break;
+            }
         }
     }
     fs::write(out_path, &best).map_err(|e| format!("write jpg failed: {e}"))?;
@@ -2102,7 +2153,7 @@ pub(crate) fn scalloped_revcloud_pts(lx: f32, ty: f32, rx: f32, by: f32) -> Vec<
 
 /// Compute the outlier-trimmed robust viewport bounding box `(xmin, ymin, xmax, ymax)`
 /// using the unified `PreparedLayout` framing logic.
-pub(crate) fn compute_robust_bbox_for_doc(
+pub fn compute_robust_bbox_for_doc(
     doc: &CadDocument,
     path: &Path,
     layout_arg: &str,
@@ -2259,6 +2310,11 @@ pub fn render_file_with_layers(
     let path = Path::new(path_str);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    let scene_bbox = if let Some(b) = bbox_override {
+        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
+    } else {
+        prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0))
+    };
     let target_bbox = prepared.framed_bbox(bbox_override);
 
     let mut fallback_reason: Option<String> = None;
@@ -2391,6 +2447,12 @@ pub fn render_file_with_layers(
     }
 
     let size_kb = encode_pixmap_jpeg(&emitter.pixmap, Path::new(out_path_str), max_kb)?;
+    let out_bb = crate::round_bbox4_like_inspect([
+        scene_bbox.0,
+        scene_bbox.1,
+        scene_bbox.2,
+        scene_bbox.3,
+    ]);
     Ok(RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -2398,7 +2460,7 @@ pub fn render_file_with_layers(
         width: vp.width,
         height: vp.height,
         size_kb,
-        bbox: [target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3],
+        bbox: out_bb,
         doc_cache_hit: doc_hit,
         visible_entities: prepared.visible_entities,
         drawn_primitives: emitter.drawn,

@@ -49,7 +49,8 @@ def _find_first(base: Path, pattern: str) -> Path | None:
 
 def test_v6_version_string():
     v = _rust_core.version()
-    assert v.startswith(("6.", "7.", "8.", "9.")), f"Unexpected version: {v}"
+    major = int(v.split(".", 1)[0])
+    assert major >= 6 and "-pure-rust" in v, f"Unexpected version: {v}"
 
 
 def test_standalone_binary_zero_python_linkage():

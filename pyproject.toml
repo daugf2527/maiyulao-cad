@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "maiyulao-cad"
-version = "9.1.0"
+version = "10.0.0"
 description = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust Scene-IR CAD (.dwg/.dxf) viewer, vector PDF/SVG exporter, closed-loop & engineering audit CLI/SDK/MCP."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,47 +37,13 @@ Issues = "https://github.com/daugf2527/maiyulao-cad/issues"
 Documentation = "https://github.com/daugf2527/maiyulao-cad#readme"
 
 [project.optional-dependencies]
-legacy = [
-    "ezdxf>=1.4.0",
-    "pymupdf>=1.24.0",
-    "Pillow>=10.0.0",
-    "shapely>=2.0.0",
-    "networkx>=3.0",
-]
-server = [
-    "mcp>=2.0.0",
-    "fastapi>=0.115.0",
-    "uvicorn>=0.30.0",
-    "python-multipart>=0.0.9",
-]
-mpl = ["matplotlib>=3.8.0"]
-all = [
-    "ezdxf>=1.4.0",
-    "pymupdf>=1.24.0",
-    "Pillow>=10.0.0",
-    "shapely>=2.0.0",
-    "networkx>=3.0",
-    "mcp>=2.0.0",
-    "fastapi>=0.115.0",
-    "uvicorn>=0.30.0",
-    "python-multipart>=0.0.9",
-    "matplotlib>=3.8.0",
-]
 dev = [
     "pytest>=8.0.0",
-    "httpx>=0.27.0",
     "ezdxf>=1.4.0",
     "pymupdf>=1.24.0",
     "Pillow>=10.0.0",
-    "shapely>=2.0.0",
-    "networkx>=3.0",
+    "numpy>=1.26.0",
 ]
-
-[project.scripts]
-maiyulao-cad = "cadpeek.cli:main"
-cadpeek = "cadpeek.cli:main"
-cadpeek-mcp = "cadpeek.mcp_server:main"
-cadpeek-serve = "cadpeek.server:main"
 
 [tool.maturin]
 manifest-path = "rust/cadpeek_rs/Cargo.toml"

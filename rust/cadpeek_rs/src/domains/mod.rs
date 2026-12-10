@@ -118,9 +118,72 @@ pub fn enrich_audit_json_with_domain(
     auto_rotate: bool,
     domain: &str,
 ) -> Result<(), String> {
+    enrich_audit_json_with_domain_filtered(audit_obj, file, layout, auto_rotate, domain, None, &[])
+}
+
+pub fn enrich_audit_json_with_domain_filtered(
+    audit_obj: &mut serde_json::Map<String, Value>,
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    domain: &str,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+) -> Result<(), String> {
+    let norm_bbox =
+        bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
+    let layer_set: std::collections::HashSet<String> = layers
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let keep_pt_layer = |xy: [f64; 2], layer: &str| -> bool {
+        if !layer_set.is_empty() && !layer_set.contains(&layer.to_ascii_lowercase()) {
+            return false;
+        }
+        if let Some(nb) = norm_bbox {
+            if xy[0] < nb[0] || xy[0] > nb[2] || xy[1] < nb[1] || xy[1] > nb[3] {
+                return false;
+            }
+        }
+        true
+    };
+    let keep_bbox_layer = |bb: (f64, f64, f64, f64), layer: &str| -> bool {
+        if !layer_set.is_empty() && !layer_set.contains(&layer.to_ascii_lowercase()) {
+            return false;
+        }
+        if let Some(nb) = norm_bbox {
+            if bb.2 < nb[0] || bb.0 > nb[2] || bb.3 < nb[1] || bb.1 > nb[3] {
+                return false;
+            }
+        }
+        true
+    };
+
     match domain.trim().to_ascii_lowercase().as_str() {
         "aec" => {
-            let grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+            let mut grid = aec::extract_axis_grid_rs(file, layout, auto_rotate)?;
+            if !layer_set.is_empty() || norm_bbox.is_some() {
+                let keep_axis = |ax: &aec::AxisLine| -> bool {
+                    if !layer_set.is_empty() && !layer_set.contains(&ax.layer.to_ascii_lowercase())
+                    {
+                        return false;
+                    }
+                    if let Some(nb) = norm_bbox {
+                        let (s0, s1) = (ax.span[0].min(ax.span[1]), ax.span[0].max(ax.span[1]));
+                        if ax.orientation == "horizontal" {
+                            if s1 < nb[0] || s0 > nb[2] || ax.coord < nb[1] || ax.coord > nb[3] {
+                                return false;
+                            }
+                        } else if ax.coord < nb[0] || ax.coord > nb[2] || s1 < nb[1] || s0 > nb[3] {
+                            return false;
+                        }
+                    }
+                    true
+                };
+                grid.x_axes.retain(|ax| keep_axis(ax));
+                grid.y_axes.retain(|ax| keep_axis(ax));
+            }
             if grid.has_grid() {
                 if let Some(arr) = audit_obj
                     .get_mut("dim_anomalies")
@@ -157,10 +220,42 @@ pub fn enrich_audit_json_with_domain(
                     }
                 }
             }
-            let cc = aec::cross_check_schedule_rs(file, layout, auto_rotate).ok();
-            let tarch = load_cached_doc(Path::new(file))
+            let mut cc = aec::cross_check_schedule_rs(file, layout, auto_rotate).ok();
+            if let Some(ref mut rep) = cc {
+                if !layer_set.is_empty() || norm_bbox.is_some() {
+                    for item in &mut rep.items {
+                        item.plan_occurrences.retain(|o| {
+                            if let Some(nb) = norm_bbox {
+                                o.xy[0] >= nb[0]
+                                    && o.xy[0] <= nb[2]
+                                    && o.xy[1] >= nb[1]
+                                    && o.xy[1] <= nb[3]
+                            } else {
+                                true
+                            }
+                        });
+                        item.plan_qty = item.plan_occurrences.len();
+                        item.delta = item.plan_qty as isize - item.table_qty as isize;
+                    }
+                }
+            }
+            let mut tarch = load_cached_doc(Path::new(file))
                 .ok()
                 .map(|(doc, _, _)| tarch::decode_tarch_entities(&doc));
+            if let Some(ref mut tr) = tarch {
+                if !layer_set.is_empty() || norm_bbox.is_some() {
+                    let us = tr.unit_scale;
+                    tr.entities.retain(|te| {
+                        te.bbox_2d_scaled(us)
+                            .map(|bb| keep_bbox_layer(bb, &te.layer))
+                            .unwrap_or_else(|| {
+                                layer_set.is_empty()
+                                    || layer_set.contains(&te.layer.to_ascii_lowercase())
+                            })
+                    });
+                    tr.decoded_count = tr.entities.len();
+                }
+            }
             audit_obj.insert(
                 "aec".into(),
                 json!({
@@ -171,7 +266,25 @@ pub fn enrich_audit_json_with_domain(
             );
         }
         "mcad" => {
-            let pmi = mcad::extract_pmi_rs(file, layout, auto_rotate)?;
+            let mut pmi = mcad::extract_pmi_rs(file, layout, auto_rotate)?;
+            if !layer_set.is_empty() || norm_bbox.is_some() {
+                pmi.gdt_frames.retain(|g| keep_pt_layer(g.xy, &g.layer));
+                pmi.iso286_fits.retain(|f| {
+                    let ly = f.layer.as_deref().unwrap_or("");
+                    match f.xy {
+                        Some(xy) => keep_pt_layer(xy, ly),
+                        None => layer_set.is_empty() || layer_set.contains(&ly.to_ascii_lowercase()),
+                    }
+                });
+                pmi.threads.retain(|t| keep_pt_layer(t.xy, &t.layer));
+                pmi.chamfers.retain(|c| keep_pt_layer(c.xy, &c.layer));
+                pmi.roughness.retain(|r| keep_pt_layer(r.xy, &r.layer));
+                pmi.gdt_count = pmi.gdt_frames.len();
+                pmi.iso286_count = pmi.iso286_fits.len();
+                pmi.thread_count = pmi.threads.len();
+                pmi.chamfer_count = pmi.chamfers.len();
+                pmi.roughness_count = pmi.roughness.len();
+            }
             audit_obj.insert("mcad".into(), json!({ "pmi": pmi }));
         }
         _ => {}

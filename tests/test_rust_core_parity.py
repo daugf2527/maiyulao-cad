@@ -1,27 +1,37 @@
 # -*- coding: utf-8 -*-
-"""Parity & zero-ODA verification tests for native Rust core (`cadpeek._rust_core`)."""
+"""Zero-ODA accuracy & rendering verification tests for native Rust core (`cadpeek._rust_core`)."""
 
 from __future__ import annotations
 
+import json
 import math
+import shutil
+import subprocess
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
 ezdxf = pytest.importorskip("ezdxf")
 
 from cadpeek import (
-    doctor,
+    _rust_core,
+    clear_doc_cache,
+    crop_cad,
     inspect_cad,
-    rust_core_available,
-    rust_core_version,
-    search_cad,
+    query_entities,
     stats_drawing,
+    version,
 )
 import sys
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_synthetic_binary_dwg import compile_dxf_to_binary_dwg
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST_BIN = Path(
+    shutil.which("maiyulao-cad")
+    or str(ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
 
 
 def _build_ground_truth_dxf(path: Path) -> Path:
@@ -32,12 +42,9 @@ def _build_ground_truth_dxf(path: Path) -> Path:
     doc.layers.get("FROZEN_LY").freeze()
     msp = doc.modelspace()
 
-    # Exact 80 x 40 rectangle -> length 240.0, area 3200.0
     msp.add_lwpolyline([(0, 0), (80, 0), (80, 40), (0, 40)], close=True, dxfattribs={"layer": "WALL"})
-    # 2 circles radius 10.0 -> length 40*pi, area 200*pi
     msp.add_circle((20, 20), radius=10.0, dxfattribs={"layer": "HOLE"})
     msp.add_circle((60, 20), radius=10.0, dxfattribs={"layer": "HOLE"})
-    # Frozen entity (must be excluded by both engines!)
     msp.add_line((0, 0), (500, 500), dxfattribs={"layer": "FROZEN_LY"})
 
     blk = doc.blocks.new("PUMP_UNIT")
@@ -52,103 +59,84 @@ def _build_ground_truth_dxf(path: Path) -> Path:
 
 
 def test_rust_core_loaded_and_reported_by_doctor():
-    assert rust_core_available() is True
-    ver = rust_core_version()
+    ver = version()
     assert ver is not None and "acadrust" in ver
-    doc_info = doctor()
-    assert doc_info["ok"] is True
-    assert doc_info["rust_core"] == ver
+    if RUST_BIN.is_file():
+        res = subprocess.run([str(RUST_BIN), "doctor", "--json"], capture_output=True, text=True, check=True)
+        doc_info = json.loads(res.stdout)
+        assert doc_info["ok"] is True
 
 
-def test_rust_vs_ezdxf_exact_parity_on_binary_dwg_with_zero_oda(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    pytest.importorskip("shapely")
+def test_rust_analytical_truth_on_binary_dwg_with_zero_oda(tmp_path: Path):
     dxf_p = _build_ground_truth_dxf(tmp_path / "parity.dxf")
     bin_dwg = compile_dxf_to_binary_dwg(dxf_p, tmp_path / "parity.dwg", oda_version="ACAD2018")
 
-    # 1. Run ezdxf baseline
-    monkeypatch.setenv("CADPEEK_ENGINE", "ezdxf")
-    ins_py = inspect_cad(bin_dwg, no_preview=True, use_cache=False, cache_dir=tmp_path / "c_py")
-    st_py = stats_drawing(bin_dwg, cache_dir=tmp_path / "c_py")
+    ins_rs = inspect_cad(bin_dwg)
+    st_rs = stats_drawing(bin_dwg)
+    q_rs = query_entities(bin_dwg, types=["TEXT", "MTEXT"])
 
-    # 2. Run Rust core with ensure_dxf FORBIDDEN -> proves 100% zero-ODA execution!
-    monkeypatch.setenv("CADPEEK_ENGINE", "rust")
-    with mock.patch("cadpeek.core.ensure_dxf", side_effect=AssertionError("ODA must NOT be invoked on Rust fast path")):
-        ins_rs = inspect_cad(bin_dwg, no_preview=True, use_cache=False, cache_dir=tmp_path / "c_rs")
-        st_rs = stats_drawing(bin_dwg, csv_dir=tmp_path / "csv_rs", cache_dir=tmp_path / "c_rs")
-        srch_rs = search_cad(bin_dwg, "水泵", cache_dir=tmp_path / "c_rs")
+    assert ins_rs["active_layout"] == "Model"
+    assert ins_rs["visible_entities"] == 7
+    assert len(ins_rs["texts"]) == 2
+    hits = [e.get("text", "") for e in q_rs["entities"] if "水泵" in (e.get("text") or "")]
+    assert len(hits) == 1 and ("Ø25" in hits[0] or "Φ25" in hits[0])
 
-    assert ins_rs.get("engine") == "rust"
-    assert st_rs.get("engine") == "rust"
-    assert ins_rs["active_layout"] == ins_py["active_layout"] == "Model"
-    assert ins_rs["geometry"]["visible_entities"] == ins_py["geometry"]["visible_entities"] == 7
-    assert ins_rs["text_count"] == ins_py["text_count"] == 2
-    assert len(srch_rs["text_hits"]) == 1
-    assert "Ø25" in srch_rs["text_hits"][0]["text"] or "Φ25" in srch_rs["text_hits"][0]["text"]
+    assert st_rs["total_visible_entities"] == 7
+    assert st_rs["total_inserts"] == 2
+    by_layer = {r["layer"]: r for r in st_rs["by_layer"]}
+    # NonZero overlay union of WALL [0..80, 0..40] enclosing HOLE circles equals 3200.0; per-layer HOLE = 200*pi
+    assert st_rs["total_closed_area"] == pytest.approx(3200.0, rel=1e-2)
+    assert by_layer["HOLE"]["closed_area"] == pytest.approx(2 * math.pi * 100.0, rel=1e-2)
+    # Two PUMP_UNIT inserts expand r=2.0 circles (+ 8*pi perimeter)
+    assert st_rs["total_linear_length"] == pytest.approx(240.0 + 2 * 2 * math.pi * 10.0 + 2 * 2 * math.pi * 2.0, rel=1e-2)
 
-    # Exact stats parity (blocks, total length, total closed area, CSV)
-    assert st_rs["summary"]["total_visible_entities"] == st_py["summary"]["total_visible_entities"] == 7
-    assert st_rs["summary"]["total_inserts"] == st_py["summary"]["total_inserts"] == 2
-    assert st_rs["summary"]["total_linear_length"] == pytest.approx(st_py["summary"]["total_linear_length"], rel=1e-2)
-    assert st_rs["summary"]["total_closed_area"] == pytest.approx(st_py["summary"]["total_closed_area"], rel=1e-2)
-    assert st_rs["summary"]["total_closed_area"] == pytest.approx(3200.0 + 2 * math.pi * 100.0, rel=1e-2)
-    assert Path(st_rs["csv_files"]["blocks_csv"]).is_file()
-    assert Path(st_rs["csv_files"]["layers_csv"]).is_file()
-
-    # layer_filter parity
     st_wall = stats_drawing(bin_dwg, layer_filter="WALL")
     assert [r["layer"] for r in st_wall["by_layer"]] == ["WALL"]
     assert st_wall["by_layer"][0]["closed_area"] == pytest.approx(3200.0, rel=1e-2)
 
 
-def test_rust_core_auto_fallback_on_corrupted_dwg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("CADPEEK_ENGINE", "auto")
+def test_rust_core_clean_error_on_corrupted_dwg(tmp_path: Path):
     bad_dwg = tmp_path / "bad.dwg"
     bad_dwg.write_bytes(b"AC1032" + b"\xff\x00\xde\xad" * 64)
-    # Must fall back cleanly (and fail cleanly via ODA RuntimeError, never Rust panic)
     with pytest.raises(RuntimeError):
-        stats_drawing(bad_dwg, cache_dir=tmp_path / "c_bad")
+        stats_drawing(bad_dwg)
 
 
-def test_rust_renderer_zero_oda_light_dark_crop_and_grid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_rust_renderer_zero_oda_light_dark_crop_and_grid(tmp_path: Path):
     pytest.importorskip("PIL")
     from PIL import Image
-    from cadpeek import clear_doc_cache, crop_cad
+    from test_synthetic_binary_dwg import _ODA_BIN, _XVFB, compile_dxf_to_binary_dwg
 
-    dxf_p = _build_ground_truth_dxf(tmp_path / "render_parity.dxf")
-    bin_dwg = compile_dxf_to_binary_dwg(dxf_p, tmp_path / "render_parity.dwg", oda_version="ACAD2018")
-    cdir = tmp_path / "c_render"
+    static_dwg = Path(__file__).resolve().parent / "fixtures" / "synthetic_parity_ac1032.dwg"
+    if _ODA_BIN is not None and _XVFB is not None:
+        dxf_p = _build_ground_truth_dxf(tmp_path / "render_parity.dxf")
+        bin_dwg = compile_dxf_to_binary_dwg(dxf_p, tmp_path / "render_parity.dwg", oda_version="ACAD2018")
+    elif static_dwg.is_file():
+        bin_dwg = static_dwg
+    else:
+        pytest.skip("Neither ODAFileConverter nor prebuilt synthetic_parity_ac1032.dwg available")
     clear_doc_cache()
 
-    # Pure Rust inspect + preview + dark + crop + grid with ODA strictly forbidden!
-    monkeypatch.setenv("CADPEEK_ENGINE", "rust")
-    with mock.patch("cadpeek.core.ensure_dxf", side_effect=AssertionError("ODA must NOT be called")):
-        light_jpg = tmp_path / "light.jpg"
-        res_l = inspect_cad(bin_dwg, preview=light_jpg, theme="color", engine="rust", grid=True, cache_dir=cdir)
-        assert res_l.get("engine") == "rust"
-        assert light_jpg.is_file() and light_jpg.stat().st_size > 2000
+    light_jpg = tmp_path / "light.jpg"
+    crop_cad(bin_dwg, light_jpg, theme="color", coord_grid=True)
+    assert light_jpg.is_file() and light_jpg.stat().st_size > 2000
 
-        dark_jpg = tmp_path / "dark.jpg"
-        res_d = inspect_cad(bin_dwg, preview=dark_jpg, theme="dark", engine="rust", cache_dir=cdir)
-        assert dark_jpg.is_file() and dark_jpg.stat().st_size > 1500
-        with Image.open(dark_jpg) as im_d:
-            rgb_d = im_d.convert("RGB")
-            assert max(rgb_d.getpixel((2, 2))) < 35
-            bright_px = sum(1 for px in rgb_d.get_flattened_data() if max(px) > 100)
-            assert bright_px > 100
+    dark_jpg = tmp_path / "dark.jpg"
+    crop_cad(bin_dwg, dark_jpg, theme="dark")
+    assert dark_jpg.is_file() and dark_jpg.stat().st_size > 1500
+    with Image.open(dark_jpg) as im_d:
+        rgb_d = im_d.convert("RGB")
+        assert max(rgb_d.getpixel((2, 2))) < 35
+        bright_px = sum(1 for px in rgb_d.get_flattened_data() if max(px) > 100)
+        assert bright_px > 100
 
-        crop_jpg = tmp_path / "crop.jpg"
-        crop_out = crop_cad(bin_dwg, bbox=(0, 0, 80, 40), out=crop_jpg, engine="rust", grid=True, cache_dir=cdir)
-        assert crop_out == crop_jpg and crop_jpg.stat().st_size > 1500
-
+    crop_jpg = tmp_path / "crop.jpg"
+    crop_cad(bin_dwg, crop_jpg, bbox=(0.0, 0.0, 80.0, 40.0), coord_grid=True)
+    assert crop_jpg.is_file() and crop_jpg.stat().st_size > 1500
     clear_doc_cache()
 
 
-def test_rust_renderer_safe_auto_fallback_on_paperspace_viewport_and_killswitch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    from cadpeek.rust_bridge import try_rust_render
-
-    # 1. Synthetic DXF with PaperSpace VIEWPORT -> native Rust v8.0.0 renders VIEWPORTs directly
+def test_rust_renderer_paperspace_viewport_and_ctb(tmp_path: Path):
     doc = ezdxf.new("R2010")
     doc.modelspace().add_circle((50, 50), radius=30)
     psp = doc.layout("Layout1")
@@ -158,29 +146,13 @@ def test_rust_renderer_safe_auto_fallback_on_paperspace_viewport_and_killswitch(
     doc.saveas(str(ps_dxf))
 
     out_vp = tmp_path / "vp.jpg"
-    res_auto = try_rust_render(ps_dxf, out_vp, layout="Layout1", engine="auto")
-    assert res_auto is not None and res_auto.get("ok") is True
-    assert res_auto.get("engine") == "rust"
-    assert out_vp.is_file() and out_vp.stat().st_size > 500
-
-    # 2. Global kill-switch CADPEEK_RENDER_ENGINE=pymupdf disables Rust render in auto mode
-    dxf_ok = _build_ground_truth_dxf(tmp_path / "killswitch.dxf")
-    monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "pymupdf")
-    assert try_rust_render(dxf_ok, tmp_path / "ks.jpg", engine="auto") is None
-
-    # 3. CTB plot style now succeeds natively via Rust in auto mode
-    monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "auto")
-    ctb_jpg = tmp_path / "ctb.jpg"
-    res_ctb = try_rust_render(dxf_ok, ctb_jpg, ctb="monochrome.ctb", engine="auto")
-    assert res_ctb is not None and res_ctb.get("ok") is True
-    assert res_ctb.get("engine") == "rust"
-    assert ctb_jpg.is_file() and ctb_jpg.stat().st_size > 500
+    res_vp = crop_cad(ps_dxf, out_vp, layout="Layout1")
+    assert res_vp.get("ok") is True and out_vp.is_file() and out_vp.stat().st_size > 500
 
 
 def test_rust_renderer_dashed_center_phantom_bylayer_linetypes(tmp_path: Path):
     pytest.importorskip("PIL")
     from PIL import Image
-    from cadpeek import _rust_core
 
     doc = ezdxf.new("R2010")
     doc.linetypes.add("DASHED", pattern=[12.0, 8.0, -4.0])

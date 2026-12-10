@@ -63,7 +63,7 @@ pub fn build_top_schema() -> Value {
             },
             {
                 "name": "audit",
-                "summary": "Unified engineering QA audit with embedded 0-100 health score & grade, dimension override anomalies, leader binding, closed-loop area checks & pluggable domain profiles (--domain aec|mcad)",
+                "summary": "Unified engineering QA audit with objective hygiene findings, dimension override anomalies, leader binding, closed-loop area checks & pluggable domain profiles (--domain aec|mcad)",
                 "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--domain", "--with-axes", "--json"],
                 "output_kind": "json"
             },
@@ -249,6 +249,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--min-area", None, "number", Some(json!(0.0)), None, false, "Minimum polygon area in CAD squared units (when --loops is set)"),
                 flag("--no-vertices", None, "bool", Some(json!(false)), None, false, "Omit polygon vertex coordinates from --loops output"),
                 flag("--instances", None, "bool", Some(json!(false)), None, false, "Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes"),
+                flag("--unit", None, "string", Some(json!("auto")), None, false, "Explicit unit override (auto|mm|cm|m|in|ft)"),
+                flag("--scale", None, "number", None, None, false, "Linear scale multiplier (e.g. 20 for 1:20 detail views)"),
                 flag("--csv-dir", None, "path", None, None, false, "Optional directory to export blocks.csv & layers.csv"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Max loops or instances to return (0 = unlimited)"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
@@ -408,7 +410,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
         }),
         "audit" => json!({
             "command": "audit",
-            "summary": "Engineering QA audit with embedded 0-100 health score & grade, dimension override anomalies, rstar leader binding & i_overlay closed-loop areas",
+            "summary": "Engineering QA audit with objective hygiene findings, dimension override anomalies, rstar leader binding & i_overlay closed-loop areas",
             "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
             "flags": [
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
@@ -553,14 +555,14 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
         }),
         "health" => json!({
             "command": "health",
-            "summary": "Compute 0-100 CAD drawing engineering hygiene score & A-F grade with diagnostics",
+            "summary": "Report objective CAD drawing engineering hygiene findings and advisories",
             "args": [arg_pos("file", "path", true, "Path to .dwg or .dxf file")],
             "flags": [
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON health report")
             ],
-            "json_output_keys": ["ok", "file", "layout", "score", "grade", "visible_entities", "text_count", "table_count", "needs_oda_fallback", "findings", "summary"],
+            "json_output_keys": ["ok", "file", "layout", "status", "finding_count", "critical_count", "warning_count", "info_count", "visible_entities", "text_count", "table_count", "needs_oda_fallback", "findings", "summary"],
             "examples": ["maiyulao-cad health drawing.dwg --json"]
         }),
         "annotate" => json!({

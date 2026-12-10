@@ -26,7 +26,6 @@ pytest.importorskip("PIL")
 from PIL import Image
 
 from cadpeek import _rust_core, clear_doc_cache, crop_cad, inspect_cad, stats_drawing
-from cadpeek.rust_bridge import try_rust_render
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_synthetic_binary_dwg import compile_dxf_to_binary_dwg
@@ -1273,12 +1272,9 @@ def test_p15_zero_height_mtext_both_rust_and_ezdxf_ezdxf_1372(tmp_path: Path, mo
     idx = txt.find("AcDbMText")
     p.write_text(txt[:idx] + txt[idx:].replace("\n 40\n1.0\n", "\n 40\n0.0\n", 1), encoding="utf-8")
 
-    for eng in ("rust", "pymupdf"):
-        if eng == "pymupdf":
-            pytest.importorskip("pymupdf")
-        out = tmp_path / f"p15_{eng}.jpg"
-        inspect_cad(p, preview=out, engine=eng, use_cache=False, cache_dir=tmp_path / f"c_{eng}")
-        _verify_valid_jpeg(out)
+    out = tmp_path / "p15_rust.jpg"
+    crop_cad(p, out)
+    _verify_valid_jpeg(out)
 
 
 def test_p16_nonuniform_scaled_rotated_nested_insert_both_engines_ezdxf_1500(tmp_path: Path):
@@ -1291,12 +1287,9 @@ def test_p16_nonuniform_scaled_rotated_nested_insert_both_engines_ezdxf_1500(tmp
     doc.modelspace().add_blockref("B2", (0, 0), dxfattribs={"xscale": 2.5, "yscale": 0.6})
     p = tmp_path / "p16.dxf"
     doc.saveas(str(p))
-    for eng in ("rust", "pymupdf"):
-        if eng == "pymupdf":
-            pytest.importorskip("pymupdf")
-        out = tmp_path / f"p16_{eng}.jpg"
-        inspect_cad(p, preview=out, engine=eng, use_cache=False, cache_dir=tmp_path / f"c_{eng}")
-        _verify_valid_jpeg(out)
+    out = tmp_path / "p16_rust.jpg"
+    crop_cad(p, out)
+    _verify_valid_jpeg(out)
 
 
 def test_p17_aci7_light_vs_dark_consistency_ezdxf_227(tmp_path: Path):
@@ -1324,13 +1317,11 @@ def test_p18_all_frozen_layers_no_empty_shape_error_ezdxf_1096(tmp_path: Path):
     doc.modelspace().add_line((0, 0), (100, 100), dxfattribs={"layer": "FRZ"})
     p = tmp_path / "p18.dxf"
     doc.saveas(str(p))
-    for eng in ("rust", "pymupdf"):
-        if eng == "pymupdf":
-            pytest.importorskip("pymupdf")
-        out = tmp_path / f"p18_{eng}.jpg"
-        info = inspect_cad(p, preview=out, engine=eng, use_cache=False, cache_dir=tmp_path / f"c_{eng}")
-        assert info["geometry"]["visible_entities"] == 0
-        _verify_valid_jpeg(out)
+    out = tmp_path / "p18_rust.jpg"
+    info = inspect_cad(p)
+    assert info["visible_entities"] == 0
+    crop_cad(p, out)
+    _verify_valid_jpeg(out)
 
 
 def test_p19_100_repeated_pyo3_calls_bounded_memory_pyo3_2853(tmp_path: Path):
@@ -1348,20 +1339,12 @@ def test_p19_100_repeated_pyo3_calls_bounded_memory_pyo3_2853(tmp_path: Path):
     assert (rss_after - rss_before) < 100.0, f"Unexpected RSS growth: {rss_before:.1f} -> {rss_after:.1f} MB"
 
 
-def test_p20_env_engine_and_render_killswitches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """All CADPEEK_ENGINE and CADPEEK_RENDER_ENGINE routing switches honor exact semantics."""
+def test_p20_wrapper_and_rust_core_roundtrip(tmp_path: Path):
+    """Thin cadpeek wrapper functions delegate directly to _rust_core without Python fallback."""
     dxf_p = _save_basic(tmp_path / "p20.dxf")
-    monkeypatch.setenv("CADPEEK_ENGINE", "auto")
-    monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "pymupdf")
-    assert try_rust_render(dxf_p, tmp_path / "b.jpg", engine="auto") is None
-
-    monkeypatch.setenv("CADPEEK_RENDER_ENGINE", "rust")
-    res = try_rust_render(dxf_p, tmp_path / "c.jpg", engine="auto")
-    assert res is not None and res.get("engine") == "rust"
-    _verify_valid_jpeg(tmp_path / "c.jpg")
-
-    pytest.importorskip("shapely")
-    monkeypatch.setenv("CADPEEK_ENGINE", "ezdxf")
-    assert try_rust_render(dxf_p, tmp_path / "a.jpg", engine="auto") is None
-    st_py = stats_drawing(dxf_p, cache_dir=tmp_path / "c1")
-    assert st_py.get("engine") != "rust"
+    out_jpg = tmp_path / "p20.jpg"
+    res = crop_cad(dxf_p, out_jpg)
+    assert res.get("ok") is True
+    _verify_valid_jpeg(out_jpg)
+    st = stats_drawing(dxf_p)
+    assert st["total_visible_entities"] >= 2
