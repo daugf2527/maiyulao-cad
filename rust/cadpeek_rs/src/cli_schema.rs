@@ -40,7 +40,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "inspect",
                 "summary": "Inspect CAD file (title_block, design_notes, tables, frames, dims, geodata, xrefs) or batch-index a directory into a searchable catalog",
-                "key_flags": ["--fields", "--max-texts", "--include-entities", "--full", "--preview", "--grid", "-o/--out", "--recursive", "--no-recursive", "--max-files", "--json"],
+                "key_flags": ["--fields", "--max-texts", "--budget-tokens", "--include-entities", "--full", "--preview", "--grid", "-o/--out", "--recursive", "--no-recursive", "--max-files", "--json"],
                 "output_kind": "json+optional-jpeg-or-catalog"
             },
             {
@@ -161,6 +161,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--full", None, "bool", Some(json!(false)), None, false, "Include full unfiltered texts, dims & callout_clusters (entity_rows still requires --include-entities)"),
                 flag("--include-entities", None, "bool", Some(json!(false)), None, false, "Include entity_rows (omitted by default even in --full mode)"),
                 flag("--max-texts", None, "integer", Some(json!(80)), None, false, "Cap texts, dims & callout_clusters in summary mode"),
+                flag("--budget-tokens", None, "integer", None, None, false, "Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval_hints)"),
                 flag("--out", Some("-o"), "path", None, None, false, "Catalog output directory when <path> is a directory (default: <path>/.cadpeek_catalog)"),
                 flag("--recursive", None, "bool", Some(json!(true)), None, false, "Recursively scan subdirectories when <path> is a directory"),
                 flag("--no-recursive", None, "bool", Some(json!(false)), None, false, "Disable recursive subdirectory scanning in directory mode"),

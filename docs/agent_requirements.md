@@ -21,16 +21,17 @@ Consequences:
 | T1 | Read all physical text (notes, labels, attributes, tables) | `query --type ANY_TEXT`, `inspect.texts` | Char-bag & unique-string P/R vs ODA→DXF→ezdxf (`TEXT`/`MTEXT`/`ATTRIB`/`MULTILEADER`/`ACAD_TABLE_CELL`/`ACAD_PROXY_TEXT` incl. block-nested). Synthetic `STITCHED_TOKEN` and uninstantiated `ATTDEF` templates are strictly excluded from `inspect.texts`/`texts_total`/`ANY_TEXT` (queryable only explicitly via `--type STITCHED_TOKEN` / `--type ATTDEF`; derived count exposed in `stitched_tokens_total`). | P ≥ 0.98, R ≥ 0.98 |
 | T2 | Read dimensions | `query --type DIMENSION` | Count ratio and measurement multiset vs oracle `get_measurement()` | count ≥ 0.98, value R ≥ 0.95 |
 | T3 | Locate things spatially (bbox, frames, sub-views) | `inspect.sheet_bbox`, `inspect.extents_bbox`, `query --bbox` | `extents_bbox` filters only invalid coords (`NaN`/`Inf`/`>1e15`) and satisfies `extents_bbox == union(query finite entities)`; `sheet_bbox` (alias `bbox`) applies outlier clipping (`bbox_outliers_excluded`); bbox deviation ≤ 1% of oracle diagonal | ≤ 1% |
-| T4 | Title block fields | `inspect.title_block` | Human-labelled fields (title, number, scale, date) | P ≥ 0.95, null allowed |
-| T5 | Quantities (length, area, counts) | `measure`, `audit` | Oracle recomputation on same entities; cross-verb conservation | rel err ≤ 1e-4 |
+| T4 | Title block fields | `inspect.title_block` | Human-labelled fields (`drawing_title`, `drawing_no`, `scale`, `date`); `drawing_title` stays strictly zero-guess while `drawing_title_candidate {text, cell, score, reasons}` ranks cells via layout-structural signals (`domains/titleblock.rs` provides read-only bilingual label/boilerplate exclusions) | P ≥ 0.95, null allowed; candidate R ≥ 0.85 |
+| T5 | Quantities (length, area, counts) | `measure`, `audit` | Oracle recomputation on same entities; cross-verb conservation (`measure == loops == audit`). Under v11 D2, `total_net_area` uses Even-Odd hole/island subtraction (with duplicate-contour dedup) and `total_gross_area` preserves NonZero outer union. `total_net_area_m2` uses priority `explicit_override -> calibrated_dims_and_note -> calibrated_dims_and_insunits` (documented in `scale_source` + `calibrated_scale {value, n_dims, spread, confidence}`); when `n_dims == 0` or `spread > 10%`, `m2 = null` with explicit `area_m2_unavailable_reason`. `unit_mismatch_warning` fires only on multi-source contradictions. | rel err ≤ 1e-4 |
 | T6 | Revision diff | `diff` | Synthetic edits (add/move/delete N entities) recovered | P/R ≥ 0.95 |
 
 Everything else (tiles, GeoJSON, DWG write, domain packs) is **experimental** until it has an oracle and a target.
 
-## 3. Applicability boundary
+## 3. Applicability boundary & agent actionability (v11.0.0)
 
-- Supported input: DWG AC1012–AC1032 and DXF. Outside that, or when proxy/custom objects dominate, outputs MUST carry
-  `degraded=true` with reasons (unknown entity classes, missing SHX/BigFont, recovered errors).
+- Supported input: DWG AC1012–AC1032 and DXF. Outside that, or when proxy/custom objects, missing glyphs, invalid coordinates, cycle refs, or expansion/parse limits trigger, outputs carry `degraded: true` and structured `degraded_reasons: [...]`. Deprecated fields `needs_oda_fallback` / `oda_fallback_reason` remain populated for two minor versions (deprecation window).
+- Multi-layout drawings always emit `other_layouts: [{name, entities, texts, hint}]` (alongside existing `rich_other_layouts`) so agents can switch via `--layout <name>`.
+- Context budgeting: passing `--budget-tokens N` (or MCP `budget_tokens`) progressively trims `inspect` JSON (`frames[].design_notes` → `dynamic_fields` → `dims` → `texts` → `callouts`/`verticals` → `tables` → `design_notes`) while preserving `title_block`, bboxes, `degraded_reasons`, `calibrated_scale`, `other_layouts`, and emitting `budget_pruned` + lossless `retrieval_hints`. Without `--budget-tokens`, default field types remain backward-compatible.
 - Domain packs (`aec`, `tarch`, `mcad`) only activate on positive evidence; otherwise they return nothing rather than guesses.
 
 ## 4. Evaluation layers

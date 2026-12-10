@@ -11,6 +11,7 @@
 pub mod aec;
 pub mod mcad;
 pub mod tarch;
+pub mod titleblock;
 
 use crate::render::load_cached_doc;
 use serde_json::{json, Value};

@@ -2449,9 +2449,45 @@ pub(crate) fn attrib_visual_corners_2d(
     ])
 }
 
+fn ellipse_sample_points_2d(el: &acadrust::entities::Ellipse) -> Vec<(f64, f64)> {
+    let a_len = el.major_axis.x.hypot(el.major_axis.y);
+    if !a_len.is_finite() || a_len < 1e-12 || !el.minor_axis_ratio.is_finite() {
+        return Vec::new();
+    }
+    let b_len = a_len * el.minor_axis_ratio.abs();
+    let rot = el.major_axis.y.atan2(el.major_axis.x);
+    let (cr, sr) = (rot.cos(), rot.sin());
+    let mut sweep = el.end_parameter - el.start_parameter;
+    if !sweep.is_finite() {
+        return Vec::new();
+    }
+    if sweep <= 1e-9 {
+        sweep += std::f64::consts::TAU;
+    }
+    let closed = (sweep - std::f64::consts::TAU).abs() < 1e-4;
+    let steps = ((sweep / (std::f64::consts::PI / 24.0)).ceil() as usize).clamp(12, 64);
+    let limit_s = if closed { steps } else { steps + 1 };
+    let sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
+    let mut pts = Vec::with_capacity(limit_s);
+    for s in 0..limit_s {
+        let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
+        let lx = a_len * t.cos();
+        let ly = sign * b_len * t.sin();
+        let ox = el.center.x + lx * cr - ly * sr;
+        let oy = el.center.y + lx * sr + ly * cr;
+        if ox.is_finite() && oy.is_finite() {
+            pts.push((ox, oy));
+        }
+    }
+    pts
+}
+
 fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     match e {
-        EntityType::Ray(_) | EntityType::XLine(_) | EntityType::Viewport(_) => return None,
+        EntityType::Ray(_)
+        | EntityType::XLine(_)
+        | EntityType::Viewport(_)
+        | EntityType::AttributeDefinition(_) => return None,
         EntityType::Point(p) => {
             let b = (p.location.x, p.location.y, p.location.x, p.location.y);
             return if is_finite_box(b) { Some(b) } else { None };
@@ -2536,6 +2572,24 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
                         a.center.z,
                     ));
                 }
+            }
+            let b = (xmin, ymin, xmax, ymax);
+            return if is_finite_box(b) { Some(b) } else { None };
+        }
+        EntityType::Ellipse(el) => {
+            let pts = ellipse_sample_points_2d(el);
+            if pts.is_empty() {
+                return None;
+            }
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for (x, y) in pts {
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
             }
             let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
@@ -2730,6 +2784,55 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+pub(crate) fn dimension_bbox_points_2d(
+    doc: &CadDocument,
+    dim_ent: &EntityType,
+    d: &acadrust::entities::Dimension,
+) -> Vec<(f64, f64)> {
+    let base = d.base();
+    let (tx, ty) = ocs_xy(base.normal.z, base.text_middle_point.x, base.text_middle_point.y);
+    let mut pts = Vec::with_capacity(16);
+    if coord_is_valid(tx) && coord_is_valid(ty) {
+        pts.push((tx, ty));
+    }
+    let dx = base.definition_point.x;
+    let dy = base.definition_point.y;
+    let def_is_origin_sentinel = dx.abs() <= 1e-6
+        && dy.abs() <= 1e-6
+        && (tx.abs() > 1e-3 || ty.abs() > 1e-3);
+    if !def_is_origin_sentinel && coord_is_valid(dx) && coord_is_valid(dy) {
+        pts.push((dx, dy));
+    }
+    if crate::rich_ir::explode_bridge::is_blockless_dimension(doc, dim_ent) {
+        for sub in crate::rich_ir::explode_bridge::explode_blockless_dimension(doc, dim_ent) {
+            match sub {
+                EntityType::Line(ln) => {
+                    if coord_is_valid(ln.start.x) && coord_is_valid(ln.start.y) {
+                        pts.push((ln.start.x, ln.start.y));
+                    }
+                    if coord_is_valid(ln.end.x) && coord_is_valid(ln.end.y) {
+                        pts.push((ln.end.x, ln.end.y));
+                    }
+                }
+                EntityType::Solid(so) => {
+                    for v in [
+                        so.first_corner,
+                        so.second_corner,
+                        so.third_corner,
+                        so.fourth_corner,
+                    ] {
+                        if coord_is_valid(v.x) && coord_is_valid(v.y) {
+                            pts.push((v.x, v.y));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    pts
+}
+
 fn transform_insert_local_box(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
@@ -2870,6 +2973,29 @@ fn compute_block_bbox_rec(
                         memo,
                     );
                     transform_insert_local_box(doc, sub, sub_blk_box, xclip_map)
+                }
+                EntityType::AttributeDefinition(_) => None,
+                EntityType::Dimension(d) => {
+                    let pts = dimension_bbox_points_2d(doc, e, d);
+                    if pts.is_empty() {
+                        None
+                    } else {
+                        let mut x0 = f64::INFINITY;
+                        let mut y0 = f64::INFINITY;
+                        let mut x1 = f64::NEG_INFINITY;
+                        let mut y1 = f64::NEG_INFINITY;
+                        for (px, py) in pts {
+                            x0 = x0.min(px);
+                            y0 = y0.min(py);
+                            x1 = x1.max(px);
+                            y1 = y1.max(py);
+                        }
+                        if is_finite_box((x0, y0, x1, y1)) {
+                            Some((x0, y0, x1, y1))
+                        } else {
+                            None
+                        }
+                    }
                 }
                 _ => entity_raw_bbox_2d(e),
             };
@@ -3118,8 +3244,34 @@ fn expand_insert_boxes_rec(
                     out,
                 );
             }
+            EntityType::AttributeDefinition(_) => {}
             _ => {
-                if let Some((bx0, by0, bx1, by1)) = entity_raw_bbox_2d(be) {
+                let raw_bb = match be {
+                    EntityType::Dimension(d) => {
+                        let pts = dimension_bbox_points_2d(doc, be, d);
+                        if pts.is_empty() {
+                            None
+                        } else {
+                            let mut x0 = f64::INFINITY;
+                            let mut y0 = f64::INFINITY;
+                            let mut x1 = f64::NEG_INFINITY;
+                            let mut y1 = f64::NEG_INFINITY;
+                            for (px, py) in pts {
+                                x0 = x0.min(px);
+                                y0 = y0.min(py);
+                                x1 = x1.max(px);
+                                y1 = y1.max(py);
+                            }
+                            if is_finite_box((x0, y0, x1, y1)) {
+                                Some((x0, y0, x1, y1))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    _ => entity_raw_bbox_2d(be),
+                };
+                if let Some((bx0, by0, bx1, by1)) = raw_bb {
                     let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
                     let mut xmin = f64::INFINITY;
                     let mut ymin = f64::INFINITY;
@@ -3136,6 +3288,40 @@ fn expand_insert_boxes_rec(
                         out.push((xmin, ymin, xmax, ymax));
                     }
                 }
+            }
+        }
+    }
+    // Include visible attached ATTRIB entities (in parent_mat coordinate space, matching scene_ir)
+    for att in &ins.attributes {
+        if att.flags.invisible || att.common.invisible {
+            continue;
+        }
+        let att_ly = if att.common.layer.is_empty() || att.common.layer == "0" {
+            ins.common.layer.as_str()
+        } else {
+            att.common.layer.as_str()
+        };
+        if let Some(st) = layer_states.get(&att_ly.to_ascii_lowercase()) {
+            if !st.visible {
+                continue;
+            }
+        }
+        if let Some(corners) = attrib_visual_corners_2d(att) {
+            let mut xmin = f64::INFINITY;
+            let mut ymin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            let mut ymax = f64::NEG_INFINITY;
+            for (cx, cy) in corners {
+                let wx = pa * cx + pb * cy + ptx;
+                let wy = pc * cx + pd * cy + pty;
+                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                xmin = xmin.min(rx);
+                ymin = ymin.min(ry);
+                xmax = xmax.max(rx);
+                ymax = ymax.max(ry);
+            }
+            if is_finite_box((xmin, ymin, xmax, ymax)) {
+                out.push((xmin, ymin, xmax, ymax));
             }
         }
     }
@@ -3220,6 +3406,10 @@ pub(crate) fn entity_bbox_rotated_indexed(
         EntityType::MText(m) => {
             return mtext_visual_corners_2d(m).and_then(|pts| box_of_pts(&pts));
         }
+        EntityType::Dimension(d) => {
+            let pts = dimension_bbox_points_2d(doc, e, d);
+            return box_of_pts(&pts);
+        }
         EntityType::Insert(ins) => {
             let blk_box_opt = blk_bboxes.get(&ins.block_name).copied();
             let raw_box = transform_insert_local_box(doc, ins, blk_box_opt, xclip_map)?;
@@ -3297,6 +3487,10 @@ pub(crate) fn entity_bbox_rotated_indexed(
                     a.center.z,
                 ));
             }
+            return box_of_pts(&pts);
+        }
+        EntityType::Ellipse(el) if do_rot => {
+            let pts = ellipse_sample_points_2d(el);
             return box_of_pts(&pts);
         }
         EntityType::Solid(s) if do_rot => {
@@ -3903,6 +4097,52 @@ pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dime
     }
 }
 
+pub(crate) fn dim_calibration_ratio(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    scale_est: f64,
+) -> Option<f64> {
+    let base = d.base();
+    if base.is_angular() {
+        return None;
+    }
+    let ov = decode_cad_text_rs(&base.text).trim().to_string();
+    let is_explicit_override = !ov.is_empty() && !ov.contains("<>");
+    if is_explicit_override {
+        return None;
+    }
+    let meas = d.measurement().abs() * scale_est.abs().max(1e-9);
+    if !meas.is_finite() || meas <= 1e-6 {
+        return None;
+    }
+    if !base.block_name.is_empty() {
+        if let Some(dbr) = doc.block_records.get(&base.block_name) {
+            for dh in &dbr.entity_handles {
+                if let Some(de) = doc.get_entity(*dh) {
+                    let s = match de {
+                        EntityType::MText(m) => strip_mtext_formatting(&m.value),
+                        EntityType::Text(t) => decode_cad_text_rs(&t.value).trim().to_string(),
+                        _ => String::new(),
+                    };
+                    if !s.is_empty() {
+                        if s.contains('°') || s.to_ascii_lowercase().contains("%%d") {
+                            return None;
+                        }
+                        if let Some(v) = parse_first_positive_dim_number(&s) {
+                            let r = v / meas;
+                            if r.is_finite() && r > 1e-4 && r < 1e5 {
+                                return Some(r);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    resolve_dimlfac_rs(doc, d).filter(|&f| f.is_finite() && f > 1e-4 && f < 1e5)
+}
+
 fn build_dim_item_rs(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
@@ -4393,6 +4633,30 @@ pub struct DesignNoteBlock {
     pub space: Option<String>,
 }
 
+#[derive(Serialize, Clone, Debug)]
+pub struct TitleCandidate {
+    pub text: String,
+    pub cell: [usize; 2],
+    pub score: f64,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct CalibratedScale {
+    pub value: f64,
+    pub n_dims: usize,
+    pub spread: f64,
+    pub confidence: &'static str,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct OtherLayoutHint {
+    pub name: String,
+    pub entities: usize,
+    pub texts: usize,
+    pub hint: String,
+}
+
 #[derive(Serialize, Clone)]
 pub struct TitleBlockInfo {
     pub source: &'static str,
@@ -4400,6 +4664,8 @@ pub struct TitleBlockInfo {
     pub company: Option<String>,
     pub project: Option<String>,
     pub drawing_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_title_candidate: Option<TitleCandidate>,
     pub drawing_no: Option<String>,
     pub scale: Option<String>,
     pub date: Option<String>,
@@ -4756,6 +5022,183 @@ pub fn detect_unit_mismatch_from_texts<'a>(
     })
 }
 
+/// Parse the first positive floating-point number from a dimension display string.
+pub(crate) fn parse_first_positive_dim_number(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b.is_ascii_digit() {
+                    i += 1;
+                } else if b == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = s[start..i].parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    return Some(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Compute dimension-calibrated scale `{value, n_dims, spread, confidence}` from linear
+/// non-override `shown_value / measured_cad` ratios.
+pub(crate) fn compute_calibrated_scale_from_ratios(raw_ratios: &[f64]) -> Option<CalibratedScale> {
+    let mut ratios: Vec<f64> = raw_ratios
+        .iter()
+        .copied()
+        .filter(|&r| r.is_finite() && r > 1e-4 && r < 1e5)
+        .collect();
+    if ratios.is_empty() {
+        return None;
+    }
+    ratios.sort_by(f64::total_cmp);
+    let n = ratios.len();
+    let median = if n % 2 == 1 {
+        ratios[n / 2]
+    } else {
+        0.5 * (ratios[n / 2 - 1] + ratios[n / 2])
+    };
+    if !median.is_finite() || median <= 1e-9 {
+        return None;
+    }
+    let mut rel_devs: Vec<f64> = ratios
+        .iter()
+        .map(|&r| (r - median).abs() / median)
+        .collect();
+    rel_devs.sort_by(f64::total_cmp);
+    let p80_idx = ((n * 80) / 100).min(n - 1);
+    let spread = rel_devs[p80_idx];
+    let confidence = if n >= 3 && spread <= 0.02 {
+        "high"
+    } else if n >= 2 && spread <= 0.10 {
+        "medium"
+    } else {
+        "low"
+    };
+    let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    Some(CalibratedScale {
+        value: r4(median),
+        n_dims: n,
+        spread: r4(spread),
+        confidence,
+    })
+}
+
+pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<CalibratedScale> {
+    let mut ratios = Vec::new();
+    for d in dims {
+        if d.dim_type
+            .as_deref()
+            .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
+        {
+            continue;
+        }
+        if d.shown.contains('°') || d.shown.to_ascii_lowercase().contains("%%d") {
+            continue;
+        }
+        let ov = d.override_txt.trim();
+        let is_explicit_override = !ov.is_empty() && !ov.contains("<>");
+        if is_explicit_override {
+            continue;
+        }
+        let Some(meas) = d.measured_cad.filter(|m| m.is_finite() && m.abs() > 1e-6) else {
+            continue;
+        };
+        if let Some(shown_v) = parse_first_positive_dim_number(&d.shown) {
+            let r = shown_v / meas.abs();
+            if r.is_finite() && r > 1e-4 && r < 1e5 {
+                ratios.push(r);
+            }
+        }
+    }
+    compute_calibrated_scale_from_ratios(&ratios)
+}
+
+/// Resolve `(cad_unit_to_meters, scale_source, unavailable_reason, should_emit_unit_warning)`
+/// using priority: explicit override -> calibrated dims (+ note / $INSUNITS) -> null when uncalibrated.
+pub(crate) fn resolve_area_m2_calibration(
+    explicit_to_m: Option<f64>,
+    scale_arg: Option<f64>,
+    header_insunits: i16,
+    header_to_m: Option<f64>,
+    raw_unit_mismatch: Option<&UnitMismatchWarning>,
+    calibrated: Option<&CalibratedScale>,
+) -> (Option<f64>, String, Option<String>, bool) {
+    if explicit_to_m.is_some() || scale_arg.is_some() {
+        let m = explicit_to_m.or(header_to_m);
+        let reason = if m.is_none() {
+            Some("unitless_header_requires_explicit_unit".to_string())
+        } else {
+            None
+        };
+        return (m, "explicit_override".to_string(), reason, false);
+    }
+
+    let declared_to_m = raw_unit_mismatch.map(|w| w.declared_scale_to_m);
+    let hdr_valid_to_m = if header_insunits != 0 { header_to_m } else { None };
+
+    if let Some(cal) = calibrated {
+        if cal.n_dims >= 2 && cal.spread > 0.10 {
+            let warn = raw_unit_mismatch.is_some();
+            return (
+                None,
+                "uncalibrated".to_string(),
+                Some(format!("dim_scale_spread_gt_10pct({:.1}%)", cal.spread * 100.0)),
+                warn,
+            );
+        }
+        // Consistent calibrating dimensions (spread <= 10%)
+        if let Some(dm) = declared_to_m {
+            // Note declared display-dim unit + consistent dim ratio resolves true meters cleanly;
+            // suppress noisy template-$INSUNITS mismatch warning since m2 is calibrated accurately.
+            return (
+                Some(cal.value * dm),
+                "calibrated_dims_and_note".to_string(),
+                None,
+                false,
+            );
+        }
+        if let Some(hm) = hdr_valid_to_m {
+            return (
+                Some(cal.value * hm),
+                "calibrated_dims_and_insunits".to_string(),
+                None,
+                false,
+            );
+        }
+        return (
+            None,
+            "uncalibrated".to_string(),
+            Some("unitless_header_and_no_unit_note".to_string()),
+            false,
+        );
+    }
+
+    // Zero calibrating dimensions -> never fabricate m2 from unverified $INSUNITS template defaults.
+    // Because m2 is null (not computed from $INSUNITS), do not emit a spurious "$INSUNITS m² mismatch"
+    // warning; keep unit_mismatch_warning strictly for genuine multi-source contradictions (e.g.
+    // high-spread dimensions conflicting with note/$INSUNITS).
+    (
+        None,
+        "uncalibrated".to_string(),
+        Some("no_calibrating_dimensions".to_string()),
+        false,
+    )
+}
+
 pub fn detect_unit_mismatch_for_doc(
     doc: &CadDocument,
     ents: &[&EntityType],
@@ -4846,6 +5289,8 @@ pub struct InspectOutput {
     pub bbox_outliers_excluded: usize,
     pub layouts: Vec<LayoutSummary>,
     pub rich_other_layouts: Vec<LayoutSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_layouts: Vec<OtherLayoutHint>,
     pub entity_types: BTreeMap<String, usize>,
     pub layers_counts: BTreeMap<String, usize>,
     pub aci_counts: BTreeMap<u16, usize>,
@@ -4868,8 +5313,16 @@ pub struct InspectOutput {
     pub title_block: Option<TitleBlockInfo>,
     pub xrefs: Vec<String>,
     pub has_3d: BTreeMap<String, usize>,
+    /// Deprecated compatibility field (kept for v10->v11 window); prefer `degraded` + `degraded_reasons`.
     pub needs_oda_fallback: bool,
+    /// Deprecated compatibility field (kept for v10->v11 window); prefer `degraded_reasons`.
     pub oda_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_scale: Option<CalibratedScale>,
     pub warning_counts: BTreeMap<String, usize>,
     pub warning_samples: BTreeMap<String, Vec<String>>,
     /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
@@ -4925,10 +5378,18 @@ pub struct StatsOutput {
     pub total_closed_area: f64,
     #[serde(default)]
     pub total_net_area: f64,
+    #[serde(default)]
+    pub total_gross_area: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_m2_declared: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_scale: Option<CalibratedScale>,
+    #[serde(default)]
+    pub scale_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2_unavailable_reason: Option<String>,
     pub by_block: Vec<BlockStatRow>,
     pub by_layer: Vec<LayerStatRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6490,6 +6951,16 @@ pub fn inspect_doc_rs(
         .filter(|l| l.raw_name != raw_layout && (l.entities >= 20 || l.annotations >= 5))
         .cloned()
         .collect();
+    let other_layouts: Vec<OtherLayoutHint> = layouts
+        .iter()
+        .filter(|l| l.raw_name != raw_layout && l.entities > 0)
+        .map(|l| OtherLayoutHint {
+            name: l.name.clone(),
+            entities: l.entities,
+            texts: l.annotations,
+            hint: format!("Re-run with --layout \"{}\"", l.name),
+        })
+        .collect();
 
     let geodata = tiles::extract_geodata_rs(doc, Some(path));
     let diagonal_headers: Vec<advanced_tables::DiagonalHeaderInfo> =
@@ -6570,13 +7041,27 @@ pub fn inspect_doc_rs(
         }
     }
     missing_shx_fonts.sort();
-    let unit_mismatch_warning = detect_unit_mismatch_from_texts(
+    let calibrated_scale = compute_calibrated_scale_from_dims(&dims);
+    let raw_unit_mismatch = detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
         design_notes
             .iter()
             .map(|n| n.text.as_str())
             .chain(dedup_texts.iter().map(|t| t.text.as_str())),
     );
+    let (_, _, _, emit_unit_warn) = resolve_area_m2_calibration(
+        None,
+        None,
+        doc.header.insertion_units,
+        None,
+        raw_unit_mismatch.as_ref(),
+        calibrated_scale.as_ref(),
+    );
+    let unit_mismatch_warning = if emit_unit_warn {
+        raw_unit_mismatch
+    } else {
+        None
+    };
 
     let (depth_truncated_count, cycle_refs_count) = count_block_limits(doc, &ents, &layer_states);
     if depth_truncated_count > 0 {
@@ -6594,6 +7079,38 @@ pub fn inspect_doc_rs(
             );
         }
     }
+
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    if solid_3d_count >= 5
+        && (solid_3d_count * 2 >= denom_3d || (solid_3d_count >= 20 && dedup_texts.len() < 15))
+    {
+        degraded_reasons.push(format!("3d_solid_dominant({solid_3d_count}/{denom_3d})"));
+    }
+    if unrendered_ole > 0 {
+        degraded_reasons.push(format!("ole2frame_unrendered({unrendered_ole})"));
+    }
+    if probe.tianzheng_suspected {
+        degraded_reasons.push("tianzheng_suspected".to_string());
+    }
+    if probe.unknown_entities > 0 {
+        degraded_reasons.push(format!("unknown_entities({})", probe.unknown_entities));
+    }
+    if unextracted_proxy_count > 0 {
+        degraded_reasons.push(format!("unextracted_proxy_entities({unextracted_proxy_count})"));
+    }
+    if probe.invalid_entities > 0 {
+        degraded_reasons.push(format!("invalid_coordinates({})", probe.invalid_entities));
+    }
+    if depth_truncated_count > 0 {
+        degraded_reasons.push(format!("block_depth_truncated({depth_truncated_count})"));
+    }
+    if cycle_refs_count > 0 {
+        degraded_reasons.push(format!("block_cycle_refs({cycle_refs_count})"));
+    }
+    if !missing_shx_fonts.is_empty() {
+        degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
+    }
+    let degraded = !degraded_reasons.is_empty();
     let dynamic_fields = collect_dynamic_fields_rs(doc);
 
     Ok(InspectOutput {
@@ -6608,6 +7125,7 @@ pub fn inspect_doc_rs(
         bbox_outliers_excluded,
         layouts,
         rich_other_layouts,
+        other_layouts,
         entity_types,
         layers_counts,
         aci_counts,
@@ -6627,6 +7145,9 @@ pub fn inspect_doc_rs(
         has_3d,
         needs_oda_fallback,
         oda_fallback_reason,
+        degraded,
+        degraded_reasons,
+        calibrated_scale,
         warning_counts,
         warning_samples,
         entity_rows,
@@ -6788,6 +7309,146 @@ pub fn attach_frames_to_inspect_obj(
     );
     if !fr.sub_views.is_empty() {
         obj.insert("sub_views".into(), serde_json::json!(fr.sub_views));
+    }
+}
+
+/// Apply an explicit `--budget-tokens N` cap to a serialized `inspect` JSON object without altering
+/// default JSON field types when `--budget-tokens` is omitted. Prunes in reverse agent priority:
+/// duplicate frame payloads / dynamic_fields -> dims -> texts -> callouts/verticals -> tables ->
+/// design_notes, always preserving `title_block`, bboxes, `degraded_reasons`, `calibrated_scale`,
+/// `other_layouts`, and lossless `retrieval_hints`.
+pub fn apply_inspect_token_budget(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    budget_tokens: usize,
+    file_hint: &str,
+) {
+    if budget_tokens == 0 {
+        return;
+    }
+    let max_bytes = budget_tokens.saturating_mul(4).max(1024);
+    let cur_len = |m: &serde_json::Map<String, serde_json::Value>| -> usize {
+        serde_json::to_string(m).map(|s| s.len()).unwrap_or(0)
+    };
+    if cur_len(obj) <= max_bytes {
+        return;
+    }
+
+    let mut pruned: Vec<String> = Vec::new();
+    let mut hints: BTreeMap<String, String> = BTreeMap::new();
+
+    // Step 1: Drop redundant copies inside frames[] (preserving design_note_indices & compact frame meta)
+    // and dynamic_fields.
+    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+        if let Some(arr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+            let mut stripped_notes = false;
+            let mut stripped_tb = false;
+            for f in arr.iter_mut() {
+                if let Some(fm) = f.as_object_mut() {
+                    if fm.remove("design_notes").is_some() {
+                        stripped_notes = true;
+                    }
+                    if fm.remove("matched_title_block").is_some() {
+                        stripped_tb = true;
+                    }
+                }
+            }
+            if stripped_notes {
+                pruned.push("frames[].design_notes".to_string());
+                hints.insert(
+                    "frames[].design_notes".to_string(),
+                    "Use top-level design_notes indexed by frames[].design_note_indices".to_string(),
+                );
+            }
+            if stripped_tb {
+                pruned.push("frames[].matched_title_block".to_string());
+            }
+        }
+    }
+    if cur_len(obj) > max_bytes {
+        if obj
+            .get("dynamic_fields")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+        {
+            obj.insert("dynamic_fields".into(), serde_json::json!([]));
+            pruned.push("dynamic_fields".to_string());
+        }
+    }
+
+    // Step 2: Progressively prune dims -> texts -> callout_clusters/vertical_labels -> tables -> design_notes
+    let steps: &[(&str, &str, Option<&str>)] = &[
+        (
+            "dims",
+            "dims_truncated",
+            Some("query \"{file}\" --type DIMENSION --offset 0 --limit 200 --json"),
+        ),
+        (
+            "texts",
+            "texts_truncated",
+            Some("query \"{file}\" --type ANY_TEXT --offset 0 --limit 200 --json"),
+        ),
+        ("callout_clusters", "callout_clusters_truncated", None),
+        ("vertical_labels", "", None),
+        (
+            "native_tables",
+            "",
+            Some("query \"{file}\" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"),
+        ),
+        (
+            "grid_tables",
+            "grid_tables_truncated",
+            Some("inspect \"{file}\" --fields grid_tables --full --json"),
+        ),
+        (
+            "design_notes",
+            "",
+            Some("inspect \"{file}\" --fields design_notes --full --json"),
+        ),
+    ];
+
+    for &(field, trunc_flag, hint_tpl) in steps {
+        if cur_len(obj) <= max_bytes {
+            break;
+        }
+        let cur_n = obj
+            .get(field)
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if cur_n == 0 {
+            continue;
+        }
+        // First try halving down to a small preview (min 5), then empty if still over budget.
+        for &target in &[cur_n / 3, 5usize, 0usize] {
+            if cur_len(obj) <= max_bytes {
+                break;
+            }
+            if target < cur_n {
+                if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
+                    arr.truncate(target);
+                }
+                if !trunc_flag.is_empty() {
+                    obj.insert(trunc_flag.into(), serde_json::Value::Bool(true));
+                }
+                if !pruned.iter().any(|p| p == field) {
+                    pruned.push(field.to_string());
+                }
+                if let Some(tpl) = hint_tpl {
+                    hints.insert(
+                        field.to_string(),
+                        format!("maiyulao-cad {}", tpl.replace("{file}", file_hint)),
+                    );
+                }
+            }
+        }
+    }
+
+    if !pruned.is_empty() {
+        obj.insert("budget_tokens".into(), serde_json::json!(budget_tokens));
+        obj.insert("budget_pruned".into(), serde_json::json!(pruned));
+        if !hints.is_empty() {
+            obj.insert("retrieval_hints".into(), serde_json::json!(hints));
+        }
     }
 }
 
@@ -9067,11 +9728,284 @@ fn extract_title_block_rs(
             || (cu.contains("SHEET") && cu.contains("OF"))
             || (cu.contains("PAGE") && cu.contains("OF"))
     };
+/// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
+/// Ranks title-block cells using cell merge span, CAD text height rank, vertical band
+/// position, and structural label-neighbor checks. Consults `domains::titleblock` strictly
+/// as a read-only bilingual exclusion filter when `use_domain_exclusions == true`.
+fn score_title_block_candidate(
+    tb_grid: &[Vec<String>],
+    gt_opt: Option<&GridTableItem>,
+    tb_bbox: [f64; 4],
+    texts: &[TextItem],
+    captured_non_title_vals: &HashSet<String>,
+    use_domain_exclusions: bool,
+) -> Option<TitleCandidate> {
+    if tb_grid.is_empty() {
+        return None;
+    }
+    let n_rows = tb_grid.len();
+    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1.0);
+    let tb_texts: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            t.cx >= tb_bbox[0] - pad
+                && t.cx <= tb_bbox[2] + pad
+                && t.cy >= tb_bbox[1] - pad
+                && t.cy <= tb_bbox[3] + pad
+                && t.height.is_finite()
+                && t.height.abs() > 1e-6
+        })
+        .collect();
+    let mut distinct_hs: Vec<f64> = tb_texts.iter().map(|t| t.height.abs()).collect();
+    distinct_hs.sort_by(|a, b| b.total_cmp(a));
+    distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
+    let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
+    let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
+
+    let lookup_cell_height = |cell_txt: &str| -> f64 {
+        let mut best_h = 0.0_f64;
+        for line in cell_txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let line_compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            if line_compact.is_empty() {
+                continue;
+            }
+            for t in &tb_texts {
+                let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
+                if tc.is_empty() {
+                    continue;
+                }
+                if tc == line_compact || line_compact.contains(&tc) || tc.contains(&line_compact) {
+                    best_h = best_h.max(t.height.abs());
+                }
+            }
+        }
+        best_h
+    };
+
+    // Build deduplicated cell list with (r, c, rowspan, colspan, text)
+    let mut cells: Vec<(usize, usize, usize, usize, String)> = Vec::new();
+    if let Some(gt) = gt_opt {
+        if !gt.cells.is_empty() {
+            for cell in &gt.cells {
+                let txt = cell.text.trim();
+                if !txt.is_empty() {
+                    cells.push((
+                        cell.r0,
+                        cell.c0,
+                        cell.rowspan.max(1),
+                        cell.colspan.max(1),
+                        txt.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        let mut seen_text: HashSet<String> = HashSet::new();
+        for (r, row) in tb_grid.iter().enumerate() {
+            for (c, txt) in row.iter().enumerate() {
+                let t = txt.trim();
+                if !t.is_empty() && seen_text.insert(t.to_string()) {
+                    cells.push((r, c, 1, 1, t.to_string()));
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+
+    let max_span = cells
+        .iter()
+        .map(|(_, _, rs, cs, _)| rs * cs)
+        .max()
+        .unwrap_or(1);
+
+    let is_code_or_numeric = |s: &str| -> bool {
+        let non_ws: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+        if non_ws.len() < 3 {
+            return true;
+        }
+        let digit_punct = non_ws
+            .iter()
+            .filter(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '.' | '-' | '/' | ':' | '_' | '#' | '(' | ')' | '（' | '）')
+            })
+            .count();
+        if digit_punct * 2 >= non_ws.len() {
+            return true;
+        }
+        // Pure short ASCII uppercase code (e.g., "A1", "REV A", "GB/T")
+        let non_ascii = non_ws.iter().filter(|c| !c.is_ascii()).count();
+        if non_ascii == 0 && non_ws.len() <= 5 {
+            return true;
+        }
+        false
+    };
+
+    let left_neighbor_text = |r: usize, c: usize| -> Option<&str> {
+        if c == 0 || r >= tb_grid.len() {
+            return None;
+        }
+        for pc in (0..c).rev() {
+            if let Some(s) = tb_grid[r].get(pc) {
+                let st = s.trim();
+                if !st.is_empty() {
+                    return Some(st);
+                }
+            }
+        }
+        None
+    };
+
+    let mut best: Option<TitleCandidate> = None;
+    for (r, c, rs, cs, txt) in cells {
+        let compact: String = txt.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact.chars().count() < 3 {
+            continue;
+        }
+        if captured_non_title_vals.contains(&compact) {
+            continue;
+        }
+        if is_code_or_numeric(&txt) {
+            continue;
+        }
+        if use_domain_exclusions
+            && (domains::titleblock::is_titleblock_label(&txt)
+                || domains::titleblock::is_titleblock_boilerplate(&txt))
+        {
+            continue;
+        }
+
+        let left = left_neighbor_text(r, c);
+        if let Some(ltxt) = left {
+            if use_domain_exclusions
+                && domains::titleblock::is_titleblock_label(ltxt)
+                && !domains::titleblock::is_explicit_title_label(ltxt)
+            {
+                continue;
+            }
+        }
+
+        let mut score = 0.0_f64;
+        let mut reasons: Vec<String> = Vec::new();
+
+        let span = rs * cs;
+        if span >= 2 && span == max_span {
+            score += 3.0;
+            reasons.push(format!("largest_cell_span({rs}x{cs})"));
+        } else if span >= 2 {
+            score += 1.5 + 1.0 * (span as f64 / max_span.max(1) as f64);
+            reasons.push(format!("merged_cell_span({rs}x{cs})"));
+        }
+
+        let ch = lookup_cell_height(&txt);
+        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 && r > 0 {
+            score += 3.0;
+            reasons.push("top1_text_height".to_string());
+        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 {
+            score += 2.2;
+            reasons.push("top2_text_height".to_string());
+        }
+
+        if n_rows >= 4 && r >= 2 && r + 1 < n_rows {
+            score += 2.2;
+            reasons.push("title_band_position".to_string());
+        } else if n_rows == 3 && r == 1 {
+            score += 1.2;
+            reasons.push("title_band_position".to_string());
+        } else if r == 0 && n_rows >= 3 {
+            score -= 2.5;
+            reasons.push("penalize_top_header_row".to_string());
+        } else if r == 1 && n_rows >= 5 {
+            score -= 1.5;
+            reasons.push("penalize_project_header_row".to_string());
+        }
+
+        let char_len = compact.chars().count();
+        if (6..=60).contains(&char_len) {
+            score += 1.5;
+            reasons.push("title_length_range".to_string());
+        } else if char_len > 60 {
+            score -= 1.0;
+        }
+
+        if txt.contains('\n') || (char_len >= 8 && !txt.contains(':') && !txt.contains('：')) {
+            score += 0.8;
+            reasons.push("descriptive_text".to_string());
+        }
+
+        if txt.contains(':') || txt.contains('：') {
+            score -= 2.5;
+            reasons.push("penalize_key_value_cell".to_string());
+        }
+
+        // Structural left-neighbor label check (active even when domain exclusions are disabled)
+        if let Some(ltxt) = left {
+            let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
+            if c == 1 && lcomp_len <= 4 && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3 {
+                score -= 2.5;
+                reasons.push("penalize_left_kv_slot".to_string());
+            }
+        }
+
+        // Clean whitespace inside candidate text while preserving meaningful spaces
+        let normalized_text = txt
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let r2_score = (score * 100.0).round() / 100.0;
+        if r2_score >= 2.0 {
+            let replace = match &best {
+                None => true,
+                Some(prev) => {
+                    r2_score > prev.score + 1e-6
+                        || ((r2_score - prev.score).abs() <= 1e-6
+                            && normalized_text.chars().count() > prev.text.chars().count())
+                }
+            };
+            if replace {
+                best = Some(TitleCandidate {
+                    text: normalized_text,
+                    cell: [r, c],
+                    score: r2_score,
+                    reasons,
+                });
+            }
+        }
+    }
+    best
+}
+
     let drawing_title = first_field(&["图名", "DRAWING TITLE", "TITLE"])
         .filter(|s| !is_title_boilerplate(s));
     let drawing_no = first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]);
     let scale = first_field(&["比例", "SCALE"]);
     let date = first_field(&["日期", "DATE"]);
+
+    let mut captured_non_title: HashSet<String> = HashSet::new();
+    for (k, v) in &fields {
+        if !matches!(k.as_str(), "图名" | "DRAWING TITLE" | "TITLE") {
+            let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            if !comp.is_empty() {
+                captured_non_title.insert(comp);
+            }
+        }
+    }
+    let use_domain_exclusions =
+        std::env::var("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN").ok().as_deref() != Some("1");
+    let drawing_title_candidate = score_title_block_candidate(
+        &tb_grid,
+        best_gt,
+        tb_bbox,
+        texts,
+        &captured_non_title,
+        use_domain_exclusions,
+    );
 
     Some(TitleBlockInfo {
         source,
@@ -9079,6 +10013,7 @@ fn extract_title_block_rs(
         company,
         project,
         drawing_title,
+        drawing_title_candidate,
         drawing_no,
         scale,
         date,
@@ -9516,11 +10451,30 @@ pub fn stats_impl_with_measure_opts(
     };
     let area_scale = s_mult * s_mult;
     let total_net_area = r3(loop_summary.total_net_area * area_scale);
-    let eff_to_m = explicit_to_m.or(scene.units.to_meters);
-    let total_net_area_m2 = eff_to_m.map(|m| r3(total_net_area * m * m));
-    let total_net_area_m2_declared = unit_mismatch_warning
-        .as_ref()
-        .map(|w| r3(total_net_area * w.suggested_area_scale_to_m2));
+    let total_gross_area = r3(loop_summary.total_gross_area * area_scale);
+    let calibrated_scale = scene.calibrated_scale.clone();
+    let (resolved_to_m, scale_source, area_m2_unavailable_reason, emit_unit_warn) =
+        resolve_area_m2_calibration(
+            explicit_to_m,
+            scale_arg,
+            scene.units.insunits_code,
+            scene.units.to_meters,
+            unit_mismatch_warning.as_ref(),
+            calibrated_scale.as_ref(),
+        );
+    let total_net_area_m2 = resolved_to_m.map(|m| r3(total_net_area * m * m));
+    let total_net_area_m2_declared = if emit_unit_warn {
+        unit_mismatch_warning
+            .as_ref()
+            .map(|w| r3(total_net_area * w.suggested_area_scale_to_m2))
+    } else {
+        None
+    };
+    let unit_mismatch_warning = if emit_unit_warn {
+        unit_mismatch_warning
+    } else {
+        None
+    };
     let mut by_block: Vec<BlockStatRow> = blk_map
         .into_iter()
         .map(|(block, acc)| {
@@ -9568,8 +10522,12 @@ pub fn stats_impl_with_measure_opts(
         total_linear_length: r3(total_length * s_mult),
         total_closed_area: total_net_area,
         total_net_area,
+        total_gross_area,
         total_net_area_m2,
         total_net_area_m2_declared,
+        calibrated_scale,
+        scale_source,
+        area_m2_unavailable_reason,
         by_block,
         by_layer,
         unit_mismatch_warning,
@@ -11302,6 +12260,7 @@ mod tests {
             bbox_outliers_excluded: 0,
             layouts: Vec::new(),
             rich_other_layouts: Vec::new(),
+            other_layouts: Vec::new(),
             entity_types: BTreeMap::new(),
             layers_counts: BTreeMap::new(),
             aci_counts: BTreeMap::new(),
@@ -11382,6 +12341,9 @@ mod tests {
             has_3d: BTreeMap::new(),
             needs_oda_fallback: false,
             oda_fallback_reason: None,
+            degraded: false,
+            degraded_reasons: Vec::new(),
+            calibrated_scale: None,
             warning_counts: BTreeMap::new(),
             warning_samples: BTreeMap::new(),
             entity_rows: Vec::new(),
@@ -11996,16 +12958,21 @@ mod tests {
             .expect("query_scene_entities_rs");
         assert_eq!(q.total, 3, "expected 3 expanded polylines in full bbox");
 
-        // Identity C: stats.total_closed_area == stats.total_net_area == loops.total_net_area == audit.total_net_area_cad == 8600.0
+        // Identity C (v11 D2 Even-Odd hole subtraction):
+        // Outer [0..100,0..80] (8000) minus inner hole [20..40,20..40] (400) + external [120..140,10..40] (600)
+        // => net = 8200.0, gross = 8600.0 across all 3 pipelines (measure == loops == audit)
         let st = stats_impl(cons_str, "Model", false, None, None).expect("stats_impl");
         let lp = crate::scene_ir::extract_closed_loops_rs_opts(cons_str, "Model", false, &[], None, 0.0, false, 100)
             .expect("extract_closed_loops_rs_opts");
         let aud = crate::topology::audit_doc_filtered(&cons_doc, "Model", false, None, None, &[])
             .expect("audit_doc_filtered");
-        assert!((st.total_closed_area - 8600.0).abs() < 1e-3, "stats area={}", st.total_closed_area);
-        assert!((st.total_net_area - 8600.0).abs() < 1e-3, "stats net_area={}", st.total_net_area);
-        assert!((lp.total_net_area - 8600.0).abs() < 1e-3, "loops net_area={}", lp.total_net_area);
-        assert!((aud.total_net_area_cad - 8600.0).abs() < 1e-3, "audit net_area={}", aud.total_net_area_cad);
+        assert!((st.total_closed_area - 8200.0).abs() < 1e-3, "stats area={}", st.total_closed_area);
+        assert!((st.total_net_area - 8200.0).abs() < 1e-3, "stats net_area={}", st.total_net_area);
+        assert!((st.total_gross_area - 8600.0).abs() < 1e-3, "stats gross_area={}", st.total_gross_area);
+        assert!((lp.total_net_area - 8200.0).abs() < 1e-3, "loops net_area={}", lp.total_net_area);
+        assert!((lp.total_gross_area - 8600.0).abs() < 1e-3, "loops gross_area={}", lp.total_gross_area);
+        assert!((aud.total_net_area_cad - 8200.0).abs() < 1e-3, "audit net_area={}", aud.total_net_area_cad);
+        assert!((aud.total_gross_area_cad - 8600.0).abs() < 1e-3, "audit gross_area={}", aud.total_gross_area_cad);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -12577,6 +13544,286 @@ mod tests {
         .unwrap();
         let e3 = load_cad_doc(&ole_bomb).err().expect("ole bomb must fail");
         assert!(e3.contains("ResourceLimitExceeded"), "err={e3}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase3_semantics_v11() {
+        use acadrust::entities::{
+            AttributeDefinition, Dimension, DimensionLinear, Ellipse, EntityType, LwPolyline,
+            LwVertex,
+        };
+        use acadrust::types::{DxfVersion, Vector3};
+        use acadrust::{CadDocument, DxfWriter};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_p3_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 3.1: Partial ELLIPSE arc bbox matches SceneIR query union (not acadrust full-radius box)
+        {
+            let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+            let mut el = Ellipse::new();
+            el.center = Vector3::new(100.0, 100.0, 0.0);
+            el.major_axis = Vector3::new(40.0, 0.0, 0.0);
+            el.minor_axis_ratio = 0.5;
+            // Small arc near bottom (t in [4.5, 4.9], y around 80)
+            el.start_parameter = 4.5;
+            el.end_parameter = 4.9;
+            doc.add_entity(EntityType::Ellipse(el)).unwrap();
+            let mut attdef = AttributeDefinition::new(
+                "TEMPLATE_ONLY".to_string(),
+                "PROMPT".to_string(),
+                "SHOULD_NOT_POLLUTE".to_string(),
+            );
+            attdef.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
+            attdef.height = 5.0;
+            doc.add_entity(EntityType::AttributeDefinition(attdef)).unwrap();
+            let p = dir.join("p31_ellipse.dxf");
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+            let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
+            let q = scene_ir::query_scene_entities_rs(
+                p.to_str().unwrap(),
+                "Model",
+                None,
+                &[],
+                &[],
+                None,
+                false,
+                100,
+            )
+            .expect("query p31");
+            let eb = ins.extents_bbox.as_ref().expect("extents_bbox");
+            let ents: Vec<_> = q
+                .entities
+                .iter()
+                .filter(|e| !matches!(e.etype.as_str(), "ATTDEF" | "STITCHED_TOKEN" | "RAY" | "XLINE"))
+                .collect();
+            assert_eq!(ents.len(), 1);
+            let qb = ents[0].bbox;
+            assert!(
+                (eb.xmin - qb[0]).abs() < 0.05
+                    && (eb.ymin - qb[1]).abs() < 0.05
+                    && (eb.xmax - qb[2]).abs() < 0.05
+                    && (eb.ymax - qb[3]).abs() < 0.05,
+                "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}"
+            );
+            assert!(eb.ymax < 90.0, "partial ellipse must not expand to center+major_r (140): {eb:?}");
+        }
+
+        // 3.2: Even-Odd hole + island subtraction & duplicate-contour non-cancellation across measure/loops/audit
+        {
+            let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> LwPolyline {
+                let mut p = LwPolyline::new();
+                p.is_closed = true;
+                for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                    p.vertices.push(LwVertex::from_coords(x, y));
+                }
+                p
+            };
+            let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+            // Outer 100x100 (10000), duplicated to ensure no self-cancellation
+            doc.add_entity(EntityType::LwPolyline(rect(0.0, 0.0, 100.0, 100.0))).unwrap();
+            doc.add_entity(EntityType::LwPolyline(rect(0.0, 0.0, 100.0, 100.0))).unwrap();
+            // Hole 60x60 (-3600)
+            doc.add_entity(EntityType::LwPolyline(rect(20.0, 20.0, 80.0, 80.0))).unwrap();
+            // Island 20x20 (+400) -> net = 6800, gross = 10000
+            doc.add_entity(EntityType::LwPolyline(rect(40.0, 40.0, 60.0, 60.0))).unwrap();
+            let p = dir.join("p32_evenodd.dxf");
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+            let st = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats p32");
+            let lp = scene_ir::extract_closed_loops_rs(
+                p.to_str().unwrap(),
+                "Model",
+                &[],
+                None,
+                0.0,
+                false,
+                50,
+            )
+            .expect("loops p32");
+            let au = topology::audit_impl(p.to_str().unwrap(), "Model", false).expect("audit p32");
+            assert!((st.total_net_area - 6800.0).abs() < 1e-2, "net={}", st.total_net_area);
+            assert!((st.total_gross_area - 10000.0).abs() < 1e-2, "gross={}", st.total_gross_area);
+            assert!((lp.total_net_area - 6800.0).abs() < 1e-2);
+            assert!((lp.total_gross_area - 10000.0).abs() < 1e-2);
+            assert!((au.total_net_area_cad - 6800.0).abs() < 1e-2);
+            assert!((au.total_gross_area_cad - 10000.0).abs() < 1e-2);
+        }
+
+        // 3.3: Bilingual titleblock domain helpers + end-to-end structural title candidate
+        {
+            assert!(domains::titleblock::is_titleblock_label("DRAWN BY"));
+            assert!(domains::titleblock::is_titleblock_label("校核"));
+            assert!(domains::titleblock::is_explicit_title_label("DRAWING TITLE"));
+            assert!(domains::titleblock::is_titleblock_boilerplate("SHEET 1 OF 3"));
+            assert!(domains::titleblock::is_titleblock_boilerplate("PROJECT NAME AND ADDRESS"));
+            assert!(!domains::titleblock::is_titleblock_boilerplate("PIER 4 PILE CAP REINFORCEMENT"));
+
+            // Minimal ASME-style grid title block in bottom-right of 841x594 frame
+            let mut dxf = String::from(
+                "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+            );
+            // Outer frame
+            for (x0, y0, x1, y1) in [
+                (0.0, 0.0, 841.0, 0.0),
+                (841.0, 0.0, 841.0, 594.0),
+                (841.0, 594.0, 0.0, 594.0),
+                (0.0, 594.0, 0.0, 0.0),
+                // Title block horizontal grid lines (x: 641..841, y: 0..100)
+                (641.0, 0.0, 841.0, 0.0),
+                (641.0, 25.0, 841.0, 25.0),
+                (641.0, 50.0, 841.0, 50.0),
+                (641.0, 75.0, 841.0, 75.0),
+                (641.0, 100.0, 841.0, 100.0),
+                // Vertical grid lines
+                (641.0, 0.0, 641.0, 100.0),
+                (700.0, 0.0, 700.0, 50.0),
+                (841.0, 0.0, 841.0, 100.0),
+            ] {
+                dxf.push_str(&format!(
+                    "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+                ));
+            }
+            for (x, y, h, s) in [
+                (650.0, 84.0, 4.5, "ACME STRUCTURAL CONSULTING CO."),
+                (650.0, 58.0, 8.0, "PIER 4 PILE CAP REINFORCEMENT"),
+                (650.0, 34.0, 3.5, "DRAWN"),
+                (710.0, 34.0, 3.5, "J. DOE"),
+                (650.0, 10.0, 3.5, "SCALE"),
+                (710.0, 10.0, 3.5, "1:50"),
+            ] {
+                dxf.push_str(&format!(
+                    "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{h}\n1\n{s}\n"
+                ));
+            }
+            dxf.push_str("0\nENDSEC\n0\nEOF\n");
+            let p = dir.join("p33_asme.dxf");
+            fs::write(&p, dxf).unwrap();
+            let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p33");
+            let tb = ins.title_block.expect("title_block detected");
+            assert!(tb.drawing_title.is_none(), "no explicit TITLE label -> drawing_title stays null");
+            let cand = tb.drawing_title_candidate.expect("drawing_title_candidate present");
+            assert_eq!(cand.text, "PIER 4 PILE CAP REINFORCEMENT");
+        }
+
+        // 3.4: resolve_area_m2_calibration safety & unit_mismatch_warning suppression
+        {
+            let warn_cm_vs_mm =
+                detect_unit_mismatch_from_texts(4, ["图中尺寸单位均以cm计"]).expect("raw warn");
+            // Zero dims -> m2 = None, no spurious "$INSUNITS m2 mismatch" warning
+            let (m0, src0, rsn0, emit0) =
+                resolve_area_m2_calibration(None, None, 4, Some(0.001), Some(&warn_cm_vs_mm), None);
+            assert!(m0.is_none());
+            assert_eq!(src0, "uncalibrated");
+            assert_eq!(rsn0.as_deref(), Some("no_calibrating_dimensions"));
+            assert!(!emit0);
+
+            // Consistent dims + note -> calibrated_dims_and_note, no warning
+            let good_cal = CalibratedScale {
+                value: 1.0,
+                n_dims: 5,
+                spread: 0.005,
+                confidence: "high",
+            };
+            let (m1, src1, rsn1, emit1) = resolve_area_m2_calibration(
+                None,
+                None,
+                4,
+                Some(0.001),
+                Some(&warn_cm_vs_mm),
+                Some(&good_cal),
+            );
+            assert!((m1.unwrap() - 0.01).abs() < 1e-9);
+            assert_eq!(src1, "calibrated_dims_and_note");
+            assert!(rsn1.is_none());
+            assert!(!emit1);
+
+            // High-spread dims (>10%) + conflicting note/$INSUNITS -> m2 = None AND emit warning
+            let bad_cal = CalibratedScale {
+                value: 1.0,
+                n_dims: 6,
+                spread: 0.45,
+                confidence: "low",
+            };
+            let (m2, src2, rsn2, emit2) = resolve_area_m2_calibration(
+                None,
+                None,
+                4,
+                Some(0.001),
+                Some(&warn_cm_vs_mm),
+                Some(&bad_cal),
+            );
+            assert!(m2.is_none());
+            assert_eq!(src2, "uncalibrated");
+            assert!(rsn2
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("dim_scale_spread_gt_10pct"));
+            assert!(emit2);
+
+            // End-to-end DXF with linear dimension verifying calibrated_scale
+            let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+            doc.header.insertion_units = 4; // millimeters
+            let mut lp = LwPolyline::new();
+            lp.is_closed = true;
+            for (x, y) in [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0)] {
+                lp.vertices.push(LwVertex::from_coords(x, y));
+            }
+            doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+            let mut dim = DimensionLinear::new(
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1000.0, 0.0, 0.0),
+            );
+            dim.base.definition_point = Vector3::new(1000.0, -100.0, 0.0);
+            dim.base.text_middle_point = Vector3::new(500.0, -100.0, 0.0);
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+                .unwrap();
+            let p = dir.join("p34_cal.dxf");
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+            let st = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats p34");
+            assert_eq!(st.scale_source, "calibrated_dims_and_insunits");
+            assert!((st.total_net_area_m2.unwrap() - 1.0).abs() < 1e-3);
+        }
+
+        // 3.5: degraded + deprecated needs_oda_fallback preserved + budget pruning + retrieval_hints
+        {
+            let mut big_texts = Vec::new();
+            for i in 0..120 {
+                big_texts.push(serde_json::json!({
+                    "x": i as f64, "y": 10.0, "text": format!("SAMPLE_TEXT_ENTRY_{i:04}_PADDING_PAYLOAD"),
+                    "type": "TEXT", "layer": "0", "aci": 7, "height": 3.0
+                }));
+            }
+            let mut val = serde_json::json!({
+                "ok": true,
+                "active_layout": "Model",
+                "title_block": {"drawing_title": "TEST SHEET", "grid": []},
+                "texts": big_texts,
+                "texts_total": 120,
+                "texts_truncated": false,
+                "dims": [],
+                "dims_total": 0,
+                "dims_truncated": false,
+                "degraded": false,
+                "needs_oda_fallback": false,
+            });
+            let before = serde_json::to_string(&val).unwrap().len();
+            apply_inspect_token_budget(val.as_object_mut().unwrap(), 400, "sample.dwg");
+            let after = serde_json::to_string(&val).unwrap().len();
+            assert!(after < before, "budget must shrink payload: before={before} after={after}");
+            assert!(after <= 400 * 4 + 512, "after={after}");
+            assert_eq!(val["title_block"]["drawing_title"], "TEST SHEET");
+            assert!(val["budget_pruned"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+            assert!(val["retrieval_hints"].as_object().map(|o| !o.is_empty()).unwrap_or(false));
+            // Default fields keep backward compatibility
+            assert!(val.get("needs_oda_fallback").is_some());
+            assert!(val.get("degraded").is_some());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

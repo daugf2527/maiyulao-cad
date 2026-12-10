@@ -773,6 +773,7 @@ fn inspect_single_layout_mcp_value(
     full: bool,
     max_texts: usize,
     include_entities: bool,
+    budget_tokens: Option<usize>,
 ) -> Result<Value, String> {
     let res = inspect_impl(file, layout, !no_rotate)?;
     let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
@@ -785,6 +786,11 @@ fn inspect_single_layout_mcp_value(
             if let Some(obj) = val.as_object_mut() {
                 attach_frames_to_inspect_obj(obj, &frames_out);
             }
+        }
+    }
+    if let Some(bt) = budget_tokens {
+        if let Some(obj) = val.as_object_mut() {
+            crate::apply_inspect_token_budget(obj, bt, file);
         }
     }
     Ok(val)
@@ -849,6 +855,11 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let full = opt_bool(args, "full", false);
     let max_texts = opt_usize(args, "max_texts", DEFAULT_INSPECT_MAX_TEXTS);
     let include_entities = opt_bool(args, "include_entities", false);
+    let budget_tokens = args
+        .get("budget_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n > 0);
 
     if Path::new(file).is_dir() {
         let default_out = Path::new(file)
@@ -881,6 +892,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 full,
                 max_texts,
                 include_entities,
+                budget_tokens,
             )?;
             layouts_inspected.push(v);
         }
@@ -901,6 +913,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         full,
         max_texts,
         include_entities,
+        budget_tokens,
     )
 }
 
@@ -2204,6 +2217,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "full": { "type": "boolean", "default": false, "description": "Return full untruncated texts, dims, and callout_clusters while preserving isomorphic schema metadata (entity_rows requires include_entities=true)" },
                     "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
                     "max_texts": { "type": "integer", "default": 80, "description": "Max items for texts, dims, and callout_clusters arrays in summary mode" },
+                    "budget_tokens": { "type": "integer", "description": "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints while preserving title_block, bboxes, degraded_reasons & calibrated_scale)" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default even when full=true; use cad_query instead)" },
                     "out": { "type": "string", "description": "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)" },
                     "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories when file is a directory" },
@@ -2382,6 +2396,7 @@ fn mcp_tool_definitions() -> Value {
                     "full": { "type": "boolean", "default": false, "description": "Return full untruncated texts, dims, and callout_clusters while preserving isomorphic schema metadata (entity_rows requires include_entities=true)" },
                     "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
                     "max_texts": { "type": "integer", "default": 80, "description": "Max items for texts, dims, and callout_clusters arrays in summary mode" },
+                    "budget_tokens": { "type": "integer", "description": "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints while preserving title_block, bboxes, degraded_reasons & calibrated_scale)" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default even when full=true; use cad_query instead)" }
                 },
                 "required": ["file"]

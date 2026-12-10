@@ -1067,10 +1067,18 @@ pub struct ClosedLoopsResult {
     pub returned: usize,
     pub truncated: bool,
     pub total_net_area: f64,
+    #[serde(default)]
+    pub total_gross_area: f64,
     #[allow(dead_code)]
     pub total_net_area_m2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_m2_declared: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_scale: Option<crate::CalibratedScale>,
+    #[serde(default)]
+    pub scale_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2_unavailable_reason: Option<String>,
     pub loops: Vec<ClosedLoopRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
@@ -1096,7 +1104,8 @@ pub struct NormalizedScene {
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub invalid_entities_skipped: usize,
-    cached_all_loops: OnceLock<(Vec<ClosedLoopRow>, f64, bool)>,
+    pub calibrated_scale: Option<crate::CalibratedScale>,
+    cached_all_loops: OnceLock<(Vec<ClosedLoopRow>, f64, f64, bool)>,
 }
 
 impl NormalizedScene {
@@ -1109,8 +1118,8 @@ impl NormalizedScene {
             .unwrap_or(1.0)
     }
 
-    /// Get or compute full-layout closed loops, net union area, and truncation flag (cached via `OnceLock`).
-    pub fn closed_loops_all(&self) -> &(Vec<ClosedLoopRow>, f64, bool) {
+    /// Get or compute full-layout closed loops, net/gross area, and truncation flag (cached via `OnceLock`).
+    pub fn closed_loops_all(&self) -> &(Vec<ClosedLoopRow>, f64, f64, bool) {
         self.cached_all_loops
             .get_or_init(|| compute_closed_loops_for_entities(self, &[], None))
     }
@@ -1121,7 +1130,7 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
     let loops_len = scene
         .cached_all_loops
         .get()
-        .map_or(0, |(loops, _, _)| loops.len());
+        .map_or(0, |(loops, _, _, _)| loops.len());
     scene
         .entities
         .len()
@@ -1562,6 +1571,7 @@ struct BuildCtx<'a> {
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
+    dim_ratios: Vec<f64>,
 }
 
 impl<'a> BuildCtx<'a> {
@@ -3306,43 +3316,17 @@ impl<'a> BuildCtx<'a> {
         let raw_ov = base.text_override().unwrap_or("");
         let stripped_ov = strip_mtext_formatting_for_font(raw_ov, "");
         let txt = substitute_dim_measurement(&stripped_ov, meas);
-        let (ox, oy) = ocs_xy(
-            base.normal.z,
-            base.text_middle_point.x,
-            base.text_middle_point.y,
-        );
-        let (wx, wy) = mat.apply(ox, oy);
-        let (dx, dy) = mat.apply(base.definition_point.x, base.definition_point.y);
-        let mut pts = if dx.is_finite() && dy.is_finite() {
-            vec![[wx, wy], [dx, dy]]
-        } else {
-            vec![[wx, wy]]
-        };
-        if crate::rich_ir::explode_bridge::is_blockless_dimension(self.doc, dim_ent) {
-            for sub in crate::rich_ir::explode_bridge::explode_blockless_dimension(self.doc, dim_ent) {
-                match sub {
-                    EntityType::Line(ln) => {
-                        let (ax, ay) = mat.apply(ln.start.x, ln.start.y);
-                        let (bx, by) = mat.apply(ln.end.x, ln.end.y);
-                        if ax.is_finite() && ay.is_finite() {
-                            pts.push([ax, ay]);
-                        }
-                        if bx.is_finite() && by.is_finite() {
-                            pts.push([bx, by]);
-                        }
-                    }
-                    EntityType::Solid(so) => {
-                        for v in [so.first_corner, so.second_corner, so.third_corner, so.fourth_corner] {
-                            let (vx, vy) = mat.apply(v.x, v.y);
-                            if vx.is_finite() && vy.is_finite() {
-                                pts.push([vx, vy]);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        if let Some(r) = crate::dim_calibration_ratio(self.doc, d, mat.scale_est()) {
+            self.dim_ratios.push(r);
         }
+        let raw_pts = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let pts: Vec<[f64; 2]> = raw_pts
+            .into_iter()
+            .map(|(px, py)| {
+                let (wx, wy) = mat.apply(px, py);
+                [wx, wy]
+            })
+            .collect();
         let bbox = bbox_from_points(&pts)?;
         let rot_rad = effective_text_rotation_rad(mat, base.normal.z, base.text_rotation);
         self.push_entity(
@@ -3480,6 +3464,7 @@ impl<'a> BuildCtx<'a> {
                         depth_truncated_count: 0,
                         cycle_refs_count: 0,
                         invalid_entities_skipped: 0,
+                        dim_ratios: Vec::new(),
                     };
                     if let Some(xms) = xref.doc.block_records.get("*Model_Space") {
                         let insbase = xref.doc.header.model_space_insertion_base;
@@ -3518,6 +3503,7 @@ impl<'a> BuildCtx<'a> {
                     self.depth_truncated_count += xctx.depth_truncated_count;
                     self.cycle_refs_count += xctx.cycle_refs_count;
                     self.invalid_entities_skipped += xctx.invalid_entities_skipped;
+                    self.dim_ratios.extend(xctx.dim_ratios);
                     for ent in xctx.entities {
                         let ebb = ent.bbox;
                         if next_clips.is_empty()
@@ -3934,6 +3920,7 @@ pub fn build_normalized_scene_with_opts(
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
+        dim_ratios: Vec::new(),
     };
 
     let mut space_scales: HashMap<String, f64> = HashMap::new();
@@ -4067,6 +4054,7 @@ pub fn build_normalized_scene_with_opts(
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
+    let calibrated_scale = crate::compute_calibrated_scale_from_ratios(&ctx.dim_ratios);
 
     let entity_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = entities
         .iter()
@@ -4124,6 +4112,7 @@ pub fn build_normalized_scene_with_opts(
         depth_truncated_count,
         cycle_refs_count,
         invalid_entities_skipped,
+        calibrated_scale,
         cached_all_loops: OnceLock::new(),
     })
 }
@@ -5252,6 +5241,7 @@ pub(crate) fn extract_cycles_from_point_segments(
 pub(crate) struct LoopOverlaySummary {
     pub rows: Vec<ClosedLoopRow>,
     pub total_net_area: f64,
+    pub total_gross_area: f64,
     #[allow(dead_code)]
     pub total_net_area_m2: Option<f64>,
     pub overlay_shapes_count: usize,
@@ -5261,30 +5251,14 @@ pub(crate) struct LoopOverlaySummary {
     pub truncated: bool,
 }
 
-fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
-    if contours.is_empty() {
+fn overlay_area_with_rule(shifted: &[Vec<[f64; 2]>], rule: FillRule) -> (f64, usize) {
+    if shifted.is_empty() {
         return (0.0, 0);
     }
-    // Shift to a local origin before i_overlay quantization so CGCS2000 / Gauss-Kruger
-    // mega-coordinates retain full area precision on small 10m x 10m features.
-    let origin = contours
-        .iter()
-        .flat_map(|c| c.iter())
-        .find(|p| p[0].is_finite() && p[1].is_finite())
-        .copied()
-        .unwrap_or([0.0, 0.0]);
-    let shifted: Vec<Vec<[f64; 2]>> = contours
-        .iter()
-        .map(|c| {
-            c.iter()
-                .map(|p| [p[0] - origin[0], p[1] - origin[1]])
-                .collect()
-        })
-        .collect();
-    let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&shifted);
-    let shapes = overlay.overlay(OverlayRule::Subject, FillRule::NonZero);
+    let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(shifted);
+    let shapes = overlay.overlay(OverlayRule::Subject, rule);
     let count = shapes.len();
-    let mut net_total = 0.0_f64;
+    let mut total = 0.0_f64;
     for shape in shapes {
         if shape.is_empty() {
             continue;
@@ -5293,11 +5267,69 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
         for hole in &shape[1..] {
             net -= contour_signed_area(hole).abs();
         }
-        if net > 1e-9 {
-            net_total += net;
+        if net > 1e-12 {
+            total += net;
         }
     }
-    (net_total, count)
+    (total, count)
+}
+
+/// Compute `(net_area_even_odd, gross_area_nonzero, shapes_count)` after deduplicating identical
+/// coincident contours (so duplicate drafts never self-cancel under Even-Odd parity).
+fn net_and_gross_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, f64, usize) {
+    if contours.is_empty() {
+        return (0.0, 0.0, 0);
+    }
+    let mut seen: HashSet<(i64, i64, i64, i64)> = HashSet::with_capacity(contours.len());
+    let mut unique: Vec<&Vec<[f64; 2]>> = Vec::with_capacity(contours.len());
+    for c in contours {
+        if c.len() < 3 {
+            continue;
+        }
+        let area = contour_signed_area(c).abs();
+        if !area.is_finite() || area <= 1e-12 {
+            continue;
+        }
+        let perim = polyline_perimeter(c, true);
+        let ctr = polygon_centroid(c);
+        let key = (
+            quantize_coord_safe(ctr[0]),
+            quantize_coord_safe(ctr[1]),
+            quantize_log_metric(area),
+            quantize_log_metric(perim),
+        );
+        if seen.insert(key) {
+            unique.push(c);
+        }
+    }
+    if unique.is_empty() {
+        return (0.0, 0.0, 0);
+    }
+    // Shift to a local origin before i_overlay quantization so CGCS2000 / Gauss-Kruger
+    // mega-coordinates retain full area precision on small 10m x 10m features.
+    let origin = unique
+        .iter()
+        .flat_map(|c| c.iter())
+        .find(|p| p[0].is_finite() && p[1].is_finite())
+        .copied()
+        .unwrap_or([0.0, 0.0]);
+    let shifted: Vec<Vec<[f64; 2]>> = unique
+        .iter()
+        .map(|c| {
+            c.iter()
+                .map(|p| [p[0] - origin[0], p[1] - origin[1]])
+                .collect()
+        })
+        .collect();
+    let (net_total, count) = overlay_area_with_rule(&shifted, FillRule::EvenOdd);
+    let (gross_total, _) = overlay_area_with_rule(&shifted, FillRule::NonZero);
+    (net_total, gross_total, count)
+}
+
+#[cfg(test)]
+fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
+    let (net, _gross, cnt) = net_and_gross_area_via_overlay(contours);
+    (net, cnt)
 }
 
 fn bbox_contained_in(bb: [f64; 4], container: [f64; 4], eps: f64) -> bool {
@@ -5398,6 +5430,7 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
     let mut seen_keys: HashSet<(i64, i64, i64, i64)> = HashSet::new();
     let mut rows: Vec<ClosedLoopRow> = Vec::new();
     let mut total_net_area = 0.0_f64;
+    let mut total_gross_area = 0.0_f64;
     let mut overlay_shapes_count = 0usize;
     let mut open_segments_processed = 0usize;
     let mut stitched_open_cycles = 0usize;
@@ -5475,17 +5508,21 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
             }
         }
 
-        let (net_space, shapes_cnt) = net_area_via_overlay(&all_overlay_inputs);
+        let (net_space, gross_space, shapes_cnt) = net_and_gross_area_via_overlay(&all_overlay_inputs);
         let world_net = net_space * inv_scale2;
-        if world_net > 1e-6 {
+        if world_net > 1e-9 {
             total_net_area += world_net;
+        }
+        let world_gross = gross_space * inv_scale2;
+        if world_gross > 1e-9 {
+            total_gross_area += world_gross;
         }
         overlay_shapes_count += shapes_cnt;
 
         for (ly_key, ly_contours) in by_layer_inputs {
-            let (ly_net, _) = net_area_via_overlay(&ly_contours);
+            let (ly_net, _, _) = net_and_gross_area_via_overlay(&ly_contours);
             let world_ly = ly_net * inv_scale2;
-            if world_ly > 1e-6 {
+            if world_ly > 1e-9 {
                 *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
             }
         }
@@ -5558,6 +5595,7 @@ pub(crate) fn compute_closed_loops_with_gap_tol(
     LoopOverlaySummary {
         rows,
         total_net_area,
+        total_gross_area,
         total_net_area_m2: m2_factor.map(|f| total_net_area * f),
         overlay_shapes_count,
         open_segments_processed,
@@ -5571,9 +5609,9 @@ fn compute_closed_loops_for_entities(
     scene: &NormalizedScene,
     layers: &[String],
     bbox_filter: Option<[f64; 4]>,
-) -> (Vec<ClosedLoopRow>, f64, bool) {
+) -> (Vec<ClosedLoopRow>, f64, f64, bool) {
     let sum = compute_closed_loops_with_gap_tol(scene, layers, bbox_filter, None);
-    (sum.rows, sum.total_net_area, sum.truncated)
+    (sum.rows, sum.total_net_area, sum.total_gross_area, sum.truncated)
 }
 
 /// Extract closed loops from an already-built `NormalizedScene`.
@@ -5586,13 +5624,13 @@ pub fn extract_closed_loops_in_scene(
     limit: usize,
 ) -> ClosedLoopsResult {
     let computed;
-    let (all_rows, total_net_area, loops_truncated): (&Vec<ClosedLoopRow>, f64, bool) =
+    let (all_rows, total_net_area, total_gross_area, loops_truncated): (&Vec<ClosedLoopRow>, f64, f64, bool) =
         if layers.is_empty() && bbox.is_none() {
             let cached = scene.closed_loops_all();
-            (&cached.0, cached.1, cached.2)
+            (&cached.0, cached.1, cached.2, cached.3)
         } else {
             computed = compute_closed_loops_for_entities(scene, layers, bbox);
-            (&computed.0, computed.1, computed.2)
+            (&computed.0, computed.1, computed.2, computed.3)
         };
 
     let norm_bbox = bbox.map(normalize_bbox);
@@ -5626,21 +5664,39 @@ pub fn extract_closed_loops_in_scene(
     }
     let returned = loops.len();
     let total_net_area_r3 = (total_net_area * 1000.0).round() / 1000.0;
-    let total_net_area_m2 = scene
-        .units
-        .to_meters
-        .map(|m| ((total_net_area * m * m) * 1000.0).round() / 1000.0);
+    let total_gross_area_r3 = (total_gross_area * 1000.0).round() / 1000.0;
 
-    let unit_mismatch_warning = crate::detect_unit_mismatch_from_texts(
+    let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene
             .entities
             .iter()
             .filter_map(|e| e.text.as_deref()),
     );
-    let total_net_area_m2_declared = unit_mismatch_warning
-        .as_ref()
-        .map(|w| ((total_net_area * w.suggested_area_scale_to_m2) * 1000.0).round() / 1000.0);
+    let calibrated_scale = scene.calibrated_scale.clone();
+    let (resolved_to_m, scale_source, area_m2_unavailable_reason, emit_unit_warn) =
+        crate::resolve_area_m2_calibration(
+            None,
+            None,
+            scene.units.insunits_code,
+            scene.units.to_meters,
+            raw_unit_mismatch.as_ref(),
+            calibrated_scale.as_ref(),
+        );
+    let total_net_area_m2 =
+        resolved_to_m.map(|m| ((total_net_area * m * m) * 1000.0).round() / 1000.0);
+    let total_net_area_m2_declared = if emit_unit_warn {
+        raw_unit_mismatch
+            .as_ref()
+            .map(|w| ((total_net_area * w.suggested_area_scale_to_m2) * 1000.0).round() / 1000.0)
+    } else {
+        None
+    };
+    let unit_mismatch_warning = if emit_unit_warn {
+        raw_unit_mismatch
+    } else {
+        None
+    };
     ClosedLoopsResult {
         ok: true,
         active_layout: scene.active_layout.clone(),
@@ -5649,8 +5705,12 @@ pub fn extract_closed_loops_in_scene(
         returned,
         truncated: returned < total || scene.truncated || loops_truncated,
         total_net_area: total_net_area_r3,
+        total_gross_area: total_gross_area_r3,
         total_net_area_m2,
         total_net_area_m2_declared,
+        calibrated_scale,
+        scale_source,
+        area_m2_unavailable_reason,
         loops,
         unit_mismatch_warning,
     }
@@ -5716,7 +5776,15 @@ pub fn extract_closed_loops_rs_with_unit_scale(
     if (s_mult - 1.0).abs() > 1e-12 || explicit_to_m.is_some() {
         let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
         res.total_net_area = r3(res.total_net_area * area_scale);
+        res.total_gross_area = r3(res.total_gross_area * area_scale);
         res.total_net_area_m2 = eff_to_m.map(|m| r3(res.total_net_area * m * m));
+        res.scale_source = "explicit_override".to_string();
+        res.area_m2_unavailable_reason = if res.total_net_area_m2.is_none() {
+            Some("unitless_header_requires_explicit_unit".to_string())
+        } else {
+            None
+        };
+        res.unit_mismatch_warning = None;
         for lp in &mut res.loops {
             lp.area = r3(lp.area * area_scale);
             lp.perimeter = r3(lp.perimeter * s_mult);

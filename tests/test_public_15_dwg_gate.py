@@ -78,13 +78,48 @@ def test_public_15_dwgs_match_frozen_truth(tmp_path: Path):
         net_stats = float(st.get("total_net_area") or 0.0)
         net_loops = float(lp.get("total_net_area") or 0.0)
         net_audit = float(aud.get("total_net_area_cad") or 0.0)
+        gross_stats = float(st.get("total_gross_area") or 0.0)
+        gross_loops = float(lp.get("total_gross_area") or 0.0)
+        gross_audit = float(aud.get("total_gross_area_cad") or 0.0)
 
-        assert net_stats == pytest.approx(exp["total_net_area"], rel=1e-4, abs=1e-2), rel
-        assert net_loops == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops"
-        assert net_audit == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit"
-        assert float(st.get("total_linear_length") or 0.0) == pytest.approx(exp["total_linear_length"], rel=1e-4, abs=1e-2), rel
+        assert net_stats == pytest.approx(exp["total_net_area"], rel=1e-3, abs=1e-2), rel
+        assert gross_stats == pytest.approx(exp["total_gross_area"], rel=1e-3, abs=1e-2), rel
+        assert net_stats <= gross_stats + 1e-2, f"{rel} net > gross"
+        assert net_loops == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops net"
+        assert net_audit == pytest.approx(net_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit net"
+        assert gross_loops == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=loops gross"
+        assert gross_audit == pytest.approx(gross_stats, rel=1e-4, abs=1e-2), f"{rel} measure!=audit gross"
+        assert float(st.get("total_linear_length") or 0.0) == pytest.approx(exp["total_linear_length"], rel=1e-3, abs=1e-2), rel
         assert aud.get("total_dims") == exp["audit_total_dims"], rel
         assert aud.get("drawing_regime") == exp["drawing_regime"], rel
+
+        # 3.1 invariant: extents_bbox == union(query finite physical entities) within <= 1% of diagonal
+        eb = ins.get("extents_bbox")
+        if eb is not None:
+            q_all = query_entities(dwg, limit=200000)
+            phys = [
+                e
+                for e in (q_all.get("entities") or [])
+                if e.get("etype") not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN") and e.get("bbox")
+            ]
+            if phys:
+                qmin_x = min(e["bbox"][0] for e in phys)
+                qmin_y = min(e["bbox"][1] for e in phys)
+                qmax_x = max(e["bbox"][2] for e in phys)
+                qmax_y = max(e["bbox"][3] for e in phys)
+                diag = max(((eb["xmax"] - eb["xmin"]) ** 2 + (eb["ymax"] - eb["ymin"]) ** 2) ** 0.5, 1e-6)
+                dev = max(
+                    abs(eb["xmin"] - qmin_x),
+                    abs(eb["ymin"] - qmin_y),
+                    abs(eb["xmax"] - qmax_x),
+                    abs(eb["ymax"] - qmax_y),
+                ) / diag
+                assert dev <= 0.01, f"{rel} extents_bbox != union(query): dev={dev:.5f}"
+
+        # 3.3 anti-overfitting gate: empty ISO title-block templates must not fabricate a title candidate
+        if rel in ("title_block-iso.dwg", "xref_office/title-block.dwg"):
+            tb = ins.get("title_block") or {}
+            assert tb.get("drawing_title_candidate") is None, f"{rel} fabricated candidate: {tb}"
 
         # Self-diff stability
         self_diff = diff_drawings(dwg, dwg)

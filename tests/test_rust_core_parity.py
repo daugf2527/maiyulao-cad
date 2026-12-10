@@ -84,8 +84,10 @@ def test_rust_analytical_truth_on_binary_dwg_with_zero_oda(tmp_path: Path):
     assert st_rs["total_visible_entities"] == 7
     assert st_rs["total_inserts"] == 2
     by_layer = {r["layer"]: r for r in st_rs["by_layer"]}
-    # NonZero overlay union of WALL [0..80, 0..40] enclosing HOLE circles equals 3200.0; per-layer HOLE = 200*pi
-    assert st_rs["total_closed_area"] == pytest.approx(3200.0, rel=1e-2)
+    # v11 D2: Even-Odd net area subtracts 2 HOLE (r=10) + 2 PUMP_UNIT (r=2) circles from WALL 80x40;
+    # NonZero gross area remains 3200.0; per-layer HOLE = 200*pi
+    assert st_rs["total_closed_area"] == pytest.approx(3200.0 - 208.0 * math.pi, rel=1e-2)
+    assert st_rs["total_gross_area"] == pytest.approx(3200.0, rel=1e-2)
     assert by_layer["HOLE"]["closed_area"] == pytest.approx(2 * math.pi * 100.0, rel=1e-2)
     # Two PUMP_UNIT inserts expand r=2.0 circles (+ 8*pi perimeter)
     assert st_rs["total_linear_length"] == pytest.approx(240.0 + 2 * 2 * math.pi * 10.0 + 2 * 2 * math.pi * 2.0, rel=1e-2)

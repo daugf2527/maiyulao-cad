@@ -3162,6 +3162,7 @@ mod tests {
                 company: Some("测试设计院".to_string()),
                 project: Some("某水电站工程".to_string()),
                 drawing_title: Some(title.to_string()),
+                drawing_title_candidate: None,
                 drawing_no: Some(no.to_string()),
                 scale: Some("1:100".to_string()),
                 date: Some("2026.10".to_string()),

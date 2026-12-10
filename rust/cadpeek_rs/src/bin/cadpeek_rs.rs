@@ -358,6 +358,9 @@ AI AGENT NOTES:
         /// Max items for texts, dims, and callout_clusters in default summary --json mode
         #[arg(long, default_value_t = 80)]
         max_texts: usize,
+        /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB)
+        #[arg(long)]
+        budget_tokens: Option<usize>,
         /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
         #[arg(short = 'o', long = "out")]
         out: Option<String>,
@@ -2285,6 +2288,7 @@ fn run() -> Result<(), String> {
             full,
             include_entities,
             max_texts,
+            budget_tokens,
             out,
             recursive,
             no_recursive,
@@ -2325,7 +2329,7 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
-                let (res, val) = inspect_all_layouts_payload(
+                let (res, mut val) = inspect_all_layouts_payload(
                     &file,
                     preview_out.as_ref(),
                     fields.as_deref(),
@@ -2334,6 +2338,20 @@ fn run() -> Result<(), String> {
                     max_texts,
                     no_rotate,
                 )?;
+                if let Some(bt) = budget_tokens {
+                    if let Some(arr) = val
+                        .get_mut("inspect")
+                        .and_then(|v| v.get_mut("layouts_inspected"))
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        let per = (bt / arr.len().max(1)).max(512);
+                        for item in arr.iter_mut() {
+                            if let Some(m) = item.as_object_mut() {
+                                _rust_core::apply_inspect_token_budget(m, per, &file);
+                            }
+                        }
+                    }
+                }
                 if json {
                     if full || fields.is_some() {
                         print_json_pretty(&val)?;
@@ -2389,7 +2407,7 @@ fn run() -> Result<(), String> {
                 clear_scene_cache();
                 maybe_trim_heap(100_000);
                 if json {
-                    if full && fields.is_none() && !include_entities {
+                    if full && fields.is_none() && !include_entities && budget_tokens.is_none() {
                         print_inspect_full_streaming(&res, preview_out.as_ref(), frames_out.as_ref())?;
                     } else {
                         let mut val = format_inspect_json(
@@ -2404,6 +2422,12 @@ fn run() -> Result<(), String> {
                             if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
                             {
                                 attach_frames_to_inspect_obj(ins_obj, fr);
+                            }
+                        }
+                        if let Some(bt) = budget_tokens {
+                            if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
+                            {
+                                _rust_core::apply_inspect_token_budget(ins_obj, bt, &file);
                             }
                         }
                         if full || fields.is_some() {
@@ -4250,6 +4274,7 @@ mod tests {
             bbox_outliers_excluded: 0,
             layouts: Vec::new(),
             rich_other_layouts: Vec::new(),
+            other_layouts: Vec::new(),
             entity_types: std::collections::BTreeMap::new(),
             layers_counts: std::collections::BTreeMap::new(),
             aci_counts: std::collections::BTreeMap::new(),
@@ -4281,6 +4306,9 @@ mod tests {
             has_3d: std::collections::BTreeMap::new(),
             needs_oda_fallback: false,
             oda_fallback_reason: None,
+            degraded: false,
+            degraded_reasons: Vec::new(),
+            calibrated_scale: None,
             warning_counts: std::collections::BTreeMap::new(),
             warning_samples: std::collections::BTreeMap::new(),
             entity_rows: Vec::new(),

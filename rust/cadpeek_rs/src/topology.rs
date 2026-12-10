@@ -221,6 +221,8 @@ pub struct AuditOutcome {
     pub closed_loops_count: usize,
     pub overlay_shapes_count: usize,
     pub total_net_area_cad: f64,
+    #[serde(default)]
+    pub total_gross_area_cad: f64,
     pub top_loops: Vec<TopologyLoop>,
     pub area_checks: Vec<AreaCheckItem>,
     #[serde(default)]
@@ -951,12 +953,30 @@ pub(crate) fn audit_doc_filtered_with_source(
     let closed_loops_count = loop_summary.rows.len();
     let overlay_shapes_count = loop_summary.overlay_shapes_count;
     let total_net_area_cad = r3(loop_summary.total_net_area);
+    let total_gross_area_cad = r3(loop_summary.total_gross_area);
 
-    let unit_mismatch_warning = crate::detect_unit_mismatch_for_doc(doc, &ents);
-    let effective_unit_to_m2 = unit_mismatch_warning
-        .as_ref()
-        .map(|w| w.declared_scale_to_m * w.declared_scale_to_m)
-        .or(unit_to_m2);
+    let raw_unit_mismatch = crate::detect_unit_mismatch_for_doc(doc, &ents);
+    let header_to_m = unit_to_m2.map(|u| u.sqrt());
+    let (resolved_to_m, _scale_source, _m2_reason, emit_unit_warn) =
+        crate::resolve_area_m2_calibration(
+            None,
+            None,
+            insunits,
+            header_to_m,
+            raw_unit_mismatch.as_ref(),
+            scene.calibrated_scale.as_ref(),
+        );
+    let effective_unit_to_m2 = resolved_to_m.map(|m| m * m);
+    let check_unit_to_m2 = effective_unit_to_m2.or_else(|| {
+        raw_unit_mismatch
+            .as_ref()
+            .map(|w| w.declared_scale_to_m * w.declared_scale_to_m)
+    });
+    let unit_mismatch_warning = if emit_unit_warn {
+        raw_unit_mismatch
+    } else {
+        None
+    };
 
     const MAX_TOP_LOOPS: usize = 500;
     let loops_total = loop_summary.rows.len();
@@ -1044,7 +1064,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 .into_iter()
                 .flat_map(|f| {
                     let mut opts = Vec::with_capacity(2);
-                    if let Some(factor) = effective_unit_to_m2 {
+                    if let Some(factor) = check_unit_to_m2 {
                         let m2 = f.area * factor;
                         if m2 > 1e-4 {
                             opts.push(m2);
@@ -1102,6 +1122,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         closed_loops_count,
         overlay_shapes_count,
         total_net_area_cad,
+        total_gross_area_cad,
         top_loops,
         area_checks,
         leaders_total,
