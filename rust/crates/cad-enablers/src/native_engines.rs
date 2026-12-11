@@ -1,0 +1,863 @@
+//! Native `acadrust` engine wrappers:
+//! - [`acadrust::fields`]: `AcDbField` + `DIESEL` / `AcVar` / `AcSm` / `AcExpr` / `AcObjProp` evaluation
+//! - [`acadrust::count`]: smart block counts + overlapping duplicate block placement detection
+//! - [`acadrust::audit`]: database handle, owner, geometry, and table integrity checks
+//! - `Underlay` (`PDFUNDERLAY` / `DGNUNDERLAY` / `DWFUNDERLAY`) paired with `UnderlayDefinition`
+//! - `GeoData` CRS/EPSG/north-direction/design-point & Map 3D `ObjectData` extraction
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use acadrust::audit::{AuditIssue, AuditLocation, AuditReport, AuditSeverity};
+use acadrust::count::{self, BlockInstance};
+use acadrust::entities::{EntityType, UnderlayDisplayFlags, UnderlayType};
+use acadrust::fields::{self, DateLocale, FieldContext};
+use acadrust::objects::{
+    GeoData, ObjectDataType, ObjectDataValue, ObjectType, UnderlayDefinition,
+};
+use acadrust::sheet_set::SheetSetDatabase;
+use acadrust::types::Handle;
+use acadrust::CadDocument;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+/// Configurable host context for `acadrust::fields` (`DIESEL`, `AcVar`, `AcSm`).
+#[derive(Debug, Clone)]
+pub struct EnablerFieldContext<'a> {
+    /// Astronomical Julian date used for `$(getvar,date)` / `$(edtime,...)` / `AcVar Date`.
+    pub now_julian: f64,
+    pub login: Option<String>,
+    pub plotting: bool,
+    pub file_size: Option<u64>,
+    pub env_vars: BTreeMap<String, String>,
+    pub sys_vars: BTreeMap<String, String>,
+    pub date_locale: DateLocale,
+    pub sheet_set: Option<&'a SheetSetDatabase>,
+}
+
+impl<'a> Default for EnablerFieldContext<'a> {
+    fn default() -> Self {
+        Self {
+            // 2026-01-01 00:00:00 UTC as deterministic default Julian date
+            now_julian: 2461041.5,
+            login: None,
+            plotting: false,
+            file_size: None,
+            env_vars: BTreeMap::new(),
+            sys_vars: BTreeMap::new(),
+            date_locale: DateLocale::default(),
+            sheet_set: None,
+        }
+    }
+}
+
+impl<'a> EnablerFieldContext<'a> {
+    pub fn with_sheet_set(sheet_set: Option<&'a SheetSetDatabase>) -> Self {
+        Self {
+            sheet_set,
+            ..Self::default()
+        }
+    }
+}
+
+impl FieldContext for EnablerFieldContext<'_> {
+    fn now_julian(&self) -> f64 {
+        self.now_julian
+    }
+
+    fn plotting(&self) -> bool {
+        self.plotting
+    }
+
+    fn login(&self) -> Option<String> {
+        self.login.clone()
+    }
+
+    fn getenv(&self, name: &str) -> Option<String> {
+        self.env_vars
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                self.env_vars
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            })
+    }
+
+    fn getvar(&self, name: &str) -> Option<String> {
+        self.sys_vars
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                self.sys_vars
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+            })
+    }
+
+    fn file_size(&self) -> Option<u64> {
+        self.file_size
+    }
+
+    fn date_locale(&self) -> DateLocale {
+        self.date_locale.clone()
+    }
+
+    fn sheet_sets(
+        &self,
+        f: &mut dyn FnMut(&SheetSetDatabase) -> Option<String>,
+    ) -> Option<String> {
+        self.sheet_set.and_then(f)
+    }
+}
+
+/// One dynamically evaluated `AcDbField` entry hosted by `TEXT`, `MTEXT`, `ATTRIB`, or `ACAD_TABLE`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedFieldEntry {
+    pub host_handle: String,
+    pub host_entity_type: String,
+    pub field_handle: Option<String>,
+    pub cell_location: Option<(usize, usize)>,
+    pub evaluator: Option<String>,
+    pub field_code: Option<String>,
+    pub cached_text: String,
+    pub evaluated_text: Option<String>,
+    pub changed_from_cache: bool,
+}
+
+/// Evaluate all `AcDbField` objects on `TEXT`, `MTEXT`, `ATTRIB`, and `ACAD_TABLE`
+/// entities in `doc` using `acadrust::fields` (`DIESEL`, `AcVar`, `AcSm`, `AcExpr`,
+/// `AcObjProp`, `AcCount`).
+pub fn evaluate_document_fields(
+    doc: &CadDocument,
+    sheet_set_opt: Option<&SheetSetDatabase>,
+) -> Vec<EvaluatedFieldEntry> {
+    let ctx = EnablerFieldContext::with_sheet_set(sheet_set_opt);
+    evaluate_document_fields_with_context(doc, &ctx)
+}
+
+/// Evaluate all `AcDbField` objects in `doc` with a caller-supplied [`FieldContext`].
+pub fn evaluate_document_fields_with_context(
+    doc: &CadDocument,
+    ctx: &dyn FieldContext,
+) -> Vec<EvaluatedFieldEntry> {
+    let mut results = Vec::new();
+    let mut seen_hosts: HashSet<(Handle, Option<Handle>)> = HashSet::new();
+
+    for entity in doc.entities() {
+        match entity {
+            EntityType::Text(t) => {
+                let host = t.common.handle;
+                if let Some(entry) = eval_text_host(doc, host, "TEXT", &t.value, ctx) {
+                    seen_hosts.insert((host, None));
+                    results.push(entry);
+                }
+            }
+            EntityType::MText(m) => {
+                let host = m.common.handle;
+                if let Some(entry) = eval_text_host(doc, host, "MTEXT", &m.value, ctx) {
+                    seen_hosts.insert((host, None));
+                    results.push(entry);
+                }
+            }
+            EntityType::AttributeEntity(a) => {
+                let host = a.common.handle;
+                if let Some(entry) = eval_text_host(doc, host, "ATTRIB", &a.value, ctx) {
+                    seen_hosts.insert((host, None));
+                    results.push(entry);
+                }
+            }
+            EntityType::Insert(ins) => {
+                for a in &ins.attributes {
+                    let host = a.common.handle;
+                    if seen_hosts.contains(&(host, None)) {
+                        continue;
+                    }
+                    if let Some(entry) = eval_text_host(doc, host, "ATTRIB", &a.value, ctx) {
+                        seen_hosts.insert((host, None));
+                        results.push(entry);
+                    }
+                }
+            }
+            EntityType::Table(tbl) => {
+                let host = tbl.common.handle;
+                for (r_idx, row) in tbl.rows.iter().enumerate() {
+                    for (c_idx, cell) in row.cells.iter().enumerate() {
+                        for content in &cell.contents {
+                            let Some(fh) = content.field_handle else {
+                                continue;
+                            };
+                            if fh.is_null() || !seen_hosts.insert((host, Some(fh))) {
+                                continue;
+                            }
+                            let cached = content.value.text.clone();
+                            let evaluated = evaluate_single_field_handle(doc, fh, host, ctx);
+                            let (evaluator, field_code) = field_meta(doc, fh);
+                            let changed = evaluated
+                                .as_deref()
+                                .is_some_and(|ev| ev != cached.as_str());
+                            results.push(EvaluatedFieldEntry {
+                                host_handle: format!("{:X}", host.value()),
+                                host_entity_type: "ACAD_TABLE".to_string(),
+                                field_handle: Some(format!("{:X}", fh.value())),
+                                cell_location: Some((r_idx, c_idx)),
+                                evaluator,
+                                field_code,
+                                cached_text: cached,
+                                evaluated_text: evaluated,
+                                changed_from_cache: changed,
+                            });
+                        }
+                        if let Some(fh) = cell.value_handle {
+                            if !fh.is_null()
+                                && (doc.fields.contains_key(&fh)
+                                    || matches!(doc.objects.get(&fh), Some(ObjectType::Field(_))))
+                                && seen_hosts.insert((host, Some(fh)))
+                            {
+                                let cached = cell
+                                    .contents
+                                    .first()
+                                    .map(|c| c.value.text.clone())
+                                    .unwrap_or_default();
+                                let evaluated = evaluate_single_field_handle(doc, fh, host, ctx);
+                                let (evaluator, field_code) = field_meta(doc, fh);
+                                let changed = evaluated
+                                    .as_deref()
+                                    .is_some_and(|ev| ev != cached.as_str());
+                                results.push(EvaluatedFieldEntry {
+                                    host_handle: format!("{:X}", host.value()),
+                                    host_entity_type: "ACAD_TABLE".to_string(),
+                                    field_handle: Some(format!("{:X}", fh.value())),
+                                    cell_location: Some((r_idx, c_idx)),
+                                    evaluator,
+                                    field_code,
+                                    cached_text: cached,
+                                    evaluated_text: evaluated,
+                                    changed_from_cache: changed,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    results
+}
+
+/// Directly evaluate a standalone DIESEL or AutoCAD field expression via `acadrust::fields::evaluate_code`.
+///
+/// Accepts either a raw DIESEL expression like `$(upper,"hello")` (automatically wrapped
+/// in `\AcDiesel `) or a full AutoCAD field code like `%<\AcVar Author>%` / `\AcDiesel $(+,2,3)`.
+pub fn evaluate_diesel_expression(
+    doc: &CadDocument,
+    expr: &str,
+    ctx: &dyn FieldContext,
+) -> Option<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let code = if trimmed.starts_with("%<") || trimmed.starts_with('\\') {
+        trimmed.to_string()
+    } else {
+        format!("\\AcDiesel {trimmed}")
+    };
+    fields::evaluate_code(doc, &code, &[], None, ctx)
+}
+
+fn eval_text_host(
+    doc: &CadDocument,
+    host: Handle,
+    entity_type: &str,
+    cached_text: &str,
+    ctx: &dyn FieldContext,
+) -> Option<EvaluatedFieldEntry> {
+    // 1. Primary path: `acadrust::fields::resolve` over `doc.fields`
+    if let Some(evaluated) = fields::resolve(doc, host, ctx) {
+        let (field_handle, evaluator, field_code) = find_host_field_meta(doc, host);
+        let changed = evaluated != cached_text;
+        return Some(EvaluatedFieldEntry {
+            host_handle: format!("{:X}", host.value()),
+            host_entity_type: entity_type.to_string(),
+            field_handle: field_handle.map(|h| format!("{:X}", h.value())),
+            cell_location: None,
+            evaluator,
+            field_code,
+            cached_text: cached_text.to_string(),
+            evaluated_text: Some(evaluated),
+            changed_from_cache: changed,
+        });
+    }
+
+    // 2. Check if entity hosts an ACAD_FIELD dictionary pointing to a FieldDef or ObjectType::Field
+    let field_handle = find_acad_field_handle(doc, host)?;
+    let evaluated = evaluate_single_field_handle(doc, field_handle, host, ctx);
+    let (evaluator, field_code) = field_meta(doc, field_handle);
+    let changed = evaluated
+        .as_deref()
+        .is_some_and(|ev| ev != cached_text);
+    Some(EvaluatedFieldEntry {
+        host_handle: format!("{:X}", host.value()),
+        host_entity_type: entity_type.to_string(),
+        field_handle: Some(format!("{:X}", field_handle.value())),
+        cell_location: None,
+        evaluator,
+        field_code,
+        cached_text: cached_text.to_string(),
+        evaluated_text: evaluated,
+        changed_from_cache: changed,
+    })
+}
+
+fn evaluate_single_field_handle(
+    doc: &CadDocument,
+    field_handle: Handle,
+    host: Handle,
+    ctx: &dyn FieldContext,
+) -> Option<String> {
+    if let Some(val) = fields::resolve_handle(doc, field_handle, host, ctx) {
+        return Some(val);
+    }
+    if let Some(ObjectType::Field(f)) = doc.objects.get(&field_handle) {
+        if f.evaluator_id == "_text" && !f.child_fields.is_empty() {
+            let mut out = f.code.clone();
+            for (idx, child_h) in f.child_fields.iter().enumerate() {
+                if let Some(child_val) = evaluate_single_field_handle(doc, *child_h, host, ctx) {
+                    out = out.replace(&format!("%<\\_FldIdx {idx}>%"), &child_val);
+                }
+            }
+            return Some(out);
+        }
+        return fields::evaluate_code(doc, &f.code, &f.referenced_objects, Some(host), ctx);
+    }
+    None
+}
+
+fn find_acad_field_handle(doc: &CadDocument, host: Handle) -> Option<Handle> {
+    let xdict_h = doc
+        .get_entity(host)
+        .and_then(|e| e.common().xdictionary_handle)
+        .or_else(|| doc.extension_dictionary_handle(host))?;
+    let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_h)? else {
+        return None;
+    };
+    let field_dict_h = xdict
+        .entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
+        .map(|(_, h)| *h)?;
+    match doc.objects.get(&field_dict_h)? {
+        ObjectType::Dictionary(fd) => fd
+            .entries
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
+            .or_else(|| fd.entries.first())
+            .map(|(_, h)| *h),
+        ObjectType::Field(_) => Some(field_dict_h),
+        _ => None,
+    }
+}
+
+fn find_host_field_meta(
+    doc: &CadDocument,
+    host: Handle,
+) -> (Option<Handle>, Option<String>, Option<String>) {
+    if let Some(fh) = find_acad_field_handle(doc, host) {
+        let (eval, code) = field_meta(doc, fh);
+        return (Some(fh), eval, code);
+    }
+    // Search `doc.fields` for a field owned by host (directly or via dictionary)
+    for (fh, fd) in &doc.fields {
+        if fd.owner == host {
+            return (Some(*fh), Some(fd.evaluator.clone()), Some(fd.code.clone()));
+        }
+    }
+    (None, None, None)
+}
+
+fn field_meta(doc: &CadDocument, fh: Handle) -> (Option<String>, Option<String>) {
+    if let Some(fd) = doc.fields.get(&fh) {
+        return (Some(fd.evaluator.clone()), Some(fd.code.clone()));
+    }
+    if let Some(ObjectType::Field(f)) = doc.objects.get(&fh) {
+        return (Some(f.evaluator_id.clone()), Some(f.code.clone()));
+    }
+    (None, None)
+}
+
+// ── Smart Block Count & Overlapping Duplicate Anomaly Detection ─────────────
+
+/// An identical block pasted directly on top of another instance at the same transform.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuplicateBlockAnomaly {
+    pub block_name: String,
+    pub duplicate_handle: String,
+    pub original_handle: String,
+    pub layer: String,
+    pub insertion_point: [f64; 3],
+    pub scale: [f64; 3],
+    pub rotation: f64,
+}
+
+/// Breakdown bucket by `(layer, scale, mirrored)` from `acadrust::count::expanded_counts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockCountBucket {
+    pub layer: Option<String>,
+    pub scale: Option<[f64; 3]>,
+    pub mirrored: Option<bool>,
+    pub label: String,
+    pub count: usize,
+}
+
+/// Per-block summary combining unique counts, duplicate handles, and property buckets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockCountSummary {
+    pub block_name: String,
+    pub unique_count: usize,
+    pub duplicate_count: usize,
+    pub total_instances: usize,
+    pub counted_handles: Vec<String>,
+    pub duplicate_handles: Vec<String>,
+    pub breakdown: Vec<BlockCountBucket>,
+}
+
+/// Full report from `acadrust::count` smart block counting + duplicate anomaly detection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartBlockCountReport {
+    pub total_block_definitions_counted: usize,
+    pub total_unique_instances: usize,
+    pub total_duplicate_anomalies: usize,
+    pub counts: Vec<BlockCountSummary>,
+    pub overlapping_duplicates: Vec<DuplicateBlockAnomaly>,
+}
+
+/// Run `acadrust::count` smart block counting over model space and report
+/// overlapping duplicate placements (`duplicate_of`).
+pub fn run_smart_block_count(doc: &CadDocument) -> SmartBlockCountReport {
+    run_smart_block_count_in_area(doc, None)
+}
+
+/// Run `acadrust::count` smart block counting optionally restricted to a 2D polygon boundary.
+pub fn run_smart_block_count_in_area(
+    doc: &CadDocument,
+    area: Option<&[[f64; 2]]>,
+) -> SmartBlockCountReport {
+    let instances: Vec<BlockInstance> = count::block_instances(doc, area);
+    let grouped = count::block_counts(&instances);
+
+    let mut overlapping_duplicates = Vec::new();
+    for inst in &instances {
+        if let Some(orig) = inst.duplicate_of {
+            let (pt, rot) = match doc.get_entity(inst.handle) {
+                Some(EntityType::Insert(ins)) => (
+                    [ins.insert_point.x, ins.insert_point.y, ins.insert_point.z],
+                    ins.rotation,
+                ),
+                _ => ([0.0, 0.0, 0.0], 0.0),
+            };
+            overlapping_duplicates.push(DuplicateBlockAnomaly {
+                block_name: inst.name.clone(),
+                duplicate_handle: format!("{:X}", inst.handle.value()),
+                original_handle: format!("{:X}", orig.value()),
+                layer: inst.layer.clone(),
+                insertion_point: pt,
+                scale: inst.scale,
+                rotation: rot,
+            });
+        }
+    }
+
+    let mut counts = Vec::with_capacity(grouped.len());
+    let mut total_unique = 0usize;
+    for bc in grouped {
+        total_unique += bc.counted.len();
+        let expanded = count::expanded_counts(&instances, &bc.name, true, true, true);
+        let breakdown = expanded
+            .into_iter()
+            .map(|(key, n)| BlockCountBucket {
+                label: key.label(),
+                layer: key.layer,
+                scale: key.scale,
+                mirrored: key.mirror_state,
+                count: n,
+            })
+            .collect();
+        counts.push(BlockCountSummary {
+            block_name: bc.name,
+            unique_count: bc.counted.len(),
+            duplicate_count: bc.duplicates.len(),
+            total_instances: bc.counted.len() + bc.duplicates.len(),
+            counted_handles: bc
+                .counted
+                .iter()
+                .map(|h| format!("{:X}", h.value()))
+                .collect(),
+            duplicate_handles: bc
+                .duplicates
+                .iter()
+                .map(|h| format!("{:X}", h.value()))
+                .collect(),
+            breakdown,
+        });
+    }
+
+    SmartBlockCountReport {
+        total_block_definitions_counted: counts.len(),
+        total_unique_instances: total_unique,
+        total_duplicate_anomalies: overlapping_duplicates.len(),
+        counts,
+        overlapping_duplicates,
+    }
+}
+
+// ── Database Integrity Audit (`acadrust::audit`) ───────────────────────────
+
+/// One structured database integrity finding produced by `acadrust::audit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DbAuditFinding {
+    pub code: String,
+    pub severity: String,
+    pub location: String,
+    pub handle: Option<String>,
+    pub message: String,
+    pub repairable: bool,
+}
+
+/// Serializable database integrity audit report wrapping `acadrust::audit::AuditReport`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DbIntegrityAuditReport {
+    pub is_clean: bool,
+    pub scanned_records: usize,
+    pub scanned_entities: usize,
+    pub scanned_objects: usize,
+    pub scanned_table_entries: usize,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub findings: Vec<DbAuditFinding>,
+}
+
+/// Run `acadrust::audit` (`CadDocument::audit`) to inspect handle, owner, geometry,
+/// and symbol-table integrity across the document.
+pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
+    let report: AuditReport = doc.audit();
+    let findings = report.issues.iter().map(convert_audit_issue).collect();
+    DbIntegrityAuditReport {
+        is_clean: report.is_clean(),
+        scanned_records: report.scanned_records,
+        scanned_entities: report.scanned_entities,
+        scanned_objects: report.scanned_objects,
+        scanned_table_entries: report.scanned_table_entries,
+        error_count: report.error_count(),
+        warning_count: report.warning_count(),
+        findings,
+    }
+}
+
+fn convert_audit_issue(issue: &AuditIssue) -> DbAuditFinding {
+    let severity = match issue.severity {
+        AuditSeverity::Info => "info",
+        AuditSeverity::Warning => "warning",
+        AuditSeverity::Error => "error",
+        AuditSeverity::Critical => "critical",
+    };
+    let location = match &issue.location {
+        AuditLocation::Document => "document".to_string(),
+        AuditLocation::TableEntry {
+            table,
+            name,
+            handle,
+        } => format!("table:{table}:{name}:{:X}", handle.value()),
+        AuditLocation::Entity { handle } => format!("entity:{:X}", handle.value()),
+        AuditLocation::Object { handle } => format!("object:{:X}", handle.value()),
+        AuditLocation::Reference { owner, target } => {
+            format!("ref:{:X}->{:X}", owner.value(), target.value())
+        }
+    };
+    DbAuditFinding {
+        code: format!("{:?}", issue.code),
+        severity: severity.to_string(),
+        location,
+        handle: issue.handle.map(|h| format!("{:X}", h.value())),
+        message: issue.message.clone(),
+        repairable: issue.repairable,
+    }
+}
+
+// ── Underlays (PDF / DGN / DWF) + GeoData + Map 3D ObjectData ─────────────
+
+/// Underlay reference (`PDFUNDERLAY` / `DGNUNDERLAY` / `DWFUNDERLAY`) paired with its
+/// `UnderlayDefinition` object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnderlaySummary {
+    pub entity_handle: String,
+    pub definition_handle: String,
+    pub underlay_type: String,
+    pub file_path: String,
+    pub page_or_item_name: String,
+    pub definition_name: String,
+    pub insertion_point: [f64; 3],
+    pub scale: [f64; 3],
+    pub rotation: f64,
+    pub clip_boundary: Vec<[f64; 2]>,
+    pub clip_inverted: bool,
+    pub is_on: bool,
+    pub is_clipped: bool,
+    pub monochrome: bool,
+    pub contrast: u8,
+    pub fade: u8,
+    pub unloaded: bool,
+}
+
+/// Structured CRS / georeferencing metadata from `ObjectType::GeoData`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GeoDataSummary {
+    pub handle: String,
+    pub version: i32,
+    pub coordinate_type: i16,
+    pub coordinate_type_name: String,
+    pub design_point: [f64; 3],
+    pub reference_point: [f64; 3],
+    pub north_direction: [f64; 2],
+    pub north_angle_deg: f64,
+    pub horizontal_unit_scale: f64,
+    pub vertical_unit_scale: f64,
+    pub coordinate_system_definition: String,
+    pub epsg_code: Option<u32>,
+}
+
+/// Field schema inside a Map 3D `ObjectDataTable`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectDataFieldSummary {
+    pub name: String,
+    pub data_type: String,
+    pub description: String,
+}
+
+/// Map 3D `ObjectDataTable` schema summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectDataTableSummary {
+    pub handle: String,
+    pub name: String,
+    pub description: String,
+    pub fields: Vec<ObjectDataFieldSummary>,
+}
+
+/// One entity's attached Map 3D `ObjectData` record resolved against its table schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntityObjectDataSummary {
+    pub entity_handle: String,
+    pub record_handle: String,
+    pub table_handle: String,
+    pub table_name: String,
+    pub values: BTreeMap<String, serde_json::Value>,
+}
+
+/// Combined report of external underlays, `GeoData` georeferencing, and Map 3D `ObjectData`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnderlaysAndGisReport {
+    pub underlays: Vec<UnderlaySummary>,
+    pub geodata: Vec<GeoDataSummary>,
+    pub object_data_tables: Vec<ObjectDataTableSummary>,
+    pub object_data_records: Vec<EntityObjectDataSummary>,
+}
+
+/// Extract all `EntityType::Underlay` paired with `ObjectType::UnderlayDefinition`,
+/// all `ObjectType::GeoData` objects, and all Map 3D `ObjectData` tables and entity records.
+pub fn extract_underlays_and_gis(doc: &CadDocument) -> UnderlaysAndGisReport {
+    // 1. Index UnderlayDefinition objects by handle
+    let defs: HashMap<Handle, &UnderlayDefinition> = doc
+        .objects
+        .iter()
+        .filter_map(|(h, obj)| match obj {
+            ObjectType::UnderlayDefinition(d) => Some((*h, d)),
+            _ => None,
+        })
+        .collect();
+
+    let mut underlays = Vec::new();
+    for entity in doc.entities() {
+        let EntityType::Underlay(u) = entity else {
+            continue;
+        };
+        let def = defs.get(&u.definition_handle).copied();
+        let underlay_type = match u.underlay_type {
+            UnderlayType::Pdf => "PDFUNDERLAY",
+            UnderlayType::Dwf => "DWFUNDERLAY",
+            UnderlayType::Dgn => "DGNUNDERLAY",
+        };
+        let is_on = u.flags.contains(UnderlayDisplayFlags::ON);
+        let is_clipped = u.flags.contains(UnderlayDisplayFlags::CLIPPING)
+            && !u.clip_boundary_vertices.is_empty();
+        let monochrome = u.flags.contains(UnderlayDisplayFlags::MONOCHROME);
+
+        underlays.push(UnderlaySummary {
+            entity_handle: format!("{:X}", u.common.handle.value()),
+            definition_handle: format!("{:X}", u.definition_handle.value()),
+            underlay_type: underlay_type.to_string(),
+            file_path: def.map(|d| d.file_path.clone()).unwrap_or_default(),
+            page_or_item_name: def.map(|d| d.page_name.clone()).unwrap_or_default(),
+            definition_name: def.map(|d| d.name.clone()).unwrap_or_default(),
+            insertion_point: [
+                u.insertion_point.x,
+                u.insertion_point.y,
+                u.insertion_point.z,
+            ],
+            scale: [u.x_scale, u.y_scale, u.z_scale],
+            rotation: u.rotation,
+            clip_boundary: u
+                .clip_boundary_vertices
+                .iter()
+                .map(|p| [p.x, p.y])
+                .collect(),
+            clip_inverted: u.clip_inverted,
+            is_on,
+            is_clipped,
+            monochrome,
+            contrast: u.contrast,
+            fade: u.fade,
+            unloaded: def.is_some_and(|d| d.unloaded),
+        });
+    }
+
+    // 2. Extract GeoData objects
+    let mut geodata = Vec::new();
+    let mut geo_entries: Vec<(Handle, &GeoData)> = doc
+        .objects
+        .iter()
+        .filter_map(|(h, obj)| match obj {
+            ObjectType::GeoData(g) => Some((*h, g)),
+            _ => None,
+        })
+        .collect();
+    geo_entries.sort_by_key(|(h, _)| h.value());
+    for (h, g) in geo_entries {
+        let coord_type_name = match g.coordinate_type {
+            1 => "local_grid",
+            2 => "projected_grid",
+            3 => "geographic",
+            _ => "unknown",
+        };
+        let north_angle_deg = if g.north_direction.x.abs() > 1e-12
+            || g.north_direction.y.abs() > 1e-12
+        {
+            g.north_direction
+                .x
+                .atan2(g.north_direction.y)
+                .to_degrees()
+                .rem_euclid(360.0)
+        } else {
+            g.civil_north_angle_degrees
+        };
+        let cs_def = if !g.coordinate_system_definition.trim().is_empty() {
+            g.coordinate_system_definition.clone()
+        } else {
+            g.coordinate_system_wkt.clone()
+        };
+        let epsg_code = extract_epsg_code(&cs_def);
+        geodata.push(GeoDataSummary {
+            handle: format!("{:X}", h.value()),
+            version: g.version,
+            coordinate_type: g.coordinate_type,
+            coordinate_type_name: coord_type_name.to_string(),
+            design_point: [g.design_point.x, g.design_point.y, g.design_point.z],
+            reference_point: [
+                g.reference_point.x,
+                g.reference_point.y,
+                g.reference_point.z,
+            ],
+            north_direction: [g.north_direction.x, g.north_direction.y],
+            north_angle_deg,
+            horizontal_unit_scale: g.horizontal_unit_scale,
+            vertical_unit_scale: g.vertical_unit_scale,
+            coordinate_system_definition: cs_def,
+            epsg_code,
+        });
+    }
+
+    // 3. Extract Map 3D ObjectData tables and per-entity records
+    let tables = doc.object_data_tables();
+    let table_map: HashMap<Handle, &acadrust::objects::ObjectDataTable> =
+        tables.iter().map(|(h, t)| (*h, t)).collect();
+
+    let object_data_tables = tables
+        .iter()
+        .map(|(h, t)| ObjectDataTableSummary {
+            handle: format!("{:X}", h.value()),
+            name: t.name.clone(),
+            description: t.description.clone(),
+            fields: t
+                .fields
+                .iter()
+                .map(|f| ObjectDataFieldSummary {
+                    name: f.name.clone(),
+                    data_type: match &f.data_type {
+                        ObjectDataType::Real => "real".to_string(),
+                        ObjectDataType::Integer => "integer".to_string(),
+                        ObjectDataType::Character => "character".to_string(),
+                        ObjectDataType::Other(other) => other.clone(),
+                    },
+                    description: f.description.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+
+    let mut object_data_records = Vec::new();
+    for entity in doc.entities() {
+        let eh = entity.common().handle;
+        let attachments = doc.object_data(eh);
+        for att in attachments {
+            let Some(tbl) = table_map.get(&att.table) else {
+                continue;
+            };
+            let mut values = BTreeMap::new();
+            for (field, val) in tbl.fields.iter().zip(&att.values) {
+                let json_val = match val {
+                    ObjectDataValue::Real(v) => serde_json::json!(v),
+                    ObjectDataValue::Integer(v) => serde_json::json!(v),
+                    ObjectDataValue::Character(s) => serde_json::json!(s),
+                };
+                values.insert(field.name.clone(), json_val);
+            }
+            object_data_records.push(EntityObjectDataSummary {
+                entity_handle: format!("{:X}", eh.value()),
+                record_handle: format!("{:X}", att.record.value()),
+                table_handle: format!("{:X}", att.table.value()),
+                table_name: tbl.name.clone(),
+                values,
+            });
+        }
+    }
+
+    UnderlaysAndGisReport {
+        underlays,
+        geodata,
+        object_data_tables,
+        object_data_records,
+    }
+}
+
+fn extract_epsg_code(definition: &str) -> Option<u32> {
+    if definition.trim().is_empty() {
+        return None;
+    }
+    let patterns = [
+        r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#,
+        r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#,
+        r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#,
+    ];
+    for pat in patterns {
+        if let Ok(re) = Regex::new(pat) {
+            if let Some(caps) = re.captures(definition) {
+                if let Some(code) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}

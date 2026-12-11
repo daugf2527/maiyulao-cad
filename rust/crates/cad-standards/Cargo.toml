@@ -1,0 +1,13 @@
+[package]
+name = "cad-standards"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-code AutoCAD standards ingestion & compliance engine (.dws/.dwt/.toml CHECKSTANDARDS, .dst sheet sets, .las layer states)"
+
+[dependencies]
+acadrust = "0.6.9"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
