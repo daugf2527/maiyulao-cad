@@ -779,6 +779,44 @@ impl Viewport {
             sin_a: rad.sin(),
         }
     }
+}
+
+/// Unified world-to-pixel projection interface shared by full-image (`render.rs`)
+/// and deep-zoom / geospatial tile (`tiles.rs`) rasterizers.
+pub(crate) trait PixelProjector {
+    fn dims(&self) -> (u32, u32);
+    fn px_scale(&self) -> f64;
+    fn to_px_f64(&self, wx: f64, wy: f64) -> (f64, f64);
+
+    #[inline]
+    fn to_px(&self, wx: f64, wy: f64) -> (f32, f32) {
+        let (px, py) = self.to_px_f64(wx, wy);
+        (
+            px.clamp(-100_000.0, 100_000.0) as f32,
+            py.clamp(-100_000.0, 100_000.0) as f32,
+        )
+    }
+
+    #[inline]
+    fn clip_rect(&self) -> [f64; 4] {
+        let (w, h) = self.dims();
+        [-256.0, -256.0, w as f64 + 256.0, h as f64 + 256.0]
+    }
+
+    /// Screen-space text rotation (radians, clockwise in Y-down pixel space) for a world angle.
+    fn screen_text_rot_rad(&self, world_rot_rad: f64) -> f64;
+}
+
+impl PixelProjector for Viewport {
+    #[inline]
+    fn dims(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    #[inline]
+    fn px_scale(&self) -> f64 {
+        self.scale
+    }
 
     #[inline]
     fn to_px_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
@@ -794,17 +832,13 @@ impl Viewport {
     }
 
     #[inline]
-    fn clip_rect(&self) -> [f64; 4] {
-        [-256.0, -256.0, self.width as f64 + 256.0, self.height as f64 + 256.0]
-    }
-
-    #[inline]
-    fn to_px(&self, wx: f64, wy: f64) -> (f32, f32) {
-        let (px, py) = self.to_px_f64(wx, wy);
-        (
-            px.clamp(-100_000.0, 100_000.0) as f32,
-            py.clamp(-100_000.0, 100_000.0) as f32,
-        )
+    fn screen_text_rot_rad(&self, world_rot_rad: f64) -> f64 {
+        let ucs_rad = if self.do_rot {
+            -self.sin_a.atan2(self.cos_a)
+        } else {
+            0.0
+        };
+        -(world_rot_rad - ucs_rad)
     }
 }
 
@@ -1371,20 +1405,32 @@ pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> V
 // Stateless Raster Backend consuming `RichSceneIR`
 // ---------------------------------------------------------------------------
 
-struct RasterEmitter<'a> {
-    ir: &'a RichSceneIR,
-    vp: &'a Viewport,
-    lut: &'a PaletteLut,
-    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
-    pixmap: Pixmap,
+/// Shared `tiny-skia` raster drawing engine parameterized by `PixelProjector`,
+/// reused verbatim by both full-frame `RasterEmitter` (`render.rs`) and `TileEmitter` (`tiles.rs`).
+pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
+    pub(crate) ir: &'a RichSceneIR,
+    pub(crate) proj: &'a P,
+    pub(crate) lut: &'a PaletteLut,
+    pub(crate) shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
+    pub(crate) pixmap: Pixmap,
+    pub(crate) font: Option<&'a Arc<Font>>,
+    pub(crate) glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
+    pub(crate) stroke_w: f32,
+    pub(crate) min_stroke_w: f32,
+    pub(crate) min_text_px_h: f32,
+    pub(crate) max_text_px_h: f32,
+    pub(crate) shx_stroke_mul: f32,
+    pub(crate) transparent_bg: bool,
+    pub(crate) respect_stroke_alpha: bool,
+    pub(crate) label_occ: Option<(Vec<u8>, usize, usize)>,
+    pub(crate) halo_rgb: (u8, u8, u8),
+    pub(crate) drawn: usize,
+    pub(crate) text_drawn: usize,
+}
+
+struct RasterEmitter<'a, 'b> {
+    canvas: RasterCanvas<'a, 'b, Viewport>,
     clip_masks: Vec<Option<(Mask, (f32, f32, f32, f32))>>,
-    font: Option<Arc<Font>>,
-    glyph_cache: HashMap<(char, u16), (Metrics, Vec<u8>)>,
-    stroke_w: f32,
-    label_occ: Option<(Vec<u8>, usize, usize)>,
-    halo_rgb: (u8, u8, u8),
-    drawn: usize,
-    text_drawn: usize,
 }
 
 /// Expand `\t` to 4-column tab stops and strip `\r` on a single line before passing
@@ -1455,14 +1501,933 @@ pub(crate) fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result
     Ok(buf)
 }
 
-impl<'a> RasterEmitter<'a> {
+impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
+    fn resolve_dash(
+        &self,
+        style: &StyleEntry,
+        force_solid: bool,
+        explicit_dash_px: Option<[f32; 2]>,
+    ) -> Option<StrokeDash> {
+        resolve_ir_skia_dash(
+            self.ir,
+            style,
+            force_solid,
+            explicit_dash_px,
+            self.proj.px_scale(),
+            self.stroke_w,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stroke_world_pts(
+        &mut self,
+        pts: &[[f64; 2]],
+        closed: bool,
+        rgb: (u8, u8, u8),
+        alpha: u8,
+        width_mul: f32,
+        dash: Option<StrokeDash>,
+        clip_mask: Option<&Mask>,
+    ) {
+        if pts.len() < 2 {
+            return;
+        }
+        let clip_rect = self.proj.clip_rect();
+        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
+            let raw: Vec<(f64, f64)> = chunk
+                .iter()
+                .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            let (runs, keep_closed) = clip_polyline_f64(&raw, chunk_closed, clip_rect);
+            if runs.is_empty() {
+                return;
+            }
+            let mut pb = PathBuilder::new();
+            let mut moved = false;
+            for run in &runs {
+                if run.len() < 2 {
+                    continue;
+                }
+                pb.move_to(run[0].0 as f32, run[0].1 as f32);
+                moved = true;
+                for &(px, py) in &run[1..] {
+                    pb.line_to(px as f32, py as f32);
+                }
+                if keep_closed {
+                    pb.close();
+                }
+            }
+            if !moved {
+                return;
+            }
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (self.stroke_w * width_mul).max(self.min_stroke_w),
+                    line_cap: if dash.is_some() {
+                        LineCap::Butt
+                    } else {
+                        LineCap::Round
+                    },
+                    line_join: LineJoin::Round,
+                    dash: dash.clone(),
+                    ..Stroke::default()
+                };
+                self.pixmap
+                    .stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+                self.drawn += 1;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stroke_segments(
+        &mut self,
+        segments: &[([f64; 2], [f64; 2])],
+        hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
+        rgb: (u8, u8, u8),
+        alpha: u8,
+        width_mul: f32,
+        dash: Option<StrokeDash>,
+        outer_mask: Option<&Mask>,
+    ) {
+        if segments.is_empty() {
+            return;
+        }
+        let clip_rect = self.proj.clip_rect();
+        let local_hatch_mask: Option<Mask> = if let Some((loops, rule)) = hatch_clip {
+            let mut bpb = PathBuilder::new();
+            let mut any_b = false;
+            for ring in loops {
+                if ring.len() < 3 {
+                    continue;
+                }
+                let raw: Vec<(f64, f64)> = ring
+                    .iter()
+                    .take(65536)
+                    .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                    .collect();
+                let clipped = clip_polygon_f64(&raw, clip_rect);
+                if clipped.len() < 3 {
+                    continue;
+                }
+                bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                for &(px, py) in &clipped[1..] {
+                    bpb.line_to(px as f32, py as f32);
+                }
+                bpb.close();
+                any_b = true;
+            }
+            if !any_b {
+                return;
+            }
+            let Some(bpath) = bpb.finish() else {
+                return;
+            };
+            let Some(mut hmask) = Mask::new(self.pixmap.width(), self.pixmap.height()) else {
+                return;
+            };
+            let sk_rule = match rule {
+                RichFillRule::EvenOdd => FillRule::EvenOdd,
+                RichFillRule::Winding => FillRule::Winding,
+            };
+            hmask.fill_path(&bpath, sk_rule, true, Transform::identity());
+            if let Some(outer) = outer_mask {
+                for (m, &o) in hmask.data_mut().iter_mut().zip(outer.data().iter()) {
+                    *m = ((*m as u16 * o as u16) / 255) as u8;
+                }
+            }
+            Some(hmask)
+        } else {
+            None
+        };
+
+        let mut paint = Paint::default();
+        paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+        paint.anti_alias = true;
+        let is_hatch = hatch_clip.is_some();
+        let stroke = Stroke {
+            width: if is_hatch {
+                (self.stroke_w * width_mul).max(0.45)
+            } else {
+                (self.stroke_w * width_mul).max(self.min_stroke_w)
+            },
+            line_cap: if is_hatch || dash.is_some() {
+                LineCap::Butt
+            } else {
+                LineCap::Round
+            },
+            line_join: LineJoin::Round,
+            dash,
+            ..Stroke::default()
+        };
+        let eff_mask = local_hatch_mask.as_ref().or(outer_mask);
+        for chunk in segments.chunks(4096) {
+            let mut pb = PathBuilder::new();
+            let mut any = false;
+            for &(a, b) in chunk {
+                let p0 = self.proj.to_px_f64(a[0], a[1]);
+                let p1 = self.proj.to_px_f64(b[0], b[1]);
+                if let Some((c0, c1)) = clip_segment_f64(p0, p1, clip_rect) {
+                    pb.move_to(c0.0 as f32, c0.1 as f32);
+                    pb.line_to(c1.0 as f32, c1.1 as f32);
+                    any = true;
+                }
+            }
+            if any {
+                if let Some(path) = pb.finish() {
+                    self.pixmap
+                        .stroke_path(&path, &paint, &stroke, Transform::identity(), eff_mask);
+                    self.drawn += 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fill_contours(
+        &mut self,
+        contours: &[Vec<[f64; 2]>],
+        rgb: (u8, u8, u8),
+        alpha: u8,
+        rule: RichFillRule,
+        clip_mask: Option<&Mask>,
+    ) {
+        let clip_rect = self.proj.clip_rect();
+        let mut pb = PathBuilder::new();
+        let mut any = false;
+        for ring in contours {
+            if ring.len() < 3 {
+                continue;
+            }
+            let raw: Vec<(f64, f64)> = ring
+                .iter()
+                .take(65536)
+                .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                .collect();
+            let clipped = clip_polygon_f64(&raw, clip_rect);
+            if clipped.len() < 3 {
+                continue;
+            }
+            pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+            for &(px, py) in &clipped[1..] {
+                pb.line_to(px as f32, py as f32);
+            }
+            pb.close();
+            any = true;
+        }
+        if !any {
+            return;
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+            paint.anti_alias = true;
+            let sk_rule = match rule {
+                RichFillRule::EvenOdd => FillRule::EvenOdd,
+                RichFillRule::Winding => FillRule::Winding,
+            };
+            self.pixmap
+                .fill_path(&path, &paint, sk_rule, Transform::identity(), clip_mask);
+            self.drawn += 1;
+        }
+    }
+
+    pub(crate) fn draw_raster_quad(
+        &mut self,
+        spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
+        decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
+        outer_mask: Option<&Mask>,
+    ) {
+        let Some(src_ref) =
+            PixmapRef::from_bytes(&decoded.rgba_premul, decoded.width, decoded.height)
+        else {
+            return;
+        };
+        let img_w = decoded.width.max(1) as f64;
+        let img_h = decoded.height.max(1) as f64;
+        let spec_w = spec.pixel_size[0].max(1) as f64;
+        let spec_h = spec.pixel_size[1].max(1) as f64;
+        let sx = spec_w / img_w;
+        let sy = spec_h / img_h;
+        let u_wx = spec.u_vec[0] * sx;
+        let u_wy = spec.u_vec[1] * sx;
+        let v_wx = spec.v_vec[0] * sy;
+        let v_wy = spec.v_vec[1] * sy;
+
+        let tl_wx = spec.origin[0] + v_wx * img_h;
+        let tl_wy = spec.origin[1] + v_wy * img_h;
+        let tr_wx = tl_wx + u_wx * img_w;
+        let tr_wy = tl_wy + u_wy * img_w;
+        let bl_wx = spec.origin[0];
+        let bl_wy = spec.origin[1];
+
+        let (tl_px, tl_py) = self.proj.to_px(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.proj.to_px(tr_wx, tr_wy);
+        let (bl_px, bl_py) = self.proj.to_px(bl_wx, bl_wy);
+
+        let a = (tr_px - tl_px) / (img_w as f32);
+        let ky = (tr_py - tl_py) / (img_w as f32);
+        let kx = (bl_px - tl_px) / (img_h as f32);
+        let d = (bl_py - tl_py) / (img_h as f32);
+        if !(a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
+            return;
+        }
+        let xform = Transform::from_row(a, ky, kx, d, tl_px, tl_py);
+        let paint = PixmapPaint {
+            opacity: (spec.alpha as f32) / 255.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        };
+
+        let local_mask: Option<Mask> = if let Some(ref poly) = spec.clip_polygon {
+            if poly.len() >= 3 {
+                let (mw, mh) = self.proj.dims();
+                let mut pb = PathBuilder::new();
+                let (x0, y0) = self.proj.to_px(poly[0][0], poly[0][1]);
+                pb.move_to(x0, y0);
+                for p in &poly[1..] {
+                    let (px, py) = self.proj.to_px(p[0], p[1]);
+                    pb.line_to(px, py);
+                }
+                pb.close();
+                if let (Some(clip_path), Some(mut m)) = (pb.finish(), Mask::new(mw, mh)) {
+                    m.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+                    if spec.clip_inverted {
+                        m.invert();
+                    }
+                    if let Some(outer) = outer_mask {
+                        for (a_b, &b_b) in m.data_mut().iter_mut().zip(outer.data().iter()) {
+                            *a_b = ((*a_b as u16 * b_b as u16) / 255) as u8;
+                        }
+                    }
+                    Some(m)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let eff_mask = local_mask.as_ref().or(outer_mask);
+        self.pixmap.draw_pixmap(0, 0, src_ref, &paint, xform, eff_mask);
+        self.drawn += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_text_styled_u(
+        &mut self,
+        text: &str,
+        wx: f64,
+        wy: f64,
+        height_world: f64,
+        rot_rad: f64,
+        width_factor: f64,
+        align_x: f32,
+        align_y: f32,
+        underlined: bool,
+        rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
+        clip_rect_opt: Option<(f32, f32, f32, f32)>,
+    ) {
+        let Some(font) = self.font else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let px_h = (height_world.abs() * self.proj.px_scale() * 1.28) as f32;
+        if px_h < self.min_text_px_h {
+            return;
+        }
+        let max_h = self.max_text_px_h;
+        let px_h = px_h.clamp(3.0, max_h);
+        let quant_h = (px_h.round() as u16).clamp(3, max_h as u16);
+        // Compensate the 1.28x em-box cap-height inflation on fallback TrueType fonts so horizontal
+        // advance matches real AutoCAD narrow SHX/engineering typography (avoiding title-block overflow).
+        let wf = ((width_factor as f32) * 0.78).clamp(0.25, 1.5);
+        let (base_x, base_y) = self.proj.to_px(wx, wy);
+        let w = self.pixmap.width() as i32;
+        let h = self.pixmap.height() as i32;
+        if base_x < -500.0
+            || base_x > (w as f32) + 500.0
+            || base_y < -250.0
+            || base_y > (h as f32) + 250.0
+        {
+            return;
+        }
+        if let Some((cx0, cy0, cx1, cy1)) = clip_rect_opt {
+            if base_x < cx0 - 60.0
+                || base_x > cx1 + 60.0
+                || base_y < cy0 - 60.0
+                || base_y > cy1 + 60.0
+            {
+                return;
+            }
+        }
+
+        let eff_rot = self.proj.screen_text_rot_rad(rot_rad);
+        let rotated = eff_rot.abs() > 0.02;
+        let cos_r = eff_rot.cos() as f32;
+        let sin_r = eff_rot.sin() as f32;
+
+        let chars = expand_single_line_tabs(text, 512);
+        if chars.is_empty() {
+            return;
+        }
+        if self.glyph_cache.len() > MAX_GLYPH_CACHE_ENTRIES {
+            self.glyph_cache.clear();
+        }
+        let mut is_multi_sp = vec![false; chars.len()];
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            if chars[idx] == ' ' {
+                let st = idx;
+                while idx < chars.len() && chars[idx] == ' ' {
+                    idx += 1;
+                }
+                if idx - st >= 2 {
+                    for slot in &mut is_multi_sp[st..idx] {
+                        *slot = true;
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        let mut total_w = 0.0f32;
+        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
+            let scaled = adv * wf;
+            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
+                scaled.max((quant_h as f32) * 0.56 * wf)
+            } else {
+                scaled
+            }
+        };
+        for (i, &ch) in chars.iter().enumerate() {
+            let (m, _) = self
+                .glyph_cache
+                .entry((ch, quant_h))
+                .or_insert_with(|| font.rasterize(ch, quant_h as f32));
+            total_w += cad_adv(i, ch, m.advance_width);
+        }
+
+        let mut pen_x = -total_w * align_x;
+        let y_shift = px_h * 0.85 * align_y;
+
+        if let Some((ref mut grid, gw_cells, gh_cells)) = self.label_occ {
+            let pad_px = 3.0f32;
+            let lx0 = -total_w * align_x - pad_px;
+            let lx1 = lx0 + total_w + 2.0 * pad_px;
+            let ly0 = y_shift - px_h * 0.95 - pad_px;
+            let ly1 = y_shift + px_h * 0.20 + pad_px;
+            let (sx0, sy0, sx1, sy1) = if rotated {
+                let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)];
+                let mut mnx = f32::INFINITY;
+                let mut mny = f32::INFINITY;
+                let mut mxx = f32::NEG_INFINITY;
+                let mut mxy = f32::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    let rx = base_x + cx * cos_r - cy * sin_r;
+                    let ry = base_y + cx * sin_r + cy * cos_r;
+                    mnx = mnx.min(rx);
+                    mny = mny.min(ry);
+                    mxx = mxx.max(rx);
+                    mxy = mxy.max(ry);
+                }
+                (mnx, mny, mxx, mxy)
+            } else {
+                (base_x + lx0, base_y + ly0, base_x + lx1, base_y + ly1)
+            };
+            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= w as f32 || sy0 >= h as f32 {
+                return;
+            }
+            let gx0 = ((sx0.max(0.0) as usize) / 4).min(gw_cells - 1);
+            let gy0 = ((sy0.max(0.0) as usize) / 4).min(gh_cells - 1);
+            let gx1 = ((sx1.max(0.0) as usize) / 4).min(gw_cells - 1);
+            let gy1 = ((sy1.max(0.0) as usize) / 4).min(gh_cells - 1);
+            for gy in gy0..=gy1 {
+                let row_off = gy * gw_cells;
+                for gx in gx0..=gx1 {
+                    if grid[row_off + gx] != 0 {
+                        return;
+                    }
+                }
+            }
+            for gy in gy0..=gy1 {
+                let row_off = gy * gw_cells;
+                for gx in gx0..=gx1 {
+                    grid[row_off + gx] = 1;
+                }
+            }
+        }
+
+        let use_halo = self.label_occ.is_some();
+        let halo_rgb = self.halo_rgb;
+        let transparent_bg = self.transparent_bg;
+        let mut drawn_any = false;
+        let clip_data: Option<&[u8]> = clip_mask.map(|m| m.data());
+        let data = self.pixmap.data_mut();
+        let stride = (w as usize) * 4;
+
+        if use_halo {
+            let mut hpen_x = -total_w * align_x;
+            for (i, &ch) in chars.iter().enumerate() {
+                let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
+                let gw = metrics.width;
+                let gh = metrics.height;
+                if gw > 0 && gh > 0 {
+                    let gx0 = hpen_x + (metrics.xmin as f32) * wf;
+                    let gy0 = -(metrics.ymin as f32 + gh as f32) + y_shift;
+                    for row in 0..gh {
+                        for col in 0..gw {
+                            let cov = bitmap[row * gw + col];
+                            if cov < 24 {
+                                continue;
+                            }
+                            let lx = gx0 + (col as f32) * wf;
+                            let ly = gy0 + row as f32;
+                            let (sx, sy) = if rotated {
+                                (
+                                    base_x + lx * cos_r - ly * sin_r,
+                                    base_y + lx * sin_r + ly * cos_r,
+                                )
+                            } else {
+                                (base_x + lx, base_y + ly)
+                            };
+                            let ix = sx.round() as i32;
+                            let iy = sy.round() as i32;
+                            let a = ((cov as u32) * 215) / 255;
+                            let inv = 255 - a;
+                            for &(dx, dy) in &[
+                                (-1, 0),
+                                (1, 0),
+                                (0, -1),
+                                (0, 1),
+                                (-1, -1),
+                                (1, -1),
+                                (-1, 1),
+                                (1, 1),
+                            ] {
+                                let nx = ix + dx;
+                                let ny = iy + dy;
+                                if nx >= 0 && nx < w && ny >= 0 && ny < h {
+                                    let idx = (ny as usize) * stride + (nx as usize) * 4;
+                                    let dr = data[idx] as u32;
+                                    let dg = data[idx + 1] as u32;
+                                    let db = data[idx + 2] as u32;
+                                    data[idx] = ((halo_rgb.0 as u32 * a + dr * inv) / 255) as u8;
+                                    data[idx + 1] =
+                                        ((halo_rgb.1 as u32 * a + dg * inv) / 255) as u8;
+                                    data[idx + 2] =
+                                        ((halo_rgb.2 as u32 * a + db * inv) / 255) as u8;
+                                    data[idx + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+                hpen_x += cad_adv(i, ch, metrics.advance_width);
+            }
+        }
+
+        for (i, ch) in chars.into_iter().enumerate() {
+            let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
+            let gw = metrics.width;
+            let gh = metrics.height;
+            if gw > 0 && gh > 0 {
+                let gx0 = pen_x + (metrics.xmin as f32) * wf;
+                let gy0 = -(metrics.ymin as f32 + gh as f32) + y_shift;
+                for row in 0..gh {
+                    for col in 0..gw {
+                        let cov = bitmap[row * gw + col];
+                        if cov < 12 {
+                            continue;
+                        }
+                        let lx = gx0 + (col as f32) * wf;
+                        let ly = gy0 + row as f32;
+                        let (sx, sy) = if rotated {
+                            (
+                                base_x + lx * cos_r - ly * sin_r,
+                                base_y + lx * sin_r + ly * cos_r,
+                            )
+                        } else {
+                            (base_x + lx, base_y + ly)
+                        };
+                        let ix = sx.round() as i32;
+                        let iy = sy.round() as i32;
+                        if ix >= 0 && ix < w && iy >= 0 && iy < h {
+                            let p_idx = (iy as usize) * (w as usize) + (ix as usize);
+                            let eff_cov = if let Some(cd) = clip_data {
+                                (cov as u32 * cd[p_idx] as u32) / 255
+                            } else {
+                                cov as u32
+                            };
+                            if eff_cov < 12 {
+                                continue;
+                            }
+                            let idx = (iy as usize) * stride + (ix as usize) * 4;
+                            let sa = eff_cov;
+                            let inv = 255 - sa;
+                            if transparent_bg {
+                                // Porter-Duff SourceOver in premultiplied RGBA (transparent-tile safe)
+                                let sr = (rgb.0 as u32 * sa) / 255;
+                                let sg = (rgb.1 as u32 * sa) / 255;
+                                let sb = (rgb.2 as u32 * sa) / 255;
+                                data[idx] = (sr + (data[idx] as u32 * inv) / 255).min(255) as u8;
+                                data[idx + 1] =
+                                    (sg + (data[idx + 1] as u32 * inv) / 255).min(255) as u8;
+                                data[idx + 2] =
+                                    (sb + (data[idx + 2] as u32 * inv) / 255).min(255) as u8;
+                                data[idx + 3] =
+                                    (sa + (data[idx + 3] as u32 * inv) / 255).min(255) as u8;
+                            } else {
+                                let dr = data[idx] as u32;
+                                let dg = data[idx + 1] as u32;
+                                let db = data[idx + 2] as u32;
+                                data[idx] = ((rgb.0 as u32 * sa + dr * inv) / 255) as u8;
+                                data[idx + 1] = ((rgb.1 as u32 * sa + dg * inv) / 255) as u8;
+                                data[idx + 2] = ((rgb.2 as u32 * sa + db * inv) / 255) as u8;
+                                data[idx + 3] = 255;
+                            }
+                            drawn_any = true;
+                        }
+                    }
+                }
+            }
+            pen_x += cad_adv(i, ch, metrics.advance_width);
+        }
+
+        if underlined && total_w > 1.5 {
+            let ux0 = -total_w * align_x;
+            let ux1 = ux0 + total_w;
+            let uy = y_shift + (px_h * 0.14).max(1.2);
+            let (sx0, sy0) = if rotated {
+                (
+                    base_x + ux0 * cos_r - uy * sin_r,
+                    base_y + ux0 * sin_r + uy * cos_r,
+                )
+            } else {
+                (base_x + ux0, base_y + uy)
+            };
+            let (sx1, sy1) = if rotated {
+                (
+                    base_x + ux1 * cos_r - uy * sin_r,
+                    base_y + ux1 * sin_r + uy * cos_r,
+                )
+            } else {
+                (base_x + ux1, base_y + uy)
+            };
+            let mut pb = PathBuilder::new();
+            pb.move_to(sx0, sy0);
+            pb.line_to(sx1, sy1);
+            if let Some(p) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+                paint.anti_alias = true;
+                let st = Stroke {
+                    width: (px_h * 0.075).clamp(0.75, 2.2),
+                    ..Stroke::default()
+                };
+                self.pixmap
+                    .stroke_path(&p, &paint, &st, Transform::identity(), clip_mask);
+            }
+        }
+        if drawn_any {
+            self.text_drawn += 1;
+            self.drawn += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_text_with_shx(
+        &mut self,
+        primary_font: &str,
+        big_font: &str,
+        text: &str,
+        wx: f64,
+        wy: f64,
+        height_world: f64,
+        rot_rad: f64,
+        width_factor: f64,
+        align_x: f32,
+        align_y: f32,
+        underlined: bool,
+        rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
+        clip_rect_opt: Option<(f32, f32, f32, f32)>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let h_abs = height_world.abs();
+        if !primary_font.is_empty() || !big_font.is_empty() {
+            let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
+                .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
+            let shx_text = expanded_owned.as_deref().unwrap_or(text);
+            if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
+                shx_text,
+                primary_font,
+                big_font,
+                h_abs,
+                width_factor,
+            ) {
+                if (h_abs * self.proj.px_scale()) < (self.min_text_px_h as f64) {
+                    return;
+                }
+                let dx = -total_w * (align_x as f64);
+                let dy = -h_abs * (align_y as f64);
+                let cr = rot_rad.cos();
+                let sr = rot_rad.sin();
+                let shx_mul = self.shx_stroke_mul;
+                let mut any = false;
+                for poly in &polylines {
+                    if poly.len() < 2 {
+                        continue;
+                    }
+                    let wpts: Vec<[f64; 2]> = poly
+                        .iter()
+                        .map(|&(lx, ly)| {
+                            let rx = lx + dx;
+                            let ry = ly + dy;
+                            [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
+                        })
+                        .collect();
+                    self.stroke_world_pts(&wpts, false, rgb, 255, shx_mul, None, clip_mask);
+                    any = true;
+                }
+                if underlined && total_w > 1e-6 {
+                    let uy = dy - h_abs * 0.14;
+                    let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
+                    let ux1 = dx + total_w;
+                    let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
+                    self.stroke_world_pts(&[u0, u1], false, rgb, 255, shx_mul, None, clip_mask);
+                    any = true;
+                }
+                if any {
+                    self.text_drawn += 1;
+                    self.drawn += 1;
+                }
+                return;
+            }
+        }
+        self.draw_text_styled_u(
+            text,
+            wx,
+            wy,
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            underlined,
+            rgb,
+            clip_mask,
+            clip_rect_opt,
+        );
+    }
+
+    pub(crate) fn emit_primitive(
+        &mut self,
+        prim: &RichPrimitive,
+        clip_mask: Option<&Mask>,
+        clip_rect_opt: Option<(f32, f32, f32, f32)>,
+    ) {
+        let Some(style) = self.ir.styles.get(prim.style_id()) else {
+            return;
+        };
+        let base_lw = self.lut.effective_lw_mul(style);
+        let stroke_alpha = if self.respect_stroke_alpha {
+            style.alpha
+        } else {
+            255
+        };
+
+        match prim {
+            RichPrimitive::StrokePolyline {
+                pts,
+                closed,
+                width_mul,
+                constant_width_world,
+                force_solid,
+                explicit_dash_px,
+                ..
+            } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                let eff_mul = if *constant_width_world > 1e-6 {
+                    let cw_px = (*constant_width_world * self.proj.px_scale()) as f32;
+                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+                } else {
+                    base_lw * *width_mul
+                };
+                let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
+                self.stroke_world_pts(pts, *closed, rgb, stroke_alpha, eff_mul, dash, clip_mask);
+            }
+            RichPrimitive::Circle {
+                center,
+                radius,
+                width_mul,
+                force_solid,
+                ..
+            } => {
+                let r = radius.abs();
+                let r_px = r * self.proj.px_scale();
+                if r_px < 0.25 && self.transparent_bg {
+                    return;
+                }
+                let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
+                let mut pts = Vec::with_capacity(steps);
+                for s in 0..steps {
+                    let a = TAU * (s as f64) / (steps as f64);
+                    pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+                }
+                let rgb = self.lut.resolve_resolved(style.color);
+                let dash = self.resolve_dash(style, *force_solid, None);
+                self.stroke_world_pts(
+                    &pts,
+                    true,
+                    rgb,
+                    stroke_alpha,
+                    base_lw * *width_mul,
+                    dash,
+                    clip_mask,
+                );
+            }
+            RichPrimitive::StrokeSegments {
+                segments,
+                width_mul,
+                force_solid,
+                hatch_clip_loops,
+                ..
+            } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                let dash = self.resolve_dash(style, *force_solid, None);
+                let alpha = if hatch_clip_loops.is_some() {
+                    style.alpha
+                } else {
+                    stroke_alpha
+                };
+                let eff_mul = if hatch_clip_loops.is_some() {
+                    *width_mul
+                } else {
+                    base_lw * *width_mul
+                };
+                self.stroke_segments(
+                    segments,
+                    hatch_clip_loops.as_ref(),
+                    rgb,
+                    alpha,
+                    eff_mul,
+                    dash,
+                    clip_mask,
+                );
+            }
+            RichPrimitive::FilledContours {
+                contours,
+                fill_rule,
+                use_fill_palette,
+                alpha_override,
+                ..
+            } => {
+                let rgb = if *use_fill_palette {
+                    self.lut.resolve_fill_resolved(style.color)
+                } else {
+                    self.lut.resolve_resolved(style.color)
+                };
+                let alpha = alpha_override.unwrap_or(style.alpha);
+                self.fill_contours(contours, rgb, alpha, *fill_rule, clip_mask);
+            }
+            RichPrimitive::WipeoutMask { polygon, .. } => {
+                if !self.transparent_bg {
+                    let bg_rgb = if self.lut.theme == ThemeMode::Dark {
+                        (0, 0, 0)
+                    } else {
+                        (255, 255, 255)
+                    };
+                    self.fill_contours(
+                        std::slice::from_ref(polygon),
+                        bg_rgb,
+                        255,
+                        RichFillRule::EvenOdd,
+                        clip_mask,
+                    );
+                }
+            }
+            RichPrimitive::RasterQuad { spec, decoded, .. } => {
+                self.draw_raster_quad(spec, decoded, clip_mask);
+            }
+            RichPrimitive::PointMarker { pos, .. } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                let d = 1.6 / self.proj.px_scale().max(1e-9);
+                self.stroke_world_pts(
+                    &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
+                    false,
+                    rgb,
+                    stroke_alpha,
+                    0.75,
+                    None,
+                    clip_mask,
+                );
+                self.stroke_world_pts(
+                    &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
+                    false,
+                    rgb,
+                    stroke_alpha,
+                    0.75,
+                    None,
+                    clip_mask,
+                );
+            }
+            RichPrimitive::PositionedText {
+                text,
+                anchor_world,
+                height_world,
+                width_factor,
+                rotation_rad,
+                align_x,
+                align_y,
+                underlined,
+                primary_font,
+                big_font,
+                ..
+            } => {
+                let rgb = self.lut.resolve_resolved(style.color);
+                self.draw_text_with_shx(
+                    primary_font,
+                    big_font,
+                    text,
+                    anchor_world[0],
+                    anchor_world[1],
+                    *height_world,
+                    *rotation_rad,
+                    *width_factor,
+                    *align_x,
+                    *align_y,
+                    *underlined,
+                    rgb,
+                    clip_mask,
+                    clip_rect_opt,
+                );
+            }
+        }
+    }
+}
+
+impl<'a, 'b> RasterEmitter<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ir: &'a RichSceneIR,
         vp: &'a Viewport,
         lut: &'a PaletteLut,
-        shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+        shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
         pixmap: Pixmap,
-        font: Option<Arc<Font>>,
+        font: Option<&'a Arc<Font>>,
+        glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
         dense_labels: bool,
     ) -> Self {
         // Precompute cached tiny-skia clip masks for every `ClipRegion` (respecting parent_clip nesting)
@@ -1576,959 +2541,44 @@ impl<'a> RasterEmitter<'a> {
             (255, 255, 255)
         };
         Self {
-            ir,
-            vp,
-            lut,
-            shx_registry,
-            pixmap,
+            canvas: RasterCanvas {
+                ir,
+                proj: vp,
+                lut,
+                shx_registry,
+                pixmap,
+                font,
+                glyph_cache,
+                stroke_w: 0.95,
+                min_stroke_w: 0.55,
+                min_text_px_h: 1.5,
+                max_text_px_h: 112.0,
+                shx_stroke_mul: 0.72,
+                transparent_bg: false,
+                respect_stroke_alpha: false,
+                label_occ,
+                halo_rgb,
+                drawn: 0,
+                text_drawn: 0,
+            },
             clip_masks,
-            font,
-            glyph_cache: HashMap::with_capacity(256),
-            stroke_w: 0.95,
-            label_occ,
-            halo_rgb,
-            drawn: 0,
-            text_drawn: 0,
         }
-    }
-
-    #[inline]
-    fn clip_mask_for(&self, clip_id: Option<u32>) -> Option<&Mask> {
-        clip_id.and_then(|id| self.clip_masks.get(id as usize).and_then(|o| o.as_ref().map(|(m, _)| m)))
-    }
-
-    #[inline]
-    fn clip_rect_for(&self, clip_id: Option<u32>) -> Option<(f32, f32, f32, f32)> {
-        clip_id.and_then(|id| self.clip_masks.get(id as usize).and_then(|o| o.as_ref().map(|(_, r)| *r)))
-    }
-
-    fn resolve_dash(
-        &self,
-        style: &StyleEntry,
-        force_solid: bool,
-        explicit_dash_px: Option<[f32; 2]>,
-    ) -> Option<StrokeDash> {
-        resolve_ir_skia_dash(
-            self.ir,
-            style,
-            force_solid,
-            explicit_dash_px,
-            self.vp.scale,
-            self.stroke_w,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stroke_world_pts(
-        &mut self,
-        pts: &[[f64; 2]],
-        closed: bool,
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        width_mul: f32,
-        dash: Option<StrokeDash>,
-        clip_id: Option<u32>,
-    ) {
-        if pts.len() < 2 {
-            return;
-        }
-        let clip_rect = self.vp.clip_rect();
-        crate::fidelity_ext::for_each_polyline_chunk(pts, closed, 4096, |chunk, chunk_closed| {
-            let raw: Vec<(f64, f64)> = chunk
-                .iter()
-                .map(|p| self.vp.to_px_f64(p[0], p[1]))
-                .filter(|&(x, y)| x.is_finite() && y.is_finite())
-                .collect();
-            let (runs, keep_closed) = clip_polyline_f64(&raw, chunk_closed, clip_rect);
-            if runs.is_empty() {
-                return;
-            }
-            let mut pb = PathBuilder::new();
-            let mut moved = false;
-            for run in &runs {
-                if run.len() < 2 {
-                    continue;
-                }
-                pb.move_to(run[0].0 as f32, run[0].1 as f32);
-                moved = true;
-                for &(px, py) in &run[1..] {
-                    pb.line_to(px as f32, py as f32);
-                }
-                if keep_closed {
-                    pb.close();
-                }
-            }
-            if !moved {
-                return;
-            }
-            if let Some(path) = pb.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
-                paint.anti_alias = true;
-                let stroke = Stroke {
-                    width: (self.stroke_w * width_mul).max(0.55),
-                    line_cap: if dash.is_some() {
-                        LineCap::Butt
-                    } else {
-                        LineCap::Round
-                    },
-                    line_join: LineJoin::Round,
-                    dash: dash.clone(),
-                    ..Stroke::default()
-                };
-                let mask_ref = clip_id.and_then(|id| {
-                    self.clip_masks
-                        .get(id as usize)
-                        .and_then(|o| o.as_ref().map(|(m, _)| m))
-                });
-                self.pixmap
-                    .stroke_path(&path, &paint, &stroke, Transform::identity(), mask_ref);
-                self.drawn += 1;
-            }
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stroke_segments(
-        &mut self,
-        segments: &[([f64; 2], [f64; 2])],
-        hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        width_mul: f32,
-        dash: Option<StrokeDash>,
-        clip_id: Option<u32>,
-    ) {
-        if segments.is_empty() {
-            return;
-        }
-        let clip_rect = self.vp.clip_rect();
-        let local_hatch_mask: Option<Mask> = if let Some((loops, rule)) = hatch_clip {
-            let mut bpb = PathBuilder::new();
-            let mut any_b = false;
-            for ring in loops {
-                if ring.len() < 3 {
-                    continue;
-                }
-                let raw: Vec<(f64, f64)> = ring
-                    .iter()
-                    .take(65536)
-                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
-                    .collect();
-                let clipped = clip_polygon_f64(&raw, clip_rect);
-                if clipped.len() < 3 {
-                    continue;
-                }
-                bpb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
-                for &(px, py) in &clipped[1..] {
-                    bpb.line_to(px as f32, py as f32);
-                }
-                bpb.close();
-                any_b = true;
-            }
-            if !any_b {
-                return;
-            }
-            let Some(bpath) = bpb.finish() else {
-                return;
-            };
-            let Some(mut hmask) = Mask::new(self.pixmap.width(), self.pixmap.height()) else {
-                return;
-            };
-            let sk_rule = match rule {
-                RichFillRule::EvenOdd => FillRule::EvenOdd,
-                RichFillRule::Winding => FillRule::Winding,
-            };
-            hmask.fill_path(&bpath, sk_rule, true, Transform::identity());
-            if let Some(outer) = self.clip_mask_for(clip_id) {
-                for (m, &o) in hmask.data_mut().iter_mut().zip(outer.data().iter()) {
-                    *m = ((*m as u16 * o as u16) / 255) as u8;
-                }
-            }
-            Some(hmask)
-        } else {
-            None
-        };
-
-        let mut paint = Paint::default();
-        paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
-        paint.anti_alias = true;
-        let is_hatch = hatch_clip.is_some();
-        let stroke = Stroke {
-            width: if is_hatch {
-                (self.stroke_w * width_mul).max(0.45)
-            } else {
-                (self.stroke_w * width_mul).max(0.55)
-            },
-            line_cap: if is_hatch || dash.is_some() {
-                LineCap::Butt
-            } else {
-                LineCap::Round
-            },
-            line_join: LineJoin::Round,
-            dash,
-            ..Stroke::default()
-        };
-
-        for chunk in segments.chunks(4096) {
-            let mut pb = PathBuilder::new();
-            let mut any = false;
-            for &(a, b) in chunk {
-                let p0 = self.vp.to_px_f64(a[0], a[1]);
-                let p1 = self.vp.to_px_f64(b[0], b[1]);
-                if let Some((c0, c1)) = clip_segment_f64(p0, p1, clip_rect) {
-                    pb.move_to(c0.0 as f32, c0.1 as f32);
-                    pb.line_to(c1.0 as f32, c1.1 as f32);
-                    any = true;
-                }
-            }
-            if any {
-                if let Some(path) = pb.finish() {
-                    let eff_mask = local_hatch_mask
-                        .as_ref()
-                        .or_else(|| {
-                            clip_id.and_then(|id| {
-                                self.clip_masks
-                                    .get(id as usize)
-                                    .and_then(|o| o.as_ref().map(|(m, _)| m))
-                            })
-                        });
-                    self.pixmap
-                        .stroke_path(&path, &paint, &stroke, Transform::identity(), eff_mask);
-                    self.drawn += 1;
-                }
-            }
-        }
-    }
-
-    fn fill_contours(
-        &mut self,
-        contours: &[Vec<[f64; 2]>],
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        rule: RichFillRule,
-        clip_id: Option<u32>,
-    ) {
-        let clip_rect = self.vp.clip_rect();
-        let mut pb = PathBuilder::new();
-        let mut any = false;
-        for ring in contours {
-            if ring.len() < 3 {
-                continue;
-            }
-            let raw: Vec<(f64, f64)> = ring
-                .iter()
-                .take(65536)
-                .map(|p| self.vp.to_px_f64(p[0], p[1]))
-                .collect();
-            let clipped = clip_polygon_f64(&raw, clip_rect);
-            if clipped.len() < 3 {
-                continue;
-            }
-            pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
-            for &(px, py) in &clipped[1..] {
-                pb.line_to(px as f32, py as f32);
-            }
-            pb.close();
-            any = true;
-        }
-        if !any {
-            return;
-        }
-        if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
-            paint.anti_alias = true;
-            let sk_rule = match rule {
-                RichFillRule::EvenOdd => FillRule::EvenOdd,
-                RichFillRule::Winding => FillRule::Winding,
-            };
-            let mask_ref = clip_id.and_then(|id| {
-                self.clip_masks
-                    .get(id as usize)
-                    .and_then(|o| o.as_ref().map(|(m, _)| m))
-            });
-            self.pixmap
-                .fill_path(&path, &paint, sk_rule, Transform::identity(), mask_ref);
-            self.drawn += 1;
-        }
-    }
-
-    fn draw_raster_quad(
-        &mut self,
-        spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
-        decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
-        clip_id: Option<u32>,
-    ) {
-        let Some(src_ref) =
-            PixmapRef::from_bytes(&decoded.rgba_premul, decoded.width, decoded.height)
-        else {
-            return;
-        };
-        let img_w = decoded.width.max(1) as f64;
-        let img_h = decoded.height.max(1) as f64;
-        let spec_w = spec.pixel_size[0].max(1) as f64;
-        let spec_h = spec.pixel_size[1].max(1) as f64;
-        let sx = spec_w / img_w;
-        let sy = spec_h / img_h;
-        let u_wx = spec.u_vec[0] * sx;
-        let u_wy = spec.u_vec[1] * sx;
-        let v_wx = spec.v_vec[0] * sy;
-        let v_wy = spec.v_vec[1] * sy;
-
-        let tl_wx = spec.origin[0] + v_wx * img_h;
-        let tl_wy = spec.origin[1] + v_wy * img_h;
-        let tr_wx = tl_wx + u_wx * img_w;
-        let tr_wy = tl_wy + u_wy * img_w;
-        let bl_wx = spec.origin[0];
-        let bl_wy = spec.origin[1];
-
-        let (tl_px, tl_py) = self.vp.to_px(tl_wx, tl_wy);
-        let (tr_px, tr_py) = self.vp.to_px(tr_wx, tr_wy);
-        let (bl_px, bl_py) = self.vp.to_px(bl_wx, bl_wy);
-
-        let a = (tr_px - tl_px) / (img_w as f32);
-        let ky = (tr_py - tl_py) / (img_w as f32);
-        let kx = (bl_px - tl_px) / (img_h as f32);
-        let d = (bl_py - tl_py) / (img_h as f32);
-        if !(a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
-            return;
-        }
-        let xform = Transform::from_row(a, ky, kx, d, tl_px, tl_py);
-        let paint = PixmapPaint {
-            opacity: (spec.alpha as f32) / 255.0,
-            blend_mode: BlendMode::SourceOver,
-            quality: FilterQuality::Bilinear,
-        };
-
-        let local_mask: Option<Mask> = if let Some(ref poly) = spec.clip_polygon {
-            if poly.len() >= 3 {
-                let mut pb = PathBuilder::new();
-                let (x0, y0) = self.vp.to_px(poly[0][0], poly[0][1]);
-                pb.move_to(x0, y0);
-                for p in &poly[1..] {
-                    let (px, py) = self.vp.to_px(p[0], p[1]);
-                    pb.line_to(px, py);
-                }
-                pb.close();
-                if let (Some(clip_path), Some(mut m)) =
-                    (pb.finish(), Mask::new(self.vp.width, self.vp.height))
-                {
-                    m.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
-                    if spec.clip_inverted {
-                        m.invert();
-                    }
-                    if let Some(outer) = self.clip_mask_for(clip_id) {
-                        for (a_b, &b_b) in m.data_mut().iter_mut().zip(outer.data().iter()) {
-                            *a_b = ((*a_b as u16 * b_b as u16) / 255) as u8;
-                        }
-                    }
-                    Some(m)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let eff_mask = local_mask.as_ref().or_else(|| {
-            clip_id.and_then(|id| {
-                self.clip_masks
-                    .get(id as usize)
-                    .and_then(|o| o.as_ref().map(|(m, _)| m))
-            })
-        });
-        self.pixmap.draw_pixmap(0, 0, src_ref, &paint, xform, eff_mask);
-        self.drawn += 1;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_styled_u(
-        &mut self,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
-        rgb: (u8, u8, u8),
-        clip_id: Option<u32>,
-    ) {
-        if text.is_empty() || self.font.is_none() {
-            return;
-        }
-        let px_h = (height_world.abs() * self.vp.scale * 1.28) as f32;
-        if px_h < 1.5 {
-            return;
-        }
-        let px_h = px_h.clamp(3.0, 112.0);
-        let quant_h = (px_h.round() as u16).clamp(3, 112);
-        // Compensate the 1.28x em-box cap-height inflation on fallback TrueType fonts so horizontal
-        // advance matches real AutoCAD narrow SHX/engineering typography (avoiding title-block overflow).
-        let wf = ((width_factor as f32) * 0.78).clamp(0.25, 1.5);
-        let (base_x, base_y) = self.vp.to_px(wx, wy);
-        let w = self.pixmap.width() as i32;
-        let h = self.pixmap.height() as i32;
-        if base_x < -500.0
-            || base_x > (w as f32) + 500.0
-            || base_y < -250.0
-            || base_y > (h as f32) + 250.0
-        {
-            return;
-        }
-        if let Some((cx0, cy0, cx1, cy1)) = self.clip_rect_for(clip_id) {
-            if base_x < cx0 - 60.0
-                || base_x > cx1 + 60.0
-                || base_y < cy0 - 60.0
-                || base_y > cy1 + 60.0
-            {
-                return;
-            }
-        }
-
-        let ucs_rad = if self.vp.do_rot {
-            -self.vp.sin_a.atan2(self.vp.cos_a)
-        } else {
-            0.0
-        };
-        let eff_rot = -(rot_rad - ucs_rad);
-        let rotated = eff_rot.abs() > 0.03;
-        let cos_r = eff_rot.cos() as f32;
-        let sin_r = eff_rot.sin() as f32;
-
-        let Some(font) = self.font.as_ref().map(Arc::clone) else {
-            return;
-        };
-        let chars = expand_single_line_tabs(text, 512);
-        if chars.is_empty() {
-            return;
-        }
-        if self.glyph_cache.len() > MAX_GLYPH_CACHE_ENTRIES {
-            self.glyph_cache.clear();
-        }
-        let mut is_multi_sp = vec![false; chars.len()];
-        let mut idx = 0usize;
-        while idx < chars.len() {
-            if chars[idx] == ' ' {
-                let st = idx;
-                while idx < chars.len() && chars[idx] == ' ' {
-                    idx += 1;
-                }
-                if idx - st >= 2 {
-                    for slot in &mut is_multi_sp[st..idx] {
-                        *slot = true;
-                    }
-                }
-            } else {
-                idx += 1;
-            }
-        }
-        let mut total_w = 0.0f32;
-        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
-            let scaled = adv * wf;
-            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
-                scaled.max((quant_h as f32) * 0.56 * wf)
-            } else {
-                scaled
-            }
-        };
-        for (i, &ch) in chars.iter().enumerate() {
-            let (m, _) = self
-                .glyph_cache
-                .entry((ch, quant_h))
-                .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += cad_adv(i, ch, m.advance_width);
-        }
-
-        let mut pen_x = -total_w * align_x;
-        let y_shift = px_h * 0.85 * align_y;
-
-        if let Some((ref mut grid, gw_cells, gh_cells)) = self.label_occ {
-            let pad_px = 3.0f32;
-            let lx0 = -total_w * align_x - pad_px;
-            let lx1 = lx0 + total_w + 2.0 * pad_px;
-            let ly0 = y_shift - px_h * 0.95 - pad_px;
-            let ly1 = y_shift + px_h * 0.20 + pad_px;
-            let (sx0, sy0, sx1, sy1) = if rotated {
-                let corners = [(lx0, ly0), (lx1, ly0), (lx1, ly1), (lx0, ly1)];
-                let mut mnx = f32::INFINITY;
-                let mut mny = f32::INFINITY;
-                let mut mxx = f32::NEG_INFINITY;
-                let mut mxy = f32::NEG_INFINITY;
-                for (cx, cy) in corners {
-                    let rx = base_x + cx * cos_r - cy * sin_r;
-                    let ry = base_y + cx * sin_r + cy * cos_r;
-                    mnx = mnx.min(rx);
-                    mny = mny.min(ry);
-                    mxx = mxx.max(rx);
-                    mxy = mxy.max(ry);
-                }
-                (mnx, mny, mxx, mxy)
-            } else {
-                (base_x + lx0, base_y + ly0, base_x + lx1, base_y + ly1)
-            };
-            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= w as f32 || sy0 >= h as f32 {
-                return;
-            }
-            let gx0 = ((sx0.max(0.0) as usize) / 4).min(gw_cells - 1);
-            let gy0 = ((sy0.max(0.0) as usize) / 4).min(gh_cells - 1);
-            let gx1 = ((sx1.max(0.0) as usize) / 4).min(gw_cells - 1);
-            let gy1 = ((sy1.max(0.0) as usize) / 4).min(gh_cells - 1);
-            for gy in gy0..=gy1 {
-                let row_off = gy * gw_cells;
-                for gx in gx0..=gx1 {
-                    if grid[row_off + gx] != 0 {
-                        return;
-                    }
-                }
-            }
-            for gy in gy0..=gy1 {
-                let row_off = gy * gw_cells;
-                for gx in gx0..=gx1 {
-                    grid[row_off + gx] = 1;
-                }
-            }
-        }
-
-        let use_halo = self.label_occ.is_some();
-        let halo_rgb = self.halo_rgb;
-        let mut drawn_any = false;
-        let clip_data: Option<&[u8]> = clip_id.and_then(|id| {
-            self.clip_masks
-                .get(id as usize)
-                .and_then(|o| o.as_ref().map(|(m, _)| m.data()))
-        });
-        let data = self.pixmap.data_mut();
-        let stride = (w as usize) * 4;
-
-        if use_halo {
-            let mut hpen_x = -total_w * align_x;
-            for (i, &ch) in chars.iter().enumerate() {
-                let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
-                let gw = metrics.width;
-                let gh = metrics.height;
-                if gw > 0 && gh > 0 {
-                    let gx0 = hpen_x + (metrics.xmin as f32) * wf;
-                    let gy0 = -(metrics.ymin as f32 + gh as f32) + y_shift;
-                    for row in 0..gh {
-                        for col in 0..gw {
-                            let cov = bitmap[row * gw + col];
-                            if cov < 24 {
-                                continue;
-                            }
-                            let lx = gx0 + (col as f32) * wf;
-                            let ly = gy0 + row as f32;
-                            let (sx, sy) = if rotated {
-                                (
-                                    base_x + lx * cos_r - ly * sin_r,
-                                    base_y + lx * sin_r + ly * cos_r,
-                                )
-                            } else {
-                                (base_x + lx, base_y + ly)
-                            };
-                            let ix = sx.round() as i32;
-                            let iy = sy.round() as i32;
-                            let a = ((cov as u32) * 215) / 255;
-                            let inv = 255 - a;
-                            for &(dx, dy) in &[
-                                (-1, 0),
-                                (1, 0),
-                                (0, -1),
-                                (0, 1),
-                                (-1, -1),
-                                (1, -1),
-                                (-1, 1),
-                                (1, 1),
-                            ] {
-                                let nx = ix + dx;
-                                let ny = iy + dy;
-                                if nx >= 0 && nx < w && ny >= 0 && ny < h {
-                                    let idx = (ny as usize) * stride + (nx as usize) * 4;
-                                    let dr = data[idx] as u32;
-                                    let dg = data[idx + 1] as u32;
-                                    let db = data[idx + 2] as u32;
-                                    data[idx] = ((halo_rgb.0 as u32 * a + dr * inv) / 255) as u8;
-                                    data[idx + 1] =
-                                        ((halo_rgb.1 as u32 * a + dg * inv) / 255) as u8;
-                                    data[idx + 2] =
-                                        ((halo_rgb.2 as u32 * a + db * inv) / 255) as u8;
-                                    data[idx + 3] = 255;
-                                }
-                            }
-                        }
-                    }
-                }
-                hpen_x += cad_adv(i, ch, metrics.advance_width);
-            }
-        }
-
-        for (i, ch) in chars.into_iter().enumerate() {
-            let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
-            let gw = metrics.width;
-            let gh = metrics.height;
-            if gw > 0 && gh > 0 {
-                let gx0 = pen_x + (metrics.xmin as f32) * wf;
-                let gy0 = -(metrics.ymin as f32 + gh as f32) + y_shift;
-                for row in 0..gh {
-                    for col in 0..gw {
-                        let cov = bitmap[row * gw + col];
-                        if cov < 12 {
-                            continue;
-                        }
-                        let lx = gx0 + (col as f32) * wf;
-                        let ly = gy0 + row as f32;
-                        let (sx, sy) = if rotated {
-                            (
-                                base_x + lx * cos_r - ly * sin_r,
-                                base_y + lx * sin_r + ly * cos_r,
-                            )
-                        } else {
-                            (base_x + lx, base_y + ly)
-                        };
-                        let ix = sx.round() as i32;
-                        let iy = sy.round() as i32;
-                        if ix >= 0 && ix < w && iy >= 0 && iy < h {
-                            let p_idx = (iy as usize) * (w as usize) + (ix as usize);
-                            let eff_cov = if let Some(cd) = clip_data {
-                                (cov as u32 * cd[p_idx] as u32) / 255
-                            } else {
-                                cov as u32
-                            };
-                            if eff_cov < 12 {
-                                continue;
-                            }
-                            let idx = (iy as usize) * stride + (ix as usize) * 4;
-                            let a = eff_cov;
-                            let inv = 255 - a;
-                            let dr = data[idx] as u32;
-                            let dg = data[idx + 1] as u32;
-                            let db = data[idx + 2] as u32;
-                            data[idx] = ((rgb.0 as u32 * a + dr * inv) / 255) as u8;
-                            data[idx + 1] = ((rgb.1 as u32 * a + dg * inv) / 255) as u8;
-                            data[idx + 2] = ((rgb.2 as u32 * a + db * inv) / 255) as u8;
-                            data[idx + 3] = 255;
-                            drawn_any = true;
-                        }
-                    }
-                }
-            }
-            pen_x += cad_adv(i, ch, metrics.advance_width);
-        }
-
-        if underlined && total_w > 1.5 {
-            let ux0 = -total_w * align_x;
-            let ux1 = ux0 + total_w;
-            let uy = y_shift + (px_h * 0.14).max(1.2);
-            let (sx0, sy0) = if rotated {
-                (
-                    base_x + ux0 * cos_r - uy * sin_r,
-                    base_y + ux0 * sin_r + uy * cos_r,
-                )
-            } else {
-                (base_x + ux0, base_y + uy)
-            };
-            let (sx1, sy1) = if rotated {
-                (
-                    base_x + ux1 * cos_r - uy * sin_r,
-                    base_y + ux1 * sin_r + uy * cos_r,
-                )
-            } else {
-                (base_x + ux1, base_y + uy)
-            };
-            let mut pb = PathBuilder::new();
-            pb.move_to(sx0, sy0);
-            pb.line_to(sx1, sy1);
-            if let Some(p) = pb.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
-                paint.anti_alias = true;
-                let st = Stroke {
-                    width: (px_h * 0.075).clamp(0.75, 2.2),
-                    ..Stroke::default()
-                };
-                let mask_ref = clip_id.and_then(|id| {
-                    self.clip_masks
-                        .get(id as usize)
-                        .and_then(|o| o.as_ref().map(|(m, _)| m))
-                });
-                self.pixmap
-                    .stroke_path(&p, &paint, &st, Transform::identity(), mask_ref);
-            }
-        }
-        if drawn_any {
-            self.text_drawn += 1;
-            self.drawn += 1;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_text_with_shx(
-        &mut self,
-        primary_font: &str,
-        big_font: &str,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
-        rgb: (u8, u8, u8),
-        clip_id: Option<u32>,
-    ) {
-        if text.is_empty() {
-            return;
-        }
-        let h_abs = height_world.abs();
-        if !primary_font.is_empty() || !big_font.is_empty() {
-            let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
-                .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
-            let shx_text = expanded_owned.as_deref().unwrap_or(text);
-            if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
-                shx_text,
-                primary_font,
-                big_font,
-                h_abs,
-                width_factor,
-            ) {
-                if h_abs * self.vp.scale < 1.5 {
-                    return;
-                }
-                let dx = -total_w * (align_x as f64);
-                let dy = -h_abs * (align_y as f64);
-                let cr = rot_rad.cos();
-                let sr = rot_rad.sin();
-                let mut any = false;
-                for poly in &polylines {
-                    if poly.len() < 2 {
-                        continue;
-                    }
-                    let wpts: Vec<[f64; 2]> = poly
-                        .iter()
-                        .map(|&(lx, ly)| {
-                            let rx = lx + dx;
-                            let ry = ly + dy;
-                            [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
-                        })
-                        .collect();
-                    self.stroke_world_pts(&wpts, false, rgb, 255, 0.72, None, clip_id);
-                    any = true;
-                }
-                if underlined && total_w > 0.0 {
-                    let uy = dy - h_abs * 0.14;
-                    let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
-                    let ux1 = dx + total_w;
-                    let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
-                    self.stroke_world_pts(&[u0, u1], false, rgb, 255, 0.72, None, clip_id);
-                }
-                if any {
-                    self.text_drawn += 1;
-                    self.drawn += 1;
-                }
-                return;
-            }
-        }
-        self.draw_text_styled_u(
-            text,
-            wx,
-            wy,
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            rgb,
-            clip_id,
-        );
     }
 
     fn emit_all(&mut self) {
-        let bg_rgb = if self.lut.theme == ThemeMode::Dark {
-            (0, 0, 0)
-        } else {
-            (255, 255, 255)
-        };
-        for prim in &self.ir.primitives {
-            let Some(style) = self.ir.styles.get(prim.style_id()) else {
-                continue;
-            };
-            let base_lw = self.lut.effective_lw_mul(style);
-
-            match prim {
-                RichPrimitive::StrokePolyline {
-                    pts,
-                    closed,
-                    width_mul,
-                    constant_width_world,
-                    force_solid,
-                    explicit_dash_px,
-                    clip_id,
-                    ..
-                } => {
-                    let rgb = self.lut.resolve_resolved(style.color);
-                    let eff_mul = if *constant_width_world > 1e-6 {
-                        let cw_px = (*constant_width_world * self.vp.scale) as f32;
-                        (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
-                    } else {
-                        base_lw * *width_mul
-                    };
-                    let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
-                    self.stroke_world_pts(pts, *closed, rgb, 255, eff_mul, dash, *clip_id);
-                }
-                RichPrimitive::Circle {
-                    center,
-                    radius,
-                    width_mul,
-                    force_solid,
-                    clip_id,
-                    ..
-                } => {
-                    let r = radius.abs();
-                    let r_px = r * self.vp.scale;
-                    let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
-                    let mut pts = Vec::with_capacity(steps);
-                    for s in 0..steps {
-                        let a = TAU * (s as f64) / (steps as f64);
-                        pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
-                    }
-                    let rgb = self.lut.resolve_resolved(style.color);
-                    let dash = self.resolve_dash(style, *force_solid, None);
-                    self.stroke_world_pts(&pts, true, rgb, 255, base_lw * *width_mul, dash, *clip_id);
-                }
-                RichPrimitive::StrokeSegments {
-                    segments,
-                    width_mul,
-                    force_solid,
-                    hatch_clip_loops,
-                    clip_id,
-                    ..
-                } => {
-                    let rgb = self.lut.resolve_resolved(style.color);
-                    let dash = self.resolve_dash(style, *force_solid, None);
-                    let alpha = if hatch_clip_loops.is_some() {
-                        style.alpha
-                    } else {
-                        255
-                    };
-                    let eff_mul = if hatch_clip_loops.is_some() {
-                        *width_mul
-                    } else {
-                        base_lw * *width_mul
-                    };
-                    self.stroke_segments(
-                        segments,
-                        hatch_clip_loops.as_ref(),
-                        rgb,
-                        alpha,
-                        eff_mul,
-                        dash,
-                        *clip_id,
-                    );
-                }
-                RichPrimitive::FilledContours {
-                    contours,
-                    fill_rule,
-                    use_fill_palette,
-                    alpha_override,
-                    clip_id,
-                    ..
-                } => {
-                    let rgb = if *use_fill_palette {
-                        self.lut.resolve_fill_resolved(style.color)
-                    } else {
-                        self.lut.resolve_resolved(style.color)
-                    };
-                    let alpha = alpha_override.unwrap_or(style.alpha);
-                    self.fill_contours(contours, rgb, alpha, *fill_rule, *clip_id);
-                }
-                RichPrimitive::WipeoutMask {
-                    polygon, clip_id, ..
-                } => {
-                    self.fill_contours(
-                        std::slice::from_ref(polygon),
-                        bg_rgb,
-                        255,
-                        RichFillRule::EvenOdd,
-                        *clip_id,
-                    );
-                }
-                RichPrimitive::RasterQuad {
-                    spec,
-                    decoded,
-                    clip_id,
-                    ..
-                } => {
-                    self.draw_raster_quad(spec, decoded, *clip_id);
-                }
-                RichPrimitive::PointMarker { pos, clip_id, .. } => {
-                    let rgb = self.lut.resolve_resolved(style.color);
-                    let d = 1.6 / self.vp.scale.max(1e-9);
-                    self.stroke_world_pts(
-                        &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
-                        false,
-                        rgb,
-                        255,
-                        0.75,
-                        None,
-                        *clip_id,
-                    );
-                    self.stroke_world_pts(
-                        &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
-                        false,
-                        rgb,
-                        255,
-                        0.75,
-                        None,
-                        *clip_id,
-                    );
-                }
-                RichPrimitive::PositionedText {
-                    text,
-                    anchor_world,
-                    height_world,
-                    width_factor,
-                    rotation_rad,
-                    align_x,
-                    align_y,
-                    underlined,
-                    primary_font,
-                    big_font,
-                    clip_id,
-                    ..
-                } => {
-                    let rgb = self.lut.resolve_resolved(style.color);
-                    self.draw_text_with_shx(
-                        primary_font,
-                        big_font,
-                        text,
-                        anchor_world[0],
-                        anchor_world[1],
-                        *height_world,
-                        *rotation_rad,
-                        *width_factor,
-                        *align_x,
-                        *align_y,
-                        *underlined,
-                        rgb,
-                        *clip_id,
-                    );
-                }
-            }
+        for prim in &self.canvas.ir.primitives {
+            let clip_entry = prim
+                .clip_id()
+                .and_then(|id| self.clip_masks.get(id as usize).and_then(|o| o.as_ref()));
+            let clip_mask = clip_entry.map(|(m, _)| m);
+            let clip_rect = clip_entry.map(|(_, r)| *r);
+            self.canvas.emit_primitive(prim, clip_mask, clip_rect);
         }
     }
 
     fn draw_coord_grid_ruler(&mut self, bbox: (f64, f64, f64, f64), divs: usize) {
-        let w = self.pixmap.width() as f32;
-        let h = self.pixmap.height() as f32;
+        let w = self.canvas.pixmap.width() as f32;
+        let h = self.canvas.pixmap.height() as f32;
         let divs = divs.clamp(2, 8);
         let span_x = (bbox.2 - bbox.0).abs().max(1e-6);
         let span_y = (bbox.3 - bbox.1).abs().max(1e-6);
@@ -2547,14 +2597,16 @@ impl<'a> RasterEmitter<'a> {
             pb.move_to(w * fx, 0.0);
             pb.line_to(w * fx, h);
             if let Some(p) = pb.finish() {
-                self.pixmap
+                self.canvas
+                    .pixmap
                     .stroke_path(&p, &line_paint, &stroke, Transform::identity(), None);
             }
             let mut pb = PathBuilder::new();
             pb.move_to(0.0, h * fx);
             pb.line_to(w, h * fx);
             if let Some(p) = pb.finish() {
-                self.pixmap
+                self.canvas
+                    .pixmap
                     .stroke_path(&p, &line_paint, &stroke, Transform::identity(), None);
             }
         }
@@ -2568,12 +2620,12 @@ impl<'a> RasterEmitter<'a> {
                 format!("{val:.2}")
             }
         };
-        let badge_h_world = (11.0 / self.vp.scale.max(1e-9)).max(1e-4);
+        let badge_h_world = (11.0 / self.canvas.proj.scale.max(1e-9)).max(1e-4);
         for i in 0..divs {
             let frac = (i as f64) / (divs as f64);
             let wx = bbox.0 + span_x * frac;
             let wy = bbox.3 - span_y * frac;
-            self.draw_text_styled_u(
+            self.canvas.draw_text_styled_u(
                 &fmt_tick(wx, span_x),
                 wx + span_x * 0.008,
                 bbox.1 + span_y * 0.012,
@@ -2585,8 +2637,9 @@ impl<'a> RasterEmitter<'a> {
                 false,
                 (25, 70, 140),
                 None,
+                None,
             );
-            self.draw_text_styled_u(
+            self.canvas.draw_text_styled_u(
                 &fmt_tick(wy, span_y),
                 bbox.0 + span_x * 0.008,
                 wy - span_y * 0.015,
@@ -2598,6 +2651,7 @@ impl<'a> RasterEmitter<'a> {
                 false,
                 (25, 70, 140),
                 None,
+                None,
             );
         }
         for col in 0..divs {
@@ -2606,7 +2660,7 @@ impl<'a> RasterEmitter<'a> {
                 let cx = bbox.0 + span_x * ((col as f64) + 0.06) / (divs as f64);
                 let cy = bbox.3 - span_y * ((row as f64) + 0.16) / (divs as f64);
                 let tag = format!("{col_ch}{}", row + 1);
-                self.draw_text_styled_u(
+                self.canvas.draw_text_styled_u(
                     &tag,
                     cx,
                     cy,
@@ -2617,6 +2671,7 @@ impl<'a> RasterEmitter<'a> {
                     1.0,
                     false,
                     (25, 70, 140),
+                    None,
                     None,
                 );
             }
@@ -2965,21 +3020,23 @@ pub fn render_file_with_layers(
     );
     let font = font_pair.map(|(f, _)| f);
     let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let mut glyph_cache = HashMap::with_capacity(256);
     let mut emitter = RasterEmitter::new(
         &ir,
         &vp,
         &lut,
-        shx_reg,
+        &shx_reg,
         pixmap,
-        font,
+        font.as_ref(),
+        &mut glyph_cache,
         prepared.visible_texts > 4_000,
     );
     emitter.emit_all();
 
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
-        let (px0, py0) = emitter.vp.to_px(rx0, ry0);
-        let (px1, py1) = emitter.vp.to_px(rx1, ry1);
+        let (px0, py0) = emitter.canvas.proj.to_px(rx0, ry0);
+        let (px1, py1) = emitter.canvas.proj.to_px(rx1, ry1);
         let lx = px0.min(px1) - 6.0;
         let rx = px0.max(px1) + 6.0;
         let ty = py0.min(py1) - 6.0;
@@ -2997,6 +3054,7 @@ pub fn render_file_with_layers(
                 fpaint.set_color(SkColor::from_rgba8(rgb_col[0], rgb_col[1], rgb_col[2], 36));
                 fpaint.anti_alias = true;
                 emitter
+                    .canvas
                     .pixmap
                     .fill_path(&p, &fpaint, FillRule::Winding, Transform::identity(), None);
                 let mut spaint = Paint::default();
@@ -3009,6 +3067,7 @@ pub fn render_file_with_layers(
                     ..Stroke::default()
                 };
                 emitter
+                    .canvas
                     .pixmap
                     .stroke_path(&p, &spaint, &st, Transform::identity(), None);
             }
@@ -3028,19 +3087,19 @@ pub fn render_file_with_layers(
             if k == "3DSOLID"
                 && ((ir.unsupported_count >= 5
                     && ir.unsupported_count * 2 >= prepared.visible_entities.max(1))
-                    || (ir.unsupported_count >= 10 && emitter.drawn < ir.unsupported_count))
+                    || (ir.unsupported_count >= 10 && emitter.canvas.drawn < ir.unsupported_count))
             {
                 fallback_reason = Some("unsupported_3DSOLID".to_string());
                 break;
             }
         }
     }
-    if fallback_reason.is_none() && emitter.drawn == 0 && prepared.visible_entities > 0 {
+    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && prepared.visible_entities > 0 {
         fallback_reason = Some("zero_drawn_primitives".to_string());
     }
 
     let (size_kb, final_w, final_h) =
-        encode_pixmap_jpeg(&emitter.pixmap, Path::new(out_path_str), max_kb)?;
+        encode_pixmap_jpeg(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -3061,8 +3120,8 @@ pub fn render_file_with_layers(
         bbox: out_bb,
         doc_cache_hit: doc_hit,
         visible_entities: prepared.visible_entities,
-        drawn_primitives: emitter.drawn,
-        text_drawn: emitter.text_drawn,
+        drawn_primitives: emitter.canvas.drawn,
+        text_drawn: emitter.canvas.text_drawn,
         unsupported_count: ir.unsupported_count,
         unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
