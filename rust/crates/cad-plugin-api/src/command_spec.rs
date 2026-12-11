@@ -611,6 +611,28 @@ const ARG_STANDARDS: ArgSpec = flg(
     "External engineering standards pack (.dws, .dwt, .toml, or .json) for compliance checking",
 );
 
+const ARG_LAYER_STATE: ArgSpec = flg(
+    "layer_state",
+    "--layer-state",
+    None,
+    ArgType::Path,
+    false,
+    None,
+    &[],
+    "External AutoCAD .las layer-state file to validate drawing layer properties against",
+);
+
+const ARG_LISP: ArgSpec = flg(
+    "lisp",
+    "--lisp",
+    None,
+    ArgType::String,
+    false,
+    None,
+    &[],
+    "Read-only step-budgeted AutoLISP probe expression (e.g. '(sslength (ssget \"X\"))')",
+);
+
 const ARG_THEME: ArgSpec = flg(
     "theme",
     "--theme",
@@ -802,6 +824,8 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     ARG_NO_ROTATE,
     flg("domain", "--domain", None, ArgType::String, false, Some("\"core\""), &["core", "aec", "mcad", "auto"], "Audit rule domain profile"),
     ARG_STANDARDS,
+    ARG_LAYER_STATE,
+    ARG_LISP,
     ARG_WITH_AXES,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),

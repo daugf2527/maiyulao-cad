@@ -340,6 +340,10 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
         }
     }
 
+    vertical_objects.sort_by(|a, b| {
+        (&a.domain, &a.dxf_name, &a.handle).cmp(&(&b.domain, &b.dxf_name, &b.handle))
+    });
+
     let has_arch = !registered_arch_classes.is_empty()
         || !arch_entities.is_empty()
         || vertical_objects.iter().any(|o| o.domain == "arch");

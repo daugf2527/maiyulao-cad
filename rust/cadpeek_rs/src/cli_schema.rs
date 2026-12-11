@@ -40,32 +40,32 @@ pub fn build_top_schema() -> Value {
         "commands": [
             {
                 "name": "inspect",
-                "summary": "Inspect CAD file (title_block, design_notes, tables, frames, dims, geodata, xrefs) or batch-index a directory into a searchable catalog",
-                "key_flags": ["--fields", "--max-texts", "--budget-tokens", "--include-entities", "--include-occluded", "--full", "--preview", "--grid", "-o/--out", "--recursive", "--no-recursive", "--max-files", "--json"],
+                "summary": "Inspect CAD file (title_block, design_notes, tables, frames, dims, geodata, xrefs), .dst sheet set, or batch-index a directory into a searchable catalog",
+                "key_flags": ["--fields", "--max-texts", "--budget-tokens", "--include-entities", "--include-occluded", "--full", "--preview", "--grid", "-o/--out", "--recursive", "--no-recursive", "--max-files", "--context", "--save-context", "--json"],
                 "output_kind": "json+optional-jpeg-or-catalog"
             },
             {
                 "name": "query",
                 "summary": "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox)",
-                "key_flags": ["--text", "--regex", "--instances", "--like-bbox", "--allow-scale", "--allow-mirror", "--with-axes", "--layout", "--no-rotate", "--bbox", "--norm", "--layer", "--type", "--block", "--include-points", "--include-occluded", "--offset", "--limit", "--json"],
+                "key_flags": ["--text", "--regex", "--instances", "--like-bbox", "--allow-scale", "--allow-mirror", "--with-axes", "--layout", "--no-rotate", "--bbox", "--norm", "--layer", "--type", "--block", "--include-points", "--include-occluded", "--offset", "--limit", "--context", "--save-context", "--json"],
                 "output_kind": "json"
             },
             {
                 "name": "measure",
                 "summary": "Unified engineering takeoff: block BOM counts, per-layer lengths & areas (--csv-dir), block instances (--instances), or closed polygon loops (--loops)",
-                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--block", "--loops", "--min-area", "--no-vertices", "--instances", "--unit", "--scale", "--include-nonplot-layers", "--include-occluded", "--gap-tol", "--csv-dir", "--offset", "--limit", "--json"],
+                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--block", "--loops", "--min-area", "--no-vertices", "--instances", "--unit", "--scale", "--include-nonplot-layers", "--include-occluded", "--gap-tol", "--csv-dir", "--offset", "--limit", "--context", "--save-context", "--json"],
                 "output_kind": "json+optional-csv"
             },
             {
                 "name": "render",
                 "summary": "Unified output-polymorphic CAD renderer: JPEG/PNG crops, OCG-layered vector .pdf, layer-grouped .svg, split frames (--split-frames / --export-cad-dir), or GIS/GeoJSON/GCP tiles (--tiles)",
-                "key_flags": ["-o/--out", "--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--theme", "--max-px", "--max-kb", "--ctb", "--grid", "--labels-json", "--split-frames", "--export-cad-dir", "--tiles", "--gcp", "--format", "--json"],
+                "key_flags": ["-o/--out", "--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--theme", "--max-px", "--max-kb", "--ctb", "--grid", "--labels-json", "--split-frames", "--export-cad-dir", "--tiles", "--gcp", "--format", "--context", "--save-context", "--json"],
                 "output_kind": "jpeg|pdf|svg|tiles|dwg+json"
             },
             {
                 "name": "audit",
-                "summary": "Unified engineering QA audit with objective hygiene findings, dimension override anomalies, leader binding, closed-loop area checks & pluggable domain profiles (--domain aec|mcad)",
-                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--domain", "--with-axes", "--json"],
+                "summary": "Unified engineering QA audit with objective hygiene findings, dimension override anomalies, leader binding, closed-loop area checks, external standards/layer-state/AutoLISP probes & pluggable domain profiles (--domain aec|mcad)",
+                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--domain", "--standards", "--layer-state", "--lisp", "--with-axes", "--gap-tol", "--context", "--save-context", "--json"],
                 "output_kind": "json"
             },
             {
@@ -168,6 +168,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--recursive", None, "bool", Some(json!(true)), None, false, "Recursively scan subdirectories when <path> is a directory"),
                 flag("--no-recursive", None, "bool", Some(json!(false)), None, false, "Disable recursive subdirectory scanning in directory mode"),
                 flag("--max-files", None, "integer", None, None, false, "Optional max number of files to process in directory mode"),
+                flag("--context", None, "json|path", None, None, false, "Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)"),
+                flag("--save-context", None, "bool", Some(json!(false)), None, false, "Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
             "json_output_keys": [
@@ -229,6 +231,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--with-axes", None, "bool", Some(json!(false)), None, false, "Attach structural axis grid coordinates (e.g. '2-3轴交B-C轴') to every item"),
                 flag("--offset", None, "integer", Some(json!(0)), None, false, "Zero-based cursor offset for pagination"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Maximum number of items to return (0 = unlimited for geometry/instances)"),
+                flag("--context", None, "json|path", None, None, false, "Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)"),
+                flag("--save-context", None, "bool", Some(json!(false)), None, false, "Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
             "json_output_keys": ["ok", "active_layout", "units", "total", "offset", "returned", "truncated", "next_offset", "entities", "hits", "instances", "results", "template", "total_matches", "matches"],
@@ -263,6 +267,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--csv-dir", None, "path", None, None, false, "Optional directory to export blocks.csv & layers.csv"),
                 flag("--offset", None, "integer", Some(json!(0)), None, false, "Zero-based cursor offset for pagination (with --instances)"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Max loops or instances to return (0 = unlimited)"),
+                flag("--context", None, "json|path", None, None, false, "Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)"),
+                flag("--save-context", None, "bool", Some(json!(false)), None, false, "Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
             "json_output_keys": ["ok", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts", "total_linear_length", "total_closed_area", "by_block", "by_layer", "total_net_area", "total_net_area_m2", "loops", "instances"],
@@ -301,6 +307,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--format", None, "string", Some(json!("png")), Some(&["png", "jpg", "geojson"]), false, "Tile output format (when --tiles is set)"),
                 flag("--epsg", None, "integer", None, None, false, "Optional EPSG code override (when --tiles is set)"),
                 flag("--gcp", None, "string[]", None, None, false, "Repeatable Ground Control Point 'cad_x,cad_y,lon,lat' (>=2 for 4-param satellite overlay)"),
+                flag("--context", None, "json|path", None, None, false, "Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)"),
+                flag("--save-context", None, "bool", Some(json!(false)), None, false, "Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON metadata")
             ],
             "json_output_keys": ["ok", "out_path", "width", "height", "size_kb", "layout", "bbox", "total_pages", "elements_written", "tile_count", "labels_json"],
@@ -430,8 +438,13 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--layer", None, "csv", None, None, false, "Optional comma-separated layer filter"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--domain", None, "string", Some(json!("core")), Some(&["core", "aec", "mcad"]), false, "Audit rule domain profile"),
+                flag("--standards", None, "path", None, None, false, "External engineering standards pack (.dws, .dwt, or .toml) for CHECKSTANDARDS compliance audit"),
+                flag("--layer-state", None, "path", None, None, false, "External AutoCAD .las layer-state file to validate drawing layer properties against"),
+                flag("--lisp", None, "string", None, None, false, "Read-only step-budgeted AutoLISP probe expression (e.g. '(sslength (ssget \"X\"))')"),
                 flag("--with-axes", None, "bool", Some(json!(false)), None, false, "Attach structural axis grid coordinates to every anomaly & area check"),
                 flag("--gap-tol", None, "number", None, None, false, "Optional endpoint snapping tolerance in CAD world units to close small drafting gaps"),
+                flag("--context", None, "json|path", None, None, false, "Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)"),
+                flag("--save-context", None, "bool", Some(json!(false)), None, false, "Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
             "json_output_keys": ["ok", "domain", "active_layout", "total_dims", "dim_anomalies", "leader_bindings", "open_segments_processed", "stitched_open_cycles", "overlay_shapes_count", "total_net_area_cad", "area_checks", "health", "aec", "mcad"],

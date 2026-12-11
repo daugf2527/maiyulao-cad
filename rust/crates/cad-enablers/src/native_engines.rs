@@ -545,7 +545,11 @@ pub struct DbIntegrityAuditReport {
 /// and symbol-table integrity across the document.
 pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
     let report: AuditReport = doc.audit();
-    let findings = report.issues.iter().map(convert_audit_issue).collect();
+    let mut findings: Vec<DbAuditFinding> = report.issues.iter().map(convert_audit_issue).collect();
+    findings.sort_by(|a, b| {
+        (&a.severity, &a.code, &a.location, &a.handle, &a.message)
+            .cmp(&(&b.severity, &b.code, &b.location, &b.handle, &b.message))
+    });
     DbIntegrityAuditReport {
         is_clean: report.is_clean(),
         scanned_records: report.scanned_records,
@@ -784,7 +788,7 @@ pub fn extract_underlays_and_gis(doc: &CadDocument) -> UnderlaysAndGisReport {
     let table_map: HashMap<Handle, &acadrust::objects::ObjectDataTable> =
         tables.iter().map(|(h, t)| (*h, t)).collect();
 
-    let object_data_tables = tables
+    let mut object_data_tables: Vec<ObjectDataTableSummary> = tables
         .iter()
         .map(|(h, t)| ObjectDataTableSummary {
             handle: format!("{:X}", h.value()),
@@ -806,6 +810,7 @@ pub fn extract_underlays_and_gis(doc: &CadDocument) -> UnderlaysAndGisReport {
                 .collect(),
         })
         .collect();
+    object_data_tables.sort_by(|a, b| (&a.name, &a.handle).cmp(&(&b.name, &b.handle)));
 
     let mut object_data_records = Vec::new();
     for entity in doc.entities() {

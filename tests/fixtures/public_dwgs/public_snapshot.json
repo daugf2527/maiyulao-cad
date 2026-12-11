@@ -88,7 +88,7 @@
         "texts_count": "75 -> 175",
         "has_title_block": "False -> True",
         "title_block_title": "None -> FLOOR PLANS",
-        "total_net_area": "97.467 -> 148.512",
+        "total_net_area": "97.467 -> 148.356",
         "total_gross_area": "114.791 -> 238.226"
       },
       "oracle_gross": 238.232,
@@ -933,7 +933,7 @@
       "title_block_title": "FLOOR PLANS",
       "has_geodata": false,
       "xref_resolved": 0,
-      "total_net_area": 148.512,
+      "total_net_area": 148.356,
       "total_linear_length": 869.68,
       "audit_total_dims": 0,
       "drawing_regime": "scaled_detail",

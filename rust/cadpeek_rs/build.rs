@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+fn collect_files(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -11,11 +11,15 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || name_str.ends_with('~') || name_str.ends_with(".swp") {
+        if name_str.starts_with('.')
+            || name_str == "target"
+            || name_str.ends_with('~')
+            || name_str.ends_with(".swp")
+        {
             continue;
         }
         if path.is_dir() {
-            collect_files(root, &path, out);
+            collect_files(root, &path, prefix, out);
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 let norm = rel
@@ -23,7 +27,12 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("/");
-                out.push((norm, path));
+                let key = if prefix.is_empty() {
+                    norm
+                } else {
+                    format!("{prefix}/{norm}")
+                };
+                out.push((key, path));
             }
         }
     }
@@ -84,7 +93,34 @@ fn main() {
     }
     let src_dir = manifest_dir.join("src");
     println!("cargo:rerun-if-changed={}", src_dir.display());
-    collect_files(&manifest_dir, &src_dir, &mut files);
+    collect_files(&manifest_dir, &src_dir, "", &mut files);
+
+    if let Some(rust_dir) = manifest_dir.parent() {
+        let crates_root = rust_dir.join("crates");
+        for member in [
+            "cad-plugin-api",
+            "cad-enablers",
+            "cad-standards",
+            "cad-sidecar",
+        ] {
+            let member_dir = crates_root.join(member);
+            let cargo_toml = member_dir.join("Cargo.toml");
+            if cargo_toml.is_file() {
+                files.push((format!("crates/{member}/Cargo.toml"), cargo_toml));
+            }
+            let member_src = member_dir.join("src");
+            if member_src.is_dir() {
+                println!("cargo:rerun-if-changed={}", member_src.display());
+                collect_files(
+                    &member_dir,
+                    &member_src,
+                    &format!("crates/{member}"),
+                    &mut files,
+                );
+            }
+        }
+    }
+
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();

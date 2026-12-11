@@ -29,6 +29,7 @@ pub mod symbol_match;
 pub mod tiles;
 pub mod topology;
 pub mod transform;
+pub mod v7_bridge;
 
 use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
@@ -10897,8 +10898,24 @@ pub fn apply_inspect_token_budget(
         }
     }
 
-    // Step 3: If still over budget, prune secondary count maps and bulky raw title_block arrays
+    // Step 3: If still over budget, prune optional v7 enrichments, secondary count maps, and bulky raw title_block arrays
     // while strictly preserving title_block structured fields, bboxes, degraded_reasons & calibrated_scale.
+    for opt_field in [
+        "dynamic_blocks",
+        "evaluated_fields",
+        "vertical_classes",
+        "annotative_scale",
+        "exploded_stroke_text",
+        "elicitation",
+        "context_applied",
+    ] {
+        if cur_len(obj) <= max_bytes {
+            break;
+        }
+        if obj.remove(opt_field).is_some() {
+            pruned.push(opt_field.to_string());
+        }
+    }
     for map_field in ["layers_counts", "aci_counts", "entity_types"] {
         if cur_len(obj) <= max_bytes {
             break;

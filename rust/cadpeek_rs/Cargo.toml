@@ -1,6 +1,8 @@
+[workspace]
+
 [package]
 name = "maiyulao-cad"
-version = "11.0.0"
+version = "11.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Maiyulao CAD Contributors <https://github.com/daugf2527/maiyulao-cad>"]
@@ -33,6 +35,10 @@ sha2 = "0.10"
 
 [dependencies]
 acadrust = "0.6.9"
+cad-enablers = { path = "../crates/cad-enablers" }
+cad-plugin-api = { path = "../crates/cad-plugin-api" }
+cad-sidecar = { path = "../crates/cad-sidecar" }
+cad-standards = { path = "../crates/cad-standards" }
 calamine = { version = "0.40", features = ["chrono"] }
 cfb = "0.17"
 clap = { version = "4", features = ["derive"], optional = true }
@@ -57,6 +63,12 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+
+[lints.rust]
+warnings = "deny"
+
+[profile.dev]
+debug = 0
 
 [profile.release]
 opt-level = "s"

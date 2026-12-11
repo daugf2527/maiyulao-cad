@@ -28,11 +28,13 @@ use crate::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use crate::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
+use crate::v7_bridge;
 use crate::{
     attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_impl_with_opts,
     list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
     truncate_json_array, CORE_VERSION,
 };
+use cad_plugin_api::VerbKind;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -778,6 +780,7 @@ fn classify_mcp_error(msg: &str) -> &'static str {
 // 15 Consolidated High-Cohesion MCP Tool Implementations
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_single_layout_mcp_value(
     file: &str,
     layout: &str,
@@ -788,6 +791,8 @@ fn inspect_single_layout_mcp_value(
     include_entities: bool,
     include_occluded: bool,
     budget_tokens: Option<usize>,
+    source_file: Option<&Path>,
+    pack: &cad_plugin_api::RulePack,
 ) -> Result<Value, String> {
     let res = inspect_impl_with_opts(file, layout, !no_rotate, include_occluded)?;
     let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
@@ -800,6 +805,28 @@ fn inspect_single_layout_mcp_value(
             if let Some(obj) = val.as_object_mut() {
                 attach_frames_to_inspect_obj(obj, &frames_out);
             }
+        }
+    }
+    let fields_set = v7_bridge::parse_fields_set(fields);
+    if let Ok(cached) = load_cad_doc_cached(file) {
+        let snap = val.clone();
+        if let Some(obj) = val.as_object_mut() {
+            v7_bridge::attach_inspect_native_enrichments(
+                obj,
+                &cached.doc,
+                res.texts.len(),
+                fields_set.as_ref(),
+            );
+            v7_bridge::attach_elicitation_and_context(
+                obj,
+                VerbKind::Inspect,
+                &cached.doc,
+                Some(&snap),
+                None,
+                source_file,
+                pack,
+                fields_set.as_ref(),
+            );
         }
     }
     if let Some(bt) = budget_tokens {
@@ -875,6 +902,20 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .filter(|&n| n > 0);
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+
+    if v7_bridge::is_dst_path(Path::new(file)) {
+        let mut val = v7_bridge::inspect_dst_path(Path::new(file))?;
+        if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("context_applied".into(), ctx_v);
+            }
+        }
+        return Ok(val);
+    }
 
     if Path::new(file).is_dir() {
         let default_out = Path::new(file)
@@ -891,8 +932,15 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
             .map(|n| n as usize);
         let batch_res =
             batch_catalog_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
-        return serde_json::to_value(&batch_res)
-            .map_err(|e| format!("Failed serializing batch catalog result: {e}"));
+        let mut val = serde_json::to_value(&batch_res)
+            .map_err(|e| format!("Failed serializing batch catalog result: {e}"))?;
+        v7_bridge::attach_directory_project_graph(&mut val, Path::new(file));
+        if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("context_applied".into(), ctx_v);
+            }
+        }
+        return Ok(val);
     }
 
     if layout.eq_ignore_ascii_case("all") {
@@ -909,6 +957,8 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 include_entities,
                 include_occluded,
                 budget_tokens,
+                source_file.as_deref(),
+                &pack,
             )?;
             layouts_inspected.push(v);
         }
@@ -931,6 +981,8 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         include_entities,
         include_occluded,
         budget_tokens,
+        source_file.as_deref(),
+        &pack,
     )
 }
 
@@ -987,6 +1039,10 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
     let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
         || args.get("sample_bbox").is_some_and(|v| !v.is_null());
     let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
@@ -1009,8 +1065,28 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
     } else {
         tool_cad_query_inner(args)?
     };
-    if with_axes && !Path::new(file).is_dir() {
-        attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
+    if !Path::new(file).is_dir() {
+        if with_axes {
+            attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
+        }
+        if let Ok(cached) = load_cad_doc_cached(file) {
+            let snap = val.clone();
+            if let Some(obj) = val.as_object_mut() {
+                if has_instances {
+                    v7_bridge::attach_query_instances_dynamic_blocks(obj, &cached.doc);
+                }
+                v7_bridge::attach_elicitation_and_context(
+                    obj,
+                    VerbKind::Query,
+                    &cached.doc,
+                    Some(&snap),
+                    None,
+                    source_file.as_deref(),
+                    &pack,
+                    None,
+                );
+            }
+        }
     }
     Ok(val)
 }
@@ -1551,11 +1627,63 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_cad_measure(args: &Value) -> Result<Value, String> {
-    if opt_bool(args, "loops", false) {
-        tool_cad_loops(args)
-    } else {
-        run_stats_or_instances_tool(args, 200)
+    let file = req_str(args, "file")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+    let explicit_unit = opt_str(args, "unit");
+    let explicit_scale = args.get("scale").and_then(|v| v.as_f64());
+    let (eff_unit, eff_scale, unit_from_context) =
+        v7_bridge::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
+
+    let mut eff_args = args.clone();
+    if let Some(m) = eff_args.as_object_mut() {
+        if unit_from_context {
+            if let Some(u) = eff_unit {
+                m.insert("unit".into(), json!(u));
+            }
+        }
+        if explicit_scale.is_none() {
+            if let Some(s) = eff_scale {
+                m.insert("scale".into(), json!(s));
+            }
+        }
     }
+
+    let mut val = if opt_bool(&eff_args, "loops", false) {
+        tool_cad_loops(&eff_args)?
+    } else {
+        run_stats_or_instances_tool(&eff_args, 200)?
+    };
+
+    if let Some(obj) = val.as_object_mut() {
+        v7_bridge::mark_measure_context_verified(obj, unit_from_context);
+        if unit_from_context {
+            if let Some(arr) = obj.get_mut("layouts_data").and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    if let Some(lm) = item.as_object_mut() {
+                        v7_bridge::mark_measure_context_verified(lm, true);
+                    }
+                }
+            }
+        }
+        if let Ok(cached) = load_cad_doc_cached(file) {
+            v7_bridge::attach_measure_native_enrichments(obj, &cached.doc);
+            let snap = Value::Object(obj.clone());
+            v7_bridge::attach_elicitation_and_context(
+                obj,
+                VerbKind::Measure,
+                &cached.doc,
+                Some(&snap),
+                None,
+                source_file.as_deref(),
+                &pack,
+                None,
+            );
+        }
+    }
+    Ok(val)
 }
 
 fn parse_revcloud_boxes_from_json(val: &Value) -> Vec<(f64, f64, f64, f64, [u8; 3])> {
@@ -1795,25 +1923,48 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
 }
 
 fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
-    if opt_bool(args, "tiles", false) {
+    let file = req_str(args, "file")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+
+    let (mut val, img_bytes) = if opt_bool(args, "tiles", false) {
         let out_dir = opt_str(args, "out")
             .or_else(|| opt_str(args, "out_dir"))
             .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
-        return run_tile_tool_with_out(args, out_dir).map(|v| (v, None));
+        (run_tile_tool_with_out(args, out_dir)?, None)
+    } else if opt_str(args, "export_cad_dir").is_some() {
+        (tool_cad_frames(args)?, None)
+    } else {
+        let out = req_str(args, "out")?;
+        let ext = Path::new(out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("pdf") => (tool_cad_pdf(args)?, None),
+            Some("svg") => (tool_cad_svg(args)?, None),
+            _ => tool_cad_crop(args)?,
+        }
+    };
+
+    if let Ok(cached) = load_cad_doc_cached(file) {
+        let snap = val.clone();
+        if let Some(obj) = val.as_object_mut() {
+            v7_bridge::attach_elicitation_and_context(
+                obj,
+                VerbKind::Render,
+                &cached.doc,
+                Some(&snap),
+                None,
+                source_file.as_deref(),
+                &pack,
+                None,
+            );
+        }
     }
-    if opt_str(args, "export_cad_dir").is_some() {
-        return tool_cad_frames(args).map(|v| (v, None));
-    }
-    let out = req_str(args, "out")?;
-    let ext = Path::new(out)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("pdf") => tool_cad_pdf(args).map(|v| (v, None)),
-        Some("svg") => tool_cad_svg(args).map(|v| (v, None)),
-        _ => tool_cad_crop(args),
-    }
+    Ok((val, img_bytes))
 }
 
 fn tool_cad_frames(args: &Value) -> Result<Value, String> {
@@ -1883,10 +2034,29 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let domain = opt_str(args, "domain").unwrap_or("core");
+    let raw_domain = opt_str(args, "domain").unwrap_or("core");
     let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
+    let standards = opt_str(args, "standards");
+    let layer_state = opt_str(args, "layer_state");
+    let lisp_expr = opt_str(args, "lisp");
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+
+    if Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file)) {
+        let mut val = v7_bridge::audit_project_graph_path(Path::new(file))?;
+        if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("context_applied".into(), ctx_v);
+            }
+        }
+        return Ok(val);
+    }
+
+    let domain = v7_bridge::resolve_audit_domain(raw_domain, &pack);
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -1928,7 +2098,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             }
             layouts_data.push(val);
         }
-        return Ok(json!({
+        let mut out_val = json!({
             "ok": true,
             "multi_layout": true,
             "active_layout": "all",
@@ -1937,7 +2107,30 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             "total_dims": total_dims,
             "dim_anomalies_total": total_anomalies,
             "layouts_data": layouts_data,
-        }));
+        });
+        if let Ok(cached) = load_cad_doc_cached(file) {
+            let snap = out_val.clone();
+            if let Some(obj) = out_val.as_object_mut() {
+                v7_bridge::attach_audit_native_enrichments(
+                    obj,
+                    &cached.doc,
+                    standards,
+                    layer_state,
+                    lisp_expr,
+                )?;
+                v7_bridge::attach_elicitation_and_context(
+                    obj,
+                    VerbKind::Audit,
+                    &cached.doc,
+                    Some(&snap),
+                    None,
+                    source_file.as_deref(),
+                    &pack,
+                    None,
+                );
+            }
+        }
+        return Ok(out_val);
     }
 
     let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
@@ -1979,6 +2172,25 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             bbox_filter,
             &layers,
         )?;
+        let cached = load_cad_doc_cached(file)?;
+        v7_bridge::attach_audit_native_enrichments(
+            obj,
+            &cached.doc,
+            standards,
+            layer_state,
+            lisp_expr,
+        )?;
+        let snap = Value::Object(obj.clone());
+        v7_bridge::attach_elicitation_and_context(
+            obj,
+            VerbKind::Audit,
+            &cached.doc,
+            Some(&snap),
+            None,
+            source_file.as_deref(),
+            &pack,
+            None,
+        );
     }
     if with_axes {
         attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
@@ -2350,8 +2562,8 @@ fn mcp_mcad_domain_tool_definitions() -> Value {
 }
 
 fn mcp_core_tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "cad_inspect",
             "description": "Polymorphic CAD inspection: pass a .dwg/.dxf file for compact context-safe summary (title_block, design_notes, native/grid tables, frames, dims, geodata, xref_status, bbox, needs_oda_fallback), OR pass a directory to build a searchable catalog.",
             "inputSchema": {
@@ -2369,12 +2581,14 @@ fn mcp_core_tool_definitions() -> Value {
                     "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree (overrides default SameDirOrSubdir sandbox)" },
                     "out": { "type": "string", "description": "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)" },
                     "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories when file is a directory" },
-                    "max_files": { "type": "integer", "description": "Optional max files to process when file is a directory" }
+                    "max_files": { "type": "integer", "description": "Optional max files to process when file is a directory" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Atomically merge and persist answered context fields into <drawing_dir>/.maiyulao-context.toml" }
                 },
                 "required": ["file"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_query",
             "description": "Unified search & spatial R*-Tree query: pass text for text/regex search (file or catalog directory), instances=true for block/ATTRIB expansion, or bbox/norm/layers/types/block filters for normalized 2D scene geometry.",
             "inputSchema": {
@@ -2400,12 +2614,14 @@ fn mcp_core_tool_definitions() -> Value {
                     "allow_mirror": { "type": "boolean", "default": false, "description": "Allow mirrored copies when matching like_bbox" },
                     "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates (e.g. '2-3轴交B-C轴') to every hit/entity" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination" },
-                    "limit": { "type": "integer", "default": 200, "description": "Maximum items to return (0 = unlimited for geometry/instances)" }
+                    "limit": { "type": "integer", "default": 200, "description": "Maximum items to return (0 = unlimited for geometry/instances)" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Atomically merge and persist answered context fields into <drawing_dir>/.maiyulao-context.toml" }
                 },
                 "required": ["file"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_measure",
             "description": "Unified engineering takeoff: block BOM counts & per-layer lengths/areas (with optional csv_dir), instances=true for per-INSERT/MINSERT coordinates & ATTRIBs, or loops=true for closed planar polygon loops with area_m2 and contained_texts.",
             "inputSchema": {
@@ -2430,12 +2646,14 @@ fn mcp_core_tool_definitions() -> Value {
                     "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination when instances=true" },
-                    "limit": { "type": "integer", "default": 200, "description": "Max loops or instances to return (0 = unlimited)" }
+                    "limit": { "type": "integer", "default": 200, "description": "Max loops or instances to return (0 = unlimited)" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Atomically merge and persist answered context fields into <drawing_dir>/.maiyulao-context.toml" }
                 },
                 "required": ["file"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_render",
             "description": "Unified output-polymorphic CAD renderer: routes by out extension (.pdf -> vector PDF, .svg -> layer-grouped SVG, .jpg/.png or split_frames -> VLM-optimized JPEG + optional labels_json/return_base64) or tiles=true -> Slippy XYZ / Deep-Zoom tile pyramid.",
             "inputSchema": {
@@ -2466,12 +2684,14 @@ fn mcp_core_tool_definitions() -> Value {
                     "tile_size": { "type": "integer", "default": 256 },
                     "format": { "type": "string", "enum": ["png", "jpg", "geojson"], "default": "png" },
                     "epsg": { "type": "integer", "description": "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)" },
-                    "gcp": { "type": "array", "items": { "type": "string" }, "description": "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay" }
+                    "gcp": { "type": "array", "items": { "type": "string" }, "description": "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Atomically merge and persist answered context fields into <drawing_dir>/.maiyulao-context.toml" }
                 },
                 "required": ["file", "out"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_audit",
             "description": "Unified engineering QA audit with objective hygiene findings: flags overridden dimensions, binds callout leaders (rstar), verifies closed-loop polygon areas (i_overlay), and evaluates drawing hygiene.",
             "inputSchema": {
@@ -2484,15 +2704,20 @@ fn mcp_core_tool_definitions() -> Value {
                     "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox filter" },
                     "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter" },
                     "domain": { "type": "string", "enum": ["core", "aec", "mcad"], "default": "core", "description": "Audit rule domain profile" },
+                    "standards": { "type": "string", "description": "Optional external engineering standards file (.dws, .dwt, or .toml) for CHECKSTANDARDS compliance audit" },
+                    "layer_state": { "type": "string", "description": "Optional AutoCAD .las layer-state file to validate drawing layer properties against" },
+                    "lisp": { "type": "string", "description": "Optional read-only step-budgeted AutoLISP probe expression (e.g. '(sslength (ssget \"X\"))')" },
                     "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates to every anomaly & area check" },
-                    "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" }
+                    "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Atomically merge and persist answered context fields into <drawing_dir>/.maiyulao-context.toml" }
                 },
                 "required": ["file"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_diff",
             "description": "3-tier spatial and semantic revision comparison between two CAD files with optional redline output via out (.pdf/.jpg) or explicit jpg/pdf.",
             "inputSchema": {
@@ -2512,8 +2737,8 @@ fn mcp_core_tool_definitions() -> Value {
                 },
                 "required": ["file_a", "file_b"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "cad_annotate",
             "description": "Non-destructively draw AI review revision clouds & callouts onto a dedicated layer in a new output .dxf or .dwg file (never overwrites source file).",
             "inputSchema": {
@@ -2535,7 +2760,7 @@ fn mcp_core_tool_definitions() -> Value {
                 },
                 "required": ["file", "out"]
             }
-        }
+        }),
     ])
 }
 
@@ -2554,7 +2779,9 @@ fn mcp_tool_definitions() -> Value {
                     "fields": { "type": "string", "description": "Optional comma-separated top-level fields to retain (always preserves ok and *_truncated/*_total safety flags)" },
                     "max_texts": { "type": "integer", "default": 80, "description": "Max items for texts, dims, and callout_clusters arrays in summary mode" },
                     "budget_tokens": { "type": "integer", "description": "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints while preserving title_block, bboxes, degraded_reasons & calibrated_scale)" },
-                    "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default even when full=true; use cad_query instead)" }
+                    "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default even when full=true; use cad_query instead)" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Persist answered context fields into .maiyulao-context.toml" }
                 },
                 "required": ["file"]
             }
@@ -2737,9 +2964,14 @@ fn mcp_tool_definitions() -> Value {
                     "layers": { "type": "array", "items": { "type": "string" }, "description": "Optional layer filter list" },
                     "no_rotate": { "type": "boolean", "default": false },
                     "domain": { "type": "string", "enum": ["core", "aec", "mcad"], "default": "core" },
+                    "standards": { "type": "string", "description": "Optional .dws/.dwt/.toml standards file" },
+                    "layer_state": { "type": "string", "description": "Optional .las layer state file" },
+                    "lisp": { "type": "string", "description": "Optional read-only AutoLISP probe expression" },
                     "with_axes": { "type": "boolean", "default": false },
                     "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
-                    "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" }
+                    "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" },
+                    "context": { "type": ["object", "string"], "description": "Inline ProjectContext JSON object/string or path to .toml/.json rule pack" },
+                    "save_context": { "type": "boolean", "default": false, "description": "Persist answered context fields into .maiyulao-context.toml" }
                 },
                 "required": ["file"]
             }

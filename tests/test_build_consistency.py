@@ -29,12 +29,36 @@ def _compute_source_hash(crate_root: Path) -> str:
         if not p.is_file():
             continue
         if any(
-            part.startswith(".") or part.endswith("~") or part.endswith(".swp")
+            part.startswith(".") or part == "target" or part.endswith("~") or part.endswith(".swp")
             for part in p.relative_to(crate_root).parts
         ):
             continue
         rel = p.relative_to(crate_root).as_posix()
         files.append((rel, p))
+
+    crates_root = crate_root.parent / "crates"
+    for member in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar"):
+        member_dir = crates_root / member
+        cargo_toml = member_dir / "Cargo.toml"
+        if cargo_toml.is_file():
+            files.append((f"crates/{member}/Cargo.toml", cargo_toml))
+        member_src = member_dir / "src"
+        if member_src.is_dir():
+            for p in member_src.rglob("*"):
+                if not p.is_file():
+                    continue
+                rel_parts = p.relative_to(member_dir).parts
+                if any(
+                    part.startswith(".")
+                    or part == "target"
+                    or part.endswith("~")
+                    or part.endswith(".swp")
+                    for part in rel_parts
+                ):
+                    continue
+                rel = p.relative_to(member_dir).as_posix()
+                files.append((f"crates/{member}/{rel}", p))
+
     files.sort(key=lambda item: item[0])
 
     h = hashlib.sha256()

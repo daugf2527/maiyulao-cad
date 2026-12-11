@@ -2,6 +2,16 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## [11.1.0] - 2026-12-11
+
+### Unified Workspace Wiring: Epistemic Elicitation, Native AutoCAD Enablers, Standards & Sidecar Intelligence
+- **Unified Project Context & `.maiyulao-context.toml` Memory (`v7_bridge.rs`, `cad-plugin-api`)**: Wired `--context <JSON_OR_PATH>` and `--save-context` across `inspect`, `query`, `measure`, `render`, and `audit` (both CLI and MCP), auto-discovering `<dir>/.maiyulao-context.toml` and applying `context_verified` unit/scale/domain priors directly to `measure` and `audit`.
+- **Non-Blocking Epistemic `elicitation` Envelope**: Evaluates `diagnose_scene_ambiguities_with_pack` across verbs (zero questions on `render` unless missing `.shx`/XREF/encoding) while preserving `--fields` and `--budget-tokens` contracts.
+- **AutoCAD Native Enablers, Standards & Sidecar (`cad-enablers`, `cad-standards`, `cad-sidecar`)**:
+  - Wired dynamic blocks, evaluated DIESEL/ACAD fields, vertical AEC/Civil3D/Map3D classes, annotative scales, DB integrity audit, and overlapping duplicate block detection into `inspect`, `query --instances`, `measure`, and `audit`.
+  - Added direct `.dst` Sheet Set inspection and multi-sheet `ProjectGraph` contradiction & dangling-callout detection on directories and `.dst` files in `inspect` and `audit`.
+  - Added `--standards <PATH>` (`.dws`/`.dwt`/`.toml`), `--layer-state <PATH>` (`.las`), and `--lisp <EXPR>` read-only AutoLISP probe to `audit` (CLI & MCP), plus exploded stroke-text detection on `inspect`.
+
 ## [11.0.0] - 2026-12-11
 
 ### First-Principles Kernel Convergence & Protocol Hardening (v6 Architecture)
