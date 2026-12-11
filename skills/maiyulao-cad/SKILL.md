@@ -1,9 +1,9 @@
 ---
 name: maiyulao-cad
-description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD domain profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg and .dxf drawings using pure-Rust maiyulao-cad v9.0.0 (zero AutoCAD/ODA/Python required).
+description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD domain profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg and .dxf drawings using pure-Rust maiyulao-cad v11.0.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v9.0.0 — Agent-Native CAD Blueprint Reading SOP
+# `maiyulao-cad` v11.0.0 — Agent-Native CAD Blueprint Reading SOP
 
 > **Unified `RichSceneIR` Architecture + 7 Orthogonal Core Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf`) with `SORTENTSTABLE` draw order, complex text/shape linetypes, `RasterImage` clipping, `VPCLIP`, ACIS `3DSOLID` / block-less `DIMENSION` `explode()`, built-in `.shx` single-line fonts, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI** vertical semantic packs.
 

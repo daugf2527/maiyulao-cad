@@ -1,0 +1,23 @@
+{
+  "name": "maiyulao-cad",
+  "version": "11.0.0",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust RichSceneIR binary DWG/DXF reading, entity query, closed-loop takeoff, VLM cropping, engineering QA audit, revision diff, and GIS tiling toolkit.",
+  "author": {
+    "name": "Maiyulao CAD Contributors",
+    "url": "https://github.com/daugf2527/maiyulao-cad"
+  },
+  "repository": "https://github.com/daugf2527/maiyulao-cad",
+  "license": "MIT",
+  "keywords": [
+    "cad",
+    "dwg",
+    "dxf",
+    "engineering",
+    "bom",
+    "mcp",
+    "rust",
+    "gis"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./mcp.json"
+}

@@ -2,6 +2,10 @@
   "name": "maiyulao-cad",
   "version": "11.0.0",
   "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust Scene-IR binary DWG/DXF reading, entity query, closed-loop extraction, VLM cropping, engineering auditing, revision diffing, and Slippy/Deep-Zoom tiling toolkit for AI Agents.",
+  "author": {
+    "name": "Maiyulao CAD Contributors",
+    "url": "https://github.com/daugf2527/maiyulao-cad"
+  },
   "skills": [
     "./skills/maiyulao-cad"
   ],

@@ -1,0 +1,13 @@
+{
+  "name": "maiyulao-cad",
+  "version": "11.0.0",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust binary DWG/DXF reading, BOM takeoff, closed-loop area, VLM cropping, engineering QA audit, revision diff, and GIS tiling toolkit.",
+  "author": {
+    "name": "Maiyulao CAD Contributors",
+    "url": "https://github.com/daugf2527/maiyulao-cad"
+  },
+  "repository": "https://github.com/daugf2527/maiyulao-cad",
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}
