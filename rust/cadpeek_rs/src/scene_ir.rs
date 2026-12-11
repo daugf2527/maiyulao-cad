@@ -22,7 +22,10 @@ use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
 use acadrust::{CadDocument, EntityType, Handle};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
+use i_overlay::float::single::SingleFloatOverlay;
+use i_overlay::string::clip::ClipRule;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
@@ -4760,147 +4763,48 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
-fn clip_segment_to_rect(
-    p0: [f64; 2],
-    p1: [f64; 2],
-    rect: [f64; 4],
-) -> Option<([f64; 2], [f64; 2])> {
-    // Liang-Barsky parametric segment clip against [xmin, ymin, xmax, ymax]
-    let dx = p1[0] - p0[0];
-    let dy = p1[1] - p0[1];
-    let mut t0 = 0.0_f64;
-    let mut t1 = 1.0_f64;
-    let checks = [
-        (-dx, p0[0] - rect[0]),
-        (dx, rect[2] - p0[0]),
-        (-dy, p0[1] - rect[1]),
-        (dy, rect[3] - p0[1]),
-    ];
-    for (p, q) in checks {
-        if p.abs() < 1e-15 {
-            if q < -1e-12 {
-                return None;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return None;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return None;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
-        }
-    }
-    if t1 < t0 {
-        return None;
-    }
-    Some((
-        [p0[0] + t0 * dx, p0[1] + t0 * dy],
-        [p0[0] + t1 * dx, p0[1] + t1 * dy],
-    ))
-}
-
-fn clip_polygon_to_rect(poly: &[[f64; 2]], rect: [f64; 4]) -> Vec<[f64; 2]> {
-    // Sutherland-Hodgman polygon clipping against [xmin, ymin, xmax, ymax]
-    if poly.len() < 3 {
+/// Clip a closed polygon against an arbitrary 2D clipping contour (rectangular OR concave /
+/// circular non-rectangular `VPCLIP`) using `i_overlay 9.3`'s robust snap-rounded boolean engine.
+pub(crate) fn clip_polygon_by_contour(
+    poly: &[[f64; 2]],
+    clip_contour: &[[f64; 2]],
+) -> Vec<Vec<[f64; 2]>> {
+    if poly.len() < 3 || clip_contour.len() < 3 {
         return Vec::new();
     }
-    let mut out: Vec<[f64; 2]> = poly.to_vec();
-    for edge in 0..4 {
-        if out.is_empty() {
-            break;
-        }
-        let input = out;
-        out = Vec::with_capacity(input.len() + 2);
-        let inside = |p: [f64; 2]| -> bool {
-            match edge {
-                0 => p[0] >= rect[0],
-                1 => p[0] <= rect[2],
-                2 => p[1] >= rect[1],
-                _ => p[1] <= rect[3],
-            }
-        };
-        let intersect = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            match edge {
-                0 => {
-                    let t = if dx.abs() > 1e-15 { (rect[0] - a[0]) / dx } else { 0.0 };
-                    [rect[0], a[1] + t * dy]
-                }
-                1 => {
-                    let t = if dx.abs() > 1e-15 { (rect[2] - a[0]) / dx } else { 0.0 };
-                    [rect[2], a[1] + t * dy]
-                }
-                2 => {
-                    let t = if dy.abs() > 1e-15 { (rect[1] - a[1]) / dy } else { 0.0 };
-                    [a[0] + t * dx, rect[1]]
-                }
-                _ => {
-                    let t = if dy.abs() > 1e-15 { (rect[3] - a[1]) / dy } else { 0.0 };
-                    [a[0] + t * dx, rect[3]]
-                }
-            }
-        };
-        let n = input.len();
-        for i in 0..n {
-            let s = input[i];
-            let e = input[(i + 1) % n];
-            let s_in = inside(s);
-            let e_in = inside(e);
-            if e_in {
-                if !s_in {
-                    out.push(intersect(s, e));
-                }
-                out.push(e);
-            } else if s_in {
-                out.push(intersect(s, e));
+    let subj = poly.to_vec();
+    let clip = clip_contour.to_vec();
+    let shapes = subj.overlay(&clip, OverlayRule::Intersect, FillRule::EvenOdd);
+    let mut out = Vec::new();
+    for shape in shapes {
+        if let Some(outer) = shape.into_iter().next() {
+            if outer.len() >= 3 {
+                out.push(outer);
             }
         }
     }
     out
 }
 
-fn clip_open_polyline_to_rect(pts: &[[f64; 2]], rect: [f64; 4]) -> Vec<Vec<[f64; 2]>> {
-    if pts.len() < 2 {
+/// Clip an open polyline against an arbitrary 2D clipping contour (rectangular OR concave /
+/// circular non-rectangular `VPCLIP`) using `i_overlay 9.3`'s native `FloatClip::clip_by_as::<i64>`.
+pub(crate) fn clip_open_polyline_by_contour(
+    pts: &[[f64; 2]],
+    clip_contour: &[[f64; 2]],
+) -> Vec<Vec<[f64; 2]>> {
+    if pts.len() < 2 || clip_contour.len() < 3 {
         return Vec::new();
     }
-    let mut chains: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut cur: Vec<[f64; 2]> = Vec::new();
-    for w in pts.windows(2) {
-        if let Some((c0, c1)) = clip_segment_to_rect(w[0], w[1], rect) {
-            if let Some(&last) = cur.last() {
-                if (last[0] - c0[0]).hypot(last[1] - c0[1]) > 1e-6 {
-                    if cur.len() >= 2 {
-                        chains.push(std::mem::take(&mut cur));
-                    } else {
-                        cur.clear();
-                    }
-                    cur.push(c0);
-                }
-            } else {
-                cur.push(c0);
-            }
-            cur.push(c1);
-        } else if cur.len() >= 2 {
-            chains.push(std::mem::take(&mut cur));
-        } else {
-            cur.clear();
-        }
-    }
-    if cur.len() >= 2 {
-        chains.push(cur);
-    }
-    chains
+    let subj = pts.to_vec();
+    let clip = clip_contour.to_vec();
+    let rule = ClipRule {
+        invert: false,
+        boundary_included: true,
+    };
+    subj.clip_by_as::<i64>(&clip, FillRule::EvenOdd, rule)
+        .into_iter()
+        .filter(|chain| chain.len() >= 2)
+        .collect()
 }
 
 fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
@@ -5167,47 +5071,78 @@ pub fn build_normalized_scene_with_opts(
                                 ctx.dim_samples.push(sample);
                             }
                         }
+                        let vp_rect_contour: [[f64; 2]; 4] = [
+                            [vp_box[0], vp_box[1]],
+                            [vp_box[2], vp_box[1]],
+                            [vp_box[2], vp_box[3]],
+                            [vp_box[0], vp_box[3]],
+                        ];
+                        let effective_vp_clip: Vec<[f64; 2]> = match vp_clip_poly.as_deref() {
+                            Some(poly) if poly.len() >= 3 => {
+                                let intersected = clip_polygon_by_contour(poly, &vp_rect_contour);
+                                intersected
+                                    .into_iter()
+                                    .max_by(|a, b| {
+                                        contour_signed_area(a)
+                                            .abs()
+                                            .total_cmp(&contour_signed_area(b).abs())
+                                    })
+                                    .unwrap_or_else(|| poly.to_vec())
+                            }
+                            _ => vp_rect_contour.to_vec(),
+                        };
                         let raw_vp_ents: Vec<SceneEntity> = ctx.entities.drain(before_len..).collect();
                         for mut ent in raw_vp_ents {
                             if !bbox_passes_vp_clip(ent.bbox, vp_box, vp_clip_poly.as_deref()) {
                                 continue;
                             }
-                            let fully_inside = ent.bbox[0] >= vp_box[0]
+                            let fully_inside_rect = ent.bbox[0] >= vp_box[0]
                                 && ent.bbox[1] >= vp_box[1]
                                 && ent.bbox[2] <= vp_box[2]
                                 && ent.bbox[3] <= vp_box[3];
-                            if fully_inside {
+                            if vp_clip_poly.is_none() && fully_inside_rect {
                                 rescale_vp_entity(&mut ent);
                                 ctx.entities.push(ent);
                                 continue;
                             }
                             if ent.points.len() == 1 {
                                 let p = ent.points[0];
-                                if p[0] >= vp_box[0]
+                                let pt_ok = p[0] >= vp_box[0]
                                     && p[0] <= vp_box[2]
                                     && p[1] >= vp_box[1]
                                     && p[1] <= vp_box[3]
-                                {
+                                    && vp_clip_poly
+                                        .as_deref()
+                                        .is_none_or(|poly| point_in_polygon(p[0], p[1], poly));
+                                if pt_ok {
                                     rescale_vp_entity(&mut ent);
                                     ctx.entities.push(ent);
                                 }
                             } else if ent.closed && ent.points.len() >= 3 {
-                                let clipped = clip_polygon_to_rect(&ent.points, vp_box);
-                                if clipped.len() >= 3 {
-                                    if let Some(bb) = bbox_from_points(&clipped) {
-                                        ent.length = polyline_perimeter(&clipped, true) * inv_vp_scale;
-                                        ent.area = contour_signed_area(&clipped).abs() * inv_vp_scale2;
-                                        ent.bbox = bb;
-                                        ent.points = clipped;
-                                        ctx.entities.push(ent);
+                                let clipped_rings =
+                                    clip_polygon_by_contour(&ent.points, &effective_vp_clip);
+                                for clipped in clipped_rings {
+                                    if clipped.len() >= 3 {
+                                        if let Some(bb) = bbox_from_points(&clipped) {
+                                            let mut sub = ent.clone();
+                                            sub.length =
+                                                polyline_perimeter(&clipped, true) * inv_vp_scale;
+                                            sub.area =
+                                                contour_signed_area(&clipped).abs() * inv_vp_scale2;
+                                            sub.bbox = bb;
+                                            sub.points = clipped;
+                                            ctx.entities.push(sub);
+                                        }
                                     }
                                 }
                             } else if ent.points.len() >= 2 {
-                                let chains = clip_open_polyline_to_rect(&ent.points, vp_box);
+                                let chains =
+                                    clip_open_polyline_by_contour(&ent.points, &effective_vp_clip);
                                 for chain in chains {
                                     if let Some(bb) = bbox_from_points(&chain) {
                                         let mut sub = ent.clone();
-                                        sub.length = polyline_perimeter(&chain, false) * inv_vp_scale;
+                                        sub.length =
+                                            polyline_perimeter(&chain, false) * inv_vp_scale;
                                         sub.area = 0.0;
                                         sub.bbox = bb;
                                         sub.points = chain;
@@ -11425,5 +11360,36 @@ mod tests {
             norm_pts, insp_pts,
             "scene_ir and inspect_engine must produce identical flipped-OCS MINSERT anchors"
         );
+    }
+
+    #[test]
+    fn test_battle4_i_overlay_concave_nonrect_vpclip_polygon_and_polyline() {
+        // Concave L-shaped VPCLIP contour (area = 100*100 - 50*50 = 7500)
+        let l_clip: Vec<[f64; 2]> = vec![
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 50.0],
+            [50.0, 50.0],
+            [50.0, 100.0],
+            [0.0, 100.0],
+        ];
+        // Closed square covering full [0..100]^2 must clip to exact area 7500
+        let full_sq = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        let clipped_polys = clip_polygon_by_contour(&full_sq, &l_clip);
+        let clipped_area: f64 = clipped_polys
+            .iter()
+            .map(|r| contour_signed_area(r).abs())
+            .sum();
+        assert!(
+            (clipped_area - 7500.0).abs() < 1e-3,
+            "expected L-clipped area 7500, got {clipped_area}"
+        );
+
+        // Open horizontal line at y=75 spanning x=-20..120 must clip strictly to [0..50] (length 50)
+        let line_top = vec![[-20.0, 75.0], [120.0, 75.0]];
+        let chains = clip_open_polyline_by_contour(&line_top, &l_clip);
+        assert_eq!(chains.len(), 1, "expected 1 clipped segment, got {chains:?}");
+        let len = polyline_perimeter(&chains[0], false);
+        assert!((len - 50.0).abs() < 1e-3, "expected clipped length 50, got {len}");
     }
 }

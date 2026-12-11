@@ -37,6 +37,7 @@ use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Surface;
 use krilla::text::{Font as KrillaFont, TextDirection};
+use krilla::graphic::Graphic;
 use krilla::Document;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -206,6 +207,16 @@ impl PdfViewport {
     }
 }
 
+/// Quantized Form XObject cache key for repeated vector symbols (`Circle` & `PointMarker`)
+/// emitted via `krilla::Graphic` so identical symbols are serialized ONCE in the PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PdfGraphicKey {
+    /// Solid circle centered at origin: `(radius_hundredths_pt, rgb, lw_hundredths_pt, alpha_u8)`
+    SolidCircle(u32, (u8, u8, u8), u16, u8),
+    /// Point crosshair marker centered at origin: `(rgb, alpha_u8)`
+    PointCross((u8, u8, u8), u8),
+}
+
 struct PdfEmitter<'a, 'b> {
     ir: &'a RichSceneIR,
     lut: &'a PaletteLut,
@@ -214,6 +225,7 @@ struct PdfEmitter<'a, 'b> {
     font: Option<KrillaFont>,
     base_lw: f32,
     clip_paths: Vec<Option<krilla::geom::Path>>,
+    graphic_cache: HashMap<PdfGraphicKey, Graphic>,
     drawn: usize,
     text_drawn: usize,
     layer_names: &'b mut Vec<String>,
@@ -245,12 +257,123 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             font,
             base_lw,
             clip_paths,
+            graphic_cache: HashMap::new(),
             drawn: 0,
             text_drawn: 0,
             layer_names,
             layer_map,
             current_ocg: None,
         }
+    }
+
+    fn emit_cached_solid_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r_pt: f64,
+        rgb_col: (u8, u8, u8),
+        w: f32,
+        alpha_f: f32,
+    ) {
+        let key = PdfGraphicKey::SolidCircle(
+            (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
+            rgb_col,
+            (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
+            (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        let graphic = if let Some(g) = self.graphic_cache.get(&key) {
+            g.clone()
+        } else {
+            let steps = ((r_pt * TAU / 2.5).ceil() as usize).clamp(16, 72);
+            let mut pb = PathBuilder::new();
+            for s in 0..steps {
+                let a = TAU * (s as f64) / (steps as f64);
+                let x = (r_pt * a.cos()) as f32;
+                let y = (r_pt * a.sin()) as f32;
+                if s == 0 {
+                    pb.move_to(x, y);
+                } else {
+                    pb.line_to(x, y);
+                }
+            }
+            pb.close();
+            let Some(path) = pb.finish() else {
+                return;
+            };
+            let mut sb = self.surface.stream_builder();
+            {
+                let mut sub = sb.surface();
+                sub.set_fill(None);
+                sub.set_stroke(Some(Stroke {
+                    paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
+                    width: w.max(0.15),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    opacity: NormalizedF32::new(alpha_f.clamp(0.0, 1.0))
+                        .unwrap_or(NormalizedF32::ONE),
+                    dash: None,
+                    ..Default::default()
+                }));
+                sub.draw_path(&path);
+                sub.finish();
+            }
+            let g = Graphic::new(sb.finish(), true);
+            if self.graphic_cache.len() < 4096 {
+                self.graphic_cache.insert(key, g.clone());
+            }
+            g
+        };
+        self.surface
+            .push_transform(&Transform::from_translate(cx, cy));
+        self.surface.draw_graphic(graphic);
+        self.surface.pop();
+        self.drawn += 1;
+    }
+
+    fn emit_cached_point_marker(&mut self, cx: f32, cy: f32, rgb_col: (u8, u8, u8), alpha_f: f32) {
+        let key = PdfGraphicKey::PointCross(
+            rgb_col,
+            (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8,
+        );
+        let graphic = if let Some(g) = self.graphic_cache.get(&key) {
+            g.clone()
+        } else {
+            let mut pb = PathBuilder::new();
+            pb.move_to(-1.2, 0.0);
+            pb.line_to(1.2, 0.0);
+            pb.move_to(0.0, -1.2);
+            pb.line_to(0.0, 1.2);
+            let Some(path) = pb.finish() else {
+                return;
+            };
+            let mut sb = self.surface.stream_builder();
+            {
+                let mut sub = sb.surface();
+                sub.set_fill(None);
+                sub.set_stroke(Some(Stroke {
+                    paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2).into(),
+                    width: 0.35,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    opacity: NormalizedF32::new(alpha_f.clamp(0.0, 1.0))
+                        .unwrap_or(NormalizedF32::ONE),
+                    dash: None,
+                    ..Default::default()
+                }));
+                sub.draw_path(&path);
+                sub.finish();
+            }
+            let g = Graphic::new(sb.finish(), true);
+            if self.graphic_cache.len() < 4096 {
+                self.graphic_cache.insert(key, g.clone());
+            }
+            g
+        };
+        self.surface
+            .push_transform(&Transform::from_translate(cx, cy));
+        self.surface.draw_graphic(graphic);
+        self.surface.pop();
+        self.drawn += 1;
     }
 
     fn emit_ocg_sentinel(&mut self, x1: f32) {
@@ -754,16 +877,34 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     let r = radius.abs();
                     let r_pt = r * self.vp.scale;
                     if r_pt >= 0.12 {
-                        let steps = ((r_pt * TAU / 2.5).ceil() as usize).clamp(16, 72);
-                        let mut pts = Vec::with_capacity(steps);
-                        for s in 0..steps {
-                            let a = TAU * (s as f64) / (steps as f64);
-                            pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
-                        }
                         let rgb_col = self.lut.resolve_resolved(style.color);
                         let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
                         let dash = self.resolve_dash(style, *force_solid, None, w, TAU * r_pt);
-                        self.emit_polyline(&pts, true, rgb_col, w, alpha_f, dash);
+                        let (cx_f64, cy_f64) = self.vp.world_to_pt_f64(center[0], center[1]);
+                        let cr = self.vp.clip_rect();
+                        let fully_in_page = dash.is_none()
+                            && cx_f64 - r_pt >= cr[0]
+                            && cx_f64 + r_pt <= cr[2]
+                            && cy_f64 - r_pt >= cr[1]
+                            && cy_f64 + r_pt <= cr[3];
+                        if fully_in_page {
+                            self.emit_cached_solid_circle(
+                                cx_f64 as f32,
+                                cy_f64 as f32,
+                                r_pt,
+                                rgb_col,
+                                w,
+                                alpha_f,
+                            );
+                        } else {
+                            let steps = ((r_pt * TAU / 2.5).ceil() as usize).clamp(16, 72);
+                            let mut pts = Vec::with_capacity(steps);
+                            for s in 0..steps {
+                                let a = TAU * (s as f64) / (steps as f64);
+                                pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+                            }
+                            self.emit_polyline(&pts, true, rgb_col, w, alpha_f, dash);
+                        }
                     }
                 }
                 RichPrimitive::StrokeSegments {
@@ -912,14 +1053,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 RichPrimitive::PointMarker { pos, .. } => {
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     let (cx, cy) = self.vp.world_to_pt(pos[0], pos[1]);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(cx - 1.2, cy);
-                    pb.line_to(cx + 1.2, cy);
-                    pb.move_to(cx, cy - 1.2);
-                    pb.line_to(cx, cy + 1.2);
-                    if let Some(path) = pb.finish() {
-                        self.stroke_path(&path, rgb_col, 0.35, alpha_f, None);
-                    }
+                    self.emit_cached_point_marker(cx, cy, rgb_col, alpha_f);
                 }
                 RichPrimitive::PositionedText {
                     text,
@@ -2084,5 +2218,59 @@ mod tests {
 
         let _ = fs::remove_file(&dxf_p);
         let _ = fs::remove_file(&pdf_p);
+    }
+
+    #[test]
+    fn test_battle4_krilla_form_xobject_reuses_repeated_circles() {
+        use acadrust::entities::{Circle, EntityType};
+        use acadrust::types::Vector3;
+        use acadrust::{CadDocument, DxfWriter};
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_pdf_xobj_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dxf_p = dir.join("circles_200.dxf");
+        let pdf_p = dir.join("circles_200.pdf");
+
+        let mut doc = CadDocument::new();
+        for row in 0..10 {
+            for col in 0..20 {
+                let mut c = Circle::default();
+                c.center = Vector3::new((col as f64) * 20.0, (row as f64) * 20.0, 0.0);
+                c.radius = 5.0;
+                doc.add_entity(EntityType::Circle(c)).unwrap();
+            }
+        }
+        DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
+
+        let res = export_pdf_impl(
+            dxf_p.to_str().unwrap(),
+            pdf_p.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("export 200 circles pdf");
+        assert!(res.ok && res.total_pages == 1);
+
+        let bytes = fs::read(&pdf_p).unwrap();
+        let has_form_xobj = find_subslice(&bytes, b"/Subtype/Form").is_some()
+            || find_subslice(&bytes, b"/Subtype /Form").is_some();
+        assert!(
+            has_form_xobj,
+            "PDF must emit krilla Form XObject (/Subtype/Form) for repeated circles (size={} bytes)",
+            bytes.len()
+        );
+        assert!(
+            bytes.len() < 16_384,
+            "200 identical circles via Form XObject should stay compact (<16KB), got {} bytes",
+            bytes.len()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
