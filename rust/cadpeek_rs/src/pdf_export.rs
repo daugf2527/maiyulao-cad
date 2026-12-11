@@ -97,6 +97,10 @@ pub struct PdfExportOutcome {
     pub doc_cache_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -1240,7 +1244,10 @@ pub fn export_pdf_impl_with_layers(
         if s.is_empty() { None } else { Some(s) }
     });
     let path = Path::new(path_str);
-    let (doc, _probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let theme = parse_theme(theme_str);
     let ctb = match ctb_path {
         Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
@@ -1339,6 +1346,7 @@ pub fn export_pdf_impl_with_layers(
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
     );
+    let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -1347,6 +1355,8 @@ pub fn export_pdf_impl_with_layers(
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
+        degraded,
+        degraded_reasons,
     })
 }
 
@@ -1363,7 +1373,10 @@ pub fn export_pdf_frames(
     ctb_path: Option<&str>,
 ) -> Result<PdfExportOutcome, String> {
     let path = Path::new(path_str);
-    let (doc, _probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let layer_states = build_layer_states(&doc);
     let (raw_layout, br_h, ents, _summaries) =
         resolve_active_layout(&doc, layout_arg, &layer_states)?;
@@ -1430,6 +1443,7 @@ pub fn export_pdf_frames(
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
     );
+    let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -1438,6 +1452,8 @@ pub fn export_pdf_frames(
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
+        degraded,
+        degraded_reasons,
     })
 }
 
@@ -1453,7 +1469,10 @@ pub fn export_diff_redline_pdf(
     font_path: Option<&str>,
 ) -> Result<PdfExportOutcome, String> {
     let path = Path::new(path_b);
-    let (doc, _probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
     let theme = parse_theme(theme_str);
     let font = load_krilla_font(font_path);
@@ -1494,6 +1513,7 @@ pub fn export_diff_redline_pdf(
     fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing diff PDF: {e}"))?;
     let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
     let missing_glyphs = info.missing_glyphs.clone();
+    let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -1502,6 +1522,8 @@ pub fn export_diff_redline_pdf(
         size_kb,
         doc_cache_hit: doc_hit,
         missing_glyphs,
+        degraded,
+        degraded_reasons,
     })
 }
 

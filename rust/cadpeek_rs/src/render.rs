@@ -2703,6 +2703,10 @@ pub struct RenderOutcome {
     pub fallback_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<f64, String> {
@@ -3098,6 +3102,10 @@ pub fn render_file_with_layers(
         scene_bbox.2,
         scene_bbox.3,
     ]);
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
+    let degraded = !degraded_reasons.is_empty();
     Ok(RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
@@ -3115,6 +3123,8 @@ pub fn render_file_with_layers(
         recommend_fallback: fallback_reason.is_some(),
         fallback_reason,
         missing_glyphs,
+        degraded,
+        degraded_reasons,
     })
 }
 

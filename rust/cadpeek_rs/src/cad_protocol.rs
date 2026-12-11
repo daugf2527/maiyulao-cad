@@ -828,6 +828,27 @@ fn classify_attrib_slot(tag: &str, prompt: &str, field_code: Option<&str>) -> At
     }
 }
 
+/// Strict formal BNF ratio check (`N:M`, e.g. `1:25`, `1:100`, `2:1`) — 100% lexicon-free,
+/// preserved even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (`P1-F`, `ADV61-10`).
+fn is_strict_ratio_scale_bnf(v: &str) -> bool {
+    let t = v.trim();
+    let Some((lhs, rhs)) = t.split_once(':').or_else(|| t.split_once('：')) else {
+        return false;
+    };
+    let a = lhs.trim();
+    let b = rhs.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let Ok(av) = a.parse::<f64>() else {
+        return false;
+    };
+    let Ok(bv) = b.parse::<f64>() else {
+        return false;
+    };
+    av.is_finite() && bv.is_finite() && av > 0.0 && bv > 0.0 && av <= 100_000.0 && bv <= 1_000_000.0
+}
+
 /// Extract an authoritative `TitleBlockInfo` directly from Level 1 (`INSERT.attributes` JOIN
 /// `BlockRecord.ATTDEF` + constant `ATTDEF` + `ObjectType::Field`) and `doc.summary_info`.
 #[allow(clippy::too_many_arguments)]
@@ -994,10 +1015,21 @@ pub fn extract_protocol_title_block(
         }
 
         // Count distinct canonical title-block slots populated in this INSERT
+        let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
         let mut distinct_slots: HashSet<u8> = HashSet::new();
         let mut has_title_or_no = false;
         for ja in &joined {
-            let code = match ja.slot {
+            let mut slot_eff = ja.slot;
+            // Pure formal grammar BNF recognition (`1:N` scale, `YYYY-MM-DD` date) stays active
+            // even under lexicon ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `P1-F`, `ADV61-10`).
+            if ablated && matches!(slot_eff, AttribSlot::Other) {
+                if is_strict_ratio_scale_bnf(&ja.value) {
+                    slot_eff = AttribSlot::Scale;
+                } else if is_valid_date_bnf(&ja.value) {
+                    slot_eff = AttribSlot::Date;
+                }
+            }
+            let code = match slot_eff {
                 AttribSlot::DrawingTitle => {
                     has_title_or_no = true;
                     1
@@ -1018,8 +1050,25 @@ pub fn extract_protocol_title_block(
                 distinct_slots.insert(code);
             }
         }
-        // Require >= 3 distinct title-block slots, or >= 2 when title/drawing_no is present
-        if distinct_slots.len() < 2 || (!has_title_or_no && distinct_slots.len() < 3) {
+        // Require >= 3 distinct title-block slots, or >= 2 when title/drawing_no is present.
+        // Under lexicon ablation, allow structural attributed blocks (>= 2 attribs + BNF slot or perimeter/frame).
+        if ablated {
+            if joined.len() < 2 {
+                continue;
+            }
+            let near_perim = sheet_bbox.is_none_or(|sb| {
+                let cx = joined.iter().map(|j| j.xy.0).sum::<f64>() / (joined.len() as f64);
+                let cy = joined.iter().map(|j| j.xy.1).sum::<f64>() / (joined.len() as f64);
+                let in_center = cx > sb.xmin + sb.width * 0.28
+                    && cx < sb.xmax - sb.width * 0.28
+                    && cy > sb.ymin + sb.height * 0.28
+                    && cy < sb.ymax - sb.height * 0.28;
+                !in_center
+            });
+            if distinct_slots.is_empty() && !near_perim {
+                continue;
+            }
+        } else if distinct_slots.len() < 2 || (!has_title_or_no && distinct_slots.len() < 3) {
             continue;
         }
 
@@ -1087,6 +1136,7 @@ pub fn extract_protocol_title_block(
     let mut project: Option<String> = None;
     let mut company: Option<String> = None;
 
+    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
     for ja in &cand.attribs {
         let key = if !ja.tag.is_empty() {
             ja.tag.clone()
@@ -1099,7 +1149,18 @@ pub fn extract_protocol_title_block(
             raw_rows.push(format!("{key}  |  {}", ja.value));
             grid.push(vec![key.clone(), ja.value.clone()]);
         }
-        match ja.slot {
+        let eff_slot = if ablated && matches!(ja.slot, AttribSlot::Other) {
+            if is_strict_ratio_scale_bnf(&ja.value) {
+                AttribSlot::Scale
+            } else if is_valid_date_bnf(&ja.value) {
+                AttribSlot::Date
+            } else {
+                ja.slot
+            }
+        } else {
+            ja.slot
+        };
+        match eff_slot {
             AttribSlot::DrawingTitle => {
                 if !crate::domains::titleblock::is_titleblock_boilerplate(&ja.value) {
                     title_parts.push((ja.tag.to_ascii_uppercase(), ja.value.clone()));
@@ -1244,6 +1305,7 @@ pub fn extract_native_table_title_block(
     sheet_bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
     let bb = sheet_bbox?;
+    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
     let mut best: Option<(&NativeTableItem, usize)> = None;
     for nt in native_tables {
         if nt.grid.is_empty() {
@@ -1262,26 +1324,54 @@ pub fn extract_native_table_title_block(
             continue;
         }
         let mut kw_hits = 0usize;
+        let mut non_empty_cells = 0usize;
+        let mut bnf_hits = 0usize;
         for row in &nt.grid {
             for cell in row {
-                if exact_tb_label(cell).is_some() {
-                    kw_hits += 1;
+                let ct = cell.trim();
+                if !ct.is_empty() {
+                    non_empty_cells += 1;
+                    if exact_tb_label(ct).is_some() {
+                        kw_hits += 1;
+                    }
+                    if is_strict_ratio_scale_bnf(ct) || is_valid_date_bnf(ct) {
+                        bnf_hits += 1;
+                    }
                 }
             }
         }
-        if kw_hits >= 2 && best.is_none_or(|(_, s)| kw_hits > s) {
-            best = Some((nt, kw_hits));
+        let score = if ablated {
+            if non_empty_cells >= 2 {
+                non_empty_cells + bnf_hits * 4
+            } else {
+                0
+            }
+        } else if kw_hits >= 2 {
+            kw_hits
+        } else {
+            0
+        };
+        if score > 0 && best.is_none_or(|(_, s)| score > s) {
+            best = Some((nt, score));
         }
     }
     let (nt, _) = best?;
     let mut fields = BTreeMap::new();
     let mut raw_cells = Vec::new();
+    let mut bnf_scale: Option<String> = None;
+    let mut bnf_date: Option<String> = None;
     for r in 0..nt.grid.len() {
         let row = &nt.grid[r];
         for c in 0..row.len() {
             let cell = row[c].trim();
             if cell.is_empty() {
                 continue;
+            }
+            if bnf_scale.is_none() && is_strict_ratio_scale_bnf(cell) {
+                bnf_scale = Some(cell.to_string());
+            }
+            if bnf_date.is_none() && is_valid_date_bnf(cell) {
+                bnf_date = Some(cell.to_string());
             }
             if let Some((kl, is_dt)) = exact_tb_label(cell) {
                 // Right-adjacent cell in same row
@@ -1322,7 +1412,14 @@ pub fn extract_native_table_title_block(
             }
         }
     }
-    if fields.is_empty() {
+    if ablated {
+        if let Some(sc) = bnf_scale {
+            fields.entry("比例".to_string()).or_insert(sc);
+        }
+        if let Some(dt) = bnf_date {
+            fields.entry("日期".to_string()).or_insert(dt);
+        }
+    } else if fields.is_empty() {
         return None;
     }
     crate::cad_trace!(
@@ -1439,18 +1536,19 @@ pub fn extract_pslg_title_block(
     cos_a: f64,
     sin_a: f64,
     sheet_bbox: Option<&BBoxDict>,
+    pslg_budget_capped: &mut bool,
 ) -> Option<TitleBlockInfo> {
     let bb = sheet_bbox?;
     if bb.width <= 1e-6 || bb.height <= 1e-6 || texts.len() < 3 {
         return None;
     }
 
-    let started = std::time::Instant::now();
     // Collect orthogonal straight segments in the active coordinate frame via the single Mat4 DAG walker.
-    // 4-corner + perimeter-strip PSLG search (`V6-18a`, `P0-2`):
+    // 4-corner + perimeter-strip PSLG search (`V6-18a`, `P0-2`, `P1-G`):
     //   1. Strictly orthogonal segments only (<= 2 deg from sheet axes) — eliminates oblique terrain/hatching.
     //   2. Exclude central 50% x 50% main drawing area (`0.25..0.75`).
-    //   3. Text-anchored R*-tree pre-filtering + connected-component clustering + hard split/time caps.
+    //   3. Text-anchored R*-tree pre-filtering + connected-component clustering + purely deterministic
+    //      step/split budgets (ZERO wall-clock `Instant::now()` cutoffs).
     let inner_x0 = bb.xmin + bb.width * 0.25;
     let inner_x1 = bb.xmax - bb.width * 0.25;
     let inner_y0 = bb.ymin + bb.height * 0.25;
@@ -1701,8 +1799,13 @@ pub fn extract_pslg_title_block(
 
     let mut raw_faces: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut clusters_evaluated = 0usize;
+    let mut hit_budget = false;
+    if clusters.len() > 8 {
+        hit_budget = true;
+    }
     for cl in clusters.iter().take(8) {
-        if started.elapsed().as_millis() >= 600 || raw_faces.len() >= 1_000 {
+        if raw_faces.len() >= 1_000 {
+            hit_budget = true;
             break;
         }
         let mut cl_segs: Vec<((f64, f64), (f64, f64))> =
@@ -1742,10 +1845,16 @@ pub fn extract_pslg_title_block(
             continue;
         }
         clusters_evaluated += 1;
-        let cl_faces = crate::scene_ir::extract_cycles_from_point_segments_capped(
-            &cl_segs, snap_tol, 50_000, 250,
+        let (cl_faces, capped) = crate::scene_ir::extract_cycles_from_point_segments_deterministic(
+            &cl_segs, snap_tol, 50_000, 200_000,
         );
+        if capped {
+            hit_budget = true;
+        }
         raw_faces.extend(cl_faces);
+    }
+    if hit_budget {
+        *pslg_budget_capped = true;
     }
     crate::cad_trace!(
         "titleblock.anchor",
@@ -1755,7 +1864,7 @@ pub fn extract_pslg_title_block(
         "clusters_total" => clusters.len(),
         "clusters_evaluated" => clusters_evaluated,
         "raw_faces" => raw_faces.len(),
-        "elapsed_ms" => started.elapsed().as_millis() as u64
+        "budget_capped" => hit_budget
     );
     if raw_faces.len() < 2 {
         return None;

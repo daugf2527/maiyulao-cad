@@ -38,9 +38,16 @@ def areas_case(name, shapes, expected, off=(0, 0)):
 
 def pdf_ink(pdf, crop=None):
     from PIL import Image
-    td = tempfile.mkdtemp(); stem = os.path.join(td, "p")
-    subprocess.run(["pdftoppm", "-r", "72", "-gray", "-png", "-singlefile", pdf, stem], capture_output=True, timeout=60)
-    im = Image.open(stem + ".png").convert("L")
+    try:
+        import pymupdf  # PyMuPDF: zero external binary dependency, works on CI without poppler-utils
+        pymupdf.TOOLS.set_aa_level(0)
+        with pymupdf.open(pdf) as doc:
+            pix = doc[0].get_pixmap(dpi=72, colorspace=pymupdf.csGRAY, alpha=False)
+            im = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+    except Exception:
+        td = tempfile.mkdtemp(); stem = os.path.join(td, "p")
+        subprocess.run(["pdftoppm", "-r", "72", "-gray", "-png", "-singlefile", pdf, stem], capture_output=True, timeout=60, check=True)
+        im = Image.open(stem + ".png").convert("L")
     w, h = im.size
     dark = sum(1 for v in im.getdata() if v < 128)
     return dark, (w, h), im

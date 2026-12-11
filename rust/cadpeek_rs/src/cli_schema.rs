@@ -41,7 +41,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "inspect",
                 "summary": "Inspect CAD file (title_block, design_notes, tables, frames, dims, geodata, xrefs) or batch-index a directory into a searchable catalog",
-                "key_flags": ["--fields", "--max-texts", "--budget-tokens", "--include-entities", "--full", "--preview", "--grid", "-o/--out", "--recursive", "--no-recursive", "--max-files", "--json"],
+                "key_flags": ["--fields", "--max-texts", "--budget-tokens", "--include-entities", "--include-occluded", "--full", "--preview", "--grid", "-o/--out", "--recursive", "--no-recursive", "--max-files", "--json"],
                 "output_kind": "json+optional-jpeg-or-catalog"
             },
             {
@@ -53,7 +53,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "measure",
                 "summary": "Unified engineering takeoff: block BOM counts, per-layer lengths & areas (--csv-dir), block instances (--instances), or closed polygon loops (--loops)",
-                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--block", "--loops", "--min-area", "--no-vertices", "--instances", "--unit", "--scale", "--include-nonplot-layers", "--gap-tol", "--csv-dir", "--offset", "--limit", "--json"],
+                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--block", "--loops", "--min-area", "--no-vertices", "--instances", "--unit", "--scale", "--include-nonplot-layers", "--include-occluded", "--gap-tol", "--csv-dir", "--offset", "--limit", "--json"],
                 "output_kind": "json+optional-csv"
             },
             {
@@ -161,6 +161,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--fields", None, "csv", None, None, false, "Comma-separated top-level inspect fields to project"),
                 flag("--full", None, "bool", Some(json!(false)), None, false, "Include full unfiltered texts, dims & callout_clusters (entity_rows still requires --include-entities)"),
                 flag("--include-entities", None, "bool", Some(json!(false)), None, false, "Include entity_rows (omitted by default even in --full mode)"),
+                flag("--include-occluded", None, "bool", Some(json!(false)), None, false, "Include texts occluded behind higher-draw-order WIPEOUT masks"),
                 flag("--max-texts", None, "integer", Some(json!(80)), None, false, "Cap texts, dims & callout_clusters in summary mode"),
                 flag("--budget-tokens", None, "integer", None, None, false, "Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval_hints)"),
                 flag("--out", Some("-o"), "path", None, None, false, "Catalog output directory when <path> is a directory (default: <path>/.cadpeek_catalog)"),
@@ -257,6 +258,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--unit", None, "string", Some(json!("auto")), None, false, "Explicit unit override (auto|mm|cm|m|in|ft)"),
                 flag("--scale", None, "number", None, None, false, "Linear scale multiplier (e.g. 20 for 1:20 detail views)"),
                 flag("--include-nonplot-layers", None, "bool", Some(json!(false)), None, false, "Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations"),
+                flag("--include-occluded", None, "bool", Some(json!(false)), None, false, "Include entities occluded behind higher-draw-order WIPEOUT masks in area/length/loop calculations"),
                 flag("--gap-tol", None, "number", None, None, false, "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
                 flag("--csv-dir", None, "path", None, None, false, "Optional directory to export blocks.csv & layers.csv"),
                 flag("--offset", None, "integer", Some(json!(0)), None, false, "Zero-based cursor offset for pagination (with --instances)"),

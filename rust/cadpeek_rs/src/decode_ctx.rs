@@ -82,6 +82,50 @@ impl DocDecodeCtx {
         })
     }
 
+    /// Decode Latin-1 mojibake bytes (e.g. OLE/BIFF8 cell strings) using this document's explicit
+    /// `$DWGCODEPAGE` encoding first (`P1-G`), falling back to GB18030 only when the decoded result
+    /// contains valid CJK characters without decode errors.
+    pub fn decode_latin1_mojibake(&self, s: &str) -> String {
+        if s.is_empty()
+            || !s.chars().all(|c| (c as u32) <= 0xFF)
+            || !s.chars().any(|c| (0x80..=0xFF).contains(&(c as u32)))
+        {
+            return s.to_string();
+        }
+        let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
+        let cp_up = self.code_page_name.to_ascii_uppercase();
+        let primary: Option<&'static encoding_rs::Encoding> = if cp_up.contains("932") || cp_up.contains("SJIS") {
+            Some(encoding_rs::SHIFT_JIS)
+        } else if cp_up.contains("950") || cp_up.contains("BIG5") {
+            Some(encoding_rs::BIG5)
+        } else if cp_up.contains("949") || cp_up.contains("KSC") {
+            Some(encoding_rs::EUC_KR)
+        } else if cp_up.contains("936") || cp_up.contains("GB") {
+            Some(encoding_rs::GB18030)
+        } else {
+            None
+        };
+        let has_cjk = |dec: &str| {
+            dec.chars().any(|c| {
+                ('\u{3000}'..='\u{30FF}').contains(&c)
+                    || ('\u{4E00}'..='\u{9FFF}').contains(&c)
+                    || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            })
+        };
+        if let Some(enc) = primary {
+            let (decoded, _, had_errors) = enc.decode(&bytes);
+            if !had_errors && has_cjk(&decoded) {
+                return decoded.into_owned();
+            }
+        }
+        let (decoded, _, had_errors) = encoding_rs::GB18030.decode(&bytes);
+        if !had_errors && has_cjk(&decoded) {
+            decoded.into_owned()
+        } else {
+            s.to_string()
+        }
+    }
+
     /// Process-wide stateless fallback context (Western ANSI_1252 + global SHX snapshot) for
     /// document-independent helpers. Never uses `thread_local!`.
     pub fn default_western() -> Arc<Self> {

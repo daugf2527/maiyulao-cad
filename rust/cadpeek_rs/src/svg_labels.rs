@@ -65,6 +65,10 @@ pub struct SvgExportOutcome {
     pub elements_written: usize,
     pub text_elements: usize,
     pub bbox: [f64; 4],
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1584,7 +1588,10 @@ pub fn export_svg_with_layers(
         }
     }
     let path = Path::new(path_str);
-    let (doc, _probe, _doc_hit) = load_cached_doc(path)?;
+    let (doc, probe, _doc_hit) = load_cached_doc(path)?;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
@@ -1676,6 +1683,7 @@ pub fn export_svg_with_layers(
     fs::write(out_path, svg.as_bytes())
         .map_err(|e| format!("Failed to write SVG {}: {e}", out_path.display()))?;
 
+    let degraded = !degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,
         out_path: out_svg_path.to_string(),
@@ -1691,6 +1699,8 @@ pub fn export_svg_with_layers(
             scene_bbox.2,
             scene_bbox.3,
         ]),
+        degraded,
+        degraded_reasons,
     })
 }
 

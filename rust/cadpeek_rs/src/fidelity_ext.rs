@@ -225,14 +225,19 @@ fn is_path_traversal_outside_root(normalized: &str, parent_dir: &Path, root: &Pa
         if !normalized.is_empty() && !normalized.starts_with('/') && !is_windows_absolute(normalized) {
             let rel = parent_dir.join(normalized);
             if let Ok(canon_cand) = fs::canonicalize(&rel) {
-                if !canon_cand.starts_with(&canon_root) {
-                    return true;
-                }
+                // Canonical path resolved on disk: allow unconditionally iff inside `canon_root` (`P1-E`, `ADV61-17`).
+                return !canon_cand.starts_with(&canon_root);
             }
         }
         if has_parent_hop {
-            // Syntactic check when file doesn't exist so we never leak existence via basename fallback
-            let mut depth: i32 = 0;
+            // Syntactic check relative to `canon_root` when target does not exist on disk
+            // so valid in-sandbox sibling paths (`sub/../shared/missing.dxf`) are distinguished
+            // from true root escapes (`../../outside.dxf`) without leaking existence via basename fallback.
+            let initial_depth: i32 = fs::canonicalize(parent_dir)
+                .ok()
+                .and_then(|cp| cp.strip_prefix(&canon_root).ok().map(|r| r.components().count() as i32))
+                .unwrap_or(0);
+            let mut depth = initial_depth;
             for seg in normalized.split('/') {
                 if seg.is_empty() || seg == "." {
                     continue;

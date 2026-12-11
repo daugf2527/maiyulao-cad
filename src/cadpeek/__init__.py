@@ -35,9 +35,13 @@ def probe_drawing(path: str | Path) -> dict[str, Any]:
     return _call_json(_rust_core.probe_file, str(path))
 
 
-def inspect_cad(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True) -> dict[str, Any]:
+def inspect_cad(
+    path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, include_occluded: bool = False,
+) -> dict[str, Any]:
     """Inspect a DWG/DXF file via the authoritative Rust Scene-IR kernel."""
-    return _call_json(_rust_core.inspect_file, str(path), layout=layout, auto_rotate=auto_rotate)
+    return _call_json(
+        _rust_core.inspect_file, str(path), layout=layout, auto_rotate=auto_rotate, include_occluded=include_occluded,
+    )
 
 
 def query_entities(
@@ -71,14 +75,14 @@ def extract_loops(
     bbox: tuple[float, float, float, float] | None = None, min_area: float = 0.0,
     include_vertices: bool = True, limit: int = 200, auto_rotate: bool = True,
     unit: str | None = None, scale: float | None = None, include_nonplot_layers: bool = False,
-    gap_tol: float | None = None,
+    gap_tol: float | None = None, include_occluded: bool = False,
 ) -> dict[str, Any]:
     """Extract deterministic closed contours and overlay net areas."""
     return _call_json(
         _rust_core.loops_file, str(path), layout=layout, layers=layers, bbox=bbox,
         min_area=min_area, include_vertices=include_vertices, limit=limit,
         auto_rotate=auto_rotate, unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers,
-        gap_tol=gap_tol,
+        gap_tol=gap_tol, include_occluded=include_occluded,
     )
 
 
@@ -86,13 +90,13 @@ def stats_drawing(
     path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
     layer_filter: str | None = None, region_bbox: tuple[float, float, float, float] | None = None,
     unit: str | None = None, scale: float | None = None, include_nonplot_layers: bool = False,
-    gap_tol: float | None = None,
+    gap_tol: float | None = None, include_occluded: bool = False,
 ) -> dict[str, Any]:
     """Compute entity, polyline length, block, and closed-area statistics."""
     return _call_json(
         _rust_core.stats_file, str(path), layout=layout, auto_rotate=auto_rotate,
         layer_filter=layer_filter, region_bbox=region_bbox, unit=unit, scale=scale,
-        include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol,
+        include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded,
     )
 
 

@@ -5913,25 +5913,30 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
     static IN_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static FT_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
+    static PRED_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
     // Order matters: match mm / cm / dm before single-letter `m`, with explicit boundary checks.
-    // Supports optional subject prefix ("说明：以厘米为单位", "以米为单位", "均以米计", "单位：米", "all dimensions in m").
+    // Supports optional subject prefix ("说明：以厘米为单位", "以米为单位", "均以米计", "其余结构尺寸均以mm计", "单位：米", "all dimensions in m").
     let mm_re = MM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:mm|毫米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:mm|毫米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let cm_re = CM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:cm|厘米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:cm|厘米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let dm_re = DM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:dm|分米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:dm|分米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let m_re = M_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注)|(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注)|(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
     });
     let in_re = IN_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:in\.?|inch(?:es)?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*inch(?:es)?(?:[^A-Za-z]|$))").ok()
     });
     let ft_re = FT_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:ft\.?|feet)(?:[^A-Za-z]|$)|units?\s*[:=]\s*feet(?:[^A-Za-z]|$))").ok()
+    });
+    let pred_re = PRED_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:单位\s*[：:为]\s*(?:mm|cm|dm|m|毫米|厘米|分米|米)(?:[^A-Za-z]|$)|(?:以|按|为|采用)\s*(?:mm|cm|dm|m|毫米|厘米|分米|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+|units?\s*[:=]\s*)").ok()
     });
 
     // Strong sheet-wide cues that can reset a prior local sub-clause in the same sentence
@@ -5953,7 +5958,11 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
             || up.contains("ALL DIMENSION")
     };
     let has_global_cue = |s: &str| -> bool {
-        has_strong_global_cue(s) || s.contains("图中") || s.contains("平面尺寸")
+        has_strong_global_cue(s)
+            || s.contains("图中")
+            || s.contains("平面尺寸")
+            || s.contains("结构尺寸")
+            || s.contains("建筑尺寸")
     };
     let has_local_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
@@ -5967,23 +5976,90 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
             || up.contains("SECTION ")
     };
     let is_elevation_only_clause = |cl: &str| -> bool {
-        let up = cl.to_ascii_uppercase();
-        let has_elev = cl.contains("标高")
-            || cl.contains("高程")
-            || cl.contains("桩号")
-            || cl.contains("里程")
-            || up.contains("ELEV")
-            || up.contains("EL.");
-        if !has_elev {
+        // Slice the immediate subject immediately preceding the unit predicate (`P0-B`),
+        // stripping sentence-initial topic headers ("1、图中标注尺寸单位") so clauses like
+        // "1、图中尺寸单位高程、桩号以m计" correctly resolve subject="高程、桩号" (exempted)
+        // while "标高及平面尺寸均以米计" keeps subject="标高及平面尺寸" (planar global vote).
+        let subj_raw = pred_re
+            .as_ref()
+            .and_then(|r| r.find(cl))
+            .map(|m| cl[..m.start()].trim())
+            .unwrap_or_else(|| cl.trim());
+        // Exclusion complement ("除高程外均以cm计"): unit applies to everything EXCEPT elevation.
+        if subj_raw.contains('除') && subj_raw.contains('外') {
             return false;
         }
-        // Only treat as elevation-only when the clause itself does NOT also declare general/plan dimensions.
-        let has_dim_subject = cl.contains("其余")
-            || cl.contains("其它")
-            || cl.contains("其他")
-            || cl.contains("平面")
-            || cl.contains("尺寸")
-            || cl.contains("未注")
+        let mut core = subj_raw;
+        loop {
+            let trimmed = core.trim_start_matches(|c: char| {
+                c.is_whitespace()
+                    || c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        '.' | '、' | '(' | ')' | '（' | '）' | ':' | '：' | '-' | '·' | '①'..='⑩'
+                    )
+            });
+            let mut stripped = trimmed;
+            for prefix in [
+                "总说明",
+                "设计说明",
+                "施工说明",
+                "技术要求",
+                "说明",
+                "附注",
+                "注",
+                "本图",
+                "全图",
+                "图中",
+                "图示",
+                "图内",
+                "图纸",
+                "标注",
+                "尺寸",
+                "单位",
+                "除",
+                "的",
+                "中",
+                "内",
+            ] {
+                if let Some(rest) = stripped.strip_prefix(prefix) {
+                    stripped = rest;
+                    break;
+                }
+            }
+            if stripped.len() == core.len() {
+                core = stripped;
+                break;
+            }
+            core = stripped;
+        }
+        let up = core.to_ascii_uppercase();
+        let has_non_planar = core.contains("标高")
+            || core.contains("高程")
+            || core.contains("桩号")
+            || core.contains("里程")
+            || core.contains("坐标")
+            || core.contains("坡度")
+            || core.contains("钢筋直径")
+            || core.contains("管径")
+            || core.contains("口径")
+            || up.contains("ELEV")
+            || up.contains("EL.")
+            || up.contains("COORD")
+            || up.contains("STATION")
+            || up.contains("SLOPE");
+        if !has_non_planar {
+            return false;
+        }
+        // Only exempt when the immediate subject does NOT also declare general/planar dimensions.
+        let has_dim_subject = core.contains("其余")
+            || core.contains("其它")
+            || core.contains("其他")
+            || core.contains("平面")
+            || core.contains("尺寸")
+            || core.contains("结构")
+            || core.contains("建筑")
+            || core.contains("未注")
             || up.contains("ALL DIMENSION");
         !has_dim_subject
     };
@@ -6029,29 +6105,53 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
                 continue;
             }
             let mut sentence_local_scope = block_is_local_only;
-            for clause in sent.split(['，', ',']) {
-                let cl = clause.trim();
-                if cl.is_empty() {
+            for raw_clause in sent.split(['，', ',']) {
+                let raw_cl = raw_clause.trim();
+                if raw_cl.is_empty() {
                     continue;
                 }
-                if has_local_cue(cl) && !has_strong_global_cue(cl) {
-                    sentence_local_scope = true;
-                } else if has_strong_global_cue(cl) {
-                    sentence_local_scope = false;
-                }
-                if is_elevation_only_clause(cl) {
-                    continue;
-                }
-                let Some(u) = match_clause_unit(cl) else {
-                    continue;
-                };
-                let is_local =
-                    sentence_local_scope || (has_local_cue(cl) && !has_global_cue(cl));
-                if is_local {
-                    local_votes.push(u);
+                // Split comma-less contrastive clauses like "除高程以m计外其余均以cm计" right before
+                // "其余"/"其它"/"其他" when a unit predicate already precedes it.
+                let mut sub_clauses: Vec<&str> = Vec::with_capacity(2);
+                let split_at = ["其余", "其它", "其他"]
+                    .iter()
+                    .filter_map(|kw| raw_cl.find(kw))
+                    .filter(|&pos| {
+                        pos > 0
+                            && pred_re
+                                .as_ref()
+                                .is_some_and(|r| r.is_match(&raw_cl[..pos]))
+                    })
+                    .min();
+                if let Some(pos) = split_at {
+                    sub_clauses.push(raw_cl[..pos].trim());
+                    sub_clauses.push(raw_cl[pos..].trim());
                 } else {
-                    let ev: String = cl.chars().take(120).collect();
-                    global_votes.push((u, ev));
+                    sub_clauses.push(raw_cl);
+                }
+                for cl in sub_clauses {
+                    if cl.is_empty() {
+                        continue;
+                    }
+                    if has_local_cue(cl) && !has_strong_global_cue(cl) {
+                        sentence_local_scope = true;
+                    } else if has_strong_global_cue(cl) {
+                        sentence_local_scope = false;
+                    }
+                    if is_elevation_only_clause(cl) {
+                        continue;
+                    }
+                    let Some(u) = match_clause_unit(cl) else {
+                        continue;
+                    };
+                    let is_local =
+                        sentence_local_scope || (has_local_cue(cl) && !has_global_cue(cl));
+                    if is_local {
+                        local_votes.push(u);
+                    } else {
+                        let ev: String = cl.chars().take(120).collect();
+                        global_votes.push((u, ev));
+                    }
                 }
             }
         }
@@ -6243,6 +6343,7 @@ pub(crate) fn compute_scale_zones_for_loops(
     rows: &[crate::scene_ir::ClosedLoopRow],
     header_insunits: i16,
     header_to_m: Option<f64>,
+    declared_unit_vote: &DeclaredUnitVote,
     area_scale: f64,
 ) -> Vec<ScaleZoneRow> {
     if samples.len() < 2 {
@@ -6344,7 +6445,17 @@ pub(crate) fn compute_scale_zones_for_loops(
         metas[best_c].display_bbox[2] = metas[best_c].display_bbox[2].max(row.bbox[2]);
         metas[best_c].display_bbox[3] = metas[best_c].display_bbox[3].max(row.bbox[3]);
     }
-    let valid_hdr_m = if header_insunits != 0 { header_to_m } else { None };
+    let base_to_m = match declared_unit_vote {
+        DeclaredUnitVote::Conflicting(_) => None,
+        DeclaredUnitVote::Verified { len_to_m, .. } => Some(*len_to_m),
+        DeclaredUnitVote::Unspecified => {
+            if header_insunits != 0 {
+                header_to_m
+            } else {
+                None
+            }
+        }
+    };
     metas
         .into_iter()
         .enumerate()
@@ -6353,8 +6464,8 @@ pub(crate) fn compute_scale_zones_for_loops(
             let net_cad =
                 crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
                     * area_scale;
-            let m2 = valid_hdr_m.map(|hm| {
-                let eff_m = hm * cm.dimlfac;
+            let m2 = base_to_m.map(|bm| {
+                let eff_m = bm * cm.dimlfac;
                 round_sig12(net_cad * eff_m * eff_m)
             });
             ScaleZoneRow {
@@ -9311,11 +9422,11 @@ pub fn inspect_doc_rs_with_opts(
         }
     }
 
-    // Single-source-of-truth WIPEOUT occlusion filter shared with `NormalizedScene` (`P1-7`, `BOMB-4`):
-    // Only invokes scene build when the drawing actually contains >= 1 `WIPEOUT` entity (zero overhead
-    // on drawings without WIPEOUTs) so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent.
+    // Single-source-of-truth WIPEOUT occlusion filter shared with `NormalizedScene` (`P1-7`, `BOMB-4`, `P1-D`):
+    // Invokes scene build whenever the drawing has >= 1 `WIPEOUT` OR external XREF (whose child drawing may
+    // contain `WIPEOUT` masks) so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent.
     let mut occluded_entities_count = 0usize;
-    if scene_ir::doc_has_any_wipeout(doc) {
+    if scene_ir::doc_has_any_wipeout_or_xref(doc) {
         if let Ok(scene) = scene_ir::build_normalized_scene_with_opts(
             doc,
             Some(path),
@@ -9425,6 +9536,7 @@ pub fn inspect_doc_rs_with_opts(
         Option<String>,
         Option<TitleBlockInfo>,
     )> = None;
+    let mut pslg_budget_capped = false;
     if layout_rot_rad.abs() > 2.0_f64.to_radians() {
         use std::f64::consts::{PI, TAU};
         let upright_tol = 3.0_f64.to_radians();
@@ -9465,6 +9577,7 @@ pub fn inspect_doc_rs_with_opts(
                 do_rot,
                 cos_a,
                 sin_a,
+                &mut pslg_budget_capped,
             );
             let mut has_upright_tb = false;
             if let Some(ref tb) = z_tb {
@@ -9609,6 +9722,7 @@ pub fn inspect_doc_rs_with_opts(
             true,
             comb_cos,
             comb_sin,
+            &mut pslg_budget_capped,
         );
         let mut dn = extract_design_notes_rs(
             &canon_texts,
@@ -9709,6 +9823,7 @@ pub fn inspect_doc_rs_with_opts(
                     do_rot,
                     cos_a,
                     sin_a,
+                    &mut pslg_budget_capped,
                 );
                 (gt, gt_tot, gt_trunc, gt_skip, tb)
             };
@@ -9964,6 +10079,7 @@ pub fn inspect_doc_rs_with_opts(
             for gt in &mut ps_grid_tables {
                 gt.space = Some(ls_sum.name.clone());
             }
+            let mut ps_pslg_capped = false;
             let ps_tb = extract_title_block_layered_rs(
                 doc,
                 &decode_ctx,
@@ -9978,7 +10094,11 @@ pub fn inspect_doc_rs_with_opts(
                 false,
                 1.0,
                 0.0,
+                &mut ps_pslg_capped,
             );
+            if ps_pslg_capped {
+                pslg_budget_capped = true;
+            }
             let mut ps_notes = extract_design_notes_rs(
                 &ps_texts,
                 &ps_grid_tables,
@@ -10235,6 +10355,9 @@ pub fn inspect_doc_rs_with_opts(
     }
     if !missing_shx_fonts.is_empty() {
         degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
+    }
+    if pslg_budget_capped {
+        degraded_reasons.push("titleblock_pslg_budget_capped".to_string());
     }
     append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let degraded = !degraded_reasons.is_empty();
@@ -12989,6 +13112,7 @@ fn extract_title_block_layered_rs(
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
+    pslg_budget_capped: &mut bool,
 ) -> Option<TitleBlockInfo> {
     if let Some(tb) = crate::cad_protocol::extract_protocol_title_block(
         doc,
@@ -13016,6 +13140,7 @@ fn extract_title_block_layered_rs(
         cos_a,
         sin_a,
         bbox,
+        pslg_budget_capped,
     ) {
         return Some(tb);
     }
@@ -13766,22 +13891,54 @@ pub(crate) fn extract_design_notes_rs(
     let mut used: Vec<bool> = vec![false; texts.len()];
 
     // Rule 1: Standalone MTEXT paragraphs (>= 24 non-whitespace chars, OR concise >= 2-line
-    // heading/numbered technical note with >= 10 non-whitespace chars, `P1-11`) outside tables/title_block.
+    // heading/numbered technical note with >= 10 non-whitespace chars, `P1-11`, `P1-F`, `ADV61-16`) outside tables/title_block.
+    let starts_numbered_1 = |s: &str| -> bool {
+        let t = s.trim();
+        t.starts_with("1.")
+            || t.starts_with("1、")
+            || t.starts_with("1)")
+            || t.starts_with("1）")
+            || t.starts_with("(1)")
+            || t.starts_with("（1）")
+            || t.starts_with('①')
+            || t.starts_with("- ")
+            || t.starts_with("• ")
+    };
+    let starts_numbered_2 = |s: &str| -> bool {
+        let t = s.trim();
+        t.starts_with("2.")
+            || t.starts_with("2、")
+            || t.starts_with("2)")
+            || t.starts_with("2）")
+            || t.starts_with("(2)")
+            || t.starts_with("（2）")
+            || t.starts_with('②')
+            || t.starts_with("- ")
+            || t.starts_with("• ")
+    };
+    let is_plain_note_heading = |s: &str| -> bool {
+        let t = s.trim();
+        let up = t.to_ascii_uppercase();
+        t.ends_with(':')
+            || t.ends_with('：')
+            || matches!(
+                t,
+                "技术要求" | "设计说明" | "施工说明" | "说明" | "总说明" | "附注" | "注"
+            )
+            || matches!(
+                up.as_str(),
+                "NOTES" | "NOTE" | "GENERAL NOTES" | "SPECIFICATIONS"
+            )
+    };
     let is_short_heading_led_note = |ls: &[String]| -> bool {
         if ls.len() < 2 {
             return false;
         }
         let l0 = ls[0].trim();
         let l1 = ls[1].trim();
-        let l0_heading = l0.ends_with(':') || l0.ends_with('：');
-        let l1_numbered = l1.starts_with("1.")
-            || l1.starts_with("1、")
-            || l1.starts_with("(1)")
-            || l1.starts_with("（1）")
-            || l1.starts_with('①')
-            || l1.starts_with("- ")
-            || l1.starts_with("• ");
-        l0_heading || l1_numbered
+        is_plain_note_heading(l0)
+            || starts_numbered_1(l1)
+            || (starts_numbered_1(l0) && starts_numbered_2(l1))
     };
     for (idx, item) in texts.iter().enumerate() {
         if used[idx] || item.etype == "ACAD_TABLE_CELL" || item.etype == "ACAD_TABLE_FIELD" {
@@ -14107,6 +14264,33 @@ pub fn stats_impl_with_gap_tol(
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
 ) -> Result<StatsOutput, String> {
+    stats_impl_with_all_opts(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        layer_filter,
+        region_bbox,
+        unit_arg,
+        scale_arg,
+        include_nonplot_layers,
+        gap_tol,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stats_impl_with_all_opts(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    layer_filter: Option<&str>,
+    region_bbox: Option<(f64, f64, f64, f64)>,
+    unit_arg: Option<&str>,
+    scale_arg: Option<f64>,
+    include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
+    include_occluded: bool,
+) -> Result<StatsOutput, String> {
     if let Some(gt) = gap_tol {
         if !gt.is_finite() || gt < 0.0 {
             return Err(format!("InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"));
@@ -14169,12 +14353,13 @@ pub fn stats_impl_with_gap_tol(
     let stats_xref_status = fidelity_ext::collect_xref_status_rs(&cached.doc, Path::new(path_str));
     drop(cached);
 
-    let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol_opts(
+    let loop_summary = crate::scene_ir::compute_closed_loops_with_all_opts(
         &scene,
         &layers_vec,
         norm_region,
         gap_tol,
         include_nonplot_layers,
+        include_occluded,
     );
 
     struct BlkAcc {
@@ -14206,7 +14391,7 @@ pub fn stats_impl_with_gap_tol(
     };
 
     for ent in &scene.entities {
-        if ent.occluded_by_wipeout {
+        if !include_occluded && ent.occluded_by_wipeout {
             continue;
         }
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
@@ -14337,6 +14522,7 @@ pub fn stats_impl_with_gap_tol(
                 &loop_summary.rows,
                 scene.units.insunits_code,
                 scene.units.to_meters,
+                &declared_unit_vote,
                 area_scale,
             )
         } else {
@@ -15077,11 +15263,17 @@ fn probe_file(py: Python<'_>, path: String) -> PyResult<String> {
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true))]
-fn inspect_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -> PyResult<String> {
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, include_occluded=false))]
+fn inspect_file(
+    py: Python<'_>,
+    path: String,
+    layout: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let out = py.allow_threads(|| {
-        let res = inspect_impl(&path, &layout_owned, auto_rotate)?;
+        let res = inspect_impl_with_opts(&path, &layout_owned, auto_rotate, include_occluded)?;
         let vis = res.visible_entities;
         let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
         drop(res);
@@ -15093,7 +15285,7 @@ fn inspect_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None, include_occluded=false))]
 #[allow(clippy::too_many_arguments)]
 fn stats_file(
     py: Python<'_>,
@@ -15106,11 +15298,12 @@ fn stats_file(
     scale: Option<f64>,
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
+    include_occluded: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
-        let res = stats_impl_with_gap_tol(
+        let res = stats_impl_with_all_opts(
             &path,
             &layout_owned,
             auto_rotate,
@@ -15120,6 +15313,7 @@ fn stats_file(
             scale,
             include_nonplot_layers,
             gap_tol,
+            include_occluded,
         )?;
         let vis = res.total_visible_entities;
         let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
@@ -15945,7 +16139,7 @@ fn block_instances_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None))]
+#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None, include_occluded=false))]
 #[allow(clippy::too_many_arguments)]
 fn loops_file(
     py: Python<'_>,
@@ -15961,6 +16155,7 @@ fn loops_file(
     scale: Option<f64>,
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
+    include_occluded: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -15975,7 +16170,7 @@ fn loops_file(
     let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs_with_gap_tol(
+            scene_ir::extract_closed_loops_rs_with_all_opts(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -15988,6 +16183,7 @@ fn loops_file(
                 scale,
                 include_nonplot_layers,
                 gap_tol,
+                include_occluded,
             )
         }));
         match res {

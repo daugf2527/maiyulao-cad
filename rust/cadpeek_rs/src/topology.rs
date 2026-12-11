@@ -1237,6 +1237,10 @@ pub struct DiffOutcome {
     pub representation_only_changes: Vec<DiffItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alignment: Option<DiffAlignmentInfo>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 /// Continuous unquantized geometry summary for translation-invariant R*-tree tolerance
@@ -3041,8 +3045,13 @@ pub fn diff_impl_opts_with_theme(
 ) -> Result<DiffOutcome, String> {
     let pa_path = Path::new(path_a);
     let pb_path = Path::new(path_b);
-    let (doc_a, _) = crate::load_cad_doc(pa_path)?;
-    let (doc_b, _) = crate::load_cad_doc(pb_path)?;
+    let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
+    let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
+    let mut diff_degraded_reasons: Vec<String> = Vec::new();
+    let xref_a = crate::fidelity_ext::collect_xref_status_rs(&doc_a, pa_path);
+    let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
+    crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
+    crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_b, &xref_b);
     // First probe doc_b scale to choose continuous scale-adaptive quantization step (meters/inches vs mm)
     let (_la_probe, _eb_probe, scale_b) =
         extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, 10.0)?;
@@ -3164,13 +3173,13 @@ pub fn diff_impl_opts_with_theme(
             .then_with(|| a.4.cmp(&b.4))
     });
     let q_eps = (1.0 / q_step).max(1e-6);
-    let eff_unchanged_tol = if let Some(eps) = align_match_eps {
-        eps
-    } else if let Some(t) = tol_opt.filter(|v| v.is_finite() && *v > 0.0) {
-        // Unconditionally honor explicit positive finite `--tol` (`P0-4`, `BOMB-3`):
+    let eff_unchanged_tol = if let Some(t) = tol_opt.filter(|v| v.is_finite() && *v > 0.0) {
+        // Explicit positive finite `--tol` takes strict precedence over `--auto-align` heuristic eps (`P0-4`, `P1-G`):
         // subtract a tiny relative margin so displacements strictly `< tol` are unchanged
         // while exact boundary edits (`dist == tol`) are still flagged as modified.
         (t * (1.0 - 1e-9)).max(q_eps.min(t))
+    } else if let Some(eps) = align_match_eps {
+        eps
     } else {
         q_eps
     };
@@ -3481,6 +3490,7 @@ pub fn diff_impl_opts_with_theme(
         out_jpg = Some(jpg_p.to_string());
     }
 
+    let diff_degraded = !diff_degraded_reasons.is_empty();
     Ok(DiffOutcome {
         ok: true,
         file_a: path_a.to_string(),
@@ -3500,6 +3510,8 @@ pub fn diff_impl_opts_with_theme(
         total_changes,
         representation_only_changes,
         alignment,
+        degraded: diff_degraded,
+        degraded_reasons: diff_degraded_reasons,
     })
 }
 
@@ -3922,12 +3934,12 @@ mod tests {
         DxfWriter::new(&doc_b).write_to_file(&pb).unwrap();
 
         // Without --auto-align: complete mismatch (0 unchanged)
-        let raw = diff_impl_with_opts(
+        let raw = diff_impl_opts(
             pa.to_str().unwrap(),
             pb.to_str().unwrap(),
             "Model",
             false,
-            500.0,
+            None,
             None,
             None,
             false,
@@ -3936,13 +3948,13 @@ mod tests {
         assert_eq!(raw.unchanged, 0);
         assert!(raw.alignment.is_none());
 
-        // With --auto-align: recovers scale=1000, rot=90°, 0 false positives, detects ONLY the 2 real edits!
-        let aligned = diff_impl_with_opts(
+        // With --auto-align (default scale-adaptive tol): recovers scale=1000, rot=90°, 0 false positives, detects ONLY the 2 real edits!
+        let aligned = diff_impl_opts(
             pa.to_str().unwrap(),
             pb.to_str().unwrap(),
             "Model",
             false,
-            500.0,
+            None,
             None,
             None,
             true,
@@ -3958,6 +3970,21 @@ mod tests {
         assert_eq!(aligned.removed, 0, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
         assert_eq!(aligned.modified, 2, "changes={:?}", aligned.changes.iter().map(|c| (&c.status, &c.entity_type, &c.detail)).collect::<Vec<_>>());
         assert_eq!(aligned.unchanged, aligned.total_a - 2);
+
+        // Explicit `--tol 300.0` takes strict precedence over `--auto-align`'s heuristic eps (`P1-G`):
+        // the 250mm partition shift is within 300.0mm, leaving only the text edit (`ROOM-101` -> `ROOM-102`).
+        let aligned_explicit_tol = diff_impl_with_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            300.0,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(aligned_explicit_tol.modified, 1);
     }
 
     #[test]

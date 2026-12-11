@@ -33,12 +33,20 @@ def main():
     ap.add_argument("--quick", action="store_true")
     ap.add_argument("--set", default=None)
     a = ap.parse_args()
-    sets = ["public"] + ([a.set] if a.set else [])
-    ok = True
-    # Verify dev/holdout split disjointness automatically when local disjoint lists exist
     eval_data_dir = Path(os.environ.get("CADPEEK_EVAL_DATA", Path.home() / ".config" / "cadpeek-eval"))
     dev_dj = eval_data_dir / "dev_disjoint.txt"
     hold_dj = eval_data_dir / "holdout_disjoint.txt"
+    selected_set = a.set
+    # Default private split resolution prefers the verified zero-overlap disjoint lists (`P1-E`).
+    if selected_set == "dev" and dev_dj.is_file():
+        selected_set = "dev_disjoint"
+    elif selected_set == "holdout" and hold_dj.is_file():
+        selected_set = "holdout_disjoint"
+    elif selected_set is None and not a.quick and dev_dj.is_file():
+        selected_set = "dev_disjoint"
+    sets = ["public"] + ([selected_set] if selected_set else [])
+    ok = True
+    # Verify dev/holdout split disjointness automatically when local disjoint lists exist
     if dev_dj.is_file() and hold_dj.is_file():
         ok &= step(
             "split_disjoint",

@@ -30,7 +30,7 @@ use _rust_core::render::{
     RenderOutcome,
 };
 use _rust_core::scene_ir::{
-    clear_scene_cache, extract_closed_loops_rs_with_gap_tol, list_block_instances_rs_opts,
+    clear_scene_cache, extract_closed_loops_rs_with_all_opts, list_block_instances_rs_opts,
     list_block_instances_rs_paged, query_scene_entities_rs_with_text_paged_opts,
     BlockInstancesResult,
 };
@@ -40,11 +40,10 @@ use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, G
 use _rust_core::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
-    inspect_doc_rs, inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
-    load_cad_doc_cached_with_hit, maybe_trim_heap, resolve_measure_layout_with_reason,
-    search_file_rs_filtered_paged, stats_impl_with_gap_tol, InspectOutput, BUILD_GIT_HEAD,
-    BUILD_ID, BUILD_SRC_HASH,
-    CORE_VERSION,
+    inspect_doc_rs_with_opts, inspect_impl_with_opts, list_target_layouts_for_all_file,
+    load_cad_doc_cached, load_cad_doc_cached_with_hit, maybe_trim_heap,
+    resolve_measure_layout_with_reason, search_file_rs_filtered_paged, stats_impl_with_all_opts,
+    InspectOutput, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION,
 };
 use clap::{Args, Parser, Subcommand};
 
@@ -192,6 +191,9 @@ struct InspectArgs {
     /// Include entity_rows in --json output (omitted by default even with --full)
     #[arg(long)]
     include_entities: bool,
+    /// Include texts occluded behind higher-draw-order WIPEOUT masks
+    #[arg(long)]
+    include_occluded: bool,
     /// Max items for texts, dims, and callout_clusters in default summary --json mode
     #[arg(long, default_value_t = 80)]
     max_texts: usize,
@@ -681,6 +683,9 @@ AI AGENT NOTES:
         /// Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations
         #[arg(long)]
         include_nonplot_layers: bool,
+        /// Include entities occluded behind higher-draw-order WIPEOUT masks in area/length/loop calculations
+        #[arg(long)]
+        include_occluded: bool,
         /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
         #[arg(long)]
         gap_tol: Option<f64>,
@@ -1350,12 +1355,14 @@ fn format_inspect_json(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_all_layouts_payload(
     file: &str,
     preview_out: Option<&RenderOutcome>,
     fields: Option<&str>,
     full: bool,
     include_entities: bool,
+    include_occluded: bool,
     max_texts: usize,
     no_rotate: bool,
 ) -> Result<(InspectOutput, Value), String> {
@@ -1367,7 +1374,7 @@ fn inspect_all_layouts_payload(
     let mut primary_res: Option<InspectOutput> = None;
     let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
-        let res = inspect_impl(file, lay, !no_rotate)?;
+        let res = inspect_impl_with_opts(file, lay, !no_rotate, include_occluded)?;
         let mut obj_val =
             format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
         if wants_frames && res.visible_entities > 0 {
@@ -1865,9 +1872,10 @@ fn execute_stats_cmd(
     csv_dir: Option<&str>,
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
+    include_occluded: bool,
     json: bool,
 ) -> Result<(), String> {
-    let res = stats_impl_with_gap_tol(
+    let res = stats_impl_with_all_opts(
         file,
         layout,
         !no_rotate,
@@ -1877,6 +1885,7 @@ fn execute_stats_cmd(
         scale,
         include_nonplot_layers,
         gap_tol,
+        include_occluded,
     )?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
@@ -1947,9 +1956,10 @@ fn execute_loops_cmd(
     scale: Option<f64>,
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
+    include_occluded: bool,
     json: bool,
 ) -> Result<(), String> {
-    let res = extract_closed_loops_rs_with_gap_tol(
+    let res = extract_closed_loops_rs_with_all_opts(
         file,
         layout,
         !no_rotate,
@@ -1962,6 +1972,7 @@ fn execute_loops_cmd(
         scale,
         include_nonplot_layers,
         gap_tol,
+        include_occluded,
     )?;
     if json {
         print_json_pretty(&res)?;
@@ -2413,6 +2424,7 @@ fn run() -> Result<(), String> {
                 fields,
                 full,
                 include_entities,
+                include_occluded,
                 max_texts,
                 budget_tokens,
                 out,
@@ -2461,6 +2473,7 @@ fn run() -> Result<(), String> {
                     fields.as_deref(),
                     full,
                     include_entities,
+                    include_occluded,
                     max_texts,
                     no_rotate,
                 )?;
@@ -2495,12 +2508,13 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
-                let res = inspect_doc_rs(
+                let res = inspect_doc_rs_with_opts(
                     &file,
                     &cached.doc,
                     cached.probe.clone(),
                     &layout,
                     !no_rotate,
+                    include_occluded,
                 )?;
                 let preview_out = if let Some(ref p) = preview {
                     Some(render_file_ex(
@@ -3110,6 +3124,7 @@ fn run() -> Result<(), String> {
             unit,
             scale,
             include_nonplot_layers,
+            include_occluded,
             gap_tol,
             csv_dir,
             offset,
@@ -3197,7 +3212,7 @@ fn run() -> Result<(), String> {
                         )?;
                         let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                         if loops {
-                            let res = extract_closed_loops_rs_with_gap_tol(
+                            let res = extract_closed_loops_rs_with_all_opts(
                                 &file,
                                 lay,
                                 !no_rotate,
@@ -3210,6 +3225,7 @@ fn run() -> Result<(), String> {
                                 scale,
                                 include_nonplot_layers,
                                 gap_tol,
+                                include_occluded,
                             )?;
                             total_net_area_cad = match (total_net_area_cad, res.total_net_area) {
                                 (Some(acc), Some(v)) => Some(acc + v),
@@ -3217,7 +3233,7 @@ fn run() -> Result<(), String> {
                             };
                             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
                         } else {
-                            let res = stats_impl_with_gap_tol(
+                            let res = stats_impl_with_all_opts(
                                 &file,
                                 lay,
                                 !no_rotate,
@@ -3227,6 +3243,7 @@ fn run() -> Result<(), String> {
                                 scale,
                                 include_nonplot_layers,
                                 gap_tol,
+                                include_occluded,
                             )?;
                             total_net_area_cad = match (total_net_area_cad, res.total_net_area) {
                                 (Some(acc), Some(v)) => Some(acc + v),
@@ -3286,6 +3303,7 @@ fn run() -> Result<(), String> {
                         scale,
                         include_nonplot_layers,
                         gap_tol,
+                        include_occluded,
                         json,
                     )?;
                 } else if instances {
@@ -3313,6 +3331,7 @@ fn run() -> Result<(), String> {
                         csv_dir.as_deref(),
                         include_nonplot_layers,
                         gap_tol,
+                        include_occluded,
                         json,
                     )?;
                 }
@@ -3492,6 +3511,7 @@ fn run() -> Result<(), String> {
                 None,
                 false,
                 gap_tol,
+                false,
                 json,
             )?;
         }
@@ -3679,6 +3699,7 @@ fn run() -> Result<(), String> {
                     csv_dir.as_deref(),
                     false,
                     None,
+                    false,
                     json,
                 )?;
             }

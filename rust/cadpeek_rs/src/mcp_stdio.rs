@@ -1299,6 +1299,7 @@ fn run_stats_or_instances_tool(
     let scale = args.get("scale").and_then(|v| v.as_f64());
     let csv_dir = opt_str(args, "csv_dir");
     let include_nonplot_layers = opt_bool(args, "include_nonplot_layers", false);
+    let include_occluded = opt_bool(args, "include_occluded", false);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
 
     if layout.eq_ignore_ascii_case("all") {
@@ -1353,7 +1354,7 @@ fn run_stats_or_instances_tool(
         let mut total_linear_length = 0.0_f64;
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
-            let res = crate::stats_impl_with_gap_tol(
+            let res = crate::stats_impl_with_all_opts(
                 file,
                 lay,
                 !no_rotate,
@@ -1363,6 +1364,7 @@ fn run_stats_or_instances_tool(
                 scale,
                 include_nonplot_layers,
                 gap_tol,
+                include_occluded,
             )?;
             total_net_area = match (total_net_area, res.total_net_area) {
                 (Some(acc), Some(v)) => Some(acc + v),
@@ -1407,7 +1409,7 @@ fn run_stats_or_instances_tool(
             .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
 
-    let res = crate::stats_impl_with_gap_tol(
+    let res = crate::stats_impl_with_all_opts(
         file,
         layout,
         !no_rotate,
@@ -1417,6 +1419,7 @@ fn run_stats_or_instances_tool(
         scale,
         include_nonplot_layers,
         gap_tol,
+        include_occluded,
     )?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
@@ -1478,6 +1481,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     let unit = opt_str(args, "unit");
     let scale = args.get("scale").and_then(|v| v.as_f64());
     let include_nonplot_layers = opt_bool(args, "include_nonplot_layers", false);
+    let include_occluded = opt_bool(args, "include_occluded", false);
     let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
 
     if layout.eq_ignore_ascii_case("all") {
@@ -1487,7 +1491,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let res = crate::scene_ir::extract_closed_loops_rs_with_gap_tol(
+            let res = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
                 file,
                 lay,
                 !no_rotate,
@@ -1500,6 +1504,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
                 scale,
                 include_nonplot_layers,
                 gap_tol,
+                include_occluded,
             )?;
             total_net_area = match (total_net_area, res.total_net_area) {
                 (Some(acc), Some(v)) => Some(acc + v),
@@ -1527,7 +1532,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
-    let res = crate::scene_ir::extract_closed_loops_rs_with_gap_tol(
+    let res = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
         file,
         layout,
         !no_rotate,
@@ -1540,6 +1545,7 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         scale,
         include_nonplot_layers,
         gap_tol,
+        include_occluded,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
 }
@@ -2419,6 +2425,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "unit": { "type": "string", "enum": ["auto", "mm", "cm", "m", "in", "ft"], "default": "auto", "description": "Explicit drawing length unit override" },
                     "scale": { "type": "number", "description": "Optional linear scale multiplier (e.g. 20 for 1:20 detail view)" },
                     "include_nonplot_layers": { "type": "boolean", "default": false, "description": "Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations" },
+                    "include_occluded": { "type": "boolean", "default": false, "description": "Include entities occluded behind higher-draw-order WIPEOUT masks in area/length/loop calculations" },
                     "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv" },
@@ -2604,6 +2611,7 @@ fn mcp_tool_definitions() -> Value {
                     "instances": { "type": "boolean", "default": false, "description": "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes" },
                     "block_filter": { "type": "string", "description": "Filter block instances by name substring when instances=true" },
                     "include_nonplot_layers": { "type": "boolean", "default": false, "description": "Include non-plotting layers (Defpoints / Layer.plot=false) in area calculations" },
+                    "include_occluded": { "type": "boolean", "default": false, "description": "Include entities occluded behind higher-draw-order WIPEOUT masks in area calculations" },
                     "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination when instances=true" },
                     "limit": { "type": "integer", "default": 500, "description": "Max block instances to return when instances=true (0 = unlimited)" },
@@ -2626,6 +2634,7 @@ fn mcp_tool_definitions() -> Value {
                     "min_area": { "type": "number", "default": 0.0, "description": "Minimum polygon area in CAD squared units" },
                     "include_vertices": { "type": "boolean", "default": true, "description": "Include polygon vertices on each loop" },
                     "include_nonplot_layers": { "type": "boolean", "default": false, "description": "Include non-plotting layers (Defpoints / Layer.plot=false) in loop calculations" },
+                    "include_occluded": { "type": "boolean", "default": false, "description": "Include entities occluded behind higher-draw-order WIPEOUT masks in loop calculations" },
                     "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "limit": { "type": "integer", "default": 200, "description": "Max loops to return (0 = unlimited)" }
                 },

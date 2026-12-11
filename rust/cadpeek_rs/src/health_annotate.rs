@@ -1142,7 +1142,8 @@ pub fn annotate_review_dxf_with_full_opts(
         .map(|s| s.eq_ignore_ascii_case("dwg"))
         .unwrap_or(false);
 
-    let (doc_arc, _probe, _) = load_cached_doc(in_p)?;
+    let (doc_arc, probe, _) = load_cached_doc(in_p)?;
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
     let mut doc = (*doc_arc).clone();
     let orig_version = doc.version;
     // Only auto-upgrade to UTF-8 R2013 for DXF outputs; for DWG outputs, never silently mutate
@@ -1286,6 +1287,10 @@ pub fn annotate_review_dxf_with_full_opts(
 
     let mut degraded = false;
     let mut degraded_reasons: Vec<String> = Vec::new();
+    crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
+    if !degraded_reasons.is_empty() {
+        degraded = true;
+    }
 
     let (omitted_arch_records, write_warnings) = if is_dwg_out {
         let has_non_ascii_note = !target_layer.is_ascii()

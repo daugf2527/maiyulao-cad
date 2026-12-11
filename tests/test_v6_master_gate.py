@@ -614,3 +614,120 @@ def test_v6_1_qa_closure_regressions(tmp_path: Path):
     assert jh["inspect"]["degraded"] is True
     assert any("xref_blocked_by_sandbox" in r for r in jh["inspect"].get("degraded_reasons") or [])
 
+
+def test_v6_2_qa_closure_regressions(tmp_path: Path):
+    """Permanent CI regression gate for v6.2 QA fixes (P0-A/B, P1-C..G)."""
+    # 1. GB unit note with topic header ("图中尺寸单位高程、桩号以m计，其余均以cm计") + coordinate note
+    d1 = ezdxf.new("R2018", setup=True)
+    d1.header["$INSUNITS"] = 4
+    m1 = d1.modelspace()
+    m1.add_lwpolyline([(0, 0), (1000, 0), (1000, 1000), (0, 1000)], close=True)
+    for i in range(2):
+        m1.add_linear_dim(
+            base=(0, -80 * (i + 1)), p1=(0, 0), p2=(1000, 0), dimstyle="Standard", override={"dimtxt": 25}
+        ).render()
+    m1.add_mtext("说明：\\P1、图中尺寸单位高程、桩号以m计，其余均以cm计；", dxfattribs={"insert": (0, 1200), "char_height": 25})
+    f1 = tmp_path / "v62_gb_note.dxf"
+    d1.saveas(f1)
+    _, _, _, j1 = _run_cli("measure", f1, "--json")
+    assert j1["total_net_area_m2"] == pytest.approx(100.0, rel=1e-3)
+
+    d1b = ezdxf.new("R2018", setup=True)
+    d1b.header["$INSUNITS"] = 0
+    m1b = d1b.modelspace()
+    m1b.add_lwpolyline([(0, 0), (2000, 0), (2000, 1000), (0, 1000)], close=True)
+    for i in range(2):
+        m1b.add_linear_dim(
+            base=(0, -80 * (i + 1)), p1=(0, 0), p2=(2000, 0), dimstyle="Standard", override={"dimtxt": 40}
+        ).render()
+    m1b.add_mtext("1. 本图坐标、高程均以m计，其余结构尺寸均以mm计。", dxfattribs={"insert": (0, 1300), "char_height": 40})
+    f1b = tmp_path / "v62_coord_note.dxf"
+    d1b.saveas(f1b)
+    _, _, _, j1b = _run_cli("measure", f1b, "--json")
+    assert j1b["total_net_area_m2"] == pytest.approx(2.0, rel=1e-3)
+
+    # 2. scale_zones honors text-declared cm unit over $INSUNITS=4
+    d2 = ezdxf.new("R2018", setup=True)
+    d2.header["$INSUNITS"] = 4
+    m2 = d2.modelspace()
+    m2.add_mtext("总说明：本图尺寸均以厘米计。", dxfattribs={"insert": (0, 2500), "char_height": 40})
+    m2.add_lwpolyline([(0, 0), (1000, 0), (1000, 1000), (0, 1000)], close=True)
+    for i in range(3):
+        m2.add_linear_dim(base=(0, -100 * (i + 1)), p1=(0, 0), p2=(1000, 0), override={"dimlfac": 1.0, "dimtxt": 30}).render()
+    m2.add_lwpolyline([(4000, 0), (6000, 0), (6000, 2000), (4000, 2000)], close=True)
+    for i in range(2):
+        m2.add_linear_dim(base=(4000, -100 * (i + 1)), p1=(4000, 0), p2=(6000, 0), override={"dimlfac": 0.1, "dimtxt": 30}).render()
+    f2 = tmp_path / "v62_sz_cm.dxf"
+    d2.saveas(f2)
+    _, _, _, j2 = _run_cli("measure", f2, "--json")
+    sz2 = j2.get("scale_zones") or []
+    assert len(sz2) == 2
+    assert sz2[0]["net_area_m2"] == pytest.approx(100.0, rel=1e-3)
+    assert sz2[1]["net_area_m2"] == pytest.approx(4.0, rel=1e-3)
+
+    # 3. Double-pinch holes + interior T-partition wall (degree-3 vertices) keeps net=18000.0
+    d3 = ezdxf.new("R2018", setup=True)
+    m3 = d3.modelspace()
+    for a, b in [
+        ((0, 0), (50, 0)), ((50, 0), (100, 0)), ((100, 0), (200, 0)),
+        ((200, 0), (200, 100)),
+        ((200, 100), (100, 100)), ((100, 100), (50, 100)), ((50, 100), (0, 100)),
+        ((0, 100), (0, 0)),
+        ((50, 0), (50, 100)),
+        ((100, 0), (120, 25)), ((120, 25), (100, 50)), ((100, 50), (80, 25)), ((80, 25), (100, 0)),
+        ((100, 50), (120, 75)), ((120, 75), (100, 100)), ((100, 100), (80, 75)), ((80, 75), (100, 50)),
+    ]:
+        m3.add_line(a, b)
+    f3 = tmp_path / "v62_twall_pinch.dxf"
+    d3.saveas(f3)
+    _, _, _, j3 = _run_cli("measure", f3, "--json")
+    assert j3["total_net_area"] == pytest.approx(18000.0, abs=1.0)
+
+    # 4. Tiny corner WIPEOUT patches (<0.05% coverage) must NOT erase 100x100 room
+    d4 = ezdxf.new("R2018", setup=True)
+    m4 = d4.modelspace()
+    m4.add_lwpolyline([(0, 0), (100, 0), (100, 100), (0, 100)], close=True)
+    for px, py in [(0, 0), (100, 0), (100, 100), (0, 100), (50, 50)]:
+        m4.add_wipeout([(px - 0.5, py - 0.5), (px + 0.5, py - 0.5), (px + 0.5, py + 0.5), (px - 0.5, py + 0.5)])
+    f4 = tmp_path / "v62_tiny_wipeouts.dxf"
+    d4.saveas(f4)
+    _, _, _, j4 = _run_cli("measure", f4, "--json")
+    assert j4["total_gross_area"] == pytest.approx(10000.0, abs=1.0)
+
+    # 5. Legal in-sandbox sibling XREF loads & annotate/diff propagate xref_blocked_by_sandbox
+    proj = tmp_path / "proj_sib"
+    (proj / "sub").mkdir(parents=True)
+    (proj / "shared").mkdir(parents=True)
+    dg = ezdxf.new("R2018"); dg.modelspace().add_text("SIBLING_OK", dxfattribs={"insert": (10, 10), "height": 5}); dg.saveas(proj / "shared" / "grid.dxf")
+    dc = ezdxf.new("R2018"); dc.add_xref_def("../shared/grid.dxf", "GRID_X"); dc.modelspace().add_blockref("GRID_X", (0, 0)); dc.saveas(proj / "sub" / "child.dxf")
+    dh = ezdxf.new("R2018"); dh.add_xref_def("sub/child.dxf", "CHILD_X"); dh.modelspace().add_blockref("CHILD_X", (0, 0)); dh.saveas(proj / "host.dxf")
+    _, _, _, jq_sib = _run_cli("query", proj / "host.dxf", "--type", "ANY_TEXT", "--json")
+    assert "SIBLING_OK" in [e.get("text") for e in (jq_sib or {}).get("entities") or []]
+
+    sub_b = tmp_path / "sub_blk"; sub_b.mkdir()
+    d_out = ezdxf.new("R2018"); d_out.modelspace().add_circle((10, 10), 5); d_out.saveas(tmp_path / "ext_blk.dxf")
+    d_bh = ezdxf.new("R2018"); d_bh.add_xref_def("../ext_blk.dxf", "EBLK"); d_bh.modelspace().add_blockref("EBLK", (0, 0)); d_bh.modelspace().add_line((0, 0), (10, 0))
+    f_bh = sub_b / "host.dxf"; d_bh.saveas(f_bh)
+    _, _, _, j_ann = _run_cli("annotate", f_bh, "-o", tmp_path / "ann.dxf", "--note", "1,1,chk", "--json")
+    assert any("xref_blocked_by_sandbox" in r for r in (j_ann or {}).get("degraded_reasons") or [])
+
+    # 6. 2-line numbered technical note + German ATTRIB lexicon ablation preserving BNF scale 1:25
+    d6 = ezdxf.new("R2018", setup=True)
+    bk = d6.blocks.new("TB_DE")
+    bk.add_attdef("ZEICHNUNGSNUMMER", (350, 20), dxfattribs={"height": 4.0, "prompt": "Zeichnungs-Nr."})
+    bk.add_attdef("MASSTAB", (350, 10), dxfattribs={"height": 4.0, "prompt": "Massstab"})
+    d6.modelspace().add_lwpolyline([(0, 0), (420, 0), (420, 297), (0, 297)], close=True)
+    br = d6.modelspace().add_blockref("TB_DE", (0, 0))
+    br.add_attrib("ZEICHNUNGSNUMMER", "DIN-999", (350, 20), dxfattribs={"height": 4.0})
+    br.add_attrib("MASSTAB", "1:25", (350, 10), dxfattribs={"height": 4.0})
+    d6.modelspace().add_mtext("1. 未注圆角R3\\P2. 去毛刺锐边", dxfattribs={"insert": (40, 220), "char_height": 5.0})
+    f6 = tmp_path / "v62_note_ablation.dxf"
+    d6.saveas(f6)
+    _, _, _, j6_on = _run_cli("inspect", f6, "--json", env_extra={"MAIYULAO_DISABLE_DOMAIN_LEXICONS": "0"})
+    _, _, _, j6_off = _run_cli("inspect", f6, "--json", env_extra={"MAIYULAO_DISABLE_DOMAIN_LEXICONS": "1"})
+    assert len(j6_on["inspect"]["design_notes"]) >= 1
+    assert j6_on["inspect"]["title_block"]["drawing_no"] == "DIN-999"
+    assert j6_off["inspect"]["title_block"]["drawing_no"] is None
+    assert j6_off["inspect"]["title_block"]["scale"] == "1:25"
+
+

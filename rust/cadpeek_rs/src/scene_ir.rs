@@ -1685,6 +1685,10 @@ pub struct BlockInstancesResult {
     pub returned: usize,
     pub truncated: bool,
     pub next_offset: Option<usize>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
     pub instances: Vec<BlockInstanceRow>,
 }
 
@@ -5356,38 +5360,56 @@ fn polygon_edges_intersect_bbox(poly: &[[f64; 2]], bbox: [f64; 4]) -> bool {
     false
 }
 
-/// Fast O(N) check whether `doc` contains at least one `WIPEOUT` entity in any space or block.
-pub(crate) fn doc_has_any_wipeout(doc: &CadDocument) -> bool {
+/// Fast O(N) check whether `doc` contains any `WIPEOUT` or external XREF block record (whose child
+/// drawing may contain `WIPEOUT` masks, `P1-D`).
+pub(crate) fn doc_has_any_wipeout_or_xref(doc: &CadDocument) -> bool {
     doc.block_records.iter().any(|br| {
-        br.entity_handles
-            .iter()
-            .any(|&h| matches!(doc.get_entity(h), Some(EntityType::Wipeout(_))))
+        br.flags.is_xref
+            || br.flags.is_xref_overlay
+            || !br.xref_path.trim().is_empty()
+            || br
+                .entity_handles
+                .iter()
+                .any(|&h| matches!(doc.get_entity(h), Some(EntityType::Wipeout(_))))
     })
 }
 
-/// Mark entities strictly behind higher-draw-order `WIPEOUT` masks (`V6-16`, `P1-7`).
+#[inline]
+fn bbox_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    w * h
+}
+
+/// Mark entities strictly behind higher-draw-order `WIPEOUT` masks (`V6-16`, `P1-7`, `P1-D`).
 ///
 /// Entities in `entities` are ordered in canonical AutoCAD draw order (`SortOrderIndex`),
 /// so index `i` is the draw rank. A non-`WIPEOUT` entity `e` at rank `i` is marked
 /// `occluded_by_wipeout = true` iff higher-rank same-space `WIPEOUT` mask(s) (either a single
-/// polygon or the geometric union of >= 2 adjacent/tiled masks) cover `e`'s center AND at least
-/// 8/9 bbox grid probes (or >= 95% of polyline vertices).
+/// polygon or the geometric union of >= 2 adjacent/tiled masks) satisfy the area lower-bound
+/// guard AND achieve >= 85% dense interior/segment coverage (immune to tiny corner stickers
+/// while remaining seam-safe across tiled WIPEOUT boundaries).
 fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
     struct WipeoutMask {
         rank: usize,
         space: String,
         bbox: [f64; 4],
+        area: f64,
         pts: Vec<[f64; 2]>,
     }
     let mut masks: Vec<WipeoutMask> = Vec::new();
     for (rank, ent) in entities.iter().enumerate() {
         if ent.etype == "WIPEOUT" && ent.points.len() >= 3 {
-            masks.push(WipeoutMask {
-                rank,
-                space: ent.space.clone(),
-                bbox: ent.bbox,
-                pts: ent.points.clone(),
-            });
+            let area = contour_signed_area(&ent.points).abs();
+            if area > 1e-12 {
+                masks.push(WipeoutMask {
+                    rank,
+                    space: ent.space.clone(),
+                    bbox: ent.bbox,
+                    area,
+                    pts: ent.points.clone(),
+                });
+            }
         }
     }
     if masks.is_empty() {
@@ -5406,6 +5428,82 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
         .collect();
     let mask_tree = RTree::bulk_load(rtree_items);
 
+    let eval_entity_coverage = |ent: &SceneEntity, pt_in_mask: &dyn Fn([f64; 2]) -> bool| -> bool {
+        let bb = ent.bbox;
+        let bw = (bb[2] - bb[0]).max(0.0);
+        let bh = (bb[3] - bb[1]).max(0.0);
+        if ent.closed && ent.points.len() >= 3 && ent.text.is_none() {
+            // Dense 5x5 interior grid clipped to the closed polygon (with vertex+midpoint fallback for thin shapes)
+            let fracs = [0.1, 0.3, 0.5, 0.7, 0.9];
+            let poly_eps = (bw.max(bh) * 1e-5).max(1e-6);
+            let mut total_pts = 0usize;
+            let mut inside_pts = 0usize;
+            for &fx in &fracs {
+                for &fy in &fracs {
+                    let p = [bb[0] + bw * fx, bb[1] + bh * fy];
+                    if point_in_or_on_polygon(p, &ent.points, poly_eps) {
+                        total_pts += 1;
+                        if pt_in_mask(p) {
+                            inside_pts += 1;
+                        }
+                    }
+                }
+            }
+            if total_pts >= 4 {
+                return inside_pts * 20 >= total_pts * 17; // >= 85%
+            }
+            // Fallback for very slender/diagonal closed contours: vertices + edge midpoints
+            let n = ent.points.len();
+            let step = (n / 32).max(1);
+            let mut tot = 0usize;
+            let mut hit = 0usize;
+            for i in (0..n).step_by(step) {
+                let p0 = ent.points[i];
+                let p1 = ent.points[(i + 1) % n];
+                let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                tot += 2;
+                if pt_in_mask(p0) {
+                    hit += 1;
+                }
+                if pt_in_mask(mid) {
+                    hit += 1;
+                }
+            }
+            return tot > 0 && hit * 20 >= tot * 17;
+        }
+        if ent.points.len() >= 2 && ent.text.is_none() {
+            // Open polyline/line: sample both endpoints AND interior segment points so tiny endpoint stickers cannot erase a line
+            let n_segs = ent.points.len() - 1;
+            let seg_step = (n_segs / 16).max(1);
+            let mut tot = 0usize;
+            let mut hit = 0usize;
+            for i in (0..n_segs).step_by(seg_step) {
+                let p0 = ent.points[i];
+                let p1 = ent.points[i + 1];
+                for &t in &[0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+                    let p = [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t];
+                    tot += 1;
+                    if pt_in_mask(p) {
+                        hit += 1;
+                    }
+                }
+            }
+            return tot > 0 && hit * 20 >= tot * 17;
+        }
+        // Text / point-like entity: 5x5 dense interior grid (seam-safe, no brittle single-center veto)
+        let fracs = [0.1, 0.3, 0.5, 0.7, 0.9];
+        let mut inside = 0usize;
+        for &fx in &fracs {
+            for &fy in &fracs {
+                let p = [bb[0] + bw * fx, bb[1] + bh * fy];
+                if pt_in_mask(p) {
+                    inside += 1;
+                }
+            }
+        }
+        inside >= 22 // >= 88%
+    };
+
     let mut occluded_cnt = 0usize;
     let mut higher_cands: Vec<usize> = Vec::new();
     for (rank, ent) in entities.iter_mut().enumerate() {
@@ -5413,9 +5511,15 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             continue;
         }
         let bb = ent.bbox;
+        let bw = (bb[2] - bb[0]).max(0.0);
+        let bh = (bb[3] - bb[1]).max(0.0);
+        let bbox_area = bw * bh;
+        let ent_area = if ent.closed && ent.area.is_finite() && ent.area > 0.0 {
+            ent.area
+        } else {
+            0.0
+        };
         let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
-        let cx = 0.5 * (bb[0] + bb[2]);
-        let cy = 0.5 * (bb[1] + bb[3]);
         higher_cands.clear();
         let mut is_occluded = false;
         for cand in mask_tree.locate_in_envelope_intersecting(env) {
@@ -5428,73 +5532,45 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             if !bbox_contained_in(bb, m.bbox, eps) {
                 continue;
             }
-            if !point_in_or_on_polygon([cx, cy], &m.pts, eps) {
+            if ent_area > 0.0 && m.area < ent_area * 0.85 {
                 continue;
             }
-            let covered = if ent.points.len() >= 2 && ent.text.is_none() {
-                let mut inside = 0usize;
-                for &p in &ent.points {
-                    if point_in_or_on_polygon(p, &m.pts, eps) {
-                        inside += 1;
-                    }
-                }
-                inside * 20 >= ent.points.len() * 19
-            } else {
-                let probes = [
-                    [cx, cy],
-                    [bb[0], bb[1]],
-                    [bb[2], bb[1]],
-                    [bb[2], bb[3]],
-                    [bb[0], bb[3]],
-                ];
-                let inside = probes
-                    .iter()
-                    .filter(|&&p| point_in_or_on_polygon(p, &m.pts, eps))
-                    .count();
-                inside >= 4
-            };
-            if covered {
+            let pt_in_single = |p: [f64; 2]| -> bool { point_in_or_on_polygon(p, &m.pts, eps) };
+            if eval_entity_coverage(ent, &pt_in_single) {
                 is_occluded = true;
                 break;
             }
         }
-        // Multi-tile union check (`P1-7`): if >= 2 higher-rank masks intersect `ent.bbox`, test point
-        // membership against the geometric union `U_k M_k` (`p in U_k M_k <=> exists k: p in M_k`).
+        // Multi-tile union check (`P1-7`, `P1-D`): area lower-bound guard + dense interior union coverage
         if !is_occluded && higher_cands.len() >= 2 {
-            let pt_in_union = |p: [f64; 2]| -> bool {
-                higher_cands.iter().any(|&mi| {
+            let overlap_area_ub: f64 = higher_cands
+                .iter()
+                .map(|&mi| {
                     let m = &masks[mi];
-                    let eps = ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5).max(1e-6);
-                    p[0] >= m.bbox[0] - eps
-                        && p[0] <= m.bbox[2] + eps
-                        && p[1] >= m.bbox[1] - eps
-                        && p[1] <= m.bbox[3] + eps
-                        && point_in_or_on_polygon(p, &m.pts, eps)
+                    m.area.min(bbox_intersection_area(bb, m.bbox))
                 })
+                .sum();
+            let area_guard_ok = if ent_area > 0.0 {
+                overlap_area_ub >= ent_area * 0.85
+            } else if ent.text.is_some() && bbox_area > 1e-12 {
+                overlap_area_ub >= bbox_area * 0.75
+            } else {
+                true
             };
-            if pt_in_union([cx, cy]) {
-                let covered = if ent.points.len() >= 2 && ent.text.is_none() {
-                    let mut inside = 0usize;
-                    for &p in &ent.points {
-                        if pt_in_union(p) {
-                            inside += 1;
-                        }
-                    }
-                    inside * 20 >= ent.points.len() * 19
-                } else {
-                    let xs = [bb[0], cx, bb[2]];
-                    let ys = [bb[1], cy, bb[3]];
-                    let mut inside = 0usize;
-                    for &x in &xs {
-                        for &y in &ys {
-                            if pt_in_union([x, y]) {
-                                inside += 1;
-                            }
-                        }
-                    }
-                    inside >= 8
+            if area_guard_ok {
+                let pt_in_union = |p: [f64; 2]| -> bool {
+                    higher_cands.iter().any(|&mi| {
+                        let m = &masks[mi];
+                        let eps =
+                            ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5).max(1e-6);
+                        p[0] >= m.bbox[0] - eps
+                            && p[0] <= m.bbox[2] + eps
+                            && p[1] >= m.bbox[1] - eps
+                            && p[1] <= m.bbox[3] + eps
+                            && point_in_or_on_polygon(p, &m.pts, eps)
+                    })
                 };
-                if covered {
+                if eval_entity_coverage(ent, &pt_in_union) {
                     is_occluded = true;
                 }
             }
@@ -5954,6 +6030,8 @@ pub fn list_block_instances_in_scene_paged(
         returned,
         truncated: has_more || scene.truncated,
         next_offset: if has_more { Some(slice_start + returned) } else { None },
+        degraded: false,
+        degraded_reasons: Vec::new(),
         instances,
     }
 }
@@ -5982,14 +6060,27 @@ pub fn list_block_instances_rs_paged(
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
     let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    Ok(list_block_instances_in_scene_paged(
+    let mut res = list_block_instances_in_scene_paged(
         &scene,
         block_filter,
         bbox,
         layer_filter,
         offset,
         limit,
-    ))
+    );
+    if let Ok(cached_doc) = crate::load_cad_doc_cached(path) {
+        let xref_status =
+            crate::fidelity_ext::collect_xref_status_rs(&cached_doc.doc, Path::new(path));
+        crate::append_doc_degraded_reasons(
+            &mut res.degraded_reasons,
+            &cached_doc.probe,
+            &xref_status,
+        );
+        if !res.degraded_reasons.is_empty() {
+            res.degraded = true;
+        }
+    }
+    Ok(res)
 }
 
 /// Public API 2 (explicit `auto_rotate`): List expanded block instances (including MINSERT & ATTRIBs).
@@ -6085,14 +6176,15 @@ fn node_open_segments_local_with_limits(
     segments: &[OpenSeg],
     snap_tol: f64,
     eps_len: f64,
-    budget_ms: u64,
+    budget_ms: Option<u64>,
     max_total_splits: usize,
+    max_pair_checks: Option<u64>,
 ) -> (Vec<OpenSeg>, Option<String>) {
     let n = segments.len();
     if n < 2 {
         return (segments.to_vec(), None);
     }
-    if budget_ms == 0 {
+    if budget_ms == Some(0) || max_pair_checks == Some(0) {
         return (
             segments.to_vec(),
             Some(format!(
@@ -6100,8 +6192,7 @@ fn node_open_segments_local_with_limits(
             )),
         );
     }
-    let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_millis(budget_ms);
+    let clock_budget = budget_ms.map(|ms| (std::time::Instant::now(), std::time::Duration::from_millis(ms)));
 
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
         .iter()
@@ -6146,7 +6237,7 @@ fn node_open_segments_local_with_limits(
     let mut total_splits: usize = 0;
     let mut pair_checks: u64 = 0;
     for i in 0..n {
-        if (i & 1023) == 0 && started.elapsed() >= budget {
+        if (i & 1023) == 0 && clock_budget.is_some_and(|(st, dur)| st.elapsed() >= dur) {
             return (
                 segments.to_vec(),
                 Some(format!(
@@ -6171,7 +6262,9 @@ fn node_open_segments_local_with_limits(
             }
             pair_checks += 1;
             if total_splits > max_total_splits
-                || ((pair_checks & 4_095) == 0 && started.elapsed() >= budget)
+                || max_pair_checks.is_some_and(|cap| pair_checks > cap)
+                || ((pair_checks & 4_095) == 0
+                    && clock_budget.is_some_and(|(st, dur)| st.elapsed() >= dur))
             {
                 return (
                     segments.to_vec(),
@@ -6567,8 +6660,9 @@ fn extract_cycles_from_open_segments_local(
         snap_tol,
         eps_len,
         eps_area,
-        noding_budget_ms(),
+        Some(noding_budget_ms()),
         20_000_000,
+        None,
     )
 }
 
@@ -6577,15 +6671,22 @@ fn extract_cycles_from_open_segments_local_with_limits(
     snap_tol: f64,
     eps_len: f64,
     eps_area: f64,
-    budget_ms: u64,
+    budget_ms: Option<u64>,
     max_total_splits: usize,
+    max_pair_checks: Option<u64>,
 ) -> (Vec<StitchedCycleLocal>, bool, Option<String>) {
     if segments.len() < 3 {
         return (Vec::new(), false, None);
     }
-    let (noded, budget_reason) =
-        node_open_segments_local_with_limits(segments, snap_tol, eps_len, budget_ms, max_total_splits);
-    if budget_reason.is_some() && max_total_splits < 20_000_000 {
+    let (noded, budget_reason) = node_open_segments_local_with_limits(
+        segments,
+        snap_tol,
+        eps_len,
+        budget_ms,
+        max_total_splits,
+        max_pair_checks,
+    );
+    if budget_reason.is_some() && (max_total_splits < 20_000_000 || max_pair_checks.is_some()) {
         crate::cad_trace!(
             "topo.planar_stitch",
             "input_segments" => segments.len(),
@@ -6749,7 +6850,12 @@ fn extract_cycles_from_open_segments_local_with_limits(
         signed_area: f64,
     }
     let mut raw_faces: Vec<RawPlanarFace> = Vec::new();
-    let mut he_to_face: HashMap<(usize, usize), usize> = HashMap::with_capacity(adj.len() * 4);
+    let mut comp_nodes: Vec<Vec<usize>> = vec![Vec::new(); comp_eulerian.len()];
+    for (nid, &cid) in comp_id.iter().enumerate() {
+        if cid != usize::MAX {
+            comp_nodes[cid].push(nid);
+        }
+    }
 
     for u in 0..nodes.len() {
         if adj[u].len() < 2 {
@@ -6763,7 +6869,6 @@ fn extract_cycles_from_open_segments_local_with_limits(
             let mut cur_v = v;
             let mut node_ids: Vec<usize> = Vec::new();
             let mut edge_steps: Vec<FaceEdgeStep> = Vec::new();
-            let mut half_edges: Vec<(usize, usize)> = Vec::new();
             let mut closed = false;
             let mut hit_cap = true;
             for _step in 0..max_cycle_steps {
@@ -6772,7 +6877,6 @@ fn extract_cycles_from_open_segments_local_with_limits(
                     break;
                 }
                 node_ids.push(cur_u);
-                half_edges.push((cur_u, cur_v));
                 let (key, dir_sign) = if cur_u < cur_v {
                     ((cur_u, cur_v), 1.0_f64)
                 } else {
@@ -6832,16 +6936,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
                 if cid == usize::MAX {
                     continue;
                 }
-                // Only retain unbounded (negative-area) faces for Eulerian components where dual-BFS
-                // needs `f_inf`; for non-Eulerian floorplans (with degree-3 T-junctions like dense
-                // wall grids), discard negative-area unbounded walks immediately in O(1)!
-                if signed_area > eps_area || (comp_eulerian[cid] && signed_area < -eps_area) {
-                    let fid = raw_faces.len();
-                    if comp_eulerian[cid] {
-                        for &he in &half_edges {
-                            he_to_face.insert(he, fid);
-                        }
-                    }
+                if signed_area > eps_area || signed_area < -eps_area {
                     raw_faces.push(RawPlanarFace {
                         comp: cid,
                         node_ids,
@@ -6862,14 +6957,165 @@ fn extract_cycles_from_open_segments_local_with_limits(
         if fids.is_empty() {
             continue;
         }
-        if comp_eulerian[cid] {
-            let neg_faces: Vec<usize> = fids
-                .iter()
-                .copied()
-                .filter(|&fid| raw_faces[fid].signed_area < -eps_area)
-                .collect();
-            if neg_faces.len() == 1 {
-                let f_inf = neg_faces[0];
+        let neg_faces: Vec<usize> = fids
+            .iter()
+            .copied()
+            .filter(|&fid| raw_faces[fid].signed_area < -eps_area)
+            .collect();
+        if neg_faces.len() == 1 {
+            let f_inf = neg_faces[0];
+            // Residual-Eulerian theorem (`P1-C`, `ADV61-13`):
+            // A planar component is uniquely 2-face-colorable (outer shell + closed holes + islands)
+            // modulo interior T-partition walls `P` iff removing `P` leaves EVERY vertex with even
+            // residual degree (`(deg(v) - deg_P(v)) % 2 == 0`). Dense non-Eulerian road maps / floorplans
+            // with arbitrary odd-degree junctions fail this O(V) check immediately and emit standard
+            // bounded faces with zero overhead and zero false hole subtractions.
+            let mut partition_edges: HashSet<(usize, usize)> = HashSet::new();
+            let mut residual_eulerian = comp_eulerian[cid];
+            if !residual_eulerian {
+                let mut outer_edges: HashSet<(usize, usize)> = HashSet::new();
+                {
+                    let nids = &raw_faces[f_inf].node_ids;
+                    let k = nids.len();
+                    for i in 0..k {
+                        let u0 = nids[i];
+                        let v0 = nids[(i + 1) % k];
+                        outer_edges.insert(if u0 < v0 { (u0, v0) } else { (v0, u0) });
+                    }
+                }
+                let mut pqueue: std::collections::VecDeque<(usize, usize)> =
+                    std::collections::VecDeque::new();
+                // Seed ONLY unique geometric T-stems at degree-3 T-junctions (where 2 edges form a
+                // collinear 180-deg crossbar and the 3rd interior edge is the T-partition stem).
+                for &u0 in &comp_nodes[cid] {
+                    if adj[u0].len() != 3 {
+                        continue;
+                    }
+                    let mut dirs = [[0.0_f64; 2]; 3];
+                    let mut ok_dirs = true;
+                    for (k, &(w, _)) in adj[u0].iter().enumerate() {
+                        let dx = nodes[w][0] - nodes[u0][0];
+                        let dy = nodes[w][1] - nodes[u0][1];
+                        let len = dx.hypot(dy);
+                        if len <= 1e-12 {
+                            ok_dirs = false;
+                            break;
+                        }
+                        dirs[k] = [dx / len, dy / len];
+                    }
+                    if !ok_dirs {
+                        continue;
+                    }
+                    let mut stem_idx: Option<usize> = None;
+                    let pairs = [(0usize, 1usize, 2usize), (0, 2, 1), (1, 2, 0)];
+                    let mut col_cnt = 0usize;
+                    for (a, b, s) in pairs {
+                        if dirs[a][0] * dirs[b][0] + dirs[a][1] * dirs[b][1] < -0.999 {
+                            stem_idx = Some(s);
+                            col_cnt += 1;
+                        }
+                    }
+                    if col_cnt == 1 {
+                        if let Some(si) = stem_idx {
+                            let v0 = adj[u0][si].0;
+                            let ek = if u0 < v0 { (u0, v0) } else { (v0, u0) };
+                            if !outer_edges.contains(&ek) && partition_edges.insert(ek) {
+                                pqueue.push_back((u0, v0));
+                                pqueue.push_back((v0, u0));
+                            }
+                        }
+                    }
+                }
+                while let Some((u0, v0)) = pqueue.pop_front() {
+                    let deg = adj[v0].len();
+                    if deg == 2 {
+                        for &(w, _) in &adj[v0] {
+                            if w == u0 {
+                                continue;
+                            }
+                            let ek = if v0 < w { (v0, w) } else { (w, v0) };
+                            if !outer_edges.contains(&ek) && partition_edges.insert(ek) {
+                                pqueue.push_back((v0, w));
+                            }
+                        }
+                    } else if deg >= 4 {
+                        let dx_in = nodes[v0][0] - nodes[u0][0];
+                        let dy_in = nodes[v0][1] - nodes[u0][1];
+                        let len_in = dx_in.hypot(dy_in);
+                        if len_in > 1e-12 {
+                            let ux = dx_in / len_in;
+                            let uy = dy_in / len_in;
+                            for &(w, _) in &adj[v0] {
+                                if w == u0 {
+                                    continue;
+                                }
+                                let ek = if v0 < w { (v0, w) } else { (w, v0) };
+                                if outer_edges.contains(&ek) {
+                                    continue;
+                                }
+                                let dx_out = nodes[w][0] - nodes[v0][0];
+                                let dy_out = nodes[w][1] - nodes[v0][1];
+                                let len_out = dx_out.hypot(dy_out);
+                                if len_out > 1e-12
+                                    && (ux * dx_out + uy * dy_out) / len_out > 0.999
+                                    && partition_edges.insert(ek)
+                                {
+                                    pqueue.push_back((v0, w));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut p_deg: HashMap<usize, usize> =
+                    HashMap::with_capacity(partition_edges.len() * 2);
+                for &(a, b) in &partition_edges {
+                    *p_deg.entry(a).or_insert(0) += 1;
+                    *p_deg.entry(b).or_insert(0) += 1;
+                }
+                let all_even_res = comp_nodes[cid].iter().all(|&nid| {
+                    let d = adj[nid].len();
+                    let pd = p_deg.get(&nid).copied().unwrap_or(0);
+                    d >= pd && (d - pd) % 2 == 0
+                });
+                if all_even_res {
+                    // Residual-Connected guard: removing T-partition chords `P` must leave all
+                    // remaining active vertices in 1 single connected component (true pinched hole
+                    // touching the outer shell, NOT an interior architectural room detached by removing walls).
+                    let active_nodes: Vec<usize> = comp_nodes[cid]
+                        .iter()
+                        .copied()
+                        .filter(|&nid| adj[nid].len() > p_deg.get(&nid).copied().unwrap_or(0))
+                        .collect();
+                    if let Some(&root) = active_nodes.first() {
+                        let mut seen_res: HashSet<usize> = HashSet::with_capacity(active_nodes.len());
+                        let mut st = vec![root];
+                        seen_res.insert(root);
+                        while let Some(cur) = st.pop() {
+                            for &(w, _) in &adj[cur] {
+                                let ek = if cur < w { (cur, w) } else { (w, cur) };
+                                if !partition_edges.contains(&ek) && seen_res.insert(w) {
+                                    st.push(w);
+                                }
+                            }
+                        }
+                        residual_eulerian = seen_res.len() == active_nodes.len();
+                    }
+                }
+            }
+
+            if residual_eulerian {
+                // Build local half-edge -> face map strictly for this residual-Eulerian component
+                let mut he_to_face: HashMap<(usize, usize), usize> = HashMap::new();
+                for &fid in fids {
+                    let nids = &raw_faces[fid].node_ids;
+                    let k = nids.len();
+                    for i in 0..k {
+                        he_to_face.insert((nids[i], nids[(i + 1) % k]), fid);
+                    }
+                }
+                // 0-1 dual-graph BFS from `f_inf` (`depth = 0`):
+                // crossing an outer-shell edge or closed-hole boundary increments parity (+1),
+                // while crossing a T-partition chord between adjacent rooms preserves depth (+0).
                 let mut depth: HashMap<usize, usize> = HashMap::with_capacity(fids.len());
                 let mut queue = std::collections::VecDeque::new();
                 depth.insert(f_inf, 0);
@@ -6882,9 +7128,20 @@ fn extract_cycles_from_open_segments_local_with_limits(
                         let u0 = nids[i];
                         let v0 = nids[(i + 1) % k];
                         if let Some(&g) = he_to_face.get(&(v0, u0)) {
-                            if !depth.contains_key(&g) {
-                                depth.insert(g, d + 1);
-                                queue.push_back(g);
+                            let ek = if u0 < v0 { (u0, v0) } else { (v0, u0) };
+                            let w = if f != f_inf && g != f_inf && partition_edges.contains(&ek) {
+                                0usize
+                            } else {
+                                1usize
+                            };
+                            let nd = d + w;
+                            if depth.get(&g).is_none_or(|&old| nd < old) {
+                                depth.insert(g, nd);
+                                if w == 0 {
+                                    queue.push_front(g);
+                                } else {
+                                    queue.push_back(g);
+                                }
                             }
                         }
                     }
@@ -6894,7 +7151,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
                         && depth.get(&fid).is_some_and(|&d| d >= 2 && d % 2 == 0)
                 });
                 if has_even_hole {
-                    // Eulerian component with pinched/kissing hole(s) at even dual depth (`V6-11`, `HV6-04`):
+                    // Component with pinched/kissing hole(s) at even dual depth (`V6-11`, `HV6-04`, `ADV61-13`):
                     // emit CCW reversed outer shell `f_inf` + all `depth >= 2` faces (holes & inner islands).
                     let inf = &raw_faces[f_inf];
                     let k = inf.node_ids.len();
@@ -6933,7 +7190,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
                 }
             }
         }
-        // Standard bounded faces (non-Eulerian wall grids or simple Eulerian components without holes)
+        // Standard bounded faces (non-Eulerian floorplans/road maps, room grids without pinched holes, or simple components)
         for &fid in fids {
             let rf = &raw_faces[fid];
             if rf.signed_area > eps_area {
@@ -7215,17 +7472,19 @@ pub(crate) fn extract_cycles_from_point_segments(
     segments: &[((f64, f64), (f64, f64))],
     snap_tol: f64,
 ) -> Vec<Vec<[f64; 2]>> {
-    extract_cycles_from_point_segments_capped(segments, snap_tol, 150_000, 1_500)
+    extract_cycles_from_point_segments_deterministic(segments, snap_tol, 150_000, 1_000_000).0
 }
 
-pub(crate) fn extract_cycles_from_point_segments_capped(
+/// Purely deterministic step-budgeted PSLG cycle extraction (`P1-G`): zero wall-clock `Instant::now()`
+/// reads; returns `(cycles, budget_capped)`.
+pub(crate) fn extract_cycles_from_point_segments_deterministic(
     segments: &[((f64, f64), (f64, f64))],
     snap_tol: f64,
     max_total_splits: usize,
-    budget_ms: u64,
-) -> Vec<Vec<[f64; 2]>> {
+    max_pair_checks: u64,
+) -> (Vec<Vec<[f64; 2]>>, bool) {
     if segments.len() < 3 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut ox = f64::INFINITY;
     let mut oy = f64::INFINITY;
@@ -7242,11 +7501,11 @@ pub(crate) fn extract_cycles_from_point_segments_capped(
         }
     }
     if !ox.is_finite() || !oy.is_finite() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let diag = (max_x - ox).hypot(max_y - oy);
     if !diag.is_finite() || diag <= 0.0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let eps_len = (diag * 1e-6).max(f64::EPSILON * diag * 1024.0);
     let eps_area = eps_len * eps_len;
@@ -7264,16 +7523,18 @@ pub(crate) fn extract_cycles_from_point_segments_capped(
         eff_snap,
         eps_len,
         eps_area,
-        budget_ms,
+        None,
         max_total_splits,
+        Some(max_pair_checks),
     );
     if budget_reason.is_some() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
-    cycles
+    let out = cycles
         .into_iter()
         .map(|c| c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect())
-        .collect()
+        .collect();
+    (out, false)
 }
 
 /// Booth's `O(n)` lexicographically minimal cyclic rotation index for a vertex sequence.
@@ -7910,6 +8171,24 @@ pub(crate) fn compute_closed_loops_with_gap_tol_opts(
     gap_tol_opt: Option<f64>,
     include_nonplot_layers: bool,
 ) -> LoopOverlaySummary {
+    compute_closed_loops_with_all_opts(
+        scene,
+        layers,
+        bbox_filter,
+        gap_tol_opt,
+        include_nonplot_layers,
+        false,
+    )
+}
+
+pub(crate) fn compute_closed_loops_with_all_opts(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox_filter: Option<[f64; 4]>,
+    gap_tol_opt: Option<f64>,
+    include_nonplot_layers: bool,
+    include_occluded: bool,
+) -> LoopOverlaySummary {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let norm_bbox = bbox_filter.map(normalize_bbox);
     let cont_eps = norm_bbox
@@ -7949,7 +8228,7 @@ pub(crate) fn compute_closed_loops_with_gap_tol_opts(
 
     for idx in candidate_indices {
         let ent = &scene.entities[idx];
-        if ent.occluded_by_wipeout {
+        if !include_occluded && ent.occluded_by_wipeout {
             continue;
         }
         let ly_lower = ent.layer.to_ascii_lowercase();
@@ -8500,6 +8779,7 @@ fn compute_closed_loops_for_entities(
         bbox_filter,
         None,
         include_nonplot_layers,
+        false,
     )
 }
 
@@ -8509,13 +8789,15 @@ fn compute_closed_loops_for_entities_with_gap_tol(
     bbox_filter: Option<[f64; 4]>,
     gap_tol_opt: Option<f64>,
     include_nonplot_layers: bool,
+    include_occluded: bool,
 ) -> CachedAllLoops {
-    let sum = compute_closed_loops_with_gap_tol_opts(
+    let sum = compute_closed_loops_with_all_opts(
         scene,
         layers,
         bbox_filter,
         gap_tol_opt,
         include_nonplot_layers,
+        include_occluded,
     );
     CachedAllLoops {
         rows: sum.rows,
@@ -8588,21 +8870,52 @@ pub fn extract_closed_loops_in_scene_with_gap_tol(
     include_nonplot_layers: bool,
     gap_tol_opt: Option<f64>,
 ) -> ClosedLoopsResult {
+    extract_closed_loops_in_scene_with_all_opts(
+        scene,
+        layers,
+        bbox,
+        min_area,
+        include_vertices,
+        limit,
+        include_nonplot_layers,
+        gap_tol_opt,
+        false,
+    )
+}
+
+/// Extract closed loops from an already-built `NormalizedScene` with full options including `include_occluded`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_closed_loops_in_scene_with_all_opts(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    min_area: f64,
+    include_vertices: bool,
+    limit: usize,
+    include_nonplot_layers: bool,
+    gap_tol_opt: Option<f64>,
+    include_occluded: bool,
+) -> ClosedLoopsResult {
     let eff_gap = gap_tol_opt.filter(|g| g.is_finite() && *g > 0.0);
     let computed: CachedAllLoops;
-    let cached: &CachedAllLoops =
-        if layers.is_empty() && bbox.is_none() && !include_nonplot_layers && eff_gap.is_none() {
-            scene.closed_loops_all()
-        } else {
-            computed = compute_closed_loops_for_entities_with_gap_tol(
-                scene,
-                layers,
-                bbox,
-                eff_gap,
-                include_nonplot_layers,
-            );
-            &computed
-        };
+    let cached: &CachedAllLoops = if layers.is_empty()
+        && bbox.is_none()
+        && !include_nonplot_layers
+        && eff_gap.is_none()
+        && !include_occluded
+    {
+        scene.closed_loops_all()
+    } else {
+        computed = compute_closed_loops_for_entities_with_gap_tol(
+            scene,
+            layers,
+            bbox,
+            eff_gap,
+            include_nonplot_layers,
+            include_occluded,
+        );
+        &computed
+    };
 
     let norm_bbox = bbox.map(normalize_bbox);
     let cont_eps = norm_bbox
@@ -8688,6 +9001,7 @@ pub fn extract_closed_loops_in_scene_with_gap_tol(
                 &cached.rows,
                 scene.units.insunits_code,
                 scene.units.to_meters,
+                &declared_unit_vote,
                 1.0,
             )
         } else {
@@ -9613,6 +9927,40 @@ pub fn extract_closed_loops_rs_with_gap_tol(
     include_nonplot_layers: bool,
     gap_tol: Option<f64>,
 ) -> Result<ClosedLoopsResult, String> {
+    extract_closed_loops_rs_with_all_opts(
+        path,
+        layout,
+        auto_rotate,
+        layers,
+        bbox,
+        min_area,
+        include_vertices,
+        limit,
+        unit_arg,
+        scale_arg,
+        include_nonplot_layers,
+        gap_tol,
+        false,
+    )
+}
+
+/// Extract closed loops with full options including `--include-occluded`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_closed_loops_rs_with_all_opts(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    min_area: f64,
+    include_vertices: bool,
+    limit: usize,
+    unit_arg: Option<&str>,
+    scale_arg: Option<f64>,
+    include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
+    include_occluded: bool,
+) -> Result<ClosedLoopsResult, String> {
     if let Some(gt) = gap_tol {
         if !gt.is_finite() || gt < 0.0 {
             return Err(format!("InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"));
@@ -9632,7 +9980,7 @@ pub fn extract_closed_loops_rs_with_gap_tol(
     };
     let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
     let scene = load_or_build_scene_with_rotate(path, &effective_layout, auto_rotate)?;
-    let mut res = extract_closed_loops_in_scene_with_gap_tol(
+    let mut res = extract_closed_loops_in_scene_with_all_opts(
         &scene,
         layers,
         bbox,
@@ -9641,6 +9989,7 @@ pub fn extract_closed_loops_rs_with_gap_tol(
         limit,
         include_nonplot_layers,
         gap_tol,
+        include_occluded,
     );
     res.layout_selection_reason = layout_selection_reason;
     res.active_layout_per_tilemode = active_layout_per_tilemode;

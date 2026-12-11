@@ -787,24 +787,15 @@ pub(crate) enum OleVisualPayload {
     Vector(OleVectorCmds),
 }
 
+pub(crate) fn fix_mojibake_cjk_latin1_with_ctx(
+    s: &str,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> String {
+    decode_ctx.decode_latin1_mojibake(s)
+}
+
 pub(crate) fn fix_mojibake_cjk_latin1(s: &str) -> String {
-    if s.is_empty()
-        || !s.chars().all(|c| (c as u32) <= 0xFF)
-        || !s.chars().any(|c| (0x80..=0xFF).contains(&(c as u32)))
-    {
-        return s.to_string();
-    }
-    let bytes: Vec<u8> = s.chars().map(|c| c as u8).collect();
-    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(&bytes);
-    if !had_errors
-        && decoded
-            .chars()
-            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3000}'..='\u{303F}').contains(&c))
-    {
-        decoded.into_owned()
-    } else {
-        s.to_string()
-    }
+    fix_mojibake_cjk_latin1_with_ctx(s, &crate::decode_ctx::DocDecodeCtx::default_western())
 }
 
 struct ExtractedSheet {
@@ -834,11 +825,21 @@ pub fn extract_ole_tables_for_layout_rs(
         Err(_) => doc.entities().collect(),
     };
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut out = Vec::new();
     let mut stack = Vec::new();
     let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for e in ents {
-        collect_ole_tables_rec(doc, e, layer_states, id_mat, 0, &mut stack, &mut out);
+        collect_ole_tables_rec(
+            doc,
+            &decode_ctx,
+            e,
+            layer_states,
+            id_mat,
+            0,
+            &mut stack,
+            &mut out,
+        );
     }
     out
 }
@@ -866,8 +867,10 @@ fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> 
     [r2(xmin), r2(ymin), r2(xmax), r2(ymax)]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_ole_tables_rec(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     e: &EntityType,
     layer_states: &HashMap<String, LayerState>,
     mat: [f64; 6],
@@ -883,7 +886,7 @@ fn collect_ole_tables_rec(
             let bb = ole.bounding_box();
             let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
             let layer = ole.common.layer.clone();
-            let src_app = fix_mojibake_cjk_latin1(&ole.source_application);
+            let src_app = fix_mojibake_cjk_latin1_with_ctx(&ole.source_application, decode_ctx);
 
             if ole.ole_object_type == OleObjectType::Link {
                 out.push(unreadable_ole_item(layer, src_app, bbox));
@@ -988,7 +991,16 @@ fn collect_ole_tables_rec(
                 stack.push(ins.block_name.clone());
                 for &bh in &br.entity_handles {
                     if let Some(be) = doc.get_entity(bh) {
-                        collect_ole_tables_rec(doc, be, layer_states, cur, depth + 1, stack, out);
+                        collect_ole_tables_rec(
+                            doc,
+                            decode_ctx,
+                            be,
+                            layer_states,
+                            cur,
+                            depth + 1,
+                            stack,
+                            out,
+                        );
                     }
                 }
                 stack.pop();
