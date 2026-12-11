@@ -14,6 +14,9 @@
 //!    intersections using 4-parameter Helmert similarity least squares and detects cross-drawing
 //!    spatial overlaps/clashes in a unified R*-Tree.
 
+pub use crate::domains::aec_rooms::{
+    extract_virtual_rooms_from_doc, extract_virtual_rooms_rs, VirtualRoom, VirtualRoomsReport,
+};
 use crate::domains::tarch::{decode_tarch_entities, TarchEntityKind};
 use crate::render::load_cached_doc;
 use crate::rich_ir::{

@@ -9,6 +9,8 @@
 //!   exact GB/T 1800 / ISO 286 tolerance band deviation solver, threads, chamfers & roughness.
 
 pub mod aec;
+pub mod aec_rooms;
+pub mod arrow_attr;
 pub mod mcad;
 pub mod tarch;
 pub mod titleblock;
@@ -257,12 +259,65 @@ pub fn enrich_audit_json_with_domain_filtered(
                     tr.decoded_count = tr.entities.len();
                 }
             }
+            let mut vrooms_rep =
+                aec_rooms::extract_virtual_rooms_rs(file, layout, auto_rotate, Some(&grid)).ok();
+            if let Some(ref mut vr) = vrooms_rep {
+                if !layer_set.is_empty() || norm_bbox.is_some() {
+                    vr.virtual_rooms.retain(|r| {
+                        if let Some(nb) = norm_bbox {
+                            r.centroid[0] >= nb[0]
+                                && r.centroid[0] <= nb[2]
+                                && r.centroid[1] >= nb[1]
+                                && r.centroid[1] <= nb[3]
+                        } else {
+                            true
+                        }
+                    });
+                    vr.virtual_rooms_total_area_m2 = if vr.virtual_rooms.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            (vr.virtual_rooms
+                                .iter()
+                                .filter_map(|r| r.area_m2)
+                                .sum::<f64>()
+                                * 1000.0)
+                                .round()
+                                / 1000.0,
+                        )
+                    };
+                }
+            }
+            let mut arrow_attrs =
+                arrow_attr::extract_arrow_attributions_rs(file, layout, auto_rotate)
+                    .unwrap_or_default();
+            if !layer_set.is_empty() || norm_bbox.is_some() {
+                arrow_attrs.retain(|a| {
+                    let ly = a.target_layer.as_deref().unwrap_or("");
+                    keep_pt_layer(a.arrow_tip_xy, ly)
+                });
+            }
+            let vrooms_vec = vrooms_rep
+                .as_ref()
+                .map(|r| r.virtual_rooms.clone())
+                .unwrap_or_default();
+            let vrooms_total_m2 = vrooms_rep.as_ref().and_then(|r| r.virtual_rooms_total_area_m2);
             audit_obj.insert(
                 "aec".into(),
                 json!({
                     "axes": grid,
                     "cross_check": cc,
                     "tarch": tarch,
+                    "virtual_rooms": vrooms_vec,
+                    "virtual_rooms_count": vrooms_vec.len(),
+                    "virtual_rooms_total_area_m2": vrooms_total_m2,
+                    "virtual_rooms_meta": vrooms_rep.as_ref().map(|r| json!({
+                        "unit_to_mm": r.unit_to_mm,
+                        "unit_inferred": r.unit_inferred,
+                        "wall_pairs_detected": r.wall_pairs_detected,
+                        "virtual_bridges_inserted": r.virtual_bridges_inserted,
+                    })),
+                    "annotation_attributions": arrow_attrs,
                 }),
             );
         }
@@ -280,13 +335,30 @@ pub fn enrich_audit_json_with_domain_filtered(
                 pmi.threads.retain(|t| keep_pt_layer(t.xy, &t.layer));
                 pmi.chamfers.retain(|c| keep_pt_layer(c.xy, &c.layer));
                 pmi.roughness.retain(|r| keep_pt_layer(r.xy, &r.layer));
+                pmi.general_toleranced_dims
+                    .retain(|g| keep_pt_layer(g.xy, &g.layer));
+                pmi.balloons.retain(|b| keep_pt_layer(b.xy, &b.layer));
+                for (i, b) in pmi.balloons.iter_mut().enumerate() {
+                    b.balloon_no = i + 1;
+                }
+                pmi.annotation_attributions.retain(|a| {
+                    let ly = a.target_layer.as_deref().unwrap_or("");
+                    keep_pt_layer(a.arrow_tip_xy, ly)
+                });
                 pmi.gdt_count = pmi.gdt_frames.len();
                 pmi.iso286_count = pmi.iso286_fits.len();
                 pmi.thread_count = pmi.threads.len();
                 pmi.chamfer_count = pmi.chamfers.len();
                 pmi.roughness_count = pmi.roughness.len();
+                pmi.general_toleranced_count = pmi.general_toleranced_dims.len();
+                pmi.balloon_count = pmi.balloons.len();
             }
-            audit_obj.insert("mcad".into(), json!({ "pmi": pmi }));
+            audit_obj.insert(
+                "mcad".into(),
+                json!({
+                    "pmi": pmi,
+                }),
+            );
         }
         _ => {}
     }
