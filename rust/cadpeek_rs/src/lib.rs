@@ -1326,6 +1326,13 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
             let mut extended_entities = 0usize;
             let mut invalid_entities = 0usize;
             let mut invalid_entity_samples: Vec<String> = Vec::new();
+            cad_trace!(
+                "dwg.recover",
+                "ext" => &ext,
+                "skipped_records" => skipped,
+                "recovered_errors" => recovered,
+                "diagnostics" => diag_count
+            );
             for e in doc.entities() {
                 if entity_has_invalid_coords(e) {
                     invalid_entities += 1;
@@ -5859,14 +5866,43 @@ pub struct UnitMismatchWarning {
     pub message: String,
 }
 
+/// Tri-state result of whole-drawing unit-note voting (`P0-6`).
+#[derive(Debug, Clone)]
+pub(crate) enum DeclaredUnitVote {
+    Unspecified,
+    Verified {
+        code: i16,
+        name: &'static str,
+        len_to_m: f64,
+        area_to_m2: f64,
+        evidence: String,
+    },
+    Conflicting(&'static str),
+}
+
+impl DeclaredUnitVote {
+    pub(crate) fn verified_len_to_m(&self) -> Option<f64> {
+        match self {
+            Self::Verified { len_to_m, .. } => Some(*len_to_m),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn conflict_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Conflicting(r) => Some(*r),
+            _ => None,
+        }
+    }
+}
+
 /// Detect explicit drawing-unit declarations in design notes / text annotations
-/// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") that conflict
-/// with the CAD header `$INSUNITS` value (commonly left at template default `4 = mm`).
-/// Extract an explicit drawing-level unit declaration from text notes, regardless of `$INSUNITS`.
-/// Returns `(insunits_code, unit_name, len_to_m, area_to_m2, evidence_snippet)`.
-pub(crate) fn detect_declared_unit_from_texts<'a>(
+/// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") via tri-state
+/// whole-drawing voting (`Unspecified | Verified | Conflicting`).
+pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
-) -> Option<(i16, &'static str, f64, f64, String)> {
+    has_bbox_filter: bool,
+) -> DeclaredUnitVote {
     use regex::Regex;
     use std::sync::OnceLock;
 
@@ -5878,18 +5914,18 @@ pub(crate) fn detect_declared_unit_from_texts<'a>(
     static FT_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
     // Order matters: match mm / cm / dm before single-letter `m`, with explicit boundary checks.
-    // Supports "以米为单位", "均以米计", "采用米", "单位：米", "all dimensions in m/meters", etc. (`V6-04`).
+    // Supports optional subject prefix ("说明：以厘米为单位", "以米为单位", "均以米计", "单位：米", "all dimensions in m").
     let mm_re = MM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:mm|毫米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:mm|毫米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let cm_re = CM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:cm|厘米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:cm|厘米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let dm_re = DM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:dm|分米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:dm|分米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let m_re = M_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
+        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注)|(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
     });
     let in_re = IN_RE.get_or_init(|| {
         Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:in\.?|inch(?:es)?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*inch(?:es)?(?:[^A-Za-z]|$))").ok()
@@ -5898,23 +5934,26 @@ pub(crate) fn detect_declared_unit_from_texts<'a>(
         Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:ft\.?|feet)(?:[^A-Za-z]|$)|units?\s*[:=]\s*feet(?:[^A-Za-z]|$))").ok()
     });
 
-    let has_global_cue = |s: &str| -> bool {
+    // Strong sheet-wide cues that can reset a prior local sub-clause in the same sentence
+    let has_strong_global_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
         s.contains("总说明")
             || s.contains("设计说明")
             || s.contains("施工说明")
             || s.contains("本图")
             || s.contains("全图")
-            || s.contains("图中")
             || s.contains("其余")
             || s.contains("其它")
             || s.contains("其他")
             || s.contains("除标高")
             || s.contains("除高程")
-            || s.contains("平面尺寸")
+            || s.contains("除注明")
             || s.contains("未注")
             || up.contains("GENERAL NOTE")
             || up.contains("ALL DIMENSION")
+    };
+    let has_global_cue = |s: &str| -> bool {
+        has_strong_global_cue(s) || s.contains("图中") || s.contains("平面尺寸")
     };
     let has_local_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
@@ -5972,40 +6011,116 @@ pub(crate) fn detect_declared_unit_from_texts<'a>(
         None
     };
 
-    // Whole-drawing clause-level scoped voting (zero first-hit short-circuit, `V6-04`).
+    // Whole-drawing sentence-scoped voting (zero first-hit short-circuit, `V6-04`, `P0-6`):
+    // Split on sentence delimiters first so a local subject before a comma ("1. 大样A中，平面尺寸均以mm计。")
+    // preserves local scope across the comma unless explicitly reset by a strong global cue ("其余"/"本图").
     let mut global_votes: Vec<(UnitTuple, String)> = Vec::new();
+    let mut local_votes: Vec<UnitTuple> = Vec::new();
     for raw in texts {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let block_is_local_only = has_local_cue(trimmed) && !has_global_cue(trimmed);
+        let block_is_local_only = has_local_cue(trimmed) && !has_strong_global_cue(trimmed);
         let normalized = trimmed.replace("\\P", "\n").replace("\\p", "\n");
-        for clause in normalized.split(['。', '；', ';', '\n', '\r', '，', ',']) {
-            let cl = clause.trim();
-            if cl.is_empty() || is_elevation_only_clause(cl) {
+        for sentence in normalized.split(['。', '；', ';', '\n', '\r']) {
+            let sent = sentence.trim();
+            if sent.is_empty() {
                 continue;
             }
-            let Some(u) = match_clause_unit(cl) else {
-                continue;
-            };
-            let is_local = (has_local_cue(cl) || block_is_local_only) && !has_global_cue(cl);
-            if !is_local {
-                let ev: String = cl.chars().take(120).collect();
-                global_votes.push((u, ev));
+            let mut sentence_local_scope = block_is_local_only;
+            for clause in sent.split(['，', ',']) {
+                let cl = clause.trim();
+                if cl.is_empty() {
+                    continue;
+                }
+                if has_local_cue(cl) && !has_strong_global_cue(cl) {
+                    sentence_local_scope = true;
+                } else if has_strong_global_cue(cl) {
+                    sentence_local_scope = false;
+                }
+                if is_elevation_only_clause(cl) {
+                    continue;
+                }
+                let Some(u) = match_clause_unit(cl) else {
+                    continue;
+                };
+                let is_local =
+                    sentence_local_scope || (has_local_cue(cl) && !has_global_cue(cl));
+                if is_local {
+                    local_votes.push(u);
+                } else {
+                    let ev: String = cl.chars().take(120).collect();
+                    global_votes.push((u, ev));
+                }
             }
         }
     }
 
     if global_votes.is_empty() {
-        return None;
+        cad_trace!(
+            "unit.note_vote",
+            "status" => "unspecified",
+            "global_votes" => 0,
+            "local_votes" => local_votes.len()
+        );
+        return DeclaredUnitVote::Unspecified;
     }
     let first = global_votes[0].0;
-    // If two global drawing-wide unit clauses contradict each other, fail closed (`None`).
+    // If two global drawing-wide unit clauses contradict each other, fail closed with explicit Conflict.
     if global_votes.iter().any(|(u, _)| u.0 != first.0) {
-        return None;
+        cad_trace!(
+            "unit.note_vote",
+            "status" => "conflicting",
+            "reason" => "conflicting_unit_notes",
+            "global_votes" => global_votes.len(),
+            "local_votes" => local_votes.len()
+        );
+        return DeclaredUnitVote::Conflicting("conflicting_unit_notes");
     }
-    Some((first.0, first.1, first.2, first.3, global_votes[0].1.clone()))
+    // If whole-sheet measurement (no `--bbox`) encounters heterogeneous local detail units conflicting
+    // with the global unit, refuse to synthesize a misleading single-unit whole-sheet m².
+    if !has_bbox_filter && local_votes.iter().any(|u| u.0 != first.0) {
+        cad_trace!(
+            "unit.note_vote",
+            "status" => "conflicting",
+            "reason" => "mixed_local_and_global_units",
+            "global_unit" => first.1,
+            "local_votes" => local_votes.len()
+        );
+        return DeclaredUnitVote::Conflicting("mixed_local_and_global_units");
+    }
+    cad_trace!(
+        "unit.note_vote",
+        "status" => "verified",
+        "unit" => first.1,
+        "global_votes" => global_votes.len(),
+        "local_votes" => local_votes.len()
+    );
+    DeclaredUnitVote::Verified {
+        code: first.0,
+        name: first.1,
+        len_to_m: first.2,
+        area_to_m2: first.3,
+        evidence: global_votes[0].1.clone(),
+    }
+}
+
+/// Extract an explicit drawing-level unit declaration from text notes, regardless of `$INSUNITS`.
+/// Returns `(insunits_code, unit_name, len_to_m, area_to_m2, evidence_snippet)`.
+pub(crate) fn detect_declared_unit_from_texts<'a>(
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<(i16, &'static str, f64, f64, String)> {
+    match detect_declared_unit_vote_from_texts(texts, true) {
+        DeclaredUnitVote::Verified {
+            code,
+            name,
+            len_to_m,
+            area_to_m2,
+            evidence,
+        } => Some((code, name, len_to_m, area_to_m2, evidence)),
+        _ => None,
+    }
 }
 
 pub fn detect_unit_mismatch_from_texts<'a>(
@@ -6154,13 +6269,16 @@ pub(crate) fn compute_scale_zones_for_loops(
     if clusters.len() < 2 {
         return Vec::new();
     }
-    struct ClusterMeta {
+    struct ClusterMeta<'a> {
         dimlfac: f64,
         dim_count: usize,
-        bbox: [f64; 4],
-        area_cad: f64,
+        /// Immutable anchor extent computed strictly from calibrating dimensions in this cluster (`P0-5`).
+        dim_bbox: [f64; 4],
+        /// Display extent expanded by assigned non-border loops for output reporting only.
+        display_bbox: [f64; 4],
+        assigned_rows: Vec<&'a crate::scene_ir::ClosedLoopRow>,
     }
-    let mut metas: Vec<ClusterMeta> = clusters
+    let mut metas: Vec<ClusterMeta<'_>> = clusters
         .into_iter()
         .map(|idxs| {
             let mid = samples[idxs[idxs.len() / 2]].dimlfac;
@@ -6175,55 +6293,81 @@ pub(crate) fn compute_scale_zones_for_loops(
             ClusterMeta {
                 dimlfac: mid,
                 dim_count: idxs.len(),
-                bbox: bb,
-                area_cad: 0.0,
+                dim_bbox: bb,
+                display_bbox: bb,
+                assigned_rows: Vec::new(),
             }
         })
         .collect();
+    // Deterministic spatial ordering (left-to-right, bottom-to-top, largest dim_count tie-break).
+    metas.sort_by(|a, b| {
+        a.dim_bbox[0]
+            .total_cmp(&b.dim_bbox[0])
+            .then_with(|| a.dim_bbox[1].total_cmp(&b.dim_bbox[1]))
+            .then_with(|| b.dim_count.cmp(&a.dim_count))
+    });
     let box_dist = |a: [f64; 4], b: [f64; 4]| -> f64 {
         let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0.0);
         let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0.0);
         dx.hypot(dy)
     };
+    let box_contains_center = |outer: [f64; 4], inner: [f64; 4]| -> bool {
+        let cx = 0.5 * (inner[0] + inner[2]);
+        let cy = 0.5 * (inner[1] + inner[3]);
+        cx >= outer[0] && cx <= outer[2] && cy >= outer[1] && cy <= outer[3]
+    };
     for row in rows {
         if !row.area.is_finite() || row.area <= 0.0 {
+            continue;
+        }
+        // Exclude full-sheet outer borders that enclose >= 2 distinct scale clusters (`P0-5`).
+        let enclosed_clusters = metas
+            .iter()
+            .filter(|cm| box_contains_center(row.bbox, cm.dim_bbox))
+            .count();
+        if enclosed_clusters >= 2 {
             continue;
         }
         let mut best_c = 0usize;
         let mut best_d = f64::INFINITY;
         for (ci, cm) in metas.iter().enumerate() {
-            let d = box_dist(row.bbox, cm.bbox);
+            // Always compare against IMMUTABLE `cm.dim_bbox` so earlier loops never swallow adjacent zones.
+            let d = box_dist(row.bbox, cm.dim_bbox);
             if d < best_d {
                 best_d = d;
                 best_c = ci;
             }
         }
-        metas[best_c].area_cad += row.area * area_scale;
-        metas[best_c].bbox[0] = metas[best_c].bbox[0].min(row.bbox[0]);
-        metas[best_c].bbox[1] = metas[best_c].bbox[1].min(row.bbox[1]);
-        metas[best_c].bbox[2] = metas[best_c].bbox[2].max(row.bbox[2]);
-        metas[best_c].bbox[3] = metas[best_c].bbox[3].max(row.bbox[3]);
+        metas[best_c].assigned_rows.push(row);
+        metas[best_c].display_bbox[0] = metas[best_c].display_bbox[0].min(row.bbox[0]);
+        metas[best_c].display_bbox[1] = metas[best_c].display_bbox[1].min(row.bbox[1]);
+        metas[best_c].display_bbox[2] = metas[best_c].display_bbox[2].max(row.bbox[2]);
+        metas[best_c].display_bbox[3] = metas[best_c].display_bbox[3].max(row.bbox[3]);
     }
     let valid_hdr_m = if header_insunits != 0 { header_to_m } else { None };
     metas
         .into_iter()
         .enumerate()
         .map(|(cid, cm)| {
+            // Compute true Even-Odd nested net area per cluster (holes subtracted, never summed, `P0-5`).
+            let net_cad =
+                crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
+                    * area_scale;
             let m2 = valid_hdr_m.map(|hm| {
                 let eff_m = hm * cm.dimlfac;
-                round_sig12(cm.area_cad * eff_m * eff_m)
+                round_sig12(net_cad * eff_m * eff_m)
             });
             ScaleZoneRow {
                 cluster_id: cid,
                 bbox: [
-                    round_sig12(cm.bbox[0]),
-                    round_sig12(cm.bbox[1]),
-                    round_sig12(cm.bbox[2]),
-                    round_sig12(cm.bbox[3]),
+                    round_sig12(cm.display_bbox[0]),
+                    round_sig12(cm.display_bbox[1]),
+                    round_sig12(cm.display_bbox[2]),
+                    round_sig12(cm.display_bbox[3]),
                 ],
                 dimlfac: round_sig12(cm.dimlfac),
                 dim_count: cm.dim_count,
-                net_area_cad: round_sig12(cm.area_cad),
+                net_area_cad: round_sig12(net_cad),
                 net_area_m2: m2,
             }
         })
@@ -6291,6 +6435,67 @@ pub(crate) fn resolve_m_per_cad(
     Option<String>,
     bool,
 ) {
+    let vote = match declared_note_to_m {
+        Some(len_to_m) => DeclaredUnitVote::Verified {
+            code: 0,
+            name: "note",
+            len_to_m,
+            area_to_m2: len_to_m * len_to_m,
+            evidence: String::new(),
+        },
+        None => DeclaredUnitVote::Unspecified,
+    };
+    resolve_m_per_cad_with_vote(
+        explicit_to_m,
+        scale_arg,
+        header_insunits,
+        header_to_m,
+        raw_unit_mismatch,
+        &vote,
+        samples,
+        fallback_calibrated,
+    )
+}
+
+/// Append canonical DWG failsafe-recovery and XREF sandbox-block degradation reasons (`P1-12`).
+pub(crate) fn append_doc_degraded_reasons(
+    reasons: &mut Vec<String>,
+    probe: &ProbeInfo,
+    xref_status: &[fidelity_ext::XrefStatusItem],
+) {
+    let skipped_total = probe.skipped_records + probe.recovered_errors;
+    if skipped_total > 0 {
+        let tag = format!("dwg_skipped_unknown_objects({skipped_total})");
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let blocked_xrefs = xref_status.iter().filter(|x| x.blocked_by_sandbox).count();
+    if blocked_xrefs > 0 {
+        let tag = format!("xref_blocked_by_sandbox({blocked_xrefs})");
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_m_per_cad_with_vote(
+    explicit_to_m: Option<f64>,
+    scale_arg: Option<f64>,
+    header_insunits: i16,
+    header_to_m: Option<f64>,
+    raw_unit_mismatch: Option<&UnitMismatchWarning>,
+    declared_unit_vote: &DeclaredUnitVote,
+    samples: &[DimScaleSample],
+    fallback_calibrated: Option<&CalibratedScale>,
+) -> (
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+) {
     let dimlfac_vals: Vec<f64> = samples.iter().map(|s| s.dimlfac).collect();
     let mut cal_opt = if !dimlfac_vals.is_empty() {
         compute_calibrated_scale_from_ratios(&dimlfac_vals)
@@ -6308,8 +6513,28 @@ pub(crate) fn resolve_m_per_cad(
         return (m, cal_opt, "explicit_override".to_string(), reason, false);
     }
 
+    // Fail-closed on conflicting/mixed unit notes EVEN WHEN `$INSUNITS != 0` (`P0-6`, `BOMB-7`).
+    if let Some(conflict_reason) = declared_unit_vote.conflict_reason() {
+        if let Some(ref mut cal) = cal_opt {
+            cal.confidence = "low";
+        }
+        cad_trace!(
+            "scale.calibration",
+            "status" => "rejected",
+            "reason" => conflict_reason,
+            "insunits" => header_insunits
+        );
+        return (
+            None,
+            cal_opt,
+            "uncalibrated".to_string(),
+            Some(conflict_reason.to_string()),
+            true,
+        );
+    }
+
     let declared_to_m = raw_unit_mismatch.map(|w| w.declared_scale_to_m);
-    let note_m = declared_note_to_m.or(declared_to_m);
+    let note_m = declared_unit_vote.verified_len_to_m().or(declared_to_m);
     let hdr_valid_to_m = if header_insunits != 0 { header_to_m } else { None };
     let dimpost_m = median_f64(
         &samples
@@ -6394,23 +6619,27 @@ pub(crate) fn resolve_m_per_cad(
                     }
                 }
                 cal.confidence = "high";
+                cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                 return (Some(hm), cal_opt, "insunits".to_string(), None, false);
             }
             // Check independent corroboration (unit note, explicit unit-bearing dim text)
             if let Some(dm) = declared_to_m {
                 if (dm - hm).abs() / hm <= 0.02 {
                     cal.confidence = "high";
+                    cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                     return (Some(hm), cal_opt, "insunits".to_string(), None, false);
                 }
                 // Explicit drawing unit note overrides template default $INSUNITS unless unit-bearing dims prove $INSUNITS
                 if explicit_em.is_none_or(|em| (em - dm).abs() / dm <= 0.02) {
                     cal.confidence = if explicit_em.is_some() { "high" } else { "medium" };
+                    cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => dm);
                     return (Some(dm), cal_opt, "note".to_string(), None, false);
                 }
             }
             if let Some(em) = explicit_em {
                 if (em - hm).abs() / hm <= 0.02 {
                     cal.confidence = "high";
+                    cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                     return (Some(hm), cal_opt, "insunits".to_string(), None, false);
                 }
                 cal.confidence = "low";
@@ -6425,11 +6654,13 @@ pub(crate) fn resolve_m_per_cad(
             if let Some(nm) = note_m {
                 if (nm - hm).abs() / hm <= 0.02 {
                     cal.confidence = "high";
+                    cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                     return (Some(hm), cal_opt, "insunits".to_string(), None, false);
                 }
             }
             // Single source ($INSUNITS + DIMLFAC=1 without second independent corroborating source)
             cal.confidence = "medium";
+            cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
             return (Some(hm), cal_opt, "insunits".to_string(), None, false);
         }
 
@@ -6746,6 +6977,16 @@ pub struct DynamicFieldItem {
 }
 
 #[derive(Serialize, Clone)]
+pub struct PaperLayoutSummary {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_block: Option<TitleBlockInfo>,
+    pub design_notes_count: usize,
+    pub grid_tables_count: usize,
+    pub native_tables_count: usize,
+}
+
+#[derive(Serialize, Clone)]
 pub struct InspectOutput {
     pub ok: bool,
     pub probe: ProbeInfo,
@@ -6822,6 +7063,10 @@ pub struct InspectOutput {
     pub cycle_refs_count: usize,
     #[serde(default)]
     pub stitched_tokens_total: usize,
+    #[serde(default)]
+    pub occluded_entities_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paper_layouts_summary: Vec<PaperLayoutSummary>,
     #[serde(default)]
     pub dynamic_fields: Vec<DynamicFieldItem>,
     /// Dominant sheet text rotation angle (radians) normalized internally during layout analysis.
@@ -6934,12 +7179,8 @@ pub struct StatsOutput {
     pub model_visible_union: Option<crate::scene_ir::ViewportModelArea>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_tol_applied: Option<f64>,
-    #[serde(default, skip_serializing_if = "is_zero_usize_lib")]
-    pub gap_snapped_count: usize,
-}
-
-fn is_zero_usize_lib(v: &usize) -> bool {
-    *v == 0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_snapped_count: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -7592,8 +7833,24 @@ fn validate_title_scale(val: &str) -> Option<&'static str> {
 // Core inspect & stats implementations
 // ---------------------------------------------------------------------------
 pub fn inspect_impl(path_str: &str, layout_arg: &str, auto_rotate: bool) -> Result<InspectOutput, String> {
+    inspect_impl_with_opts(path_str, layout_arg, auto_rotate, false)
+}
+
+pub fn inspect_impl_with_opts(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
+) -> Result<InspectOutput, String> {
     let cached = load_cad_doc_cached(path_str)?;
-    inspect_doc_rs(path_str, &cached.doc, cached.probe.clone(), layout_arg, auto_rotate)
+    inspect_doc_rs_with_opts(
+        path_str,
+        &cached.doc,
+        cached.probe.clone(),
+        layout_arg,
+        auto_rotate,
+        include_occluded,
+    )
 }
 
 fn count_block_limits_rec(
@@ -7663,6 +7920,17 @@ pub fn inspect_doc_rs(
     probe: ProbeInfo,
     layout_arg: &str,
     auto_rotate: bool,
+) -> Result<InspectOutput, String> {
+    inspect_doc_rs_with_opts(path_str, doc, probe, layout_arg, auto_rotate, false)
+}
+
+pub fn inspect_doc_rs_with_opts(
+    path_str: &str,
+    doc: &CadDocument,
+    probe: ProbeInfo,
+    layout_arg: &str,
+    auto_rotate: bool,
+    include_occluded: bool,
 ) -> Result<InspectOutput, String> {
     let path = Path::new(path_str);
     let decode_ctx = decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
@@ -9043,6 +9311,55 @@ pub fn inspect_doc_rs(
         }
     }
 
+    // Single-source-of-truth WIPEOUT occlusion filter shared with `NormalizedScene` (`P1-7`, `BOMB-4`):
+    // Only invokes scene build when the drawing actually contains >= 1 `WIPEOUT` entity (zero overhead
+    // on drawings without WIPEOUTs) so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent.
+    let mut occluded_entities_count = 0usize;
+    if scene_ir::doc_has_any_wipeout(doc) {
+        if let Ok(scene) = scene_ir::build_normalized_scene_with_opts(
+            doc,
+            Some(path),
+            &raw_layout,
+            auto_rotate,
+            &[],
+        ) {
+            occluded_entities_count = scene.occluded_entities_count;
+            if !include_occluded && occluded_entities_count > 0 {
+                let occ_ents: Vec<&scene_ir::SceneEntity> = scene
+                    .entities
+                    .iter()
+                    .filter(|e| e.occluded_by_wipeout && e.text.is_some())
+                    .collect();
+                if !occ_ents.is_empty() {
+                    texts.retain(|t| {
+                        let is_occ = occ_ents.iter().any(|oe| {
+                            let handle_match = match t.handle.as_deref() {
+                                Some(h) => h.eq_ignore_ascii_case(&oe.handle_hex),
+                                None => oe.text.as_deref() == Some(t.text.as_str()),
+                            };
+                            if !handle_match {
+                                return false;
+                            }
+                            let pad = ((oe.bbox[2] - oe.bbox[0])
+                                .max(oe.bbox[3] - oe.bbox[1])
+                                .max(t.height.abs() * 2.0))
+                            .max(1.0);
+                            (t.cx >= oe.bbox[0] - pad
+                                && t.cx <= oe.bbox[2] + pad
+                                && t.cy >= oe.bbox[1] - pad
+                                && t.cy <= oe.bbox[3] + pad)
+                                || (t.x >= oe.bbox[0] - pad
+                                    && t.x <= oe.bbox[2] + pad
+                                    && t.y >= oe.bbox[1] - pad
+                                    && t.y <= oe.bbox[3] + pad)
+                        });
+                        !is_occ
+                    });
+                }
+            }
+        }
+    }
+
     // Deduplicate nearby identical texts & stitch single-char tokens ONLY for internal semantic
     // analyzers (title block, grid tables, design notes, callouts). Keep `inspect.texts` strictly
     // physical (excluding synthetic STITCHED_TOKEN and template ATTDEF) so `inspect.texts_total`
@@ -9136,6 +9453,7 @@ pub fn inspect_doc_rs(
             );
             let z_tb = extract_title_block_layered_rs(
                 doc,
+                &decode_ctx,
                 &ents,
                 &layer_states,
                 &text_style_fonts,
@@ -9209,7 +9527,7 @@ pub fn inspect_doc_rs(
         mut grid_tables_total,
         mut grid_tables_truncated,
         grid_tables_skipped_reason,
-        mut title_block,
+        title_block,
         mut design_notes,
         callout_clusters,
         layout_canon_bbox,
@@ -9279,6 +9597,7 @@ pub fn inspect_doc_rs(
         );
         let mut tb = extract_title_block_layered_rs(
             doc,
+            &decode_ctx,
             &ents,
             &layer_states,
             &text_style_fonts,
@@ -9378,6 +9697,7 @@ pub fn inspect_doc_rs(
                 );
                 let tb = extract_title_block_layered_rs(
                     doc,
+                    &decode_ctx,
                     &ents,
                     &layer_states,
                     &text_style_fonts,
@@ -9428,9 +9748,10 @@ pub fn inspect_doc_rs(
         )
     };
 
-    // Hybrid ModelSpace + PaperSpace Extraction:
-    // When layout == "auto" resolves to Model and PaperSpace layouts contain title blocks / tables / notes,
-    // scan non-empty PaperSpace layouts so standard hybrid sheets never lose their PaperSpace title block or BOM!
+    // Hybrid ModelSpace + PaperSpace Extraction (`P1-11`):
+    // When layout == "auto" resolves to Model (`$TILEMODE=1`), scan non-empty PaperSpace layouts
+    // into `paper_layouts_summary` without overwriting ModelSpace's top-level `title_block`.
+    let mut paper_layouts_summary: Vec<PaperLayoutSummary> = Vec::new();
     if (layout_arg.is_empty() || layout_arg.eq_ignore_ascii_case("auto"))
         && raw_layout.eq_ignore_ascii_case("Model")
     {
@@ -9645,6 +9966,7 @@ pub fn inspect_doc_rs(
             }
             let ps_tb = extract_title_block_layered_rs(
                 doc,
+                &decode_ctx,
                 &ps_ents,
                 &layer_states,
                 &text_style_fonts,
@@ -9657,9 +9979,6 @@ pub fn inspect_doc_rs(
                 1.0,
                 0.0,
             );
-            if title_block.is_none() && ps_tb.is_some() {
-                title_block = ps_tb.clone();
-            }
             let mut ps_notes = extract_design_notes_rs(
                 &ps_texts,
                 &ps_grid_tables,
@@ -9670,6 +9989,13 @@ pub fn inspect_doc_rs(
             for dn in &mut ps_notes {
                 dn.space = Some(ls_sum.name.clone());
             }
+            paper_layouts_summary.push(PaperLayoutSummary {
+                name: ls_sum.name.clone(),
+                title_block: ps_tb,
+                design_notes_count: ps_notes.len(),
+                grid_tables_count: ps_grid_tables.len(),
+                native_tables_count: ps_native_tables.len(),
+            });
             native_tables.extend(ps_native_tables);
             grid_tables_total += ps_gt_tot;
             if ps_gt_trunc || grid_tables.len() + ps_grid_tables.len() > 64 {
@@ -9910,6 +10236,7 @@ pub fn inspect_doc_rs(
     if !missing_shx_fonts.is_empty() {
         degraded_reasons.push(format!("missing_shx_fonts({})", missing_shx_fonts.len()));
     }
+    append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let degraded = !degraded_reasons.is_empty();
     let dynamic_fields = collect_dynamic_fields_rs(doc);
     let (undecodable_percent_codes, rebar_font_inferred_by_name) = decode_ctx.snapshot_telemetry();
@@ -9922,7 +10249,7 @@ pub fn inspect_doc_rs(
     Ok(InspectOutput {
         ok: true,
         probe,
-        active_layout: decode_cad_text_rs(&raw_layout),
+        active_layout: decode_ctx.decode_text(&raw_layout, ""),
         raw_layout,
         layout_selection_reason,
         ucs_deg,
@@ -9971,6 +10298,8 @@ pub fn inspect_doc_rs(
         depth_truncated_count,
         cycle_refs_count,
         stitched_tokens_total,
+        occluded_entities_count,
+        paper_layouts_summary,
         dynamic_fields,
         layout_rot_rad: if do_layout_rot { layout_rot_rad } else { 0.0 },
         layout_canon_bbox,
@@ -12648,6 +12977,7 @@ fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
 #[allow(clippy::too_many_arguments)]
 fn extract_title_block_layered_rs(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     text_style_fonts: &HashMap<String, (String, String)>,
@@ -12662,6 +12992,7 @@ fn extract_title_block_layered_rs(
 ) -> Option<TitleBlockInfo> {
     if let Some(tb) = crate::cad_protocol::extract_protocol_title_block(
         doc,
+        decode_ctx,
         ents,
         layer_states,
         text_style_fonts,
@@ -12691,120 +13022,18 @@ fn extract_title_block_layered_rs(
     extract_title_block_rs(texts, grid_tables, bbox)
 }
 
-/// Extract structured `title_block` from the bottom-right corner grid table or text cluster.
-/// Supports multilingual Chinese GB/T and ISO/ASME/DIN engineering title-block labels.
+/// Extract structured `title_block` from a corner/perimeter grid table or text cluster.
+/// All natural-language label lexicons live strictly in `domains::titleblock` under
+/// `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (`P1-11`, `BOMB-9`).
 fn extract_title_block_rs(
     texts: &[TextItem],
     grid_tables: &[GridTableItem],
     bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
     let bb = bbox?;
-    let kw_list_zh = [
-        "图号", "图 号", "图名", "比例", "比 例", "日期", "日 期", "设计", "设 计", "校核",
-        "校 核", "审查", "审 查", "核定", "核 定", "制图", "制 图", "工程", "有限公司", "设计院",
-    ];
-    let kw_list_en = [
-        "DWG NO",
-        "DWG. NO",
-        "DRAWING NO",
-        "DOC NO",
-        "DOCUMENT NO",
-        "DRAWING TITLE",
-        "TITLE",
-        "PROJECT",
-        "SCALE",
-        "DATE",
-        "REVISION",
-        "REV",
-        "DRAWN",
-        "DESIGNED",
-        "CHECKED",
-        "APPROVED",
-        "SHEET",
-    ];
-    let count_kw = |blob: &str| -> usize {
-        let up = blob.to_ascii_uppercase();
-        let zh = kw_list_zh.iter().filter(|&&k| blob.contains(k)).count();
-        let en = kw_list_en.iter().filter(|&&k| up.contains(k)).count();
-        zh + en
-    };
-    let clean_key = |s: &str| -> String {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
-            .collect()
-    };
-    let norm_en_key = |s: &str| -> String {
-        s.trim()
-            .trim_end_matches([':', '：', ';', '；', '.'])
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_uppercase()
-    };
-
-    // 1. Prefer a line_grid table in the bottom-right region containing title-block keywords
-    let mut best_gt: Option<&GridTableItem> = None;
-    let mut best_score = 0usize;
-    for gt in grid_tables {
-        let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
-        let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
-        let covers_most_of_bbox = (gt.bbox[2] - gt.bbox[0]) >= bb.width * 0.70
-            && (gt.bbox[3] - gt.bbox[1]) >= bb.height * 0.70;
-        if !covers_most_of_bbox && (cx < bb.xmin + bb.width * 0.45 || cy > bb.ymin + bb.height * 0.45) {
-            continue;
-        }
-        let blob = gt.rows.join("\n");
-        let sc = count_kw(&blob);
-        if sc >= 2 && sc > best_score {
-            best_score = sc;
-            best_gt = Some(gt);
-        }
-    }
-
-    let mut fields: BTreeMap<String, String> = BTreeMap::new();
-    let mut raw_cells: Vec<(String, String)> = Vec::new();
-    let raw_rows: Vec<String>;
-    let tb_bbox: [f64; 4];
-    let mut source: &'static str = "grid_table";
-
-    let key_labels_zh = [
-        "工程名称", "项目名称", "设计单位", "合同编号", "招标编号", "核定", "审查", "校核",
-        "设计", "制图", "比例", "日期", "图号", "图名", "阶段", "专业",
-    ];
-    let key_labels_en = [
-        "DRAWING TITLE",
-        "DOCUMENT NO",
-        "DRAWING NO",
-        "REVISION",
-        "DESIGNED",
-        "APPROVED",
-        "DRAWN BY",
-        "CHECKED",
-        "PROJECT",
-        "DWG NO",
-        "DOC NO",
-        "TITLE",
-        "SCALE",
-        "DRAWN",
-        "SHEET",
-        "DATE",
-        "SIZE",
-        "REV",
-    ];
+    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
     let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
-        let ck = clean_key(raw);
-        for &kl in &key_labels_zh {
-            if ck == kl {
-                return Some((kl, kl == "日期"));
-            }
-        }
-        let en = norm_en_key(raw).replace('.', "");
-        for &kl in &key_labels_en {
-            if en == kl {
-                return Some((kl, kl == "DATE"));
-            }
-        }
-        None
+        crate::domains::titleblock::match_canonical_tb_label(raw)
     };
     let is_any_key_label = |raw: &str| -> bool {
         if exact_key_label(raw).is_some() {
@@ -12817,6 +13046,38 @@ fn extract_title_block_rs(
         }
         false
     };
+
+    // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
+    let mut best_gt: Option<&GridTableItem> = None;
+    let mut best_score = 0usize;
+    if !ablated {
+        for gt in grid_tables {
+            let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
+            let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
+            let covers_most_of_bbox = (gt.bbox[2] - gt.bbox[0]) >= bb.width * 0.70
+                && (gt.bbox[3] - gt.bbox[1]) >= bb.height * 0.70;
+            let in_center_only = cx > bb.xmin + bb.width * 0.28
+                && cx < bb.xmax - bb.width * 0.28
+                && cy > bb.ymin + bb.height * 0.28
+                && cy < bb.ymax - bb.height * 0.28;
+            if !covers_most_of_bbox && in_center_only {
+                continue;
+            }
+            let sc = crate::domains::titleblock::count_tb_label_hits_in_cells(
+                gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
+            );
+            if sc >= 2 && sc > best_score {
+                best_score = sc;
+                best_gt = Some(gt);
+            }
+        }
+    }
+
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_cells: Vec<(String, String)> = Vec::new();
+    let raw_rows: Vec<String>;
+    let tb_bbox: [f64; 4];
+    let mut source: &'static str = "grid_table";
 
     let mut tb_grid: Vec<Vec<String>> = Vec::new();
     if let Some(gt) = best_gt {
@@ -12840,12 +13101,9 @@ fn extract_title_block_rs(
                         raw_cells.push((kp.to_string(), vp.to_string()));
                     }
                 }
-                let ck = clean_key(cell_txt);
-                let en = norm_en_key(cell_txt).replace('.', "");
                 let mut matched_key: Option<&str> = None;
                 let mut is_date_key = false;
-                // Pass 1: EXACT label match across ALL ZH & EN labels first (prevents "设计单位" from
-                // matching prefix "设计" and fabricating fields["设计"] = "单位").
+                // Pass 1: EXACT label match across ALL multilingual labels (GB/EN/DIN/JIS/KS).
                 if let Some((kl, is_dt)) = exact_key_label(cell_txt) {
                     matched_key = Some(kl);
                     is_date_key = is_dt;
@@ -12860,53 +13118,13 @@ fn extract_title_block_rs(
                             }
                         }
                     }
-                } else {
-                    // Pass 2b: Space-delimited EN prefix (longest label first) or unambiguous
-                    // code/number ZH inline prefix (e.g. "图号EL-101", "比例1:100", "日期2022.09")
-                    let mut inline_hit = false;
-                    for &kl in &key_labels_zh {
-                        if matches!(kl, "图号" | "比例" | "日期" | "合同编号" | "招标编号") {
-                            if let Some(rest) = ck.strip_prefix(kl) {
-                                let starts_code = rest
-                                    .chars()
-                                    .next()
-                                    .is_some_and(|ch| ch.is_ascii_alphanumeric());
-                                if !rest.is_empty()
-                                    && starts_code
-                                    && (kl != "日期" || is_valid_date_field(rest))
-                                {
-                                    fields.entry(kl.to_string()).or_insert_with(|| rest.to_string());
-                                    raw_cells.push((kl.to_string(), rest.to_string()));
-                                    inline_hit = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if !inline_hit {
-                        for &kl in &key_labels_en {
-                            if let Some(rest) = en.strip_prefix(kl) {
-                                let rest_trim = rest.trim_start_matches(|ch: char| {
-                                    ch.is_whitespace() || matches!(ch, ':' | ';' | '.')
-                                });
-                                if !rest_trim.is_empty()
-                                    && rest.starts_with(|ch: char| {
-                                        ch.is_whitespace() || matches!(ch, ':' | ';')
-                                    })
-                                    && (kl != "DATE" || is_valid_date_field(rest_trim))
-                                {
-                                    let orig_val = cell_txt
-                                        .get(cell_txt.len().saturating_sub(rest_trim.len())..)
-                                        .unwrap_or(rest_trim)
-                                        .trim();
-                                    fields
-                                        .entry(kl.to_string())
-                                        .or_insert_with(|| orig_val.to_string());
-                                    raw_cells.push((kl.to_string(), orig_val.to_string()));
-                                    break;
-                                }
-                            }
-                        }
+                } else if let Some((kl, is_dt, val)) =
+                    crate::domains::titleblock::match_inline_tb_prefix(cell_txt)
+                {
+                    // Pass 2b: Space-delimited or code-prefixed inline label (gated by domain lexicon).
+                    if !is_dt || is_valid_date_field(&val) {
+                        fields.entry(kl.to_string()).or_insert_with(|| val.clone());
+                        raw_cells.push((kl.to_string(), val));
                     }
                 }
                 if let Some(kl) = matched_key {
@@ -12966,11 +13184,13 @@ fn extract_title_block_rs(
                 br_texts = in_bb;
             }
         }
-        if br_texts.len() < 4 {
+        if ablated || br_texts.len() < 4 {
             return None;
         }
-        let blob: String = br_texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
-        if count_kw(&blob) < 3 {
+        let kw_hits = crate::domains::titleblock::count_tb_label_hits_in_cells(
+            br_texts.iter().map(|t| t.text.as_str()),
+        );
+        if kw_hits < 3 {
             return None;
         }
         source = "bottom_right_cluster";
@@ -13480,8 +13700,8 @@ fn score_title_block_candidate(
             }
         }
     }
-    let use_domain_exclusions =
-        std::env::var("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN").ok().as_deref() != Some("1");
+    let use_domain_exclusions = !crate::domains::titleblock::lexicon_ablation_enabled()
+        && std::env::var("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN").ok().as_deref() != Some("1");
     let drawing_title_candidate = score_title_block_candidate(
         &tb_grid,
         best_gt,
@@ -13545,7 +13765,24 @@ pub(crate) fn extract_design_notes_rs(
     let mut out: Vec<DesignNoteBlock> = Vec::new();
     let mut used: Vec<bool> = vec![false; texts.len()];
 
-    // Rule 1: Standalone MTEXT paragraphs (>= 24 non-whitespace chars) outside tables/title_block
+    // Rule 1: Standalone MTEXT paragraphs (>= 24 non-whitespace chars, OR concise >= 2-line
+    // heading/numbered technical note with >= 10 non-whitespace chars, `P1-11`) outside tables/title_block.
+    let is_short_heading_led_note = |ls: &[String]| -> bool {
+        if ls.len() < 2 {
+            return false;
+        }
+        let l0 = ls[0].trim();
+        let l1 = ls[1].trim();
+        let l0_heading = l0.ends_with(':') || l0.ends_with('：');
+        let l1_numbered = l1.starts_with("1.")
+            || l1.starts_with("1、")
+            || l1.starts_with("(1)")
+            || l1.starts_with("（1）")
+            || l1.starts_with('①')
+            || l1.starts_with("- ")
+            || l1.starts_with("• ");
+        l0_heading || l1_numbered
+    };
     for (idx, item) in texts.iter().enumerate() {
         if used[idx] || item.etype == "ACAD_TABLE_CELL" || item.etype == "ACAD_TABLE_FIELD" {
             continue;
@@ -13555,16 +13792,17 @@ pub(crate) fn extract_design_notes_rs(
         }
         let trimmed = item.text.trim();
         let non_ws_chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
-        if non_ws_chars < 24 {
-            continue;
-        }
-        used[idx] = true;
-        let mut lines: Vec<String> = trimmed
+        let raw_lines: Vec<String> = trimmed
             .split('\n')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+        if non_ws_chars < 24 && !(non_ws_chars >= 10 && is_short_heading_led_note(&raw_lines)) {
+            continue;
+        }
+        used[idx] = true;
+        let mut lines = raw_lines;
         if lines.len() == 1 {
             let body = &lines[0];
             let mut split_lines = Vec::new();
@@ -13928,6 +14166,7 @@ pub fn stats_impl_with_gap_tol(
     } else {
         None
     };
+    let stats_xref_status = fidelity_ext::collect_xref_status_rs(&cached.doc, Path::new(path_str));
     drop(cached);
 
     let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol_opts(
@@ -14068,18 +14307,18 @@ pub fn stats_impl_with_gap_tol(
     let total_gross_area = total_gross_area_raw.map(round_sig12);
     let hatch_area = round_sig12(hatch_area_raw);
     let local_dim_samples = scene.dim_samples_for_bbox(norm_region);
-    let declared_note_to_m = detect_declared_unit_from_texts(
+    let declared_unit_vote = detect_declared_unit_vote_from_texts(
         scene.entities.iter().filter_map(|e| e.text.as_deref()),
-    )
-    .map(|x| x.2);
+        norm_region.is_some(),
+    );
     let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        resolve_m_per_cad(
+        resolve_m_per_cad_with_vote(
             explicit_to_m,
             scale_arg,
             scene.units.insunits_code,
             scene.units.to_meters,
             unit_mismatch_warning.as_ref(),
-            declared_note_to_m,
+            &declared_unit_vote,
             &local_dim_samples,
             None,
         );
@@ -14185,8 +14424,8 @@ pub fn stats_impl_with_gap_tol(
         out_gross_area_lb,
         out_hatch_area,
         out_loops_incomplete,
-        out_degraded,
-        out_degraded_reasons,
+        mut out_degraded,
+        mut out_degraded_reasons,
         out_excluded_nonplot,
         out_net_area_m2,
         out_net_area_m2_declared,
@@ -14241,6 +14480,10 @@ pub fn stats_impl_with_gap_tol(
             None,
         )
     };
+    append_doc_degraded_reasons(&mut out_degraded_reasons, &probe, &stats_xref_status);
+    if !out_degraded_reasons.is_empty() {
+        out_degraded = true;
+    }
 
     Ok(StatsOutput {
         ok: true,
@@ -14296,7 +14539,7 @@ pub fn stats_impl_with_gap_tol(
         viewports: out_viewports,
         model_visible_union: out_model_visible_union,
         gap_tol_applied: loop_summary.gap_tol_applied,
-        gap_snapped_count: loop_summary.gap_snapped_count,
+        gap_snapped_count: loop_summary.gap_tol_applied.map(|_| loop_summary.gap_snapped_count),
     })
 }
 
@@ -14850,7 +15093,7 @@ fn inspect_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None))]
 #[allow(clippy::too_many_arguments)]
 fn stats_file(
     py: Python<'_>,
@@ -14862,11 +15105,12 @@ fn stats_file(
     unit: Option<String>,
     scale: Option<f64>,
     include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
-        let res = stats_impl_with_full_opts(
+        let res = stats_impl_with_gap_tol(
             &path,
             &layout_owned,
             auto_rotate,
@@ -14875,6 +15119,7 @@ fn stats_file(
             unit_owned.as_deref(),
             scale,
             include_nonplot_layers,
+            gap_tol,
         )?;
         let vis = res.total_visible_entities;
         let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
@@ -15597,7 +15842,7 @@ fn annotate_review_dxf_json(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0))]
+#[pyo3(signature = (path, layout="auto", bbox=None, layers=None, types=None, block_name=None, include_points=false, limit=200, auto_rotate=true, offset=0, include_occluded=false))]
 #[allow(clippy::too_many_arguments)]
 fn query_file(
     py: Python<'_>,
@@ -15611,6 +15856,7 @@ fn query_file(
     limit: usize,
     auto_rotate: bool,
     offset: usize,
+    include_occluded: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -15625,7 +15871,7 @@ fn query_file(
     let type_vec = types.unwrap_or_default();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::query_scene_entities_rs_paged(
+            scene_ir::query_scene_entities_rs_with_text_paged_opts(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -15633,7 +15879,9 @@ fn query_file(
                 &layer_vec,
                 &type_vec,
                 block_name.as_deref(),
+                None,
                 include_points,
+                include_occluded,
                 offset,
                 limit,
             )
@@ -15697,7 +15945,7 @@ fn block_instances_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None, include_nonplot_layers=false))]
+#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None, include_nonplot_layers=false, gap_tol=None))]
 #[allow(clippy::too_many_arguments)]
 fn loops_file(
     py: Python<'_>,
@@ -15712,6 +15960,7 @@ fn loops_file(
     unit: Option<String>,
     scale: Option<f64>,
     include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -15726,7 +15975,7 @@ fn loops_file(
     let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs_full_opts(
+            scene_ir::extract_closed_loops_rs_with_gap_tol(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -15738,6 +15987,7 @@ fn loops_file(
                 unit_owned.as_deref(),
                 scale,
                 include_nonplot_layers,
+                gap_tol,
             )
         }));
         match res {
@@ -16221,6 +16471,8 @@ mod tests {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             stitched_tokens_total: 0,
+            occluded_entities_count: 0,
+            paper_layouts_summary: Vec::new(),
             dynamic_fields: Vec::new(),
             layout_rot_rad: 0.0,
             layout_canon_bbox: None,

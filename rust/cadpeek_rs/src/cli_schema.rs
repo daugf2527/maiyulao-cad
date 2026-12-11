@@ -429,6 +429,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization"),
                 flag("--domain", None, "string", Some(json!("core")), Some(&["core", "aec", "mcad"]), false, "Audit rule domain profile"),
                 flag("--with-axes", None, "bool", Some(json!(false)), None, false, "Attach structural axis grid coordinates to every anomaly & area check"),
+                flag("--gap-tol", None, "number", None, None, false, "Optional endpoint snapping tolerance in CAD world units to close small drafting gaps"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
             "json_output_keys": ["ok", "domain", "active_layout", "total_dims", "dim_anomalies", "leader_bindings", "open_segments_processed", "stitched_open_cycles", "overlay_shapes_count", "total_net_area_cad", "area_checks", "health", "aec", "mcad"],

@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use acadrust::entities::AttributeDefinition;
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{RTree, AABB};
 
 use crate::transform::{walk_entity_dag_with_mat4, DagWalkOpts, Mat4};
 use crate::{
-    decode_cad_text_with_font_rs, resolve_field_object_text, rot_xy, BBoxDict, LayerState,
+    resolve_field_object_text, rot_xy, BBoxDict, LayerState,
     NativeTableItem, RejectedTitleField, TextItem, TitleBlockInfo, TitleCandidate,
 };
 
@@ -789,15 +791,9 @@ fn inspect_entity_field_code_and_val(
     (None, None)
 }
 
-fn tokenize_schema_key(s: &str) -> Vec<String> {
-    s.split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| tok.to_ascii_uppercase())
-        .collect()
-}
-
 fn classify_attrib_slot(tag: &str, prompt: &str, field_code: Option<&str>) -> AttribSlot {
     // 1. Dynamic Field protocol code has highest authority (`%<\AcSm Sheet.Title>%`, etc.)
+    // Pure AutoCAD protocol opcodes (NOT natural-language lexicons).
     if let Some(fc) = field_code {
         let fcu = fc.to_ascii_uppercase();
         if fcu.contains("SHEET.TITLE") || fcu.contains("SUMMARYINFO.TITLE") {
@@ -814,162 +810,22 @@ fn classify_attrib_slot(tag: &str, prompt: &str, field_code: Option<&str>) -> At
         }
     }
 
-    let tag_toks = tokenize_schema_key(tag);
-    let prompt_toks = tokenize_schema_key(prompt);
-    let all_toks: Vec<&str> = tag_toks
-        .iter()
-        .chain(prompt_toks.iter())
-        .map(String::as_str)
-        .collect();
-    let tag_up = tag.trim().to_ascii_uppercase();
-    let prompt_up = prompt.trim().to_ascii_uppercase();
-    let has_tok = |want: &str| all_toks.contains(&want);
-    let has_tok_prefix = |pre: &str| all_toks.iter().any(|t| t.starts_with(pre));
-
-    // 2. Explicitly non-title address / location / contact metadata -> NEVER DrawingTitle
-    if has_tok("CITY")
-        || has_tok("STATE")
-        || has_tok("PROV")
-        || has_tok("PROVINCE")
-        || has_tok("ZIP")
-        || has_tok("POSTAL")
-        || has_tok("STREET")
-        || has_tok("ADDR")
-        || has_tok("ADDRESS")
-        || has_tok("PHONE")
-        || has_tok("TEL")
-        || has_tok("FAX")
-        || has_tok("EMAIL")
-        || has_tok("WEB")
-        || has_tok("URL")
-        || has_tok("COUNTRY")
-        || tag.contains("地址")
-        || prompt.contains("地址")
-    {
-        return AttribSlot::AddressOrContact;
+    // 2. Delegate ALL natural-language ATTRIB tag/prompt lexicons (GB/EN/DIN/JIS/KS) to the
+    // domain layer under the single `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` ablation gate (`P1-11`).
+    use crate::domains::titleblock::AttribLexiconSlot;
+    match crate::domains::titleblock::classify_attrib_slot_lexicon(tag, prompt) {
+        AttribLexiconSlot::DrawingTitle => AttribSlot::DrawingTitle,
+        AttribLexiconSlot::DrawingNo => AttribSlot::DrawingNo,
+        AttribLexiconSlot::Project => AttribSlot::Project,
+        AttribLexiconSlot::Company => AttribSlot::Company,
+        AttribLexiconSlot::Scale => AttribSlot::Scale,
+        AttribLexiconSlot::Date => AttribSlot::Date,
+        AttribLexiconSlot::Revision => AttribSlot::Revision,
+        AttribLexiconSlot::AuthorRole => AttribSlot::AuthorRole,
+        AttribLexiconSlot::AddressOrContact => AttribSlot::AddressOrContact,
+        AttribLexiconSlot::RevisionLog => AttribSlot::RevisionLog,
+        AttribLexiconSlot::Other => AttribSlot::Other,
     }
-
-    // 3. Revision table log entries (e.g. REV1_DESC, REV_DATE_1)
-    let is_rev_log = (has_tok_prefix("REV") || has_tok("ISSUE"))
-        && (has_tok("DESC")
-            || has_tok("DESCRIPTION")
-            || has_tok("REMARK")
-            || has_tok("REMARKS")
-            || has_tok("BY")
-            || has_tok("DATE"));
-    if is_rev_log {
-        return AttribSlot::RevisionLog;
-    }
-
-    // 4. Project name (must precede generic TITLE/NAME)
-    if has_tok("PROJECT")
-        || has_tok("JOB")
-        || tag_up.contains("PROJ")
-        || tag.contains("工程名称")
-        || tag.contains("项目名称")
-        || prompt.contains("工程名称")
-        || prompt.contains("项目名称")
-    {
-        if has_tok("NO") || has_tok("NUM") || has_tok("NUMBER") || tag_up.ends_with("NO") {
-            return AttribSlot::Other;
-        }
-        return AttribSlot::Project;
-    }
-
-    // 5. Company / Client / Firm
-    if has_tok("COMPANY")
-        || has_tok("FIRM")
-        || has_tok("CLIENT")
-        || has_tok("OWNER")
-        || has_tok("ARCHITECT")
-        || has_tok("DESIGNER")
-        || tag.contains("设计单位")
-        || tag.contains("建设单位")
-        || prompt.contains("设计单位")
-    {
-        return AttribSlot::Company;
-    }
-
-    // 6. Drawing number / Sheet number
-    if ((has_tok("DWG") || has_tok("DRAWING") || has_tok("SHEET") || has_tok("DOC") || has_tok("DOCUMENT"))
-        && (has_tok("NO") || has_tok("NUM") || has_tok("NUMBER")))
-        || matches!(
-            tag_up.as_str(),
-            "DWGNO" | "DWG_NO" | "DRAWINGNO" | "DRAWING_NO" | "SHEETNO" | "SHEET_NO" | "SH_NO" | "DOCNO" | "DOC_NO"
-        )
-        || tag.contains("图号")
-        || prompt.contains("图号")
-    {
-        return AttribSlot::DrawingNo;
-    }
-
-    // 7. Drawing Title / Sheet Content (`SHEET_CONTENT1`, `DRAWING_TITLE`, `TITLE`, `VIEWNAME`)
-    if tag_up.starts_with("SHEET_CONTENT")
-        || tag_up.starts_with("SHEETCONTENT")
-        || tag_up.starts_with("DWG_TITLE")
-        || tag_up.starts_with("DRAWING_TITLE")
-        || tag_up.starts_with("SHEET_TITLE")
-        || tag_up.starts_with("TITLE")
-        || tag_up == "CONTENT"
-        || tag_up == "CONTENT1"
-        || tag_up == "CONTENT2"
-        || (has_tok("SHEET") && (has_tok("CONTENT") || has_tok("TITLE")))
-        || (has_tok("DRAWING") && (has_tok("TITLE") || has_tok("NAME")))
-        || (has_tok("DWG") && (has_tok("TITLE") || has_tok("NAME")))
-        || prompt_up.starts_with("SHEET CONTENT")
-        || prompt_up.starts_with("DRAWING TITLE")
-        || prompt_up.starts_with("SHEET TITLE")
-        || tag.contains("图名")
-        || tag.contains("图纸名称")
-        || prompt.contains("图名")
-    {
-        return AttribSlot::DrawingTitle;
-    }
-
-    // 8. Scale
-    if has_tok("SCALE")
-        || tag_up.contains("SCALE")
-        || tag.contains("比例")
-        || prompt.contains("比例")
-    {
-        return AttribSlot::Scale;
-    }
-
-    // 9. Date
-    if has_tok("DATE")
-        || tag_up.ends_with("DATE")
-        || tag.contains("日期")
-        || prompt.contains("日期")
-    {
-        return AttribSlot::Date;
-    }
-
-    // 10. Revision
-    if has_tok("REV")
-        || has_tok("REVISION")
-        || tag.contains("版本")
-        || tag.contains("版次")
-    {
-        return AttribSlot::Revision;
-    }
-
-    // 11. Sign-off / author roles
-    if has_tok("DRAWN")
-        || has_tok("CHECKED")
-        || has_tok("APPROVED")
-        || has_tok("DESIGNED")
-        || has_tok("REVIEWED")
-        || has_tok("AUTHOR")
-        || tag.contains("设计")
-        || tag.contains("制图")
-        || tag.contains("校核")
-        || tag.contains("审查")
-        || tag.contains("核定")
-    {
-        return AttribSlot::AuthorRole;
-    }
-
-    AttribSlot::Other
 }
 
 /// Extract an authoritative `TitleBlockInfo` directly from Level 1 (`INSERT.attributes` JOIN
@@ -977,6 +833,7 @@ fn classify_attrib_slot(tag: &str, prompt: &str, field_code: Option<&str>) -> At
 #[allow(clippy::too_many_arguments)]
 pub fn extract_protocol_title_block(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
     text_style_fonts: &HashMap<String, (String, String)>,
@@ -1041,14 +898,15 @@ pub fn extract_protocol_title_block(
                 .get(&att.text_style.to_ascii_lowercase())
                 .map(|(p, b)| if !b.is_empty() { b.as_str() } else { p.as_str() })
                 .unwrap_or("");
-            let mut val = decode_cad_text_with_font_rs(&att.value, font)
+            let mut val = decode_ctx
+                .extract_attrib_text(doc, att, font)
                 .trim()
                 .to_string();
             let (field_code, field_val) =
                 inspect_entity_field_code_and_val(doc, att.common.xdictionary_handle);
             if val.is_empty() {
                 if let Some(fv) = field_val {
-                    val = fv.trim().to_string();
+                    val = decode_ctx.strip_mtext(&fv, font).trim().to_string();
                 }
             }
             let attdef = (!att.attdef_handle.is_null())
@@ -1061,11 +919,12 @@ pub fn extract_protocol_title_block(
                 attdef.map(|a| a.tag.trim().to_string()).unwrap_or_default()
             };
             let prompt = attdef
-                .map(|a| decode_cad_text_with_font_rs(&a.prompt, font).trim().to_string())
+                .map(|a| decode_ctx.decode_text(&a.prompt, font).trim().to_string())
                 .unwrap_or_default();
             if val.is_empty() {
                 if let Some(ad) = attdef {
-                    let dv = decode_cad_text_with_font_rs(&ad.default_value, font)
+                    let dv = decode_ctx
+                        .extract_attdef_text(doc, ad, font, &ad.default_value)
                         .trim()
                         .to_string();
                     if !dv.is_empty() {
@@ -1106,13 +965,14 @@ pub fn extract_protocol_title_block(
                     .get(&ad.text_style.to_ascii_lowercase())
                     .map(|(p, b)| if !b.is_empty() { b.as_str() } else { p.as_str() })
                     .unwrap_or("");
-                let val = decode_cad_text_with_font_rs(&ad.default_value, font)
+                let val = decode_ctx
+                    .extract_attdef_text(doc, ad, font, &ad.default_value)
                     .trim()
                     .to_string();
                 if val.is_empty() {
                     continue;
                 }
-                let prompt = decode_cad_text_with_font_rs(&ad.prompt, font)
+                let prompt = decode_ctx.decode_text(&ad.prompt, font)
                     .trim()
                     .to_string();
                 let (wx, wy) = child_mat.apply_ocs_xy(
@@ -1352,6 +1212,13 @@ pub fn extract_protocol_title_block(
         reasons: vec!["native_attrib_attdef_schema".to_string()],
     });
 
+    crate::cad_trace!(
+        "titleblock.anchor",
+        "method" => "attrib_attdef_schema",
+        "fields" => fields.len(),
+        "has_title" => drawing_title.is_some(),
+        "has_scale" => scale.is_some()
+    );
     Some(TitleBlockInfo {
         source: "attrib_attdef_schema",
         bbox: cand.bbox,
@@ -1386,7 +1253,12 @@ pub fn extract_native_table_title_block(
         let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
         let covers_sheet = (nt.bbox[2] - nt.bbox[0]) >= bb.width * 0.70
             && (nt.bbox[3] - nt.bbox[1]) >= bb.height * 0.70;
-        if !covers_sheet && (cx < bb.xmin + bb.width * 0.45 || cy > bb.ymin + bb.height * 0.45) {
+        // 4-corner + perimeter strips (`P1-11`): exclude only strictly central interior tables
+        let in_center_only = cx > bb.xmin + bb.width * 0.28
+            && cx < bb.xmax - bb.width * 0.28
+            && cy > bb.ymin + bb.height * 0.28
+            && cy < bb.ymax - bb.height * 0.28;
+        if !covers_sheet && in_center_only {
             continue;
         }
         let mut kw_hits = 0usize;
@@ -1453,6 +1325,11 @@ pub fn extract_native_table_title_block(
     if fields.is_empty() {
         return None;
     }
+    crate::cad_trace!(
+        "titleblock.anchor",
+        "method" => "native_table",
+        "fields" => fields.len()
+    );
     build_tb_from_fields(
         "native_table",
         nt.bbox,
@@ -1568,32 +1445,97 @@ pub fn extract_pslg_title_block(
         return None;
     }
 
-    // Collect straight segments in the active coordinate frame via the single Mat4 DAG walker.
-    // 4-corner + perimeter-strip PSLG search (`V6-18a`): keep segments touching ANY outer margin
-    // band (bottom/top/left/right 48% strips), never hardcoding bottom-right only!
-    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let started = std::time::Instant::now();
+    // Collect orthogonal straight segments in the active coordinate frame via the single Mat4 DAG walker.
+    // 4-corner + perimeter-strip PSLG search (`V6-18a`, `P0-2`):
+    //   1. Strictly orthogonal segments only (<= 2 deg from sheet axes) — eliminates oblique terrain/hatching.
+    //   2. Exclude central 50% x 50% main drawing area (`0.25..0.75`).
+    //   3. Text-anchored R*-tree pre-filtering + connected-component clustering + hard split/time caps.
+    let inner_x0 = bb.xmin + bb.width * 0.25;
+    let inner_x1 = bb.xmax - bb.width * 0.25;
+    let inner_y0 = bb.ymin + bb.height * 0.25;
+    let inner_y1 = bb.ymax - bb.height * 0.25;
+
+    let mut perim_text_pts: Vec<GeomWithData<[f64; 2], usize>> = Vec::new();
+    let mut text_heights: Vec<f64> = Vec::new();
+    for (ti, t) in texts.iter().enumerate() {
+        if t.text.trim().is_empty() || t.etype == "ACAD_TABLE_CELL" {
+            continue;
+        }
+        if t.height.is_finite() && t.height > 1e-6 {
+            text_heights.push(t.height.abs());
+        }
+        let in_center =
+            t.cx > inner_x0 && t.cx < inner_x1 && t.cy > inner_y0 && t.cy < inner_y1;
+        if !in_center {
+            perim_text_pts.push(GeomWithData::new([t.cx, t.cy], ti));
+        }
+    }
+    if perim_text_pts.len() < 2 {
+        return None;
+    }
+    text_heights.sort_by(|a, b| a.total_cmp(b));
+    let med_th = if text_heights.is_empty() {
+        (bb.width.min(bb.height) * 0.01).max(1e-3)
+    } else {
+        text_heights[text_heights.len() / 2]
+    };
+    let text_tree = RTree::bulk_load(perim_text_pts);
+    let sheet_max = bb.width.max(bb.height);
+    let text_pad = (med_th * 12.0).max(sheet_max * 0.06);
+    let border_eps = (sheet_max * 0.015).max(med_th * 0.5);
+
+    let mut grid_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let mut border_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let xf = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
     };
-    let inner_x0 = bb.xmin + bb.width * 0.45;
-    let inner_x1 = bb.xmax - bb.width * 0.45;
-    let inner_y0 = bb.ymin + bb.height * 0.45;
-    let inner_y1 = bb.ymax - bb.height * 0.45;
     let mut push_seg = |a: (f64, f64), b: (f64, f64)| {
         let p0 = xf(a.0, a.1);
         let p1 = xf(b.0, b.1);
         if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
             return;
         }
-        if (p1.0 - p0.0).hypot(p1.1 - p0.1) <= 1e-6 {
+        let dx = (p1.0 - p0.0).abs();
+        let dy = (p1.1 - p0.1).abs();
+        let len = dx.hypot(dy);
+        if len <= 1e-6 {
             return;
         }
-        let strictly_center = p0.0.min(p1.0) > inner_x0
-            && p0.0.max(p1.0) < inner_x1
-            && p0.1.min(p1.1) > inner_y0
-            && p0.1.max(p1.1) < inner_y1;
-        if segs.len() < 20_000 && !strictly_center {
-            segs.push((p0, p1));
+        // Strictly orthogonal filter: within 2 deg (sin(2 deg) ~= 0.0349) of horizontal or vertical.
+        if dx > len * 0.035 && dy > len * 0.035 {
+            return;
+        }
+        let s_x0 = p0.0.min(p1.0);
+        let s_x1 = p0.0.max(p1.0);
+        let s_y0 = p0.1.min(p1.1);
+        let s_y1 = p0.1.max(p1.1);
+        let strictly_center =
+            s_x0 > inner_x0 && s_x1 < inner_x1 && s_y0 > inner_y0 && s_y1 < inner_y1;
+        if strictly_center {
+            return;
+        }
+        let on_outer_h = dy <= len * 0.035
+            && len > bb.width * 0.70
+            && ((s_y0 - bb.ymin).abs() <= border_eps || (s_y1 - bb.ymax).abs() <= border_eps);
+        let on_outer_v = dx <= len * 0.035
+            && len > bb.height * 0.70
+            && ((s_x0 - bb.xmin).abs() <= border_eps || (s_x1 - bb.xmax).abs() <= border_eps);
+        if on_outer_h || on_outer_v {
+            if border_segs.len() < 128 {
+                border_segs.push((p0, p1));
+            }
+            return;
+        }
+        // Keep only orthogonal segments near at least one perimeter text.
+        if grid_segs.len() < 12_000 {
+            let env = AABB::from_corners(
+                [s_x0 - text_pad, s_y0 - text_pad],
+                [s_x1 + text_pad, s_y1 + text_pad],
+            );
+            if text_tree.locate_in_envelope_intersecting(env).next().is_some() {
+                grid_segs.push((p0, p1));
+            }
         }
     };
 
@@ -1652,12 +1594,169 @@ pub fn extract_pslg_title_block(
         },
     );
 
-    if segs.len() < 4 {
+    if grid_segs.len() < 2 {
         return None;
     }
 
-    let snap_tol = (bb.width.max(bb.height) * 5e-4).clamp(1e-4, 1.0);
-    let raw_faces = crate::scene_ir::extract_cycles_from_point_segments(&segs, snap_tol);
+    let snap_tol = (sheet_max * 5e-4).clamp(1e-4, 1.0);
+    let join_tol = (snap_tol * 4.0).max(med_th * 0.4);
+
+    // Partition `grid_segs` into spatial connected components via R*-tree + Union-Find so dense
+    // drawing sub-grids never pollute title-block corner extraction.
+    let ng = grid_segs.len();
+    let seg_rects: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = grid_segs
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b))| {
+            GeomWithData::new(
+                Rectangle::from_corners(
+                    [a.0.min(b.0), a.1.min(b.1)],
+                    [a.0.max(b.0), a.1.max(b.1)],
+                ),
+                i,
+            )
+        })
+        .collect();
+    let seg_tree = RTree::bulk_load(seg_rects);
+    let mut parent: Vec<usize> = (0..ng).collect();
+    let find_root = |parent: &mut Vec<usize>, mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    for (i, &(a, b)) in grid_segs.iter().enumerate() {
+        let env = AABB::from_corners(
+            [a.0.min(b.0) - join_tol, a.1.min(b.1) - join_tol],
+            [a.0.max(b.0) + join_tol, a.1.max(b.1) + join_tol],
+        );
+        for cand in seg_tree.locate_in_envelope_intersecting(env) {
+            let j = cand.data;
+            if j <= i {
+                continue;
+            }
+            let ri = find_root(&mut parent, i);
+            let rj = find_root(&mut parent, j);
+            if ri != rj {
+                parent[rj] = ri;
+            }
+        }
+    }
+    let mut comp_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..ng {
+        let r = find_root(&mut parent, i);
+        comp_map.entry(r).or_default().push(i);
+    }
+
+    struct ClusterCand {
+        idxs: Vec<usize>,
+        bbox: [f64; 4],
+        near_corner: bool,
+        text_cnt: usize,
+    }
+    let mut clusters: Vec<ClusterCand> = Vec::new();
+    for (_r, idxs) in comp_map {
+        if idxs.len() < 2 || idxs.len() > 1_200 {
+            continue;
+        }
+        let mut cx0 = f64::INFINITY;
+        let mut cy0 = f64::INFINITY;
+        let mut cx1 = f64::NEG_INFINITY;
+        let mut cy1 = f64::NEG_INFINITY;
+        for &i in &idxs {
+            let (a, b) = grid_segs[i];
+            cx0 = cx0.min(a.0).min(b.0);
+            cy0 = cy0.min(a.1).min(b.1);
+            cx1 = cx1.max(a.0).max(b.0);
+            cy1 = cy1.max(a.1).max(b.1);
+        }
+        if (cx1 - cx0) > bb.width * 0.65 && (cy1 - cy0) > bb.height * 0.65 {
+            continue;
+        }
+        let env = AABB::from_corners(
+            [cx0 - join_tol, cy0 - join_tol],
+            [cx1 + join_tol, cy1 + join_tol],
+        );
+        let text_cnt = text_tree.locate_in_envelope_intersecting(env).count();
+        if text_cnt < 2 {
+            continue;
+        }
+        let dx_edge = (cx0 - bb.xmin).abs().min((bb.xmax - cx1).abs());
+        let dy_edge = (cy0 - bb.ymin).abs().min((bb.ymax - cy1).abs());
+        let near_corner = dx_edge <= bb.width * 0.15 && dy_edge <= bb.height * 0.15;
+        clusters.push(ClusterCand {
+            idxs,
+            bbox: [cx0, cy0, cx1, cy1],
+            near_corner,
+            text_cnt,
+        });
+    }
+    clusters.sort_by(|a, b| {
+        b.near_corner
+            .cmp(&a.near_corner)
+            .then_with(|| b.text_cnt.cmp(&a.text_cnt))
+            .then_with(|| a.idxs.len().cmp(&b.idxs.len()))
+    });
+
+    let mut raw_faces: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut clusters_evaluated = 0usize;
+    for cl in clusters.iter().take(8) {
+        if started.elapsed().as_millis() >= 600 || raw_faces.len() >= 1_000 {
+            break;
+        }
+        let mut cl_segs: Vec<((f64, f64), (f64, f64))> =
+            cl.idxs.iter().map(|&i| grid_segs[i]).collect();
+        // Clip outer sheet-frame border lines into this cluster's slightly padded bbox so title blocks
+        // sharing edges with the sheet frame still form closed cells.
+        let pad_b = join_tol.max(border_eps);
+        let bx0 = cl.bbox[0] - pad_b;
+        let by0 = cl.bbox[1] - pad_b;
+        let bx1 = cl.bbox[2] + pad_b;
+        let by1 = cl.bbox[3] + pad_b;
+        for &(a, b) in &border_segs {
+            let sx0 = a.0.min(b.0);
+            let sx1 = a.0.max(b.0);
+            let sy0 = a.1.min(b.1);
+            let sy1 = a.1.max(b.1);
+            if sx1 < bx0 || sx0 > bx1 || sy1 < by0 || sy0 > by1 {
+                continue;
+            }
+            if (b.1 - a.1).abs() <= (b.0 - a.0).abs() {
+                let y = 0.5 * (a.1 + b.1);
+                let cx_a = sx0.max(bx0);
+                let cx_b = sx1.min(bx1);
+                if cx_b - cx_a > snap_tol {
+                    cl_segs.push(((cx_a, y), (cx_b, y)));
+                }
+            } else {
+                let x = 0.5 * (a.0 + b.0);
+                let cy_a = sy0.max(by0);
+                let cy_b = sy1.min(by1);
+                if cy_b - cy_a > snap_tol {
+                    cl_segs.push(((x, cy_a), (x, cy_b)));
+                }
+            }
+        }
+        if cl_segs.len() < 4 {
+            continue;
+        }
+        clusters_evaluated += 1;
+        let cl_faces = crate::scene_ir::extract_cycles_from_point_segments_capped(
+            &cl_segs, snap_tol, 50_000, 250,
+        );
+        raw_faces.extend(cl_faces);
+    }
+    crate::cad_trace!(
+        "titleblock.anchor",
+        "method" => "pslg_ortho_clustered",
+        "ortho_grid_segs" => grid_segs.len(),
+        "border_segs" => border_segs.len(),
+        "clusters_total" => clusters.len(),
+        "clusters_evaluated" => clusters_evaluated,
+        "raw_faces" => raw_faces.len(),
+        "elapsed_ms" => started.elapsed().as_millis() as u64
+    );
     if raw_faces.len() < 2 {
         return None;
     }
@@ -1869,7 +1968,20 @@ pub fn extract_pslg_title_block(
                 false
             })
             .count();
-        if label_hits >= 1 {
+        let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+        let bnf_hits = if ablated {
+            comp.iter()
+                .filter(|&&idx| {
+                    faces[idx]
+                        .lines
+                        .iter()
+                        .any(|l| parse_scale_bnf(l.trim()).is_some() || is_valid_date_bnf(l.trim()))
+                })
+                .count()
+        } else {
+            0
+        };
+        if label_hits >= 1 || (ablated && bnf_hits >= 1) {
             // Rank components by label evidence + outer-border corner/edge anchoring (`V6-18a`),
             // with a small tiebreak favoring bottom-right when two corners have equal label hits.
             // Compact corner-anchored title blocks (touching >= 2 outer border edges with >= 3 cells,
@@ -1891,13 +2003,18 @@ pub fn extract_pslg_title_block(
                 + usize::from((bb.xmax - bx1).abs() <= edge_tol_x)
                 + usize::from((by0 - bb.ymin).abs() <= edge_tol_y)
                 + usize::from((bb.ymax - by1).abs() <= edge_tol_y);
-            if label_hits < 2 && !(touches_edges >= 2 && comp.len() >= 3) {
+            let text_faces = comp.iter().filter(|&&idx| !faces[idx].lines.is_empty()).count();
+            if label_hits >= 1 {
+                if label_hits < 2 && !(touches_edges >= 2 && comp.len() >= 3) {
+                    continue;
+                }
+            } else if !(touches_edges >= 2 && text_faces >= 3) {
                 continue;
             }
             let comp_cx = 0.5 * (bx0 + bx1);
             let comp_cy = 0.5 * (by0 + by1);
             let is_br = comp_cx >= bb.xmin + bb.width * 0.5 && comp_cy <= bb.ymin + bb.height * 0.5;
-            let comp_score = label_hits * 100
+            let comp_score = (label_hits + bnf_hits) * 100
                 + touches_edges * 20
                 + if is_br { 5 } else { 0 };
             if best_comp.as_ref().is_none_or(|(_, s)| comp_score > *s) {
@@ -2123,6 +2240,20 @@ pub fn extract_pslg_title_block(
         }
     }
 
+    // Under lexicon ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`), retain pure structural `grid`
+    // plus BNF-validated `SCALE` / `DATE` values without any natural-language label matching (`P1-11`).
+    if fields.is_empty() && crate::domains::titleblock::lexicon_ablation_enabled() {
+        for &fi in &ordered {
+            for line in &faces[fi].lines {
+                let s = line.trim();
+                if parse_scale_bnf(s).is_some() {
+                    fields.entry("SCALE".to_string()).or_insert_with(|| s.to_string());
+                } else if is_valid_date_bnf(s) {
+                    fields.entry("DATE".to_string()).or_insert_with(|| s.to_string());
+                }
+            }
+        }
+    }
     if fields.is_empty() {
         return None;
     }
@@ -2240,42 +2371,63 @@ fn build_tb_from_fields(
         None
     };
 
+    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
-    let company = first_field(&["设计单位", "建设单位", "COMPANY", "FIRM"]);
-    let project = first_field(&["工程名称", "项目名称", "PROJECT NAME", "PROJECT"]);
-    let drawing_title = match first_field(&["图名", "DRAWING TITLE", "TITLE"]) {
-        Some(v) if crate::domains::titleblock::is_titleblock_boilerplate(&v) => {
-            crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
-            fields_rejected.push(RejectedTitleField {
-                field: "drawing_title".to_string(),
-                value: v,
-                reason: "sheet_count_boilerplate",
-            });
-            None
-        }
-        other => other,
+    let company = if ablated {
+        None
+    } else {
+        first_field(&["设计单位", "建设单位", "COMPANY", "FIRM"])
     };
-    let drawing_no = match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"]) {
-        Some(v) => {
-            if let Some(reason) = crate::validate_title_drawing_no(
-                &v,
-                crate::is_strict_calendar_date,
-                crate::domains::titleblock::is_titleblock_boilerplate,
-            ) {
-                crate::rule_telemetry::record_hit("titleblock.reject_drawing_no");
+    let project = if ablated {
+        None
+    } else {
+        first_field(&["工程名称", "项目名称", "PROJECT NAME", "PROJECT"])
+    };
+    let drawing_title = if ablated {
+        None
+    } else {
+        match first_field(&["图名", "DRAWING TITLE", "TITLE"]) {
+            Some(v) if crate::domains::titleblock::is_titleblock_boilerplate(&v) => {
+                crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                 fields_rejected.push(RejectedTitleField {
-                    field: "drawing_no".to_string(),
+                    field: "drawing_title".to_string(),
                     value: v,
-                    reason,
+                    reason: "sheet_count_boilerplate",
                 });
                 None
-            } else {
-                Some(v)
             }
+            other => other,
         }
-        None => None,
     };
-    let scale = match first_field(&["比例", "SCALE"]) {
+    let drawing_no = if ablated {
+        None
+    } else {
+        match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"]) {
+            Some(v) => {
+                if let Some(reason) = crate::validate_title_drawing_no(
+                    &v,
+                    crate::is_strict_calendar_date,
+                    crate::domains::titleblock::is_titleblock_boilerplate,
+                ) {
+                    crate::rule_telemetry::record_hit("titleblock.reject_drawing_no");
+                    fields_rejected.push(RejectedTitleField {
+                        field: "drawing_no".to_string(),
+                        value: v,
+                        reason,
+                    });
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+            None => None,
+        }
+    };
+    let scale = match if ablated {
+        first_field(&["SCALE"])
+    } else {
+        first_field(&["比例", "SCALE"])
+    } {
         Some(v) => {
             if let Some(reason) = validate_scale_bnf(&v) {
                 crate::rule_telemetry::record_hit("titleblock.reject_scale");

@@ -507,3 +507,110 @@ def test_v6_20_bundled_shx_auto_discovered_without_env(tmp_path: Path):
     assert "Φ(Ⅲ)25" in t20
     assert ins.get("rebar_font_inferred_by_name") is False
     assert not ins.get("missing_shx_fonts")
+
+
+def test_v6_1_qa_closure_regressions(tmp_path: Path):
+    """Permanent CI regression gate for v6.1 QA fixes (BOMB-1..10, multi-tile WIPEOUT, sandbox degraded_reasons)."""
+    # 1. Multi-tile adjacent WIPEOUTs + inspect/query --text occlusion parity + MCP include_occluded
+    dw = ezdxf.new("R2018", setup=True)
+    mw = dw.modelspace()
+    mw.add_text("TILED_SECRET", dxfattribs={"insert": (5, 10), "height": 5})
+    mw.add_wipeout([(-5, -5), (30, -5), (30, 30), (-5, 30)])
+    mw.add_wipeout([(30, -5), (120, -5), (120, 30), (30, 30)])
+    mw.add_text("VISIBLE_TOP", dxfattribs={"insert": (5, 80), "height": 5})
+    fw = tmp_path / "wipe_tiled.dxf"
+    dw.saveas(fw)
+    _, _, _, j_ins = _run_cli("inspect", fw, "--full", "--json")
+    _, _, _, j_qt = _run_cli("query", fw, "--text", "TILED_SECRET", "--json")
+    _, _, _, j_qt_inc = _run_cli("query", fw, "--text", "TILED_SECRET", "--include-occluded", "--json")
+    assert "TILED_SECRET" not in [t["text"] for t in j_ins["inspect"]["texts"]]
+    assert j_ins["inspect"].get("occluded_entities_count", 0) >= 1
+    assert len(j_qt["entities"]) == 0
+    assert len(j_qt_inc["entities"]) == 1
+
+    # 2. Unconditional diff --tol 1.0 on 0.5 shift
+    da = ezdxf.new("R2018")
+    da.modelspace().add_lwpolyline([(0, 0), (100, 0), (100, 60), (0, 60)], close=True)
+    db = ezdxf.new("R2018")
+    db.modelspace().add_lwpolyline([(0.5, 0), (100.5, 0), (100.5, 60), (0.5, 60)], close=True)
+    fa, fb = tmp_path / "da.dxf", tmp_path / "db.dxf"
+    da.saveas(fa)
+    db.saveas(fb)
+    _, _, _, jd = _run_cli("diff", fa, fb, "--tol", "1.0", "--json")
+    assert jd["changes"] == []
+
+    # 3. scale_zones Even-Odd net area subtraction (100 - 20 = 80 m²) & outer border isolation
+    dsz = ezdxf.new("R2018", setup=True)
+    dsz.header["$INSUNITS"] = 4
+    msz = dsz.modelspace()
+    msz.add_lwpolyline([(-2000, -3000), (55000, -3000), (55000, 25000), (-2000, 25000)], close=True)  # sheet border
+    msz.add_lwpolyline([(0, 0), (10000, 0), (10000, 10000), (0, 10000)], close=True)
+    msz.add_lwpolyline([(2000, 2000), (6472.136, 2000), (6472.136, 6472.136), (2000, 6472.136)], close=True)
+    for i in range(4):
+        msz.add_linear_dim(base=(0, -300 * (i + 1)), p1=(0, 0), p2=(10000, 0), dimstyle="Standard", override={"dimlfac": 1.0, "dimtxt": 200}).render()
+    msz.add_lwpolyline([(30000, 0), (50000, 0), (50000, 20000), (30000, 20000)], close=True)
+    for i in range(2):
+        msz.add_linear_dim(base=(30000, -500 * (i + 1)), p1=(30000, 0), p2=(50000, 0), dimstyle="Standard", override={"dimlfac": 0.1, "dimtxt": 200}).render()
+    fsz = tmp_path / "sz_hole.dxf"
+    dsz.saveas(fsz)
+    _, _, _, jsz = _run_cli("measure", fsz, "--json")
+    zones = jsz.get("scale_zones") or []
+    assert len(zones) == 2
+    assert zones[0]["net_area_m2"] == pytest.approx(80.0, rel=1e-3)
+    assert zones[1]["net_area_m2"] == pytest.approx(4.0, rel=1e-3)
+
+    # 4. Conflicting global unit notes on $INSUNITS=4 fail closed (null m² + conflicting_unit_notes)
+    dc = ezdxf.new("R2018", setup=True)
+    dc.header["$INSUNITS"] = 4
+    mc = dc.modelspace()
+    mc.add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+    for p1, p2, base, ang in [((0, 0), (10, 0), (0, -1), 0), ((0, 0), (0, 10), (-1, 0), 90)]:
+        mc.add_linear_dim(base=base, p1=p1, p2=p2, angle=ang, dimstyle="Standard", override={"dimtxt": 0.3}).render()
+    mc.add_mtext("总说明：本图尺寸均以米计。", dxfattribs={"insert": (0, 14), "char_height": 0.4})
+    mc.add_mtext("补充说明：全图尺寸均以毫米计。", dxfattribs={"insert": (0, 17), "char_height": 0.4})
+    fc = tmp_path / "conflict_units.dxf"
+    dc.saveas(fc)
+    _, _, _, jc = _run_cli("measure", fc, "--json")
+    assert jc.get("total_net_area_m2") is None
+    assert jc.get("header_insunits_area_m2") is None
+    assert jc.get("area_m2_unavailable_reason") == "conflicting_unit_notes"
+
+    # 5. Parallel double-line open wall with --gap-tol 250 emits gap_snapped_count=0 & gross=0
+    dp = ezdxf.new("R2018")
+    dp.header["$INSUNITS"] = 4
+    dp.modelspace().add_line((0, 0), (5000, 0))
+    dp.modelspace().add_line((0, 200), (5000, 200))
+    fp_par = tmp_path / "parallel.dxf"
+    dp.saveas(fp_par)
+    _, _, _, jp = _run_cli("measure", fp_par, "--gap-tol", "250", "--json")
+    assert jp.get("total_gross_area") == 0.0
+    assert jp.get("gap_snapped_count") == 0
+
+    # 6. query --text vs query --text --block element schema invariance
+    dq = ezdxf.new("R2018")
+    bkq = dq.blocks.new("PUMP")
+    bkq.add_text("VALVE_X", dxfattribs={"height": 5})
+    dq.modelspace().add_blockref("PUMP", (0, 0))
+    fq = tmp_path / "q_inv.dxf"
+    dq.saveas(fq)
+    _, _, _, qa = _run_cli("query", fq, "--text", "VALVE_X", "--json")
+    _, _, _, qb = _run_cli("query", fq, "--text", "VALVE_X", "--block", "PUMP", "--json")
+    assert type(qa["entities"][0]["handle"]) is type(qb["entities"][0]["handle"])
+    assert sorted(qa["entities"][0].keys()) == sorted(qb["entities"][0].keys())
+
+    # 7. XREF sandbox block emits `xref_blocked_by_sandbox(1)` in degraded_reasons
+    sub = tmp_path / "sub_sbx"
+    sub.mkdir()
+    sec = tmp_path / "outside.dxf"
+    ds = ezdxf.new("R2018")
+    ds.modelspace().add_text("OUTSIDE_SECRET", dxfattribs={"height": 5})
+    ds.saveas(sec)
+    dh = ezdxf.new("R2018")
+    dh.add_xref_def(filename="../outside.dxf", name="XOUT")
+    dh.modelspace().add_blockref("XOUT", (0, 0))
+    fh = sub / "host.dxf"
+    dh.saveas(fh)
+    _, _, _, jh = _run_cli("inspect", fh, "--json")
+    assert jh["inspect"]["degraded"] is True
+    assert any("xref_blocked_by_sandbox" in r for r in jh["inspect"].get("degraded_reasons") or [])
+

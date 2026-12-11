@@ -1125,12 +1125,12 @@ fn affine_poly_exact_length(
     total
 }
 
-fn tessellate_poly_world(
+fn tessellate_poly_world_with_curvatures(
     raw_pts: &[((f64, f64), f64)],
     closed: bool,
     normal_z: f64,
     mat: &SceneMat2D,
-) -> (Vec<[f64; 2]>, f64, f64) {
+) -> (Vec<[f64; 2]>, f64, f64, Vec<(f64, f64)>) {
     let n = raw_pts.len();
     if n < 2 {
         let pts = raw_pts
@@ -1141,20 +1141,62 @@ fn tessellate_poly_world(
                 [wx, wy]
             })
             .collect();
-        return (pts, 0.0, 0.0);
+        return (pts, 0.0, 0.0, Vec::new());
     }
     let ocs_mir = normal_z < -0.999;
     let segs = if closed { n } else { n - 1 };
+    let want_curv = !closed && raw_pts.iter().take(segs).any(|&(_, b)| b.abs() > 1e-9);
+    let mut seg_curvatures: Vec<(f64, f64)> = if want_curv {
+        Vec::with_capacity(n + 8)
+    } else {
+        Vec::new()
+    };
     let mut ocs_pts = Vec::with_capacity(n + 8);
     let p_first = ocs_xy(normal_z, raw_pts[0].0 .0, raw_pts[0].0 .1);
     ocs_pts.push([p_first.0, p_first.1]);
+    let det_mat = mat.det();
+    let conformal = mat.is_conformal();
+    let s_lin = mat.a.hypot(mat.c);
     for i in 0..segs {
         let ((x0, y0), b0) = raw_pts[i];
         let ((x1, y1), _) = raw_pts[(i + 1) % n];
         let p0 = ocs_xy(normal_z, x0, y0);
         let p1 = ocs_xy(normal_z, x1, y1);
         let eff_b = effective_bulge(b0, ocs_mir);
+        let before = ocs_pts.len();
         append_bulge_arc_world(&mut ocs_pts, p0, p1, eff_b);
+        if want_curv {
+            let added = ocs_pts.len().saturating_sub(before);
+            if eff_b.abs() <= 1e-9 || added == 0 {
+                for _ in 0..added {
+                    seg_curvatures.push((0.0, 0.0));
+                }
+            } else {
+                let chord = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+                let theta = 4.0 * eff_b.abs().atan();
+                let sin_half = (0.5 * theta).sin();
+                if chord > 1e-12 && sin_half.abs() > 1e-12 {
+                    let r = chord / (2.0 * sin_half);
+                    let dtheta = theta / (added as f64);
+                    let delta_world =
+                        eff_b.signum() * 0.5 * r * r * (dtheta - dtheta.sin()) * det_mat;
+                    let sub_len = if conformal {
+                        r * dtheta * s_lin
+                    } else {
+                        let edge_l =
+                            affine_poly_exact_length(&[raw_pts[i], raw_pts[(i + 1) % n]], false, normal_z, mat);
+                        edge_l / (added as f64)
+                    };
+                    for _ in 0..added {
+                        seg_curvatures.push((delta_world, sub_len));
+                    }
+                } else {
+                    for _ in 0..added {
+                        seg_curvatures.push((0.0, 0.0));
+                    }
+                }
+            }
+        }
     }
     // Remove duplicated closing endpoint if closed (points ring kept distinct)
     if closed && ocs_pts.len() > 2 {
@@ -1172,19 +1214,48 @@ fn tessellate_poly_world(
         })
         .collect();
 
-    let (len, area) = if mat.is_conformal() {
-        let s = mat.a.hypot(mat.c);
+    let (len, area) = if conformal {
         let (l0, a0) = poly_length_and_area(raw_pts, closed);
-        (l0 * s, a0 * s * s)
+        (l0 * s_lin, a0 * s_lin * s_lin)
     } else {
         // Affine Jacobian Theorem (`V6-09a`): for ANY 2D affine map `M`, exact transformed
         // enclosed area equals `|det(M)| * A_local` (preserving curved bulge segments to 1e-15).
+        crate::cad_trace!(
+            "affine.non_conformal",
+            "entity_type" => "POLYLINE",
+            "det" => det_mat,
+            "closed" => closed
+        );
         let (_, a0) = poly_length_and_area(raw_pts, closed);
-        let a = if closed { a0 * mat.det().abs() } else { 0.0 };
+        let a = if closed { a0 * det_mat.abs() } else { 0.0 };
         let l = affine_poly_exact_length(raw_pts, closed, normal_z, mat);
         (l, a)
     };
-    (world_pts, len, area)
+    (world_pts, len, area, seg_curvatures)
+}
+
+fn tessellate_poly_world(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal_z: f64,
+    mat: &SceneMat2D,
+) -> (Vec<[f64; 2]>, f64, f64) {
+    let (pts, len, area, _) = tessellate_poly_world_with_curvatures(raw_pts, closed, normal_z, mat);
+    (pts, len, area)
+}
+
+fn tessellate_poly_ocs_world_with_curvatures(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    elevation: f64,
+    mat: &SceneMat2D,
+) -> (Vec<[f64; 2]>, f64, f64, Vec<(f64, f64)>) {
+    if normal.x.abs() < 1e-6 && normal.y.abs() < 1e-6 {
+        return tessellate_poly_world_with_curvatures(raw_pts, closed, normal.z, mat);
+    }
+    let (pts, len, area) = tessellate_poly_ocs_world(raw_pts, closed, normal, elevation, mat);
+    (pts, len, area, Vec::new())
 }
 
 fn tessellate_poly_ocs_world(
@@ -1597,6 +1668,10 @@ pub struct QueryResult {
     pub invalid_entities_skipped: usize,
     #[serde(default)]
     pub occluded_entities_count: usize,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
     pub entities: Vec<SceneEntity>,
 }
 
@@ -1731,12 +1806,8 @@ pub struct ClosedLoopsResult {
     pub model_visible_union: Option<ViewportModelArea>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_tol_applied: Option<f64>,
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub gap_snapped_count: usize,
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_snapped_count: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -2679,6 +2750,11 @@ impl<'a> BuildCtx<'a> {
                     let l = if mat.is_conformal() {
                         TAU * r * mat.a.hypot(mat.c)
                     } else {
+                        crate::cad_trace!(
+                            "affine.non_conformal",
+                            "entity_type" => "CIRCLE",
+                            "det" => mat.det()
+                        );
                         let (sa, sb) = affine_ellipse_semi_axes(u, v);
                         ellipse_circumference_agm(sa, sb)
                     };
@@ -3894,7 +3970,8 @@ impl<'a> BuildCtx<'a> {
                 && (raw[0].0 .0 - raw[raw.len() - 1].0 .0)
                     .hypot(raw[0].0 .1 - raw[raw.len() - 1].0 .1)
                     < 1e-6);
-        let (pts, len, area) = tessellate_poly_ocs_world(&raw, closed, lp.normal, lp.elevation, mat);
+        let (pts, len, area, seg_curvatures) =
+            tessellate_poly_ocs_world_with_curvatures(&raw, closed, lp.normal, lp.elevation, mat);
         let bbox = if lp.normal.x.abs() < 1e-6 && lp.normal.y.abs() < 1e-6 {
             exact_bulge_poly_bbox_world(&raw, closed, lp.normal.z, mat)
                 .or_else(|| bbox_from_points(&pts))?
@@ -3917,6 +3994,7 @@ impl<'a> BuildCtx<'a> {
                 closed,
                 height: 0.0,
                 rotation_deg: 0.0,
+                seg_curvatures,
                 ..Default::default()
             },
             clips,
@@ -3950,7 +4028,8 @@ impl<'a> BuildCtx<'a> {
                 && (raw[0].0 .0 - raw[raw.len() - 1].0 .0)
                     .hypot(raw[0].0 .1 - raw[raw.len() - 1].0 .1)
                     < 1e-6);
-        let (pts, len, area) = tessellate_poly_ocs_world(&raw, closed, p2.normal, p2.elevation, mat);
+        let (pts, len, area, seg_curvatures) =
+            tessellate_poly_ocs_world_with_curvatures(&raw, closed, p2.normal, p2.elevation, mat);
         let bbox = if p2.normal.x.abs() < 1e-6 && p2.normal.y.abs() < 1e-6 {
             exact_bulge_poly_bbox_world(&raw, closed, p2.normal.z, mat)
                 .or_else(|| bbox_from_points(&pts))?
@@ -3973,6 +4052,7 @@ impl<'a> BuildCtx<'a> {
                 closed,
                 height: 0.0,
                 rotation_deg: 0.0,
+                seg_curvatures,
                 ..Default::default()
             },
             clips,
@@ -5276,13 +5356,22 @@ fn polygon_edges_intersect_bbox(poly: &[[f64; 2]], bbox: [f64; 4]) -> bool {
     false
 }
 
-/// Mark entities strictly behind a higher-draw-order `WIPEOUT` mask (`V6-16`).
+/// Fast O(N) check whether `doc` contains at least one `WIPEOUT` entity in any space or block.
+pub(crate) fn doc_has_any_wipeout(doc: &CadDocument) -> bool {
+    doc.block_records.iter().any(|br| {
+        br.entity_handles
+            .iter()
+            .any(|&h| matches!(doc.get_entity(h), Some(EntityType::Wipeout(_))))
+    })
+}
+
+/// Mark entities strictly behind higher-draw-order `WIPEOUT` masks (`V6-16`, `P1-7`).
 ///
 /// Entities in `entities` are ordered in canonical AutoCAD draw order (`SortOrderIndex`),
 /// so index `i` is the draw rank. A non-`WIPEOUT` entity `e` at rank `i` is marked
-/// `occluded_by_wipeout = true` iff there exists a `WIPEOUT` `w` in the same `space` with
-/// rank `j > i` whose polygon covers `e`'s center AND at least 4 of its 5 bbox probes
-/// (or >= 95% of its vertices when `points.len() >= 2`).
+/// `occluded_by_wipeout = true` iff higher-rank same-space `WIPEOUT` mask(s) (either a single
+/// polygon or the geometric union of >= 2 adjacent/tiled masks) cover `e`'s center AND at least
+/// 8/9 bbox grid probes (or >= 95% of polyline vertices).
 fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
     struct WipeoutMask {
         rank: usize,
@@ -5318,6 +5407,7 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
     let mask_tree = RTree::bulk_load(rtree_items);
 
     let mut occluded_cnt = 0usize;
+    let mut higher_cands: Vec<usize> = Vec::new();
     for (rank, ent) in entities.iter_mut().enumerate() {
         if ent.etype == "WIPEOUT" || ent.etype == "VIEWPORT" {
             continue;
@@ -5326,12 +5416,14 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
         let env = AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]);
         let cx = 0.5 * (bb[0] + bb[2]);
         let cy = 0.5 * (bb[1] + bb[3]);
+        higher_cands.clear();
         let mut is_occluded = false;
         for cand in mask_tree.locate_in_envelope_intersecting(env) {
             let m = &masks[cand.data];
             if m.rank <= rank || m.space != ent.space {
                 continue;
             }
+            higher_cands.push(cand.data);
             let eps = ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5).max(1e-6);
             if !bbox_contained_in(bb, m.bbox, eps) {
                 continue;
@@ -5366,11 +5458,57 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                 break;
             }
         }
+        // Multi-tile union check (`P1-7`): if >= 2 higher-rank masks intersect `ent.bbox`, test point
+        // membership against the geometric union `U_k M_k` (`p in U_k M_k <=> exists k: p in M_k`).
+        if !is_occluded && higher_cands.len() >= 2 {
+            let pt_in_union = |p: [f64; 2]| -> bool {
+                higher_cands.iter().any(|&mi| {
+                    let m = &masks[mi];
+                    let eps = ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5).max(1e-6);
+                    p[0] >= m.bbox[0] - eps
+                        && p[0] <= m.bbox[2] + eps
+                        && p[1] >= m.bbox[1] - eps
+                        && p[1] <= m.bbox[3] + eps
+                        && point_in_or_on_polygon(p, &m.pts, eps)
+                })
+            };
+            if pt_in_union([cx, cy]) {
+                let covered = if ent.points.len() >= 2 && ent.text.is_none() {
+                    let mut inside = 0usize;
+                    for &p in &ent.points {
+                        if pt_in_union(p) {
+                            inside += 1;
+                        }
+                    }
+                    inside * 20 >= ent.points.len() * 19
+                } else {
+                    let xs = [bb[0], cx, bb[2]];
+                    let ys = [bb[1], cy, bb[3]];
+                    let mut inside = 0usize;
+                    for &x in &xs {
+                        for &y in &ys {
+                            if pt_in_union([x, y]) {
+                                inside += 1;
+                            }
+                        }
+                    }
+                    inside >= 8
+                };
+                if covered {
+                    is_occluded = true;
+                }
+            }
+        }
         if is_occluded {
             ent.occluded_by_wipeout = true;
             occluded_cnt += 1;
         }
     }
+    crate::cad_trace!(
+        "wipeout.occlude",
+        "masks" => masks.len(),
+        "occluded_entities" => occluded_cnt
+    );
     occluded_cnt
 }
 
@@ -5403,7 +5541,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
         _ => None,
     };
     let needle_lower = match text_filter {
-        Some((pat, false)) => Some(pat.to_ascii_lowercase()),
+        Some((pat, false)) => Some(pat.to_lowercase()),
         _ => None,
     };
 
@@ -5456,7 +5594,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
             let matched = if let Some(ref re) = compiled_re {
                 re.is_match(txt)
             } else if let Some(ref needle) = needle_lower {
-                txt.to_ascii_lowercase().contains(needle)
+                txt.to_lowercase().contains(needle)
             } else {
                 false
             };
@@ -5515,6 +5653,8 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
         cycle_refs_count: scene.cycle_refs_count,
         invalid_entities_skipped: scene.invalid_entities_skipped,
         occluded_entities_count: scene.occluded_entities_count,
+        degraded: false,
+        degraded_reasons: Vec::new(),
         entities,
     })
 }
@@ -5564,7 +5704,7 @@ pub fn query_scene_entities_rs_with_text_paged_opts(
     limit: usize,
 ) -> Result<QueryResult, String> {
     let scene = load_or_build_scene_with_rotate(path, layout, auto_rotate)?;
-    query_scene_entities_in_scene_with_text_paged_opts(
+    let mut res = query_scene_entities_in_scene_with_text_paged_opts(
         &scene,
         bbox,
         layers,
@@ -5575,7 +5715,20 @@ pub fn query_scene_entities_rs_with_text_paged_opts(
         include_occluded,
         offset,
         limit,
-    )
+    )?;
+    if let Ok(cached_doc) = crate::load_cad_doc_cached(path) {
+        let xref_status =
+            crate::fidelity_ext::collect_xref_status_rs(&cached_doc.doc, Path::new(path));
+        crate::append_doc_degraded_reasons(
+            &mut res.degraded_reasons,
+            &cached_doc.probe,
+            &xref_status,
+        );
+        if !res.degraded_reasons.is_empty() {
+            res.degraded = true;
+        }
+    }
+    Ok(res)
 }
 
 /// Query entities from disk with compositional `bbox ∧ layer ∧ type ∧ block ∧ text` filtering.
@@ -5928,16 +6081,17 @@ fn noding_budget_ms() -> u64 {
         .unwrap_or(30_000)
 }
 
-fn node_open_segments_local(
+fn node_open_segments_local_with_limits(
     segments: &[OpenSeg],
     snap_tol: f64,
     eps_len: f64,
+    budget_ms: u64,
+    max_total_splits: usize,
 ) -> (Vec<OpenSeg>, Option<String>) {
     let n = segments.len();
     if n < 2 {
         return (segments.to_vec(), None);
     }
-    let budget_ms = noding_budget_ms();
     if budget_ms == 0 {
         return (
             segments.to_vec(),
@@ -5948,7 +6102,6 @@ fn node_open_segments_local(
     }
     let started = std::time::Instant::now();
     let budget = std::time::Duration::from_millis(budget_ms);
-    const MAX_TOTAL_SPLITS: usize = 20_000_000;
 
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
         .iter()
@@ -6017,11 +6170,13 @@ fn node_open_segments_local(
                 continue;
             }
             pair_checks += 1;
-            if (pair_checks & 65_535) == 0 && (started.elapsed() >= budget || total_splits > MAX_TOTAL_SPLITS) {
+            if total_splits > max_total_splits
+                || ((pair_checks & 4_095) == 0 && started.elapsed() >= budget)
+            {
                 return (
                     segments.to_vec(),
                     Some(format!(
-                        "loop_noding_budget_exceeded(n_segments={n}, processed={i})"
+                        "loop_noding_budget_exceeded(n_segments={n}, processed={i}, splits={total_splits})"
                     )),
                 );
             }
@@ -6407,10 +6562,39 @@ fn extract_cycles_from_open_segments_local(
     eps_len: f64,
     eps_area: f64,
 ) -> (Vec<StitchedCycleLocal>, bool, Option<String>) {
+    extract_cycles_from_open_segments_local_with_limits(
+        segments,
+        snap_tol,
+        eps_len,
+        eps_area,
+        noding_budget_ms(),
+        20_000_000,
+    )
+}
+
+fn extract_cycles_from_open_segments_local_with_limits(
+    segments: &[OpenSeg],
+    snap_tol: f64,
+    eps_len: f64,
+    eps_area: f64,
+    budget_ms: u64,
+    max_total_splits: usize,
+) -> (Vec<StitchedCycleLocal>, bool, Option<String>) {
     if segments.len() < 3 {
         return (Vec::new(), false, None);
     }
-    let (noded, budget_reason) = node_open_segments_local(segments, snap_tol, eps_len);
+    let (noded, budget_reason) =
+        node_open_segments_local_with_limits(segments, snap_tol, eps_len, budget_ms, max_total_splits);
+    if budget_reason.is_some() && max_total_splits < 20_000_000 {
+        crate::cad_trace!(
+            "topo.planar_stitch",
+            "input_segments" => segments.len(),
+            "cycles" => 0,
+            "aborted" => true,
+            "reason" => budget_reason.as_deref().unwrap_or("")
+        );
+        return (Vec::new(), true, budget_reason);
+    }
     let tol = snap_tol.max(eps_len);
 
     // R*-tree + Union-Find Euclidean endpoint clustering in local coordinates (100% translation-invariant).
@@ -6762,6 +6946,14 @@ fn extract_cycles_from_open_segments_local(
             }
         }
     }
+    crate::cad_trace!(
+        "topo.planar_stitch",
+        "input_segments" => segments.len(),
+        "noded_segments" => noded.len(),
+        "cycles" => cycles.len(),
+        "truncated" => step_truncated,
+        "eulerian_components" => comp_eulerian.iter().filter(|&&e| e).count()
+    );
     (cycles, step_truncated, budget_reason)
 }
 
@@ -6897,6 +7089,32 @@ fn snap_open_segments_with_tol_local(
         }
     }
 
+    // Helper: reject 180-degree parallel foldback endcap welds between two parallel open segments
+    // (e.g., double-line wall tracks separated by wall thickness <= gap_tol).
+    let is_parallel_foldback = |si: usize, sj: usize, p: (f64, f64), q: (f64, f64)| -> bool {
+        let sa = &segments[si];
+        let sb = &segments[sj];
+        let ux = sa.b.0 - sa.a.0;
+        let uy = sa.b.1 - sa.a.1;
+        let vx = sb.b.0 - sb.a.0;
+        let vy = sb.b.1 - sb.a.1;
+        let lu = ux.hypot(uy);
+        let lv = vx.hypot(vy);
+        let bx = q.0 - p.0;
+        let by = q.1 - p.1;
+        let lb = bx.hypot(by);
+        if lu <= eps_len || lv <= eps_len || lb <= conn_tol {
+            return false;
+        }
+        let cross_uv = (ux * vy - uy * vx).abs() / (lu * lv);
+        if cross_uv >= 0.15 {
+            return false;
+        }
+        let dot_bridge = (ux * bx + uy * by).abs() / (lu * lb);
+        // Parallel segments separated laterally (perpendicular bridge) -> do NOT weld across wall width.
+        dot_bridge < 0.35
+    };
+
     let mut uf = UnionFind::new(n * 2);
     for (ei, &p) in eps.iter().enumerate() {
         if connected[ei] || snapped_to_conn[ei] {
@@ -6910,7 +7128,9 @@ fn snap_open_segments_with_tol_local(
                 continue;
             }
             let q = eps[oj];
-            if (p.0 - q.0).hypot(p.1 - q.1) <= gap_tol {
+            if (p.0 - q.0).hypot(p.1 - q.1) <= gap_tol
+                && !is_parallel_foldback(si, oj / 2, p, q)
+            {
                 uf.union(ei, oj);
             }
         }
@@ -6956,7 +7176,7 @@ fn snap_open_segments_with_tol_local(
             }
             let proj = closest_point_on_segment(p, new_eps[2 * sj], new_eps[2 * sj + 1]);
             let d = (p.0 - proj.0).hypot(p.1 - proj.1);
-            if d <= best_d {
+            if d <= best_d && !is_parallel_foldback(si, sj, p, proj) {
                 best_d = d;
                 best_pt = Some(proj);
             }
@@ -6995,6 +7215,15 @@ pub(crate) fn extract_cycles_from_point_segments(
     segments: &[((f64, f64), (f64, f64))],
     snap_tol: f64,
 ) -> Vec<Vec<[f64; 2]>> {
+    extract_cycles_from_point_segments_capped(segments, snap_tol, 150_000, 1_500)
+}
+
+pub(crate) fn extract_cycles_from_point_segments_capped(
+    segments: &[((f64, f64), (f64, f64))],
+    snap_tol: f64,
+    max_total_splits: usize,
+    budget_ms: u64,
+) -> Vec<Vec<[f64; 2]>> {
     if segments.len() < 3 {
         return Vec::new();
     }
@@ -7030,8 +7259,18 @@ pub(crate) fn extract_cycles_from_point_segments(
         .iter()
         .map(|&(a, b)| OpenSeg::straight((a.0 - ox, a.1 - oy), (b.0 - ox, b.1 - oy), String::new()))
         .collect();
-    extract_cycles_from_open_segments_local(&wrapped, eff_snap, eps_len, eps_area)
-        .0
+    let (cycles, _trunc, budget_reason) = extract_cycles_from_open_segments_local_with_limits(
+        &wrapped,
+        eff_snap,
+        eps_len,
+        eps_area,
+        budget_ms,
+        max_total_splits,
+    );
+    if budget_reason.is_some() {
+        return Vec::new();
+    }
+    cycles
         .into_iter()
         .map(|c| c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect())
         .collect()
@@ -7500,6 +7739,53 @@ fn union_area_of_level(nodes: &[&ContourNode], eps_len: f64) -> (f64, usize) {
 /// 4. `net_area = sum_{d >= 0} (-1)^d * Area(U_d)` where `U_d` is the NonZero union of all shapes at
 ///    strict nesting depth `d`. Because `U_0 ⊇ U_1 ⊇ U_2 ⊇ ...`, strictly nested holes subtract by
 ///    parity while partially overlapping contours (both at `depth = 0`) NEVER subtract each other.
+/// Compute true Even-Odd strictly-nested net area (CAD units²) across a subset of closed loop rows
+/// (used by multi-scale `scale_zones` so nested holes are subtracted rather than summed).
+pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> f64 {
+    if rows.is_empty() {
+        return 0.0;
+    }
+    let mut ox = f64::INFINITY;
+    let mut oy = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for r in rows {
+        if r.bbox[0].is_finite() && r.bbox[1].is_finite() && r.bbox[2].is_finite() && r.bbox[3].is_finite() {
+            ox = ox.min(r.bbox[0]);
+            oy = oy.min(r.bbox[1]);
+            max_x = max_x.max(r.bbox[2]);
+            max_y = max_y.max(r.bbox[3]);
+        }
+    }
+    if !ox.is_finite() || !oy.is_finite() {
+        return 0.0;
+    }
+    let diag = (max_x - ox).hypot(max_y - oy);
+    if !diag.is_finite() || diag <= 0.0 {
+        return 0.0;
+    }
+    let eps_len = (diag * 1e-6).max(f64::EPSILON * diag * 1024.0);
+    let eps_area = eps_len * eps_len;
+    let mut contours: Vec<(Vec<[f64; 2]>, Option<f64>)> = Vec::with_capacity(rows.len());
+    for r in rows {
+        if !r.area.is_finite() || r.area <= eps_area {
+            continue;
+        }
+        let pts: Vec<[f64; 2]> = if r.vertices.len() >= 3 {
+            r.vertices.iter().map(|&[x, y]| [x - ox, y - oy]).collect()
+        } else {
+            vec![
+                [r.bbox[0] - ox, r.bbox[1] - oy],
+                [r.bbox[2] - ox, r.bbox[1] - oy],
+                [r.bbox[2] - ox, r.bbox[3] - oy],
+                [r.bbox[0] - ox, r.bbox[3] - oy],
+            ]
+        };
+        contours.push((pts, Some(r.area)));
+    }
+    strictly_nested_net_and_gross_local(&contours, eps_len, eps_area).0
+}
+
 fn strictly_nested_net_and_gross_local(
     contours: &[(Vec<[f64; 2]>, Option<f64>)],
     eps_len: f64,
@@ -8353,22 +8639,22 @@ pub fn extract_closed_loops_in_scene_with_gap_tol(
             .iter()
             .filter_map(|e| e.text.as_deref()),
     );
-    let declared_note_to_m = crate::detect_declared_unit_from_texts(
+    let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
         scene
             .entities
             .iter()
             .filter_map(|e| e.text.as_deref()),
-    )
-    .map(|x| x.2);
+        norm_bbox.is_some(),
+    );
     let local_dim_samples = scene.dim_samples_for_bbox(norm_bbox);
     let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        crate::resolve_m_per_cad(
+        crate::resolve_m_per_cad_with_vote(
             None,
             None,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
-            declared_note_to_m,
+            &declared_unit_vote,
             &local_dim_samples,
             None,
         );
@@ -8473,7 +8759,7 @@ pub fn extract_closed_loops_in_scene_with_gap_tol(
         viewports: None,
         model_visible_union: None,
         gap_tol_applied: cached.gap_tol_applied,
-        gap_snapped_count: cached.gap_snapped_count,
+        gap_snapped_count: cached.gap_tol_applied.map(|_| cached.gap_snapped_count),
     }
 }
 
@@ -9021,18 +9307,18 @@ pub fn compute_paperspace_measure_breakdown(
         model_units.insunits_code,
         model_scene.entities.iter().filter_map(|e| e.text.as_deref()),
     );
-    let model_note_to_m = crate::detect_declared_unit_from_texts(
+    let model_unit_vote = crate::detect_declared_unit_vote_from_texts(
         model_scene.entities.iter().filter_map(|e| e.text.as_deref()),
-    )
-    .map(|x| x.2);
+        false,
+    );
     let (model_to_m, _cal_scale, model_scale_source, model_m2_reason, _emit_warn) =
-        crate::resolve_m_per_cad(
+        crate::resolve_m_per_cad_with_vote(
             explicit_to_m,
             scale_arg,
             model_units.insunits_code,
             model_units.to_meters,
             model_unit_mismatch.as_ref(),
-            model_note_to_m,
+            &model_unit_vote,
             &model_scene.dim_samples,
             None,
         );
@@ -9360,6 +9646,17 @@ pub fn extract_closed_loops_rs_with_gap_tol(
     res.active_layout_per_tilemode = active_layout_per_tilemode;
     res.units_source = scene.units.units_source.clone();
 
+    let xref_status =
+        crate::fidelity_ext::collect_xref_status_rs(&cached_doc.doc, Path::new(path));
+    crate::append_doc_degraded_reasons(
+        &mut res.degraded_reasons,
+        &cached_doc.probe,
+        &xref_status,
+    );
+    if !res.degraded_reasons.is_empty() {
+        res.degraded = true;
+    }
+
     if is_paperspace {
         let bd = compute_paperspace_measure_breakdown(
             &cached_doc.doc,
@@ -9414,6 +9711,14 @@ pub fn extract_closed_loops_rs_with_gap_tol(
         res.paper = Some(bd.paper);
         res.viewports = Some(bd.viewports);
         res.model_visible_union = Some(bd.model_visible_union);
+        crate::append_doc_degraded_reasons(
+            &mut res.degraded_reasons,
+            &cached_doc.probe,
+            &xref_status,
+        );
+        if !res.degraded_reasons.is_empty() {
+            res.degraded = true;
+        }
         return Ok(res);
     }
 

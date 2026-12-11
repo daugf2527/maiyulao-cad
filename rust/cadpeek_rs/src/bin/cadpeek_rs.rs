@@ -37,7 +37,7 @@ use _rust_core::scene_ir::{
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use _rust_core::symbol_match::match_symbol_file_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use _rust_core::topology::{audit_impl_opts, diff_impl_opts_with_theme};
+use _rust_core::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
     inspect_doc_rs, inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
@@ -879,6 +879,9 @@ AI AGENT NOTES:
         /// Automatically attach structural axis grid coordinates to every anomaly & area check
         #[arg(long)]
         with_axes: bool,
+        /// Optional endpoint snapping tolerance in CAD world units to close small drafting gaps
+        #[arg(long)]
+        gap_tol: Option<f64>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -2765,118 +2768,11 @@ fn run() -> Result<(), String> {
                             );
                         }
                     }
-                } else if block.is_some() {
-                    // Compositional predicate intersection on NormalizedScene:
-                    // P_bbox ∧ P_layer ∧ P_type ∧ P_block ∧ P_text (never drop `--block`).
-                    if layout.eq_ignore_ascii_case("all") {
-                        let layout_names = list_target_layouts_for_all_file(&file)?;
-                        let mut all_items: Vec<Value> = Vec::new();
-                        for lay in &layout_names {
-                            let bb = resolve_bbox_or_norm_opts(
-                                &file,
-                                lay,
-                                !no_rotate,
-                                bbox.as_deref(),
-                                norm.as_deref(),
-                                true,
-                            )?
-                            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                            let res = query_scene_entities_rs_with_text_paged_opts(
-                                &file,
-                                lay,
-                                !no_rotate,
-                                bb,
-                                &layers,
-                                &etypes,
-                                block.as_deref(),
-                                Some((pattern.as_str(), regex)),
-                                include_points,
-                                include_occluded,
-                                0,
-                                0,
-                            )?;
-                            for it in &res.entities {
-                                if let Ok(mut iv) = serde_json::to_value(it) {
-                                    if let Some(im) = iv.as_object_mut() {
-                                        im.insert("layout".into(), json!(res.active_layout));
-                                    }
-                                    all_items.push(iv);
-                                }
-                            }
-                        }
-                        let total = all_items.len();
-                        let slice_start = offset.min(total);
-                        let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
-                        let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
-                        let returned = items.len();
-                        let truncated = slice_start + returned < total;
-                        let next_offset = if truncated { Some(slice_start + returned) } else { None };
-                        let val = json!({
-                            "ok": true,
-                            "multi_layout": true,
-                            "active_layout": "all",
-                            "layout_count": layout_names.len(),
-                            "query": pattern,
-                            "total": total,
-                            "offset": slice_start,
-                            "returned": returned,
-                            "truncated": truncated,
-                            "next_offset": next_offset,
-                            "entities": items,
-                        });
-                        if json {
-                            print_json_pretty(&val)?;
-                        } else {
-                            println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), total);
-                        }
-                    } else {
-                        let bb = resolve_bbox_or_norm_opts(
-                            &file,
-                            &layout,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?
-                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        let res = query_scene_entities_rs_with_text_paged_opts(
-                            &file,
-                            &layout,
-                            !no_rotate,
-                            bb,
-                            &layers,
-                            &etypes,
-                            block.as_deref(),
-                            Some((pattern.as_str(), regex)),
-                            include_points,
-                            include_occluded,
-                            offset,
-                            eff_limit,
-                        )?;
-                        if json {
-                            let mut val = serde_json::to_value(&res)
-                                .map_err(|e| format!("Failed serializing query result: {e}"))?;
-                            if with_axes {
-                                attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
-                            }
-                            print_json_pretty(&val)?;
-                        } else {
-                            println!(
-                                "Layout: {} | Matched entities: {} (showing {})",
-                                res.active_layout, res.total, res.returned
-                            );
-                            for e in &res.entities {
-                                println!(
-                                    "  [{}] {} | layer={} | block={:?} | text={:?}",
-                                    e.handle_hex, e.etype, e.layer, e.block_path, e.text
-                                );
-                            }
-                        }
-                    }
-                } else if layout.eq_ignore_ascii_case("all") && !Path::new(&file).is_dir() {
+                } else if layout.eq_ignore_ascii_case("all") {
+                    // Unified NormalizedScene pipeline for ALL `query --text` calls (`P1-7`, `P1-10`, `BOMB-10`):
+                    // identical `SceneEntityOut` schema with or without `--block`, honoring `--include-occluded`.
                     let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut all_hits: Vec<Value> = Vec::new();
-                    let mut all_entities: Vec<Value> = Vec::new();
+                    let mut all_items: Vec<Value> = Vec::new();
                     for lay in &layout_names {
                         let bb = resolve_bbox_or_norm_opts(
                             &file,
@@ -2885,63 +2781,58 @@ fn run() -> Result<(), String> {
                             bbox.as_deref(),
                             norm.as_deref(),
                             true,
-                        )?;
-                        let out = search_file_rs_filtered_paged(
+                        )?
+                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                        let res = query_scene_entities_rs_with_text_paged_opts(
                             &file,
-                            pattern,
-                            regex,
                             lay,
                             !no_rotate,
-                            bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
+                            bb,
                             &layers,
                             &etypes,
+                            block.as_deref(),
+                            Some((pattern.as_str(), regex)),
+                            include_points,
+                            include_occluded,
                             0,
                             0,
                         )?;
-                        for h in &out.hits {
-                            if let Ok(mut hv) = serde_json::to_value(h) {
-                                if let Some(hm) = hv.as_object_mut() {
-                                    hm.insert("layout".into(), json!(out.active_layout));
+                        for it in &res.entities {
+                            if let Ok(mut iv) = serde_json::to_value(it) {
+                                if let Some(im) = iv.as_object_mut() {
+                                    im.insert("layout".into(), json!(res.active_layout));
                                 }
-                                all_hits.push(hv);
-                            }
-                        }
-                        for ent in &out.entities {
-                            if let Ok(mut ev) = serde_json::to_value(ent) {
-                                if let Some(em) = ev.as_object_mut() {
-                                    em.insert("layout".into(), json!(out.active_layout));
-                                }
-                                all_entities.push(ev);
+                                all_items.push(iv);
                             }
                         }
                     }
-                    let total_hits = all_hits.len();
-                    let slice_start = offset.min(total_hits);
-                    let cap = if eff_limit == 0 { total_hits - slice_start } else { eff_limit };
-                    let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(cap).collect();
-                    let entities_all: Vec<Value> = all_entities.into_iter().skip(slice_start).take(cap).collect();
-                    let returned = hits_all.len();
-                    let truncated = slice_start + returned < total_hits;
+                    let total = all_items.len();
+                    let slice_start = offset.min(total);
+                    let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
+                    let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
+                    let returned = items.len();
+                    let truncated = slice_start + returned < total;
                     let next_offset = if truncated { Some(slice_start + returned) } else { None };
                     let val = json!({
                         "ok": true,
                         "multi_layout": true,
                         "active_layout": "all",
                         "layout_count": layout_names.len(),
-                        "hit_count": total_hits,
+                        "query": pattern,
+                        "hit_count": total,
                         "returned_hits": returned,
-                        "total": total_hits,
+                        "total": total,
                         "offset": slice_start,
                         "returned": returned,
                         "truncated": truncated,
                         "next_offset": next_offset,
-                        "hits": hits_all,
-                        "entities": entities_all,
+                        "hits": items,
+                        "entities": items,
                     });
                     if json {
                         print_json_pretty(&val)?;
                     } else {
-                        println!("Layout: all ({} layouts) | Total hits: {}", layout_names.len(), total_hits);
+                        println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), total);
                     }
                 } else {
                     let bb = resolve_bbox_or_norm_opts(
@@ -2953,37 +2844,45 @@ fn run() -> Result<(), String> {
                         true,
                     )?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    if json && with_axes {
-                        let res = search_file_rs_filtered_paged(
-                            &file,
-                            pattern,
-                            regex,
-                            &layout,
-                            !no_rotate,
-                            bb,
-                            &layers,
-                            &etypes,
-                            offset,
-                            eff_limit,
-                        )?;
+                    let res = query_scene_entities_rs_with_text_paged_opts(
+                        &file,
+                        &layout,
+                        !no_rotate,
+                        bb,
+                        &layers,
+                        &etypes,
+                        block.as_deref(),
+                        Some((pattern.as_str(), regex)),
+                        include_points,
+                        include_occluded,
+                        offset,
+                        eff_limit,
+                    )?;
+                    if json {
                         let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing search result: {e}"))?;
-                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                            .map_err(|e| format!("Failed serializing query result: {e}"))?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("query".into(), json!(pattern));
+                            obj.insert("hit_count".into(), json!(res.total));
+                            obj.insert("returned_hits".into(), json!(res.returned));
+                            let ents_clone = obj.get("entities").cloned().unwrap_or_else(|| json!([]));
+                            obj.insert("hits".into(), ents_clone);
+                        }
+                        if with_axes {
+                            attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        }
                         print_json_pretty(&val)?;
                     } else {
-                        execute_search_file_cmd_filtered_paged(
-                            &file,
-                            pattern,
-                            regex,
-                            &layout,
-                            no_rotate,
-                            bb,
-                            &layers,
-                            &etypes,
-                            offset,
-                            eff_limit,
-                            json,
-                        )?;
+                        println!(
+                            "Layout: {} | Matched entities: {} (showing {})",
+                            res.active_layout, res.total, res.returned
+                        );
+                        for e in &res.entities {
+                            println!(
+                                "  [{}] {} | layer={} | block={:?} | text={:?}",
+                                e.handle_hex, e.etype, e.layer, e.block_path, e.text
+                            );
+                        }
                     }
                 }
             } else if layout.eq_ignore_ascii_case("all") {
@@ -3793,6 +3692,7 @@ fn run() -> Result<(), String> {
             no_rotate,
             domain,
             with_axes,
+            gap_tol,
             json,
         } => {
             let layers = parse_csv_list(&layer);
@@ -3811,7 +3711,9 @@ fn run() -> Result<(), String> {
                         true,
                     )?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let res = audit_impl_opts(&file, lay, !no_rotate, bbox_arr, &layers)?;
+                    let res = audit_impl_opts_with_gap_tol(
+                        &file, lay, !no_rotate, bbox_arr, &layers, gap_tol,
+                    )?;
                     let health = compute_health_filtered_rs(&file, lay, !no_rotate, bbox_arr, &layers)?;
                     total_dims += res.total_dims;
                     total_anomalies += res.dim_anomalies.len();
@@ -3867,7 +3769,9 @@ fn run() -> Result<(), String> {
                     true,
                 )?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let res = audit_impl_opts(&file, &layout, !no_rotate, bbox_arr, &layers)?;
+                let res = audit_impl_opts_with_gap_tol(
+                    &file, &layout, !no_rotate, bbox_arr, &layers, gap_tol,
+                )?;
                 let eff_audit_layout = res.active_layout.clone();
                 let health =
                     compute_health_filtered_rs(&file, &eff_audit_layout, !no_rotate, bbox_arr, &layers)?;
@@ -4639,6 +4543,8 @@ mod tests {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             stitched_tokens_total: 0,
+            occluded_entities_count: 0,
+            paper_layouts_summary: Vec::new(),
             dynamic_fields: Vec::new(),
             layout_rot_rad: 0.0,
             layout_canon_bbox: None,

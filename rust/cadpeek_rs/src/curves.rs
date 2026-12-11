@@ -142,7 +142,7 @@ fn eval_nurbs_3d_checked(
         return None;
     }
 
-    let steps = (n_ctrl * 8).clamp(32, 256);
+    let steps = (n_ctrl * 8).clamp(32, 4096);
     let mut out = Vec::with_capacity(steps + 1);
     let has_w = weights.len() == n_ctrl;
     let mut d = vec![[0.0_f64; 4]; deg + 1];

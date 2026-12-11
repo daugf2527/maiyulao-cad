@@ -73,10 +73,17 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         assert (ins.get("probe") or {}).get("version_code") == exp["version_code"], rel
         assert ins.get("active_layout") == exp["active_layout"], rel
         assert ins.get("visible_entities") == exp["visible_entities"], rel
+        assert ins.get("texts_total", len(ins.get("texts") or [])) == exp["texts_count"], rel
         assert (ins.get("bbox") is not None) == exp["has_bbox"], rel
         assert (ins.get("geodata") is not None) == exp["has_geodata"], rel
         assert (ins.get("title_block") is not None) == exp["has_title_block"], rel
         assert (ins.get("title_block") or {}).get("drawing_title") == exp["title_block_title"], rel
+        if rel == "xref_office/new-office-layout-with-xref.dwg":
+            pls = ins.get("paper_layouts_summary") or []
+            assert any(
+                p.get("name") == "ISO A3" and (p.get("title_block") or {}).get("drawing_title") == "Office Layout"
+                for p in pls
+            ), f"Expected ISO A3 title block isolated in paper_layouts_summary: {pls}"
 
         st = stats_drawing(dwg)
         lp = extract_loops(dwg, include_vertices=False, limit=50)

@@ -28,7 +28,7 @@ use crate::hatch_table::{
 use crate::render::{
     append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
     effective_text_rot, is_renderable_ps_viewport, transparency_to_alpha_u8,
-    viewport_model_to_paper_mat, wrap_mtext_lines, Mat2D,
+    viewport_model_to_paper_mat, wrap_mtext_lines_with_ctx, Mat2D,
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
@@ -2904,15 +2904,15 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MText(m) => {
-                let sfont = self.style_font_name(&m.style);
+                let sfont = self.style_font_name(&m.style).to_string();
                 let field_txt = self.decode_ctx.resolve_entity_field_text(
                     self.doc,
                     m.common.xdictionary_handle,
-                    sfont,
+                    &sfont,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&m.value));
                 let raw = field_txt
-                    .unwrap_or_else(|| self.decode_ctx.decode_text(&m.value, sfont));
+                    .unwrap_or_else(|| self.decode_ctx.decode_text(&m.value, &sfont));
                 let (base_wf, base_h) =
                     resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
@@ -2937,7 +2937,14 @@ impl<'a> RichBuildCtx<'a> {
                     style_id
                 };
 
-                let lines = wrap_mtext_lines(&raw, h_eff, wf, m.rectangle_width);
+                let lines = wrap_mtext_lines_with_ctx(
+                    &self.decode_ctx,
+                    &sfont,
+                    &raw,
+                    h_eff,
+                    wf,
+                    m.rectangle_width,
+                );
                 if lines.is_empty() {
                     return;
                 }

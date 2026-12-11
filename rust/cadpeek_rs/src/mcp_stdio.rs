@@ -21,17 +21,16 @@ use crate::render::{
     compute_robust_bbox_for_doc, render_file_with_layers,
 };
 use crate::scene_ir::{
-    list_block_instances_rs_opts, list_block_instances_rs_paged, query_scene_entities_rs_paged,
-    query_scene_entities_rs_with_text_paged,
+    list_block_instances_rs_opts, list_block_instances_rs_paged,
+    query_scene_entities_rs_with_text_paged_opts,
 };
 use crate::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use crate::topology::{audit_impl_opts, diff_impl_opts_with_theme};
+use crate::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
 use crate::{
-    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_impl,
+    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_impl_with_opts,
     list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
-    search_file_rs_filtered_paged,
     truncate_json_array, CORE_VERSION,
 };
 use serde_json::{json, Value};
@@ -787,9 +786,10 @@ fn inspect_single_layout_mcp_value(
     full: bool,
     max_texts: usize,
     include_entities: bool,
+    include_occluded: bool,
     budget_tokens: Option<usize>,
 ) -> Result<Value, String> {
-    let res = inspect_impl(file, layout, !no_rotate)?;
+    let res = inspect_impl_with_opts(file, layout, !no_rotate, include_occluded)?;
     let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
     let wants_frames = match fields {
         None => true,
@@ -869,6 +869,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
     let full = opt_bool(args, "full", false);
     let max_texts = opt_usize(args, "max_texts", DEFAULT_INSPECT_MAX_TEXTS);
     let include_entities = opt_bool(args, "include_entities", false);
+    let include_occluded = opt_bool(args, "include_occluded", false);
     let budget_tokens = args
         .get("budget_tokens")
         .and_then(|v| v.as_u64())
@@ -906,6 +907,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 full,
                 max_texts,
                 include_entities,
+                include_occluded,
                 budget_tokens,
             )?;
             layouts_inspected.push(v);
@@ -927,6 +929,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         full,
         max_texts,
         include_entities,
+        include_occluded,
         budget_tokens,
     )
 }
@@ -1027,6 +1030,13 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
     if types.is_empty() {
         types = opt_string_list(args, "type");
     }
+    if types.is_empty() {
+        types = opt_string_list(args, "entity_types");
+    }
+    if types.is_empty() {
+        types = opt_string_list(args, "entity_type");
+    }
+    let include_occluded = opt_bool(args, "include_occluded", false);
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
         let is_regex = opt_bool(args, "regex", false);
@@ -1051,151 +1061,87 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
             return serde_json::to_value(&out)
                 .map_err(|e| format!("Failed serializing catalog search result: {e}"));
         }
-        if block_name.is_some() {
-            // Compositional predicate intersection: P_bbox ∧ P_layer ∧ P_type ∧ P_block ∧ P_text
-            if layout.eq_ignore_ascii_case("all") {
-                let layout_names = list_target_layouts_for_all_file(file)?;
-                let mut all_items = Vec::new();
-                for lay in &layout_names {
-                    let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let res = query_scene_entities_rs_with_text_paged(
-                        file,
-                        lay,
-                        !no_rotate,
-                        bbox,
-                        &layers,
-                        &types,
-                        block_name,
-                        Some((pattern, is_regex)),
-                        include_points,
-                        0,
-                        0,
-                    )?;
-                    for it in &res.entities {
-                        if let Ok(mut iv) = serde_json::to_value(it) {
-                            if let Some(im) = iv.as_object_mut() {
-                                im.insert("layout".into(), json!(res.active_layout));
-                            }
-                            all_items.push(iv);
-                        }
-                    }
-                }
-                let total = all_items.len();
-                let slice_start = offset.min(total);
-                let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
-                let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
-                let returned = items.len();
-                let truncated = slice_start + returned < total;
-                let next_offset = if truncated { Some(slice_start + returned) } else { None };
-                return Ok(json!({
-                    "ok": true,
-                    "multi_layout": true,
-                    "active_layout": "all",
-                    "layout_count": layout_names.len(),
-                    "query": pattern,
-                    "total": total,
-                    "offset": slice_start,
-                    "returned": returned,
-                    "truncated": truncated,
-                    "next_offset": next_offset,
-                    "entities": items,
-                }));
-            }
-            let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
-                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let res = query_scene_entities_rs_with_text_paged(
-                file,
-                layout,
-                !no_rotate,
-                bbox,
-                &layers,
-                &types,
-                block_name,
-                Some((pattern, is_regex)),
-                include_points,
-                offset,
-                eff_limit,
-            )?;
-            return serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing query result: {e}"));
-        }
+        // Unified NormalizedScene pipeline for ALL `cad_query(text=...)` calls (`P1-7`, `P1-10`, `BOMB-4`, `BOMB-10`):
+        // identical `SceneEntityOut` element schema with or without `block`, honoring `include_occluded`.
         if layout.eq_ignore_ascii_case("all") {
             let layout_names = list_target_layouts_for_all_file(file)?;
-            let mut all_hits = Vec::new();
-            let mut all_entities = Vec::new();
+            let mut all_items = Vec::new();
             for lay in &layout_names {
                 let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let out = search_file_rs_filtered_paged(
+                let res = query_scene_entities_rs_with_text_paged_opts(
                     file,
-                    pattern,
-                    is_regex,
                     lay,
                     !no_rotate,
                     bbox,
                     &layers,
                     &types,
+                    block_name,
+                    Some((pattern, is_regex)),
+                    include_points,
+                    include_occluded,
                     0,
                     0,
                 )?;
-                for h in &out.hits {
-                    if let Ok(mut hv) = serde_json::to_value(h) {
-                        if let Some(hm) = hv.as_object_mut() {
-                            hm.insert("layout".into(), json!(out.active_layout));
+                for it in &res.entities {
+                    if let Ok(mut iv) = serde_json::to_value(it) {
+                        if let Some(im) = iv.as_object_mut() {
+                            im.insert("layout".into(), json!(res.active_layout));
                         }
-                        all_hits.push(hv);
-                    }
-                }
-                for ent in &out.entities {
-                    if let Ok(mut ev) = serde_json::to_value(ent) {
-                        if let Some(em) = ev.as_object_mut() {
-                            em.insert("layout".into(), json!(out.active_layout));
-                        }
-                        all_entities.push(ev);
+                        all_items.push(iv);
                     }
                 }
             }
-            let total_hits = all_hits.len();
-            let slice_start = offset.min(total_hits);
-            let cap = if eff_limit == 0 { total_hits - slice_start } else { eff_limit };
-            let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(cap).collect();
-            let entities_all: Vec<Value> = all_entities.into_iter().skip(slice_start).take(cap).collect();
-            let returned = hits_all.len();
-            let truncated = slice_start + returned < total_hits;
+            let total = all_items.len();
+            let slice_start = offset.min(total);
+            let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
+            let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
+            let returned = items.len();
+            let truncated = slice_start + returned < total;
             let next_offset = if truncated { Some(slice_start + returned) } else { None };
             return Ok(json!({
                 "ok": true,
                 "multi_layout": true,
                 "active_layout": "all",
                 "layout_count": layout_names.len(),
-                "hit_count": total_hits,
+                "query": pattern,
+                "hit_count": total,
                 "returned_hits": returned,
-                "total": total_hits,
+                "total": total,
                 "offset": slice_start,
                 "returned": returned,
                 "truncated": truncated,
                 "next_offset": next_offset,
-                "hits": hits_all,
-                "entities": entities_all,
+                "hits": items,
+                "entities": items,
             }));
         }
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
             .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-        let out = search_file_rs_filtered_paged(
+        let res = query_scene_entities_rs_with_text_paged_opts(
             file,
-            pattern,
-            is_regex,
             layout,
             !no_rotate,
             bbox,
             &layers,
             &types,
+            block_name,
+            Some((pattern, is_regex)),
+            include_points,
+            include_occluded,
             offset,
             eff_limit,
         )?;
-        return serde_json::to_value(&out)
-            .map_err(|e| format!("Failed serializing search result: {e}"));
+        let mut val = serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing query result: {e}"))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("query".into(), json!(pattern));
+            obj.insert("hit_count".into(), json!(res.total));
+            obj.insert("returned_hits".into(), json!(res.returned));
+            let ents_clone = obj.get("entities").cloned().unwrap_or_else(|| json!([]));
+            obj.insert("hits".into(), ents_clone);
+        }
+        return Ok(val);
     }
 
     let include_points = opt_bool(args, "include_points", false);
@@ -1227,7 +1173,7 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                     }
                 }
             } else {
-                let res = query_scene_entities_rs_paged(
+                let res = query_scene_entities_rs_with_text_paged_opts(
                     file,
                     lay,
                     !no_rotate,
@@ -1235,7 +1181,9 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                     &layers,
                     &types,
                     block_name,
+                    None,
                     include_points,
+                    include_occluded,
                     0,
                     0,
                 )?;
@@ -1286,14 +1234,9 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         });
     }
 
-    let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
-        let cached = load_cad_doc_cached(file)?;
-        let ls = crate::build_layer_states(&cached.doc);
-        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
-    } else {
-        layout.to_string()
-    };
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
+    // Resolve `--norm` in `query`'s OWN target layout (`layout`, which maps `"auto"` via
+    // `resolve_active_layout`), NEVER `resolve_measure_layout_with_reason` (`P0-3`, `BOMB-2`).
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     if is_instances {
@@ -1311,7 +1254,7 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
             .map_err(|e| format!("Failed serializing block instances result: {e}"));
     }
 
-    let res = query_scene_entities_rs_paged(
+    let res = query_scene_entities_rs_with_text_paged_opts(
         file,
         layout,
         !no_rotate,
@@ -1319,7 +1262,9 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         &layers,
         &types,
         block_name,
+        None,
         include_points,
+        include_occluded,
         offset,
         limit,
     )?;
@@ -1935,6 +1880,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let domain = opt_str(args, "domain").unwrap_or("core");
     let with_axes = opt_bool(args, "with_axes", false);
     let max_anomalies = opt_usize(args, "max_anomalies", DEFAULT_AUDIT_MAX_ANOMALIES).max(1);
+    let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
     let mut layers = opt_string_list(args, "layers");
     if layers.is_empty() {
         layers = opt_string_list(args, "layer");
@@ -1948,7 +1894,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         for lay in &layout_names {
             let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let res = audit_impl_opts(file, lay, !no_rotate, bbox_filter, &layers)?;
+            let res =
+                audit_impl_opts_with_gap_tol(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
             let health = compute_health_filtered_rs(file, lay, !no_rotate, bbox_filter, &layers)?;
             let health_val = serde_json::to_value(&health)
                 .map_err(|e| format!("Failed serializing health result: {e}"))?;
@@ -1997,7 +1944,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
-    let res = audit_impl_opts(file, layout, !no_rotate, bbox_filter, &layers)?;
+    let res =
+        audit_impl_opts_with_gap_tol(file, layout, !no_rotate, bbox_filter, &layers, gap_tol)?;
     let eff_audit_layout = res.active_layout.as_str();
     let health =
         compute_health_filtered_rs(file, eff_audit_layout, !no_rotate, bbox_filter, &layers)?;
@@ -2411,6 +2359,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "max_texts": { "type": "integer", "default": 80, "description": "Max items for texts, dims, and callout_clusters arrays in summary mode" },
                     "budget_tokens": { "type": "integer", "description": "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints while preserving title_block, bboxes, degraded_reasons & calibrated_scale)" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default even when full=true; use cad_query instead)" },
+                    "include_occluded": { "type": "boolean", "default": false, "description": "Include texts occluded behind higher-draw-order WIPEOUT masks" },
                     "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree (overrides default SameDirOrSubdir sandbox)" },
                     "out": { "type": "string", "description": "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)" },
                     "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories when file is a directory" },
@@ -2774,7 +2723,13 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "file": { "type": "string", "description": "Path to .dwg or .dxf file" },
                     "layout": { "type": "string", "default": "auto" },
+                    "bbox": { "type": "string", "description": "Optional CAD world bbox filter: xmin,ymin,xmax,ymax" },
+                    "norm": { "type": "string", "description": "Optional normalized bbox in [0..1]: u0,v0,u1,v1" },
+                    "layers": { "type": "array", "items": { "type": "string" }, "description": "Optional layer filter list" },
                     "no_rotate": { "type": "boolean", "default": false },
+                    "domain": { "type": "string", "enum": ["core", "aec", "mcad"], "default": "core" },
+                    "with_axes": { "type": "boolean", "default": false },
+                    "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" }
                 },
                 "required": ["file"]

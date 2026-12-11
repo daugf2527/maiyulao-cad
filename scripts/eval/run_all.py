@@ -35,6 +35,15 @@ def main():
     a = ap.parse_args()
     sets = ["public"] + ([a.set] if a.set else [])
     ok = True
+    # Verify dev/holdout split disjointness automatically when local disjoint lists exist
+    eval_data_dir = Path(os.environ.get("CADPEEK_EVAL_DATA", Path.home() / ".config" / "cadpeek-eval"))
+    dev_dj = eval_data_dir / "dev_disjoint.txt"
+    hold_dj = eval_data_dir / "holdout_disjoint.txt"
+    if dev_dj.is_file() and hold_dj.is_file():
+        ok &= step(
+            "split_disjoint",
+            [str(HERE / "verify_split_disjoint.py"), "--splits", str(dev_dj), str(hold_dj), "--hash"],
+        )
     ok &= step("crafted", [str(HERE / "libprobes.py"), "crafted"])
     ok &= step("geometry traits", [str(HERE / "geomprobes.py")])
     for s in sets:

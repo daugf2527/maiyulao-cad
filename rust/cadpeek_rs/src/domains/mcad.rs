@@ -16,8 +16,8 @@
 
 use crate::render::load_cached_doc;
 use crate::{
-    build_layer_states, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
-    resolve_active_layout, rot_xy, strip_mtext_formatting,
+    build_layer_states, detect_ucs_deg, entity_is_visible,
+    resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use regex::Regex;
@@ -510,6 +510,7 @@ pub fn extract_pmi_from_doc(
     #[allow(clippy::too_many_arguments)]
     fn visit_mcad_entity(
         doc: &CadDocument,
+        decode_ctx: &crate::decode_ctx::DocDecodeCtx,
         e: &EntityType,
         layer_states: &std::collections::HashMap<String, crate::LayerState>,
         parent_layer: &str,
@@ -555,7 +556,7 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::Text(t) => {
-                let txt = decode_cad_text_rs(&t.value).trim().to_string();
+                let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
                     let xy = xform(t.insertion_point.x, t.insertion_point.y);
                     let rows = parse_gdt_tolerance_text(&txt);
@@ -567,7 +568,6 @@ pub fn extract_pmi_from_doc(
             }
             EntityType::AttributeEntity(att) => {
                 if !att.flags.invisible {
-                    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
                     let txt = decode_ctx.extract_attrib_text(doc, att, "");
                     if !txt.is_empty() {
                         let xy = xform(att.insertion_point.x, att.insertion_point.y);
@@ -582,14 +582,13 @@ pub fn extract_pmi_from_doc(
                 if !rows.is_empty() {
                     raw_gdt.push((h_hex, layer.clone(), xy, raw_val.clone(), rows));
                 }
-                let txt = strip_mtext_formatting(&decode_cad_text_rs(raw_val));
+                let txt = decode_ctx.strip_mtext(raw_val, "");
                 if !txt.is_empty() {
                     text_items.push((txt, xy, layer, false));
                 }
             }
             EntityType::Dimension(d) => {
-                let ov_raw = decode_cad_text_rs(&d.base().text);
-                let ov = strip_mtext_formatting(&ov_raw).trim().to_string();
+                let ov = decode_ctx.strip_mtext(&d.base().text, "").trim().to_string();
                 let txt = if ov.contains("<>") {
                     ov.replace(
                         "<>",
@@ -610,13 +609,11 @@ pub fn extract_pmi_from_doc(
                                     .filter_map(|h| doc.get_entity(*h))
                                     .filter_map(|be| match be {
                                         EntityType::MText(m) => {
-                                            let s = strip_mtext_formatting(&decode_cad_text_rs(
-                                                &m.value,
-                                            ));
+                                            let s = decode_ctx.strip_mtext(&m.value, "");
                                             (!s.is_empty()).then_some(s)
                                         }
                                         EntityType::Text(t) => {
-                                            let s = decode_cad_text_rs(&t.value).trim().to_string();
+                                            let s = decode_ctx.decode_text(&t.value, "").trim().to_string();
                                             (!s.is_empty()).then_some(s)
                                         }
                                         _ => None,
@@ -636,7 +633,7 @@ pub fn extract_pmi_from_doc(
                 }
             }
             EntityType::MultiLeader(ml) => {
-                let txt = strip_mtext_formatting(&decode_cad_text_rs(&ml.context.text_string));
+                let txt = decode_ctx.strip_mtext(&ml.context.text_string, "");
                 let xy = xform(ml.context.text_location.x, ml.context.text_location.y);
                 if !txt.is_empty() {
                     text_items.push((txt, xy, layer, true));
@@ -646,7 +643,7 @@ pub fn extract_pmi_from_doc(
                 // 1. Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`)
                 for att in &ins.attributes {
                     if !att.flags.invisible {
-                        let txt = decode_cad_text_rs(&att.value).trim().to_string();
+                        let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
                             let xy = xform(att.insertion_point.x, att.insertion_point.y);
                             text_items.push((txt, xy, layer.clone(), false));
@@ -688,6 +685,7 @@ pub fn extract_pmi_from_doc(
                         if let Some(be) = doc.get_entity(bh) {
                             visit_mcad_entity(
                                 doc,
+                                decode_ctx,
                                 be,
                                 layer_states,
                                 &layer,
@@ -754,11 +752,13 @@ pub fn extract_pmi_from_doc(
         }
     }
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(std::path::Path::new(file_str)));
     let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut blk_stack = Vec::with_capacity(8);
     for &e in &ents {
         visit_mcad_entity(
             doc,
+            &decode_ctx,
             e,
             &layer_states,
             "",
@@ -984,7 +984,7 @@ pub fn extract_pmi_from_doc(
     Ok(PmiReport {
         ok: true,
         file: file_str.to_string(),
-        layout: decode_cad_text_rs(&raw_layout),
+        layout: decode_ctx.decode_text(&raw_layout, ""),
         gdt_count: gdt_frames.len(),
         iso286_count: iso286_fits.len(),
         thread_count: threads.len(),

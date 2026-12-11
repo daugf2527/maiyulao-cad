@@ -1442,40 +1442,20 @@ pub(crate) fn resolve_linetype_dash(
 }
 
 /// Wrap MTEXT raw content into visual lines matching `render_file_ex` line-breaking.
-/// Uses `acadrust::entities::mtext_format::parse_mtext` to split strictly on true
-/// paragraph boundaries (`\P`) and newlines without mangling escaped `\\P`.
-pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> Vec<String> {
+/// Delegates decoding & stacking directly to `DocDecodeCtx::strip_mtext` so document `$DWGCODEPAGE`,
+/// SHX glyph tables, and `StackingType::Limit` separators stay 100% consistent (`P1-8`).
+pub(crate) fn wrap_mtext_lines_with_ctx(
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    font_name: &str,
+    raw: &str,
+    h_eff: f64,
+    wf: f64,
+    rect_w: f64,
+) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    let pre = crate::decode_ctx::preprocess_mtext_for_acadrust(
-        raw,
-        acadrust::io::dxf::code_page::LegacyEncoding::from(encoding_rs::WINDOWS_1252),
-    );
-    let mdoc = acadrust::entities::mtext_format::parse_mtext(&pre, false);
-    let mut paragraphs: Vec<String> = Vec::new();
-    for para in &mdoc.paragraphs {
-        let mut buf = String::new();
-        for sp in &para.spans {
-            if let Some(ref st) = sp.stacking {
-                buf.push_str(&st.numerator);
-                if !st.denominator.is_empty() {
-                    if !matches!(
-                        st.stacking_type,
-                        acadrust::entities::mtext_format::StackingType::Limit
-                    ) {
-                        buf.push('/');
-                    }
-                    buf.push_str(&st.denominator);
-                }
-            } else {
-                buf.push_str(&sp.text);
-            }
-        }
-        for sub in buf.split(['\r', '\n']) {
-            paragraphs.push(sub.to_string());
-        }
-    }
-    for part in paragraphs {
-        let clean = crate::decode_cad_text_rs(&part).trim().to_string();
+    let stripped = decode_ctx.strip_mtext(raw, font_name);
+    for part in stripped.split(['\r', '\n']) {
+        let clean = part.trim().to_string();
         if clean.is_empty() {
             continue;
         }
@@ -1524,6 +1504,18 @@ pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> V
     }
     lines.truncate(48);
     lines
+}
+
+#[cfg(test)]
+pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> Vec<String> {
+    wrap_mtext_lines_with_ctx(
+        &crate::decode_ctx::DocDecodeCtx::default_western(),
+        "",
+        raw,
+        h_eff,
+        wf,
+        rect_w,
+    )
 }
 
 // ---------------------------------------------------------------------------

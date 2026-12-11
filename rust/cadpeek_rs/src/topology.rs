@@ -9,7 +9,7 @@
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
 use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds};
 use crate::{
-    build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, dxftype_name,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
     entity_bbox_rotated, entity_is_visible, ocs_xy, resolve_active_layout, rot_xy,
     strip_mtext_formatting,
 };
@@ -462,9 +462,34 @@ pub fn audit_impl_opts(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    audit_impl_opts_with_gap_tol(path_str, layout_arg, auto_rotate, bbox_filter, layers, None)
+}
+
+pub fn audit_impl_opts_with_gap_tol(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    bbox_filter: Option<[f64; 4]>,
+    layers: &[String],
+    gap_tol: Option<f64>,
+) -> Result<AuditOutcome, String> {
     let p = Path::new(path_str);
-    let (doc, _probe, _) = load_cached_doc(p)?;
-    audit_doc_filtered_with_source(&doc, Some(p), layout_arg, auto_rotate, None, bbox_filter, layers)
+    let (doc, probe, _) = load_cached_doc(p)?;
+    let mut out = audit_doc_filtered_with_source(
+        &doc,
+        Some(p),
+        layout_arg,
+        auto_rotate,
+        gap_tol,
+        bbox_filter,
+        layers,
+    )?;
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, p);
+    crate::append_doc_degraded_reasons(&mut out.degraded_reasons, &probe, &xref_status);
+    if !out.degraded_reasons.is_empty() {
+        out.degraded = true;
+    }
+    Ok(out)
 }
 
 pub fn audit_impl_ex(
@@ -473,9 +498,7 @@ pub fn audit_impl_ex(
     auto_rotate: bool,
     gap_tol: f64,
 ) -> Result<AuditOutcome, String> {
-    let p = Path::new(path_str);
-    let (doc, _probe, _) = load_cached_doc(p)?;
-    audit_doc_filtered_with_source(&doc, Some(p), layout_arg, auto_rotate, Some(gap_tol), None, &[])
+    audit_impl_opts_with_gap_tol(path_str, layout_arg, auto_rotate, None, &[], Some(gap_tol))
 }
 
 pub(crate) fn audit_doc(
@@ -524,6 +547,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);
     let (eff_layout, layout_selection_reason, active_layout_per_tilemode) =
         crate::resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?;
@@ -963,20 +987,20 @@ pub(crate) fn audit_doc_filtered_with_source(
         .map(crate::round_sig12);
 
     let raw_unit_mismatch = crate::detect_unit_mismatch_for_doc(doc, &ents);
-    let declared_note_to_m = crate::detect_declared_unit_from_texts(
+    let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
         scene.entities.iter().filter_map(|e| e.text.as_deref()),
-    )
-    .map(|x| x.2);
+        bbox_filter.is_some(),
+    );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_for_bbox(bbox_filter);
     let (resolved_to_m, _cal_scale, _scale_source, _m2_reason, emit_unit_warn) =
-        crate::resolve_m_per_cad(
+        crate::resolve_m_per_cad_with_vote(
             None,
             None,
             insunits,
             header_to_m,
             raw_unit_mismatch.as_ref(),
-            declared_note_to_m,
+            &declared_unit_vote,
             &local_dim_samples,
             None,
         );
@@ -1121,7 +1145,7 @@ pub(crate) fn audit_doc_filtered_with_source(
 
     Ok(AuditOutcome {
         ok: true,
-        active_layout: decode_cad_text_rs(&raw_layout),
+        active_layout: decode_ctx.decode_text(&raw_layout, ""),
         layout_selection_reason,
         active_layout_per_tilemode,
         units_source: scene.units.units_source.clone(),
@@ -1918,7 +1942,12 @@ fn table_content_summary_and_hash(tb: &acadrust::entities::Table) -> (String, u6
     (parts.join("|"), h)
 }
 
-fn hash_insert_attributes(ins: &acadrust::entities::Insert, q: impl Fn(f64) -> i64) -> (String, u64) {
+fn hash_insert_attributes(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    ins: &acadrust::entities::Insert,
+    q: impl Fn(f64) -> i64,
+) -> (String, u64) {
     if ins.attributes.is_empty() {
         return (String::new(), 0);
     }
@@ -1927,8 +1956,8 @@ fn hash_insert_attributes(ins: &acadrust::entities::Insert, q: impl Fn(f64) -> i
         .iter()
         .filter(|a| !a.flags.invisible)
         .map(|a| {
-            let tag = decode_cad_text_rs(&a.tag).trim().to_string();
-            let val = decode_cad_text_rs(&a.value).trim().to_string();
+            let tag = decode_ctx.decode_text(&a.tag, "").trim().to_string();
+            let val = decode_ctx.extract_attrib_text(doc, a, "").trim().to_string();
             let (ox, oy) = ocs_xy(a.normal.z, a.insertion_point.x, a.insertion_point.y);
             (tag, val, a.common.layer.clone(), q(ox), q(oy))
         })
@@ -2137,6 +2166,7 @@ fn hash_curve_samples_canonical(
 
 fn hash_entity_local_content(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     e: &EntityType,
     layer_states: &HashMap<String, crate::LayerState>,
     cache: &mut HashMap<String, u64>,
@@ -2222,12 +2252,12 @@ fn hash_entity_local_content(
             let (ox, oy) = ocs_xy(t.normal.z, t.insertion_point.x, t.insertion_point.y);
             fnv_i64(&mut h, q(ox));
             fnv_i64(&mut h, q(oy));
-            fnv_str(&mut h, decode_cad_text_rs(&t.value).trim());
+            fnv_str(&mut h, decode_ctx.decode_text(&t.value, "").trim());
         }
         EntityType::MText(m) => {
             fnv_i64(&mut h, q(m.insertion_point.x));
             fnv_i64(&mut h, q(m.insertion_point.y));
-            fnv_str(&mut h, &strip_mtext_formatting(&m.value));
+            fnv_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
             let eff = crate::effective_dim(doc, d, 1.0);
@@ -2241,11 +2271,19 @@ fn hash_entity_local_content(
             fnv_bytes(&mut h, &th.to_le_bytes());
         }
         EntityType::Insert(ins) => {
-            let sub_h = compute_block_hash_rec(doc, &ins.block_name, layer_states, cache, stack, q_step);
-            let (_att_sum, att_h) = hash_insert_attributes(ins, q);
+            let sub_h = compute_block_hash_rec(
+                doc,
+                decode_ctx,
+                &ins.block_name,
+                layer_states,
+                cache,
+                stack,
+                q_step,
+            );
+            let (_att_sum, att_h) = hash_insert_attributes(doc, decode_ctx, ins, q);
             let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
             let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-            fnv_str(&mut h, &decode_cad_text_rs(&eff_block));
+            fnv_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
             fnv_bytes(&mut h, &sub_h.to_le_bytes());
             fnv_bytes(&mut h, &att_h.to_le_bytes());
             fnv_i64(&mut h, q(mir * ins.insert_point.x));
@@ -2359,10 +2397,9 @@ fn hash_entity_local_content(
                             fnv_bytes(&mut h, &eh.to_le_bytes());
                         }
                         acadrust::entities::BoundaryEdge::Spline(sp) => {
-                            let pts: Vec<(f64, f64)> = sp
-                                .control_points
-                                .iter()
-                                .map(|p| ocs_xy(hat.normal.z, p.x, p.y))
+                            let pts: Vec<(f64, f64)> = crate::curves::eval_hatch_spline_edge_2d(sp)
+                                .into_iter()
+                                .map(|(x, y)| ocs_xy(hat.normal.z, x, y))
                                 .collect();
                             let sh = hash_curve_samples_canonical(&pts, false, &q);
                             fnv_bytes(&mut h, &sh.to_le_bytes());
@@ -2387,6 +2424,7 @@ fn hash_entity_local_content(
 
 fn compute_block_hash_rec(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     block_name: &str,
     layer_states: &HashMap<String, crate::LayerState>,
     cache: &mut HashMap<String, u64>,
@@ -2407,7 +2445,15 @@ fn compute_block_hash_rec(
     for &bh in &br.entity_handles {
         if let Some(be) = doc.get_entity(bh) {
             if entity_is_visible(be, layer_states) {
-                item_hashes.push(hash_entity_local_content(doc, be, layer_states, cache, stack, q_step));
+                item_hashes.push(hash_entity_local_content(
+                    doc,
+                    decode_ctx,
+                    be,
+                    layer_states,
+                    cache,
+                    stack,
+                    q_step,
+                ));
             }
         }
     }
@@ -2427,6 +2473,7 @@ fn compute_block_hash_rec(
 
 fn compute_block_content_hashes(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     layer_states: &HashMap<String, crate::LayerState>,
     q_step: f64,
 ) -> HashMap<String, u64> {
@@ -2436,21 +2483,31 @@ fn compute_block_content_hashes(
         if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
             continue;
         }
-        compute_block_hash_rec(doc, &br.name, layer_states, &mut cache, &mut stack, q_step);
+        compute_block_hash_rec(
+            doc,
+            decode_ctx,
+            &br.name,
+            layer_states,
+            &mut cache,
+            &mut stack,
+            q_step,
+        );
     }
     cache
 }
 
 fn extract_diff_entities_aligned(
     doc: &CadDocument,
+    source_path: Option<&Path>,
     layout_arg: &str,
     auto_rotate: bool,
     align: Option<Similarity2D>,
     q_step: f64,
 ) -> Result<(String, Vec<DiffEnt>, crate::DrawingScaleContext), String> {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
-    let blk_hashes = compute_block_content_hashes(doc, &layer_states, q_step);
+    let blk_hashes = compute_block_content_hashes(doc, &decode_ctx, &layer_states, q_step);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let scale_ctx = crate::DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
     let ucs_deg = if auto_rotate {
@@ -2482,20 +2539,20 @@ fn extract_diff_entities_aligned(
         let h_hex = format!("{:X}", e.common().handle.value());
         let mut table_hash_opt: Option<u64> = None;
         let txt = match e {
-            EntityType::Text(t) => decode_cad_text_rs(&t.value).trim().to_string(),
-            EntityType::MText(m) => strip_mtext_formatting(&m.value),
+            EntityType::Text(t) => decode_ctx.decode_text(&t.value, "").trim().to_string(),
+            EntityType::MText(m) => decode_ctx.strip_mtext(&m.value, ""),
             EntityType::Dimension(d) => format_diff_dim_text(doc, d),
             EntityType::Insert(ins) => {
-                let bname = decode_cad_text_rs(&ins.block_name);
-                let (att_s, _) = hash_insert_attributes(ins, &q);
+                let bname = decode_ctx.decode_text(&ins.block_name, "");
+                let (att_s, _) = hash_insert_attributes(doc, &decode_ctx, ins, &q);
                 if att_s.is_empty() {
                     bname
                 } else {
                     format!("{bname} [{att_s}]")
                 }
             }
-            EntityType::MultiLeader(ml) => strip_mtext_formatting(&ml.context.text_string),
-            EntityType::Tolerance(tol) => strip_mtext_formatting(&tol.text),
+            EntityType::MultiLeader(ml) => decode_ctx.strip_mtext(&ml.context.text_string, ""),
+            EntityType::Tolerance(tol) => decode_ctx.strip_mtext(&tol.text, ""),
             EntityType::Ole2Frame(ole) => {
                 let (summary, oh) = crate::advanced_tables::ole_content_summary_and_hash(ole);
                 table_hash_opt = Some(oh);
@@ -2699,9 +2756,9 @@ fn extract_diff_entities_aligned(
                 let (ox, oy) = (mir * ins.insert_point.x, ins.insert_point.y);
                 let (rx, ry) = apply_r(ox, oy);
                 let blk_h = blk_hashes.get(&ins.block_name).copied().unwrap_or(0);
-                let (_att_s, att_h) = hash_insert_attributes(ins, q);
+                let (_att_s, att_h) = hash_insert_attributes(doc, &decode_ctx, ins, q);
                 let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-                let eff_name = decode_cad_text_rs(&eff_block);
+                let eff_name = decode_ctx.decode_text(&eff_block, "");
                 let rot_deg = (mir * ins.rotation + align_rot).to_degrees().rem_euclid(360.0);
                 cont_geom = DiffGeom::Block {
                     eff_name: eff_name.clone(),
@@ -2841,14 +2898,14 @@ fn extract_diff_entities_aligned(
                                 fnv_bytes(&mut hh, &eh.to_le_bytes());
                             }
                             acadrust::entities::BoundaryEdge::Spline(sp) => {
-                                let pts: Vec<(f64, f64)> = sp
-                                    .control_points
-                                    .iter()
-                                    .map(|p| {
-                                        let (ox, oy) = ocs_xy(hat.normal.z, p.x, p.y);
-                                        apply_r(ox, oy)
-                                    })
-                                    .collect();
+                                let pts: Vec<(f64, f64)> =
+                                    crate::curves::eval_hatch_spline_edge_2d(sp)
+                                        .into_iter()
+                                        .map(|(x, y)| {
+                                            let (ox, oy) = ocs_xy(hat.normal.z, x, y);
+                                            apply_r(ox, oy)
+                                        })
+                                        .collect();
                                 let sh = hash_curve_samples_canonical(&pts, false, &q);
                                 fnv_bytes(&mut hh, &sh.to_le_bytes());
                             }
@@ -2876,7 +2933,7 @@ fn extract_diff_entities_aligned(
             geom: cont_geom,
         });
     }
-    Ok((decode_cad_text_rs(&raw_layout), out, scale_ctx))
+    Ok((decode_ctx.decode_text(&raw_layout, ""), out, scale_ctx))
 }
 
 fn diff_text_compat_score(a: &str, b: &str) -> f64 {
@@ -2982,16 +3039,18 @@ pub fn diff_impl_opts_with_theme(
     auto_align: bool,
     theme: &str,
 ) -> Result<DiffOutcome, String> {
-    let (doc_a, _) = crate::load_cad_doc(Path::new(path_a))?;
-    let (doc_b, _) = crate::load_cad_doc(Path::new(path_b))?;
+    let pa_path = Path::new(path_a);
+    let pb_path = Path::new(path_b);
+    let (doc_a, _) = crate::load_cad_doc(pa_path)?;
+    let (doc_b, _) = crate::load_cad_doc(pb_path)?;
     // First probe doc_b scale to choose continuous scale-adaptive quantization step (meters/inches vs mm)
     let (_la_probe, _eb_probe, scale_b) =
-        extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None, 10.0)?;
+        extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, 10.0)?;
     let q_step = (1.0 / (scale_b.sheet_diag * 1e-5).max(1e-6)).clamp(10.0, 100_000.0);
     let (layout_name, mut ents_a, _scale_a) =
-        extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b) =
-        extract_diff_entities_aligned(&doc_b, layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, q_step)?;
     let tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| scale_b.default_diff_tol());
@@ -2999,8 +3058,14 @@ pub fn diff_impl_opts_with_theme(
     let alignment = if auto_align {
         let (sim_opt, info) = estimate_diff_alignment_ransac(&ents_a, &ents_b, tol);
         if let Some(sim) = sim_opt {
-            let (_la, aligned_a, _) =
-                extract_diff_entities_aligned(&doc_a, layout_arg, auto_rotate, Some(sim), q_step)?;
+            let (_la, aligned_a, _) = extract_diff_entities_aligned(
+                &doc_a,
+                Some(pa_path),
+                layout_arg,
+                auto_rotate,
+                Some(sim),
+                q_step,
+            )?;
             ents_a = aligned_a;
         }
         Some(info)
@@ -3102,11 +3167,10 @@ pub fn diff_impl_opts_with_theme(
     let eff_unchanged_tol = if let Some(eps) = align_match_eps {
         eps
     } else if let Some(t) = tol_opt.filter(|v| v.is_finite() && *v > 0.0) {
-        if t <= (scale_b.sheet_diag * 1e-3).max(0.05) {
-            t
-        } else {
-            q_eps
-        }
+        // Unconditionally honor explicit positive finite `--tol` (`P0-4`, `BOMB-3`):
+        // subtract a tiny relative margin so displacements strictly `< tol` are unchanged
+        // while exact boundary edits (`dist == tol`) are still flagged as modified.
+        (t * (1.0 - 1e-9)).max(q_eps.min(t))
     } else {
         q_eps
     };

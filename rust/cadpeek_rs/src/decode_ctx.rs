@@ -52,6 +52,11 @@ impl DocDecodeCtx {
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf);
         let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
+        crate::cad_trace!(
+            "text.decode",
+            "code_page" => &code_page_name,
+            "has_doc_dir" => doc_dir.is_some()
+        );
         Arc::new(Self {
             code_page_name,
             legacy_encoding,
@@ -560,30 +565,16 @@ pub(crate) fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEn
                             pre.push(ch);
                         }
                         i = end + 1;
-                        // Guard against acadrust `parse_aci_color` reading trailing body digits
-                        // as a second gradient color (`\C1;2400` -> `\C1;{}2400`).
-                        if nx == 'C'
+                        // Guard against acadrust `parse_aci_color` / truecolor consuming trailing
+                        // body digits (`\C1;2400`, `\c1;2400`, `\C1;100;200`) by terminating with `{}` (`P1-8`).
+                        if matches!(nx, 'C' | 'c')
                             && i < n
                             && (chars[i].is_ascii_digit()
                                 || chars[i] == '+'
                                 || chars[i] == '-'
                                 || chars[i] == '.')
                         {
-                            // Only skip inserting `{}` if a genuine second `;`-terminated color2 follows
-                            let mut k = i;
-                            let mut digits_only = true;
-                            while k < n && k - i < 4 && chars[k] != ';' {
-                                if !chars[k].is_ascii_digit() {
-                                    digits_only = false;
-                                    break;
-                                }
-                                k += 1;
-                            }
-                            let is_explicit_color2 =
-                                digits_only && k > i && k < n && chars[k] == ';';
-                            if !is_explicit_color2 {
-                                pre.push_str("{}");
-                            }
+                            pre.push_str("{}");
                         }
                         continue;
                     }

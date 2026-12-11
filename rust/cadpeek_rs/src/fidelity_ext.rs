@@ -221,12 +221,16 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
 
 fn is_path_traversal_outside_root(normalized: &str, parent_dir: &Path, root: &Path) -> bool {
     let has_parent_hop = normalized.split('/').any(|seg| seg == "..");
-    if has_parent_hop {
-        if let Ok(canon_root) = fs::canonicalize(root) {
+    if let Ok(canon_root) = fs::canonicalize(root) {
+        if !normalized.is_empty() && !normalized.starts_with('/') && !is_windows_absolute(normalized) {
             let rel = parent_dir.join(normalized);
             if let Ok(canon_cand) = fs::canonicalize(&rel) {
-                return !canon_cand.starts_with(&canon_root);
+                if !canon_cand.starts_with(&canon_root) {
+                    return true;
+                }
             }
+        }
+        if has_parent_hop {
             // Syntactic check when file doesn't exist so we never leak existence via basename fallback
             let mut depth: i32 = 0;
             for seg in normalized.split('/') {
@@ -242,9 +246,9 @@ fn is_path_traversal_outside_root(normalized: &str, parent_dir: &Path, root: &Pa
                     depth += 1;
                 }
             }
-        } else {
-            return true;
         }
+    } else if has_parent_hop {
+        return true;
     }
     false
 }
@@ -402,6 +406,14 @@ pub fn collect_xref_status_rs(doc: &CadDocument, parent_path: &Path) -> Vec<Xref
                 XrefSandboxPolicy::Disabled => !normalized.is_empty(),
                 XrefSandboxPolicy::AllowLocal => false,
             };
+        crate::cad_trace!(
+            "xref.sandbox",
+            "block" => &br.name,
+            "raw_path" => &br.xref_path,
+            "found" => resolved.is_some(),
+            "blocked_by_sandbox" => blocked_by_sandbox,
+            "is_overlay" => br.flags.is_xref_overlay
+        );
         items.push(XrefStatusItem {
             block_name: br.name.clone(),
             raw_xref_path: br.xref_path.clone(),
@@ -470,6 +482,14 @@ fn resolve_xrefs_inner(
         }
         let Some(resolved_path) = resolve_xref_path_with_policy(&br.xref_path, parent_path, policy)
         else {
+            crate::cad_trace!(
+                "xref.sandbox",
+                "block" => &br.name,
+                "raw_path" => &br.xref_path,
+                "found" => false,
+                "depth" => depth,
+                "is_overlay" => br.flags.is_xref_overlay
+            );
             continue;
         };
         let canon = canonicalize_best_effort(&resolved_path);

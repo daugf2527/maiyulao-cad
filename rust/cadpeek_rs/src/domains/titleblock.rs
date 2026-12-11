@@ -404,6 +404,372 @@ pub fn is_titleblock_boilerplate(raw: &str) -> bool {
     false
 }
 
+/// Domain-layer ATTRIB/ATTDEF tag & prompt lexicon classifier (GB ZH / ANSI-ISO EN / DIN DE / JIS JA / KS KO).
+/// Strictly gated behind `lexicon_ablation_enabled()` (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) (`P1-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttribLexiconSlot {
+    DrawingTitle,
+    DrawingNo,
+    Project,
+    Company,
+    Scale,
+    Date,
+    Revision,
+    AuthorRole,
+    AddressOrContact,
+    RevisionLog,
+    Other,
+}
+
+fn tokenize_schema_key_upper(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_uppercase())
+        .collect()
+}
+
+pub fn classify_attrib_slot_lexicon(tag: &str, prompt: &str) -> AttribLexiconSlot {
+    if lexicon_ablation_enabled() {
+        return AttribLexiconSlot::Other;
+    }
+    let tag_toks = tokenize_schema_key_upper(tag);
+    let prompt_toks = tokenize_schema_key_upper(prompt);
+    let all_toks: Vec<&str> = tag_toks
+        .iter()
+        .chain(prompt_toks.iter())
+        .map(String::as_str)
+        .collect();
+    let tag_up = tag.trim().to_uppercase();
+    let prompt_up = prompt.trim().to_uppercase();
+    let has_tok = |want: &str| all_toks.contains(&want);
+    let has_tok_prefix = |pre: &str| all_toks.iter().any(|t| t.starts_with(pre));
+    let ck_tag = compact_zh(tag);
+    let ck_prompt = compact_zh(prompt);
+
+    // 1. Address / contact metadata -> NEVER DrawingTitle
+    if has_tok("CITY")
+        || has_tok("STATE")
+        || has_tok("PROV")
+        || has_tok("PROVINCE")
+        || has_tok("ZIP")
+        || has_tok("POSTAL")
+        || has_tok("STREET")
+        || has_tok("ADDR")
+        || has_tok("ADDRESS")
+        || has_tok("ADRESSE")
+        || has_tok("STRASSE")
+        || has_tok("PHONE")
+        || has_tok("TEL")
+        || has_tok("FAX")
+        || has_tok("EMAIL")
+        || has_tok("WEB")
+        || has_tok("URL")
+        || has_tok("COUNTRY")
+        || tag.contains("地址")
+        || prompt.contains("地址")
+        || tag.contains("住所")
+        || tag.contains("주소")
+    {
+        return AttribLexiconSlot::AddressOrContact;
+    }
+
+    // 2. Revision table log entries (e.g. REV1_DESC, REV_DATE_1)
+    let is_rev_log = (has_tok_prefix("REV") || has_tok("ISSUE"))
+        && (has_tok("DESC")
+            || has_tok("DESCRIPTION")
+            || has_tok("REMARK")
+            || has_tok("REMARKS")
+            || has_tok("BY")
+            || has_tok("DATE"));
+    if is_rev_log {
+        return AttribLexiconSlot::RevisionLog;
+    }
+
+    // 3. Project name (GB / EN / DIN / JIS / KS)
+    if has_tok("PROJECT")
+        || has_tok("JOB")
+        || has_tok("PROJEKT")
+        || has_tok("BAUVORHABEN")
+        || tag_up.contains("PROJ")
+        || ck_tag.contains("工程名称")
+        || ck_tag.contains("项目名称")
+        || ck_prompt.contains("工程名称")
+        || ck_prompt.contains("项目名称")
+        || ck_tag.contains("工事名")
+        || ck_prompt.contains("工事名")
+        || ck_tag.contains("공사명")
+        || ck_tag.contains("사업명")
+        || ck_prompt.contains("공사명")
+    {
+        if has_tok("NO") || has_tok("NUM") || has_tok("NUMBER") || has_tok("NR") || tag_up.ends_with("NO") {
+            return AttribLexiconSlot::Other;
+        }
+        return AttribLexiconSlot::Project;
+    }
+
+    // 4. Company / Client / Firm
+    if has_tok("COMPANY")
+        || has_tok("FIRM")
+        || has_tok("FIRMA")
+        || has_tok("CLIENT")
+        || has_tok("OWNER")
+        || has_tok("ARCHITECT")
+        || has_tok("DESIGNER")
+        || ck_tag.contains("设计单位")
+        || ck_tag.contains("建设单位")
+        || ck_prompt.contains("设计单位")
+        || ck_tag.contains("会社名")
+        || ck_tag.contains("회사명")
+    {
+        return AttribLexiconSlot::Company;
+    }
+
+    // 5. Drawing number / Sheet number (GB / EN / DIN / JIS / KS)
+    if ((has_tok("DWG") || has_tok("DRAWING") || has_tok("SHEET") || has_tok("DOC") || has_tok("DOCUMENT"))
+        && (has_tok("NO") || has_tok("NUM") || has_tok("NUMBER")))
+        || matches!(
+            tag_up.as_str(),
+            "DWGNO"
+                | "DWG_NO"
+                | "DRAWINGNO"
+                | "DRAWING_NO"
+                | "SHEETNO"
+                | "SHEET_NO"
+                | "SH_NO"
+                | "DOCNO"
+                | "DOC_NO"
+                | "ZEICHNUNGSNR"
+                | "ZEICHNUNGS_NR"
+                | "ZEICHNUNGSNUMMER"
+                | "BLATTNR"
+                | "DOKUMENTNR"
+        )
+        || has_tok("ZEICHNUNGSNR")
+        || has_tok("ZEICHNUNGSNUMMER")
+        || ck_tag.contains("图号")
+        || ck_prompt.contains("图号")
+        || ck_tag.contains("図番")
+        || ck_tag.contains("図面番号")
+        || ck_prompt.contains("図番")
+        || ck_tag.contains("도면번호")
+        || ck_tag.contains("도번")
+        || ck_prompt.contains("도면번호")
+    {
+        return AttribLexiconSlot::DrawingNo;
+    }
+
+    // 6. Drawing Title / Sheet Content (GB / EN / DIN / JIS / KS)
+    if tag_up.starts_with("SHEET_CONTENT")
+        || tag_up.starts_with("SHEETCONTENT")
+        || tag_up.starts_with("DWG_TITLE")
+        || tag_up.starts_with("DRAWING_TITLE")
+        || tag_up.starts_with("SHEET_TITLE")
+        || tag_up.starts_with("TITLE")
+        || tag_up == "CONTENT"
+        || tag_up == "CONTENT1"
+        || tag_up == "CONTENT2"
+        || has_tok("BENENNUNG")
+        || has_tok("ZEICHNUNGSTITEL")
+        || has_tok("BEZEICHNUNG")
+        || has_tok("TITEL")
+        || (has_tok("SHEET") && (has_tok("CONTENT") || has_tok("TITLE")))
+        || (has_tok("DRAWING") && (has_tok("TITLE") || has_tok("NAME")))
+        || (has_tok("DWG") && (has_tok("TITLE") || has_tok("NAME")))
+        || prompt_up.starts_with("SHEET CONTENT")
+        || prompt_up.starts_with("DRAWING TITLE")
+        || prompt_up.starts_with("SHEET TITLE")
+        || ck_tag.contains("图名")
+        || ck_tag.contains("图纸名称")
+        || ck_prompt.contains("图名")
+        || ck_tag.contains("図名")
+        || ck_tag.contains("図面名称")
+        || ck_tag.contains("図面名")
+        || ck_prompt.contains("図面名")
+        || ck_tag.contains("도면명")
+        || ck_tag.contains("도면제목")
+        || ck_prompt.contains("도면명")
+    {
+        return AttribLexiconSlot::DrawingTitle;
+    }
+
+    // 7. Scale (GB / EN / DIN / JIS / KS)
+    if has_tok("SCALE")
+        || has_tok("MASSSTAB")
+        || has_tok("MASSTAB")
+        || tag_up.contains("SCALE")
+        || ck_tag.contains("比例")
+        || ck_prompt.contains("比例")
+        || ck_tag.contains("縮尺")
+        || ck_tag.contains("尺度")
+        || ck_prompt.contains("縮尺")
+        || ck_tag.contains("축척")
+        || ck_prompt.contains("축척")
+    {
+        return AttribLexiconSlot::Scale;
+    }
+
+    // 8. Date (GB / EN / DIN / JIS / KS)
+    if has_tok("DATE")
+        || has_tok("DATUM")
+        || tag_up.ends_with("DATE")
+        || ck_tag.contains("日期")
+        || ck_prompt.contains("日期")
+        || ck_tag.contains("日付")
+        || ck_tag.contains("作成日")
+        || ck_prompt.contains("日付")
+        || ck_tag.contains("날짜")
+        || ck_tag.contains("일자")
+        || ck_tag.contains("작성일")
+        || ck_prompt.contains("날짜")
+    {
+        return AttribLexiconSlot::Date;
+    }
+
+    // 9. Revision
+    if has_tok("REV")
+        || has_tok("REVISION")
+        || has_tok("ÄNDERUNG")
+        || has_tok("AENDERUNG")
+        || ck_tag.contains("版本")
+        || ck_tag.contains("版次")
+    {
+        return AttribLexiconSlot::Revision;
+    }
+
+    // 10. Sign-off / author roles
+    if has_tok("DRAWN")
+        || has_tok("CHECKED")
+        || has_tok("APPROVED")
+        || has_tok("DESIGNED")
+        || has_tok("REVIEWED")
+        || has_tok("AUTHOR")
+        || has_tok("GEZEICHNET")
+        || has_tok("GEPRÜFT")
+        || has_tok("GEPRUEFT")
+        || has_tok("FREIGEGEBEN")
+        || ck_tag.contains("设计")
+        || ck_tag.contains("制图")
+        || ck_tag.contains("校核")
+        || ck_tag.contains("审查")
+        || ck_tag.contains("核定")
+        || ck_tag.contains("製図")
+        || ck_tag.contains("照査")
+        || ck_tag.contains("承認")
+        || ck_tag.contains("설계")
+        || ck_tag.contains("작도")
+        || ck_tag.contains("승인")
+    {
+        return AttribLexiconSlot::AuthorRole;
+    }
+
+    AttribLexiconSlot::Other
+}
+
+/// Match an inline label+value cell without delimiter (e.g. `"图号EL-101"`, `"SCALE 1:100"`,
+/// `"MASSSTAB 1:50"`). Strictly gated behind `lexicon_ablation_enabled()` (`P1-11`).
+pub fn match_inline_tb_prefix(cell_txt: &str) -> Option<(&'static str, bool, String)> {
+    if lexicon_ablation_enabled() {
+        return None;
+    }
+    let ck = compact_zh(cell_txt);
+    const INLINE_ZH: &[(&str, &str, bool)] = &[
+        ("图号", "图号", false),
+        ("比例", "比例", false),
+        ("日期", "日期", true),
+        ("合同编号", "合同编号", false),
+        ("招标编号", "招标编号", false),
+        ("図番", "DRAWING NO", false),
+        ("縮尺", "SCALE", false),
+        ("日付", "DATE", true),
+        ("도면번호", "DRAWING NO", false),
+        ("축척", "SCALE", false),
+        ("날짜", "DATE", true),
+    ];
+    for &(prefix, canon, is_dt) in INLINE_ZH {
+        if let Some(rest) = ck.strip_prefix(prefix) {
+            let starts_code = rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if !rest.is_empty() && starts_code {
+                return Some((canon, is_dt, rest.to_string()));
+            }
+        }
+    }
+    let en = norm_unicode_upper(cell_txt).replace('.', "");
+    const INLINE_EN_DE: &[(&str, &str, bool)] = &[
+        ("DRAWING TITLE", "DRAWING TITLE", false),
+        ("DOCUMENT NO", "DOCUMENT NO", false),
+        ("DRAWING NO", "DRAWING NO", false),
+        ("PROJECT NAME", "PROJECT NAME", false),
+        ("DESIGNED BY", "DESIGNED BY", false),
+        ("APPROVED BY", "APPROVED BY", false),
+        ("CHECKED BY", "CHECKED BY", false),
+        ("DRAWN BY", "DRAWN BY", false),
+        ("DWG NO", "DWG NO", false),
+        ("DOC NO", "DOC NO", false),
+        ("SHEET NO", "SHEET NO", false),
+        ("REVISION", "REVISION", false),
+        ("DESIGNED", "DESIGNED", false),
+        ("APPROVED", "APPROVED", false),
+        ("CHECKED", "CHECKED", false),
+        ("PROJECT", "PROJECT", false),
+        ("TITLE", "TITLE", false),
+        ("SCALE", "SCALE", false),
+        ("DRAWN", "DRAWN", false),
+        ("SHEET", "SHEET", false),
+        ("DATE", "DATE", true),
+        ("SIZE", "SIZE", false),
+        ("REV", "REV", false),
+        ("MASSSTAB", "SCALE", false),
+        ("MASSTAB", "SCALE", false),
+        ("DATUM", "DATE", true),
+        ("ZEICHNUNGSNR", "DRAWING NO", false),
+    ];
+    for &(prefix, canon, is_dt) in INLINE_EN_DE {
+        if let Some(rest) = en.strip_prefix(prefix) {
+            if rest.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, ':' | ';')) {
+                let rest_trim = rest.trim_start_matches(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, ':' | ';' | '.')
+                });
+                if !rest_trim.is_empty() {
+                    let orig_val = cell_txt
+                        .get(cell_txt.len().saturating_sub(rest_trim.len())..)
+                        .unwrap_or(rest_trim)
+                        .trim();
+                    return Some((canon, is_dt, orig_val.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Count canonical title-block label hits inside a grid/text blob; returns 0 under lexicon ablation.
+pub fn count_tb_label_hits_in_cells<'a>(cells: impl IntoIterator<Item = &'a str>) -> usize {
+    if lexicon_ablation_enabled() {
+        return 0;
+    }
+    let mut hits = 0usize;
+    for raw in cells {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if match_canonical_tb_label(trimmed).is_some()
+            || is_titleblock_label(trimmed)
+            || match_inline_tb_prefix(trimmed).is_some()
+        {
+            hits += 1;
+        } else if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
+            if match_canonical_tb_label(lhs).is_some() || is_titleblock_label(lhs) {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
