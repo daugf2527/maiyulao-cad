@@ -54,6 +54,10 @@ def main():
         )
     ok &= step("crafted", [str(HERE / "libprobes.py"), "crafted"])
     ok &= step("geometry traits", [str(HERE / "geomprobes.py")])
+    ok &= step("T4 titleblock", [str(HERE / "t4_titleblock_eval.py"), *(["--quick"] if a.quick else ["--set", selected_set or "dev"])])
+    ok &= step("T5 quantities", [str(HERE / "t5_quantities_eval.py"), "--set", "public", *(["--quick"] if a.quick else [])])
+    ok &= step("T6 revision diff", [str(HERE / "t6_diff_eval.py")])
+    ok &= step("L3 agent QA", [str(HERE / "l3_agent_qa_eval.py")])
     for s in sets:
         env = {"EVAL_SET": s}
         for probe in ["determinism", "paginate", "formats", "metamorphic", "takeoff"]:

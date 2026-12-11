@@ -20,9 +20,62 @@ use acadrust::{CadDocument, EntityType};
 use serde::Serialize;
 
 pub use crate::protocol::{
-    classify_tarch_class, decode_from_dxf_codes, decode_single_tarch_dxf_entity,
-    TarchDecodedEntity, TarchEntityKind,
+    decode_from_dxf_codes, decode_single_tarch_dxf_entity, TarchDecodedEntity, TarchEntityKind,
 };
+
+/// Classify a TianZheng (`TCH_*` / `TDb*` / `TArch`) DXF/DWG class or subclass name into a
+/// parametric custom-object family (strictly inside `domains/tarch.rs`, outside core `protocol.rs`).
+pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
+    let up = name.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return None;
+    }
+    let is_tarch = up.starts_with("TCH_")
+        || up.starts_with("TDB")
+        || up.starts_with("TARCH")
+        || up.contains("TCH_")
+        || up.contains("TDBWALL")
+        || up.contains("TDBOPENING")
+        || up.contains("TDBAXIS")
+        || up.contains("TDBCOLUMN")
+        || up.contains("TDBELEV");
+    if !is_tarch {
+        return None;
+    }
+    if up.contains("AXIS") || up.contains("GRID") {
+        Some(TarchEntityKind::Axis)
+    } else if up.contains("WALL") {
+        Some(TarchEntityKind::Wall)
+    } else if up.contains("OPENING") || up.contains("DOOR") || up.contains("WINDOW") {
+        Some(TarchEntityKind::Opening)
+    } else if up.contains("COL") {
+        Some(TarchEntityKind::Column)
+    } else if up.contains("ELEV") || up.contains("LEVEL") {
+        Some(TarchEntityKind::Elevation)
+    } else {
+        Some(TarchEntityKind::Other)
+    }
+}
+
+/// Scan raw file header bytes for TianZheng proprietary binary/ASCII signatures.
+pub fn scan_tarch_header_markers(buf: &[u8]) -> Vec<String> {
+    let mut markers = Vec::new();
+    for needle in [b"TCH_".as_slice(), b"TArch", b"TDbSym", b"TIANZHENG"] {
+        if buf.windows(needle.len()).any(|w| w == needle) {
+            markers.push(String::from_utf8_lossy(needle).into_owned());
+        }
+    }
+    markers
+}
+
+/// Return true if a DXF/DWG custom class/subclass name belongs to TianZheng Architecture.
+pub fn is_tarch_class_name(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    up.starts_with("TCH_")
+        || up.starts_with("TDB")
+        || up.contains("TARCH")
+        || up.contains("TIANZHENG")
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TarchDecodeReport {

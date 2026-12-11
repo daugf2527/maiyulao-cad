@@ -357,7 +357,7 @@ pub fn build_scene_summary_view(
         if up.contains("GB/T 1804") || up.contains("GBT1804") || up.contains("ISO 2768") {
             has_general_tolerance_note = true;
         }
-        if raw.contains("抗震等级") || raw.contains("抗震设防") {
+        if crate::domains::aec::is_seismic_grade_note(raw) {
             has_seismic_grade_note = true;
         }
         if up.contains("C25")

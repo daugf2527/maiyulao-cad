@@ -1,34 +1,44 @@
-# Heuristic & Lexicon Governance Policy (`v11.0.0`)
+# Heuristic & Lexicon Governance Policy (`v11.1.0` / R1 P0)
 
-To prevent overfitting to any single drawing standard, design institute template, or language, every heuristic rule, threshold, and lexicon in `maiyulao-cad` follows the governance contract below.
+To prevent overfitting to any single drawing standard, design institute template, or language, every heuristic rule, threshold, and lexicon in `maiyulao-cad` follows the governance contract below, automatically enforced in CI by `scripts/ci/verify_architecture_gates.py`.
 
-## 1. Core vs. Domain Boundary
-- **Core kernel (`lib.rs`, `scene_ir.rs`, `topology.rs`, `batch_frames.rs`, `rich_ir/`)**: Must rely on geometric, topological, and format-standard signals (`$INSUNITS`, line-grid topology, cell merge spans, CAD text-height rank, dominant text orientation, scale-relative tolerances normalized to `med_h` or sheet diagonal).
-- **Domain layer (`src/domains/titleblock.rs`, `aec.rs`, `tarch.rs`, `mcad.rs`)**: Owns bilingual (ZH + EN) label/boilerplate tables and vertical-industry semantics, consumed read-only by the core. Every domain lexicon used during layout scoring must have an ablation env switch (e.g. `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`) verifying that core geometric signals carry the majority of accuracy (ablation drop <= 10pp).
+## 1. Core vs. Domain Boundary (CI-Enforced)
+- **Strict Zero-Domain / Zero-CJK / Zero-Vendor Core Kernel** (`lib.rs`, `scene_ir.rs`, `cad_protocol.rs`, `batch_frames.rs`, `decode_ctx.rs`, `protocol.rs`, `render.rs`, `fidelity_ext.rs`, `rich_ir/`, `curves.rs`, `v7_bridge.rs`):
+  - **0** production CJK string literals.
+  - **0** direct `domains::*` imports outside `lib.rs` hook registration (`OnceLock` hooks wired via `ensure_domain_hooks_registered()`).
+  - **0** vertical vendor markers (`TArch`/`THz`/`Tangent`/`天正`) — isolated in `domains/tarch.rs`.
+  - Must rely on geometric, topological, and CAD format-standard signals (`$INSUNITS`, PSLG/grid topology, true `(rowspan, colspan)` cell spans, CAD text-height rank, dominant text orientation, scale-relative tolerances normalized to `med_h` or sheet diagonal).
+- **Allowlisted Format-Standard Unit / Drafting-Modifier Parsers**:
+  - `format_units.rs` (`<= 47` literals) + `topology.rs` (`<= 7` literals) — strictly capped at `<= 55` combined CJK literals, paired with EN/ISO equivalents (`mm`/`cm`/`m`, `EQ`/`TYP`/`SYM`/`REF`/`AREA`) and fail-closed conflict rejection (`conflicting_unit_notes`).
+- **Domain Layer (`src/domains/titleblock.rs`, `aec.rs`, `aec_rooms.rs`, `tarch.rs`, `mcad.rs`, `arrow_attr.rs`)**:
+  - Owns all multilingual (ZH/EN/DE/JA/KO) label/boilerplate tables and vertical-industry semantics, consumed read-only via hooks.
+  - **Unified Ablation Switch**: `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`, and `MAIYULAO_NO_TITLEBLOCK_LEXICON=1` are unified to a single predicate (`domains::titleblock::lexicon_ablation_enabled()`) with **0/132** byte-level divergence on `dev`.
+  - **Verified Ablation Gate (`dev`, `n=132` with title block)**: `drawing_title_candidate` recall is **96.21%** with domain lexicons enabled and **94.70%** with all domain lexicons disabled (**1.52pp drop**, well inside the `<= 10.0pp` gate).
 
 ## 2. Pull-Request Entry Gate for New Heuristics
 Any PR adding or tuning a heuristic rule, regex, threshold, or keyword entry MUST include:
-1. **1 positive + 3 negative examples** in unit tests (covering at least one non-target language or standard, e.g. ISO / ASME / DIN / generic GB).
-2. **Scale & rotation invariance**: Tolerances must be expressed as ratios of `median_text_height` or `sheet_diagonal` (never absolute CAD units like `2.0` or `50.0`), and must pass `translate`, `scale x2`, `scale x0.5`, `rot 30°`, `rot 90°` metamorphic checks.
+1. **1 positive + 3 negative examples** in unit tests (covering at least one non-target language or standard, e.g. ISO / ASME / DIN / JIS / KS / generic GB).
+2. **Scale & rotation invariance**: Tolerances must be expressed as ratios of `median_text_height` or `sheet_diagonal` (never absolute CAD units like `2.0` or `50.0`), and must pass `translate`, `scale x2`, `scale x0.5`, `rot 30°`, `rot 90°` metamorphic checks (`scripts/eval/ci_gate.py`).
 3. **Sensitivity sweep**: New numeric thresholds must be swept `±30%` on the `dev` corpus; cliff-edge drops (> 5pp) indicate overfitting and block merge.
-4. **Debug trigger telemetry**: New rules register hits via `rule_telemetry::record_hit("<module>.<rule_id>")` (compiled to a zero-cost no-op in `--release`, active in `debug` builds via `rule_telemetry::snapshot()`). Quarterly cleanup removes rules with zero triggers across the public + private regression suites.
+4. **CI Architecture Gate**: `python3 scripts/ci/verify_architecture_gates.py --phase p0 --check-binary` must pass with **0 violations** and release binary size `<= 23.0 MiB`.
+5. **Debug trigger telemetry**: New rules register hits via `rule_telemetry::record_hit("<module>.<rule_id>")` (compiled to a zero-cost no-op in `--release`, active in `debug` builds via `rule_telemetry::snapshot()`). Quarterly cleanup removes rules with zero triggers across the public + private regression suites.
 
-## 3. Production CJK String Literal Inventory (2026-12-10 Audit)
-Automated AST/source scan of `rust/cadpeek_rs/src/` (excluding comments and `#[cfg(test)] mod tests`): **221 production CJK string literals** across 10 files (plus 126 test-only fixture literals).
+## 3. Production CJK String Literal Inventory (2026-12-11 Post-P0 Automated Audit)
+Automated AST/source scan of `rust/cadpeek_rs/src/` (excluding comments and `#[cfg(test)] mod tests`) via `scripts/ci/verify_architecture_gates.py`: **391 production CJK string literals** across 10 allowlisted files — **0 unregistered kernel literals**.
 
-| Module | Prod Literals (Lines) | Classification | Disposition / Backlog |
+| Module | Prod Literals (Lines) | Classification | CI Gate / Disposition |
 |---|---:|---|---|
-| `domains/titleblock.rs` | 89 (13) | Bilingual ZH+EN title-block label & boilerplate exclusion table | **Keep in `domains/`** (read-only consumer; verified 0.8pp ablation drop without it) |
-| `domains/aec.rs` | 24 (24) | AEC vertical domain pack (axis grid labels, door/window schedule) | **Keep in `domains/`** (opt-in domain profile) |
-| `domains/mcad.rs` | 2 (2) | Chamfer angle unit (`°`/`度`) regex | **Keep in `domains/`** (opt-in domain profile) |
-| `bin/cadpeek_rs.rs`, `cli_schema.rs`, `mcp_stdio.rs` | 3 (3) | CLI/MCP user-facing help descriptions | **Keep** (documentation strings only, zero runtime branching) |
-| `lib.rs` (unit notes, dates, explicit KV labels, non-numeric scale phrases) | ~45 (18) | Essential bilingual format/standard lexicons (`毫米`/`cm`, `年`/`月`/`日`, `图号`/`比例`/`日期`, `见图`/`示意`) | **Keep**; paired with EN equivalents (`mm`/`cm`, `DWG NO`/`SCALE`/`DATE`, `NTS`/`AS SHOWN`) and strict format validators (`fields_rejected`) |
-| `lib.rs` (table-title suffixes, boilerplate substrings) | ~28 (11) | Replaceable layout heuristics (`一览表`, `特性表`, `参数表`, `工程量表`, `说明`) | **Backlog (v11.x)**: migrate to `domains/titleblock.rs` or replace with pure geometric top-of-table / centered-heading scoring |
-| `batch_frames.rs` | 21 (16) | Border layer/block name hints (`图框`, `标准框`) + title-block KV lookup keys | **Backlog (v11.x)**: fold KV lookup onto `TitleBlockInfo` typed fields and move border-layer hints to `domains/` |
-| `topology.rs` | 7 (7) | Standard drafting dimension modifiers (`均分`, `等分`, `对称`, `参考`) & claimed-area (`面积`) regex | **Keep** (paired with EN `EQ`, `TYP`, `SYM`, `REF`, `AREA`) |
-| `fidelity_ext.rs` | 2 (2) | XREF basemap layer hint (`底图`) | **Backlog (v11.x)**: move to `domains/aec.rs` or pure XREF-depth classification |
+| `domains/titleblock.rs` | 256 (138) | Multilingual title-block label, boilerplate, table-title, note-heading & CJK linetype fallback tables | **Allowed (`domains/`)** — unified ablation switch verified (`1.52pp` drop on `dev`, `0/132` dual-switch mismatch) |
+| `domains/aec_rooms.rs` | 46 (14) | AEC room-schedule lexicon | **Allowed (`domains/`)** — opt-in domain pack |
+| `domains/aec.rs` | 27 (26) | AEC axis grid, rebar PUA decoder, seismic grade & door/window pack | **Allowed (`domains/`)** — opt-in domain pack |
+| `domains/mcad.rs` | 4 (4) | Chamfer angle unit (`°`/`度`) & mechanical tolerance notes | **Allowed (`domains/`)** — opt-in domain pack |
+| `domains/arrow_attr.rs` | 1 (1) | Leader callout attribute domain helper | **Allowed (`domains/`)** — opt-in domain pack |
+| `format_units.rs` | 47 (28) | Format-standard unit declaration & `$DIMPOST` parsers (extracted out of `lib.rs`) | **CI-capped (`format_units.rs + topology.rs <= 55`)**; paired with EN equivalents + fail-closed conflict rejection |
+| `topology.rs` | 7 (7) | Standard drafting dimension modifiers (`均分`/`等分`/`对称`/`参考`) & claimed-area (`面积`) | **CI-capped (`format_units.rs + topology.rs <= 55`)**; paired with EN `EQ`/`TYP`/`SYM`/`REF`/`AREA` |
+| `bin/cadpeek_rs.rs`, `cli_schema.rs`, `mcp_stdio.rs` | 3 (3) | CLI/MCP user-facing help descriptions | **Allowed (docs-only)** — zero runtime branching |
+| **Core Kernel (`lib.rs`, `cad_protocol.rs`, `batch_frames.rs`, `render.rs`, `fidelity_ext.rs`, `decode_ctx.rs`, `protocol.rs`, `scene_ir.rs`, `rich_ir/*`, `v7_bridge.rs`)** | **0 (0)** | Strictly geometric / CAD-protocol core | **CI hard-blocked (`== 0`)** |
 
 ## 4. Holdout & Anti-Leakage Discipline
-- `dev` and `holdout` splits are strictly isolated (`~/.config/cadpeek-eval/`); individual `holdout` files are NEVER inspected for tuning.
-- When private corpora share drawing binders / parent folders across `dev` and `holdout`, evaluations MUST report **parent-directory-grouped** metrics AND pass an **independent external heterogeneous corpus** (Autodesk/ACadSharp/mlightcad + multi-standard ISO/ASME/DIN/GB fixtures).
+- `dev` and `holdout` splits are strictly isolated (`~/.config/cadpeek-eval/`); `scripts/eval/verify_split_disjoint.py --hash` enforces zero SHA-256 overlap before private runs. Individual `holdout` files are NEVER inspected for tuning.
+- When private corpora share drawing binders / parent folders across `dev` and `holdout`, evaluations MUST report **parent-directory-grouped** metrics AND pass an **independent external heterogeneous corpus** (`tests/fixtures/eval_t4_titleblock_gt.jsonl` + `tests/fixtures/eval_l3_qa_public.jsonl` + Autodesk/ACadSharp/mlightcad MIT DWGs).
 - Release gate: `dev` vs `holdout` generalization gap must stay `<= 3pp`.

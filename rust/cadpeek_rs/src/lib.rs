@@ -15,6 +15,7 @@ pub mod curves;
 pub mod decode_ctx;
 pub mod domains;
 pub mod fidelity_ext;
+pub(crate) mod format_units;
 pub(crate) mod hatch_table;
 pub mod health_annotate;
 pub mod mcp_stdio;
@@ -45,6 +46,34 @@ use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+
+pub(crate) use format_units::{
+    detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m,
+};
+
+/// Register all domain-layer hooks once into pure-kernel modules (`decode_ctx`, `protocol`,
+/// `render`, `batch_frames`, `cad_protocol`) so kernel modules hold zero `domains::*` imports.
+pub(crate) fn ensure_domain_hooks_registered() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        crate::decode_ctx::register_private_pua_decoder(
+            crate::domains::aec::decode_rebar_private_codes_hook,
+        );
+        crate::protocol::register_custom_class_classifier(
+            crate::domains::tarch::classify_tarch_class,
+        );
+        crate::render::register_linetype_name_fallback(
+            crate::domains::titleblock::cjk_linetype_fallback,
+        );
+        crate::batch_frames::register_frame_domain_hooks(
+            crate::domains::titleblock::is_cjk_border_name_hint,
+            crate::domains::titleblock::extract_frame_tb_csv_roles,
+        );
+        crate::cad_protocol::register_titleblock_domain_hooks(
+            crate::domains::titleblock::titleblock_domain_hooks(),
+        );
+    });
+}
 
 /// Unified MINSERT row/column expansion cap across all extraction, Scene-IR & render pipelines.
 pub const MAX_MINSERT_GRID: usize = 200;
@@ -1055,12 +1084,7 @@ fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64) {
     } else {
         None
     };
-    let mut markers = Vec::new();
-    for needle in [b"TCH_".as_slice(), b"TArch", b"TDbSym", b"TIANZHENG"] {
-        if buf.windows(needle.len()).any(|w| w == needle) {
-            markers.push(String::from_utf8_lossy(needle).into_owned());
-        }
-    }
+    let markers = crate::domains::tarch::scan_tarch_header_markers(&buf);
     let tz = !markers.is_empty();
     (version_code, tz, markers, size)
 }
@@ -1386,12 +1410,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 match e {
                     EntityType::Unknown(u) => {
                         unknown_entities += 1;
-                        let up = u.dxf_name.to_ascii_uppercase();
-                        if up.starts_with("TCH_")
-                            || up.starts_with("TDB")
-                            || up.contains("TARCH")
-                            || up.contains("TIANZHENG")
-                        {
+                        if crate::domains::tarch::is_tarch_class_name(&u.dxf_name) {
                             tz = true;
                             if seen_markers.insert(u.dxf_name.clone()) && markers.len() < 16 {
                                 markers.push(u.dxf_name.clone());
@@ -1401,12 +1420,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     EntityType::Extended(ext) => {
                         extended_entities += 1;
                         if let acadrust::entities::ExtendedEntityData::Proxy(ref p) = ext.data {
-                            let up = p.dxf_subclass.to_ascii_uppercase();
-                            if up.starts_with("TCH_")
-                                || up.starts_with("TDB")
-                                || up.contains("TARCH")
-                                || up.contains("TIANZHENG")
-                            {
+                            if crate::domains::tarch::is_tarch_class_name(&p.dxf_subclass) {
                                 tz = true;
                                 if seen_markers.insert(p.dxf_subclass.clone()) && markers.len() < 16 {
                                     markers.push(p.dxf_subclass.clone());
@@ -5038,35 +5052,6 @@ pub(crate) fn parse_explicit_dim_value_and_unit_m(raw: &str) -> Option<(f64, f64
     None
 }
 
-/// Parse a `DIMPOST` template (e.g. `<>mm`, `L=<>mm`, `mm`, `<> m`, `<>cm`, `<>"`) into display
-/// meters/unit. Prefix-only templates (`M<>`, `Ø<>`, `L=<>`, `TYP.<>`) strictly return `None`.
-pub(crate) fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
-    let raw = dimpost.trim();
-    if raw.is_empty() || raw == "." {
-        return None;
-    }
-    // AutoCAD DIMPOST protocol: when `<>` is present, text before `<>` is a prefix and ONLY text
-    // strictly after the last `<>` is the unit suffix; when `<>` is absent, the whole string is a suffix.
-    let suffix = if let Some((_, after)) = raw.rsplit_once("<>") {
-        after
-    } else {
-        raw
-    };
-    let cleaned = suffix
-        .trim()
-        .trim_matches(|c: char| matches!(c, '.' | ' ' | '\t'))
-        .to_ascii_lowercase();
-    match cleaned.as_str() {
-        "mm" | "毫米" => Some(0.001),
-        "cm" | "厘米" => Some(0.01),
-        "dm" | "分米" => Some(0.1),
-        "m" | "米" => Some(1.0),
-        "km" | "千米" | "公里" => Some(1000.0),
-        "in" | "inch" | "inches" | "\"" => Some(0.0254),
-        "ft" | "feet" | "'" => Some(0.3048),
-        _ => None,
-    }
-}
 
 /// Check whether a non-unity `DIMLFAC` matches a standard unit-conversion multiplier
 /// (`10^k`, `25.4^{±1}`, `304.8^{±1}`, `12^{±1}`, `2.54^{±1}`), which is physically ambiguous
@@ -5899,25 +5884,7 @@ fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64) -> Option
         if t.cx < tx0 - tw * 0.1 || t.cx > tx1 + tw * 0.1 {
             continue;
         }
-        let su = s.to_ascii_uppercase();
-        let is_table_kw = s.ends_with('表')
-            || s.contains("一览表")
-            || s.contains("特性表")
-            || s.contains("参数表")
-            || s.contains("汇总表")
-            || s.contains("工程量表")
-            || s.contains("材料表")
-            || s.contains("设备表")
-            || s.contains("图例")
-            || su.contains("TABLE")
-            || su.contains("SCHEDULE")
-            || su == "BOM"
-            || su.contains("BOM ")
-            || su.contains(" BOM")
-            || su.contains("BILL OF MATERIALS")
-            || su.contains("LEGEND")
-            || su.contains("LIST")
-            || su.contains("SUMMARY");
+        let is_table_kw = crate::domains::titleblock::is_table_title_keyword(s);
         if !is_table_kw && (t.cx - mid_x).abs() > tw * 0.35 {
             continue;
         }
@@ -5976,318 +5943,6 @@ impl DeclaredUnitVote {
     }
 }
 
-/// Detect explicit drawing-unit declarations in design notes / text annotations
-/// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") via tri-state
-/// whole-drawing voting (`Unspecified | Verified | Conflicting`).
-pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
-    texts: impl IntoIterator<Item = &'a str>,
-    has_bbox_filter: bool,
-) -> DeclaredUnitVote {
-    use regex::Regex;
-    use std::sync::OnceLock;
-
-    static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static DM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static M_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static IN_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    static FT_RE: OnceLock<Option<Regex>> = OnceLock::new();
-
-    static PRED_RE: OnceLock<Option<Regex>> = OnceLock::new();
-
-    // Order matters: match mm / cm / dm before single-letter `m`, with explicit boundary checks.
-    // Supports optional subject prefix ("说明：以厘米为单位", "以米为单位", "均以米计", "其余结构尺寸均以mm计", "单位：米", "all dimensions in m").
-    let mm_re = MM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:mm|毫米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let cm_re = CM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:cm|厘米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let dm_re = DM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:dm|分米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let m_re = M_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16})?(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注)|(?:其余|其它|其他|平面尺寸|结构尺寸|建筑尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
-    });
-    let in_re = IN_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:in\.?|inch(?:es)?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*inch(?:es)?(?:[^A-Za-z]|$))").ok()
-    });
-    let ft_re = FT_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:ft\.?|feet)(?:[^A-Za-z]|$)|units?\s*[:=]\s*feet(?:[^A-Za-z]|$))").ok()
-    });
-    let pred_re = PRED_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:单位\s*[：:为]\s*(?:mm|cm|dm|m|毫米|厘米|分米|米)(?:[^A-Za-z]|$)|(?:以|按|为|采用)\s*(?:mm|cm|dm|m|毫米|厘米|分米|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+|units?\s*[:=]\s*)").ok()
-    });
-
-    // Strong sheet-wide cues that can reset a prior local sub-clause in the same sentence
-    let has_strong_global_cue = |s: &str| -> bool {
-        let up = s.to_ascii_uppercase();
-        s.contains("总说明")
-            || s.contains("设计说明")
-            || s.contains("施工说明")
-            || s.contains("本图")
-            || s.contains("全图")
-            || s.contains("其余")
-            || s.contains("其它")
-            || s.contains("其他")
-            || s.contains("除标高")
-            || s.contains("除高程")
-            || s.contains("除注明")
-            || s.contains("未注")
-            || up.contains("GENERAL NOTE")
-            || up.contains("ALL DIMENSION")
-    };
-    let has_global_cue = |s: &str| -> bool {
-        has_strong_global_cue(s)
-            || s.contains("图中")
-            || s.contains("平面尺寸")
-            || s.contains("结构尺寸")
-            || s.contains("建筑尺寸")
-            || s.contains("几何尺寸")
-            || s.contains("未注尺寸")
-    };
-    let has_local_cue = |s: &str| -> bool {
-        let up = s.to_ascii_uppercase();
-        s.contains("大样")
-            || s.contains("详图")
-            || s.contains("节点")
-            || s.contains("局部")
-            || s.contains("剖面")
-            || s.contains("放大")
-            || up.contains("DETAIL ")
-            || up.contains("SECTION ")
-    };
-    let is_elevation_only_clause = |cl: &str| -> bool {
-        // Slice the immediate subject immediately preceding the unit predicate (`P0-B`),
-        // stripping sentence-initial topic headers ("1、图中标注尺寸单位") so clauses like
-        // "1、图中尺寸单位高程、桩号以m计" correctly resolve subject="高程、桩号" (exempted)
-        // while "标高及平面尺寸均以米计" keeps subject="标高及平面尺寸" (planar global vote).
-        let subj_raw = pred_re
-            .as_ref()
-            .and_then(|r| r.find(cl))
-            .map(|m| cl[..m.start()].trim())
-            .unwrap_or_else(|| cl.trim());
-        // Exclusion complement ("除高程外均以cm计"): unit applies to everything EXCEPT elevation.
-        if subj_raw.contains('除') && subj_raw.contains('外') {
-            return false;
-        }
-        let mut core = subj_raw;
-        loop {
-            let trimmed = core.trim_start_matches(|c: char| {
-                c.is_whitespace()
-                    || c.is_ascii_digit()
-                    || matches!(
-                        c,
-                        '.' | '、' | '(' | ')' | '（' | '）' | ':' | '：' | '-' | '·' | '①'..='⑩'
-                    )
-            });
-            let mut stripped = trimmed;
-            for prefix in [
-                "总说明",
-                "设计说明",
-                "施工说明",
-                "技术要求",
-                "说明",
-                "附注",
-                "注",
-                "本图",
-                "全图",
-                "图中",
-                "图示",
-                "图内",
-                "图纸",
-                "标注",
-                "尺寸",
-                "单位",
-                "除",
-                "的",
-                "中",
-                "内",
-            ] {
-                if let Some(rest) = stripped.strip_prefix(prefix) {
-                    stripped = rest;
-                    break;
-                }
-            }
-            if stripped.len() == core.len() {
-                core = stripped;
-                break;
-            }
-            core = stripped;
-        }
-        let up = core.to_ascii_uppercase();
-        let has_non_planar = core.contains("标高")
-            || core.contains("高程")
-            || core.contains("桩号")
-            || core.contains("里程")
-            || core.contains("坐标")
-            || core.contains("坡度")
-            || core.contains("钢筋直径")
-            || core.contains("管径")
-            || core.contains("口径")
-            || up.contains("ELEV")
-            || up.contains("EL.")
-            || up.contains("COORD")
-            || up.contains("STATION")
-            || up.contains("SLOPE");
-        if !has_non_planar {
-            return false;
-        }
-        // Only exempt when the immediate subject does NOT also declare general/planar dimensions.
-        let has_dim_subject = core.contains("其余")
-            || core.contains("其它")
-            || core.contains("其他")
-            || core.contains("平面")
-            || core.contains("尺寸")
-            || core.contains("结构")
-            || core.contains("建筑")
-            || core.contains("几何")
-            || core.contains("未注")
-            || up.contains("ALL DIMENSION");
-        !has_dim_subject
-    };
-
-    type UnitTuple = (i16, &'static str, f64, f64);
-    let match_clause_unit = |cl: &str| -> Option<UnitTuple> {
-        if mm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((4, "millimeters", 1e-3, 1e-6));
-        }
-        if cm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((5, "centimeters", 1e-2, 1e-4));
-        }
-        if dm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((13, "decimeters", 1e-1, 1e-2));
-        }
-        if in_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((1, "inches", 0.0254, 0.0254 * 0.0254));
-        }
-        if ft_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((2, "feet", 0.3048, 0.3048 * 0.3048));
-        }
-        if m_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((6, "meters", 1.0, 1.0));
-        }
-        None
-    };
-
-    // Whole-drawing sentence-scoped voting (zero first-hit short-circuit, `V6-04`, `P0-6`):
-    // Split on sentence delimiters first so a local subject before a comma ("1. 大样A中，平面尺寸均以mm计。")
-    // preserves local scope across the comma unless explicitly reset by a strong global cue ("其余"/"本图").
-    let mut global_votes: Vec<(UnitTuple, String)> = Vec::new();
-    let mut local_votes: Vec<UnitTuple> = Vec::new();
-    for raw in texts {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let block_is_local_only = has_local_cue(trimmed) && !has_strong_global_cue(trimmed);
-        let normalized = trimmed.replace("\\P", "\n").replace("\\p", "\n");
-        for sentence in normalized.split(['。', '；', ';', '\n', '\r']) {
-            let sent = sentence.trim();
-            if sent.is_empty() {
-                continue;
-            }
-            let mut sentence_local_scope = block_is_local_only;
-            for raw_clause in sent.split(['，', ',']) {
-                let raw_cl = raw_clause.trim();
-                if raw_cl.is_empty() {
-                    continue;
-                }
-                // Split comma-less contrastive clauses like "除高程以m计外其余均以cm计" right before
-                // "其余"/"其它"/"其他" when a unit predicate already precedes it.
-                let mut sub_clauses: Vec<&str> = Vec::with_capacity(2);
-                let split_at = ["其余", "其它", "其他"]
-                    .iter()
-                    .filter_map(|kw| raw_cl.find(kw))
-                    .filter(|&pos| {
-                        pos > 0
-                            && pred_re
-                                .as_ref()
-                                .is_some_and(|r| r.is_match(&raw_cl[..pos]))
-                    })
-                    .min();
-                if let Some(pos) = split_at {
-                    sub_clauses.push(raw_cl[..pos].trim());
-                    sub_clauses.push(raw_cl[pos..].trim());
-                } else {
-                    sub_clauses.push(raw_cl);
-                }
-                for cl in sub_clauses {
-                    if cl.is_empty() {
-                        continue;
-                    }
-                    if has_local_cue(cl) && !has_strong_global_cue(cl) {
-                        sentence_local_scope = true;
-                    } else if has_strong_global_cue(cl) {
-                        sentence_local_scope = false;
-                    }
-                    if is_elevation_only_clause(cl) {
-                        continue;
-                    }
-                    let Some(u) = match_clause_unit(cl) else {
-                        continue;
-                    };
-                    let is_local =
-                        sentence_local_scope || (has_local_cue(cl) && !has_global_cue(cl));
-                    if is_local {
-                        local_votes.push(u);
-                    } else {
-                        let ev: String = cl.chars().take(120).collect();
-                        global_votes.push((u, ev));
-                    }
-                }
-            }
-        }
-    }
-
-    if global_votes.is_empty() {
-        cad_trace!(
-            "unit.note_vote",
-            "status" => "unspecified",
-            "global_votes" => 0,
-            "local_votes" => local_votes.len()
-        );
-        return DeclaredUnitVote::Unspecified;
-    }
-    let first = global_votes[0].0;
-    // If two global drawing-wide unit clauses contradict each other, fail closed with explicit Conflict.
-    if global_votes.iter().any(|(u, _)| u.0 != first.0) {
-        cad_trace!(
-            "unit.note_vote",
-            "status" => "conflicting",
-            "reason" => "conflicting_unit_notes",
-            "global_votes" => global_votes.len(),
-            "local_votes" => local_votes.len()
-        );
-        return DeclaredUnitVote::Conflicting("conflicting_unit_notes");
-    }
-    // If whole-sheet measurement (no `--bbox`) encounters heterogeneous local detail units conflicting
-    // with the global unit, refuse to synthesize a misleading single-unit whole-sheet m².
-    if !has_bbox_filter && local_votes.iter().any(|u| u.0 != first.0) {
-        cad_trace!(
-            "unit.note_vote",
-            "status" => "conflicting",
-            "reason" => "mixed_local_and_global_units",
-            "global_unit" => first.1,
-            "local_votes" => local_votes.len()
-        );
-        return DeclaredUnitVote::Conflicting("mixed_local_and_global_units");
-    }
-    cad_trace!(
-        "unit.note_vote",
-        "status" => "verified",
-        "unit" => first.1,
-        "global_votes" => global_votes.len(),
-        "local_votes" => local_votes.len()
-    );
-    DeclaredUnitVote::Verified {
-        code: first.0,
-        name: first.1,
-        len_to_m: first.2,
-        area_to_m2: first.3,
-        evidence: global_votes[0].1.clone(),
-    }
-}
 
 /// Extract an explicit drawing-level unit declaration from text notes, regardless of `$INSUNITS`.
 /// Returns `(insunits_code, unit_name, len_to_m, area_to_m2, evidence_snippet)`.
@@ -10688,7 +10343,7 @@ pub fn format_inspect_obj_value(
             );
             obj.insert(
                 "hint".into(),
-                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='关键词', bbox=...) from offset=0 for lossless retrieval."),
+                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='keyword', bbox=...) from offset=0 for lossless retrieval."),
             );
         }
         if let Some(csv) = fields {
@@ -13294,7 +12949,9 @@ fn extract_title_block_layered_rs(
     ) {
         return Some(tb);
     }
-    if let Some(tb) = crate::cad_protocol::extract_native_table_title_block(native_tables, bbox) {
+    if let Some(tb) =
+        crate::cad_protocol::extract_native_table_title_block(native_tables, texts, bbox)
+    {
         return Some(tb);
     }
     if let Some(tb) = crate::cad_protocol::extract_pslg_title_block(
@@ -13311,6 +12968,356 @@ fn extract_title_block_layered_rs(
         return Some(tb);
     }
     extract_title_block_rs(texts, grid_tables, bbox)
+}
+
+/// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
+/// Ranks title-block cells strictly via orientation-agnostic prominence: CAD text height rank,
+/// physical cell area share (`area_ratio`), merge span (`rowspan * colspan`), and structural
+/// label-neighbor checks — with ZERO hardcoded vertical row-index (`r == 0` / `r >= 2`) biases,
+/// so both vertical stacked and horizontal ISO/AIA title blocks work identically.
+/// Shared by ALL 4 title-block extraction paths (`attrib_attdef_schema`, `native_table`,
+/// `pslg_2cell`, and `grid_table`).
+/// Consults `domains::titleblock` strictly as a read-only exclusion filter when enabled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_title_block_candidate_unified(
+    tb_grid: &[Vec<String>],
+    gt_opt: Option<&GridTableItem>,
+    explicit_cells: Option<(&[(usize, usize, usize, usize, f64, f64, String)], usize, usize)>,
+    tb_bbox: [f64; 4],
+    texts: &[TextItem],
+    captured_non_title_vals: &HashSet<String>,
+    use_domain_exclusions: bool,
+) -> Option<TitleCandidate> {
+    if tb_grid.is_empty() && explicit_cells.is_none_or(|(c, _, _)| c.is_empty()) {
+        return None;
+    }
+    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1e-6);
+    let tb_texts: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            t.cx >= tb_bbox[0] - pad
+                && t.cx <= tb_bbox[2] + pad
+                && t.cy >= tb_bbox[1] - pad
+                && t.cy <= tb_bbox[3] + pad
+                && t.height.is_finite()
+                && t.height.abs() > 1e-6
+        })
+        .collect();
+    let mut all_hs: Vec<f64> = Vec::new();
+    if let Some((ec, _, _)) = explicit_cells {
+        for &(_, _, _, _, _, h, _) in ec {
+            if h.is_finite() && h > 1e-6 {
+                all_hs.push(h);
+            }
+        }
+    }
+    if all_hs.is_empty() {
+        all_hs.extend(tb_texts.iter().map(|t| t.height.abs()));
+    }
+    all_hs.sort_by(|a, b| a.total_cmp(b));
+    let med_tb_h = all_hs.get(all_hs.len() / 2).copied().unwrap_or(0.0);
+    let mut distinct_hs: Vec<f64> = all_hs;
+    distinct_hs.reverse();
+    distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
+    let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
+    let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
+
+    let lookup_cell_height = |cell_txt: &str, hint_h: f64| -> f64 {
+        let mut best_h = if hint_h.is_finite() && hint_h > 1e-6 {
+            hint_h
+        } else {
+            0.0_f64
+        };
+        for line in cell_txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let line_compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            if line_compact.is_empty() {
+                continue;
+            }
+            for t in &tb_texts {
+                let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
+                if tc.is_empty() {
+                    continue;
+                }
+                if tc == line_compact || line_compact.contains(&tc) || tc.contains(&line_compact) {
+                    best_h = best_h.max(t.height.abs());
+                }
+            }
+        }
+        best_h
+    };
+
+    // Build deduplicated cell list with (r, c, rowspan, colspan, area_ratio, hint_h, text)
+    let mut cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = Vec::new();
+    if let Some((ec, _, _)) = explicit_cells {
+        for (r, c, rs, cs, ar, h, txt) in ec {
+            let t = txt.trim();
+            if !t.is_empty() {
+                cells.push((*r, *c, (*rs).max(1), (*cs).max(1), *ar, *h, t.to_string()));
+            }
+        }
+    }
+    if cells.is_empty() {
+        if let Some(gt) = gt_opt {
+            if !gt.cells.is_empty() {
+                for cell in &gt.cells {
+                    let txt = cell.text.trim();
+                    if !txt.is_empty() {
+                        cells.push((
+                            cell.r0,
+                            cell.c0,
+                            cell.rowspan.max(1),
+                            cell.colspan.max(1),
+                            cell.area_ratio,
+                            0.0,
+                            txt.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        let mut seen_text: HashSet<String> = HashSet::new();
+        for (r, row) in tb_grid.iter().enumerate() {
+            for (c, txt) in row.iter().enumerate() {
+                let t = txt.trim();
+                if !t.is_empty() && seen_text.insert(t.to_string()) {
+                    cells.push((r, c, 1, 1, 0.0, 0.0, t.to_string()));
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+
+    let (n_rows, n_cols) = if let Some((_, nr, nc)) = explicit_cells {
+        (nr.max(tb_grid.len()), nc.max(tb_grid.iter().map(|r| r.len()).max().unwrap_or(0)))
+    } else {
+        (tb_grid.len(), tb_grid.iter().map(|r| r.len()).max().unwrap_or(0))
+    };
+    let has_2d_merged_box = cells.iter().any(|(_, _, rs, cs, _, _, _)| *rs >= 2 && *cs >= 2);
+    let max_span = cells
+        .iter()
+        .map(|(_, _, rs, cs, _, _, _)| rs * cs)
+        .max()
+        .unwrap_or(1);
+    let max_area_ratio = cells
+        .iter()
+        .map(|(_, _, _, _, ar, _, _)| *ar)
+        .fold(0.0_f64, f64::max);
+
+    let is_code_or_numeric = |s: &str| -> bool {
+        if crate::cad_protocol::is_strict_ratio_scale_bnf(s)
+            || crate::cad_protocol::is_valid_date_bnf(s)
+        {
+            return true;
+        }
+        let non_ws: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+        if non_ws.len() < 3 {
+            return true;
+        }
+        let digit_punct = non_ws
+            .iter()
+            .filter(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '.' | '-' | '/' | ':' | '_' | '#' | '(' | ')' | '（' | '）')
+            })
+            .count();
+        if digit_punct * 2 >= non_ws.len() {
+            return true;
+        }
+        // Short ASCII code token (e.g., "A1", "S1-04", "A-101", "GB/T", "DWG1"):
+        // reject ONLY when it contains an ASCII digit or code separator, NEVER pure alphabetic
+        // short English titles like "ROOF", "SITE", "INDEX", "PLAN".
+        let non_ascii = non_ws.iter().filter(|c| !c.is_ascii()).count();
+        if non_ascii == 0 && non_ws.len() <= 6 {
+            let has_code_marker = non_ws
+                .iter()
+                .any(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '_' | '.' | '#'));
+            if has_code_marker {
+                return true;
+            }
+        }
+        false
+    };
+
+    let left_neighbor_text = |r: usize, c: usize| -> Option<&str> {
+        if c == 0 || r >= tb_grid.len() {
+            return None;
+        }
+        for pc in (0..c).rev() {
+            if let Some(s) = tb_grid[r].get(pc) {
+                let st = s.trim();
+                if !st.is_empty() {
+                    return Some(st);
+                }
+            }
+        }
+        None
+    };
+
+    let mut best: Option<(TitleCandidate, f64, f64)> = None;
+    for (r, c, rs, cs, area_ratio, hint_h, txt) in cells {
+        let trimmed = txt.trim();
+        // Trailing-colon/semicolon cell (e.g. "Company (Logo):", "date;", "设计单位：") is
+        // structurally an unfilled field label, never a drawing title value.
+        if trimmed.ends_with(':')
+            || trimmed.ends_with('：')
+            || trimmed.ends_with(';')
+            || trimmed.ends_with('；')
+        {
+            continue;
+        }
+        let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact.chars().count() < 3 {
+            continue;
+        }
+        if captured_non_title_vals.contains(&compact) {
+            continue;
+        }
+        if is_code_or_numeric(trimmed) {
+            continue;
+        }
+        if use_domain_exclusions
+            && (domains::titleblock::is_titleblock_label(trimmed)
+                || domains::titleblock::is_titleblock_boilerplate(trimmed))
+        {
+            continue;
+        }
+
+        let left = left_neighbor_text(r, c);
+        if let Some(ltxt) = left {
+            if use_domain_exclusions
+                && domains::titleblock::is_titleblock_label(ltxt)
+                && !domains::titleblock::is_explicit_title_label(ltxt)
+            {
+                continue;
+            }
+        }
+
+        let mut score = 0.0_f64;
+        let mut reasons: Vec<String> = Vec::new();
+
+        // 1. CAD text height rank (orientation- and row-index-agnostic!)
+        let ch = lookup_cell_height(trimmed, hint_h);
+        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 {
+            score += 3.5;
+            reasons.push("top1_text_height".to_string());
+        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 && ch >= med_tb_h * 0.95 {
+            score += 2.8;
+            reasons.push("top2_text_height".to_string());
+        } else if med_tb_h > 1e-6 && ch > 1e-6 && ch < med_tb_h * 0.85 {
+            score -= 1.0;
+            reasons.push("penalize_fine_print".to_string());
+        }
+
+        // 2. Physical cell area share (works equally well on horizontal ISO/AIA & vertical grids)
+        if max_area_ratio > 1e-6 && area_ratio > 1e-6 {
+            let rel_area = area_ratio / max_area_ratio;
+            if rel_area >= 0.85 {
+                score += 2.8;
+                reasons.push("largest_cell_area".to_string());
+            } else if rel_area >= 0.55 {
+                score += 1.6;
+                reasons.push("large_cell_area".to_string());
+            }
+        }
+
+        // 3. Merged cell span bonus & 1D full-width header/footer strip vs 2D title box distinction
+        //    (purely geometric aspect/merge topology, zero row-index bias)
+        let is_thin_fullwidth_strip = n_rows >= 4
+            && n_cols >= 4
+            && has_2d_merged_box
+            && rs == 1
+            && cs >= n_cols.saturating_sub(1);
+        let span = rs * cs;
+        if is_thin_fullwidth_strip {
+            score -= 4.0;
+            reasons.push("penalize_thin_fullwidth_strip".to_string());
+        } else if span >= 2 && span == max_span {
+            score += 2.2;
+            reasons.push(format!("largest_cell_span({rs}x{cs})"));
+        } else if span >= 2 {
+            score += 1.0 + 0.8 * (span as f64 / max_span.max(1) as f64);
+            reasons.push(format!("merged_cell_span({rs}x{cs})"));
+        }
+
+        // 4. Concise title length range (permits short EN titles like "ROOF"/"SITE"/"INDEX")
+        let char_len = compact.chars().count();
+        if (4..=60).contains(&char_len) {
+            score += 1.2;
+            reasons.push("title_length_range".to_string());
+        } else if char_len > 60 {
+            score -= 1.0;
+        }
+
+        if trimmed.contains('\n') || (char_len >= 8 && !trimmed.contains(':') && !trimmed.contains('：')) {
+            score += 0.8;
+            reasons.push("descriptive_text".to_string());
+        }
+
+        if trimmed.contains(':') || trimmed.contains('：') {
+            score -= 2.5;
+            reasons.push("penalize_key_value_cell".to_string());
+        }
+
+        // 5. Structural left-neighbor label check (active even when domain exclusions are disabled)
+        if let Some(ltxt) = left {
+            let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
+            if c == 1 && lcomp_len <= 4 && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3 {
+                score -= 2.5;
+                reasons.push("penalize_left_kv_slot".to_string());
+            }
+        }
+
+        // Clean whitespace inside candidate text while preserving meaningful spaces,
+        // and strip explicit "TITLE " / "TITLE:" label prefix if attached to the same cell.
+        let mut normalized_text = trimmed
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let upper_norm = normalized_text.to_ascii_uppercase();
+        for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
+            if upper_norm.starts_with(prefix) && normalized_text.len() > prefix.len() + 2 {
+                normalized_text = normalized_text[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
+
+        let r2_score = (score * 100.0).round() / 100.0;
+        if r2_score >= 2.0 {
+            let replace = match &best {
+                None => true,
+                Some((prev, prev_h, prev_ar)) => {
+                    if (r2_score - prev.score).abs() > 1e-6 {
+                        r2_score > prev.score
+                    } else if (ch - *prev_h).abs() > 1e-3 {
+                        ch > *prev_h
+                    } else if (area_ratio - *prev_ar).abs() > 1e-4 {
+                        area_ratio > *prev_ar
+                    } else {
+                        normalized_text.chars().count() > prev.text.chars().count()
+                    }
+                }
+            };
+            if replace {
+                best = Some((
+                    TitleCandidate {
+                        text: normalized_text,
+                        cell: [r, c],
+                        score: r2_score,
+                        reasons,
+                    },
+                    ch,
+                    area_ratio,
+                ));
+            }
+        }
+    }
+    best.map(|(cand, _, _)| cand)
 }
 
 /// Extract structured `title_block` from a corner/perimeter grid table or text cluster.
@@ -13339,28 +13346,55 @@ fn extract_title_block_rs(
     };
 
     // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
+    //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
     let mut best_gt: Option<&GridTableItem> = None;
     let mut best_score = 0usize;
-    if !ablated {
-        for gt in grid_tables {
-            let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
-            let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
-            let covers_most_of_bbox = (gt.bbox[2] - gt.bbox[0]) >= bb.width * 0.70
-                && (gt.bbox[3] - gt.bbox[1]) >= bb.height * 0.70;
-            let in_center_only = cx > bb.xmin + bb.width * 0.28
-                && cx < bb.xmax - bb.width * 0.28
-                && cy > bb.ymin + bb.height * 0.28
-                && cy < bb.ymax - bb.height * 0.28;
-            if !covers_most_of_bbox && in_center_only {
-                continue;
-            }
-            let sc = crate::domains::titleblock::count_tb_label_hits_in_cells(
+    for gt in grid_tables {
+        let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
+        let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
+        let gw = (gt.bbox[2] - gt.bbox[0]).abs();
+        let gh = (gt.bbox[3] - gt.bbox[1]).abs();
+        let covers_most_of_bbox = gw >= bb.width * 0.70 && gh >= bb.height * 0.70;
+        let in_center_only = cx > bb.xmin + bb.width * 0.28
+            && cx < bb.xmax - bb.width * 0.28
+            && cy > bb.ymin + bb.height * 0.28
+            && cy < bb.ymax - bb.height * 0.28;
+        if !covers_most_of_bbox && in_center_only {
+            continue;
+        }
+        let sc = if !ablated {
+            let kw = crate::domains::titleblock::count_tb_label_hits_in_cells(
                 gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
             );
-            if sc >= 2 && sc > best_score {
-                best_score = sc;
-                best_gt = Some(gt);
+            if kw >= 2 { kw } else { 0 }
+        } else {
+            let mut non_empty = 0usize;
+            let mut bnf_hits = 0usize;
+            for row in &gt.grid {
+                for cell in row {
+                    let t = cell.trim();
+                    if !t.is_empty() {
+                        non_empty += 1;
+                        if crate::cad_protocol::is_strict_ratio_scale_bnf(t)
+                            || crate::cad_protocol::is_valid_date_bnf(t)
+                        {
+                            bnf_hits += 1;
+                        }
+                    }
+                }
             }
+            let is_br =
+                cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
+            let compact = gw <= bb.width * 0.65 && gh <= bb.height * 0.45;
+            if non_empty >= 4 && ((is_br && compact) || bnf_hits >= 1 || covers_most_of_bbox) {
+                bnf_hits * 40 + if is_br { 30 } else { 0 } + non_empty.min(25)
+            } else {
+                0
+            }
+        };
+        if sc > best_score {
+            best_score = sc;
+            best_gt = Some(gt);
         }
     }
 
@@ -13579,9 +13613,6 @@ fn extract_title_block_rs(
         }
     }
 
-    let first_field = |keys: &[&str]| -> Option<String> {
-        keys.iter().find_map(|k| fields.get(*k).cloned())
-    };
     if tb_grid.is_empty() {
         tb_grid = raw_rows
             .iter()
@@ -13598,330 +13629,23 @@ fn extract_title_block_rs(
     // Deterministic label-neighbor contract only (zero domain keyword/length heuristics):
     // When no explicit label cell matches, fields faithfully return None while full `grid` &
     // `title_block_raw_cells` are exposed for upstream LLM/VLM interpretation.
-    let company = first_field(&["设计单位", "COMPANY", "CLIENT"]);
-    let project = first_field(&["工程名称", "项目名称", "PROJECT", "工程"]);
+    let company = crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Company,
+    );
+    let project = crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Project,
+    );
     let is_title_boilerplate = |s: &str| -> bool {
-        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        let inner = compact.trim_matches(&['(', ')', '（', '）', '[', ']', '【', '】'][..]);
-        let cu = inner.to_ascii_uppercase();
-        (inner.contains('共') && inner.contains('张'))
-            || (inner.contains('第') && inner.contains('张'))
-            || (inner.contains('共') && inner.contains('页'))
-            || (inner.contains('第') && inner.contains('页'))
-            || (cu.contains("SHEET") && cu.contains("OF"))
-            || (cu.contains("PAGE") && cu.contains("OF"))
+        crate::domains::titleblock::is_titleblock_boilerplate(s)
     };
-/// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
-/// Ranks title-block cells strictly via orientation-agnostic prominence: CAD text height rank,
-/// physical cell area share (`area_ratio`), merge span (`rowspan * colspan`), and structural
-/// label-neighbor checks — with ZERO hardcoded vertical row-index (`r == 0` / `r >= 2`) biases,
-/// so both vertical stacked and horizontal ISO/AIA title blocks work identically.
-/// Consults `domains::titleblock` strictly as a read-only exclusion filter when enabled.
-fn score_title_block_candidate(
-    tb_grid: &[Vec<String>],
-    gt_opt: Option<&GridTableItem>,
-    tb_bbox: [f64; 4],
-    texts: &[TextItem],
-    captured_non_title_vals: &HashSet<String>,
-    use_domain_exclusions: bool,
-) -> Option<TitleCandidate> {
-    if tb_grid.is_empty() {
-        return None;
-    }
-    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1e-6);
-    let tb_texts: Vec<&TextItem> = texts
-        .iter()
-        .filter(|t| {
-            t.cx >= tb_bbox[0] - pad
-                && t.cx <= tb_bbox[2] + pad
-                && t.cy >= tb_bbox[1] - pad
-                && t.cy <= tb_bbox[3] + pad
-                && t.height.is_finite()
-                && t.height.abs() > 1e-6
-        })
-        .collect();
-    let mut all_hs: Vec<f64> = tb_texts.iter().map(|t| t.height.abs()).collect();
-    all_hs.sort_by(|a, b| a.total_cmp(b));
-    let med_tb_h = all_hs.get(all_hs.len() / 2).copied().unwrap_or(0.0);
-    let mut distinct_hs: Vec<f64> = all_hs;
-    distinct_hs.reverse();
-    distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
-    let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
-    let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
-
-    let lookup_cell_height = |cell_txt: &str| -> f64 {
-        let mut best_h = 0.0_f64;
-        for line in cell_txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let line_compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            if line_compact.is_empty() {
-                continue;
-            }
-            for t in &tb_texts {
-                let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
-                if tc.is_empty() {
-                    continue;
-                }
-                if tc == line_compact || line_compact.contains(&tc) || tc.contains(&line_compact) {
-                    best_h = best_h.max(t.height.abs());
-                }
-            }
-        }
-        best_h
-    };
-
-    // Build deduplicated cell list with (r, c, rowspan, colspan, area_ratio, text)
-    let mut cells: Vec<(usize, usize, usize, usize, f64, String)> = Vec::new();
-    if let Some(gt) = gt_opt {
-        if !gt.cells.is_empty() {
-            for cell in &gt.cells {
-                let txt = cell.text.trim();
-                if !txt.is_empty() {
-                    cells.push((
-                        cell.r0,
-                        cell.c0,
-                        cell.rowspan.max(1),
-                        cell.colspan.max(1),
-                        cell.area_ratio,
-                        txt.to_string(),
-                    ));
-                }
-            }
-        }
-    }
-    if cells.is_empty() {
-        let mut seen_text: HashSet<String> = HashSet::new();
-        for (r, row) in tb_grid.iter().enumerate() {
-            for (c, txt) in row.iter().enumerate() {
-                let t = txt.trim();
-                if !t.is_empty() && seen_text.insert(t.to_string()) {
-                    cells.push((r, c, 1, 1, 0.0, t.to_string()));
-                }
-            }
-        }
-    }
-    if cells.is_empty() {
-        return None;
-    }
-
-    let n_rows = tb_grid.len();
-    let n_cols = tb_grid.iter().map(|r| r.len()).max().unwrap_or(0);
-    let has_2d_merged_box = cells.iter().any(|(_, _, rs, cs, _, _)| *rs >= 2 && *cs >= 2);
-    let max_span = cells
-        .iter()
-        .map(|(_, _, rs, cs, _, _)| rs * cs)
-        .max()
-        .unwrap_or(1);
-    let max_area_ratio = cells
-        .iter()
-        .map(|(_, _, _, _, ar, _)| *ar)
-        .fold(0.0_f64, f64::max);
-
-    let is_code_or_numeric = |s: &str| -> bool {
-        let non_ws: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
-        if non_ws.len() < 3 {
-            return true;
-        }
-        let digit_punct = non_ws
-            .iter()
-            .filter(|c| {
-                c.is_ascii_digit()
-                    || matches!(c, '.' | '-' | '/' | ':' | '_' | '#' | '(' | ')' | '（' | '）')
-            })
-            .count();
-        if digit_punct * 2 >= non_ws.len() {
-            return true;
-        }
-        // Short ASCII code token (e.g., "A1", "S1-04", "A-101", "GB/T", "DWG1"):
-        // reject ONLY when it contains an ASCII digit or code separator, NEVER pure alphabetic
-        // short English titles like "ROOF", "SITE", "INDEX", "PLAN".
-        let non_ascii = non_ws.iter().filter(|c| !c.is_ascii()).count();
-        if non_ascii == 0 && non_ws.len() <= 6 {
-            let has_code_marker = non_ws
-                .iter()
-                .any(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '_' | '.' | '#'));
-            if has_code_marker {
-                return true;
-            }
-        }
-        false
-    };
-
-    let left_neighbor_text = |r: usize, c: usize| -> Option<&str> {
-        if c == 0 || r >= tb_grid.len() {
-            return None;
-        }
-        for pc in (0..c).rev() {
-            if let Some(s) = tb_grid[r].get(pc) {
-                let st = s.trim();
-                if !st.is_empty() {
-                    return Some(st);
-                }
-            }
-        }
-        None
-    };
-
-    let mut best: Option<(TitleCandidate, f64, f64)> = None;
-    for (r, c, rs, cs, area_ratio, txt) in cells {
-        let trimmed = txt.trim();
-        // Trailing-colon/semicolon cell (e.g. "Company (Logo):", "date;", "设计单位：") is
-        // structurally an unfilled field label, never a drawing title value.
-        if trimmed.ends_with(':')
-            || trimmed.ends_with('：')
-            || trimmed.ends_with(';')
-            || trimmed.ends_with('；')
-        {
-            continue;
-        }
-        let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if compact.chars().count() < 3 {
-            continue;
-        }
-        if captured_non_title_vals.contains(&compact) {
-            continue;
-        }
-        if is_code_or_numeric(trimmed) {
-            continue;
-        }
-        if use_domain_exclusions
-            && (domains::titleblock::is_titleblock_label(trimmed)
-                || domains::titleblock::is_titleblock_boilerplate(trimmed))
-        {
-            continue;
-        }
-
-        let left = left_neighbor_text(r, c);
-        if let Some(ltxt) = left {
-            if use_domain_exclusions
-                && domains::titleblock::is_titleblock_label(ltxt)
-                && !domains::titleblock::is_explicit_title_label(ltxt)
-            {
-                continue;
-            }
-        }
-
-        let mut score = 0.0_f64;
-        let mut reasons: Vec<String> = Vec::new();
-
-        // 1. CAD text height rank (orientation- and row-index-agnostic!)
-        let ch = lookup_cell_height(trimmed);
-        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 {
-            score += 3.5;
-            reasons.push("top1_text_height".to_string());
-        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 && ch >= med_tb_h * 0.95 {
-            score += 2.8;
-            reasons.push("top2_text_height".to_string());
-        } else if med_tb_h > 1e-6 && ch > 1e-6 && ch < med_tb_h * 0.85 {
-            score -= 1.0;
-            reasons.push("penalize_fine_print".to_string());
-        }
-
-        // 2. Physical cell area share (works equally well on horizontal ISO/AIA & vertical grids)
-        if max_area_ratio > 1e-6 && area_ratio > 1e-6 {
-            let rel_area = area_ratio / max_area_ratio;
-            if rel_area >= 0.85 {
-                score += 2.8;
-                reasons.push("largest_cell_area".to_string());
-            } else if rel_area >= 0.55 {
-                score += 1.6;
-                reasons.push("large_cell_area".to_string());
-            }
-        }
-
-        // 3. Merged cell span bonus & 1D full-width header/footer strip vs 2D title box distinction
-        //    (purely geometric aspect/merge topology, zero row-index bias)
-        let span = rs * cs;
-        if span >= 2 && span == max_span {
-            score += 2.2;
-            reasons.push(format!("largest_cell_span({rs}x{cs})"));
-        } else if span >= 2 {
-            score += 1.0 + 0.8 * (span as f64 / max_span.max(1) as f64);
-            reasons.push(format!("merged_cell_span({rs}x{cs})"));
-        }
-        if n_rows >= 4 && n_cols >= 4 && has_2d_merged_box && rs == 1 && cs == n_cols {
-            score -= 2.2;
-            reasons.push("penalize_thin_fullwidth_strip".to_string());
-        }
-
-        // 4. Concise title length range (permits short EN titles like "ROOF"/"SITE"/"INDEX")
-        let char_len = compact.chars().count();
-        if (4..=60).contains(&char_len) {
-            score += 1.2;
-            reasons.push("title_length_range".to_string());
-        } else if char_len > 60 {
-            score -= 1.0;
-        }
-
-        if trimmed.contains('\n') || (char_len >= 8 && !trimmed.contains(':') && !trimmed.contains('：')) {
-            score += 0.8;
-            reasons.push("descriptive_text".to_string());
-        }
-
-        if trimmed.contains(':') || trimmed.contains('：') {
-            score -= 2.5;
-            reasons.push("penalize_key_value_cell".to_string());
-        }
-
-        // 5. Structural left-neighbor label check (active even when domain exclusions are disabled)
-        if let Some(ltxt) = left {
-            let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
-            if c == 1 && lcomp_len <= 4 && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3 {
-                score -= 2.5;
-                reasons.push("penalize_left_kv_slot".to_string());
-            }
-        }
-
-        // Clean whitespace inside candidate text while preserving meaningful spaces,
-        // and strip explicit "TITLE " / "TITLE:" label prefix if attached to the same cell.
-        let mut normalized_text = trimmed
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let upper_norm = normalized_text.to_ascii_uppercase();
-        for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
-            if upper_norm.starts_with(prefix) && normalized_text.len() > prefix.len() + 2 {
-                normalized_text = normalized_text[prefix.len()..].trim().to_string();
-                break;
-            }
-        }
-
-        let r2_score = (score * 100.0).round() / 100.0;
-        if r2_score >= 2.0 {
-            let replace = match &best {
-                None => true,
-                Some((prev, prev_h, prev_ar)) => {
-                    if (r2_score - prev.score).abs() > 1e-6 {
-                        r2_score > prev.score
-                    } else if (ch - *prev_h).abs() > 1e-3 {
-                        ch > *prev_h
-                    } else if (area_ratio - *prev_ar).abs() > 1e-4 {
-                        area_ratio > *prev_ar
-                    } else {
-                        normalized_text.chars().count() > prev.text.chars().count()
-                    }
-                }
-            };
-            if replace {
-                best = Some((
-                    TitleCandidate {
-                        text: normalized_text,
-                        cell: [r, c],
-                        score: r2_score,
-                        reasons,
-                    },
-                    ch,
-                    area_ratio,
-                ));
-            }
-        }
-    }
-    best.map(|(cand, _, _)| cand)
-}
 
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
-    let drawing_title = match first_field(&["图名", "DRAWING TITLE", "TITLE"]) {
+    let drawing_title = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
+    ) {
         Some(v) if is_title_boilerplate(&v) => {
             rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
             fields_rejected.push(RejectedTitleField {
@@ -13933,7 +13657,10 @@ fn score_title_block_candidate(
         }
         other => other,
     };
-    let drawing_no = match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO"]) {
+    let drawing_no = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::DrawingNo,
+    ) {
         Some(v) => {
             if let Some(reason) = validate_title_drawing_no(&v, is_strict_calendar_date, is_title_boilerplate) {
                 rule_telemetry::record_hit("titleblock.reject_drawing_no");
@@ -13949,7 +13676,10 @@ fn score_title_block_candidate(
         }
         None => None,
     };
-    let scale = match first_field(&["比例", "SCALE"]) {
+    let scale = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Scale,
+    ) {
         Some(v) => {
             if let Some(reason) = validate_title_scale(&v) {
                 rule_telemetry::record_hit("titleblock.reject_scale");
@@ -13965,7 +13695,10 @@ fn score_title_block_candidate(
         }
         None => None,
     };
-    let date = match first_field(&["日期", "DATE"]) {
+    let date = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Date,
+    ) {
         Some(v) => {
             if !is_valid_date_field(&v) {
                 rule_telemetry::record_hit("titleblock.reject_date");
@@ -13984,18 +13717,18 @@ fn score_title_block_candidate(
 
     let mut captured_non_title: HashSet<String> = HashSet::new();
     for (k, v) in &fields {
-        if !matches!(k.as_str(), "图名" | "DRAWING TITLE" | "TITLE") {
+        if !crate::domains::titleblock::is_canonical_title_key(k) {
             let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
             if !comp.is_empty() {
                 captured_non_title.insert(comp);
             }
         }
     }
-    let use_domain_exclusions = !crate::domains::titleblock::lexicon_ablation_enabled()
-        && std::env::var("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN").ok().as_deref() != Some("1");
-    let drawing_title_candidate = score_title_block_candidate(
+    let use_domain_exclusions = !crate::domains::titleblock::lexicon_ablation_enabled();
+    let drawing_title_candidate = score_title_block_candidate_unified(
         &tb_grid,
         best_gt,
+        None,
         tb_bbox,
         texts,
         &captured_non_title,
@@ -14083,18 +13816,7 @@ pub(crate) fn extract_design_notes_rs(
             || t.starts_with("• ")
     };
     let is_plain_note_heading = |s: &str| -> bool {
-        let t = s.trim();
-        let up = t.to_ascii_uppercase();
-        t.ends_with(':')
-            || t.ends_with('：')
-            || matches!(
-                t,
-                "技术要求" | "设计说明" | "施工说明" | "说明" | "总说明" | "附注" | "注"
-            )
-            || matches!(
-                up.as_str(),
-                "NOTES" | "NOTE" | "GENERAL NOTES" | "SPECIFICATIONS"
-            )
+        crate::domains::titleblock::is_plain_note_heading_domain(s)
     };
     let is_short_heading_led_note = |ls: &[String]| -> bool {
         if ls.len() < 2 {

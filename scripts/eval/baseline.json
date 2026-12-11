@@ -1,15 +1,18 @@
 {
-  "commit": "12b1bac",
-  "date": "2026-12-10",
-  "binary_version": "10.0.1",
-  "note": "Phase 0 frozen baseline (aggregate metrics only; zero private paths). Holdout split (684 files) untouched.",
+  "date": "2026-12-11",
+  "binary_version": "11.1.0",
+  "phase": "R1-P0",
+  "note": "R1-P0 refreshed baseline (aggregate metrics only; zero private paths). Holdout split untouched.",
+  "release_binary_bytes": 17916496,
+  "release_binary_mib": 17.09,
+  "architecture_gate_p0_violations": 0,
   "oracle_public": {
     "files": 15,
     "compared": 15,
     "errors": 0,
-    "full_pass": 8,
+    "full_pass": 7,
     "fail_counts": {
-      "bbox_dev_rel": 7
+      "bbox_dev_rel": 8
     },
     "text_char_recall": {
       "mean": 1.0,
@@ -52,29 +55,29 @@
       "max": 0.0062
     },
     "bbox_dev_rel": {
-      "mean": 0.0848,
-      "p90": 0.3637,
-      "max": 0.5543
+      "mean": 0.1153,
+      "p90": 0.149,
+      "max": 0.7561
     }
   },
   "oracle_dev": {
     "files": 138,
     "compared": 137,
     "errors": 1,
-    "full_pass": 95,
+    "full_pass": 97,
     "fail_counts": {
-      "bbox_dev_rel": 41,
+      "bbox_dev_rel": 39,
       "entity_count_rel_err": 1
     },
     "text_char_recall": {
       "mean": 0.999,
-      "p10": 0.9961,
+      "p10": 0.9958,
       "min": 0.9812
     },
     "text_char_precision": {
-      "mean": 1.0,
+      "mean": 0.9999,
       "p10": 1.0,
-      "min": 0.9979
+      "min": 0.9952
     },
     "text_uniq_recall": {
       "mean": 0.9916,
@@ -82,7 +85,7 @@
       "min": 0.8434
     },
     "text_uniq_precision": {
-      "mean": 0.9901,
+      "mean": 0.9903,
       "p10": 0.9688,
       "min": 0.8434
     },
@@ -107,115 +110,92 @@
       "max": 0.1392
     },
     "bbox_dev_rel": {
-      "mean": 0.2065,
-      "p90": 0.2956,
+      "mean": 0.2058,
+      "p90": 0.2511,
       "max": 15.6124
     }
   },
-  "probes": {
-    "public": {
-      "determinism_identical": 42,
-      "determinism_total": 52,
-      "paginate_lossless": 15,
-      "texts_total_consistent": 15,
-      "paginate_total": 15,
-      "metamorphic_translate_clean": 10,
-      "metamorphic_translate_semantic_changes": 0,
-      "metamorphic_scale2_clean": 10,
-      "metamorphic_scale2_semantic_changes": 1,
-      "metamorphic_rot30_clean": 10,
-      "metamorphic_rot30_semantic_changes": 4,
-      "paginate_dups_files": 3,
-      "formats_files": 15,
-      "formats_texts_diff": 0,
-      "formats_bbox_diff": 1,
-      "formats_layout_diff": 0,
-      "takeoff_files": 15,
-      "takeoff_within_1pct": 10
-    },
-    "dev": {
-      "determinism_identical": 90,
-      "determinism_total": 120,
-      "paginate_lossless": 40,
-      "texts_total_consistent": 36,
-      "paginate_total": 40,
-      "metamorphic_translate_clean": 21,
-      "metamorphic_translate_semantic_changes": 0,
-      "metamorphic_scale2_clean": 21,
-      "metamorphic_scale2_semantic_changes": 1,
-      "metamorphic_rot30_clean": 21,
-      "metamorphic_rot30_semantic_changes": 20,
-      "paginate_dups_files": 8,
-      "formats_files": 137,
-      "formats_texts_diff": 11,
-      "formats_bbox_diff": 4,
-      "formats_layout_diff": 7,
-      "takeoff_files": 137,
-      "takeoff_within_1pct": 110
-    },
-    "crafted": {
-      "nan_coord": [
-        "0"
-      ],
-      "inf_coord": [
-        "0"
-      ],
-      "huge_coord_1e308": [
-        "0"
-      ],
-      "huge_coord_1e200": [
-        "0"
-      ],
-      "zero_len_line_only": [
-        "0"
-      ],
-      "points_only": [
-        "0"
-      ],
-      "empty_entities": [
-        "0",
-        "1"
-      ],
-      "self_recursive_block": [
-        "0"
-      ],
-      "mutual_recursive_block": [
-        "0",
-        "1"
-      ],
-      "deep_nesting_200": [
-        "0"
-      ],
-      "exp_fanout_4x12": [
-        "1"
-      ],
-      "lwpoly_count_2e9": [
-        "0"
-      ],
-      "ltype_negative_73": [
-        "1"
-      ],
-      "hatch_selfintersect_bowtie": [
-        "0"
-      ],
-      "giant_text_height": [
-        "0"
-      ],
-      "mtext_10k_lines": [
-        "0"
-      ],
-      "dim_no_block": [
-        "0"
-      ],
-      "truncated_file": [
-        "1"
-      ]
-    },
-    "net_area_cases_ok": 3,
-    "net_area_cases_total": 21,
-    "clamp_slope": {
-      "jpg_slope": 1.012,
-      "pdf_slope": -0.003
+  "t4_titleblock": {
+    "gt_cases": 16,
+    "structured_precision": 1.0,
+    "structured_recall": 0.9565,
+    "candidate_recall": 1.0,
+    "dual_switch_mismatches": 0,
+    "dev_ablation": null
+  },
+  "t5_quantities": {
+    "analytic_passed": 5,
+    "analytic_total": 5,
+    "analytic_max_rel_err": 3.117203686528197e-12,
+    "public_conservation_mismatches": 0,
+    "public_len_compared": 0,
+    "public_len_median_rel_err": null
+  },
+  "t6_diff": {
+    "total_injected_edits": 30,
+    "precision": 1.0,
+    "recall": 1.0,
+    "negative_control_fp": 0
+  },
+  "l3_agent_qa_public": {
+    "passed": 60,
+    "total": 60,
+    "accuracy": 1.0,
+    "by_task": {
+      "T1": {
+        "passed": 16,
+        "total": 16,
+        "accuracy": 1.0
+      },
+      "T2": {
+        "passed": 5,
+        "total": 5,
+        "accuracy": 1.0
+      },
+      "T3": {
+        "passed": 8,
+        "total": 8,
+        "accuracy": 1.0
+      },
+      "T4": {
+        "passed": 5,
+        "total": 5,
+        "accuracy": 1.0
+      },
+      "T5": {
+        "passed": 22,
+        "total": 22,
+        "accuracy": 1.0
+      },
+      "T6": {
+        "passed": 4,
+        "total": 4,
+        "accuracy": 1.0
+      }
     }
+  },
+  "dev_phase3": {
+    "n": 137,
+    "extents_vs_query_gt1pct": 0,
+    "extents_max_dev": 0.00079,
+    "title_candidate_recall": 0.9621,
+    "title_candidate_ablation": 0.947,
+    "title_ablation_drop_pp": 1.52,
+    "title_dual_switch_mismatches": 0,
+    "title_candidate_parent_dir_median": 1.0,
+    "high_spread_m2_contradictions": 0,
+    "unit_warn_rate": 0.0511,
+    "budget5000_p90_kb": 19,
+    "budget5000_tb_preserved_rate": 1.0
+  },
+  "ci_gate": {
+    "l1a_crafted": "20/20 bounded (0 timeouts, RSS<=1024MB)",
+    "l1b_geom": "21/21 Even-Odd + 5/5 clip",
+    "l2_determinism_public": "13/13 byte-identical",
+    "inv_metamorphic": "5/5 transforms pass",
+    "t4_quick": "4-field P=1.0000, cand R=1.0000, dual_switch_mismatches=0",
+    "t5_quick": "5/5 analytic (<=3.12e-12) + 0 conservation mismatches",
+    "t6_diff": "30/30 P=1.0000 R=1.0000 neg_fp=0",
+    "l3_agent_qa": "60/60 (100.00%)"
   }
 }

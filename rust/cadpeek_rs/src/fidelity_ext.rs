@@ -336,8 +336,9 @@ fn resolve_external_path_inner(
         }
     }
 
-    // (4) Sibling xref/ / XREF/ / 底图/ subfolders.
-    for sub in ["xref", "XREF", "底图"] {
+    // (4) Language-agnostic sibling subfolder lookup: prioritize standard `xref/` then
+    //     deterministically scan immediate subdirectories (bounded to 64) under `parent_dir`.
+    for sub in ["xref", "XREF"] {
         let sub_dir = parent_dir.join(sub);
         if let Some(found) = find_file_in_dir(&sub_dir, basename) {
             if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
@@ -346,18 +347,16 @@ fn resolve_external_path_inner(
         }
     }
     if let Ok(entries) = fs::read_dir(&parent_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            if let Some(name) = entry.file_name().to_str() {
-                if name.eq_ignore_ascii_case("xref") || name == "底图" {
-                    if let Some(found) = find_file_in_dir(&path, basename) {
-                        if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
-                            return Some(valid);
-                        }
-                    }
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort();
+        for path in subdirs.into_iter().take(64) {
+            if let Some(found) = find_file_in_dir(&path, basename) {
+                if let Some(valid) = validate_candidate_with_ext(&found, policy, ext_ok) {
+                    return Some(valid);
                 }
             }
         }

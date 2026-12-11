@@ -359,6 +359,43 @@ fn is_rect_vertices(pts: &[(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// Optional domain hooks for localized border names and title-block CSV role columns,
+/// keeping `batch_frames.rs` strictly zero-lexicon and zero-import from `domains::*`.
+pub type BorderNameHintFn = fn(&str) -> bool;
+pub type FrameTbCsvRolesFn = fn(Option<&TitleBlockInfo>) -> [String; 8];
+
+static BORDER_NAME_HINT_HOOK: std::sync::OnceLock<BorderNameHintFn> = std::sync::OnceLock::new();
+static FRAME_TB_CSV_ROLES_HOOK: std::sync::OnceLock<FrameTbCsvRolesFn> = std::sync::OnceLock::new();
+
+pub fn register_frame_domain_hooks(border_hint: BorderNameHintFn, tb_roles: FrameTbCsvRolesFn) {
+    let _ = BORDER_NAME_HINT_HOOK.set(border_hint);
+    let _ = FRAME_TB_CSV_ROLES_HOOK.set(tb_roles);
+}
+
+#[inline]
+fn is_localized_border_name(name_lower: &str) -> bool {
+    crate::ensure_domain_hooks_registered();
+    BORDER_NAME_HINT_HOOK.get().is_some_and(|f| f(name_lower))
+}
+
+#[inline]
+fn extract_tb_csv_roles(tb: Option<&TitleBlockInfo>) -> [String; 8] {
+    crate::ensure_domain_hooks_registered();
+    if let Some(f) = FRAME_TB_CSV_ROLES_HOOK.get() {
+        return f(tb);
+    }
+    [
+        tb.and_then(|t| t.drawing_no.clone()).unwrap_or_default(),
+        tb.and_then(|t| t.drawing_title.clone()).unwrap_or_default(),
+        tb.and_then(|t| t.project.clone()).unwrap_or_default(),
+        String::new(),
+        String::new(),
+        String::new(),
+        tb.and_then(|t| t.date.clone()).unwrap_or_default(),
+        tb.and_then(|t| t.scale.clone()).unwrap_or_default(),
+    ]
+}
+
 /// Check whether a block definition contains border-like lines/polylines along its bbox perimeter.
 fn block_looks_like_border(
     doc: &CadDocument,
@@ -387,8 +424,7 @@ fn block_looks_like_border(
         || bname_l.contains("a2")
         || bname_l.contains("a3")
         || bname_l.contains("a4")
-        || bname_l.contains("图框")
-        || bname_l.contains("标准框")
+        || is_localized_border_name(&bname_l)
     {
         return true;
     }
@@ -1498,12 +1534,8 @@ pub fn detect_frames_from_loaded(
             excl.push(nt.bbox);
         }
 
-        let drawing_no = matched_tb
-            .as_ref()
-            .and_then(|tb| tb.drawing_no.clone().or_else(|| tb.fields.get("图号").cloned()));
-        let drawing_title = matched_tb
-            .as_ref()
-            .and_then(|tb| tb.drawing_title.clone().or_else(|| tb.fields.get("图名").cloned()));
+        let drawing_no = matched_tb.as_ref().and_then(|tb| tb.drawing_no.clone());
+        let drawing_title = matched_tb.as_ref().and_then(|tb| tb.drawing_title.clone());
         let frame_inferred_scale = infer_subview_scale(&frame_dims);
 
         let span = w.max(h);
@@ -1570,8 +1602,7 @@ pub fn detect_frames_from_loaded(
                     || ly.contains("frame")
                     || ly.contains("sheet")
                     || ly.contains("title")
-                    || ly.contains("图框")
-                    || ly.contains("标准框");
+                    || is_localized_border_name(&ly);
                 let src_border = f.source.starts_with("insert:");
                 let asp = fw.max(fh) / fw.min(fh).max(1e-9);
                 let paper_asp = (asp - std::f64::consts::SQRT_2).abs() <= 0.04
@@ -1735,12 +1766,8 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<FrameInfo>
     let sb = inspect.bbox.as_ref()?;
     let span = sb.width.max(sb.height);
     let tb = inspect.title_block.clone();
-    let drawing_no = tb
-        .as_ref()
-        .and_then(|t| t.drawing_no.clone().or_else(|| t.fields.get("图号").cloned()));
-    let drawing_title = tb
-        .as_ref()
-        .and_then(|t| t.drawing_title.clone().or_else(|| t.fields.get("图名").cloned()));
+    let drawing_no = tb.as_ref().and_then(|t| t.drawing_no.clone());
+    let drawing_title = tb.as_ref().and_then(|t| t.drawing_title.clone());
     let fallback_table_indices: Vec<usize> =
         (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
     let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
@@ -2479,48 +2506,8 @@ fn render_catalog_csv(entries: &[CatalogEntry]) -> String {
     );
     for e in entries {
         let tb = e.title_block.as_ref();
-        let get_field_any = |keys: &[&str]| -> String {
-            let Some(t) = tb else {
-                return String::new();
-            };
-            for &k in keys {
-                if let Some(v) = t.fields.get(k) {
-                    if !v.trim().is_empty() {
-                        return v.clone();
-                    }
-                }
-                let kl = k.to_ascii_lowercase();
-                for (fk, fv) in &t.fields {
-                    if fk.to_ascii_lowercase() == kl && !fv.trim().is_empty() {
-                        return fv.clone();
-                    }
-                }
-            }
-            String::new()
-        };
-        let drawing_no = tb
-            .and_then(|t| t.drawing_no.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field_any(&["DWG NO", "DRAWING NO", "DOC NO", "图号"]));
-        let drawing_title = tb
-            .and_then(|t| t.drawing_title.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field_any(&["DRAWING TITLE", "TITLE", "图名"]));
-        let project = tb
-            .and_then(|t| t.project.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field_any(&["PROJECT", "项目", "工程", "专业"]));
-        let designer = get_field_any(&["DRAWN", "DESIGNED", "DESIGNER", "设计", "制图"]);
-        let checker = get_field_any(&["CHECKED", "CHECKER", "校核"]);
-        let reviewer = get_field_any(&["APPROVED", "REVIEWED", "REVIEWER", "审查", "审核", "核定"]);
-        let date = tb
-            .and_then(|t| t.date.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field_any(&["DATE", "日期"]));
-        let scale = tb
-            .and_then(|t| t.scale.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| get_field_any(&["SCALE", "比例"]));
+        let [drawing_no, drawing_title, project, designer, checker, reviewer, date, scale] =
+            extract_tb_csv_roles(tb);
         let row = [
             e.index.to_string(),
             e.file_name.clone(),
@@ -2630,14 +2617,8 @@ fn build_search_record(
     let mut drawing_no = None;
     let mut drawing_title = None;
     if let Some(tb) = &inspect.title_block {
-        drawing_no = tb
-            .drawing_no
-            .clone()
-            .or_else(|| tb.fields.get("图号").cloned());
-        drawing_title = tb
-            .drawing_title
-            .clone()
-            .or_else(|| tb.fields.get("图名").cloned());
+        drawing_no = tb.drawing_no.clone();
+        drawing_title = tb.drawing_title.clone();
         if let Some(v) = &tb.company {
             tb_fields.push(("company".to_string(), v.clone()));
         }

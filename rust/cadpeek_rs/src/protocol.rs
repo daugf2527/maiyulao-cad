@@ -105,37 +105,21 @@ impl TarchDecodedEntity {
     }
 }
 
-/// Classify a DXF/DWG class or subclass name into a parametric custom-object family.
-pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
-    let up = name.trim().to_ascii_uppercase();
-    if up.is_empty() {
-        return None;
-    }
-    let is_tarch = up.starts_with("TCH_")
-        || up.starts_with("TDB")
-        || up.starts_with("TARCH")
-        || up.contains("TCH_")
-        || up.contains("TDBWALL")
-        || up.contains("TDBOPENING")
-        || up.contains("TDBAXIS")
-        || up.contains("TDBCOLUMN")
-        || up.contains("TDBELEV");
-    if !is_tarch {
-        return None;
-    }
-    if up.contains("AXIS") || up.contains("GRID") {
-        Some(TarchEntityKind::Axis)
-    } else if up.contains("WALL") {
-        Some(TarchEntityKind::Wall)
-    } else if up.contains("OPENING") || up.contains("DOOR") || up.contains("WINDOW") {
-        Some(TarchEntityKind::Opening)
-    } else if up.contains("COL") {
-        Some(TarchEntityKind::Column)
-    } else if up.contains("ELEV") || up.contains("LEVEL") {
-        Some(TarchEntityKind::Elevation)
-    } else {
-        Some(TarchEntityKind::Other)
-    }
+/// Optional domain-registered hook classifying proprietary custom entity class names into
+/// generic parametric geometry kinds without hardcoding vendor prefixes inside `protocol.rs`.
+pub type CustomClassClassifierFn = fn(&str) -> Option<TarchEntityKind>;
+
+static CUSTOM_CLASS_CLASSIFIER: std::sync::OnceLock<CustomClassClassifierFn> =
+    std::sync::OnceLock::new();
+
+pub fn register_custom_class_classifier(f: CustomClassClassifierFn) {
+    let _ = CUSTOM_CLASS_CLASSIFIER.set(f);
+}
+
+#[inline]
+pub fn classify_custom_class_via_hook(name: &str) -> Option<TarchEntityKind> {
+    crate::ensure_domain_hooks_registered();
+    CUSTOM_CLASS_CLASSIFIER.get().and_then(|f| f(name))
 }
 
 fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
@@ -228,7 +212,7 @@ pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEn
     let layer = ent.common().layer.clone();
     match ent {
         EntityType::Unknown(u) => {
-            let kind = classify_tarch_class(&u.dxf_name)?;
+            let kind = classify_custom_class_via_hook(&u.dxf_name)?;
             let codes = u.raw_dxf_codes.as_ref()?;
             decode_from_dxf_codes(handle, u.dxf_name.clone(), kind, layer, false, codes, 1.0)
         }
@@ -236,7 +220,7 @@ pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEn
             let ExtendedEntityData::Proxy(p) = &ext.data else {
                 return None;
             };
-            let kind = classify_tarch_class(&p.dxf_subclass)?;
+            let kind = classify_custom_class_via_hook(&p.dxf_subclass)?;
             let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
             if has_gfx || p.dxf_data.is_empty() {
                 return None;

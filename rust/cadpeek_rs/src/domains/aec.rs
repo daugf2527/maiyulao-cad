@@ -138,6 +138,29 @@ pub fn replace_rebar_private_codes(raw: &str) -> String {
         .replace('\u{0086}', "Φ(R)")
 }
 
+/// Hook registered into `decode_ctx::register_private_pua_decoder` so the core text decoder
+/// stays strictly zero-import from `domains::aec`.
+pub fn decode_rebar_private_codes_hook(
+    raw: &str,
+    font_name: &str,
+    shx_registry: Option<&crate::shx_font::ShxFontRegistry>,
+) -> Option<(String, bool)> {
+    if !has_rebar_private_codes(raw) {
+        return None;
+    }
+    let cls = classify_rebar_shx_font(font_name, shx_registry);
+    if cls.is_rebar {
+        Some((replace_rebar_private_codes(raw), cls.inferred_by_name))
+    } else {
+        None
+    }
+}
+
+/// Domain predicate for Chinese structural seismic-grade design notes (`v7_bridge` elicitation).
+pub fn is_seismic_grade_note(raw: &str) -> bool {
+    raw.contains("抗震等级") || raw.contains("抗震设防")
+}
+
 // ============================================================================
 // 1. Axis Grid Topology & Coordinate Locator
 // ============================================================================

@@ -1093,6 +1093,17 @@ fn strip_linetype_xref_prefix(lt_lower: &str) -> &str {
     after_pipe.rsplit("$0$").next().unwrap_or(after_pipe).trim()
 }
 
+/// Optional domain-registered hook resolving non-ASCII/localized linetype names when the
+/// `LTYPE` table carries no dash-element array (`Some(None)` = solid, `Some(Some(vec))` = dash).
+pub type LinetypeNameFallbackFn = fn(&str) -> Option<Option<Vec<f32>>>;
+
+static LINETYPE_NAME_FALLBACK: std::sync::OnceLock<LinetypeNameFallbackFn> =
+    std::sync::OnceLock::new();
+
+pub fn register_linetype_name_fallback(f: LinetypeNameFallbackFn) {
+    let _ = LINETYPE_NAME_FALLBACK.set(f);
+}
+
 pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     let base = strip_linetype_xref_prefix(lt_lower);
     if base.is_empty()
@@ -1103,7 +1114,6 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
         || base == "byblock"
         || base.contains("iso01")
         || base.contains("solid")
-        || base.contains("实线")
     {
         return None;
     }
@@ -1120,8 +1130,6 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
         || base.contains("axes")
         || base.contains("iso04")
         || base.contains("iso08")
-        || base.contains("点画")
-        || base.contains("点划")
     {
         return Some(vec![12.0, 3.2, 2.4, 3.2]);
     }
@@ -1132,7 +1140,7 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     {
         return Some(vec![9.0, 3.2, 1.6, 3.2]);
     }
-    if base.contains("dot") || base.contains("iso07") || base.contains("点线") {
+    if base.contains("dot") || base.contains("iso07") {
         return Some(vec![1.5, 3.6]);
     }
     if base.contains("dash")
@@ -1140,9 +1148,14 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
         || base.contains("iso02")
         || base.contains("iso03")
         || base.contains("jis")
-        || base.contains("虚线")
     {
         return Some(vec![7.0, 4.0]);
+    }
+    crate::ensure_domain_hooks_registered();
+    if let Some(hook) = LINETYPE_NAME_FALLBACK.get() {
+        if let Some(res) = hook(base) {
+            return res;
+        }
     }
     // AutoCAD spec: unknown/custom unresolved linetypes render Continuous (solid), never dashed.
     None

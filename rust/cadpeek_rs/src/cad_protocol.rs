@@ -22,6 +22,78 @@ use crate::{
     NativeTableItem, RejectedTitleField, TextItem, TitleBlockInfo, TitleCandidate,
 };
 
+/// Canonical structured title-block field slot (language-agnostic enum).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalTbSlot {
+    Company,
+    Project,
+    DrawingTitle,
+    DrawingNo,
+    Scale,
+    Date,
+}
+
+/// Optional domain-registered hook table keeping `cad_protocol.rs` strictly zero-lexicon
+/// and zero-import from `domains::*`.
+#[derive(Clone, Copy)]
+pub struct TitleBlockDomainHooks {
+    pub lexicon_ablation_enabled: fn() -> bool,
+    pub classify_attrib_slot: fn(&str, &str) -> AttribSlot,
+    pub is_boilerplate: fn(&str) -> bool,
+    pub match_canonical_label: fn(&str) -> Option<(&'static str, bool)>,
+    pub strip_scale_prefix: for<'a> fn(&'a str) -> Option<&'a str>,
+    pub is_non_numeric_scale_token: fn(&str) -> bool,
+    pub is_localized_date: fn(&str) -> bool,
+    pub lookup_canonical_field: fn(&BTreeMap<String, String>, CanonicalTbSlot) -> Option<String>,
+    pub is_title_key: fn(&str) -> bool,
+}
+
+static TB_DOMAIN_HOOKS: std::sync::OnceLock<TitleBlockDomainHooks> = std::sync::OnceLock::new();
+
+pub fn register_titleblock_domain_hooks(hooks: TitleBlockDomainHooks) {
+    let _ = TB_DOMAIN_HOOKS.set(hooks);
+}
+
+#[inline]
+fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+    crate::ensure_domain_hooks_registered();
+    TB_DOMAIN_HOOKS.get()
+}
+
+#[inline]
+fn tb_ablated() -> bool {
+    tb_hooks().is_some_and(|h| (h.lexicon_ablation_enabled)())
+}
+
+#[inline]
+fn tb_is_boilerplate(s: &str) -> bool {
+    tb_hooks().is_some_and(|h| (h.is_boilerplate)(s))
+}
+
+#[inline]
+fn tb_is_title_key(k: &str) -> bool {
+    tb_hooks().map_or_else(
+        || matches!(k, "DRAWING TITLE" | "TITLE"),
+        |h| (h.is_title_key)(k),
+    )
+}
+
+#[inline]
+fn tb_lookup_slot(fields: &BTreeMap<String, String>, slot: CanonicalTbSlot) -> Option<String> {
+    if let Some(h) = tb_hooks() {
+        return (h.lookup_canonical_field)(fields, slot);
+    }
+    let keys: &[&str] = match slot {
+        CanonicalTbSlot::Company => &["COMPANY", "FIRM"],
+        CanonicalTbSlot::Project => &["PROJECT NAME", "PROJECT"],
+        CanonicalTbSlot::DrawingTitle => &["DRAWING TITLE", "TITLE"],
+        CanonicalTbSlot::DrawingNo => &["DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"],
+        CanonicalTbSlot::Scale => &["SCALE"],
+        CanonicalTbSlot::Date => &["DATE"],
+    };
+    keys.iter().find_map(|&k| fields.get(k).map(|v| v.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
 // ===========================================================================
 // 1. `doc.classes` Registry: Exact Zombie Proxy Diagnostic Banner Filter
 // ===========================================================================
@@ -334,18 +406,12 @@ pub fn parse_scale_bnf(raw: &str) -> Option<ParsedScale> {
             });
         }
     }
-    // Strip optional leading "SCALE:" / "SCALE " / "比例:" / "比例 "
+    // Strip optional leading localized scale prefix (via domain hook) or ASCII "SCALE:" / "SCALE "
     let mut body = trimmed
         .trim_start_matches(|c: char| c.is_whitespace())
         .trim_end_matches(|c: char| matches!(c, '.' | ';' | '；'));
-    for pre in ["比例：", "比例:", "比例 "] {
-        if let Some(rest) = body.strip_prefix(pre) {
-            let r = rest.trim();
-            if !r.is_empty() {
-                body = r;
-                break;
-            }
-        }
+    if let Some(rest) = tb_hooks().and_then(|h| (h.strip_scale_prefix)(body)) {
+        body = rest;
     }
     {
         let up_check = body.to_ascii_uppercase();
@@ -389,23 +455,8 @@ pub fn parse_scale_bnf(raw: &str) -> Option<ParsedScale> {
     ) || matches!(
         up_compact_nodot.as_str(),
         "NTS" | "NOTTOSCALE" | "ASSHOWN" | "ASNOTED" | "N/A"
-    ) || matches!(
-        compact_cjk.as_str(),
-        "不按比例"
-            | "示意"
-            | "示意图"
-            | "无比例"
-            | "无"
-            | "见图"
-            | "见各图"
-            | "见标注"
-            | "按图示"
-            | "详图"
-            | "见详图"
-            | "见各详图"
-            | "如图所示"
-            | "见表"
-    ) {
+    ) || tb_hooks().is_some_and(|h| (h.is_non_numeric_scale_token)(&compact_cjk))
+    {
         return Some(ParsedScale { factor: None });
     }
 
@@ -529,16 +580,9 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
     if t.is_empty() || t.len() > 36 {
         return false;
     }
-    // 1. Chinese date: YYYY年[MM月[DD日]]
-    if t.contains('年') {
-        let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() >= 4 {
-            if let Ok(y) = digits[..4].parse::<u32>() {
-                if (1900..=2100).contains(&y) {
-                    return true;
-                }
-            }
-        }
+    // 1. Localized date grammar (via domain hook)
+    if tb_hooks().is_some_and(|h| (h.is_localized_date)(t)) {
+        return true;
     }
     // 2. Pure 8-digit YYYYMMDD
     if t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
@@ -725,7 +769,7 @@ fn parse_first_pos_number_simple(s: &str) -> Option<f64> {
 // ===========================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AttribSlot {
+pub enum AttribSlot {
     DrawingTitle,
     DrawingNo,
     Scale,
@@ -746,6 +790,7 @@ struct JoinedAttrib {
     value: String,
     slot: AttribSlot,
     xy: (f64, f64),
+    height: f64,
 }
 
 fn inspect_entity_field_code_and_val(
@@ -810,27 +855,13 @@ fn classify_attrib_slot(tag: &str, prompt: &str, field_code: Option<&str>) -> At
         }
     }
 
-    // 2. Delegate ALL natural-language ATTRIB tag/prompt lexicons (GB/EN/DIN/JIS/KS) to the
-    // domain layer under the single `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` ablation gate (`P1-11`).
-    use crate::domains::titleblock::AttribLexiconSlot;
-    match crate::domains::titleblock::classify_attrib_slot_lexicon(tag, prompt) {
-        AttribLexiconSlot::DrawingTitle => AttribSlot::DrawingTitle,
-        AttribLexiconSlot::DrawingNo => AttribSlot::DrawingNo,
-        AttribLexiconSlot::Project => AttribSlot::Project,
-        AttribLexiconSlot::Company => AttribSlot::Company,
-        AttribLexiconSlot::Scale => AttribSlot::Scale,
-        AttribLexiconSlot::Date => AttribSlot::Date,
-        AttribLexiconSlot::Revision => AttribSlot::Revision,
-        AttribLexiconSlot::AuthorRole => AttribSlot::AuthorRole,
-        AttribLexiconSlot::AddressOrContact => AttribSlot::AddressOrContact,
-        AttribLexiconSlot::RevisionLog => AttribSlot::RevisionLog,
-        AttribLexiconSlot::Other => AttribSlot::Other,
-    }
+    // 2. Delegate ALL natural-language ATTRIB tag/prompt lexicons via registered domain hook.
+    tb_hooks().map_or(AttribSlot::Other, |h| (h.classify_attrib_slot)(tag, prompt))
 }
 
 /// Strict formal BNF ratio check (`N:M`, e.g. `1:25`, `1:100`, `2:1`) — 100% lexicon-free,
 /// preserved even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (`P1-F`, `ADV61-10`).
-fn is_strict_ratio_scale_bnf(v: &str) -> bool {
+pub(crate) fn is_strict_ratio_scale_bnf(v: &str) -> bool {
     let t = v.trim();
     let Some((lhs, rhs)) = t.split_once(':').or_else(|| t.split_once('：')) else {
         return false;
@@ -971,6 +1002,7 @@ pub fn extract_protocol_title_block(
                 value: val,
                 slot,
                 xy,
+                height: att.height.abs(),
             });
         }
 
@@ -1010,12 +1042,13 @@ pub fn extract_protocol_title_block(
                     value: val,
                     slot,
                     xy,
+                    height: (ad.height * ins.y_scale().abs().max(ins.x_scale().abs()).max(1e-6)).abs(),
                 });
             }
         }
 
         // Count distinct canonical title-block slots populated in this INSERT
-        let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+        let ablated = tb_ablated();
         let mut distinct_slots: HashSet<u8> = HashSet::new();
         let mut has_title_or_no = false;
         for ja in &joined {
@@ -1136,7 +1169,7 @@ pub fn extract_protocol_title_block(
     let mut project: Option<String> = None;
     let mut company: Option<String> = None;
 
-    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+    let ablated = tb_ablated();
     for ja in &cand.attribs {
         let key = if !ja.tag.is_empty() {
             ja.tag.clone()
@@ -1162,7 +1195,7 @@ pub fn extract_protocol_title_block(
         };
         match eff_slot {
             AttribSlot::DrawingTitle => {
-                if !crate::domains::titleblock::is_titleblock_boilerplate(&ja.value) {
+                if !tb_is_boilerplate(&ja.value) {
                     title_parts.push((ja.tag.to_ascii_uppercase(), ja.value.clone()));
                 }
             }
@@ -1171,7 +1204,7 @@ pub fn extract_protocol_title_block(
                     if let Some(reason) = crate::validate_title_drawing_no(
                         &ja.value,
                         is_valid_date_bnf,
-                        crate::domains::titleblock::is_titleblock_boilerplate,
+                        tb_is_boilerplate,
                     ) {
                         fields_rejected.push(RejectedTitleField {
                             field: "drawing_no".to_string(),
@@ -1241,7 +1274,7 @@ pub fn extract_protocol_title_block(
     // Document-level SummaryInfo (`DWGPROPS`) cross-check / fallback
     let drawing_title = drawing_title.or_else(|| {
         let st = doc.summary_info.title.trim();
-        (!st.is_empty() && !crate::domains::titleblock::is_titleblock_boilerplate(st))
+        (!st.is_empty() && !tb_is_boilerplate(st))
             .then(|| st.to_string())
     });
     let project = project.or_else(|| {
@@ -1266,12 +1299,41 @@ pub fn extract_protocol_title_block(
         }
     }
 
-    let drawing_title_candidate = drawing_title.as_ref().map(|t| TitleCandidate {
-        text: t.clone(),
-        cell: [0, 0],
-        score: 10.0,
-        reasons: vec!["native_attrib_attdef_schema".to_string()],
-    });
+    let mut captured_non_title: HashSet<String> = HashSet::new();
+    for (k, v) in &fields {
+        if !tb_is_title_key(k) {
+            let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            if !comp.is_empty() {
+                captured_non_title.insert(comp);
+            }
+        }
+    }
+    let attrib_cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = cand
+        .attribs
+        .iter()
+        .enumerate()
+        .filter(|(_, ja)| !ja.value.trim().is_empty())
+        .map(|(i, ja)| (i, 0, 1, 1, 0.0, ja.height.abs(), ja.value.clone()))
+        .collect();
+    let drawing_title_candidate = drawing_title
+        .as_ref()
+        .map(|t| TitleCandidate {
+            text: t.clone(),
+            cell: [0, 0],
+            score: 10.0,
+            reasons: vec!["native_attrib_attdef_schema".to_string()],
+        })
+        .or_else(|| {
+            crate::score_title_block_candidate_unified(
+                &grid,
+                None,
+                Some((&attrib_cells, grid.len().max(1), 1)),
+                cand.bbox,
+                &[],
+                &captured_non_title,
+                !ablated,
+            )
+        });
 
     crate::cad_trace!(
         "titleblock.anchor",
@@ -1302,10 +1364,11 @@ pub fn extract_protocol_title_block(
 /// located in the sheet's title-block corner region.
 pub fn extract_native_table_title_block(
     native_tables: &[NativeTableItem],
+    texts: &[TextItem],
     sheet_bbox: Option<&BBoxDict>,
 ) -> Option<TitleBlockInfo> {
     let bb = sheet_bbox?;
-    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+    let ablated = tb_ablated();
     let mut best: Option<(&NativeTableItem, usize)> = None;
     for nt in native_tables {
         if nt.grid.is_empty() {
@@ -1340,9 +1403,10 @@ pub fn extract_native_table_title_block(
                 }
             }
         }
+        let is_br = cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
         let score = if ablated {
-            if non_empty_cells >= 2 {
-                non_empty_cells + bnf_hits * 4
+            if bnf_hits >= 1 || covers_sheet {
+                non_empty_cells + bnf_hits * 20 + if is_br { 15 } else { 0 }
             } else {
                 0
             }
@@ -1414,14 +1478,32 @@ pub fn extract_native_table_title_block(
     }
     if ablated {
         if let Some(sc) = bnf_scale {
-            fields.entry("比例".to_string()).or_insert(sc);
+            fields.entry("SCALE".to_string()).or_insert(sc);
         }
         if let Some(dt) = bnf_date {
-            fields.entry("日期".to_string()).or_insert(dt);
+            fields.entry("DATE".to_string()).or_insert(dt);
         }
     } else if fields.is_empty() {
         return None;
     }
+    let mut captured_non_title: HashSet<String> = HashSet::new();
+    for (k, v) in &fields {
+        if !tb_is_title_key(k) {
+            let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            if !comp.is_empty() {
+                captured_non_title.insert(comp);
+            }
+        }
+    }
+    let nt_candidate = crate::score_title_block_candidate_unified(
+        &nt.grid,
+        None,
+        None,
+        nt.bbox,
+        texts,
+        &captured_non_title,
+        !ablated,
+    );
     crate::cad_trace!(
         "titleblock.anchor",
         "method" => "native_table",
@@ -1434,7 +1516,7 @@ pub fn extract_native_table_title_block(
         raw_cells,
         nt.rows.clone(),
         nt.grid.clone(),
-        None,
+        nt_candidate,
     )
 }
 
@@ -1442,10 +1524,10 @@ pub fn extract_native_table_title_block(
 // 5. Level 3: PSLG Planar Arrangement 2-Cell Face Topology + Directed Adjacency
 // ===========================================================================
 
-/// Delegate canonical title-block label classification strictly to the domain layer
-/// (`domains/titleblock.rs`), keeping the core kernel zero-lexicon.
+/// Delegate canonical title-block label classification via the registered domain hook,
+/// keeping the core kernel strictly zero-lexicon.
 pub(crate) fn exact_tb_label(raw: &str) -> Option<(&'static str, bool)> {
-    crate::domains::titleblock::match_canonical_tb_label(raw)
+    tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
 }
 
 /// Purely geometric/structural predicate for an unlisted short label cell (enables
@@ -2077,7 +2159,7 @@ pub fn extract_pslg_title_block(
                 false
             })
             .count();
-        let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+        let ablated = tb_ablated();
         let bnf_hits = if ablated {
             comp.iter()
                 .filter(|&&idx| {
@@ -2090,12 +2172,9 @@ pub fn extract_pslg_title_block(
         } else {
             0
         };
-        if label_hits >= 1 || (ablated && bnf_hits >= 1) {
+        if label_hits >= 1 || ablated {
             // Rank components by label evidence + outer-border corner/edge anchoring (`V6-18a`),
-            // with a small tiebreak favoring bottom-right when two corners have equal label hits.
-            // Compact corner-anchored title blocks (touching >= 2 outer border edges with >= 3 cells,
-            // e.g. a 2-row banner + scale box in `V6-05`) are accepted with `label_hits >= 1`;
-            // floating/non-corner components still require `label_hits >= 2`.
+            // with a tiebreak favoring bottom-right when two corners have equal evidence.
             let mut bx0 = f64::INFINITY;
             let mut by0 = f64::INFINITY;
             let mut bx1 = f64::NEG_INFINITY;
@@ -2106,6 +2185,8 @@ pub fn extract_pslg_title_block(
                 bx1 = bx1.max(faces[idx].bbox[2]);
                 by1 = by1.max(faces[idx].bbox[3]);
             }
+            let comp_w = (bx1 - bx0).abs();
+            let comp_h = (by1 - by0).abs();
             let edge_tol_x = (bb.width * 0.06).max(snap_tol * 4.0);
             let edge_tol_y = (bb.height * 0.06).max(snap_tol * 4.0);
             let touches_edges = usize::from((bx0 - bb.xmin).abs() <= edge_tol_x)
@@ -2113,19 +2194,26 @@ pub fn extract_pslg_title_block(
                 + usize::from((by0 - bb.ymin).abs() <= edge_tol_y)
                 + usize::from((bb.ymax - by1).abs() <= edge_tol_y);
             let text_faces = comp.iter().filter(|&&idx| !faces[idx].lines.is_empty()).count();
+            let comp_cx = 0.5 * (bx0 + bx1);
+            let comp_cy = 0.5 * (by0 + by1);
+            let is_br = comp_cx >= bb.xmin + bb.width * 0.45 && comp_cy <= bb.ymin + bb.height * 0.55;
+            let _ = (comp_w, comp_h);
             if label_hits >= 1 {
                 if label_hits < 2 && !(touches_edges >= 2 && comp.len() >= 3) {
                     continue;
                 }
-            } else if !(touches_edges >= 2 && text_faces >= 3) {
-                continue;
+            } else {
+                // Pure-geometric ablation selection: perimeter/corner multi-cell PSLG grid
+                let geom_ok = (bnf_hits >= 1 && text_faces >= 3)
+                    || (text_faces >= 4 && comp.len() >= 4 && (is_br || touches_edges >= 1));
+                if !geom_ok {
+                    continue;
+                }
             }
-            let comp_cx = 0.5 * (bx0 + bx1);
-            let comp_cy = 0.5 * (by0 + by1);
-            let is_br = comp_cx >= bb.xmin + bb.width * 0.5 && comp_cy <= bb.ymin + bb.height * 0.5;
             let comp_score = (label_hits + bnf_hits) * 100
-                + touches_edges * 20
-                + if is_br { 5 } else { 0 };
+                + touches_edges * 25
+                + if is_br { 40 } else { 0 }
+                + if ablated { text_faces.min(30) } else { 0 };
             if best_comp.as_ref().is_none_or(|(_, s)| comp_score > *s) {
                 best_comp = Some((comp, comp_score));
             }
@@ -2351,11 +2439,12 @@ pub fn extract_pslg_title_block(
 
     // Under lexicon ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`), retain pure structural `grid`
     // plus BNF-validated `SCALE` / `DATE` values without any natural-language label matching (`P1-11`).
-    if fields.is_empty() && crate::domains::titleblock::lexicon_ablation_enabled() {
+    let ablated = tb_ablated();
+    if fields.is_empty() && ablated {
         for &fi in &ordered {
             for line in &faces[fi].lines {
                 let s = line.trim();
-                if parse_scale_bnf(s).is_some() {
+                if is_strict_ratio_scale_bnf(s) {
                     fields.entry("SCALE".to_string()).or_insert_with(|| s.to_string());
                 } else if is_valid_date_bnf(s) {
                     fields.entry("DATE".to_string()).or_insert_with(|| s.to_string());
@@ -2363,9 +2452,47 @@ pub fn extract_pslg_title_block(
             }
         }
     }
-    if fields.is_empty() {
+    if fields.is_empty() && !ablated {
         return None;
     }
+
+    // Derive exact topological grid lines (xs, ys) from PSLG face coordinates so every face
+    // carries its true `(rowspan, colspan)` into the orientation-agnostic geometric scorer.
+    let cluster_coords = |mut vals: Vec<f64>, tol: f64| -> Vec<f64> {
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mut out: Vec<f64> = Vec::new();
+        for v in vals {
+            if let Some(last) = out.last_mut() {
+                if (v - *last).abs() <= tol {
+                    continue;
+                }
+            }
+            out.push(v);
+        }
+        out
+    };
+    let grid_tol_x = ((cx1 - cx0) * 0.015).max(snap_tol * 4.0);
+    let grid_tol_y = ((cy1 - cy0) * 0.015).max(snap_tol * 4.0);
+    let mut raw_xs: Vec<f64> = Vec::with_capacity(comp_idxs.len() * 2);
+    let mut raw_ys: Vec<f64> = Vec::with_capacity(comp_idxs.len() * 2);
+    for &idx in &comp_idxs {
+        raw_xs.push(faces[idx].bbox[0]);
+        raw_xs.push(faces[idx].bbox[2]);
+        raw_ys.push(faces[idx].bbox[1]);
+        raw_ys.push(faces[idx].bbox[3]);
+    }
+    let grid_xs = cluster_coords(raw_xs, grid_tol_x);
+    let grid_ys = cluster_coords(raw_ys, grid_tol_y);
+    let n_grid_rows = grid_ys.len().saturating_sub(1).max(1);
+    let n_grid_cols = grid_xs.len().saturating_sub(1).max(1);
+    let nearest_idx = |coords: &[f64], v: f64| -> usize {
+        coords
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (**a - v).abs().total_cmp(&(**b - v).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
 
     // Build rows/grid grouped by face y-bands
     let mut row_bands: Vec<(f64, Vec<usize>)> = Vec::new();
@@ -2384,70 +2511,53 @@ pub fn extract_pslg_title_block(
     row_bands.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut grid: Vec<Vec<String>> = Vec::new();
     let mut raw_rows: Vec<String> = Vec::new();
-    for (_, mut idxs) in row_bands {
+    let mut pslg_cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = Vec::new();
+    for (r_idx, (_, mut idxs)) in row_bands.into_iter().enumerate() {
         idxs.sort_by(|&a, &b| faces[a].bbox[0].total_cmp(&faces[b].bbox[0]));
-        let row: Vec<String> = idxs.iter().map(|&i| faces[i].lines.join(" ")).collect();
+        let mut row: Vec<String> = Vec::with_capacity(idxs.len());
+        for (c_idx, fi) in idxs.into_iter().enumerate() {
+            let txt = faces[fi].lines.join(" ").trim().to_string();
+            let fb = faces[fi].bbox;
+            let x0i = nearest_idx(&grid_xs, fb[0]);
+            let x1i = nearest_idx(&grid_xs, fb[2]);
+            let y0i = nearest_idx(&grid_ys, fb[1]);
+            let y1i = nearest_idx(&grid_ys, fb[3]);
+            let cs = x1i.saturating_sub(x0i).max(1);
+            let rs = y1i.saturating_sub(y0i).max(1);
+            let ar = faces[fi].area / complex_area;
+            pslg_cells.push((r_idx, c_idx, rs, cs, ar, faces[fi].max_h, txt.clone()));
+            row.push(txt);
+        }
         raw_rows.push(row.join("  |  "));
         grid.push(row);
     }
+    if grid.is_empty() {
+        return None;
+    }
 
-    // Score remaining unassigned faces for drawing_title_candidate (pure geometry: height rank + face area + band)
-    let mut all_hs: Vec<f64> = ordered
-        .iter()
-        .map(|&i| faces[i].max_h)
-        .filter(|&h| h > 1e-6)
-        .collect();
-    all_hs.sort_by(|a, b| b.total_cmp(a));
-    all_hs.dedup_by(|a, b| (*a - *b).abs() <= 1e-3);
-    let top_h = all_hs.first().copied().unwrap_or(0.0);
-    let second_h = all_hs.get(1).copied().unwrap_or(top_h);
-
-    let mut best_title: Option<(TitleCandidate, f64)> = None;
-    for (rank_idx, &fi) in ordered.iter().enumerate() {
-        if used_as_kv_face.contains(&fi) {
-            continue;
-        }
-        let f = &faces[fi];
-        let txt = f.lines.join(" ").trim().to_string();
-        if txt.is_empty()
-            || is_label_or_kv(&txt)
-            || is_valid_date_bnf(&txt)
-            || parse_scale_bnf(&txt).is_some()
-            || crate::domains::titleblock::is_titleblock_boilerplate(&txt)
-        {
-            continue;
-        }
-        let mut score = 0.0_f64;
-        let mut reasons = Vec::new();
-        if f.max_h > 1e-6 && f.max_h >= top_h * 0.92 {
-            score += 2.8;
-            reasons.push("top1_text_height".to_string());
-        } else if f.max_h > 1e-6 && f.max_h >= second_h * 0.92 {
-            score += 1.6;
-            reasons.push("top2_text_height".to_string());
-        }
-        let ar = f.area / complex_area;
-        if ar >= 0.14 {
-            score += 2.2;
-            reasons.push("large_pslg_face".to_string());
-        }
-        let char_len = txt.chars().filter(|c| !c.is_whitespace()).count();
-        if (4..=60).contains(&char_len) {
-            score += 1.2;
-            reasons.push("title_length_range".to_string());
-        }
-        if score >= 2.0 && best_title.as_ref().is_none_or(|(_, s)| score > *s) {
-            best_title = Some((
-                TitleCandidate {
-                    text: txt,
-                    cell: [rank_idx, 0],
-                    score: (score * 100.0).round() / 100.0,
-                    reasons,
-                },
-                score,
-            ));
+    // Exclude ONLY canonical non-title field values (never arbitrary unlisted Case-B2 pairs)
+    // and route candidate scoring through the single unified pure-geometric scorer (`P0-1`).
+    let mut captured_non_title: HashSet<String> = HashSet::new();
+    for (k, v) in &fields {
+        let is_canon_non_title = !tb_is_title_key(k)
+            && (exact_tb_label(k).is_some()
+                || matches!(k.as_str(), "SCALE" | "DATE"));
+        if is_canon_non_title {
+            let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            if !comp.is_empty() {
+                captured_non_title.insert(comp);
+            }
         }
     }
+    let unified_candidate = crate::score_title_block_candidate_unified(
+        &grid,
+        None,
+        Some((&pslg_cells, n_grid_rows, n_grid_cols)),
+        tb_bbox,
+        texts,
+        &captured_non_title,
+        !ablated,
+    );
 
     build_tb_from_fields(
         "pslg_2cell",
@@ -2456,7 +2566,7 @@ pub fn extract_pslg_title_block(
         raw_cells,
         raw_rows,
         grid,
-        best_title.map(|(c, _)| c),
+        unified_candidate,
     )
 }
 
@@ -2480,23 +2590,23 @@ fn build_tb_from_fields(
         None
     };
 
-    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+    let ablated = tb_ablated();
     let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
     let company = if ablated {
         None
     } else {
-        first_field(&["设计单位", "建设单位", "COMPANY", "FIRM"])
+        tb_lookup_slot(&fields, CanonicalTbSlot::Company)
     };
     let project = if ablated {
         None
     } else {
-        first_field(&["工程名称", "项目名称", "PROJECT NAME", "PROJECT"])
+        tb_lookup_slot(&fields, CanonicalTbSlot::Project)
     };
     let drawing_title = if ablated {
         None
     } else {
-        match first_field(&["图名", "DRAWING TITLE", "TITLE"]) {
-            Some(v) if crate::domains::titleblock::is_titleblock_boilerplate(&v) => {
+        match tb_lookup_slot(&fields, CanonicalTbSlot::DrawingTitle) {
+            Some(v) if tb_is_boilerplate(&v) => {
                 crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
                 fields_rejected.push(RejectedTitleField {
                     field: "drawing_title".to_string(),
@@ -2511,12 +2621,12 @@ fn build_tb_from_fields(
     let drawing_no = if ablated {
         None
     } else {
-        match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"]) {
+        match tb_lookup_slot(&fields, CanonicalTbSlot::DrawingNo) {
             Some(v) => {
                 if let Some(reason) = crate::validate_title_drawing_no(
                     &v,
                     crate::is_strict_calendar_date,
-                    crate::domains::titleblock::is_titleblock_boilerplate,
+                    tb_is_boilerplate,
                 ) {
                     crate::rule_telemetry::record_hit("titleblock.reject_drawing_no");
                     fields_rejected.push(RejectedTitleField {
@@ -2535,7 +2645,7 @@ fn build_tb_from_fields(
     let scale = match if ablated {
         first_field(&["SCALE"])
     } else {
-        first_field(&["比例", "SCALE"])
+        tb_lookup_slot(&fields, CanonicalTbSlot::Scale)
     } {
         Some(v) => {
             if let Some(reason) = validate_scale_bnf(&v) {
@@ -2552,7 +2662,7 @@ fn build_tb_from_fields(
         }
         None => None,
     };
-    let date = match first_field(&["日期", "DATE"]) {
+    let date = match tb_lookup_slot(&fields, CanonicalTbSlot::Date) {
         Some(v) => {
             if !is_valid_date_bnf(&v) {
                 crate::rule_telemetry::record_hit("titleblock.reject_date");

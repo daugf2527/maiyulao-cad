@@ -117,10 +117,12 @@ fn norm_en(s: &str) -> String {
 }
 
 /// True when the titleblock lexicon ablation switch is active
-/// (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` or legacy alias `MAIYULAO_NO_TITLEBLOCK_LEXICON=1`).
+/// (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`,
+/// or legacy alias `MAIYULAO_NO_TITLEBLOCK_LEXICON=1`).
 pub fn lexicon_ablation_enabled() -> bool {
     for var in [
         "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
+        "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
         "MAIYULAO_NO_TITLEBLOCK_LEXICON",
     ] {
         if std::env::var(var)
@@ -768,6 +770,223 @@ pub fn count_tb_label_hits_in_cells<'a>(cells: impl IntoIterator<Item = &'a str>
         }
     }
     hits
+}
+
+/// Domain hook for localized CJK linetype fallback names when `LTYPE` lacks dash elements.
+pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
+    if base_lower.contains("实线") {
+        return Some(None);
+    }
+    if base_lower.contains("点画") || base_lower.contains("点划") {
+        return Some(Some(vec![12.0, 3.2, 2.4, 3.2]));
+    }
+    if base_lower.contains("点线") {
+        return Some(Some(vec![1.5, 3.6]));
+    }
+    if base_lower.contains("虚线") {
+        return Some(Some(vec![7.0, 4.0]));
+    }
+    None
+}
+
+/// Domain hook for Chinese border/frame block & layer naming hints (`batch_frames`).
+pub fn is_cjk_border_name_hint(name_lower: &str) -> bool {
+    name_lower.contains("图框") || name_lower.contains("标准框")
+}
+
+/// Domain table-title keyword predicate (`lib.rs` grid-table caption ranking).
+pub fn is_table_title_keyword(s: &str) -> bool {
+    let su = s.to_ascii_uppercase();
+    s.ends_with('表')
+        || s.contains("一览表")
+        || s.contains("特性表")
+        || s.contains("参数表")
+        || s.contains("汇总表")
+        || s.contains("工程量表")
+        || s.contains("材料表")
+        || s.contains("设备表")
+        || s.contains("图例")
+        || su.contains("TABLE")
+        || su.contains("SCHEDULE")
+        || su == "BOM"
+        || su.contains("BOM ")
+        || su.contains(" BOM")
+        || su.contains("BILL OF MATERIALS")
+        || su.contains("LEGEND")
+        || su.contains("LIST")
+        || su.contains("SUMMARY")
+}
+
+/// Domain design-note heading predicate (`lib.rs` short note clustering).
+pub fn is_plain_note_heading_domain(s: &str) -> bool {
+    let t = s.trim();
+    let up = t.to_ascii_uppercase();
+    t.ends_with(':')
+        || t.ends_with('：')
+        || matches!(
+            t,
+            "技术要求" | "设计说明" | "施工说明" | "说明" | "总说明" | "附注" | "注"
+        )
+        || matches!(
+            up.as_str(),
+            "NOTES" | "NOTE" | "GENERAL NOTES" | "SPECIFICATIONS"
+        )
+}
+
+/// Lookup canonical title-block slot value from `fields: BTreeMap<String, String>`.
+pub fn lookup_canonical_tb_field(
+    fields: &std::collections::BTreeMap<String, String>,
+    slot: crate::cad_protocol::CanonicalTbSlot,
+) -> Option<String> {
+    let keys: &[&str] = match slot {
+        crate::cad_protocol::CanonicalTbSlot::Company => {
+            &["设计单位", "建设单位", "COMPANY", "FIRM", "CLIENT"]
+        }
+        crate::cad_protocol::CanonicalTbSlot::Project => {
+            &["工程名称", "项目名称", "PROJECT NAME", "PROJECT", "工程"]
+        }
+        crate::cad_protocol::CanonicalTbSlot::DrawingTitle => {
+            &["图名", "DRAWING TITLE", "TITLE"]
+        }
+        crate::cad_protocol::CanonicalTbSlot::DrawingNo => {
+            &["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"]
+        }
+        crate::cad_protocol::CanonicalTbSlot::Scale => &["比例", "SCALE"],
+        crate::cad_protocol::CanonicalTbSlot::Date => &["日期", "DATE"],
+    };
+    for &k in keys {
+        if let Some(v) = fields.get(k) {
+            let tv = v.trim();
+            if !tv.is_empty() {
+                return Some(tv.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn is_canonical_title_key(k: &str) -> bool {
+    matches!(k, "图名" | "DRAWING TITLE" | "TITLE")
+}
+
+/// Extract frame/catalog metadata roles from `TitleBlockInfo` for CSV export (`batch_frames`).
+pub fn extract_frame_tb_csv_roles(
+    tb: Option<&crate::TitleBlockInfo>,
+) -> [String; 8] {
+    let get_field_any = |keys: &[&str]| -> String {
+        if let Some(t) = tb {
+            for want in keys {
+                let wu = want.to_ascii_uppercase();
+                for (fk, fv) in &t.fields {
+                    if fk.to_ascii_uppercase().contains(&wu) && !fv.is_empty() {
+                        return fv.clone();
+                    }
+                }
+            }
+        }
+        String::new()
+    };
+    let drawing_no = tb
+        .and_then(|t| t.drawing_no.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_field_any(&["DWG NO", "DRAWING NO", "DOC NO", "图号"]));
+    let drawing_title = tb
+        .and_then(|t| t.drawing_title.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_field_any(&["DRAWING TITLE", "TITLE", "图名"]));
+    let project = tb
+        .and_then(|t| t.project.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_field_any(&["PROJECT", "项目", "工程", "专业"]));
+    let designer = get_field_any(&["DRAWN", "DESIGNED", "DESIGNER", "设计", "制图"]);
+    let checker = get_field_any(&["CHECKED", "CHECKER", "校核"]);
+    let reviewer = get_field_any(&["APPROVED", "REVIEWED", "REVIEWER", "审查", "审核", "核定"]);
+    let date = tb
+        .and_then(|t| t.date.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_field_any(&["DATE", "日期"]));
+    let scale = tb
+        .and_then(|t| t.scale.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| get_field_any(&["SCALE", "比例"]));
+    [drawing_no, drawing_title, project, designer, checker, reviewer, date, scale]
+}
+
+fn strip_scale_prefix_zh(body: &str) -> Option<&str> {
+    for pre in ["比例：", "比例:", "比例 "] {
+        if let Some(rest) = body.strip_prefix(pre) {
+            let r = rest.trim();
+            if !r.is_empty() {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+fn is_non_numeric_scale_zh(compact_cjk: &str) -> bool {
+    matches!(
+        compact_cjk,
+        "不按比例"
+            | "示意"
+            | "示意图"
+            | "无比例"
+            | "无"
+            | "见图"
+            | "见各图"
+            | "见标注"
+            | "按图示"
+            | "详图"
+            | "见详图"
+            | "见各详图"
+            | "如图所示"
+            | "见表"
+    )
+}
+
+fn is_zh_date_token(t: &str) -> bool {
+    if t.contains('年') {
+        let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 4 {
+            if let Ok(y) = digits[..4].parse::<u32>() {
+                if (1900..=2100).contains(&y) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn classify_attrib_slot_bridge(tag: &str, prompt: &str) -> crate::cad_protocol::AttribSlot {
+    match classify_attrib_slot_lexicon(tag, prompt) {
+        AttribLexiconSlot::DrawingTitle => crate::cad_protocol::AttribSlot::DrawingTitle,
+        AttribLexiconSlot::DrawingNo => crate::cad_protocol::AttribSlot::DrawingNo,
+        AttribLexiconSlot::Project => crate::cad_protocol::AttribSlot::Project,
+        AttribLexiconSlot::Company => crate::cad_protocol::AttribSlot::Company,
+        AttribLexiconSlot::Scale => crate::cad_protocol::AttribSlot::Scale,
+        AttribLexiconSlot::Date => crate::cad_protocol::AttribSlot::Date,
+        AttribLexiconSlot::Revision => crate::cad_protocol::AttribSlot::Revision,
+        AttribLexiconSlot::AuthorRole => crate::cad_protocol::AttribSlot::AuthorRole,
+        AttribLexiconSlot::AddressOrContact => crate::cad_protocol::AttribSlot::AddressOrContact,
+        AttribLexiconSlot::RevisionLog => crate::cad_protocol::AttribSlot::RevisionLog,
+        AttribLexiconSlot::Other => crate::cad_protocol::AttribSlot::Other,
+    }
+}
+
+/// Build the full `TitleBlockDomainHooks` bundle registered into pure-kernel `cad_protocol.rs`.
+pub fn titleblock_domain_hooks() -> crate::cad_protocol::TitleBlockDomainHooks {
+    crate::cad_protocol::TitleBlockDomainHooks {
+        lexicon_ablation_enabled,
+        classify_attrib_slot: classify_attrib_slot_bridge,
+        is_boilerplate: is_titleblock_boilerplate,
+        match_canonical_label: match_canonical_tb_label,
+        strip_scale_prefix: strip_scale_prefix_zh,
+        is_non_numeric_scale_token: is_non_numeric_scale_zh,
+        is_localized_date: is_zh_date_token,
+        lookup_canonical_field: lookup_canonical_tb_field,
+        is_title_key: is_canonical_title_key,
+    }
 }
 
 #[cfg(test)]

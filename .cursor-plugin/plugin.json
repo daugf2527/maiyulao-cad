@@ -1,6 +1,6 @@
 {
   "name": "maiyulao-cad",
-  "version": "11.0.0",
+  "version": "11.1.0",
   "description": "CAD DWG/DXF Blueprint Reader, BOM Takeoff & Audit (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust): exact closed-room net area, catch faked DIMOVERRIDE dimensions, searchable vector PDF, RANSAC diff & GIS tiles. QQ Group: 450053762",
   "author": {
     "name": "Maiyulao CAD Contributors",

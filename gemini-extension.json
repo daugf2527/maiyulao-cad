@@ -1,6 +1,6 @@
 {
   "name": "maiyulao-cad",
-  "version": "11.0.0",
+  "version": "11.1.0",
   "description": "CAD DWG/DXF blueprint viewer, BOM takeoff, fake-dimension audit, searchable vector PDF & GIS tiles MCP extension (QQ Group: 450053762).",
   "mcpServers": {
     "maiyulao-cad": {

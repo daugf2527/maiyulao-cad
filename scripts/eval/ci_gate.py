@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""CI-ready zero-ODA verification gate (L1 hostile inputs, L2 public determinism, L3 metamorphic).
+"""CI-ready zero-ODA verification gate (L1 hostile inputs, L2 determinism, INV metamorphic, T4/T5/T6, L3 Agent QA).
 
 Runs deterministically in GitHub Actions without ODA or private corpora:
-  - L1a: Crafted hostile inputs (libprobes.py crafted): zero crashes/timeouts, RSS <= 1024 MB, <= 5s/case
+  - L1a: Crafted hostile inputs (libprobes.py crafted): zero crashes/timeouts, RSS <= 1024 MB, <= 10s/case
   - L1b: Geometry & clipping probes (geomprobes.py): 21/21 Even-Odd nested hole/island cases + 5/5 long-line clip
   - L2 : Public 15-DWG byte-identical determinism across RAYON_NUM_THREADS = 1, 16, 4
-  - L3 : Zero-ODA metamorphic invariants (translate, scale2, scale0.5, rot30, rot90) on synthetic multi-standard sheets
+  - INV: Zero-ODA metamorphic invariants (translate, scale2, scale0.5, rot30, rot90) on synthetic multi-standard sheets
+  - T4 : Title-block 4-field GT + unified dual-switch ablation byte-parity (`t4_titleblock_eval.py --quick`)
+  - T5 : Analytic closed-form quantities (`<= 1e-6`) + cross-verb area conservation (`t5_quantities_eval.py --quick`)
+  - T6 : Revision diff synthetic mutation recovery (`P >= 0.95`, `R >= 0.95`, `neg_fp == 0`) (`t6_diff_eval.py`)
+  - L3 : End-to-end 60-question public engineering Agent Q&A (`accuracy >= 0.95`) (`l3_agent_qa_eval.py`)
 """
 from __future__ import annotations
 
@@ -153,8 +157,8 @@ def _build_synthetic_sheet(dst: Path) -> None:
     doc.saveas(dst)
 
 
-def check_l3_metamorphic() -> None:
-    print("[L3 ] Running zero-ODA metamorphic invariants (translate, scale2, scale0.5, rot30, rot90)...")
+def check_inv_metamorphic() -> None:
+    print("[INV] Running zero-ODA metamorphic invariants (translate, scale2, scale0.5, rot30, rot90)...")
     with tempfile.TemporaryDirectory() as td:
         base_dxf = Path(td) / "base.dxf"
         _build_synthetic_sheet(base_dxf)
@@ -179,15 +183,50 @@ def check_l3_metamorphic() -> None:
             assert base_a["drawing_regime"] == ta["drawing_regime"], f"{kind} regime changed"
             assert abs(tf["len"] - base_f["len"] * s) / max(base_f["len"] * s, 1e-6) < 1e-3, f"{kind} len drift"
             assert abs(tf["area"] - base_f["area"] * s * s) / max(base_f["area"] * s * s, 1e-6) < 1e-3, f"{kind} area drift"
-    print("  PASS L3 : all 5 metamorphic transforms preserve texts, tb, title candidate, notes, tables, frames, regime, len & area")
+    print("  PASS INV: all 5 metamorphic transforms preserve texts, tb, title candidate, notes, tables, frames, regime, len & area")
+
+
+def _run_eval_script(label: str, script_rel: str, extra_args: list[str] | None = None, timeout: int = 180) -> None:
+    print(f"[{label}] Running {script_rel} {' '.join(extra_args or [])}...")
+    cp = subprocess.run(
+        [sys.executable, str(ROOT / script_rel), *(extra_args or [])],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if cp.returncode != 0:
+        raise AssertionError(f"{label} ({script_rel}) failed rc={cp.returncode}:\n{cp.stderr[-1200:]}\n{cp.stdout[-1200:]}")
+    tail = [ln for ln in cp.stdout.splitlines() if ln.strip()][-1:]
+    print(f"  {tail[0] if tail else f'PASS {label}'}")
+
+
+def check_t4_titleblock() -> None:
+    _run_eval_script("T4 ", "scripts/eval/t4_titleblock_eval.py", ["--quick"])
+
+
+def check_t5_quantities() -> None:
+    _run_eval_script("T5 ", "scripts/eval/t5_quantities_eval.py", ["--set", "public", "--quick"])
+
+
+def check_t6_diff() -> None:
+    _run_eval_script("T6 ", "scripts/eval/t6_diff_eval.py")
+
+
+def check_l3_agent_qa() -> None:
+    _run_eval_script("L3 ", "scripts/eval/l3_agent_qa_eval.py")
 
 
 def main() -> None:
     check_l1_crafted()
     check_l1_geom()
     check_l2_determinism()
-    check_l3_metamorphic()
-    print("\nALL CI GATES (L1 + L2 + L3) PASSED.")
+    check_inv_metamorphic()
+    check_t4_titleblock()
+    check_t5_quantities()
+    check_t6_diff()
+    check_l3_agent_qa()
+    print("\nALL CI GATES (L1 + L2 + INV + T4 + T5 + T6 + L3) PASSED.")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
       "name": "maiyulao-cad",
       "source": "./",
       "description": "CAD DWG/DXF reader, BOM takeoff, closed-room area, fake-dimension audit, searchable vector PDF, RANSAC diff & GIS tiles via 7 MCP tools + SOP skill. QQ Group: 450053762",
-      "version": "11.0.0",
+      "version": "11.1.0",
       "author": {
         "name": "Maiyulao CAD Contributors",
         "url": "https://github.com/daugf2527/maiyulao-cad"

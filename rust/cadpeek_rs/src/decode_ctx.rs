@@ -41,6 +41,36 @@ impl std::fmt::Debug for DocDecodeCtx {
     }
 }
 
+/// Optional domain-registered hook for translating private-use font escape codes
+/// (e.g. structural rebar `.shx` glyphs `%%130..134`) without kernel-to-domain imports.
+pub type PrivatePuaDecoderFn = fn(
+    raw: &str,
+    font_name: &str,
+    shx_registry: Option<&ShxFontRegistry>,
+) -> Option<(String, bool)>;
+
+static PRIVATE_PUA_DECODER: std::sync::OnceLock<PrivatePuaDecoderFn> =
+    std::sync::OnceLock::new();
+
+pub fn register_private_pua_decoder(f: PrivatePuaDecoderFn) {
+    let _ = PRIVATE_PUA_DECODER.set(f);
+}
+
+#[inline]
+fn apply_private_pua_decoder(
+    raw: &str,
+    font_name: &str,
+    shx_registry: Option<&ShxFontRegistry>,
+) -> (String, bool) {
+    crate::ensure_domain_hooks_registered();
+    if let Some(hook) = PRIVATE_PUA_DECODER.get() {
+        if let Some(res) = hook(raw, font_name, shx_registry) {
+            return res;
+        }
+    }
+    (raw.to_string(), false)
+}
+
 impl DocDecodeCtx {
     /// Build a fresh per-document decode context from `doc` and its optional on-disk `source_path`.
     pub fn from_doc(doc: &CadDocument, source_path: Option<&Path>) -> Arc<Self> {
@@ -217,21 +247,12 @@ impl DocDecodeCtx {
             return String::new();
         }
         use acadrust::entities::mtext_format::{parse_mtext, StackingType};
-        let with_rebar = if crate::domains::aec::has_rebar_private_codes(raw) {
-            let cls =
-                crate::domains::aec::classify_rebar_shx_font(font_name, Some(&self.shx_registry));
-            if cls.is_rebar {
-                if cls.inferred_by_name {
-                    self.rebar_font_inferred_by_name
-                        .store(true, Ordering::Relaxed);
-                }
-                crate::domains::aec::replace_rebar_private_codes(raw)
-            } else {
-                raw.to_string()
-            }
-        } else {
-            raw.to_string()
-        };
+        let (with_rebar, inferred_by_name) =
+            apply_private_pua_decoder(raw, font_name, Some(&self.shx_registry));
+        if inferred_by_name {
+            self.rebar_font_inferred_by_name
+                .store(true, Ordering::Relaxed);
+        }
 
         let pre = preprocess_mtext_for_acadrust(&with_rebar, self.legacy_encoding);
         let doc = parse_mtext(&pre, false);
@@ -503,18 +524,7 @@ pub fn decode_cad_text_with_registry(
     if raw.is_empty() {
         return (String::new(), 0, false);
     }
-    let mut rebar_inferred = false;
-    let s = if crate::domains::aec::has_rebar_private_codes(raw) {
-        let cls = crate::domains::aec::classify_rebar_shx_font(font_name, shx_registry);
-        if cls.is_rebar {
-            rebar_inferred = cls.inferred_by_name;
-            crate::domains::aec::replace_rebar_private_codes(raw)
-        } else {
-            raw.to_string()
-        }
-    } else {
-        raw.to_string()
-    };
+    let (s, rebar_inferred) = apply_private_pua_decoder(raw, font_name, shx_registry);
     let (after_pct, undecodable) = crate::decode_dxf_percent_codepoints_cp(&s, code_page);
     let after_esc = decode_mif_and_unicode_escapes(&after_pct, legacy_encoding);
     let cleaned = crate::strip_control_chars_c0_c1(after_esc);

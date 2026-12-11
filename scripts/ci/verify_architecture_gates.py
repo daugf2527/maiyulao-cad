@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Automated architecture & anti-bypass CI gates for maiyulao-cad (R1 P0 -> P2).
+
+Enforces physical guardrails directly against Rust source files (excluding comments
+and `#[cfg(test)]` modules), compiled release binary size, and Python shim limits:
+
+  --phase p0:
+    1. Kernel zero reverse-dependency: pure kernel modules MUST have 0 `domains::` calls.
+    2. Kernel zero unregistered CJK / vendor lexicons:
+       - 0 CJK string literals in pure kernel modules (except whitelisted format-standard
+         unit/dim symbols in `format_units.rs` / `topology.rs` and <=3 CLI help descriptions).
+       - 0 vendor class prefixes (`TCH_`, `TIANZHENG`, `AECC_`) in pure kernel modules.
+    3. Unified ablation switch: no stray private `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN` bypasses
+       outside `domains/titleblock.rs::lexicon_ablation_enabled`.
+    4. Release binary size cap: `<= 23.0 MiB` (`24_117_248` bytes) when `--check-binary` is passed.
+    5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
+
+  --phase p1 (adds on top of p0):
+    6. `cli_schema.rs <= 80` lines & uses `cad_plugin_api::command_spec`.
+    7. Production `impl CustomObjectEnabler >= 4` and `impl DomainAnalyzer >= 3`.
+    8. `Instant::now()` wall-clock cutoffs == 0 in kernel geometry/layout modules.
+
+  --phase p2 (adds on top of p1):
+    9. Physical `rust/crates/cad-kernel` crate with zero domain dependencies.
+   10. Production `EntityType::Insert(` expansion confined to <= 1 kernel module (`expander.rs`).
+   11. `rust/cadpeek_rs/src/lib.rs <= 6000` lines.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SRC_ROOT = REPO / "rust/cadpeek_rs/src"
+DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
+
+MAX_RELEASE_BYTES = int(23.0 * 1024 * 1024)  # 24,117,248 bytes (23.0 MiB)
+MAX_PY_SHIM_LINES = 200
+
+# Pure kernel modules that MUST NEVER call `domains::`
+PURE_KERNEL_NO_DOMAINS = [
+    "decode_ctx.rs",
+    "scene_ir.rs",
+    "rich_ir/mod.rs",
+    "rich_ir/normalize.rs",
+    "rich_ir/style.rs",
+    "rich_ir/transform.rs",
+    "rich_ir/explode_bridge.rs",
+    "protocol.rs",
+    "cad_protocol.rs",
+    "curves.rs",
+    "transform.rs",
+    "render.rs",
+    "pdf_export.rs",
+    "svg_labels.rs",
+    "fidelity_ext.rs",
+    "topology.rs",
+    "batch_frames.rs",
+    "format_units.rs",
+]
+
+# Kernel modules that MUST have 0 production CJK string literals
+STRICT_ZERO_CJK_KERNEL = [
+    "decode_ctx.rs",
+    "scene_ir.rs",
+    "rich_ir/mod.rs",
+    "rich_ir/normalize.rs",
+    "rich_ir/style.rs",
+    "rich_ir/transform.rs",
+    "rich_ir/explode_bridge.rs",
+    "protocol.rs",
+    "cad_protocol.rs",
+    "curves.rs",
+    "transform.rs",
+    "render.rs",
+    "pdf_export.rs",
+    "svg_labels.rs",
+    "fidelity_ext.rs",
+    "batch_frames.rs",
+    "v7_bridge.rs",
+    "lib.rs",
+]
+
+# Kernel modules that MUST NOT hardcode vendor class strings (`TCH_`, `TIANZHENG`, `TARCH`, `AECC_`)
+STRICT_ZERO_VENDOR_KERNEL = [
+    "decode_ctx.rs",
+    "scene_ir.rs",
+    "rich_ir/mod.rs",
+    "rich_ir/normalize.rs",
+    "protocol.rs",
+    "cad_protocol.rs",
+    "curves.rs",
+    "render.rs",
+    "pdf_export.rs",
+    "fidelity_ext.rs",
+    "topology.rs",
+    "batch_frames.rs",
+    "lib.rs",
+]
+
+VENDOR_RE = re.compile(r'"[^"]*(?:TCH_|TIANZHENG|TARCH|AECC_)[^"]*"')
+STR_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+
+
+def strip_tests_and_comments(text: str) -> list[tuple[int, str]]:
+    """Return production `(lineno, code)` pairs excluding `#[cfg(test)] mod ...` and line comments."""
+    m = re.search(r"#\[cfg\(test\)\]\s*mod\s+\w+", text)
+    prod = text[: m.start()] if m else text
+    # Strip /* ... */ block comments while preserving newline count
+    def _blank_block(match: re.Match[str]) -> str:
+        return "\n" * match.group(0).count("\n")
+
+    prod = re.sub(r"/\*.*?\*/", _blank_block, prod, flags=re.S)
+    out: list[tuple[int, str]] = []
+    for idx, raw in enumerate(prod.splitlines(), 1):
+        # Strip `//` line comments outside string literals
+        in_str = False
+        esc = False
+        cut = len(raw)
+        for i, ch in enumerate(raw):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if not in_str and ch == "/" and i + 1 < len(raw) and raw[i + 1] == "/":
+                cut = i
+                break
+        out.append((idx, raw[:cut]))
+    return out
+
+
+def has_cjk(s: str) -> bool:
+    return any("\u4e00" <= c <= "\u9fff" for c in s)
+
+
+def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
+    errors: list[str] = []
+
+    # 1. Pure kernel modules MUST have 0 `domains::` references
+    for rel in PURE_KERNEL_NO_DOMAINS:
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if "domains::" in code:
+                errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
+
+    # 2. Strict zero CJK literals in pure kernel modules
+    for rel in STRICT_ZERO_CJK_KERNEL:
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            for lit in STR_LIT_RE.findall(code):
+                if has_cjk(lit):
+                    errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
+
+    # 2b. Format-standard CJK allowlist cap (`format_units.rs` + `topology.rs` dim modifiers)
+    fmt_cjk = 0
+    for rel in ("format_units.rs", "topology.rs"):
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            for lit in STR_LIT_RE.findall(code):
+                if has_cjk(lit):
+                    fmt_cjk += 1
+    if fmt_cjk > 55:
+        errors.append(f"[FORMAT-CJK-CAP] format_units.rs + topology.rs CJK literals={fmt_cjk} > 55")
+
+    # 2c. Zero vendor prefixes (`TCH_`, `TIANZHENG`, `TARCH`, `AECC_`) in pure kernel modules
+    for rel in STRICT_ZERO_VENDOR_KERNEL:
+        p = SRC_ROOT / rel
+        if not p.exists():
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if VENDOR_RE.search(code):
+                errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
+
+    # 3. Single unified ablation switch check
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        rel = str(p.relative_to(SRC_ROOT))
+        if rel == "domains/titleblock.rs":
+            continue
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN" in code or "MAIYULAO_NO_TITLEBLOCK_LEXICON" in code:
+                errors.append(
+                    f"[ABLATION-SPLIT] {rel}:{ln} reads legacy ablation env directly instead of domains::titleblock::lexicon_ablation_enabled()"
+                )
+
+    # 4. Thin Python shim line cap
+    py_init = REPO / "src/cadpeek/__init__.py"
+    if py_init.exists():
+        n_py = len(py_init.read_text(encoding="utf-8").splitlines())
+        if n_py > MAX_PY_SHIM_LINES:
+            errors.append(f"[PY-SHIM] src/cadpeek/__init__.py has {n_py} lines > {MAX_PY_SHIM_LINES}")
+
+    # 5. Binary size cap
+    if check_binary:
+        if not binary_path.is_file():
+            errors.append(f"[BINARY-SIZE] release binary missing at {binary_path}")
+        else:
+            sz = binary_path.stat().st_size
+            mib = sz / (1024 * 1024)
+            if sz > MAX_RELEASE_BYTES:
+                errors.append(
+                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 23.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
+                )
+
+    return errors
+
+
+def check_p1() -> list[str]:
+    errors: list[str] = []
+    cs = SRC_ROOT / "cli_schema.rs"
+    if cs.exists():
+        n = len(cs.read_text(encoding="utf-8").splitlines())
+        if n > 80:
+            errors.append(f"[P1-SCHEMA] cli_schema.rs has {n} lines > 80 (must delegate to command_spec)")
+    enablers = 0
+    analyzers = 0
+    for p in sorted((REPO / "rust").rglob("*.rs")):
+        if "/tests/" in str(p) or "/target/" in str(p):
+            continue
+        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if re.search(r"\bimpl\b.*\bCustomObjectEnabler\b", code):
+                enablers += 1
+            if re.search(r"\bimpl\b.*\bDomainAnalyzer\b", code):
+                analyzers += 1
+    if enablers < 4:
+        errors.append(f"[P1-TRAITS] production impl CustomObjectEnabler = {enablers} < 4")
+    if analyzers < 3:
+        errors.append(f"[P1-TRAITS] production impl DomainAnalyzer = {analyzers} < 3")
+    for rel in ("scene_ir.rs", "batch_frames.rs", "cad_protocol.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+                if "Instant::now" in code:
+                    errors.append(f"[P1-WALLCLOCK] {rel}:{ln} uses Instant::now() in deterministic kernel")
+    return errors
+
+
+def check_p2() -> list[str]:
+    errors: list[str] = []
+    if not (REPO / "rust/crates/cad-kernel/Cargo.toml").is_file():
+        errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
+    lib_lines = len((SRC_ROOT / "lib.rs").read_text(encoding="utf-8").splitlines())
+    if lib_lines > 6000:
+        errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
+    insert_files = []
+    for p in sorted((REPO / "rust").rglob("*.rs")):
+        sp = str(p)
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs"):
+            continue
+        if any("EntityType::Insert(" in code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))):
+            insert_files.append(str(p.relative_to(REPO)))
+    if len(insert_files) > 1:
+        errors.append(f"[P2-INSERT] EntityType::Insert( found in {len(insert_files)} prod files (>1): {insert_files}")
+    return errors
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
+    ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
+    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 23.0 MiB release binary size")
+    ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
+    args = ap.parse_args()
+
+    errors = check_p0(args.check_binary, args.binary)
+    if args.phase in ("p1", "p2"):
+        errors.extend(check_p1())
+    if args.phase == "p2":
+        errors.extend(check_p2())
+
+    if errors:
+        print(f"ARCHITECTURE GATE ({args.phase.upper()}) FAILED ({len(errors)} violations):", file=sys.stderr)
+        for e in errors[:60]:
+            print(f"  - {e}", file=sys.stderr)
+        if len(errors) > 60:
+            print(f"  ... and {len(errors) - 60} more violations", file=sys.stderr)
+        return 1
+
+    size_msg = ""
+    if args.check_binary and args.binary.is_file():
+        sz = args.binary.stat().st_size
+        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 23.00 MiB)"
+    print(f"ARCHITECTURE GATE ({args.phase.upper()}) PASSED (0 violations{size_msg})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

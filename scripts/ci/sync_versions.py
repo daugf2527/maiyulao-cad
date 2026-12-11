@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Single-source-of-truth version & release-checksum synchronization checker/updater.
+
+Tier A (Source & Plugin Manifests — MUST all equal `rust/cadpeek_rs/Cargo.toml` package.version):
+  1.  rust/cadpeek_rs/Cargo.toml
+  2.  rust/crates/cad-plugin-api/Cargo.toml
+  3.  rust/crates/cad-enablers/Cargo.toml
+  4.  rust/crates/cad-standards/Cargo.toml
+  5.  rust/crates/cad-sidecar/Cargo.toml
+  6.  pyproject.toml
+  7.  package.json
+  8.  server.json (top-level `version`)
+  9.  gemini-extension.json
+  10. .claude-plugin/plugin.json
+  11. .claude-plugin/marketplace.json (`plugins[0].version`)
+  12. .codex-plugin/plugin.json
+  13. .cursor-plugin/plugin.json
+
+Tier B (Published Release Binary Installers & Pinned SHA-256 Checksums):
+  1. Formula/maiyulao-cad.rb
+  2. install.sh (FALLBACK_VERSION + 6 builtin SHA-256 entries)
+  3. install.ps1 ($FallbackVersion + 6 builtin SHA-256 entries)
+  4. npm/scripts/postinstall.js (latest key in BUILTIN_SHA256 + 6 entries)
+  5. server.json (`packages[0].identifier` release tag)
+
+Usage:
+  python3 scripts/ci/sync_versions.py --check
+  python3 scripts/ci/sync_versions.py --check --require-tag-match
+  python3 scripts/ci/sync_versions.py --bump 11.2.0
+  python3 scripts/ci/sync_versions.py --sync-release-sha256 dist/SHA256SUMS.txt --version 11.1.0
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+CARGO_MANIFESTS = [
+    "rust/cadpeek_rs/Cargo.toml",
+    "rust/crates/cad-plugin-api/Cargo.toml",
+    "rust/crates/cad-enablers/Cargo.toml",
+    "rust/crates/cad-standards/Cargo.toml",
+    "rust/crates/cad-sidecar/Cargo.toml",
+]
+
+JSON_TOP_VERSION_MANIFESTS = [
+    "package.json",
+    "server.json",
+    "gemini-extension.json",
+    ".claude-plugin/plugin.json",
+    ".codex-plugin/plugin.json",
+    ".cursor-plugin/plugin.json",
+]
+
+ALL_TARGETS = [
+    ("android-aarch64", "tar.gz"),
+    ("darwin-arm64", "tar.gz"),
+    ("darwin-x86_64", "tar.gz"),
+    ("linux-aarch64", "tar.gz"),
+    ("linux-x86_64", "tar.gz"),
+    ("windows-x86_64", "zip"),
+]
+
+BREW_TARGETS = [
+    ("darwin-arm64", "tar.gz"),
+    ("darwin-x86_64", "tar.gz"),
+    ("linux-aarch64", "tar.gz"),
+    ("linux-x86_64", "tar.gz"),
+]
+
+
+def _read_toml_package_version(path: Path) -> str:
+    in_pkg = False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            in_pkg = s in ("[package]", "[project]")
+            continue
+        if in_pkg:
+            m = re.match(r'^version\s*=\s*"([^"]+)"', s)
+            if m:
+                return m.group(1)
+    raise ValueError(f"Could not locate package/project version in {path}")
+
+
+def _write_toml_package_version(path: Path, new_ver: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_pkg = False
+    replaced = False
+    out = []
+    for line in lines:
+        s = line.strip()
+        if s.startswith("["):
+            in_pkg = s in ("[package]", "[project]")
+        elif in_pkg and not replaced and re.match(r'^version\s*=\s*"[^"]+"', s):
+            line = re.sub(r'version\s*=\s*"[^"]+"', f'version = "{new_ver}"', line, count=1)
+            replaced = True
+        out.append(line)
+    if not replaced:
+        raise ValueError(f"Failed to update version in {path}")
+    path.write_text("".join(out), encoding="utf-8")
+
+
+def _extract_tier_b() -> tuple[dict[str, str], dict[str, dict[str, str]], list[str]]:
+    errors: list[str] = []
+    versions: dict[str, str] = {}
+    checksums: dict[str, dict[str, str]] = {}
+
+    # 1. Formula/maiyulao-cad.rb
+    rb_text = (REPO / "Formula/maiyulao-cad.rb").read_text(encoding="utf-8")
+    m = re.search(r'^\s*version\s+"([^"]+)"', rb_text, re.M)
+    if not m:
+        errors.append("Formula/maiyulao-cad.rb: missing `version \"...\"`")
+    else:
+        fv = m.group(1)
+        versions["Formula/maiyulao-cad.rb"] = fv
+        rb_sums: dict[str, str] = {}
+        for tgt, ext in BREW_TARGETS:
+            asset = f"maiyulao-cad-v{fv}-{tgt}.{ext}"
+            pat = re.compile(
+                rf'url\s+"https://github\.com/daugf2527/maiyulao-cad/releases/download/v{re.escape(fv)}/{re.escape(asset)}"\s*\n\s*sha256\s+"([0-9a-f]{{64}})"'
+            )
+            mm = pat.search(rb_text)
+            if not mm:
+                errors.append(f"Formula/maiyulao-cad.rb: missing URL/sha256 for {asset}")
+            else:
+                rb_sums[asset] = mm.group(1)
+        checksums["Formula/maiyulao-cad.rb"] = rb_sums
+
+    # 2. install.sh
+    sh_text = (REPO / "install.sh").read_text(encoding="utf-8")
+    m = re.search(r'^FALLBACK_VERSION="v?([^"]+)"', sh_text, re.M)
+    if not m:
+        errors.append("install.sh: missing FALLBACK_VERSION")
+    else:
+        sv = m.group(1)
+        versions["install.sh"] = sv
+        sh_sums: dict[str, str] = {}
+        for tgt, ext in ALL_TARGETS:
+            asset = f"maiyulao-cad-v{sv}-{tgt}.{ext}"
+            pat = re.compile(
+                rf'v{re.escape(sv)}:{re.escape(asset)}\)\s*\n\s*printf\s+\'%s\'\s+"([0-9a-f]{{64}})"'
+            )
+            mm = pat.search(sh_text)
+            if not mm:
+                errors.append(f"install.sh: missing builtin sha256 for {asset}")
+            else:
+                sh_sums[asset] = mm.group(1)
+        checksums["install.sh"] = sh_sums
+
+    # 3. install.ps1
+    ps_text = (REPO / "install.ps1").read_text(encoding="utf-8")
+    m = re.search(r'^\$FallbackVersion\s*=\s*"v?([^"]+)"', ps_text, re.M)
+    if not m:
+        errors.append("install.ps1: missing $FallbackVersion")
+    else:
+        pv = m.group(1)
+        versions["install.ps1"] = pv
+        ps_sums: dict[str, str] = {}
+        for tgt, ext in ALL_TARGETS:
+            asset = f"maiyulao-cad-v{pv}-{tgt}.{ext}"
+            pat = re.compile(rf'"{re.escape(asset)}"\s*=\s*"([0-9a-f]{{64}})"')
+            mm = pat.search(ps_text)
+            if not mm:
+                errors.append(f"install.ps1: missing builtin sha256 for {asset}")
+            else:
+                ps_sums[asset] = mm.group(1)
+        checksums["install.ps1"] = ps_sums
+
+    # 4. npm/scripts/postinstall.js
+    js_text = (REPO / "npm/scripts/postinstall.js").read_text(encoding="utf-8")
+    m_block = re.search(r'const BUILTIN_SHA256 = \{\s*\n\s*"([^"]+)":\s*\{([^}]+)\}', js_text, re.S)
+    if not m_block:
+        errors.append("npm/scripts/postinstall.js: missing BUILTIN_SHA256 top entry")
+    else:
+        jv = m_block.group(1)
+        body = m_block.group(2)
+        versions["npm/scripts/postinstall.js"] = jv
+        js_sums: dict[str, str] = {}
+        for tgt, ext in ALL_TARGETS:
+            asset = f"maiyulao-cad-v{jv}-{tgt}.{ext}"
+            pat = re.compile(rf'"{re.escape(asset)}":\s*\n?\s*"([0-9a-f]{{64}})"')
+            mm = pat.search(body)
+            if not mm:
+                errors.append(f"npm/scripts/postinstall.js: missing builtin sha256 for {asset}")
+            else:
+                js_sums[asset] = mm.group(1)
+        checksums["npm/scripts/postinstall.js"] = js_sums
+
+    # 5. server.json mcpb release URL
+    srv = json.loads((REPO / "server.json").read_text(encoding="utf-8"))
+    pkgs = srv.get("packages") or []
+    if pkgs and isinstance(pkgs[0].get("identifier"), str):
+        m = re.search(r"/releases/download/v([^/]+)/maiyulao-cad-([^/]+)\.mcpb$", pkgs[0]["identifier"])
+        if m and m.group(1) == m.group(2):
+            versions["server.json[mcpb]"] = m.group(1)
+        else:
+            errors.append(f"server.json: unexpected mcpb identifier URL: {pkgs[0].get('identifier')}")
+
+    return versions, checksums, errors
+
+
+def check_versions(require_tag_match: bool = False) -> int:
+    errors: list[str] = []
+    canonical = _read_toml_package_version(REPO / "rust/cadpeek_rs/Cargo.toml")
+    if not SEMVER_RE.match(canonical):
+        errors.append(f"Invalid canonical semver in rust/cadpeek_rs/Cargo.toml: {canonical!r}")
+
+    tier_a: dict[str, str] = {}
+    for rel in CARGO_MANIFESTS:
+        tier_a[rel] = _read_toml_package_version(REPO / rel)
+    tier_a["pyproject.toml"] = _read_toml_package_version(REPO / "pyproject.toml")
+
+    for rel in JSON_TOP_VERSION_MANIFESTS:
+        data = json.loads((REPO / rel).read_text(encoding="utf-8"))
+        tier_a[rel] = str(data.get("version", ""))
+
+    claude_mkt = json.loads((REPO / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+    tier_a[".claude-plugin/marketplace.json"] = str((claude_mkt.get("plugins") or [{}])[0].get("version", ""))
+
+    for rel, ver in tier_a.items():
+        if ver != canonical:
+            errors.append(f"Tier-A mismatch: {rel} has {ver!r}, expected {canonical!r}")
+
+    tier_b_vers, tier_b_sums, b_errs = _extract_tier_b()
+    errors.extend(b_errs)
+
+    unique_b = sorted(set(tier_b_vers.values()))
+    if len(unique_b) != 1:
+        errors.append(f"Tier-B installer versions disagree: {tier_b_vers}")
+    else:
+        b_ver = unique_b[0]
+        if require_tag_match and b_ver != canonical:
+            errors.append(
+                f"Tag release mismatch: Tier-B installers point to v{b_ver} but Tier-A source version is {canonical}"
+            )
+        # Cross-verify SHA-256 identity across all Tier-B installers
+        ref_sums = tier_b_sums.get("install.sh", {})
+        for src_name, sums in tier_b_sums.items():
+            for asset, digest in sums.items():
+                if not HEX64_RE.match(digest):
+                    errors.append(f"{src_name}: invalid sha256 for {asset}: {digest!r}")
+                elif asset in ref_sums and ref_sums[asset] != digest:
+                    errors.append(
+                        f"SHA-256 mismatch for {asset}: install.sh={ref_sums[asset][:12]} vs {src_name}={digest[:12]}"
+                    )
+
+    if errors:
+        print("VERSION SYNC CHECK FAILED:", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    print(
+        f"VERSION SYNC OK: Tier-A ({len(tier_a)} manifests) == {canonical}; "
+        f"Tier-B ({len(tier_b_vers)} installers/assets) == v{unique_b[0]} (all SHA-256 verified)"
+    )
+    return 0
+
+
+def bump_tier_a(new_ver: str) -> int:
+    if not SEMVER_RE.match(new_ver):
+        print(f"Invalid semver: {new_ver!r}", file=sys.stderr)
+        return 2
+    for rel in [*CARGO_MANIFESTS, "pyproject.toml"]:
+        _write_toml_package_version(REPO / rel, new_ver)
+    for rel in JSON_TOP_VERSION_MANIFESTS:
+        p = REPO / rel
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["version"] = new_ver
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cm = REPO / ".claude-plugin/marketplace.json"
+    cm_data = json.loads(cm.read_text(encoding="utf-8"))
+    cm_data["plugins"][0]["version"] = new_ver
+    cm.write_text(json.dumps(cm_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Bumped all 13 Tier-A manifests to {new_ver}")
+    return check_versions(require_tag_match=False)
+
+
+def sync_release_sha256(sums_path: Path, ver: str) -> int:
+    ver = ver.lstrip("v")
+    if not SEMVER_RE.match(ver):
+        print(f"Invalid semver: {ver!r}", file=sys.stderr)
+        return 2
+    sums: dict[str, str] = {}
+    for line in sums_path.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and HEX64_RE.match(parts[0].lower()):
+            sums[Path(parts[-1]).name] = parts[0].lower()
+
+    required = [f"maiyulao-cad-v{ver}-{t}.{e}" for t, e in ALL_TARGETS]
+    missing = [a for a in required if a not in sums]
+    if missing:
+        print(f"Missing release assets in {sums_path}: {missing}", file=sys.stderr)
+        return 1
+
+    # 1. Update Formula/maiyulao-cad.rb
+    rb_p = REPO / "Formula/maiyulao-cad.rb"
+    rb_text = rb_p.read_text(encoding="utf-8")
+    rb_text = re.sub(r'^(\s*version\s+)"[^"]+"', rf'\1"{ver}"', rb_text, count=1, flags=re.M)
+    for tgt, ext in BREW_TARGETS:
+        asset = f"maiyulao-cad-v{ver}-{tgt}.{ext}"
+        rb_text = re.sub(
+            rf'(url\s+"https://github\.com/daugf2527/maiyulao-cad/releases/download/)v[^/]+/maiyulao-cad-v[^-]+-{re.escape(tgt)}\.{re.escape(ext)}("\s*\n\s*sha256\s+)"[0-9a-f]{{64}}"',
+            rf'\1v{ver}/{asset}\2"{sums[asset]}"',
+            rb_text,
+        )
+    rb_p.write_text(rb_text, encoding="utf-8")
+
+    # 2. Update install.sh
+    sh_p = REPO / "install.sh"
+    sh_text = sh_p.read_text(encoding="utf-8")
+    sh_text = re.sub(r'^FALLBACK_VERSION="[^"]+"', f'FALLBACK_VERSION="v{ver}"', sh_text, count=1, flags=re.M)
+    if f"v{ver}:maiyulao-cad-v{ver}-linux-x86_64.tar.gz)" not in sh_text:
+        cases = "\n".join(
+            f'    v{ver}:maiyulao-cad-v{ver}-{t}.{e})\n      printf \'%s\' "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"\n      ;;'
+            for t, e in ALL_TARGETS
+        )
+        sh_text = sh_text.replace(
+            '  case "${ver}:${asset_name}" in\n',
+            f'  case "${{ver}}:${{asset_name}}" in\n{cases}\n',
+            1,
+        )
+    sh_p.write_text(sh_text, encoding="utf-8")
+
+    # 3. Update install.ps1
+    ps_p = REPO / "install.ps1"
+    ps_text = ps_p.read_text(encoding="utf-8")
+    ps_text = re.sub(r'^\$FallbackVersion\s*=\s*"[^"]+"', f'$FallbackVersion = "v{ver}"', ps_text, count=1, flags=re.M)
+    if f'"v{ver}" = @{{' not in ps_text:
+        entries = "\n".join(
+            f'        "maiyulao-cad-v{ver}-{t}.{e}" = "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}"'
+            for t, e in ALL_TARGETS
+        )
+        ps_text = ps_text.replace(
+            "$BuiltinSha256 = @{\n",
+            f'$BuiltinSha256 = @{{\n    "v{ver}" = @{{\n{entries}\n    }}\n',
+            1,
+        )
+    ps_p.write_text(ps_text, encoding="utf-8")
+
+    # 4. Update npm/scripts/postinstall.js
+    js_p = REPO / "npm/scripts/postinstall.js"
+    js_text = js_p.read_text(encoding="utf-8")
+    if f'"{ver}": {{' not in js_text:
+        entries = "\n".join(
+            f'    "maiyulao-cad-v{ver}-{t}.{e}":\n      "{sums[f"maiyulao-cad-v{ver}-{t}.{e}"]}",'
+            for t, e in ALL_TARGETS
+        )
+        js_text = js_text.replace(
+            "const BUILTIN_SHA256 = {\n",
+            f'const BUILTIN_SHA256 = {{\n  "{ver}": {{\n{entries}\n  }},\n',
+            1,
+        )
+    js_p.write_text(js_text, encoding="utf-8")
+
+    # 5. Update server.json mcpb entry if present in SHA256SUMS
+    mcpb_name = f"maiyulao-cad-{ver}.mcpb"
+    if mcpb_name in sums:
+        srv_p = REPO / "server.json"
+        srv = json.loads(srv_p.read_text(encoding="utf-8"))
+        srv["version"] = ver
+        if srv.get("packages"):
+            srv["packages"][0]["identifier"] = (
+                f"https://github.com/daugf2527/maiyulao-cad/releases/download/v{ver}/{mcpb_name}"
+            )
+            srv["packages"][0]["fileSha256"] = sums[mcpb_name]
+        srv_p.write_text(json.dumps(srv, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    return check_versions(require_tag_match=False)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Version & release checksum single-source-of-truth gate")
+    ap.add_argument("--check", action="store_true", help="Verify Tier-A and Tier-B version/SHA-256 consistency")
+    ap.add_argument("--require-tag-match", action="store_true", help="Also require Tier-B == Tier-A (for tag releases)")
+    ap.add_argument("--bump", metavar="X.Y.Z", help="Update all Tier-A manifest versions to X.Y.Z")
+    ap.add_argument("--sync-release-sha256", type=Path, metavar="SHA256SUMS.txt", help="Sync Tier-B from SHA256SUMS")
+    ap.add_argument("--version", metavar="X.Y.Z", help="Version for --sync-release-sha256")
+    args = ap.parse_args()
+
+    if args.bump:
+        return bump_tier_a(args.bump)
+    if args.sync_release_sha256:
+        if not args.version:
+            ap.error("--sync-release-sha256 requires --version")
+        return sync_release_sha256(args.sync_release_sha256, args.version)
+    return check_versions(require_tag_match=args.require_tag_match)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
