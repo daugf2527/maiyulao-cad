@@ -1,0 +1,13 @@
+[package]
+name = "cad-sidecar"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "L3 sidecar orchestration for maiyulao-cad: multi-sheet ProjectIR join, exploded stroke-OCR client, headless accoreconsole bridge, and pure-Rust read-only AutoLISP probe"
+
+[dependencies]
+acadrust = "0.6.9"
+regex = "1"
+rstar = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
