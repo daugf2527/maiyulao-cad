@@ -73,6 +73,7 @@ struct RawSeg {
     b: [f64; 2],
     layer: String,
     is_wall_layer: bool,
+    from_line: bool,
 }
 
 #[derive(Clone)]
@@ -115,6 +116,97 @@ impl WallStrip {
             && nv >= self.n_min - margin
             && nv <= self.n_max + margin
     }
+
+    fn to_ccw_poly(&self) -> Vec<[f64; 2]> {
+        let p = |t: f64, nv: f64| -> [f64; 2] {
+            [
+                t * self.u[0] + nv * self.n[0],
+                t * self.u[1] + nv * self.n[1],
+            ]
+        };
+        vec![
+            p(self.t_min, self.n_min),
+            p(self.t_max, self.n_min),
+            p(self.t_max, self.n_max),
+            p(self.t_min, self.n_max),
+        ]
+    }
+}
+
+fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    if poly_signed_area(&pts) < 0.0 {
+        pts.reverse();
+    }
+    pts
+}
+
+fn overlay_difference_area_and_pt(
+    subj_ccw: &[[f64; 2]],
+    clips: &[Vec<[f64; 2]>],
+    bb: [f64; 4],
+) -> (f64, Option<[f64; 2]>) {
+    let ox = bb[0];
+    let oy = bb[1];
+    let subj: Vec<Vec<[f64; 2]>> = vec![subj_ccw
+        .iter()
+        .map(|p| [p[0] - ox, p[1] - oy])
+        .collect()];
+    let raw_clips: Vec<Vec<[f64; 2]>> = clips
+        .iter()
+        .filter(|c| c.len() >= 3)
+        .map(|c| {
+            let mut v: Vec<[f64; 2]> = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+            if poly_signed_area(&v) < 0.0 {
+                v.reverse();
+            }
+            v
+        })
+        .collect();
+    if raw_clips.is_empty() {
+        return (poly_signed_area(subj_ccw).abs(), None);
+    }
+    let clip_union = FloatOverlay::<[f64; 2], i64>::from_subj(&raw_clips)
+        .overlay(OverlayRule::Subject, FillRule::NonZero);
+    if clip_union.is_empty() {
+        return (poly_signed_area(subj_ccw).abs(), None);
+    }
+    let mut clip_oriented: Vec<Vec<[f64; 2]>> = Vec::new();
+    for sh in clip_union {
+        for (ri, ring) in sh.into_iter().enumerate() {
+            if ring.len() < 3 {
+                continue;
+            }
+            let mut r = ring;
+            let want_pos = ri == 0;
+            let sa = poly_signed_area(&r);
+            if (want_pos && sa < 0.0) || (!want_pos && sa > 0.0) {
+                r.reverse();
+            }
+            clip_oriented.push(r);
+        }
+    }
+    let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&subj, &clip_oriented)
+        .overlay(OverlayRule::Difference, FillRule::NonZero);
+    let mut sum_net = 0.0_f64;
+    let mut best_shell: Option<(f64, Vec<[f64; 2]>)> = None;
+    for sh in shapes {
+        if sh.is_empty() {
+            continue;
+        }
+        let mut a = poly_signed_area(&sh[0]).abs();
+        for hole in &sh[1..] {
+            a -= poly_signed_area(hole).abs();
+        }
+        let a_pos = a.max(0.0);
+        sum_net += a_pos;
+        if best_shell.as_ref().map(|b| a_pos > b.0).unwrap_or(true) && sh[0].len() >= 3 {
+            let shell_world: Vec<[f64; 2]> =
+                sh[0].iter().map(|p| [p[0] + ox, p[1] + oy]).collect();
+            best_shell = Some((a_pos, shell_world));
+        }
+    }
+    let pt = best_shell.map(|(_, shell)| poly_interior_point(&shell));
+    (sum_net, pt)
 }
 
 fn is_explicit_wall_layer(layer: &str) -> bool {
@@ -375,17 +467,24 @@ fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
 }
 
-fn infer_unit_to_mm(scale_ctx: &DrawingScaleContext) -> (f64, bool) {
+fn infer_unit_to_mm(
+    scale_ctx: &DrawingScaleContext,
+    has_real_texts: bool,
+    note_unit_to_mm: Option<f64>,
+) -> (f64, bool) {
     if let Some(s) = scale_ctx.insunits_to_mm {
         return (s, false);
+    }
+    if let Some(s) = note_unit_to_mm {
+        return (s, true);
     }
     // Heuristic for unitless ($INSUNITS=0) architectural drawings:
     // Meter-scale plans usually have span 5..300 and text height 0.05..1.5;
     // Millimeter-scale plans have span > 1500 and text height >= 20.
     if scale_ctx.sheet_diag <= 400.0 && scale_ctx.median_text_h <= 2.0 {
         (1000.0, true)
-    } else if scale_ctx.sheet_diag <= 1500.0 && scale_ctx.median_text_h <= 15.0 {
-        // Could be cm (10mm) or dm, check text height
+    } else if has_real_texts && scale_ctx.sheet_diag <= 1500.0 && scale_ctx.median_text_h <= 15.0 {
+        // Could be cm (10mm) or m, check text height
         if scale_ctx.median_text_h >= 2.0 {
             (10.0, true)
         } else {
@@ -394,6 +493,42 @@ fn infer_unit_to_mm(scale_ctx: &DrawingScaleContext) -> (f64, bool) {
     } else {
         (1.0, true)
     }
+}
+
+fn text_visual_anchor_wcs(t: &acadrust::entities::Text) -> (f64, f64) {
+    use acadrust::entities::{TextHorizontalAlignment, TextVerticalAlignment};
+    let ap_valid = t.alignment_point.filter(|ap| {
+        ap.x.abs() > 1e-6
+            || ap.y.abs() > 1e-6
+            || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
+    });
+    let pt = match t.horizontal_alignment {
+        TextHorizontalAlignment::Center
+        | TextHorizontalAlignment::Middle
+        | TextHorizontalAlignment::Right => ap_valid.unwrap_or(t.insertion_point),
+        TextHorizontalAlignment::Aligned | TextHorizontalAlignment::Fit => {
+            if let Some(ap) = ap_valid {
+                acadrust::Vector3::new(
+                    0.5 * (t.insertion_point.x + ap.x),
+                    0.5 * (t.insertion_point.y + ap.y),
+                    t.insertion_point.z,
+                )
+            } else {
+                t.insertion_point
+            }
+        }
+        _ => {
+            if matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) {
+                ap_valid.unwrap_or(t.insertion_point)
+            } else {
+                t.insertion_point
+            }
+        }
+    };
+    ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z)
 }
 
 /// Union-find for vertex snapping.
@@ -803,7 +938,29 @@ pub fn extract_virtual_rooms_from_doc(
 
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
     let scale_ctx = DrawingScaleContext::from_doc_and_ents(doc, &ents, &layer_states, &blk_bboxes);
-    let (unit_to_mm, unit_inferred) = infer_unit_to_mm(&scale_ctx);
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(Path::new(file_str)));
+    let mut pre_texts: Vec<String> = Vec::new();
+    for &e in &ents {
+        match e {
+            EntityType::Text(t) if entity_is_visible(e, &layer_states) => {
+                let s = decode_ctx.decode_text(&t.value, "").trim().to_string();
+                if !s.is_empty() {
+                    pre_texts.push(s);
+                }
+            }
+            EntityType::MText(m) if entity_is_visible(e, &layer_states) => {
+                let s = decode_ctx.strip_mtext(&m.value, "").trim().to_string();
+                if !s.is_empty() {
+                    pre_texts.push(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    let note_unit_to_mm = crate::detect_declared_unit_from_texts(pre_texts.iter().map(|s| s.as_str()))
+        .map(|(_, _, len_to_m, _, _)| len_to_m * 1000.0);
+    let (unit_to_mm, unit_inferred) =
+        infer_unit_to_mm(&scale_ctx, !pre_texts.is_empty(), note_unit_to_mm);
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let area_to_m2 = (unit_to_mm / 1000.0).powi(2);
 
@@ -816,9 +973,8 @@ pub fn extract_virtual_rooms_from_doc(
     let min_island_area_cad = 0.02 / area_to_m2.max(1e-12); // >= 0.02 m² (e.g., 150x150 column)
     let max_island_area_cad = 4.0 / area_to_m2.max(1e-12); // <= 4.0 m²
 
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(Path::new(file_str)));
-
     let mut all_segs: Vec<RawSeg> = Vec::new();
+    let mut col_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut door_arcs: Vec<DoorArc> = Vec::new();
     let mut opening_hints: Vec<OpeningHint> = Vec::new();
     let mut room_texts: Vec<RoomText> = Vec::new();
@@ -843,6 +999,7 @@ pub fn extract_virtual_rooms_from_doc(
         min_island_area: f64,
         max_island_area: f64,
         all_segs: &mut Vec<RawSeg>,
+        col_segs: &mut Vec<([f64; 2], [f64; 2])>,
         door_arcs: &mut Vec<DoorArc>,
         opening_hints: &mut Vec<OpeningHint>,
         room_texts: &mut Vec<RoomText>,
@@ -873,15 +1030,21 @@ pub fn extract_virtual_rooms_from_doc(
 
         match e {
             EntityType::Line(ln) => {
-                if !non_wall_ly || is_wall_ly {
-                    let a = xform(ln.start.x, ln.start.y);
-                    let b = xform(ln.end.x, ln.end.y);
+                let is_col = is_column_or_shaft_layer(&layer);
+                let a = xform(ln.start.x, ln.start.y);
+                let b = xform(ln.end.x, ln.end.y);
+                if is_col {
+                    if (b[0] - a[0]).hypot(b[1] - a[1]) >= w_min * 0.25 {
+                        col_segs.push((a, b));
+                    }
+                } else if !non_wall_ly || is_wall_ly {
                     if (b[0] - a[0]).hypot(b[1] - a[1]) >= w_min * 0.4 {
                         all_segs.push(RawSeg {
                             a,
                             b,
                             layer,
                             is_wall_layer: is_wall_ly,
+                            from_line: true,
                         });
                     }
                 }
@@ -903,6 +1066,12 @@ pub fn extract_virtual_rooms_from_doc(
                         if area >= min_island_area && area <= max_island_area && (!non_wall_ly || is_col) {
                             island_polys.push((pts.clone(), is_col));
                         }
+                    } else if is_col {
+                        for win in pts.windows(2) {
+                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) >= w_min * 0.25 {
+                                col_segs.push((win[0], win[1]));
+                            }
+                        }
                     }
                     if (!non_wall_ly || is_wall_ly) && !is_col {
                         let n = pts.len();
@@ -916,6 +1085,7 @@ pub fn extract_virtual_rooms_from_doc(
                                     b,
                                     layer: layer.clone(),
                                     is_wall_layer: is_wall_ly,
+                                    from_line: false,
                                 });
                             }
                         }
@@ -940,6 +1110,12 @@ pub fn extract_virtual_rooms_from_doc(
                         if area >= min_island_area && area <= max_island_area && (!non_wall_ly || is_col) {
                             island_polys.push((pts.clone(), is_col));
                         }
+                    } else if is_col {
+                        for win in pts.windows(2) {
+                            if (win[1][0] - win[0][0]).hypot(win[1][1] - win[0][1]) >= w_min * 0.25 {
+                                col_segs.push((win[0], win[1]));
+                            }
+                        }
                     }
                     if (!non_wall_ly || is_wall_ly) && !is_col {
                         let n = pts.len();
@@ -953,6 +1129,7 @@ pub fn extract_virtual_rooms_from_doc(
                                     b,
                                     layer: layer.clone(),
                                     is_wall_layer: is_wall_ly,
+                                    from_line: false,
                                 });
                             }
                         }
@@ -981,9 +1158,10 @@ pub fn extract_virtual_rooms_from_doc(
             EntityType::Text(t) => {
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
+                    let (ax, ay) = text_visual_anchor_wcs(t);
                     room_texts.push(RoomText {
                         text: txt,
-                        xy: xform(t.insertion_point.x, t.insertion_point.y),
+                        xy: xform(ax, ay),
                     });
                 }
             }
@@ -1001,9 +1179,20 @@ pub fn extract_virtual_rooms_from_doc(
                     if !att.flags.invisible {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();
                         if !txt.is_empty() {
+                            let use_ap = (att.horizontal_alignment
+                                != acadrust::entities::HorizontalAlignment::Left
+                                || att.vertical_alignment
+                                    != acadrust::entities::VerticalAlignment::Baseline)
+                                && (att.alignment_point.x.abs() > 1e-6
+                                    || att.alignment_point.y.abs() > 1e-6);
+                            let pt = if use_ap {
+                                att.alignment_point
+                            } else {
+                                att.insertion_point
+                            };
                             room_texts.push(RoomText {
                                 text: txt,
-                                xy: xform(att.insertion_point.x, att.insertion_point.y),
+                                xy: xform(pt.x, pt.y),
                             });
                         }
                     }
@@ -1067,6 +1256,7 @@ pub fn extract_virtual_rooms_from_doc(
                                 min_island_area,
                                 max_island_area,
                                 all_segs,
+                                col_segs,
                                 door_arcs,
                                 opening_hints,
                                 room_texts,
@@ -1102,6 +1292,7 @@ pub fn extract_virtual_rooms_from_doc(
             min_island_area_cad,
             max_island_area_cad,
             &mut all_segs,
+            &mut col_segs,
             &mut door_arcs,
             &mut opening_hints,
             &mut room_texts,
@@ -1133,12 +1324,14 @@ pub fn extract_virtual_rooms_from_doc(
                             b: [b[0] + n[0] * hw, b[1] + n[1] * hw],
                             layer: te.layer.clone(),
                             is_wall_layer: true,
+                            from_line: false,
                         });
                         all_segs.push(RawSeg {
                             a: [a[0] - n[0] * hw, a[1] - n[1] * hw],
                             b: [b[0] - n[0] * hw, b[1] - n[1] * hw],
                             layer: te.layer.clone(),
                             is_wall_layer: true,
+                            from_line: false,
                         });
                     }
                 }
@@ -1210,6 +1403,8 @@ pub fn extract_virtual_rooms_from_doc(
     let mut wall_strips: Vec<WallStrip> = Vec::new();
     let mut wall_pairs_detected = 0usize;
     let mut max_detected_wall_thick = 0.0_f64;
+    let mut short_pair_cands: Vec<(usize, usize, f64, [f64; 2], [f64; 2], f64, f64, f64, f64)> =
+        Vec::new();
 
     for i in 0..cand_segs.len() {
         let Some((u_i, n_i, _len_i)) = seg_dirs[i] else {
@@ -1277,6 +1472,59 @@ pub fn extract_virtual_rooms_from_doc(
                     n_min: ni_off.min(nj_off),
                     n_max: ni_off.max(nj_off),
                 });
+            } else if overlap >= d_perp * 0.35
+                && ((si.is_wall_layer && sj.is_wall_layer)
+                    || (si.layer.eq_ignore_ascii_case(&sj.layer) && !is_non_wall_layer(&si.layer)))
+            {
+                short_pair_cands.push((i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off));
+            }
+        }
+    }
+
+    // Second pass: promote short corner door nibs (>= 0.35 * d_perp) adjacent to corners/parallel walls
+    let jamb_snap = (w_min * 0.4).max(15.0 * mm_to_unit);
+    if !short_pair_cands.is_empty() {
+        let confirmed_primary = confirmed_wall.clone();
+        let touches_confirmed_corner = |pt: [f64; 2], u_ref: [f64; 2]| -> bool {
+            let env = AABB::from_corners(
+                [pt[0] - jamb_snap * 1.6, pt[1] - jamb_snap * 1.6],
+                [pt[0] + jamb_snap * 1.6, pt[1] + jamb_snap * 1.6],
+            );
+            seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                let k = nb.data;
+                if !confirmed_primary[k] {
+                    return false;
+                }
+                let Some((uk, _, _)) = seg_dirs[k] else {
+                    return false;
+                };
+                let sk = &cand_segs[k];
+                let d = dist_pt_seg(pt, sk.a, sk.b);
+                d <= jamb_snap * 1.5
+                    && ((uk[0] * u_ref[0] + uk[1] * u_ref[1]).abs() < 0.35
+                        || (uk[0] * u_ref[0] + uk[1] * u_ref[1]).abs() > 0.95)
+            })
+        };
+        for (i, j, d_perp, u_i, n_i, ov_lo, ov_hi, ni_off, nj_off) in short_pair_cands {
+            let si = &cand_segs[i];
+            let sj = &cand_segs[j];
+            let corner_adj = touches_confirmed_corner(si.a, u_i)
+                || touches_confirmed_corner(si.b, u_i)
+                || touches_confirmed_corner(sj.a, u_i)
+                || touches_confirmed_corner(sj.b, u_i);
+            if corner_adj {
+                confirmed_wall[i] = true;
+                confirmed_wall[j] = true;
+                wall_pairs_detected += 1;
+                max_detected_wall_thick = max_detected_wall_thick.max(d_perp);
+                wall_strips.push(WallStrip {
+                    u: u_i,
+                    n: n_i,
+                    t_min: ov_lo,
+                    t_max: ov_hi,
+                    n_min: ni_off.min(nj_off),
+                    n_max: ni_off.max(nj_off),
+                });
             }
         }
     }
@@ -1293,7 +1541,6 @@ pub fn extract_virtual_rooms_from_doc(
     }
 
     // Identify jamb caps (short perpendicular end-caps connecting paired wall ends)
-    let jamb_snap = (w_min * 0.4).max(15.0 * mm_to_unit);
     let mut is_jamb_cap: Vec<bool> = vec![false; cand_segs.len()];
     let confirmed_indices: Vec<usize> = (0..cand_segs.len()).filter(|&i| confirmed_wall[i]).collect();
     for i in 0..cand_segs.len() {
@@ -1527,13 +1774,46 @@ pub fn extract_virtual_rooms_from_doc(
                     n_min: tr.n_off.min(signed_n),
                     n_max: tr.n_off.max(signed_n),
                 });
+            } else {
+                // Continuous opposite wall face across doorway gap
+                for (oi, otr) in tracks.iter().enumerate() {
+                    if oi == gap.track_idx {
+                        continue;
+                    }
+                    let dot = tr.u[0] * otr.u[0] + tr.u[1] * otr.u[1];
+                    if dot.abs() < track_cos_tol {
+                        continue;
+                    }
+                    let signed_n = if dot >= 0.0 { otr.n_off } else { -otr.n_off };
+                    let dn = (tr.n_off - signed_n).abs();
+                    if dn < w_min || dn > w_max {
+                        continue;
+                    }
+                    let covered = otr.spans.iter().any(|&(st0, st1, _, _)| {
+                        let (ot0, ot1) = if dot >= 0.0 { (st0, st1) } else { (-st1, -st0) };
+                        let ov = ot1.min(gap.t1) - ot0.max(gap.t0);
+                        ov >= gap.span * 0.5
+                    });
+                    if covered {
+                        bridge_strips.push(WallStrip {
+                            u: tr.u,
+                            n: tr.n,
+                            t_min: gap.t0,
+                            t_max: gap.t1,
+                            n_min: tr.n_off.min(signed_n),
+                            n_max: tr.n_off.max(signed_n),
+                        });
+                        break;
+                    }
+                }
             }
         }
     }
 
     // T-junction corner doorway bridging: free wall track end facing a perpendicular wall
     // across a doorway gap corroborated by a door arc or opening block.
-    for tr in &tracks {
+    let mut t_junction_bridges: Vec<(usize, f64, f64)> = Vec::new();
+    for (ti, tr) in tracks.iter().enumerate() {
         for &(t_lo, t_hi, p_lo, p_hi) in &tr.spans {
             for (end_pt, dir_sign) in [(p_lo, -1.0_f64), (p_hi, 1.0_f64)] {
                 let ray_dir = [tr.u[0] * dir_sign, tr.u[1] * dir_sign];
@@ -1585,16 +1865,110 @@ pub fn extract_virtual_rooms_from_doc(
                         || has_opening_hint_near(end_pt, hit_pt)
                     {
                         virtual_bridges.push((end_pt, hit_pt));
+                        let te0 = end_pt[0] * tr.u[0] + end_pt[1] * tr.u[1];
+                        let te1 = hit_pt[0] * tr.u[0] + hit_pt[1] * tr.u[1];
+                        t_junction_bridges.push((ti, te0.min(te1), te0.max(te1)));
                     }
                 }
             }
         }
     }
 
+    // Push T-junction corner doorway bridge strips into `bridge_strips` so wide (>=2.0m)
+    // corner thresholds between parallel wall tracks aren't emitted as fake rooms.
+    for &(ti, bt_lo, bt_hi) in &t_junction_bridges {
+        let tr = &tracks[ti];
+        let b_span = (bt_hi - bt_lo).max(1e-6);
+        for (oi, otr) in tracks.iter().enumerate() {
+            if oi == ti {
+                continue;
+            }
+            let dot = tr.u[0] * otr.u[0] + tr.u[1] * otr.u[1];
+            if dot.abs() < track_cos_tol {
+                continue;
+            }
+            let signed_n = if dot >= 0.0 { otr.n_off } else { -otr.n_off };
+            let dn = (tr.n_off - signed_n).abs();
+            if dn < w_min || dn > w_max {
+                continue;
+            }
+            let overlaps_other_bridge = t_junction_bridges.iter().any(|&(oti, ob_lo, ob_hi)| {
+                if oti != oi {
+                    return false;
+                }
+                let (ot0, ot1) = if dot >= 0.0 {
+                    (ob_lo, ob_hi)
+                } else {
+                    (-ob_hi, -ob_lo)
+                };
+                (ot1.min(bt_hi) - ot0.max(bt_lo)) >= b_span * 0.5
+            });
+            let overlaps_other_span = otr.spans.iter().any(|&(st0, st1, _, _)| {
+                let (ot0, ot1) = if dot >= 0.0 { (st0, st1) } else { (-st1, -st0) };
+                (ot1.min(bt_hi) - ot0.max(bt_lo)) >= b_span * 0.5
+            });
+            if overlaps_other_bridge || overlaps_other_span {
+                bridge_strips.push(WallStrip {
+                    u: tr.u,
+                    n: tr.n,
+                    t_min: bt_lo,
+                    t_max: bt_hi,
+                    n_min: tr.n_off.min(signed_n),
+                    n_max: tr.n_off.max(signed_n),
+                });
+            }
+        }
+    }
+
     wall_strips.extend(bridge_strips);
 
+    let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
+    let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
+
+    // Extract closed 4-LINE / small stitched-segment obstacle cycles on column/wall layers into `island_polys`
+    if col_segs.len() >= 3 {
+        let col_graph: Vec<([f64; 2], [f64; 2], bool)> =
+            col_segs.iter().map(|&(a, b)| (a, b, false)).collect();
+        for (pts, _) in extract_planar_minimal_faces(&col_graph, snap_tol, min_seg_len) {
+            let area = poly_signed_area(&pts).abs();
+            if area >= min_island_area_cad && area <= max_island_area_cad {
+                island_polys.push((pts, true));
+            }
+        }
+    }
+    let unconf_line_graph: Vec<([f64; 2], [f64; 2], bool)> = cand_segs
+        .iter()
+        .enumerate()
+        .filter(|&(i, s)| s.from_line && !confirmed_wall[i] && !is_jamb_cap[i])
+        .map(|(_, s)| (s.a, s.b, false))
+        .collect();
+    if unconf_line_graph.len() >= 3 {
+        for (pts, _) in extract_planar_minimal_faces(&unconf_line_graph, snap_tol, min_seg_len) {
+            let area = poly_signed_area(&pts).abs();
+            if area >= min_island_area_cad && area <= max_island_area_cad {
+                let bb = poly_bbox(&pts);
+                let has_text_inside = room_texts.iter().any(|rt| {
+                    rt.xy[0] >= bb[0]
+                        && rt.xy[0] <= bb[2]
+                        && rt.xy[1] >= bb[1]
+                        && rt.xy[1] <= bb[3]
+                        && point_in_poly(rt.xy, &pts)
+                });
+                let has_opening_inside = opening_hints.iter().any(|oh| {
+                    oh.bbox[2] >= bb[0]
+                        && oh.bbox[0] <= bb[2]
+                        && oh.bbox[3] >= bb[1]
+                        && oh.bbox[1] <= bb[3]
+                });
+                if !has_text_inside && !has_opening_inside {
+                    island_polys.push((pts, false));
+                }
+            }
+        }
+    }
+
     // ========================================================================
-    // Step 3: Planar Noding, Minimal Face Extraction, Wall Strip Rejection & Island Subtraction
+    // Step 3: Planar Noding, Minimal Face Extraction, Containment Hierarchy & Subtraction
     // ========================================================================
     let mut graph_segs: Vec<([f64; 2], [f64; 2], bool)> = Vec::new();
     for (i, s) in cand_segs.iter().enumerate() {
@@ -1606,83 +1980,126 @@ pub fn extract_virtual_rooms_from_doc(
         graph_segs.push((a, b, true));
     }
 
-    let snap_tol = (w_min * 0.15).clamp(2.0 * mm_to_unit, 20.0 * mm_to_unit);
-    let min_seg_len = (1.0 * mm_to_unit).max(1e-5);
     let raw_faces = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len);
 
-    // Filter out wall-thickness strips and tiny pockets, keep true interior rooms.
-    let strip_margin = (w_min * 0.12).max(5.0 * mm_to_unit);
-    let wall_thick_ref = max_detected_wall_thick.max(w_min);
-    let mut kept_rooms_raw: Vec<(Vec<[f64; 2]>, usize, f64)> = Vec::new();
+    struct CandFace {
+        pts: Vec<[f64; 2]>,
+        vcount: usize,
+        gross_area: f64,
+        perim: f64,
+        bb: [f64; 4],
+        interior_pt: [f64; 2],
+    }
 
-    for (pts, vcount) in raw_faces {
-        let area = poly_signed_area(&pts).abs();
-        if area < min_room_area_cad {
+    let mut cand_faces: Vec<CandFace> = Vec::with_capacity(raw_faces.len());
+    for (pts_raw, vcount) in raw_faces {
+        let pts = ensure_ccw(pts_raw);
+        let gross_area = poly_signed_area(&pts).abs();
+        if gross_area < min_island_area_cad {
             continue;
         }
         let perim = poly_perimeter(&pts);
         if perim <= 1e-6 {
             continue;
         }
-        // Hydraulic half-width: for a long strip of thickness W, 2*A/P ~= W.
-        // For a 200mm wall strip, 2*A/P ~= 190mm <= 1.2 * wall_thick_ref.
-        // For even a tiny 1200x1200mm bathroom, 2*A/P = 600mm >> wall_thick_ref.
-        let approx_width = 2.0 * area / perim;
-        let sample_pt = poly_interior_point(&pts);
-        let inside_wall_strip = wall_strips
-            .iter()
-            .any(|ws| ws.contains_point(sample_pt, strip_margin));
-
-        // Additional multi-point wall strip check: if the polygon is narrow AND majority of edge
-        // midpoints shifted slightly inward fall inside detected double-wall strips, reject it.
-        let narrow_strip = approx_width <= wall_thick_ref * 1.15;
-        if inside_wall_strip && approx_width <= wall_thick_ref * 1.6 {
-            continue;
-        }
-        if narrow_strip {
-            // Check how many vertices lie on the perimeter of wall strips
-            let mut in_hits = 0usize;
-            let mut total_checks = 0usize;
-            for win in pts.windows(2).take(16) {
-                let mx = 0.5 * (win[0][0] + win[1][0]);
-                let my = 0.5 * (win[0][1] + win[1][1]);
-                let dx = win[1][0] - win[0][0];
-                let dy = win[1][1] - win[0][1];
-                let l = dx.hypot(dy);
-                if l > 1e-6 {
-                    // For CCW ring, inward normal is (-dy/l, dx/l)
-                    let probe = [mx - dy / l * (wall_thick_ref * 0.2), my + dx / l * (wall_thick_ref * 0.2)];
-                    total_checks += 1;
-                    if wall_strips.iter().any(|ws| ws.contains_point(probe, strip_margin)) {
-                        in_hits += 1;
-                    }
-                }
-            }
-            if total_checks > 0 && in_hits * 2 >= total_checks {
-                continue;
-            }
-        }
-        kept_rooms_raw.push((pts, vcount, area));
+        let bb = poly_bbox(&pts);
+        let interior_pt = poly_interior_point(&pts);
+        cand_faces.push(CandFace {
+            pts,
+            vcount,
+            gross_area,
+            perim,
+            bb,
+            interior_pt,
+        });
     }
 
-    // Sort rooms deterministically by area descending, then centroid (y desc, x asc)
-    kept_rooms_raw.sort_by(|a, b| {
-        b.2.total_cmp(&a.2).then_with(|| {
-            let ca = poly_centroid(&a.0);
-            let cb = poly_centroid(&b.0);
-            cb[1].total_cmp(&ca[1]).then_with(|| ca[0].total_cmp(&cb[0]))
-        })
-    });
+    // Build strict geometric containment hierarchy across ALL positive-area candidate faces.
+    let nf = cand_faces.len();
+    let mut contains: Vec<Vec<bool>> = vec![vec![false; nf]; nf];
+    for f in 0..nf {
+        let f_bb = cand_faces[f].bb;
+        for c in 0..nf {
+            if c == f || cand_faces[c].gross_area >= cand_faces[f].gross_area - min_island_area_cad * 0.1 {
+                continue;
+            }
+            let c_bb = cand_faces[c].bb;
+            if c_bb[0] < f_bb[0] - snap_tol
+                || c_bb[2] > f_bb[2] + snap_tol
+                || c_bb[1] < f_bb[1] - snap_tol
+                || c_bb[3] > f_bb[3] + snap_tol
+            {
+                continue;
+            }
+            if point_in_poly(cand_faces[c].interior_pt, &cand_faces[f].pts) {
+                contains[f][c] = true;
+            }
+        }
+    }
 
-    // Build final VirtualRooms with interior column/shaft island subtraction (i_overlay) & semantic binding
-    let mut virtual_rooms: Vec<VirtualRoom> = Vec::with_capacity(kept_rooms_raw.len());
-    for (pts, vcount, gross_area) in kept_rooms_raw {
-        let bb = poly_bbox(&pts);
-        // Find strictly enclosed interior column/shaft islands
+    let mut direct_children: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    for f in 0..nf {
+        for c in 0..nf {
+            if !contains[f][c] {
+                continue;
+            }
+            let has_mid = (0..nf).any(|m| m != f && m != c && contains[f][m] && contains[m][c]);
+            if !has_mid {
+                direct_children[f].push(c);
+            }
+        }
+    }
+
+    let strip_margin = (w_min * 0.12).max(5.0 * mm_to_unit);
+    let wall_thick_ref = max_detected_wall_thick.max(w_min);
+    let strip_polys: Vec<([f64; 4], Vec<[f64; 2]>)> = wall_strips
+        .iter()
+        .map(|ws| {
+            let p = ws.to_ccw_poly();
+            (poly_bbox(&p), p)
+        })
+        .collect();
+
+    struct KeptRoom {
+        pts: Vec<[f64; 2]>,
+        vcount: usize,
+        net_area: f64,
+        perim: f64,
+        bb: [f64; 4],
+        centroid: [f64; 2],
+        direct_child_polys: Vec<Vec<[f64; 2]>>,
+        enclosed_islands: Vec<Vec<[f64; 2]>>,
+        subtracted_count: usize,
+    }
+
+    let mut kept_rooms: Vec<KeptRoom> = Vec::new();
+    for f in 0..nf {
+        let cf = &cand_faces[f];
+        if cf.gross_area < min_room_area_cad {
+            continue;
+        }
+        let bb = cf.bb;
+        let child_polys: Vec<Vec<[f64; 2]>> = direct_children[f]
+            .iter()
+            .map(|&ci| cand_faces[ci].pts.clone())
+            .collect();
+        let overlapping_strips: Vec<Vec<[f64; 2]>> = strip_polys
+            .iter()
+            .filter(|(sbb, _)| {
+                sbb[2] >= bb[0] - snap_tol
+                    && sbb[0] <= bb[2] + snap_tol
+                    && sbb[3] >= bb[1] - snap_tol
+                    && sbb[1] <= bb[3] + snap_tol
+            })
+            .map(|(_, sp)| sp.clone())
+            .collect();
+
+        // Find strictly enclosed interior column/shaft islands NOT already inside a direct child face
         let mut enclosed_islands: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut seen_island_keys: HashSet<(i64, i64, i64)> = HashSet::new();
         for (ipoly, _is_col) in &island_polys {
             let iarea = poly_signed_area(ipoly).abs();
-            if iarea >= gross_area * 0.35 || iarea < min_island_area_cad {
+            if iarea >= cf.gross_area * 0.35 || iarea < min_island_area_cad {
                 continue;
             }
             let ibb = poly_bbox(ipoly);
@@ -1694,55 +2111,137 @@ pub fn extract_virtual_rooms_from_doc(
                 continue;
             }
             let ic = poly_interior_point(ipoly);
-            if point_in_poly(ic, &pts) {
+            if !point_in_poly(ic, &cf.pts) {
+                continue;
+            }
+            if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
+                continue;
+            }
+            let key = (
+                (ic[0] / snap_tol.max(1e-3)).round() as i64,
+                (ic[1] / snap_tol.max(1e-3)).round() as i64,
+                (iarea / min_island_area_cad.max(1e-6)).round() as i64,
+            );
+            if seen_island_keys.insert(key) {
                 enclosed_islands.push(ipoly.clone());
             }
         }
 
-        let subtracted_islands = enclosed_islands.len();
-        let net_area_cad = if enclosed_islands.is_empty() {
-            gross_area
+        let mut base_clips: Vec<Vec<[f64; 2]>> =
+            Vec::with_capacity(child_polys.len() + overlapping_strips.len());
+        base_clips.extend(child_polys.iter().cloned());
+        base_clips.extend(overlapping_strips);
+
+        let (area_after_walls_children, pt_base) = if base_clips.is_empty() {
+            (cf.gross_area, None)
         } else {
-            // Shift locally to avoid float precision issues in i_overlay
-            let ox = bb[0];
-            let oy = bb[1];
-            let subj: Vec<Vec<[f64; 2]>> = vec![pts
-                .iter()
-                .map(|p| [p[0] - ox, p[1] - oy])
-                .collect()];
-            let clip: Vec<Vec<[f64; 2]>> = enclosed_islands
-                .iter()
-                .map(|ip| ip.iter().map(|p| [p[0] - ox, p[1] - oy]).collect())
-                .collect();
-            let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&subj, &clip)
-                .overlay(OverlayRule::Difference, FillRule::EvenOdd);
-            let mut sum_net = 0.0_f64;
-            for sh in shapes {
-                if sh.is_empty() {
-                    continue;
-                }
-                let mut a = poly_signed_area(&sh[0]).abs();
-                for hole in &sh[1..] {
-                    a -= poly_signed_area(hole).abs();
-                }
-                sum_net += a.max(0.0);
-            }
-            if sum_net > 0.0 { sum_net } else { gross_area }
+            overlay_difference_area_and_pt(&cf.pts, &base_clips, bb)
         };
 
-        let centroid = poly_interior_point(&pts);
-        let perim = poly_perimeter(&pts);
+        let (net_area_cad, pt_net) = if enclosed_islands.is_empty() {
+            (area_after_walls_children, pt_base)
+        } else {
+            let mut all_clips = base_clips;
+            all_clips.extend(enclosed_islands.iter().cloned());
+            overlay_difference_area_and_pt(&cf.pts, &all_clips, bb)
+        };
 
-        // Bind interior room texts (excluding texts sitting inside subtracted islands)
+        if net_area_cad < min_room_area_cad {
+            continue;
+        }
+
+        // Discard annular wall-flesh rings and narrow wall strips after subtracting
+        // directly-contained inner faces and wall strips.
+        let net_perim_ratio = net_area_cad / cf.perim;
+        if net_perim_ratio <= 0.75 * wall_thick_ref {
+            continue;
+        }
+        let eroded_by_walls_or_children = !child_polys.is_empty()
+            || (cf.gross_area - area_after_walls_children) > cf.gross_area * 0.25;
+        if eroded_by_walls_or_children && net_perim_ratio <= 350.0 * mm_to_unit {
+            continue;
+        }
+
+        let approx_width = 2.0 * net_area_cad / cf.perim;
+        let sample_pt = pt_net.unwrap_or(cf.interior_pt);
+        let inside_wall_strip = wall_strips
+            .iter()
+            .any(|ws| ws.contains_point(sample_pt, strip_margin));
+        let narrow_strip = approx_width <= wall_thick_ref * 1.15;
+        if inside_wall_strip && approx_width <= wall_thick_ref * 1.6 {
+            continue;
+        }
+        if narrow_strip {
+            let mut in_hits = 0usize;
+            let mut total_checks = 0usize;
+            for win in cf.pts.windows(2).take(16) {
+                let mx = 0.5 * (win[0][0] + win[1][0]);
+                let my = 0.5 * (win[0][1] + win[1][1]);
+                let dx = win[1][0] - win[0][0];
+                let dy = win[1][1] - win[0][1];
+                let l = dx.hypot(dy);
+                if l > 1e-6 {
+                    let probe = [
+                        mx - dy / l * (wall_thick_ref * 0.2),
+                        my + dx / l * (wall_thick_ref * 0.2),
+                    ];
+                    total_checks += 1;
+                    if wall_strips.iter().any(|ws| ws.contains_point(probe, strip_margin)) {
+                        in_hits += 1;
+                    }
+                }
+            }
+            if total_checks > 0 && in_hits * 2 >= total_checks {
+                continue;
+            }
+        }
+
+        let centroid = if child_polys.is_empty() && enclosed_islands.is_empty() {
+            cf.interior_pt
+        } else {
+            pt_net.unwrap_or(cf.interior_pt)
+        };
+        let subtracted_count = child_polys.len() + enclosed_islands.len();
+        kept_rooms.push(KeptRoom {
+            pts: cf.pts.clone(),
+            vcount: cf.vcount,
+            net_area: net_area_cad,
+            perim: cf.perim,
+            bb,
+            centroid,
+            direct_child_polys: child_polys,
+            enclosed_islands,
+            subtracted_count,
+        });
+    }
+
+    // Sort rooms deterministically by net area descending, then centroid (y desc, x asc)
+    kept_rooms.sort_by(|a, b| {
+        b.net_area.total_cmp(&a.net_area).then_with(|| {
+            b.centroid[1]
+                .total_cmp(&a.centroid[1])
+                .then_with(|| a.centroid[0].total_cmp(&b.centroid[0]))
+        })
+    });
+
+    // Build final VirtualRooms with semantic binding
+    let mut virtual_rooms: Vec<VirtualRoom> = Vec::with_capacity(kept_rooms.len());
+    for kr in kept_rooms {
+        let bb = kr.bb;
+        let centroid = kr.centroid;
+
+        // Bind interior room texts (excluding texts sitting inside subtracted islands or direct inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
         for rt in &room_texts {
             if rt.xy[0] < bb[0] || rt.xy[0] > bb[2] || rt.xy[1] < bb[1] || rt.xy[1] > bb[3] {
                 continue;
             }
-            if !point_in_poly(rt.xy, &pts) {
+            if !point_in_poly(rt.xy, &kr.pts) {
                 continue;
             }
-            if enclosed_islands.iter().any(|ip| point_in_poly(rt.xy, ip)) {
+            if kr.enclosed_islands.iter().any(|ip| point_in_poly(rt.xy, ip))
+                || kr.direct_child_polys.iter().any(|cp| point_in_poly(rt.xy, cp))
+            {
                 continue;
             }
             let sc = is_room_name_candidate(&rt.text);
@@ -1764,20 +2263,20 @@ pub fn extract_virtual_rooms_from_doc(
         }
 
         let axis_location = axis_grid.and_then(|g| format_room_axis_location(g, centroid, bb));
-        let area_m2 = Some(r3(net_area_cad * area_to_m2));
+        let area_m2 = Some(r3(kr.net_area * area_to_m2));
 
         virtual_rooms.push(VirtualRoom {
             id: virtual_rooms.len() + 1,
             name,
             labels,
-            area_cad: r2(net_area_cad),
+            area_cad: r2(kr.net_area),
             area_m2,
-            perimeter_cad: r2(perim),
+            perimeter_cad: r2(kr.perim),
             centroid: [r2(centroid[0]), r2(centroid[1])],
             bbox: [r2(bb[0]), r2(bb[1]), r2(bb[2]), r2(bb[3])],
-            vertices: pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect(),
-            virtual_bridges_used: vcount,
-            subtracted_islands,
+            vertices: kr.pts.iter().map(|p| [r2(p[0]), r2(p[1])]).collect(),
+            virtual_bridges_used: kr.vcount,
+            subtracted_islands: kr.subtracted_count,
             axis_location,
         });
     }
@@ -1958,5 +2457,60 @@ mod tests {
         };
         let rep3 = extract_virtual_rooms_from_doc(&doc, "room_ax.dxf", "Model", false, Some(&grid)).unwrap();
         assert_eq!(rep3.virtual_rooms[0].axis_location.as_deref(), Some("1-2轴 × A-B轴"));
+    }
+
+    #[test]
+    fn test_disconnected_core_and_four_line_column_subtraction() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+
+        let add_closed_wall = |doc: &mut CadDocument, coords: &[(f64, f64)]| {
+            let mut poly = LwPolyline::new();
+            poly.common.layer = "WALL".to_string();
+            poly.is_closed = true;
+            for &(x, y) in coords {
+                poly.vertices.push(LwVertex::new(Vector2::new(x, y)));
+            }
+            doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        };
+
+        // 10m x 10m office with 200mm double-line perimeter
+        add_closed_wall(&mut doc, &[(0.0, 0.0), (10000.0, 0.0), (10000.0, 10000.0), (0.0, 10000.0)]);
+        add_closed_wall(&mut doc, &[(-200.0, -200.0), (10200.0, -200.0), (10200.0, 10200.0), (-200.0, 10200.0)]);
+        // Disconnected 3m x 3m core (outer 3.4m x 3.4m = 11.56 m², inner 3m x 3m = 9.0 m²)
+        add_closed_wall(&mut doc, &[(3300.0, 3300.0), (6700.0, 3300.0), (6700.0, 6700.0), (3300.0, 6700.0)]);
+        add_closed_wall(&mut doc, &[(3500.0, 3500.0), (6500.0, 3500.0), (6500.0, 6500.0), (3500.0, 6500.0)]);
+
+        // 600x600mm (0.36 m²) column drawn as 4 LINEs on S-COL
+        for ((x0, y0), (x1, y1)) in [
+            ((1000.0, 1000.0), (1600.0, 1000.0)),
+            ((1600.0, 1000.0), (1600.0, 1600.0)),
+            ((1600.0, 1600.0), (1000.0, 1600.0)),
+            ((1000.0, 1600.0), (1000.0, 1000.0)),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "S-COL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+
+        doc.add_entity(EntityType::Text(
+            Text::with_value("办公区".to_string(), Vector3::new(1500.0, 8000.0, 0.0))
+                .with_height(250.0),
+        ))
+        .unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("核心筒".to_string(), Vector3::new(4500.0, 4800.0, 0.0))
+                .with_height(250.0),
+        ))
+        .unwrap();
+
+        let rep = extract_virtual_rooms_from_doc(&doc, "office_core.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 2, "rooms={:?}", rep.virtual_rooms);
+        let office = rep.virtual_rooms.iter().find(|r| r.name.as_deref() == Some("办公区")).expect("office");
+        let core = rep.virtual_rooms.iter().find(|r| r.name.as_deref() == Some("核心筒")).expect("core");
+        assert!((office.area_m2.unwrap() - 88.08).abs() < 0.05, "office={:?}", office);
+        assert!((core.area_m2.unwrap() - 9.0).abs() < 0.05, "core={:?}", core);
+        let total = rep.virtual_rooms_total_area_m2.unwrap();
+        assert!((total - 97.08).abs() < 0.1 && total < 100.0, "total={total}");
     }
 }

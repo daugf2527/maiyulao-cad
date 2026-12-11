@@ -719,11 +719,70 @@ struct ExtractedDimInfo {
     raw_text: String,
     dim_kind: &'static str, // "linear" | "diameter" | "radius" | "chamfer" | "angular"
     nominal_mm: f64,
+    shorter_leg_mm: Option<f64>,
+    ang_leg1: Option<([f64; 2], [f64; 2])>,
+    ang_leg2: Option<([f64; 2], [f64; 2])>,
     explicit_tol: Option<(f64, f64)>, // (upper_dev_mm, lower_dev_mm)
     has_iso286_fit: bool,
+    is_thread: bool,
     is_reference: bool,
     xy: [f64; 2],
     layer: String,
+}
+
+fn normalize_gdt_diameter_signs(raw: &str) -> String {
+    raw.replace('\u{2205}', "⌀")
+        .replace('ø', "⌀")
+        .replace('φ', "⌀")
+        .replace("%%c", "⌀")
+        .replace("%%C", "⌀")
+}
+
+fn is_chamfer_dim_override(txt: &str) -> Option<f64> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)^\s*(?:\d+\s*[-x×]\s*)?C(\d+(?:\.\d+)?)(?:\s*[x×]\s*45\s*[°度]?)?\s*$")
+                .ok()
+        })
+        .as_ref()?;
+    let caps = re.captures(txt.trim())?;
+    let sz: f64 = caps.get(1)?.as_str().parse().ok()?;
+    if sz > 0.0 && sz <= 12.0 {
+        Some(sz)
+    } else {
+        None
+    }
+}
+
+fn is_thread_dim_override(txt: &str) -> bool {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| {
+            Regex::new(r"(?i)^\s*(?:\d+\s*[-x×]\s*)?(?:M\d+(?:\.\d+)?(?:[x×]\d+(?:\.\d+)?)?(?:-[4-8][A-Za-z])?|Tr\d+[x×]\d+(?:\.\d+)?|G\s*\d+/\d+|NPT\s*\d+/\d+)\s*$")
+                .ok()
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    let trimmed = txt.trim();
+    if !re.is_match(trimmed) {
+        return false;
+    }
+    if let Some(rest) = trimmed
+        .to_ascii_uppercase()
+        .split('M')
+        .nth(1)
+    {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(d_val) = digits.parse::<u32>() {
+            if d_val == 0 || d_val > 120 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Standard ISO 1302 / GB/T 131 surface roughness Ra/Rz preferred numeric series (µm).
@@ -738,7 +797,8 @@ fn is_standard_roughness_value(val: f64) -> bool {
 
 /// Parse a standalone roughness numeric token (e.g. `"1.6"`, `"3.2"`, `"Ra 0.8"`, `"Rz6.3"`)
 /// near a stroked roughness checkmark.
-fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64)> {
+/// Returns `(parameter, value_um, strict_integer_tick)`.
+fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64, bool)> {
     let trimmed = txt.trim();
     if trimmed.is_empty() || trimmed.len() > 16 {
         return None;
@@ -748,20 +808,31 @@ fn parse_stroked_roughness_label(txt: &str) -> Option<(String, f64)> {
         .get_or_init(|| Regex::new(r"(?i)^\s*(Ra|Rz|Ry)?\s*[=:]?\s*(\d+(?:\.\d+)?)\s*$").ok())
         .as_ref()?;
     let caps = re.captures(trimmed)?;
-    let val: f64 = caps.get(2)?.as_str().parse().ok()?;
+    let num_str = caps.get(2)?.as_str();
+    let val: f64 = num_str.parse().ok()?;
     let explicit_param = caps.get(1).map(|m| match m.as_str().to_ascii_lowercase().as_str() {
         "ra" => "Ra".to_string(),
         "rz" => "Rz".to_string(),
         _ => "Ry".to_string(),
     });
-    if explicit_param.is_some() {
+    if let Some(param) = explicit_param {
         if val > 0.0 && val <= 1000.0 {
-            return Some((explicit_param.unwrap(), val));
+            return Some((param, val, false));
         }
         return None;
     }
-    if is_standard_roughness_value(val) {
-        Some(("Ra".to_string(), val))
+    // Without an explicit Ra/Rz/Ry prefix:
+    // NEVER accept bare single-digit integers like "1", "2", "4", "5", "8".
+    // Only accept canonical decimal ISO 1302 values (with non-zero fractional part),
+    // or "25" / "50" / "100" strictly when accompanied by a closed-triangle / [52..68] deg tick.
+    if matches!(num_str, "25" | "50" | "100") {
+        return Some(("Ra".to_string(), val, true));
+    }
+    if num_str.contains('.')
+        && (val - val.round()).abs() > 1e-6
+        && is_standard_roughness_value(val)
+    {
+        Some(("Ra".to_string(), val, false))
     } else {
         None
     }
@@ -808,6 +879,19 @@ fn parse_explicit_dim_tolerance(txt: &str) -> Option<(f64, f64)> {
     None
 }
 
+fn is_roughness_ignored_layer(layer: &str) -> bool {
+    let up = layer.trim().to_ascii_uppercase();
+    up.starts_with("WALL")
+        || up.contains("-WALL")
+        || up.starts_with("AXIS")
+        || up.starts_with("GRID")
+        || up.starts_with("BORDER")
+        || up.starts_with("FRAME")
+        || layer.contains('墙')
+        || layer.contains('轴')
+        || layer.contains("图框")
+}
+
 /// Detect 2-4 stroke hand-drawn surface roughness checkmarks (ISO 1302 / GB/T 131):
 /// a characteristic ~60° asymmetric V-tick (short leg + ~2x long leg + optional horizontal shelf
 /// or closed triangle bar) paired with a nearby standard roughness number (`0.4, 0.8, 1.6, 3.2...`).
@@ -823,10 +907,13 @@ fn detect_stroked_roughness(
     let max_arm_len = (median_text_h * 25.0).max(40.0);
     let min_arm_len = (median_text_h * 0.45).max(0.5);
 
-    // Filter candidate short/medium strokes to keep RTree tight
+    // Filter candidate short/medium strokes (excluding wall/grid/border layers) to keep RTree tight
     let cands: Vec<&McadStrokeSeg> = strokes
         .iter()
         .filter(|s| {
+            if is_roughness_ignored_layer(&s.layer) {
+                return false;
+            }
             let l = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
             l >= min_arm_len && l <= max_arm_len
         })
@@ -834,6 +921,42 @@ fn detect_stroked_roughness(
     if cands.len() < 2 {
         return Vec::new();
     }
+
+    let long_nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = strokes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let l = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+            l > max_arm_len || is_roughness_ignored_layer(&s.layer)
+        })
+        .map(|(i, s)| {
+            GeomWithData::new(
+                Rectangle::from_corners(
+                    [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                    [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                ),
+                i,
+            )
+        })
+        .collect();
+    let long_tree = RTree::bulk_load(long_nodes);
+    let touches_long_line: Vec<bool> = cands
+        .iter()
+        .map(|s| {
+            let l = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+            let tol = (l * 0.15).clamp(0.15, 2.5);
+            let env = AABB::from_corners(
+                [s.a[0].min(s.b[0]) - tol, s.a[1].min(s.b[1]) - tol],
+                [s.a[0].max(s.b[0]) + tol, s.a[1].max(s.b[1]) + tol],
+            );
+            long_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                let ls = &strokes[nb.data];
+                let d1 = crate::domains::arrow_attr::dist_pt_seg_pub(s.a, ls.a, ls.b);
+                let d2 = crate::domains::arrow_attr::dist_pt_seg_pub(s.b, ls.a, ls.b);
+                d1 <= tol || d2 <= tol
+            })
+        })
+        .collect();
 
     let nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = cands
         .iter()
@@ -851,12 +974,12 @@ fn detect_stroked_roughness(
     let tree = RTree::bulk_load(nodes);
 
     // Pre-filter candidate roughness numeric texts
-    let rough_texts: Vec<(usize, String, f64)> = text_items
+    let rough_texts: Vec<(usize, String, f64, bool)> = text_items
         .iter()
         .enumerate()
         .filter_map(|(i, (txt, _, _, _, _))| {
-            let (param, val) = parse_stroked_roughness_label(txt)?;
-            Some((i, param, val))
+            let (param, val, strict_tick) = parse_stroked_roughness_label(txt)?;
+            Some((i, param, val, strict_tick))
         })
         .collect();
     if rough_texts.is_empty() {
@@ -907,8 +1030,8 @@ fn detect_stroked_roughness(
                 (lb, la, ob, oa)
             };
             let ratio = l_long / l_short.max(1e-9);
-            // Standard ISO 1302 tick has long_leg ≈ 2 * short_leg (allow 1.45..3.0)
-            if !(1.45..=3.0).contains(&ratio) {
+            // Standard ISO 1302 tick has long_leg ≈ 2 * short_leg (allow 1.45..3.2)
+            if !(1.45..=3.2).contains(&ratio) {
                 continue;
             }
             let vs = [(p_short[0] - v_tip[0]) / l_short, (p_short[1] - v_tip[1]) / l_short];
@@ -920,7 +1043,7 @@ fn detect_stroked_roughness(
                 continue;
             }
 
-            // Optional 3rd stroke: horizontal/shelf line attached at p_long OR closed bar from p_short
+            // Optional 3rd stroke: horizontal/shelf line attached at p_long OR closed triangle bar from p_short
             let shelf_snap = (l_short * 0.25).max(snap);
             let shelf_env = AABB::from_corners(
                 [p_long[0] - shelf_snap, p_long[1] - shelf_snap],
@@ -943,6 +1066,26 @@ fn detect_stroked_roughness(
                     break;
                 }
             }
+            let tri_env = AABB::from_corners(
+                [p_short[0] - shelf_snap, p_short[1] - shelf_snap],
+                [p_short[0] + shelf_snap, p_short[1] + shelf_snap],
+            );
+            let has_closed_triangle = tree.locate_in_envelope_intersecting(tri_env).any(|tnode| {
+                let k = tnode.data;
+                if k == i || k == j {
+                    return false;
+                }
+                let sc = cands[k];
+                let d_sa = (sc.a[0] - p_short[0]).hypot(sc.a[1] - p_short[1]);
+                let d_sb = (sc.b[0] - p_short[0]).hypot(sc.b[1] - p_short[1]);
+                if d_sa <= shelf_snap {
+                    crate::domains::arrow_attr::dist_pt_seg_pub(sc.b, v_tip, p_long) <= shelf_snap
+                } else if d_sb <= shelf_snap {
+                    crate::domains::arrow_attr::dist_pt_seg_pub(sc.a, v_tip, p_long) <= shelf_snap
+                } else {
+                    false
+                }
+            });
 
             // Deduplicate vertex if already matched
             if seen_vertices
@@ -961,11 +1104,18 @@ fn detect_stroked_roughness(
                 v_tip[1] + (by / blen) * (l_short * 1.1),
             ];
             let search_r = (l_long * 1.35).max(median_text_h * 3.5);
+            let tick_isolated = !touches_long_line[i] && !touches_long_line[j];
+            let tick_strict_geom = (52.0..=68.0).contains(&ang_deg)
+                && (1.7..=3.2).contains(&ratio)
+                && tick_isolated
+                && (has_closed_triangle || shelf_far_pt.is_some());
 
             let best_txt = rough_texts
                 .iter()
-                .filter(|(ti, _, _)| !used_text_indices.contains(ti))
-                .filter_map(|&(ti, ref param, val)| {
+                .filter(|(ti, _, _, strict_tick)| {
+                    !used_text_indices.contains(ti) && (!*strict_tick || tick_strict_geom)
+                })
+                .filter_map(|&(ti, ref param, val, _)| {
                     let (_, txy, _, _, _) = &text_items[ti];
                     let d_anchor = (txy[0] - anchor[0]).hypot(txy[1] - anchor[1]);
                     let d_shelf = shelf_far_pt
@@ -1126,22 +1276,27 @@ pub fn extract_pmi_from_doc(
             raw_ly.to_string()
         };
         let h_hex = format!("{:X}", e.common().handle.value());
-        let xform = |x: f64, y: f64| -> [f64; 2] {
+        let xform_raw = |x: f64, y: f64| -> [f64; 2] {
             let wx = mat[0] * x + mat[1] * y + mat[4];
             let wy = mat[2] * x + mat[3] * y + mat[5];
             if do_rot {
                 let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
-                [r2(rx), r2(ry)]
+                [rx, ry]
             } else {
-                [r2(wx), r2(wy)]
+                [wx, wy]
             }
+        };
+        let xform = |x: f64, y: f64| -> [f64; 2] {
+            let [rx, ry] = xform_raw(x, y);
+            [r2(rx), r2(ry)]
         };
         let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
 
         match e {
             EntityType::Tolerance(tol) => {
                 let xy = xform(tol.insertion_point.x, tol.insertion_point.y);
-                let rows = parse_gdt_tolerance_text(&tol.text);
+                let norm_tol = normalize_gdt_diameter_signs(&tol.text);
+                let rows = parse_gdt_tolerance_text(&norm_tol);
                 if !rows.is_empty() {
                     raw_gdt.push((h_hex, layer, xy, tol.text.clone(), rows));
                 }
@@ -1150,7 +1305,8 @@ pub fn extract_pmi_from_doc(
                 let txt = decode_ctx.decode_text(&t.value, "").trim().to_string();
                 if !txt.is_empty() {
                     let xy = xform(t.insertion_point.x, t.insertion_point.y);
-                    let rows = parse_gdt_tolerance_text(&txt);
+                    let norm_txt = normalize_gdt_diameter_signs(&txt);
+                    let rows = parse_gdt_tolerance_text(&norm_txt);
                     if !rows.is_empty() {
                         raw_gdt.push((h_hex, layer.clone(), xy, txt.clone(), rows));
                     }
@@ -1169,7 +1325,8 @@ pub fn extract_pmi_from_doc(
             EntityType::MText(m) => {
                 let raw_val = &m.value;
                 let xy = xform(m.insertion_point.x, m.insertion_point.y);
-                let rows = parse_gdt_tolerance_text(raw_val);
+                let norm_raw = normalize_gdt_diameter_signs(raw_val);
+                let rows = parse_gdt_tolerance_text(&norm_raw);
                 if !rows.is_empty() {
                     raw_gdt.push((h_hex, layer.clone(), xy, raw_val.clone(), rows));
                 }
@@ -1208,11 +1365,53 @@ pub fn extract_pmi_from_doc(
                 if !txt.is_empty() {
                     text_items.push((txt.clone(), xy, layer.clone(), true, false));
                 }
-                let dim_kind = match d.as_ref() {
+                let mut dim_kind = match d.as_ref() {
                     Dimension::Diameter(_) => "diameter",
                     Dimension::Radius(_) | Dimension::LargeRadial(_) => "radius",
                     Dimension::Angular2Ln(_) | Dimension::Angular3Pt(_) => "angular",
                     _ => "linear",
+                };
+                let chamfer_override_sz = is_chamfer_dim_override(&txt);
+                let is_thread = is_thread_dim_override(&txt);
+                if chamfer_override_sz.is_some() {
+                    dim_kind = "chamfer";
+                }
+                let (shorter_leg_mm, ang_leg1, ang_leg2) = match d.as_ref() {
+                    Dimension::Angular2Ln(ang) => {
+                        let p1a = xform_raw(ang.first_point.x, ang.first_point.y);
+                        let p1b = xform_raw(ang.second_point.x, ang.second_point.y);
+                        let p2a = xform_raw(ang.angle_vertex.x, ang.angle_vertex.y);
+                        let def_p = if ang.definition_point != acadrust::Vector3::ZERO
+                            || ang.base.definition_point == acadrust::Vector3::ZERO
+                        {
+                            ang.definition_point
+                        } else {
+                            ang.base.definition_point
+                        };
+                        let p2b = xform_raw(def_p.x, def_p.y);
+                        let len1 = (p1b[0] - p1a[0]).hypot(p1b[1] - p1a[1]) * insunits_to_mm;
+                        let len2 = (p2b[0] - p2a[0]).hypot(p2b[1] - p2a[1]) * insunits_to_mm;
+                        let sl = if len1 > 1e-6 && len2 > 1e-6 {
+                            Some(len1.min(len2))
+                        } else {
+                            None
+                        };
+                        (sl, Some((p1a, p1b)), Some((p2a, p2b)))
+                    }
+                    Dimension::Angular3Pt(ang) => {
+                        let v = xform_raw(ang.angle_vertex.x, ang.angle_vertex.y);
+                        let p1 = xform_raw(ang.first_point.x, ang.first_point.y);
+                        let p2 = xform_raw(ang.second_point.x, ang.second_point.y);
+                        let len1 = (p1[0] - v[0]).hypot(p1[1] - v[1]) * insunits_to_mm;
+                        let len2 = (p2[0] - v[0]).hypot(p2[1] - v[1]) * insunits_to_mm;
+                        let sl = if len1 > 1e-6 && len2 > 1e-6 {
+                            Some(len1.min(len2))
+                        } else {
+                            None
+                        };
+                        (sl, Some((v, p1)), Some((v, p2)))
+                    }
+                    _ => (None, None, None),
                 };
                 let is_ezdxf_bogus_lfac = !eff.is_explicit_override
                     && eff.dimlfac_eff >= 99.9
@@ -1222,7 +1421,9 @@ pub fn extract_pmi_from_doc(
                         || (doc.header.insertion_units == 4
                             && eff.measured_cad <= 4000.0
                             && eff.shown_numeric > 4000.0));
-                let nominal_val = if is_ezdxf_bogus_lfac {
+                let nominal_val = if let Some(csz) = chamfer_override_sz {
+                    csz / insunits_to_mm.max(1e-9)
+                } else if is_ezdxf_bogus_lfac {
                     eff.measured_cad
                 } else if eff.shown_numeric.is_finite() && eff.shown_numeric > 0.0 {
                     eff.shown_numeric
@@ -1257,8 +1458,12 @@ pub fn extract_pmi_from_doc(
                         },
                         dim_kind,
                         nominal_mm: r4(nominal_mm),
+                        shorter_leg_mm,
+                        ang_leg1,
+                        ang_leg2,
                         explicit_tol,
                         has_iso286_fit: has_fit,
+                        is_thread,
                         is_reference: is_ref,
                         xy,
                         layer,
@@ -1279,7 +1484,8 @@ pub fn extract_pmi_from_doc(
                         *proxy_entities_decoded += 1;
                         for (tx, ty, _th, raw_txt) in pf.texts {
                             let xy = xform(tx, ty);
-                            let rows = parse_gdt_tolerance_text(&raw_txt);
+                            let norm_raw = normalize_gdt_diameter_signs(&raw_txt);
+                            let rows = parse_gdt_tolerance_text(&norm_raw);
                             if !rows.is_empty() {
                                 raw_gdt.push((h_hex.clone(), layer.clone(), xy, raw_txt.clone(), rows));
                             }
@@ -1781,17 +1987,78 @@ pub fn extract_pmi_from_doc(
     );
     roughness.extend(stroked_rough);
 
+    // Resolve angular dimension shorter-leg length (with colinear model LINE fallback)
+    for d in &mut extracted_dims {
+        if d.dim_kind != "angular" {
+            continue;
+        }
+        let resolve_leg_mm = |leg: Option<([f64; 2], [f64; 2])>| -> Option<f64> {
+            let (pa, pb) = leg?;
+            let dx = pb[0] - pa[0];
+            let dy = pb[1] - pa[1];
+            let l = dx.hypot(dy);
+            if l > 1e-6 {
+                // Check if a colinear model LINE segment contains both pa and pb
+                let ux = dx / l;
+                let uy = dy / l;
+                let mut best_seg_len = l;
+                for s in &stroke_segs {
+                    let sdx = s.b[0] - s.a[0];
+                    let sdy = s.b[1] - s.a[1];
+                    let sl = sdx.hypot(sdy);
+                    if sl <= l {
+                        continue;
+                    }
+                    let dot = ((sdx / sl) * ux + (sdy / sl) * uy).abs();
+                    if dot < 0.998 {
+                        continue;
+                    }
+                    let tol = (0.02 * sl).clamp(0.01, 0.25);
+                    if crate::domains::arrow_attr::dist_pt_seg_pub(pa, s.a, s.b) <= tol
+                        && crate::domains::arrow_attr::dist_pt_seg_pub(pb, s.a, s.b) <= tol
+                    {
+                        best_seg_len = best_seg_len.max(sl);
+                    }
+                }
+                Some(best_seg_len * insunits_to_mm)
+            } else {
+                // Degenerate zero-length endpoint pair: look for model LINE touching pa
+                let mut best_seg_len = 0.0_f64;
+                for s in &stroke_segs {
+                    let sl = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+                    if (s.a[0] - pa[0]).hypot(s.a[1] - pa[1]) <= 0.05
+                        || (s.b[0] - pa[0]).hypot(s.b[1] - pa[1]) <= 0.05
+                    {
+                        if best_seg_len <= 0.0 || sl < best_seg_len {
+                            best_seg_len = sl;
+                        }
+                    }
+                }
+                if best_seg_len > 1e-6 {
+                    Some(best_seg_len * insunits_to_mm)
+                } else {
+                    None
+                }
+            }
+        };
+        if let (Some(l1), Some(l2)) = (resolve_leg_mm(d.ang_leg1), resolve_leg_mm(d.ang_leg2)) {
+            d.shorter_leg_mm = Some(l1.min(l2));
+        }
+    }
+
     // Apply GB/T 1804 / ISO 2768 general tolerance table to every untoleranced dimension
     let mut general_toleranced_dims: Vec<GeneralTolerancedDim> = Vec::new();
     if let Some(ref spec) = general_tolerance_spec {
         let cls_ch = spec.linear_class.chars().next().unwrap_or('m');
         for d in &extracted_dims {
-            if d.is_reference || d.has_iso286_fit || d.explicit_tol.is_some() {
+            if d.is_reference || d.has_iso286_fit || d.explicit_tol.is_some() || d.is_thread {
                 continue;
             }
             let sym_opt = match d.dim_kind {
                 "radius" | "chamfer" => lookup_gbt1804_chamfer_radius_tol_mm(d.nominal_mm, cls_ch),
-                "angular" => lookup_gbt1804_angular_tol_deg(d.nominal_mm.max(10.0), cls_ch),
+                "angular" => d
+                    .shorter_leg_mm
+                    .and_then(|leg_mm| lookup_gbt1804_angular_tol_deg(leg_mm, cls_ch)),
                 _ => lookup_gbt1804_linear_tol_mm(d.nominal_mm, cls_ch),
             };
             if let Some(sym) = sym_opt {
@@ -1881,7 +2148,42 @@ pub fn extract_pmi_from_doc(
             layer: th.layer.clone(),
         });
     }
+    let mut gt_handles: HashSet<String> = HashSet::new();
+    let mut gt_chamfer_keys: HashSet<(i64, i64, String)> = HashSet::new();
+    let mut emitted_chamfer_keys: HashSet<(i64, i64, String)> = HashSet::new();
+    let callout_key = |xy: [f64; 2], raw: &str| -> (i64, i64, String) {
+        (
+            (xy[0] * 100.0).round() as i64,
+            (xy[1] * 100.0).round() as i64,
+            raw.trim().to_string(),
+        )
+    };
+    for gtd in &general_toleranced_dims {
+        gt_handles.insert(gtd.handle.clone());
+        if gtd.dim_kind == "chamfer" {
+            gt_chamfer_keys.insert(callout_key(gtd.xy, &gtd.raw_text));
+        }
+        balloons.push(InspectionBalloon {
+            balloon_no: 0,
+            category: "general_tolerance",
+            raw_callout: format!("{} ({})", gtd.raw_text, gtd.standard_class),
+            nominal: Some(gtd.nominal_mm),
+            upper_dev: Some(gtd.upper_dev_mm),
+            lower_dev: Some(gtd.lower_dev_mm),
+            min_limit: Some(gtd.min_limit_mm),
+            max_limit: Some(gtd.max_limit_mm),
+            suggested_gauge: suggest_gauge("general_tolerance", Some(2.0 * gtd.sym_tol_mm), None),
+            xy: gtd.xy,
+            bbox: make_bbox(gtd.xy),
+            layer: gtd.layer.clone(),
+        });
+    }
     for ch in &chamfers {
+        let key = callout_key(ch.xy, &ch.raw_text);
+        if gt_chamfer_keys.contains(&key) {
+            continue;
+        }
+        emitted_chamfer_keys.insert(key);
         balloons.push(InspectionBalloon {
             balloon_no: 0,
             category: "chamfer",
@@ -1913,27 +2215,13 @@ pub fn extract_pmi_from_doc(
             layer: r.layer.clone(),
         });
     }
-    let mut gt_handles: HashSet<String> = HashSet::new();
-    for gtd in &general_toleranced_dims {
-        gt_handles.insert(gtd.handle.clone());
-        balloons.push(InspectionBalloon {
-            balloon_no: 0,
-            category: "general_tolerance",
-            raw_callout: format!("{} ({})", gtd.raw_text, gtd.standard_class),
-            nominal: Some(gtd.nominal_mm),
-            upper_dev: Some(gtd.upper_dev_mm),
-            lower_dev: Some(gtd.lower_dev_mm),
-            min_limit: Some(gtd.min_limit_mm),
-            max_limit: Some(gtd.max_limit_mm),
-            suggested_gauge: suggest_gauge("general_tolerance", Some(2.0 * gtd.sym_tol_mm), None),
-            xy: gtd.xy,
-            bbox: make_bbox(gtd.xy),
-            layer: gtd.layer.clone(),
-        });
-    }
     // Also balloon explicitly toleranced dimensions (and remaining untoleranced dimensions when no general spec)
     for d in &extracted_dims {
-        if d.has_iso286_fit || gt_handles.contains(&d.handle) || d.is_reference {
+        if d.has_iso286_fit || d.is_thread || gt_handles.contains(&d.handle) || d.is_reference {
+            continue;
+        }
+        if d.dim_kind == "chamfer" && emitted_chamfer_keys.contains(&callout_key(d.xy, &d.raw_text))
+        {
             continue;
         }
         let (up, lo, mn, mx, tw) = match d.explicit_tol {
@@ -2246,6 +2534,61 @@ mod tests {
                 .any(|a| a.points_to_handle.as_deref() == Some(part_hex.as_str())),
             "attrs={:?}",
             pmi.annotation_attributions
+        );
+    }
+
+    #[test]
+    fn test_angular_gbt1804_shorter_leg_and_bare_digit_gdt_chamfer_thread_dedup() {
+        use acadrust::entities::{Line, MText};
+        // 1. Bare single-digit integers without Ra/Rz/Ry prefix must NEVER match stroked roughness
+        for bare in ["1", "2", "4", "5", "8"] {
+            assert!(
+                parse_stroked_roughness_label(bare).is_none(),
+                "bare digit {bare} should be rejected"
+            );
+        }
+        assert!(parse_stroked_roughness_label("Ra 1").is_some());
+        assert!(parse_stroked_roughness_label("1.6").is_some());
+
+        // 2. Diameter sign normalization before GD&T parsing
+        for sym in ['\u{2205}', 'ø', 'φ'] {
+            let norm = normalize_gdt_diameter_signs(&format!("⌖|{sym}0.05|A"));
+            let rows = parse_gdt_tolerance_text(&norm);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].diameter_zone, "failed for {sym}");
+        }
+        let rows_c = parse_gdt_tolerance_text(&normalize_gdt_diameter_signs("⌖|%%C0.05|A"));
+        assert_eq!(rows_c.len(), 1);
+        assert!(rows_c[0].diameter_zone);
+
+        // 3. Angular general tolerance uses physical shorter_leg_mm (5mm -> <=10mm bracket -> ±1.0°)
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0))).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 5.0, 0.0))).unwrap();
+        let mut ang = acadrust::entities::DimensionAngular2Ln::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(5.0, 0.0, 0.0),
+            Vector3::new(0.0, 5.0, 0.0),
+        );
+        ang.dimension_arc = Vector3::new(3.0, 3.0, 0.0);
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Angular2Ln(ang)))).unwrap();
+        doc.add_entity(EntityType::MText(Box::new(
+            MText::with_value("未注公差按 GB/T 1804-m 执行。".to_string(), Vector3::new(0.0, 20.0, 0.0))
+                .with_height(3.0),
+        )))
+        .unwrap();
+
+        let pmi = extract_pmi_from_doc(&doc, "ang5mm.dxf", "Model", false).unwrap();
+        let ang_item = pmi
+            .general_toleranced_dims
+            .iter()
+            .find(|g| g.dim_kind == "angular")
+            .expect("expected angular general tolerance item");
+        assert!(
+            (ang_item.sym_tol_mm - 1.0).abs() < 1e-4,
+            "expected ±1.0 deg for 5mm shorter leg under GB/T 1804-m, got {:?}",
+            ang_item
         );
     }
 }
