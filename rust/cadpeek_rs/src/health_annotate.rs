@@ -964,7 +964,7 @@ fn inspect_dwg_write_losses(
     }
 
     let mut bad_objects: Vec<(acadrust::Handle, String)> = Vec::new();
-    for (&h, obj) in &doc.objects {
+    for (h, obj) in crate::iter_object_entries_deterministic(doc) {
         let bad_reason: Option<String> = match obj {
             ObjectType::Unknown {
                 type_name,

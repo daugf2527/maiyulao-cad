@@ -405,7 +405,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
 
     fn estimate_line_width_pt(s: &str, font_pt: f32) -> f32 {
         let mut w = 0.0_f32;
-        for ch in s.chars() {
+        for ch in crate::render::expand_single_line_tabs(s, 512) {
             if ch == ' ' {
                 w += font_pt * 0.56;
             } else if ch.is_ascii() {
@@ -433,7 +433,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let Some(ref font) = self.font else {
             return;
         };
-        let cleaned = text.trim();
+        let expanded: String = crate::render::expand_single_line_tabs(text.trim(), 512)
+            .into_iter()
+            .collect();
+        let cleaned = expanded.as_str();
         if cleaned.is_empty() {
             return;
         }

@@ -385,16 +385,22 @@ pub(crate) fn resolve_effective_block_name_rs(
     (ins.block_name.clone(), is_anon_dyn)
 }
 
+pub(crate) fn iter_object_entries_deterministic<'a>(
+    doc: &'a CadDocument,
+) -> Vec<(acadrust::Handle, &'a ObjectType)> {
+    let mut pairs: Vec<(acadrust::Handle, &'a ObjectType)> =
+        doc.objects.iter().map(|(&h, obj)| (h, obj)).collect();
+    pairs.sort_unstable_by_key(|(h, _)| h.value());
+    pairs
+}
+
 /// Iterate all `doc.objects` in deterministic ascending `Handle` order,
 /// avoiding randomized `HashMap` (`RandomState`) iteration order across runs.
 pub(crate) fn iter_objects_deterministic<'a>(doc: &'a CadDocument) -> Vec<&'a ObjectType> {
-    let mut pairs: Vec<(u64, &'a ObjectType)> = doc
-        .objects
-        .iter()
-        .map(|(h, obj)| (h.value(), obj))
-        .collect();
-    pairs.sort_unstable_by_key(|(h, _)| *h);
-    pairs.into_iter().map(|(_, obj)| obj).collect()
+    iter_object_entries_deterministic(doc)
+        .into_iter()
+        .map(|(_, obj)| obj)
+        .collect()
 }
 
 /// Extract structured `ACAD_FIELD` formula/reference records from `doc.objects`.
@@ -6998,8 +7004,35 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 }
             }
         }
+        if let Some(nm) = dimpost_m.or(note_m) {
+            if let Some(em) = explicit_em {
+                let denom = (dimlfac * nm).max(1e-12);
+                if (em - dimlfac * nm).abs() / denom > 0.02 {
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "conflict".to_string(),
+                        Some("dim_unit_conflicts_with_unit_note".to_string()),
+                        true,
+                    );
+                }
+            }
+        } else if let Some(em) = explicit_em {
+            let denom = (dimlfac * hm).max(1e-12);
+            if (em - dimlfac * hm).abs() / denom > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "conflict".to_string(),
+                    Some("dim_unit_conflicts_with_insunits".to_string()),
+                    true,
+                );
+            }
+        }
         let base_m = dimpost_m.or(note_m).unwrap_or(hm);
-        cal.confidence = if dimpost_m.is_some() || note_m.is_some() {
+        cal.confidence = if dimpost_m.is_some() || note_m.is_some() || explicit_em.is_some() {
             "high"
         } else {
             "medium"
@@ -7064,11 +7097,22 @@ pub(crate) fn resolve_m_per_cad_with_vote(
         );
     }
     if let Some(nm) = note_m {
-        cal.confidence = if explicit_em.is_some_and(|em| (em - dimlfac * nm).abs() / (dimlfac * nm) <= 0.02) {
-            "high"
+        if let Some(em) = explicit_em {
+            let denom = (dimlfac * nm).max(1e-12);
+            if (em - dimlfac * nm).abs() / denom > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "conflict".to_string(),
+                    Some("dim_unit_conflicts_with_unit_note".to_string()),
+                    true,
+                );
+            }
+            cal.confidence = "high";
         } else {
-            "medium"
-        };
+            cal.confidence = "medium";
+        }
         return (Some(dimlfac * nm), cal_opt, "note".to_string(), None, false);
     }
     if let Some(em) = explicit_em {

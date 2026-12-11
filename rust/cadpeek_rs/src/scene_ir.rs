@@ -1460,15 +1460,20 @@ fn format_cad_num(v: f64) -> String {
     }
 }
 
-/// Replace every `<>` placeholder in a dimension override string with `actual_measurement`.
+/// Replace every `<>` placeholder in a dimension override string with `actual_measurement`,
+/// decoding `$DWGCODEPAGE` and SHX rebar escapes via the supplied `DocDecodeCtx`.
 /// When `override_text` is empty, returns the formatted measurement directly.
-pub fn substitute_dim_measurement(override_text: &str, actual_measurement: f64) -> String {
+pub fn substitute_dim_measurement_with_ctx(
+    override_text: &str,
+    actual_measurement: f64,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> String {
     let meas_str = format_cad_num(actual_measurement);
     let trimmed = override_text.trim();
     if trimmed.is_empty() {
         return meas_str;
     }
-    let decoded = decode_cad_text_for_font(trimmed, "");
+    let decoded = decode_ctx.decode_text(trimmed, "");
     if decoded.contains("<>") {
         if meas_str.is_empty() {
             decoded
@@ -1478,6 +1483,16 @@ pub fn substitute_dim_measurement(override_text: &str, actual_measurement: f64) 
     } else {
         decoded
     }
+}
+
+/// Replace every `<>` placeholder in a dimension override string with `actual_measurement`.
+/// When `override_text` is empty, returns the formatted measurement directly.
+pub fn substitute_dim_measurement(override_text: &str, actual_measurement: f64) -> String {
+    substitute_dim_measurement_with_ctx(
+        override_text,
+        actual_measurement,
+        &crate::decode_ctx::DocDecodeCtx::default_western(),
+    )
 }
 
 pub fn default_shx_dirs() -> Vec<PathBuf> {
@@ -3625,7 +3640,7 @@ impl<'a> BuildCtx<'a> {
                         .collect::<Vec<_>>()
                         .join(" / ")
                 } else {
-                    crate::strip_mtext_formatting_with_font(
+                    self.decode_ctx.strip_mtext(
                         &tol.text.replace("%%v", " | ").replace("^J", " / "),
                         "",
                     )
@@ -8515,6 +8530,23 @@ pub(crate) fn compute_closed_loops_with_all_opts(
     let mut any_area_degraded = false;
     let mut degraded_reasons: Vec<String> = Vec::new();
 
+    let mut text_hs: Vec<f64> = scene
+        .entities
+        .iter()
+        .filter(|e| {
+            matches!(e.etype.as_str(), "TEXT" | "MTEXT" | "ATTRIB")
+                && e.height.is_finite()
+                && e.height > 0.0
+        })
+        .map(|e| e.height)
+        .collect();
+    text_hs.sort_by(f64::total_cmp);
+    let med_text_h_world = if text_hs.is_empty() {
+        0.0
+    } else {
+        text_hs[text_hs.len() / 2]
+    };
+
     let mut space_names: Vec<String> = by_space.keys().cloned().collect();
     space_names.sort();
 
@@ -8529,59 +8561,99 @@ pub(crate) fn compute_closed_loops_with_all_opts(
             total_hatch_area += bucket.hatch_area_space * inv_scale2;
         }
 
-        // Step 1 (W3/v5 + Track-A flyspeck immunity): stitch open segments in their own
-        // SE(2)-invariant local frame (so an outlier closed polygon at `(1e8, 1e8)` never
-        // stretches open-segment tolerances), then shift stitched cycles back to world coords.
+        // Step 1 (W3/v5 + Track-A flyspeck immunity): partition open segments into disjoint
+        // connected AABB clusters (inflated by a scale-adaptive local snap margin) so an outlier
+        // stray LINE at `(1e8, 1e8)` never stretches open-segment tolerances near `(0, 0)`.
         let mut stitched_world = Vec::new();
         if !bucket.open_segments.is_empty() {
-            let mut sum_x = 0.0_f64;
-            let mut sum_y = 0.0_f64;
-            let mut pt_cnt = 0usize;
-            for seg in &bucket.open_segments {
-                for p in [seg.a, seg.b] {
-                    if p.0.is_finite() && p.1.is_finite() {
-                        sum_x += p.0;
-                        sum_y += p.1;
-                        pt_cnt += 1;
-                    }
-                }
-            }
-            if pt_cnt > 0 {
-                let open_ox = sum_x / (pt_cnt as f64);
-                let open_oy = sum_y / (pt_cnt as f64);
-                let mut max_r2 = 0.0_f64;
-                for seg in &bucket.open_segments {
-                    for p in [seg.a, seg.b] {
-                        if p.0.is_finite() && p.1.is_finite() {
-                            let dx = p.0 - open_ox;
-                            let dy = p.1 - open_oy;
-                            let r2 = dx * dx + dy * dy;
-                            if r2 > max_r2 {
-                                max_r2 = r2;
-                            }
+            let finite_segs: Vec<OpenSeg> = bucket
+                .open_segments
+                .into_iter()
+                .filter(|s| {
+                    s.a.0.is_finite()
+                        && s.a.1.is_finite()
+                        && s.b.0.is_finite()
+                        && s.b.1.is_finite()
+                        && (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > 0.0
+                })
+                .collect();
+            if !finite_segs.is_empty() {
+                let mut seg_lens: Vec<f64> = finite_segs
+                    .iter()
+                    .map(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1))
+                    .collect();
+                seg_lens.sort_by(f64::total_cmp);
+                let med_seg_len = seg_lens[seg_lens.len() / 2];
+
+                let gap_margin = gap_tol_opt
+                    .filter(|gt| gt.is_finite() && *gt > 0.0)
+                    .map(|gt| gt * scale)
+                    .unwrap_or(0.0);
+                let local_margin = gap_margin
+                    .max(med_seg_len * 1e-3)
+                    .max(med_text_h_world * scale * 1e-2)
+                    .max(1e-6);
+
+                let seg_bboxes: Vec<[f64; 4]> = finite_segs
+                    .iter()
+                    .map(|s| {
+                        [
+                            s.a.0.min(s.b.0) - local_margin,
+                            s.a.1.min(s.b.1) - local_margin,
+                            s.a.0.max(s.b.0) + local_margin,
+                            s.a.1.max(s.b.1) + local_margin,
+                        ]
+                    })
+                    .collect();
+                let open_clusters = partition_disjoint_bbox_components(&seg_bboxes, 1e-4);
+
+                for comp in open_clusters {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for &si in &comp {
+                        let s = &finite_segs[si];
+                        for p in [s.a, s.b] {
+                            min_x = min_x.min(p.0);
+                            min_y = min_y.min(p.1);
+                            max_x = max_x.max(p.0);
+                            max_y = max_y.max(p.1);
                         }
                     }
-                }
-                let open_diag = 2.0 * max_r2.sqrt();
-                if open_ox.is_finite() && open_oy.is_finite() && open_diag.is_finite() && open_diag > 0.0 {
-                    let open_eps_len = (open_diag * 1e-6).max(f64::EPSILON * open_diag * 1024.0);
+                    let cluster_ox = 0.5 * (min_x + max_x);
+                    let cluster_oy = 0.5 * (min_y + max_y);
+                    let cluster_diag = (max_x - min_x).hypot(max_y - min_y);
+                    if !cluster_ox.is_finite()
+                        || !cluster_oy.is_finite()
+                        || !cluster_diag.is_finite()
+                        || cluster_diag <= 0.0
+                    {
+                        continue;
+                    }
+                    let open_eps_len =
+                        (cluster_diag * 1e-6).max(f64::EPSILON * cluster_diag * 1024.0);
                     let open_eps_area = open_eps_len * open_eps_len;
                     let snap_tol_space = open_eps_len;
 
-                    let local_open: Vec<OpenSeg> = bucket
-                        .open_segments
-                        .into_iter()
+                    let local_open: Vec<OpenSeg> = comp
+                        .iter()
+                        .map(|&si| &finite_segs[si])
                         .filter(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > open_eps_len * 0.01)
                         .map(|s| OpenSeg {
-                            a: (s.a.0 - open_ox, s.a.1 - open_oy),
-                            b: (s.b.0 - open_ox, s.b.1 - open_oy),
-                            layer: s.layer,
+                            a: (s.a.0 - cluster_ox, s.a.1 - cluster_oy),
+                            b: (s.b.0 - cluster_ox, s.b.1 - cluster_oy),
+                            layer: s.layer.clone(),
                             delta_area: s.delta_area,
                             exact_len: s.exact_len,
                         })
                         .collect();
 
                     open_segments_processed += local_open.len();
+                    if local_open.len() < 3 {
+                        continue;
+                    }
+
                     let snapped_open: Vec<OpenSeg>;
                     let seg_slice: &[OpenSeg] = match gap_tol_opt {
                         Some(gt) if gt.is_finite() && gt * scale > snap_tol_space => {
@@ -8619,8 +8691,8 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                     stitched_open_cycles += stitched_local.len();
                     for mut cyc in stitched_local {
                         for pt in &mut cyc.pts {
-                            pt[0] += open_ox;
-                            pt[1] += open_oy;
+                            pt[0] += cluster_ox;
+                            pt[1] += cluster_oy;
                         }
                         stitched_world.push(cyc);
                     }

@@ -1540,7 +1540,7 @@ struct RasterEmitter<'a> {
 
 /// Expand `\t` to 4-column tab stops and strip `\r` on a single line before passing
 /// characters to `fontdue` (prevents `fontdue #167` missing-glyph `[□]` tofu boxes).
-fn expand_single_line_tabs(text: &str, max_chars: usize) -> Vec<char> {
+pub(crate) fn expand_single_line_tabs(text: &str, max_chars: usize) -> Vec<char> {
     let mut out = Vec::with_capacity(text.len().min(max_chars));
     for ch in text.chars() {
         if out.len() >= max_chars {

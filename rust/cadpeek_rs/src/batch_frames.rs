@@ -1533,9 +1533,9 @@ pub fn detect_frames_from_loaded(
     }
 
     // Guard against isolated schedule tables on frameless drawings (e.g. a small right-side
-    // room-area table occupying < 35% of the drawing extent while > 50% of visible entities
-    // lie outside or the box coincides with a detected table). Multi-frame sheets (>= 2) and
-    // genuine outer borders are preserved untouched.
+    // room-area table occupying < 35% of the drawing extent when the box coincides with a detected
+    // table or is structurally a standalone schedule grid). Never reject a legitimate border/frame
+    // merely because external survey markers lie outside it.
     let mut single_table_frame_rejected = false;
     if frames.len() == 1 && !frames_truncated && smart_area > 0.0 {
         let f = &frames[0];
@@ -1562,23 +1562,67 @@ pub fn detect_frames_from_loaded(
                     .native_tables
                     .iter()
                     .any(|nt| bbox_iou(f.bbox, nt.bbox) >= 0.80);
-            let fpad = (fx1 - fx0).max(fy1 - fy0) * 0.02;
-            let total_ents = inspect.entity_rows.len();
-            let outside_ents = inspect
-                .entity_rows
-                .iter()
-                .filter(|(_, _, _, _, ex0, ey0, ex1, ey1)| {
-                    let cx = 0.5 * (ex0 + ex1);
-                    let cy = 0.5 * (ey0 + ey1);
-                    cx < fx0 - fpad || cx > fx1 + fpad || cy < fy0 - fpad || cy > fy1 + fpad
-                })
-                .count();
-            let outside_ratio = if total_ents > 0 {
-                (outside_ents as f64) / (total_ents as f64)
-            } else {
-                0.0
+            let fw = (fx1 - fx0).abs();
+            let fh = (fy1 - fy0).abs();
+            let is_border_or_paper = {
+                let ly = f.layer.to_ascii_lowercase();
+                let layer_border = ly.contains("border")
+                    || ly.contains("frame")
+                    || ly.contains("sheet")
+                    || ly.contains("title")
+                    || ly.contains("图框")
+                    || ly.contains("标准框");
+                let src_border = f.source.starts_with("insert:");
+                let asp = fw.max(fh) / fw.min(fh).max(1e-9);
+                let paper_asp = (asp - std::f64::consts::SQRT_2).abs() <= 0.04
+                    || (asp - 1.5).abs() <= 0.04
+                    || (asp - 1.294).abs() <= 0.04
+                    || (asp - 1.545).abs() <= 0.04;
+                layer_border || src_border || paper_asp
             };
-            if outside_ratio > 0.50 || coincides_with_table {
+            let is_structural_table_grid = if !is_border_or_paper && fw > 1e-6 && fh > 1e-6 {
+                let tol_x = fw * 0.02;
+                let tol_y = fh * 0.02;
+                let mut h_ys: Vec<f64> = Vec::new();
+                let mut v_xs: Vec<f64> = Vec::new();
+                for (_, dt, _, _, ex0, ey0, ex1, ey1) in &inspect.entity_rows {
+                    let (ex0, ey0, ex1, ey1) = (*ex0, *ey0, *ex1, *ey1);
+                    if !matches!(dt.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE") {
+                        continue;
+                    }
+                    let ew = (ex1 - ex0).abs();
+                    let eh = (ey1 - ey0).abs();
+                    if ex0 >= fx0 - tol_x
+                        && ex1 <= fx1 + tol_x
+                        && ey0 >= fy0 - tol_y
+                        && ey1 <= fy1 + tol_y
+                    {
+                        if ew >= fw * 0.70
+                            && eh <= fh * 0.02
+                            && ey0 > fy0 + tol_y
+                            && ey1 < fy1 - tol_y
+                        {
+                            let ym = 0.5 * (ey0 + ey1);
+                            if !h_ys.iter().any(|&y| (y - ym).abs() <= tol_y) {
+                                h_ys.push(ym);
+                            }
+                        } else if eh >= fh * 0.70
+                            && ew <= fw * 0.02
+                            && ex0 > fx0 + tol_x
+                            && ex1 < fx1 - tol_x
+                        {
+                            let xm = 0.5 * (ex0 + ex1);
+                            if !v_xs.iter().any(|&x| (x - xm).abs() <= tol_x) {
+                                v_xs.push(xm);
+                            }
+                        }
+                    }
+                }
+                h_ys.len() >= 3 && !v_xs.is_empty()
+            } else {
+                false
+            };
+            if coincides_with_table || is_structural_table_grid {
                 frames.clear();
                 single_table_frame_rejected = true;
             }
@@ -1586,69 +1630,10 @@ pub fn detect_frames_from_loaded(
     }
 
     if frames.is_empty() && !single_table_frame_rejected {
-        if let Some(sb) = &inspect.bbox {
-            let span = sb.width.max(sb.height);
-            let tb = inspect.title_block.clone();
-            let drawing_no = tb
-                .as_ref()
-                .and_then(|t| t.drawing_no.clone().or_else(|| t.fields.get("图号").cloned()));
-            let drawing_title = tb
-                .as_ref()
-                .and_then(|t| t.drawing_title.clone().or_else(|| t.fields.get("图名").cloned()));
-            let fallback_table_indices: Vec<usize> =
-                (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
-            let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
-            let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
-            let fallback_scale = infer_subview_scale(&dim_refs);
-            let mut table_titles: Vec<String> = inspect
-                .grid_tables
-                .iter()
-                .filter_map(|t| t.table_title.clone())
-                .chain(inspect.native_tables.iter().filter_map(|t| t.table_title.clone()))
-                .collect();
-            table_titles.dedup();
-            let mut excl: Vec<[f64; 4]> = Vec::new();
-            if let Some(ref t) = tb {
-                excl.push(t.bbox);
-            }
-            for gt in &inspect.grid_tables {
-                excl.push(gt.bbox);
-            }
-            for nt in &inspect.native_tables {
-                excl.push(nt.bbox);
-            }
-            let sub_views = extract_sub_views_in_frame(
-                1,
-                [sb.xmin, sb.ymin, sb.xmax, sb.ymax],
-                &inspect.entity_rows,
-                &inspect.texts,
-                &dim_refs,
-                &excl,
-            );
-            frames.push(FrameInfo {
-                index: 1,
-                bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
-                width: round_coord(sb.width, span),
-                height: round_coord(sb.height, span),
-                aspect_ratio: ((sb.width / sb.height.max(1e-9)) * 1000.0).round() / 1000.0,
-                source: "smart_bbox_fallback".to_string(),
-                layer: String::new(),
-                drawing_no,
-                drawing_title,
-                text_count: inspect.texts.len(),
-                table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
-                dims_count: inspect.dims.len(),
-                table_titles,
-                table_indices: fallback_table_indices,
-                design_notes: inspect.design_notes.clone(),
-                design_note_indices: fallback_note_indices,
-                inferred_scale: fallback_scale,
-                sub_views,
-                matched_title_block: tb.clone(),
-                title_block: tb,
-            });
+        if let Some(fb) = build_smart_bbox_fallback_frame(inspect) {
+            frames.push(fb);
         }
-    } else {
+    } else if !frames.is_empty() {
         sort_frames_reading_order(&mut frames, |f| f.bbox);
         for (i, f) in frames.iter_mut().enumerate() {
             f.index = i + 1;
@@ -1746,6 +1731,70 @@ pub fn detect_frames_from_loaded(
     })
 }
 
+fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<FrameInfo> {
+    let sb = inspect.bbox.as_ref()?;
+    let span = sb.width.max(sb.height);
+    let tb = inspect.title_block.clone();
+    let drawing_no = tb
+        .as_ref()
+        .and_then(|t| t.drawing_no.clone().or_else(|| t.fields.get("图号").cloned()));
+    let drawing_title = tb
+        .as_ref()
+        .and_then(|t| t.drawing_title.clone().or_else(|| t.fields.get("图名").cloned()));
+    let fallback_table_indices: Vec<usize> =
+        (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
+    let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
+    let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
+    let fallback_scale = infer_subview_scale(&dim_refs);
+    let mut table_titles: Vec<String> = inspect
+        .grid_tables
+        .iter()
+        .filter_map(|t| t.table_title.clone())
+        .chain(inspect.native_tables.iter().filter_map(|t| t.table_title.clone()))
+        .collect();
+    table_titles.dedup();
+    let mut excl: Vec<[f64; 4]> = Vec::new();
+    if let Some(ref t) = tb {
+        excl.push(t.bbox);
+    }
+    for gt in &inspect.grid_tables {
+        excl.push(gt.bbox);
+    }
+    for nt in &inspect.native_tables {
+        excl.push(nt.bbox);
+    }
+    let sub_views = extract_sub_views_in_frame(
+        1,
+        [sb.xmin, sb.ymin, sb.xmax, sb.ymax],
+        &inspect.entity_rows,
+        &inspect.texts,
+        &dim_refs,
+        &excl,
+    );
+    Some(FrameInfo {
+        index: 1,
+        bbox: round_bbox_array((sb.xmin, sb.ymin, sb.xmax, sb.ymax)),
+        width: round_coord(sb.width, span),
+        height: round_coord(sb.height, span),
+        aspect_ratio: ((sb.width / sb.height.max(1e-9)) * 1000.0).round() / 1000.0,
+        source: "smart_bbox_fallback".to_string(),
+        layer: String::new(),
+        drawing_no,
+        drawing_title,
+        text_count: inspect.texts.len(),
+        table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
+        dims_count: inspect.dims.len(),
+        table_titles,
+        table_indices: fallback_table_indices,
+        design_notes: inspect.design_notes.clone(),
+        design_note_indices: fallback_note_indices,
+        inferred_scale: fallback_scale,
+        sub_views,
+        matched_title_block: tb.clone(),
+        title_block: tb,
+    })
+}
+
 /// Detect all independent engineering drawing sheet frames inside ModelSpace or active layout.
 pub fn detect_frames_rs(
     path_str: &str,
@@ -1837,14 +1886,24 @@ pub fn split_frames_export_with_shx_rs(
     shx_dir: Option<&str>,
 ) -> Result<SplitFramesOutcome, String> {
     let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
+    let fallback_frames: Vec<FrameInfo>;
+    let export_frames: &[FrameInfo] = if detected.frames.is_empty() {
+        let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
+        fallback_frames = build_smart_bbox_fallback_frame(&inspect)
+            .into_iter()
+            .collect();
+        &fallback_frames
+    } else {
+        &detected.frames
+    };
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
 
-    let mut items: Vec<SplitFrameExportItem> = Vec::with_capacity(detected.frames.len());
+    let mut items: Vec<SplitFrameExportItem> = Vec::with_capacity(export_frames.len());
     let mut pdf_frame_args: Vec<(String, (f64, f64, f64, f64))> = Vec::new();
 
-    for frame in &detected.frames {
+    for frame in export_frames {
         let [x0, y0, x1, y1] = frame.bbox;
         let pad_x = (x1 - x0).abs() * 0.015;
         let pad_y = (y1 - y0).abs() * 0.015;

@@ -389,8 +389,11 @@ impl<'a> LabelMeasurer<'a> {
         }
         let h_abs = height_world.abs();
         if !primary_font.is_empty() || !big_font.is_empty() {
+            let expanded_shx: String = crate::render::expand_single_line_tabs(text, 512)
+                .into_iter()
+                .collect();
             if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
-                text,
+                &expanded_shx,
                 primary_font,
                 big_font,
                 h_abs,
@@ -466,11 +469,7 @@ impl<'a> LabelMeasurer<'a> {
         let cos_r = eff_rot.cos() as f32;
         let sin_r = eff_rot.sin() as f32;
 
-        let chars: Vec<char> = text
-            .chars()
-            .take(512)
-            .take_while(|&c| c != '\r' && c != '\n')
-            .collect();
+        let chars = crate::render::expand_single_line_tabs(text, 512);
         if chars.is_empty() {
             return None;
         }
@@ -1410,13 +1409,24 @@ impl<'a> SvgEmitter<'a> {
         } else {
             ""
         };
+        let expanded_text: String = crate::render::expand_single_line_tabs(text, 512)
+            .into_iter()
+            .collect();
+        if expanded_text.is_empty() {
+            return;
+        }
+        let space_attr = if expanded_text.contains("  ") {
+            " xml:space=\"preserve\""
+        } else {
+            ""
+        };
         let clip_attr = self.clip_attr(clip_id, None);
         let elem = format!(
-            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.2}\" fill=\"{hex}\" stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
+            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.2}\" fill=\"{hex}\" stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
             fmt_coord(bx),
             fmt_coord(by + baseline_dy),
             px_h,
-            escape_xml(text),
+            escape_xml(&expanded_text),
         );
         self.layer_buf_mut(layer).push_str(&elem);
         self.elements_written += 1;
