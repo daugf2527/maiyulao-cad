@@ -61,3 +61,7 @@ description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJS
   - *"Split all sub-frames in `sheets.dwg` into searchable CJK vector PDFs under `./out_pdfs`."*
 - **总平图转卫星瓦片 / Site Plan to GIS Tiles**:
   - *"Georeference `site_plan.dwg` using `--gcp` control points and export Leaflet slippy tiles + GeoJSON."*
+
+## 7. Community & Support (交流与反馈)
+- **交流 QQ 群 / Community QQ Group**: `450053762`
+- **GitHub Issues**: https://github.com/daugf2527/maiyulao-cad/issues

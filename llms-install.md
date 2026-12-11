@@ -50,3 +50,7 @@ Add the following entry to your MCP client configuration (no API keys or environ
 - All tools (`--profile full`).
 
 To enable a domain profile, set `"args": ["mcp", "--profile", "aec"]` (or `"mcad"` / `"full"`).
+
+## Community & Support
+- **交流 QQ 群 / Community QQ Group**: `450053762`
+- **GitHub Issues**: https://github.com/daugf2527/maiyulao-cad/issues

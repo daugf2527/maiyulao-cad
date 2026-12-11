@@ -1,7 +1,7 @@
 {
   "name": "maiyulao-cad",
   "version": "11.0.0",
-  "description": "Pure-Rust DWG/DXF CAD viewer, BOM takeoff, vector PDF exporter, engineering audit & GIS tiling MCP extension.",
+  "description": "Pure-Rust DWG/DXF CAD viewer, BOM takeoff, vector PDF exporter, engineering audit & GIS tiling MCP extension (QQ Group: 450053762).",
   "mcpServers": {
     "maiyulao-cad": {
       "command": "maiyulao-cad",

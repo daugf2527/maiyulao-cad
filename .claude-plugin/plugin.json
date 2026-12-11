@@ -1,7 +1,7 @@
 {
   "name": "maiyulao-cad",
   "version": "11.0.0",
-  "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust) .dwg/.dxf engine: deterministic BOM takeoff, exact closed-room net area, fake-dimension audit, searchable CJK vector PDF, RANSAC revision diff, and GIS tiles via 7 MCP tools + SOP skill.",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust) .dwg/.dxf engine: deterministic BOM takeoff, exact closed-room net area, fake-dimension audit, searchable CJK vector PDF, RANSAC revision diff, and GIS tiles via 7 MCP tools + SOP skill. QQ群: 450053762",
   "author": {
     "name": "Maiyulao CAD Contributors",
     "url": "https://github.com/daugf2527/maiyulao-cad"
