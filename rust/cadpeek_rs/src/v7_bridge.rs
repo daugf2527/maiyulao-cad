@@ -455,6 +455,14 @@ fn compute_cluster_segment_ratios(
     sheet_diag: f64,
     med_h: f64,
 ) -> (f64, f64) {
+    let segs_owned: Vec<([f64; 2], [f64; 2])>;
+    let segs = if segs.len() > 1500 {
+        let stride = (segs.len() / 1500).max(1);
+        segs_owned = segs.iter().step_by(stride).take(1500).copied().collect();
+        segs_owned.as_slice()
+    } else {
+        segs
+    };
     let n = segs.len();
     if n == 0 {
         return (0.0, 0.0);
@@ -601,8 +609,9 @@ fn compute_open_gap_histogram(
     if dangles.len() < 2 {
         return Vec::new();
     }
-    if dangles.len() > 16_000 {
-        dangles.truncate(16_000);
+    if dangles.len() > 2_000 {
+        let stride = (dangles.len() / 2_000).max(1);
+        dangles = dangles.into_iter().step_by(stride).take(2_000).collect();
     }
 
     let items: Vec<GeomWithData<[f64; 2], usize>> = dangles

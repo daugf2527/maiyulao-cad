@@ -6253,8 +6253,8 @@ fn node_open_segments_local_with_limits(
     // Purely deterministic operation step budget (zero wall-clock Instant::now() non-determinism).
     let eff_max_pair_checks: u64 = max_pair_checks.unwrap_or_else(|| {
         budget_ms
-            .map(|ms| ms.saturating_mul(25_000).max(1))
-            .unwrap_or(50_000_000)
+            .map(|ms| ms.saturating_mul(200).min(6_000_000).max(1))
+            .unwrap_or(6_000_000)
     });
 
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
@@ -7304,7 +7304,7 @@ fn snap_open_segments_with_tol_local(
             )),
         );
     }
-    let step_budget: u64 = budget_ms.saturating_mul(25_000).max(1);
+    let step_budget: u64 = budget_ms.saturating_mul(200).min(6_000_000).max(1);
     let mut snap_steps: u64 = 0;
     let mut eps: Vec<(f64, f64)> = Vec::with_capacity(n * 2);
     for s in segments {

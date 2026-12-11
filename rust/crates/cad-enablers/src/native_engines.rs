@@ -143,6 +143,33 @@ pub fn evaluate_document_fields_with_context(
     doc: &CadDocument,
     ctx: &dyn FieldContext,
 ) -> Vec<EvaluatedFieldEntry> {
+    // O(N_objects) fast exit: if the document contains neither `doc.fields` nor any
+    // `ObjectType::Field` / `FieldList` objects, zero entities can host dynamic fields.
+    let has_any_field = !doc.fields.is_empty()
+        || doc
+            .objects
+            .values()
+            .any(|o| matches!(o, ObjectType::Field(_) | ObjectType::FieldList(_)));
+    if !has_any_field {
+        return Vec::new();
+    }
+
+    // Build a one-pass owner -> xdictionary index so we never call O(N_objects)
+    // `doc.extension_dictionary_handle(host)` inside the entity loop.
+    let mut xdict_by_owner: std::collections::HashMap<Handle, Handle> =
+        std::collections::HashMap::new();
+    for (&obj_h, obj) in &doc.objects {
+        if let ObjectType::Dictionary(d) = obj {
+            if !d.owner.is_null()
+                && d.entries
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
+            {
+                xdict_by_owner.entry(d.owner).or_insert(obj_h);
+            }
+        }
+    }
+
     let mut results = Vec::new();
     let mut seen_hosts: HashSet<(Handle, Option<Handle>)> = HashSet::new();
 
@@ -150,21 +177,27 @@ pub fn evaluate_document_fields_with_context(
         match entity {
             EntityType::Text(t) => {
                 let host = t.common.handle;
-                if let Some(entry) = eval_text_host(doc, host, "TEXT", &t.value, ctx) {
+                if let Some(entry) =
+                    eval_text_host(doc, host, t.common.xdictionary_handle, &xdict_by_owner, "TEXT", &t.value, ctx)
+                {
                     seen_hosts.insert((host, None));
                     results.push(entry);
                 }
             }
             EntityType::MText(m) => {
                 let host = m.common.handle;
-                if let Some(entry) = eval_text_host(doc, host, "MTEXT", &m.value, ctx) {
+                if let Some(entry) =
+                    eval_text_host(doc, host, m.common.xdictionary_handle, &xdict_by_owner, "MTEXT", &m.value, ctx)
+                {
                     seen_hosts.insert((host, None));
                     results.push(entry);
                 }
             }
             EntityType::AttributeEntity(a) => {
                 let host = a.common.handle;
-                if let Some(entry) = eval_text_host(doc, host, "ATTRIB", &a.value, ctx) {
+                if let Some(entry) =
+                    eval_text_host(doc, host, a.common.xdictionary_handle, &xdict_by_owner, "ATTRIB", &a.value, ctx)
+                {
                     seen_hosts.insert((host, None));
                     results.push(entry);
                 }
@@ -175,7 +208,9 @@ pub fn evaluate_document_fields_with_context(
                     if seen_hosts.contains(&(host, None)) {
                         continue;
                     }
-                    if let Some(entry) = eval_text_host(doc, host, "ATTRIB", &a.value, ctx) {
+                    if let Some(entry) =
+                        eval_text_host(doc, host, a.common.xdictionary_handle, &xdict_by_owner, "ATTRIB", &a.value, ctx)
+                    {
                         seen_hosts.insert((host, None));
                         results.push(entry);
                     }
@@ -273,29 +308,39 @@ pub fn evaluate_diesel_expression(
 fn eval_text_host(
     doc: &CadDocument,
     host: Handle,
+    direct_xdict: Option<Handle>,
+    xdict_by_owner: &std::collections::HashMap<Handle, Handle>,
     entity_type: &str,
     cached_text: &str,
     ctx: &dyn FieldContext,
 ) -> Option<EvaluatedFieldEntry> {
-    // 1. Primary path: `acadrust::fields::resolve` over `doc.fields`
-    if let Some(evaluated) = fields::resolve(doc, host, ctx) {
-        let (field_handle, evaluator, field_code) = find_host_field_meta(doc, host);
-        let changed = evaluated != cached_text;
-        return Some(EvaluatedFieldEntry {
-            host_handle: format!("{:X}", host.value()),
-            host_entity_type: entity_type.to_string(),
-            field_handle: field_handle.map(|h| format!("{:X}", h.value())),
-            cell_location: None,
-            evaluator,
-            field_code,
-            cached_text: cached_text.to_string(),
-            evaluated_text: Some(evaluated),
-            changed_from_cache: changed,
-        });
+    let has_xdict = direct_xdict.is_some() || xdict_by_owner.contains_key(&host);
+    // 1. Primary path: `acadrust::fields::resolve` over `doc.fields` (skip when neither doc.fields nor xdict matches)
+    if !doc.fields.is_empty() {
+        if let Some(evaluated) = fields::resolve(doc, host, ctx) {
+            let xdict_opt = direct_xdict.or_else(|| xdict_by_owner.get(&host).copied());
+            let (field_handle, evaluator, field_code) = find_host_field_meta(doc, host, xdict_opt);
+            let changed = evaluated != cached_text;
+            return Some(EvaluatedFieldEntry {
+                host_handle: format!("{:X}", host.value()),
+                host_entity_type: entity_type.to_string(),
+                field_handle: field_handle.map(|h| format!("{:X}", h.value())),
+                cell_location: None,
+                evaluator,
+                field_code,
+                cached_text: cached_text.to_string(),
+                evaluated_text: Some(evaluated),
+                changed_from_cache: changed,
+            });
+        }
+    }
+    if !has_xdict {
+        return None;
     }
 
     // 2. Check if entity hosts an ACAD_FIELD dictionary pointing to a FieldDef or ObjectType::Field
-    let field_handle = find_acad_field_handle(doc, host)?;
+    let xdict_h = direct_xdict.or_else(|| xdict_by_owner.get(&host).copied())?;
+    let field_handle = find_acad_field_handle_from_xdict(doc, xdict_h)?;
     let evaluated = evaluate_single_field_handle(doc, field_handle, host, ctx);
     let (evaluator, field_code) = field_meta(doc, field_handle);
     let changed = evaluated
@@ -312,6 +357,17 @@ fn eval_text_host(
         evaluated_text: evaluated,
         changed_from_cache: changed,
     })
+}
+
+/// Evaluate a single `AcDbField` handle (including `DIESEL`, `AcVar`, `AcExpr`, `AcObjProp`,
+/// and composite `_text` child fields) in O(1) without scanning all document entities.
+pub fn evaluate_field_handle(
+    doc: &CadDocument,
+    field_handle: Handle,
+    host: Handle,
+) -> Option<String> {
+    let ctx = EnablerFieldContext::default();
+    evaluate_single_field_handle(doc, field_handle, host, &ctx)
 }
 
 fn evaluate_single_field_handle(
@@ -338,11 +394,7 @@ fn evaluate_single_field_handle(
     None
 }
 
-fn find_acad_field_handle(doc: &CadDocument, host: Handle) -> Option<Handle> {
-    let xdict_h = doc
-        .get_entity(host)
-        .and_then(|e| e.common().xdictionary_handle)
-        .or_else(|| doc.extension_dictionary_handle(host))?;
+fn find_acad_field_handle_from_xdict(doc: &CadDocument, xdict_h: Handle) -> Option<Handle> {
     let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_h)? else {
         return None;
     };
@@ -366,8 +418,9 @@ fn find_acad_field_handle(doc: &CadDocument, host: Handle) -> Option<Handle> {
 fn find_host_field_meta(
     doc: &CadDocument,
     host: Handle,
+    xdict_opt: Option<Handle>,
 ) -> (Option<Handle>, Option<String>, Option<String>) {
-    if let Some(fh) = find_acad_field_handle(doc, host) {
+    if let Some(fh) = xdict_opt.and_then(|xh| find_acad_field_handle_from_xdict(doc, xh)) {
         let (eval, code) = field_meta(doc, fh);
         return (Some(fh), eval, code);
     }

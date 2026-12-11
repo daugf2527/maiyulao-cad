@@ -18,7 +18,6 @@ use acadrust::io::dxf::code_page::{decode_legacy_escapes_in, encoding_from_code_
 use acadrust::objects::ObjectType;
 use acadrust::types::Handle;
 use acadrust::CadDocument;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -29,9 +28,6 @@ pub struct DocDecodeCtx {
     pub legacy_encoding: LegacyEncoding,
     pub doc_dir: Option<PathBuf>,
     pub shx_registry: Arc<ShxFontRegistry>,
-    /// Pre-evaluated dynamic `AcDbField` values (`DIESEL` / `AcVar` / `AcExpr` / `AcObjProp`),
-    /// indexed by field handle and host entity handle so stale `"####"` caches never leak.
-    pub field_values: HashMap<u64, String>,
     undecodable_percent_codes: AtomicUsize,
     rebar_font_inferred_by_name: AtomicBool,
 }
@@ -86,34 +82,16 @@ impl DocDecodeCtx {
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf);
         let shx_registry = ShxFontRegistry::for_doc_dir(doc_dir.as_deref());
-        // Pre-evaluate AcDbField objects (DIESEL / AcVar / AcExpr / AcObjProp) via cad-enablers
-        let mut field_values: HashMap<u64, String> = HashMap::new();
-        for entry in cad_enablers::evaluate_document_fields(doc, None) {
-            if let Some(ev) = entry.evaluated_text.as_deref().map(str::trim) {
-                if !ev.is_empty() && ev != "####" {
-                    if let Some(fh_hex) = entry.field_handle.as_deref() {
-                        if let Ok(fh) = u64::from_str_radix(fh_hex.trim_start_matches("0x"), 16) {
-                            field_values.insert(fh, ev.to_string());
-                        }
-                    }
-                    if let Ok(hh) = u64::from_str_radix(entry.host_handle.trim_start_matches("0x"), 16) {
-                        field_values.entry(hh).or_insert_with(|| ev.to_string());
-                    }
-                }
-            }
-        }
         crate::cad_trace!(
             "text.decode",
             "code_page" => &code_page_name,
-            "has_doc_dir" => doc_dir.is_some(),
-            "evaluated_fields" => field_values.len()
+            "has_doc_dir" => doc_dir.is_some()
         );
         Arc::new(Self {
             code_page_name,
             legacy_encoding,
             doc_dir,
             shx_registry,
-            field_values,
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })
@@ -129,7 +107,6 @@ impl DocDecodeCtx {
             legacy_encoding,
             doc_dir: None,
             shx_registry: ShxFontRegistry::global_snapshot(),
-            field_values: HashMap::new(),
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })
@@ -194,7 +171,6 @@ impl DocDecodeCtx {
             legacy_encoding: *enc,
             doc_dir: None,
             shx_registry: ShxFontRegistry::global_snapshot(),
-            field_values: HashMap::new(),
             undecodable_percent_codes: AtomicUsize::new(0),
             rebar_font_inferred_by_name: AtomicBool::new(false),
         })
@@ -400,12 +376,23 @@ impl DocDecodeCtx {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
             .map(|(_, h)| *h)?;
-        // Prefer dynamically evaluated DIESEL/AcVar/AcExpr field text over stale DWG cache ("####").
-        let raw = if let Some(eval_txt) = self.field_values.get(&field_h.value()) {
-            eval_txt.clone()
-        } else {
-            resolve_field_handle_recursive(doc, field_h, 0)
+        // O(1) live DIESEL/AcVar/AcExpr evaluation for this exact field handle (overrides stale "####" cache).
+        let target_field_h = match doc.objects.get(&field_h) {
+            Some(ObjectType::Dictionary(fd)) => fd
+                .entries
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
+                .or_else(|| fd.entries.first())
+                .map(|(_, h)| *h)
+                .unwrap_or(field_h),
+            _ => field_h,
         };
+        let raw = cad_enablers::evaluate_field_handle(doc, target_field_h, xd.owner)
+            .filter(|s| {
+                let t = s.trim();
+                !t.is_empty() && t != "####"
+            })
+            .unwrap_or_else(|| resolve_field_handle_recursive(doc, field_h, 0));
         if raw.trim().is_empty() {
             return None;
         }
