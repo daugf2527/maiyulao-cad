@@ -7,6 +7,39 @@ description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJS
 
 > **Unified `RichSceneIR` Architecture + 7 Orthogonal Core Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf`) with `SORTENTSTABLE` draw order, complex text/shape linetypes, `RasterImage` clipping, `VPCLIP`, ACIS `3DSOLID` / block-less `DIMENSION` `explode()`, built-in `.shx` single-line fonts, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI** vertical semantic packs.
 
+## 0. Installation & Auto-Setup (安装与环境自检)
+
+Before running any CAD command, check if `maiyulao-cad` is already installed (`maiyulao-cad doctor --json`). If `command not found`, install the ~21 MB standalone pure-Rust binary (no Python/Node/AutoCAD/ODA required):
+
+- **Linux / macOS / Android (Termux)**:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+  ```
+  - *China mirror (中国大陆网络加速)*:
+    ```bash
+    GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+    ```
+- **Windows (PowerShell)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
+  ```
+- **Homebrew (macOS / Linux)**:
+  ```bash
+  brew install https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/Formula/maiyulao-cad.rb
+  ```
+- **Cargo / Manual Releases (fallback)**:
+  ```bash
+  cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
+  # Or download prebuilt binaries: https://github.com/daugf2527/maiyulao-cad/releases
+  ```
+
+Verify installation and CJK font discovery:
+```bash
+maiyulao-cad doctor --json
+```
+
+> **Optional MCP Server Registration**: To expose `maiyulao-cad` as native MCP tools in Claude Code / Cursor / Windsurf / Cline / Codex / Trae / Cherry Studio, add `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}` (or pass `["mcp", "--profile", "aec"]` / `"mcad"` / `"full"`).
+
 ## 1. Core Invariants
 1. **Always inspect or query structured data before rendering pixels** — `inspect --json`, `query --json`, and `measure --json` cost zero image tokens and return exact CAD world coordinates.
 2. **Always pass `--json`** on CLI commands so stdout is pure machine-readable JSON (failures return `{ "ok": false, "error_code": ..., "message": ..., "hint": ... }`).
