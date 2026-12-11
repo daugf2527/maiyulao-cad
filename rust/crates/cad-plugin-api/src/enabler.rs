@@ -1,0 +1,267 @@
+//! B1: L0 -> L1 Custom Object Enabler Plugin Trait (`CustomObjectEnabler`).
+//!
+//! Analogous to AutoCAD ObjectDBX (`.dbx`), an object enabler translates
+//! proprietary or vertical CAD custom entities (e.g. TArch `TCH_*`, Civil 3D
+//! `AECC_*`, AutoCAD Architecture `AEC_*`) into canonical 2D primitives plus
+//! structured semantic properties before entering the geometry kernel.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Canonical 2D geometry primitive emitted by a [`CustomObjectEnabler`] or carried
+/// as pre-cached proxy graphics on a [`CustomEntityRawView`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CanonicalPrimitiveDto {
+    Line {
+        start: [f64; 2],
+        end: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineweight_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linetype: Option<String>,
+    },
+    Polyline2D {
+        points: Vec<[f64; 2]>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bulges: Vec<f64>,
+        #[serde(default)]
+        closed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineweight_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linetype: Option<String>,
+    },
+    Arc {
+        center: [f64; 2],
+        radius: f64,
+        start_angle_rad: f64,
+        end_angle_rad: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineweight_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linetype: Option<String>,
+    },
+    Circle {
+        center: [f64; 2],
+        radius: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineweight_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linetype: Option<String>,
+    },
+    Ellipse {
+        center: [f64; 2],
+        major_axis: [f64; 2],
+        minor_ratio: f64,
+        start_param: f64,
+        end_param: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lineweight_mm: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linetype: Option<String>,
+    },
+    Text {
+        position: [f64; 2],
+        content: String,
+        height: f64,
+        #[serde(default)]
+        rotation_rad: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+    },
+    Point {
+        position: [f64; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+    },
+    Hatch {
+        loops: Vec<Vec<[f64; 2]>>,
+        pattern_name: String,
+        #[serde(default)]
+        solid: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aci_color: Option<i16>,
+    },
+}
+
+/// Read-only raw view of a custom / unknown CAD entity handed to a [`CustomObjectEnabler`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CustomEntityRawView {
+    pub handle: u64,
+    pub dxf_name: String,
+    pub cpp_class_name: String,
+    pub layer: String,
+    #[serde(default)]
+    pub raw_graphics_primitives: Vec<CanonicalPrimitiveDto>,
+    #[serde(default)]
+    pub xdata: BTreeMap<String, Vec<Value>>,
+    #[serde(default)]
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Deterministic decoded output returned by a [`CustomObjectEnabler`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct EnablerOutput {
+    #[serde(default)]
+    pub primitives: Vec<CanonicalPrimitiveDto>,
+    #[serde(default)]
+    pub semantic_props: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Compile-time zero-copy ObjectDBX-equivalent plugin trait for decoding custom CAD classes.
+pub trait CustomObjectEnabler: Send + Sync {
+    /// Unique stable identifier for this enabler (e.g. `"enabler-tarch"`, `"enabler-aec"`).
+    fn id(&self) -> &'static str;
+
+    /// Returns `true` when this enabler handles the given DXF entity name / C++ class name pair.
+    fn matches_dxf_class(&self, dxf_name: &str, cpp_class_name: &str) -> bool;
+
+    /// Decode a raw custom entity into canonical 2D primitives and structured semantic properties.
+    fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput;
+}
+
+/// Result record emitted for each item processed by [`EnablerRegistry::decode_batch`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchDecodeRecord {
+    pub handle: u64,
+    pub dxf_name: String,
+    pub cpp_class_name: String,
+    pub enabler_id: Option<String>,
+    pub output: EnablerOutput,
+}
+
+/// Deterministic registry managing registered [`CustomObjectEnabler`] plugins.
+///
+/// Lookup order follows exact registration order (re-registering an enabler with an
+/// already-present `id()` replaces it in place so precedence stays deterministic).
+#[derive(Default)]
+pub struct EnablerRegistry {
+    enablers: Vec<Box<dyn CustomObjectEnabler>>,
+}
+
+impl EnablerRegistry {
+    pub fn new() -> Self {
+        Self {
+            enablers: Vec::new(),
+        }
+    }
+
+    /// Register a custom object enabler deterministically.
+    /// If an enabler with the same `id()` already exists, it is replaced in-place.
+    pub fn register<E>(&mut self, enabler: E)
+    where
+        E: CustomObjectEnabler + 'static,
+    {
+        self.register_boxed(Box::new(enabler));
+    }
+
+    /// Register a boxed custom object enabler deterministically.
+    pub fn register_boxed(&mut self, enabler: Box<dyn CustomObjectEnabler>) {
+        let id = enabler.id();
+        if let Some(slot) = self.enablers.iter_mut().find(|existing| existing.id() == id) {
+            *slot = enabler;
+        } else {
+            self.enablers.push(enabler);
+        }
+    }
+
+    /// Number of registered enablers.
+    pub fn len(&self) -> usize {
+        self.enablers.len()
+    }
+
+    /// Returns `true` if no enablers are registered.
+    pub fn is_empty(&self) -> bool {
+        self.enablers.is_empty()
+    }
+
+    /// Deterministic ordered list of registered enabler IDs.
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.enablers.iter().map(|e| e.id()).collect()
+    }
+
+    /// Find the first matching enabler for `(dxf_name, cpp_class_name)`.
+    pub fn lookup(&self, dxf_name: &str, cpp_class_name: &str) -> Option<&dyn CustomObjectEnabler> {
+        self.enablers
+            .iter()
+            .find(|e| e.matches_dxf_class(dxf_name, cpp_class_name))
+            .map(|e| e.as_ref())
+    }
+
+    /// Decode a single entity using the first matching enabler, or fall back to its
+    /// proxy graphics primitives with an explicit diagnostic warning if unmatched.
+    pub fn decode_entity(&self, raw: &CustomEntityRawView) -> BatchDecodeRecord {
+        if let Some(enabler) = self.lookup(&raw.dxf_name, &raw.cpp_class_name) {
+            let output = enabler.decode_entity(raw);
+            BatchDecodeRecord {
+                handle: raw.handle,
+                dxf_name: raw.dxf_name.clone(),
+                cpp_class_name: raw.cpp_class_name.clone(),
+                enabler_id: Some(enabler.id().to_string()),
+                output,
+            }
+        } else {
+            let mut warnings = Vec::new();
+            if raw.raw_graphics_primitives.is_empty() {
+                warnings.push(format!(
+                    "No CustomObjectEnabler matched ({}, {}) and no proxy graphics present (handle={:#x})",
+                    raw.dxf_name, raw.cpp_class_name, raw.handle
+                ));
+            } else {
+                warnings.push(format!(
+                    "No CustomObjectEnabler matched ({}, {}); fell back to {} raw proxy primitives (handle={:#x})",
+                    raw.dxf_name,
+                    raw.cpp_class_name,
+                    raw.raw_graphics_primitives.len(),
+                    raw.handle
+                ));
+            }
+            BatchDecodeRecord {
+                handle: raw.handle,
+                dxf_name: raw.dxf_name.clone(),
+                cpp_class_name: raw.cpp_class_name.clone(),
+                enabler_id: None,
+                output: EnablerOutput {
+                    primitives: raw.raw_graphics_primitives.clone(),
+                    semantic_props: BTreeMap::new(),
+                    warnings,
+                },
+            }
+        }
+    }
+
+    /// Deterministically decode a batch of custom entities in input order.
+    pub fn decode_batch(&self, entities: &[CustomEntityRawView]) -> Vec<BatchDecodeRecord> {
+        entities.iter().map(|e| self.decode_entity(e)).collect()
+    }
+}

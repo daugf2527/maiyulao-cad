@@ -1,0 +1,1878 @@
+//! B4: Single Declarative `CommandSpec` Registry (`command_spec.rs`).
+//!
+//! Declares all 7 orthogonal core verbs (`inspect`, `query`, `measure`, `render`,
+//! `audit`, `diff`, `annotate`), CLI meta-commands (`doctor`, `schema`, `mcp`),
+//! and domain/legacy profile extensions in ONE declarative registry. Both
+//! [`generate_cli_schema_json`] and [`generate_mcp_tools_list`] project directly
+//! from `CommandSpec`, guaranteeing 100% zero flag drift between CLI schema
+//! introspection and MCP `inputSchema`.
+
+use crate::elicitation::VerbKind;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+
+/// Crate & CLI schema version reported by [`generate_cli_schema_json`].
+pub const SPEC_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// All 16 legacy CLI subcommand aliases preserved for backward compatibility.
+pub const LEGACY_CLI_ALIASES: &[&str] = &[
+    "crop",
+    "pdf",
+    "svg",
+    "tile",
+    "search",
+    "loops",
+    "stats",
+    "frames",
+    "health",
+    "batch",
+    "catalog-search",
+    "match-symbol",
+    "axes",
+    "cross-check",
+    "overlay-check",
+    "pmi",
+];
+
+/// Canonical AI-Agent invariants reported in top-level CLI schema introspection.
+pub const AGENT_INVARIANTS: &[&str] = &[
+    "Always pass --json on commands for pure machine-readable JSON on stdout (failures emit {ok:false,error_code,message,hint}).",
+    "inspect --json defaults to context-safe summary_mode: entity_rows omitted, texts/dims/callout_clusters capped at 80; pass a directory to inspect to build a searchable catalog.",
+    "query supports spatial RTree filters, --text <pattern> (file or catalog directory), and --instances; measure handles BOM stats and --loops; render routes by -o extension (.pdf/.svg/.jpg) or --tiles.",
+    "--norm expects [0..1] fractions (u0,v0,u1,v1), NOT 0..1000; --bbox xmin,ymin,xmax,ymax accepts negative coordinates directly.",
+    "Keep VLM crops <=100KB (--max-kb 100 --max-px 1200) and always check needs_oda_fallback and elicitation in inspect/measure/audit output.",
+];
+
+/// MCP server tool exposure profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProfile {
+    /// Strict 7 orthogonal core tools (`cad_inspect`..`cad_annotate`).
+    Core,
+    /// 7 core tools + AEC domain tools (`cad_axes`, `cad_cross_check`, `cad_overlay_check`).
+    Aec,
+    /// 7 core tools + MCAD domain tools (`cad_pmi`).
+    Mcad,
+    /// 7 core tools + 10 legacy alias tools (17 tools total, matching `mcp_stdio.rs` `full` profile).
+    Full,
+    /// Complete superset: 7 core tools + 10 legacy alias tools + AEC & MCAD domain tools (21 tools).
+    Extended,
+}
+
+impl McpProfile {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "aec" => Self::Aec,
+            "mcad" => Self::Mcad,
+            "full" => Self::Full,
+            "extended" | "domains" | "all" => Self::Extended,
+            _ => Self::Core,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Aec => "aec",
+            Self::Mcad => "mcad",
+            Self::Full => "full",
+            Self::Extended => "extended",
+        }
+    }
+}
+
+/// Abstract parameter type mapped deterministically into CLI schema and MCP JSON Schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgType {
+    String,
+    Path,
+    PathArray,
+    Integer,
+    Number,
+    Boolean,
+    Csv,
+    StringArray,
+    Bbox,
+    JsonOrPath,
+    ObjectArray,
+}
+
+impl ArgType {
+    pub fn cli_type_name(&self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Path => "path",
+            Self::PathArray => "path[]",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Boolean => "bool",
+            Self::Csv => "csv",
+            Self::StringArray => "string[]",
+            Self::Bbox => "string",
+            Self::JsonOrPath => "json|path",
+            Self::ObjectArray => "object[]",
+        }
+    }
+
+    pub fn mcp_schema_type(&self) -> Value {
+        match self {
+            Self::String | Self::Path => json!("string"),
+            Self::Integer => json!("integer"),
+            Self::Number => json!("number"),
+            Self::Boolean => json!("boolean"),
+            Self::Csv => json!(["array", "string"]),
+            Self::StringArray | Self::PathArray | Self::ObjectArray => json!("array"),
+            Self::Bbox => json!(["string", "array"]),
+            Self::JsonOrPath => json!(["string", "object"]),
+        }
+    }
+}
+
+/// Declarative specification for a single positional argument or named CLI/MCP flag.
+#[derive(Debug, Clone, Copy)]
+pub struct ArgSpec {
+    /// Canonical snake_case parameter name.
+    pub name: &'static str,
+    /// Optional distinct MCP property key in `inputSchema.properties` (defaults to `name`).
+    pub mcp_name: Option<&'static str>,
+    /// CLI flag spelling (e.g. `Some("--gap-tol")`), or `None` for positional arguments.
+    pub cli_flag: Option<&'static str>,
+    /// Optional single-letter CLI short flag (e.g. `Some("-o")`).
+    pub short: Option<&'static str>,
+    /// Parameter data type.
+    pub arg_type: ArgType,
+    /// Whether this argument is required.
+    pub required: bool,
+    /// Optional JSON literal representing the default value (e.g. `"\"auto\""`, `"false"`, `"80"`).
+    pub default_json: Option<&'static str>,
+    /// Allowed enum values, if restricted.
+    pub enum_values: &'static [&'static str],
+    /// Human & AI-Agent description.
+    pub description: &'static str,
+    /// If `true`, emitted in CLI schema only (e.g. `--json`, `--note`, `--no-vertices`).
+    pub cli_only: bool,
+    /// If `true`, emitted in MCP `inputSchema.properties` only (e.g. `notes`, `return_base64`, `max_anomalies`, `include_vertices`).
+    pub mcp_only: bool,
+    /// Optional custom JSON Schema literal for structured MCP properties (such as object-array `notes`).
+    pub mcp_schema_json: Option<&'static str>,
+}
+
+impl ArgSpec {
+    /// Effective MCP property name (`self.mcp_name.unwrap_or(self.name)`).
+    pub const fn effective_mcp_name(&self) -> &'static str {
+        match self.mcp_name {
+            Some(alias) => alias,
+            None => self.name,
+        }
+    }
+
+    pub fn parsed_default(&self) -> Option<Value> {
+        self.default_json
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    }
+
+    pub fn to_cli_schema_value(&self) -> Value {
+        let mut obj = Map::new();
+        if let Some(flag) = self.cli_flag {
+            obj.insert("name".into(), json!(flag));
+            obj.insert("canonical_key".into(), json!(self.name));
+        } else {
+            obj.insert("name".into(), json!(self.name));
+        }
+        if let Some(mcp_alias) = self.mcp_name {
+            obj.insert("mcp_key".into(), json!(mcp_alias));
+        }
+        if let Some(short) = self.short {
+            obj.insert("short".into(), json!(short));
+        }
+        obj.insert("type".into(), json!(self.arg_type.cli_type_name()));
+        obj.insert("required".into(), json!(self.required));
+        if let Some(default_val) = self.parsed_default() {
+            obj.insert("default".into(), default_val);
+        }
+        if !self.enum_values.is_empty() {
+            obj.insert("enum".into(), json!(self.enum_values));
+        }
+        obj.insert("description".into(), json!(self.description));
+        if self.cli_only {
+            obj.insert("cli_only".into(), json!(true));
+        }
+        Value::Object(obj)
+    }
+
+    pub fn to_mcp_property_schema(&self) -> Value {
+        if let Some(raw_override) = self.mcp_schema_json {
+            if let Ok(mut custom) = serde_json::from_str::<Value>(raw_override) {
+                if let Some(obj) = custom.as_object_mut() {
+                    if !obj.contains_key("description") && !self.description.is_empty() {
+                        obj.insert("description".into(), json!(self.description));
+                    }
+                    if !obj.contains_key("default") {
+                        if let Some(def) = self.parsed_default() {
+                            obj.insert("default".into(), def);
+                        }
+                    }
+                }
+                return custom;
+            }
+        }
+
+        let mut obj = Map::new();
+        obj.insert("type".into(), self.arg_type.mcp_schema_type());
+        match self.arg_type {
+            ArgType::Csv | ArgType::StringArray | ArgType::PathArray => {
+                obj.insert("items".into(), json!({ "type": "string" }));
+            }
+            ArgType::ObjectArray => {
+                obj.insert("items".into(), json!({ "type": "object" }));
+            }
+            _ => {}
+        }
+        if let Some(default_val) = self.parsed_default() {
+            obj.insert("default".into(), default_val);
+        }
+        if !self.enum_values.is_empty() {
+            obj.insert("enum".into(), json!(self.enum_values));
+        }
+        obj.insert("description".into(), json!(self.description));
+        Value::Object(obj)
+    }
+}
+
+/// Declarative specification for a single CLI subcommand / MCP tool.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandSpec {
+    /// CLI subcommand name (e.g. `"inspect"`, `"measure"`).
+    pub name: &'static str,
+    /// MCP tool name (e.g. `"cad_inspect"`, `"cad_measure"`), or `""` for CLI-only meta/alias commands.
+    pub mcp_tool_name: &'static str,
+    /// Associated core [`VerbKind`] (for elicitation verb gating).
+    pub verb: VerbKind,
+    /// Concise summary shared across CLI schema and MCP tool description.
+    pub summary: &'static str,
+    /// Output format family descriptor.
+    pub output_kind: &'static str,
+    /// Complete ordered list of positional args, CLI flags, and MCP-only properties.
+    pub args: &'static [ArgSpec],
+    /// Top-level JSON keys emitted by this command.
+    pub json_output_keys: &'static [&'static str],
+    /// Example CLI invocations.
+    pub examples: &'static [&'static str],
+}
+
+impl CommandSpec {
+    fn key_flags_list(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for arg in self.args {
+            if arg.mcp_only {
+                continue;
+            }
+            if let Some(flag) = arg.cli_flag {
+                if let Some(short) = arg.short {
+                    out.push(format!("{short}/{flag}"));
+                } else {
+                    out.push(flag.to_string());
+                }
+            } else if !arg.required {
+                out.push(format!("[{}]", arg.name));
+            }
+        }
+        out
+    }
+
+    /// Project this `CommandSpec` into a top-level summary entry for `generate_cli_schema_json()`.
+    pub fn to_cli_summary_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("name".into(), json!(self.name));
+        obj.insert("command".into(), json!(self.name));
+        if !self.mcp_tool_name.is_empty() {
+            obj.insert("mcp_tool".into(), json!(self.mcp_tool_name));
+        }
+        obj.insert("summary".into(), json!(self.summary));
+        obj.insert("key_flags".into(), json!(self.key_flags_list()));
+        obj.insert("output_kind".into(), json!(self.output_kind));
+        Value::Object(obj)
+    }
+
+    /// Project this `CommandSpec` into a CLI command detail schema JSON object.
+    pub fn to_cli_detail_json(&self) -> Value {
+        let positional: Vec<Value> = self
+            .args
+            .iter()
+            .filter(|a| !a.mcp_only && a.cli_flag.is_none())
+            .map(ArgSpec::to_cli_schema_value)
+            .collect();
+        let flags: Vec<Value> = self
+            .args
+            .iter()
+            .filter(|a| !a.mcp_only && a.cli_flag.is_some())
+            .map(ArgSpec::to_cli_schema_value)
+            .collect();
+        let mut obj = Map::new();
+        obj.insert("ok".into(), json!(true));
+        obj.insert("tool".into(), json!("maiyulao-cad"));
+        obj.insert("version".into(), json!(SPEC_VERSION));
+        obj.insert("name".into(), json!(self.name));
+        obj.insert("command".into(), json!(self.name));
+        if !self.mcp_tool_name.is_empty() {
+            obj.insert("mcp_tool".into(), json!(self.mcp_tool_name));
+        }
+        obj.insert("verb".into(), json!(self.verb));
+        obj.insert("summary".into(), json!(self.summary));
+        obj.insert("output_kind".into(), json!(self.output_kind));
+        obj.insert("key_flags".into(), json!(self.key_flags_list()));
+        obj.insert("args".into(), Value::Array(positional));
+        obj.insert("flags".into(), Value::Array(flags));
+        obj.insert("json_output_keys".into(), json!(self.json_output_keys));
+        obj.insert("examples".into(), json!(self.examples));
+        Value::Object(obj)
+    }
+
+    /// Project this `CommandSpec` into an MCP tool definition (`{name, description, inputSchema}`).
+    pub fn to_mcp_tool_json(&self) -> Value {
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        for arg in self.args {
+            if arg.cli_only {
+                continue;
+            }
+            let mcp_key = arg.effective_mcp_name();
+            properties.insert(mcp_key.to_string(), arg.to_mcp_property_schema());
+            if arg.required {
+                required.push(mcp_key);
+            }
+        }
+        json!({
+            "name": self.mcp_tool_name,
+            "description": self.summary,
+            "inputSchema": {
+                "type": "object",
+                "properties": Value::Object(properties),
+                "required": required,
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Reusable ArgSpec Constructors (const fn)
+// ---------------------------------------------------------------------------
+
+const fn pos(
+    name: &'static str,
+    arg_type: ArgType,
+    required: bool,
+    description: &'static str,
+) -> ArgSpec {
+    ArgSpec {
+        name,
+        mcp_name: None,
+        cli_flag: None,
+        short: None,
+        arg_type,
+        required,
+        default_json: None,
+        enum_values: &[],
+        description,
+        cli_only: false,
+        mcp_only: false,
+        mcp_schema_json: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn flg(
+    name: &'static str,
+    cli_flag: &'static str,
+    short: Option<&'static str>,
+    arg_type: ArgType,
+    required: bool,
+    default_json: Option<&'static str>,
+    enum_values: &'static [&'static str],
+    description: &'static str,
+) -> ArgSpec {
+    ArgSpec {
+        name,
+        mcp_name: None,
+        cli_flag: Some(cli_flag),
+        short,
+        arg_type,
+        required,
+        default_json,
+        enum_values,
+        description,
+        cli_only: false,
+        mcp_only: false,
+        mcp_schema_json: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn flg_mapped(
+    name: &'static str,
+    mcp_name: &'static str,
+    cli_flag: &'static str,
+    short: Option<&'static str>,
+    arg_type: ArgType,
+    required: bool,
+    default_json: Option<&'static str>,
+    enum_values: &'static [&'static str],
+    description: &'static str,
+) -> ArgSpec {
+    ArgSpec {
+        name,
+        mcp_name: Some(mcp_name),
+        cli_flag: Some(cli_flag),
+        short,
+        arg_type,
+        required,
+        default_json,
+        enum_values,
+        description,
+        cli_only: false,
+        mcp_only: false,
+        mcp_schema_json: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn flg_cli_only(
+    name: &'static str,
+    cli_flag: &'static str,
+    short: Option<&'static str>,
+    arg_type: ArgType,
+    required: bool,
+    default_json: Option<&'static str>,
+    enum_values: &'static [&'static str],
+    description: &'static str,
+) -> ArgSpec {
+    ArgSpec {
+        name,
+        mcp_name: None,
+        cli_flag: Some(cli_flag),
+        short,
+        arg_type,
+        required,
+        default_json,
+        enum_values,
+        description,
+        cli_only: true,
+        mcp_only: false,
+        mcp_schema_json: None,
+    }
+}
+
+const fn mcp_prop(
+    name: &'static str,
+    arg_type: ArgType,
+    required: bool,
+    default_json: Option<&'static str>,
+    enum_values: &'static [&'static str],
+    description: &'static str,
+    mcp_schema_json: Option<&'static str>,
+) -> ArgSpec {
+    ArgSpec {
+        name,
+        mcp_name: None,
+        cli_flag: None,
+        short: None,
+        arg_type,
+        required,
+        default_json,
+        enum_values,
+        description,
+        cli_only: false,
+        mcp_only: true,
+        mcp_schema_json,
+    }
+}
+
+const ARG_JSON_CLI_ONLY: ArgSpec = flg_cli_only(
+    "json",
+    "--json",
+    None,
+    ArgType::Boolean,
+    false,
+    Some("false"),
+    &[],
+    "Output machine-readable JSON on stdout (recommended for AI Agents)",
+);
+
+const ARG_LAYOUT: ArgSpec = flg(
+    "layout",
+    "--layout",
+    None,
+    ArgType::String,
+    false,
+    Some("\"auto\""),
+    &[],
+    "Layout name ('auto' picks richest layout, 'all' for multi-page PDF, 'Model', or PaperSpace name)",
+);
+
+const ARG_NO_ROTATE: ArgSpec = flg(
+    "no_rotate",
+    "--no-rotate",
+    None,
+    ArgType::Boolean,
+    false,
+    Some("false"),
+    &[],
+    "Disable automatic UCS rotation normalization",
+);
+
+const ARG_BBOX: ArgSpec = flg(
+    "bbox",
+    "--bbox",
+    None,
+    ArgType::Bbox,
+    false,
+    None,
+    &[],
+    "Optional CAD world bbox 'xmin,ymin,xmax,ymax' or [xmin,ymin,xmax,ymax] (negative coordinates supported)",
+);
+
+const ARG_NORM: ArgSpec = flg(
+    "norm",
+    "--norm",
+    None,
+    ArgType::Bbox,
+    false,
+    None,
+    &[],
+    "Optional normalized bbox in [0..1]: u0,v0,u1,v1",
+);
+
+const ARG_LAYERS_MAPPED: ArgSpec = flg_mapped(
+    "layer",
+    "layers",
+    "--layer",
+    None,
+    ArgType::Csv,
+    false,
+    None,
+    &[],
+    "Optional layer filter list or comma-separated string (e.g. A-WALL,A-DOOR)",
+);
+
+const ARG_INCLUDE_OCCLUDED: ArgSpec = flg(
+    "include_occluded",
+    "--include-occluded",
+    None,
+    ArgType::Boolean,
+    false,
+    Some("false"),
+    &[],
+    "Include entities/texts occluded behind higher-draw-order WIPEOUT masks",
+);
+
+const ARG_ALLOW_EXTERNAL_XREFS: ArgSpec = flg(
+    "allow_external_xrefs",
+    "--allow-external-xrefs",
+    None,
+    ArgType::Boolean,
+    false,
+    Some("false"),
+    &[],
+    "Allow resolving external XREFs outside the drawing's directory tree",
+);
+
+const ARG_CONTEXT: ArgSpec = flg(
+    "context",
+    "--context",
+    None,
+    ArgType::JsonOrPath,
+    false,
+    None,
+    &[],
+    "Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)",
+);
+
+const ARG_SAVE_CONTEXT: ArgSpec = flg(
+    "save_context",
+    "--save-context",
+    None,
+    ArgType::Boolean,
+    false,
+    Some("false"),
+    &[],
+    "Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml",
+);
+
+const ARG_STANDARDS: ArgSpec = flg(
+    "standards",
+    "--standards",
+    None,
+    ArgType::Path,
+    false,
+    None,
+    &[],
+    "External engineering standards pack (.dws, .dwt, .toml, or .json) for compliance checking",
+);
+
+const ARG_THEME: ArgSpec = flg(
+    "theme",
+    "--theme",
+    None,
+    ArgType::String,
+    false,
+    Some("\"color\""),
+    &["color", "dark", "bw"],
+    "Color rendering theme (color | dark | bw)",
+);
+
+const ARG_WITH_AXES: ArgSpec = flg(
+    "with_axes",
+    "--with-axes",
+    None,
+    ArgType::Boolean,
+    false,
+    Some("false"),
+    &[],
+    "Attach structural axis grid coordinates (e.g. '2-3轴交B-C轴') to results",
+);
+
+const NOTES_MCP_SCHEMA_JSON: &str = r#"{
+    "type": "array",
+    "description": "Review annotations [{x, y, message, radius?, severity?}]",
+    "items": {
+        "type": "object",
+        "properties": {
+            "x": { "type": "number", "description": "CAD world X coordinate" },
+            "y": { "type": "number", "description": "CAD world Y coordinate" },
+            "message": { "type": "string", "description": "Review callout text" },
+            "radius": { "type": "number", "description": "Optional revcloud radius in CAD units" },
+            "severity": { "type": "string", "description": "Optional severity level (info, warning, critical)" }
+        },
+        "required": ["x", "y", "message"]
+    }
+}"#;
+
+const OVERLAY_FILES_MCP_SCHEMA_JSON: &str = r#"{
+    "type": "array",
+    "items": { "type": "string" },
+    "minItems": 2,
+    "description": "List of >=2 .dwg/.dxf files (first is master reference)"
+}"#;
+
+// ---------------------------------------------------------------------------
+// Per-Command Declarative Arg Tables (7 Orthogonal Core Verbs)
+// ---------------------------------------------------------------------------
+
+const INSPECT_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg/.dxf file or directory of drawings"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg_cli_only("preview", "--preview", None, ArgType::Path, false, None, &[], "Optional path to render an overview JPEG alongside inspect"),
+    flg_cli_only("theme", "--theme", None, ArgType::String, false, Some("\"color\""), &["color", "dark", "bw"], "Color theme for --preview"),
+    flg_cli_only("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file for --preview"),
+    flg_cli_only("grid", "--grid", None, ArgType::Boolean, false, Some("false"), &[], "Overlay CAD world coordinate ruler grid on --preview"),
+    flg_cli_only("max_px", "--max-px", None, ArgType::Integer, false, Some("980"), &[], "Max image edge in pixels for --preview"),
+    flg_cli_only("max_kb", "--max-kb", None, ArgType::Integer, false, Some("98"), &[], "Target max JPEG file size in KB for --preview"),
+    flg("fields", "--fields", None, ArgType::String, false, None, &[], "Optional comma-separated top-level inspect fields to retain (always preserves ok and *_truncated/*_total safety flags)"),
+    flg("full", "--full", None, ArgType::Boolean, false, Some("false"), &[], "Return full untruncated texts, dims, and callout_clusters while preserving isomorphic schema metadata (entity_rows requires include_entities=true)"),
+    flg("include_entities", "--include-entities", None, ArgType::Boolean, false, Some("false"), &[], "Include raw entity_rows (false by default even when full=true; use cad_query instead)"),
+    ARG_INCLUDE_OCCLUDED,
+    flg("max_texts", "--max-texts", None, ArgType::Integer, false, Some("80"), &[], "Max items for texts, dims, and callout_clusters arrays in summary mode"),
+    flg("budget_tokens", "--budget-tokens", None, ArgType::Integer, false, None, &[], "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints)"),
+    flg("out", "--out", Some("-o"), ArgType::Path, false, None, &[], "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)"),
+    flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory"),
+    flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning in directory mode"),
+    flg("max_files", "--max-files", None, ArgType::Integer, false, None, &[], "Optional max files to process when file is a directory"),
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const QUERY_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg/.dxf file (or catalog/drawing directory when text is set)"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_BBOX,
+    ARG_NORM,
+    ARG_LAYERS_MAPPED,
+    flg_mapped(
+        "entity_type",
+        "types",
+        "--type",
+        None,
+        ArgType::Csv,
+        false,
+        None,
+        &[],
+        "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for physical text entities: TEXT/MTEXT/ATTRIB/MULTILEADER/TOLERANCE/ACAD_TABLE_CELL/ACAD_PROXY_TEXT; pass STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items)",
+    ),
+    flg_mapped(
+        "block",
+        "block_name",
+        "--block",
+        None,
+        ArgType::String,
+        false,
+        None,
+        &[],
+        "Filter entities or block instances by block name",
+    ),
+    flg("include_points", "--include-points", None, ArgType::Boolean, false, Some("false"), &[], "Include geometry vertex points on each returned entity"),
+    ARG_INCLUDE_OCCLUDED,
+    flg("text", "--text", None, ArgType::String, false, None, &[], "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)"),
+    flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat text pattern as case-insensitive regular expression"),
+    flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs"),
+    flg("like_bbox", "--like-bbox", None, ArgType::Bbox, false, None, &[], "Match-by-example template bbox 'xmin,ymin,xmax,ymax' to find all rotated/mirrored/scaled copies of an exploded symbol"),
+    flg("min_score", "--min-score", None, ArgType::Number, false, Some("0.85"), &[], "Minimum geometric similarity score [0..1] for like_bbox matching"),
+    flg("allow_scale", "--allow-scale", None, ArgType::Boolean, false, Some("false"), &[], "Allow scaled copies (0.5x..2.0x) when matching like_bbox"),
+    flg("allow_mirror", "--allow-mirror", None, ArgType::Boolean, false, Some("false"), &[], "Allow mirrored copies when matching like_bbox"),
+    ARG_WITH_AXES,
+    flg("offset", "--offset", None, ArgType::Integer, false, Some("0"), &[], "Zero-based cursor offset for pagination"),
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Maximum items to return (0 = unlimited for geometry/instances)"),
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const MEASURE_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_BBOX,
+    ARG_NORM,
+    ARG_LAYERS_MAPPED,
+    ARG_NO_ROTATE,
+    flg("block", "--block", None, ArgType::String, false, None, &[], "Optional block name substring filter when instances=true"),
+    flg("loops", "--loops", None, ArgType::Boolean, false, Some("false"), &[], "Extract individual closed planar polygon loops with area_m2 and contained_texts"),
+    flg("min_area", "--min-area", None, ArgType::Number, false, Some("0.0"), &[], "Minimum polygon area in CAD squared units when loops=true"),
+    flg_cli_only("no_vertices", "--no-vertices", None, ArgType::Boolean, false, Some("false"), &[], "Omit polygon vertex coordinates from --loops output"),
+    mcp_prop("include_vertices", ArgType::Boolean, false, Some("true"), &[], "Include polygon vertices on each loop when loops=true", None),
+    flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes"),
+    flg("unit", "--unit", None, ArgType::String, false, Some("\"auto\""), &["auto", "mm", "cm", "m", "in", "ft"], "Explicit drawing length unit override"),
+    flg("scale", "--scale", None, ArgType::Number, false, None, &[], "Optional linear scale multiplier (e.g. 20 for 1:20 detail view)"),
+    flg("include_nonplot_layers", "--include-nonplot-layers", None, ArgType::Boolean, false, Some("false"), &[], "Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations"),
+    ARG_INCLUDE_OCCLUDED,
+    flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
+    flg("csv_dir", "--csv-dir", None, ArgType::Path, false, None, &[], "Optional directory to write blocks.csv & layers.csv"),
+    flg("offset", "--offset", None, ArgType::Integer, false, Some("0"), &[], "Zero-based cursor offset for pagination when instances=true"),
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Max loops or instances to return (0 = unlimited)"),
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const RENDER_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output path (.jpg/.png/.pdf/.svg, or directory when split_frames=true or tiles=true)"),
+    ARG_LAYOUT,
+    ARG_BBOX,
+    ARG_NORM,
+    ARG_LAYERS_MAPPED,
+    ARG_NO_ROTATE,
+    ARG_THEME,
+    flg("max_px", "--max-px", None, ArgType::Integer, false, Some("1200"), &[], "Max output edge in pixels (8..4096)"),
+    flg("max_kb", "--max-kb", None, ArgType::Integer, false, Some("100"), &[], "Target max JPEG size in KB (use <=100 for VLM context windows)"),
+    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file"),
+    flg("grid", "--grid", None, ArgType::Boolean, false, Some("false"), &[], "Overlay CAD world coordinate ruler grid"),
+    flg("font", "--font", None, ArgType::Path, false, None, &[], "Optional explicit TTF/TTC/OTF CJK font file path"),
+    flg("shx_dir", "--shx-dir", None, ArgType::Path, false, None, &[], "Optional directory containing AutoCAD .shx fonts"),
+    flg("labels_json", "--labels-json", None, ArgType::Path, false, None, &[], "Optional revcloud JSON string/file OR output path to export grounded pixel_bbox/norm_bbox labels JSON"),
+    mcp_prop("return_base64", ArgType::Boolean, false, Some("false"), &[], "Include native MCP JPEG image content block in tool response", None),
+    flg("split_frames", "--split-frames", None, ArgType::Boolean, false, Some("false"), &[], "Auto-detect all drawing frames and export per-sheet JPEG, PDF, or CAD sheet"),
+    flg("export_cad_dir", "--export-cad-dir", None, ArgType::Path, false, None, &[], "Optional directory to physically split detected frames into standalone .dwg or .dxf files"),
+    flg("cad_format", "--cad-format", None, ArgType::String, false, Some("\"dwg\""), &["dwg", "dxf"], "Format for export_cad_dir (dwg or dxf)"),
+    flg("tiles", "--tiles", None, ArgType::Boolean, false, Some("false"), &[], "Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid into out dir"),
+    flg("min_zoom", "--min-zoom", None, ArgType::Integer, false, Some("0"), &[], "Minimum zoom level (when tiles=true)"),
+    flg("max_zoom", "--max-zoom", None, ArgType::Integer, false, Some("4"), &[], "Maximum zoom level (when tiles=true)"),
+    flg("tile_size", "--tile-size", None, ArgType::Integer, false, Some("256"), &[], "Tile width/height in pixels (when tiles=true)"),
+    flg("format", "--format", None, ArgType::String, false, Some("\"png\""), &["png", "jpg", "geojson"], "Tile output format (when tiles=true)"),
+    flg("epsg", "--epsg", None, ArgType::Integer, false, None, &[], "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)"),
+    flg("gcp", "--gcp", None, ArgType::StringArray, false, None, &[], "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay"),
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const AUDIT_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_BBOX,
+    ARG_NORM,
+    ARG_LAYERS_MAPPED,
+    ARG_NO_ROTATE,
+    flg("domain", "--domain", None, ArgType::String, false, Some("\"core\""), &["core", "aec", "mcad", "auto"], "Audit rule domain profile"),
+    ARG_STANDARDS,
+    ARG_WITH_AXES,
+    flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
+    mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),
+    ARG_INCLUDE_OCCLUDED,
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const DIFF_ARGS: &[ArgSpec] = &[
+    pos("file_a", ArgType::Path, true, "Baseline (old) .dwg or .dxf file"),
+    pos("file_b", ArgType::Path, true, "Revised (new) .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("tol", "--tol", None, ArgType::Number, false, None, &[], "Spatial matching tolerance in CAD world units (default: adaptive from drawing scale)"),
+    flg("auto_align", "--auto-align", None, ArgType::Boolean, false, Some("false"), &[], "Auto-align shifted, rotated, or rescaled drawings via 2D similarity RANSAC before diffing"),
+    ARG_WITH_AXES,
+    flg("out", "--out", Some("-o"), ArgType::Path, false, None, &[], "Optional redline output path (auto-routed by .pdf or .jpg/.jpeg extension)"),
+    flg("pdf", "--pdf", None, ArgType::Path, false, None, &[], "Optional redline vector PDF output path"),
+    flg("jpg", "--jpg", None, ArgType::Path, false, None, &[], "Optional redline JPEG output path"),
+    ARG_THEME,
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const ANNOTATE_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to source .dwg or .dxf file"),
+    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output .dxf or .dwg file path (must differ from input file)"),
+    flg_cli_only("note", "--note", None, ArgType::StringArray, false, None, &[], "Repeatable review callout: \"x,y,message\" (commas allowed in message)"),
+    mcp_prop(
+        "notes",
+        ArgType::ObjectArray,
+        false,
+        None,
+        &[],
+        "Review annotations [{x, y, message, radius?, severity?}]",
+        Some(NOTES_MCP_SCHEMA_JSON),
+    ),
+    flg("notes_json", "--notes-json", None, ArgType::Path, false, None, &[], "Optional JSON file path or JSON string containing [{x,y,message,radius?,severity?}]"),
+    flg("include_audit", "--include-audit", None, ArgType::Boolean, false, Some("false"), &[], "Automatically include overridden dimension anomalies from audit"),
+    flg("layer", "--layer", None, ArgType::String, false, Some("\"AI_REVIEW_NOTES\""), &[], "Target DXF/DWG layer for AI review annotations"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("allow_lossy_dwg", "--allow-lossy-dwg", None, ArgType::Boolean, false, Some("false"), &[], "Explicitly allow lossy DWG version upgrade or omitting non-encodable custom records when writing .dwg"),
+    ARG_ALLOW_EXTERNAL_XREFS,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+/// Single declarative source of truth for all 7 orthogonal core verbs.
+pub static COMMAND_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "inspect",
+        mcp_tool_name: "cad_inspect",
+        verb: VerbKind::Inspect,
+        summary: "Inspect CAD file (title_block, design_notes, tables, frames, dims, geodata, xrefs) or batch-index a directory into a searchable catalog",
+        output_kind: "json+optional-jpeg-or-catalog",
+        args: INSPECT_ARGS,
+        json_output_keys: &[
+            "ok", "active_layout", "bbox", "sheet_bbox", "title_block", "design_notes",
+            "native_tables", "grid_tables", "frames", "texts", "dims", "geodata",
+            "xref_status", "needs_oda_fallback", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad inspect drawing.dwg --json",
+            "maiyulao-cad inspect drawing.dwg --preview overview.jpg --grid --max-kb 98 --json",
+            "maiyulao-cad inspect ./drawings -o ./catalog --json",
+        ],
+    },
+    CommandSpec {
+        name: "query",
+        mcp_tool_name: "cad_query",
+        verb: VerbKind::Query,
+        summary: "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox)",
+        output_kind: "json",
+        args: QUERY_ARGS,
+        json_output_keys: &[
+            "ok", "active_layout", "units", "total", "offset", "returned",
+            "truncated", "next_offset", "entities", "hits", "instances", "matches", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",
+            "maiyulao-cad query drawing.dwg --text \"M10|DN100\" --regex --json",
+            "maiyulao-cad query drawing.dwg --instances --layer A-DOOR --json",
+        ],
+    },
+    CommandSpec {
+        name: "measure",
+        mcp_tool_name: "cad_measure",
+        verb: VerbKind::Measure,
+        summary: "Unified engineering takeoff: block BOM counts, per-layer lengths & closed areas (--csv-dir), block instances (--instances), or closed polygon loops (--loops)",
+        output_kind: "json+optional-csv",
+        args: MEASURE_ARGS,
+        json_output_keys: &[
+            "ok", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts",
+            "total_linear_length", "total_closed_area", "by_block", "by_layer",
+            "total_net_area", "total_net_area_m2", "loops", "instances", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json",
+            "maiyulao-cad measure drawing.dwg --loops --layer A-AREA --gap-tol 1.5 --json",
+        ],
+    },
+    CommandSpec {
+        name: "render",
+        mcp_tool_name: "cad_render",
+        verb: VerbKind::Render,
+        summary: "Unified output-polymorphic CAD renderer: JPEG/PNG crops, OCG-layered vector .pdf, layer-grouped .svg, split frames (--split-frames), or GIS tiles (--tiles)",
+        output_kind: "jpeg|pdf|svg|tiles|dwg+json",
+        args: RENDER_ARGS,
+        json_output_keys: &[
+            "ok", "out_path", "width", "height", "size_kb", "layout", "bbox",
+            "total_pages", "elements_written", "tile_count", "labels_json", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json",
+            "maiyulao-cad render drawing.dwg -o drawing.pdf --layout all --json",
+            "maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json",
+        ],
+    },
+    CommandSpec {
+        name: "audit",
+        mcp_tool_name: "cad_audit",
+        verb: VerbKind::Audit,
+        summary: "Unified engineering QA audit with objective hygiene findings, dimension override anomalies, leader binding, closed-loop area checks, external --standards (.dws/.dwt/.toml) & domain profiles",
+        output_kind: "json",
+        args: AUDIT_ARGS,
+        json_output_keys: &[
+            "ok", "domain", "active_layout", "total_dims", "dim_anomalies",
+            "leader_bindings", "total_net_area_cad", "area_checks", "health",
+            "standards_violations", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad audit drawing.dwg --domain aec --with-axes --json",
+            "maiyulao-cad audit drawing.dwg --standards institute.dws --json",
+        ],
+    },
+    CommandSpec {
+        name: "diff",
+        mcp_tool_name: "cad_diff",
+        verb: VerbKind::Diff,
+        summary: "3-tier spatial/semantic revision diff between two CAD files with optional RANSAC --auto-align, --with-axes & redline PDF/JPG",
+        output_kind: "json+optional-redline",
+        args: DIFF_ARGS,
+        json_output_keys: &[
+            "ok", "layout", "total_a", "total_b", "unchanged", "added",
+            "removed", "modified", "changes", "redline_pdf", "redline_jpg",
+            "alignment", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad diff v1.dwg v2.dwg -o redline.jpg --auto-align --json",
+        ],
+    },
+    CommandSpec {
+        name: "annotate",
+        mcp_tool_name: "cad_annotate",
+        verb: VerbKind::Annotate,
+        summary: "Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file",
+        output_kind: "dxf|dwg+json",
+        args: ANNOTATE_ARGS,
+        json_output_keys: &[
+            "ok", "input_path", "out_dxf_path", "layer",
+            "annotations_added", "audit_anomalies_added", "elicitation",
+        ],
+        examples: &[
+            "maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Verify clearance\" --include-audit --json",
+        ],
+    },
+];
+
+// ---------------------------------------------------------------------------
+// 3 Top-Level CLI Meta-Commands (`doctor`, `schema`, `mcp`) -> Total 10 Top-Level
+// ---------------------------------------------------------------------------
+
+const DOCTOR_ARGS: &[ArgSpec] = &[ARG_JSON_CLI_ONLY];
+
+const SCHEMA_ARGS: &[ArgSpec] = &[
+    pos("command", ArgType::String, false, "Optional subcommand name (core primitive or legacy alias)"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const MCP_CMD_ARGS: &[ArgSpec] = &[flg_cli_only(
+    "profile",
+    "--profile",
+    None,
+    ArgType::String,
+    false,
+    Some("\"core\""),
+    &["core", "full", "aec", "mcad", "extended"],
+    "MCP tool exposure profile (all 7 core + legacy tools remain callable regardless of profile)",
+)];
+
+static CLI_META_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "doctor",
+        mcp_tool_name: "",
+        verb: VerbKind::Inspect,
+        summary: "Environment & built-in pure-Rust engine self-check",
+        output_kind: "json",
+        args: DOCTOR_ARGS,
+        json_output_keys: &[
+            "ok", "version", "runtime", "allocator", "python_required",
+            "oda_required", "engines", "cjk_font_detected",
+        ],
+        examples: &["maiyulao-cad doctor --json"],
+    },
+    CommandSpec {
+        name: "schema",
+        mcp_tool_name: "",
+        verb: VerbKind::Inspect,
+        summary: "Machine-readable command & parameter schema introspection for AI Agents",
+        output_kind: "json",
+        args: SCHEMA_ARGS,
+        json_output_keys: &[
+            "ok", "tool", "version", "commands", "legacy_aliases",
+            "agent_invariants", "exit_codes",
+        ],
+        examples: &[
+            "maiyulao-cad schema",
+            "maiyulao-cad schema render",
+            "maiyulao-cad schema measure",
+        ],
+    },
+    CommandSpec {
+        name: "mcp",
+        mcp_tool_name: "",
+        verb: VerbKind::Inspect,
+        summary: "Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (7 orthogonal core tools by default, or --profile full for all 17 core+legacy tools)",
+        output_kind: "jsonrpc-stdio",
+        args: MCP_CMD_ARGS,
+        json_output_keys: &["jsonrpc", "id", "result"],
+        examples: &["maiyulao-cad mcp", "maiyulao-cad mcp --profile full"],
+    },
+];
+
+// ---------------------------------------------------------------------------
+// 10 Legacy MCP Alias Specs (`McpProfile::Full` = 7 Core + 10 Legacy = 17 Tools)
+// ---------------------------------------------------------------------------
+
+const LEGACY_SEARCH_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    pos("pattern", ArgType::String, true, "Substring or regex pattern to match"),
+    flg("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Treat pattern as case-insensitive regular expression"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("100"), &[], "Maximum number of hits to return"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_STATS_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("layer", "--layer", None, ArgType::String, false, None, &[], "Optional layer filter"),
+    ARG_BBOX,
+    flg("instances", "--instances", None, ArgType::Boolean, false, Some("false"), &[], "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes"),
+    flg_mapped("block", "block_filter", "--block", None, ArgType::String, false, None, &[], "Filter block instances by name substring when instances=true"),
+    mcp_prop("include_nonplot_layers", ArgType::Boolean, false, Some("false"), &[], "Include non-plotting layers (Defpoints / Layer.plot=false) in area calculations", None),
+    mcp_prop("include_occluded", ArgType::Boolean, false, Some("false"), &[], "Include entities occluded behind higher-draw-order WIPEOUT masks in area calculations", None),
+    mcp_prop("gap_tol", ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps", None),
+    mcp_prop("offset", ArgType::Integer, false, Some("0"), &[], "Zero-based cursor offset for pagination when instances=true", None),
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("500"), &[], "Max block instances to return when instances=true (0 = unlimited)"),
+    flg("csv_dir", "--csv-dir", None, ArgType::Path, false, None, &[], "Optional directory to write blocks.csv & layers.csv"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_LOOPS_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_LAYERS_MAPPED,
+    ARG_BBOX,
+    flg("min_area", "--min-area", None, ArgType::Number, false, Some("0.0"), &[], "Minimum polygon area in CAD squared units"),
+    flg_cli_only("no_vertices", "--no-vertices", None, ArgType::Boolean, false, Some("false"), &[], "Omit polygon vertex coordinates from output"),
+    mcp_prop("include_vertices", ArgType::Boolean, false, Some("true"), &[], "Include polygon vertices on each loop", None),
+    mcp_prop("include_nonplot_layers", ArgType::Boolean, false, Some("false"), &[], "Include non-plotting layers (Defpoints / Layer.plot=false) in loop calculations", None),
+    mcp_prop("include_occluded", ArgType::Boolean, false, Some("false"), &[], "Include entities occluded behind higher-draw-order WIPEOUT masks in loop calculations", None),
+    flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Max loops to return (0 = unlimited)"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_CROP_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output JPEG file path (or output directory when split_frames=true)"),
+    ARG_BBOX,
+    ARG_NORM,
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_THEME,
+    flg("max_px", "--max-px", None, ArgType::Integer, false, Some("1200"), &[], "Max output edge in pixels (8..4096)"),
+    flg("max_kb", "--max-kb", None, ArgType::Integer, false, Some("100"), &[], "Target max JPEG size in KB"),
+    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file path"),
+    flg("grid", "--grid", None, ArgType::Boolean, false, Some("false"), &[], "Overlay CAD world coordinate ruler grid"),
+    flg("font", "--font", None, ArgType::Path, false, None, &[], "Optional explicit CJK TTF/TTC/OTF font path"),
+    flg("split_frames", "--split-frames", None, ArgType::Boolean, false, Some("false"), &[], "Auto-detect frames and export one JPEG per sheet into out dir"),
+    flg("shx_dir", "--shx-dir", None, ArgType::Path, false, None, &[], "Optional directory containing AutoCAD .shx fonts"),
+    flg("labels_json", "--labels-json", None, ArgType::Path, false, None, &[], "Optional revcloud JSON string/file OR output path to export grounded pixel_bbox/norm_bbox labels JSON"),
+    mcp_prop("return_base64", ArgType::Boolean, false, Some("false"), &[], "Include native MCP JPEG image content block in tool response", None),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_SVG_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output SVG file path"),
+    ARG_BBOX,
+    ARG_NORM,
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_THEME,
+    flg("max_px", "--max-px", None, ArgType::Integer, false, Some("1600"), &[], "Max output viewport edge in SVG pixels (8..4096)"),
+    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file path"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_PDF_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output PDF path (or directory when split_frames=true)"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_THEME,
+    ARG_BBOX,
+    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file path"),
+    flg("grid", "--grid", None, ArgType::Boolean, false, Some("false"), &[], "Overlay CAD world coordinate ruler grid"),
+    flg("font", "--font", None, ArgType::Path, false, None, &[], "Optional explicit CJK TTF/TTC/OTF font path"),
+    flg("split_frames", "--split-frames", None, ArgType::Boolean, false, Some("false"), &[], "Auto-detect frames and export per-frame PDFs into out dir"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_FRAMES_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("export_dir", "--export-dir", None, ArgType::Path, false, None, &[], "Optional directory to export per-frame JPEGs"),
+    flg("export_pdf", "--export-pdf", None, ArgType::Path, false, None, &[], "Optional multi-page vector PDF output path"),
+    flg_cli_only("export_cad_dir", "--export-cad-dir", None, ArgType::Path, false, None, &[], "Optional directory to split detected frames into standalone .dwg or .dxf files"),
+    flg_cli_only("cad_format", "--cad-format", None, ArgType::String, false, Some("\"dwg\""), &["dwg", "dxf"], "Format for --export-cad-dir (dwg or dxf)"),
+    ARG_THEME,
+    flg("max_px", "--max-px", None, ArgType::Integer, false, Some("980"), &[], "Max edge in pixels for exported frame JPEGs"),
+    flg("max_kb", "--max-kb", None, ArgType::Integer, false, Some("98"), &[], "Target max KB for exported frame JPEGs"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_HEALTH_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_TILE_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    flg_mapped("out", "out_dir", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output directory for tile pyramid, tilemap.json & Leaflet viewer"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_THEME,
+    flg("min_zoom", "--min-zoom", None, ArgType::Integer, false, Some("0"), &[], "Minimum zoom level (inclusive)"),
+    flg("max_zoom", "--max-zoom", None, ArgType::Integer, false, Some("4"), &[], "Maximum zoom level (inclusive)"),
+    flg("tile_size", "--tile-size", None, ArgType::Integer, false, Some("256"), &[], "Tile width/height in pixels (128..1024)"),
+    flg("format", "--format", None, ArgType::String, false, Some("\"png\""), &["png", "jpg", "geojson"], "Tile output format"),
+    flg("epsg", "--epsg", None, ArgType::Integer, false, None, &[], "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)"),
+    flg("gcp", "--gcp", None, ArgType::StringArray, false, None, &[], "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay"),
+    flg("ctb", "--ctb", None, ArgType::Path, false, None, &[], "Optional AutoCAD .ctb plot-style file"),
+    flg("font", "--font", None, ArgType::Path, false, None, &[], "Optional explicit TTF/TTC/OTF CJK font file path"),
+    flg("shx_dir", "--shx-dir", None, ArgType::Path, false, None, &[], "Directory containing AutoCAD .shx fonts"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_BATCH_ARGS: &[ArgSpec] = &[
+    pos("input_dir", ArgType::Path, true, "Input directory containing .dwg/.dxf drawings"),
+    flg_mapped("out", "out_dir", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output catalog directory"),
+    flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories"),
+    flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("max_files", "--max-files", None, ArgType::Integer, false, None, &[], "Optional cap on number of files processed"),
+    mcp_prop("query", ArgType::String, false, None, &[], "Optional search query to immediately search the generated catalog", None),
+    mcp_prop("regex", ArgType::Boolean, false, Some("false"), &[], "Interpret query as regex", None),
+    mcp_prop("limit", ArgType::Integer, false, Some("50"), &[], "Max matching drawings when query is provided", None),
+    ARG_JSON_CLI_ONLY,
+];
+
+static FULL_LEGACY_EXTRA_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "search",
+        mcp_tool_name: "cad_search",
+        verb: VerbKind::Query,
+        summary: "Search CAD texts, vertical labels, dimensions, every matching row of native/grid tables, and design notes via case-insensitive substring or regex.",
+        output_kind: "json",
+        args: LEGACY_SEARCH_ARGS,
+        json_output_keys: &["ok", "query", "active_layout", "hit_count", "returned_hits", "truncated", "hits"],
+        examples: &["maiyulao-cad search drawing.dwg \"M10|DN100|DOOR\" --regex --json"],
+    },
+    CommandSpec {
+        name: "stats",
+        mcp_tool_name: "cad_stats",
+        verb: VerbKind::Measure,
+        summary: "Compute block BOM counts, per-layer lengths & closed areas (with optional CSV export), OR set instances=true to emit full per-INSERT/MINSERT coordinates & attributes.",
+        output_kind: "json+optional-csv",
+        args: LEGACY_STATS_ARGS,
+        json_output_keys: &[
+            "probe", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts",
+            "total_linear_length", "total_closed_area", "by_block", "by_layer",
+            "ok", "units", "total", "returned", "truncated", "instances",
+        ],
+        examples: &["maiyulao-cad stats drawing.dwg --csv-dir ./bom_csv --json"],
+    },
+    CommandSpec {
+        name: "loops",
+        mcp_tool_name: "cad_loops",
+        verb: VerbKind::Measure,
+        summary: "Extract closed planar polygon loops (i_overlay + noded open segments) with exact area, $INSUNITS m2 conversion, contained text labels, and optional vertices.",
+        output_kind: "json",
+        args: LEGACY_LOOPS_ARGS,
+        json_output_keys: &["ok", "active_layout", "units", "total", "returned", "truncated", "total_net_area", "total_net_area_m2", "loops"],
+        examples: &["maiyulao-cad loops drawing.dwg --layer A-WALL --min-area 10 --json"],
+    },
+    CommandSpec {
+        name: "crop",
+        mcp_tool_name: "cad_crop",
+        verb: VerbKind::Render,
+        summary: "Render full drawing, cropped region (--bbox/--norm), or split frames (--split-frames) to VLM-optimized JPEG.",
+        output_kind: "jpeg+json",
+        args: LEGACY_CROP_ARGS,
+        json_output_keys: &["ok", "out_path", "width", "height", "size_kb", "layout", "bbox", "drawn_primitives", "text_drawn", "labels_json"],
+        examples: &[
+            "maiyulao-cad crop drawing.dwg -o full.jpg --grid --max-px 1200 --max-kb 100 --json",
+            "maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --max-kb 100 --json",
+        ],
+    },
+    CommandSpec {
+        name: "svg",
+        mcp_tool_name: "cad_svg",
+        verb: VerbKind::Render,
+        summary: "Export pure-Rust layer-grouped vector SVG (<g data-layer=...>) with optional bbox/norm crop, themes, and .ctb plot styles.",
+        output_kind: "svg+json",
+        args: LEGACY_SVG_ARGS,
+        json_output_keys: &["ok", "out_path", "layout", "width", "height", "size_kb", "elements_written", "text_elements", "bbox"],
+        examples: &["maiyulao-cad svg drawing.dwg -o drawing.svg --json"],
+    },
+    CommandSpec {
+        name: "pdf",
+        mcp_tool_name: "cad_pdf",
+        verb: VerbKind::Render,
+        summary: "Export pure-Rust searchable vector PDF (supports layout='all', split_frames=true, CJK font subsetting, and .ctb plot styles).",
+        output_kind: "pdf+json",
+        args: LEGACY_PDF_ARGS,
+        json_output_keys: &["ok", "out_path", "total_pages", "size_kb", "pages"],
+        examples: &["maiyulao-cad pdf drawing.dwg -o drawing.pdf --layout all --json"],
+    },
+    CommandSpec {
+        name: "frames",
+        mcp_tool_name: "cad_frames",
+        verb: VerbKind::Inspect,
+        summary: "Detect multi-frame drawing sheets inside a CAD file and optionally export per-frame JPEGs or a multi-page vector PDF.",
+        output_kind: "json",
+        args: LEGACY_FRAMES_ARGS,
+        json_output_keys: &[
+            "ok", "file", "active_layout", "ucs_deg", "frame_count",
+            "total_frames_detected", "frames_truncated", "frames",
+            "out_dir", "frames_json_path", "combined_pdf_path", "items",
+        ],
+        examples: &["maiyulao-cad frames drawing.dwg --json"],
+    },
+    CommandSpec {
+        name: "health",
+        mcp_tool_name: "cad_health",
+        verb: VerbKind::Audit,
+        summary: "Report objective CAD drawing engineering hygiene findings and advisories.",
+        output_kind: "json",
+        args: LEGACY_HEALTH_ARGS,
+        json_output_keys: &[
+            "ok", "file", "layout", "status", "finding_count", "critical_count",
+            "warning_count", "info_count", "visible_entities", "text_count",
+            "table_count", "needs_oda_fallback", "findings", "summary",
+        ],
+        examples: &["maiyulao-cad health drawing.dwg --json"],
+    },
+    CommandSpec {
+        name: "tile",
+        mcp_tool_name: "cad_tile",
+        verb: VerbKind::Render,
+        summary: "Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid ({z}/{x}/{y}.{png|jpg}), tilemap.json, and self-contained Leaflet HTML viewer.",
+        output_kind: "tiles+json",
+        args: LEGACY_TILE_ARGS,
+        json_output_keys: &[
+            "ok", "out_dir", "tilemap_path", "index_html_path", "mode", "tile_count",
+            "skipped_empty_tiles", "bounds", "cad_bbox", "wgs84_bbox", "epsg",
+            "indexed_entities", "indexed_labels", "elapsed_ms", "gcp_fit",
+            "geojson_path", "feature_count",
+        ],
+        examples: &["maiyulao-cad tile map.dwg -o ./tiles --min-zoom 0 --max-zoom 4 --format png --json"],
+    },
+    CommandSpec {
+        name: "batch",
+        mcp_tool_name: "cad_batch",
+        verb: VerbKind::Inspect,
+        summary: "Index a folder of DWG/DXF drawings in parallel (rayon) into catalog.json, catalog_summary.csv, and catalog_search.jsonl.",
+        output_kind: "catalog+json",
+        args: LEGACY_BATCH_ARGS,
+        json_output_keys: &[
+            "ok", "out_dir", "total_files", "succeeded", "failed",
+            "catalog_json_path", "catalog_csv_path", "catalog_jsonl_path", "elapsed_ms",
+        ],
+        examples: &["maiyulao-cad batch ./drawings -o ./catalog --recursive --json"],
+    },
+];
+
+// ---------------------------------------------------------------------------
+// CLI-Only Legacy Subcommands (`catalog-search`, `match-symbol`)
+// ---------------------------------------------------------------------------
+
+const LEGACY_CATALOG_SEARCH_ARGS: &[ArgSpec] = &[
+    pos("catalog_dir", ArgType::Path, true, "Catalog directory previously generated by batch"),
+    pos("query", ArgType::String, true, "Substring (case-insensitive) or regex pattern"),
+    flg_cli_only("regex", "--regex", None, ArgType::Boolean, false, Some("false"), &[], "Interpret QUERY as a regular expression"),
+    flg_cli_only("limit", "--limit", None, ArgType::Integer, false, Some("50"), &[], "Maximum number of matching drawings to return"),
+    ARG_JSON_CLI_ONLY,
+];
+
+const LEGACY_MATCH_SYMBOL_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    flg_cli_only("sample_bbox", "--sample-bbox", None, ArgType::Bbox, true, None, &[], "Example symbol bbox: xmin,ymin,xmax,ymax"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg_cli_only("layer", "--layer", None, ArgType::Csv, false, None, &[], "Comma-separated layer filter"),
+    flg_cli_only("min_score", "--min-score", None, ArgType::Number, false, Some("0.85"), &[], "Minimum geometric similarity score [0..1]"),
+    flg_cli_only("allow_scale", "--allow-scale", None, ArgType::Boolean, false, Some("false"), &[], "Allow scaled copies (0.5x..2.0x)"),
+    flg_cli_only("allow_mirror", "--allow-mirror", None, ArgType::Boolean, false, Some("false"), &[], "Allow mirrored copies"),
+    flg_cli_only("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Maximum matches to return (0 = unlimited)"),
+    ARG_JSON_CLI_ONLY,
+];
+
+static CLI_ONLY_LEGACY_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "catalog-search",
+        mcp_tool_name: "",
+        verb: VerbKind::Query,
+        summary: "Search across a batch-indexed CAD catalog directory (title blocks, tables, notes, texts)",
+        output_kind: "json",
+        args: LEGACY_CATALOG_SEARCH_ARGS,
+        json_output_keys: &["ok", "query", "total_hits", "matched_drawings", "total_drawings_searched", "results"],
+        examples: &["maiyulao-cad catalog-search ./catalog \"TITLE\" --json"],
+    },
+    CommandSpec {
+        name: "match-symbol",
+        mcp_tool_name: "",
+        verb: VerbKind::Query,
+        summary: "Legacy alias for `query --like-bbox`: find all rotated/mirrored/scaled copies of an exploded geometric symbol",
+        output_kind: "json",
+        args: LEGACY_MATCH_SYMBOL_ARGS,
+        json_output_keys: &["ok", "layout", "template", "min_score", "allow_scale", "allow_mirror", "total_matches", "returned", "truncated", "matches"],
+        examples: &["maiyulao-cad query drawing.dwg --like-bbox 40,40,65,65 --allow-scale --allow-mirror --json"],
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Domain Profile Extensions (`McpProfile::Aec`, `McpProfile::Mcad`, `McpProfile::Extended`)
+// ---------------------------------------------------------------------------
+
+const AXES_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg("locate", "--locate", None, ArgType::Bbox, false, None, &[], "Optional CAD point 'x,y' or [x,y] to resolve into grid coordinates"),
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const CROSS_CHECK_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const OVERLAY_CHECK_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "files",
+        mcp_name: None,
+        cli_flag: None,
+        short: None,
+        arg_type: ArgType::PathArray,
+        required: true,
+        default_json: None,
+        enum_values: &[],
+        description: "List of >=2 .dwg/.dxf files (first is master reference)",
+        cli_only: false,
+        mcp_only: false,
+        mcp_schema_json: Some(OVERLAY_FILES_MCP_SCHEMA_JSON),
+    },
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    flg_mapped(
+        "base_layer",
+        "base_layers",
+        "--base-layer",
+        None,
+        ArgType::Csv,
+        false,
+        None,
+        &[],
+        "Layer filter for base/master drawing",
+    ),
+    flg_mapped(
+        "other_layer",
+        "other_layers",
+        "--other-layer",
+        None,
+        ArgType::Csv,
+        false,
+        None,
+        &[],
+        "Layer filter for secondary/overlay drawings",
+    ),
+    flg("clash_tol", "--clash-tol", None, ArgType::Number, false, Some("0.0"), &[], "Spatial clash detection tolerance in base CAD units"),
+    flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Maximum clashes to return"),
+    ARG_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+const PMI_ARGS: &[ArgSpec] = &[
+    pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
+    ARG_LAYOUT,
+    ARG_NO_ROTATE,
+    ARG_CONTEXT,
+    ARG_SAVE_CONTEXT,
+    ARG_JSON_CLI_ONLY,
+];
+
+static AEC_EXTRA_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "axes",
+        mcp_tool_name: "cad_axes",
+        verb: VerbKind::Audit,
+        summary: "[AEC Domain] Extract structural/architectural axis grid (1..N, A..Z) and optionally locate a CAD point (x,y) on the grid.",
+        output_kind: "json",
+        args: AXES_ARGS,
+        json_output_keys: &["ok", "layout", "x_axes", "y_axes", "intersections", "span_bbox", "located"],
+        examples: &["maiyulao-cad axes plan.dwg --locate 7200,4600 --json"],
+    },
+    CommandSpec {
+        name: "cross-check",
+        mcp_tool_name: "cad_cross_check",
+        verb: VerbKind::Audit,
+        summary: "[AEC Domain] Reconcile Door/Window/Equipment schedule tables against plan occurrences outside schedule bboxes.",
+        output_kind: "json",
+        args: CROSS_CHECK_ARGS,
+        json_output_keys: &[
+            "ok", "file", "layout", "schedule_tables_found", "items_checked",
+            "matched", "plan_missing", "plan_extra", "items",
+        ],
+        examples: &["maiyulao-cad cross-check plan.dwg --json"],
+    },
+    CommandSpec {
+        name: "overlay-check",
+        mcp_tool_name: "cad_overlay_check",
+        verb: VerbKind::Diff,
+        summary: "[AEC Domain] Align 2..N discipline drawings (Arch + Struct + MEP) via shared axis intersections and detect spatial clashes.",
+        output_kind: "json",
+        args: OVERLAY_CHECK_ARGS,
+        json_output_keys: &[
+            "ok", "base_file", "base_axes", "alignments",
+            "total_clashes", "clashes_truncated", "clashes",
+        ],
+        examples: &[
+            "maiyulao-cad overlay-check arch.dwg mep.dwg --base-layer S-BEAM --other-layer M-DUCT --json",
+        ],
+    },
+];
+
+static MCAD_EXTRA_SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "pmi",
+        mcp_tool_name: "cad_pmi",
+        verb: VerbKind::Audit,
+        summary: "[MCAD Domain] Extract structured Mechanical PMI: GD&T feature control frames with leader binding, GB/T 1800 / ISO 286 fits, threads, chamfers & roughness.",
+        output_kind: "json",
+        args: PMI_ARGS,
+        json_output_keys: &[
+            "ok", "file", "layout", "gdt_count", "iso286_count", "thread_count",
+            "chamfer_count", "roughness_count", "gdt_frames", "iso286_fits",
+            "threads", "chamfers", "roughness",
+        ],
+        examples: &["maiyulao-cad pmi shaft.dwg --json"],
+    },
+];
+
+fn all_command_spec_tables() -> [&'static [CommandSpec]; 6] {
+    [
+        COMMAND_SPECS,
+        CLI_META_SPECS,
+        FULL_LEGACY_EXTRA_SPECS,
+        CLI_ONLY_LEGACY_SPECS,
+        AEC_EXTRA_SPECS,
+        MCAD_EXTRA_SPECS,
+    ]
+}
+
+/// Look up any primary, meta, domain, or legacy [`CommandSpec`] by CLI name or MCP tool name.
+pub fn find_command_spec(name: &str) -> Option<&'static CommandSpec> {
+    let key = name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    for table in all_command_spec_tables() {
+        if let Some(spec) = table.iter().find(|spec| {
+            spec.name == key || (!spec.mcp_tool_name.is_empty() && spec.mcp_tool_name == key)
+        }) {
+            return Some(spec);
+        }
+    }
+    None
+}
+
+/// Generate the complete CLI introspection schema JSON (`10` primary commands + `16` legacy aliases).
+pub fn generate_cli_schema_json() -> Value {
+    let commands: Vec<Value> = COMMAND_SPECS
+        .iter()
+        .chain(CLI_META_SPECS.iter())
+        .map(CommandSpec::to_cli_summary_json)
+        .collect();
+    json!({
+        "ok": true,
+        "tool": "maiyulao-cad",
+        "version": SPEC_VERSION,
+        "runtime": "pure-rust-standalone",
+        "single_source_of_truth": "cad_plugin_api::command_spec::COMMAND_SPECS",
+        "global_flags": ["--allow-external-xrefs", "--context", "--save-context"],
+        "commands": commands,
+        "legacy_aliases": LEGACY_CLI_ALIASES,
+        "agent_invariants": AGENT_INVARIANTS,
+        "exit_codes": {
+            "0": "Success",
+            "1": "Runtime, I/O, format, or parse error",
+            "2": "CLI argument / usage error"
+        }
+    })
+}
+
+/// Generate the CLI schema JSON for any of the 10 primary commands or 16 legacy subcommands.
+pub fn generate_command_cli_schema_json(command_name: &str) -> Result<Value, String> {
+    find_command_spec(command_name)
+        .map(CommandSpec::to_cli_detail_json)
+        .ok_or_else(|| {
+            format!(
+                "Unknown command '{command_name}' for schema. Run `maiyulao-cad schema` to list all commands."
+            )
+        })
+}
+
+/// Generate the MCP `tools/list` JSON array directly from [`CommandSpec`] for the given [`McpProfile`].
+///
+/// - [`McpProfile::Core`]: **7** core orthogonal tools (`cad_inspect`..`cad_annotate`).
+/// - [`McpProfile::Aec`]: **10** tools (7 core + `cad_axes`, `cad_cross_check`, `cad_overlay_check`).
+/// - [`McpProfile::Mcad`]: **8** tools (7 core + `cad_pmi`).
+/// - [`McpProfile::Full`]: **17** tools (7 core + 10 legacy aliases expected by `mcp_stdio.rs`).
+/// - [`McpProfile::Extended`]: **21** tools (7 core + 10 legacy + 4 AEC/MCAD domain tools).
+pub fn generate_mcp_tools_list(profile: McpProfile) -> Value {
+    let mut tools: Vec<Value> = Vec::new();
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+
+    let mut push_specs = |specs: &[CommandSpec]| {
+        for spec in specs {
+            if !spec.mcp_tool_name.is_empty() && seen.insert(spec.mcp_tool_name) {
+                tools.push(spec.to_mcp_tool_json());
+            }
+        }
+    };
+
+    // Core 7 verbs are ALWAYS included first across every profile.
+    push_specs(COMMAND_SPECS);
+
+    match profile {
+        McpProfile::Core => {}
+        McpProfile::Aec => push_specs(AEC_EXTRA_SPECS),
+        McpProfile::Mcad => push_specs(MCAD_EXTRA_SPECS),
+        McpProfile::Full => {
+            push_specs(FULL_LEGACY_EXTRA_SPECS);
+        }
+        McpProfile::Extended => {
+            push_specs(FULL_LEGACY_EXTRA_SPECS);
+            push_specs(AEC_EXTRA_SPECS);
+            push_specs(MCAD_EXTRA_SPECS);
+        }
+    }
+
+    Value::Array(tools)
+}
+
+fn verify_single_spec_parity(spec: &CommandSpec, mcp_tool: &Value) -> Result<(), String> {
+    let cli_detail = generate_command_cli_schema_json(spec.name)?;
+    let cmd_name = spec.name;
+    let actual_mcp = mcp_tool["name"].as_str().unwrap_or("");
+    if spec.mcp_tool_name != actual_mcp {
+        return Err(format!(
+            "MCP tool name mismatch for '{cmd_name}': expected '{}', got '{actual_mcp}'",
+            spec.mcp_tool_name
+        ));
+    }
+
+    let cli_pos = cli_detail
+        .get("args")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("CLI schema missing 'args' for '{cmd_name}'"))?;
+    let cli_flags = cli_detail
+        .get("flags")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("CLI schema missing 'flags' for '{cmd_name}'"))?;
+    let mcp_props = mcp_tool["inputSchema"]["properties"]
+        .as_object()
+        .ok_or_else(|| format!("MCP tool '{actual_mcp}' missing inputSchema.properties"))?;
+    let mcp_req: BTreeSet<&str> = mcp_tool["inputSchema"]["required"]
+        .as_array()
+        .ok_or_else(|| format!("MCP tool '{actual_mcp}' missing inputSchema.required"))?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+
+    let mut expected_shared_mcp_keys = BTreeSet::new();
+    let mut expected_all_mcp_keys = BTreeSet::new();
+
+    for arg in spec.args {
+        let mcp_key = arg.effective_mcp_name();
+        let expected_cli_name = arg.cli_flag.unwrap_or(arg.name);
+        let cli_pool = if arg.cli_flag.is_some() {
+            cli_flags
+        } else {
+            cli_pos
+        };
+        let cli_entry = cli_pool
+            .iter()
+            .find(|e| e.get("name").and_then(Value::as_str) == Some(expected_cli_name));
+
+        if arg.cli_only {
+            if cli_entry.is_none() {
+                return Err(format!(
+                    "cli_only arg '{expected_cli_name}' missing from CLI schema of '{cmd_name}'"
+                ));
+            }
+            if mcp_props.contains_key(mcp_key) {
+                return Err(format!(
+                    "cli_only arg '{expected_cli_name}' leaked into MCP properties of '{actual_mcp}' as '{mcp_key}'"
+                ));
+            }
+            continue;
+        }
+
+        expected_all_mcp_keys.insert(mcp_key.to_string());
+
+        if arg.mcp_only {
+            if cli_entry.is_some() {
+                return Err(format!(
+                    "mcp_only arg '{mcp_key}' leaked into CLI schema of '{cmd_name}'"
+                ));
+            }
+            let mcp_val = mcp_props.get(mcp_key).ok_or_else(|| {
+                format!("mcp_only arg '{mcp_key}' missing from MCP properties of '{actual_mcp}'")
+            })?;
+            let expected_mcp_schema = arg.to_mcp_property_schema();
+            if mcp_val != &expected_mcp_schema {
+                return Err(format!(
+                    "mcp_only schema mismatch on '{actual_mcp}.{mcp_key}'"
+                ));
+            }
+            continue;
+        }
+
+        // Shared CLI + MCP argument: verify 1-to-1 match in type, description, defaults, enum & required!
+        expected_shared_mcp_keys.insert(mcp_key.to_string());
+
+        let cli_val = cli_entry.ok_or_else(|| {
+            format!("Shared arg '{expected_cli_name}' missing from CLI schema of '{cmd_name}'")
+        })?;
+        let mcp_val = mcp_props.get(mcp_key).ok_or_else(|| {
+            format!(
+                "Shared arg '{expected_cli_name}' missing from MCP '{actual_mcp}' property '{mcp_key}'"
+            )
+        })?;
+
+        // 1. Type parity
+        let cli_ty = cli_val.get("type").and_then(Value::as_str).unwrap_or("");
+        if cli_ty != arg.arg_type.cli_type_name() {
+            return Err(format!(
+                "CLI type mismatch on '{cmd_name}.{expected_cli_name}': expected '{}', got '{cli_ty}'",
+                arg.arg_type.cli_type_name()
+            ));
+        }
+        let expected_mcp_schema = arg.to_mcp_property_schema();
+        if mcp_val.get("type") != expected_mcp_schema.get("type") {
+            return Err(format!(
+                "MCP type mismatch on '{actual_mcp}.{mcp_key}': expected {:?}, got {:?}",
+                expected_mcp_schema.get("type"),
+                mcp_val.get("type")
+            ));
+        }
+
+        // 2. Description parity
+        let cli_desc = cli_val.get("description").and_then(Value::as_str);
+        let mcp_desc = mcp_val.get("description").and_then(Value::as_str);
+        if cli_desc != Some(arg.description) || cli_desc != mcp_desc {
+            return Err(format!(
+                "Description drift on '{cmd_name}.{expected_cli_name}' <-> '{actual_mcp}.{mcp_key}': cli={cli_desc:?}, mcp={mcp_desc:?}"
+            ));
+        }
+
+        // 3. Default parity
+        let expected_def = arg.parsed_default();
+        if cli_val.get("default") != expected_def.as_ref()
+            || mcp_val.get("default") != expected_def.as_ref()
+        {
+            return Err(format!(
+                "Default drift on '{cmd_name}.{expected_cli_name}' <-> '{actual_mcp}.{mcp_key}': expected={expected_def:?}, cli={:?}, mcp={:?}",
+                cli_val.get("default"),
+                mcp_val.get("default")
+            ));
+        }
+
+        // 4. Enum parity
+        if cli_val.get("enum") != mcp_val.get("enum") {
+            return Err(format!(
+                "Enum drift on '{cmd_name}.{expected_cli_name}' <-> '{actual_mcp}.{mcp_key}'"
+            ));
+        }
+
+        // 5. Required parity
+        let cli_req = cli_val
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_mcp_req = mcp_req.contains(mcp_key);
+        if cli_req != arg.required || is_mcp_req != arg.required {
+            return Err(format!(
+                "Required drift on '{cmd_name}.{expected_cli_name}' <-> '{actual_mcp}.{mcp_key}': spec={}, cli={cli_req}, mcp={is_mcp_req}",
+                arg.required
+            ));
+        }
+    }
+
+    // Verify no undocumented extra properties exist on either CLI or MCP side
+    let mut actual_shared_from_cli = BTreeSet::new();
+    for item in cli_pos.iter().chain(cli_flags.iter()) {
+        if item.get("cli_only").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let mapped = item
+            .get("mcp_key")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("canonical_key").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .unwrap_or("");
+        actual_shared_from_cli.insert(mapped.to_string());
+    }
+    if actual_shared_from_cli != expected_shared_mcp_keys {
+        return Err(format!(
+            "CLI shared key set mismatch on '{cmd_name}': actual={actual_shared_from_cli:?}, expected={expected_shared_mcp_keys:?}"
+        ));
+    }
+
+    let actual_mcp_keys: BTreeSet<String> = mcp_props.keys().cloned().collect();
+    if actual_mcp_keys != expected_all_mcp_keys {
+        return Err(format!(
+            "MCP key set mismatch on '{actual_mcp}': actual={actual_mcp_keys:?}, expected={expected_all_mcp_keys:?}"
+        ));
+    }
+
+    Ok(())
+}
+
+/// Self-check verifying 100% zero flag drift between [`generate_cli_schema_json`] /
+/// [`generate_command_cli_schema_json`] and [`generate_mcp_tools_list`] across core,
+/// legacy, and domain MCP tools.
+pub fn verify_cli_mcp_flag_parity() -> Result<(), String> {
+    let cli_schema = generate_cli_schema_json();
+    let cli_cmds = cli_schema
+        .get("commands")
+        .and_then(Value::as_array)
+        .ok_or("CLI schema missing commands array")?;
+
+    let expected_top_len = COMMAND_SPECS.len() + CLI_META_SPECS.len();
+    if cli_cmds.len() != expected_top_len {
+        return Err(format!(
+            "Top-level CLI command count mismatch: expected {expected_top_len}, got {}",
+            cli_cmds.len()
+        ));
+    }
+
+    let core_mcp = generate_mcp_tools_list(McpProfile::Core);
+    let core_arr = core_mcp
+        .as_array()
+        .ok_or("Core MCP tools list must be a JSON array")?;
+    if core_arr.len() != COMMAND_SPECS.len() {
+        return Err(format!(
+            "Core MCP tool count mismatch: expected {}, got {}",
+            COMMAND_SPECS.len(),
+            core_arr.len()
+        ));
+    }
+
+    for (spec, mcp_tool) in COMMAND_SPECS.iter().zip(core_arr.iter()) {
+        verify_single_spec_parity(spec, mcp_tool)?;
+    }
+
+    let full_mcp = generate_mcp_tools_list(McpProfile::Full);
+    let full_arr = full_mcp
+        .as_array()
+        .ok_or("Full MCP tools list must be a JSON array")?;
+    let expected_full_len = COMMAND_SPECS.len() + FULL_LEGACY_EXTRA_SPECS.len();
+    if full_arr.len() != expected_full_len {
+        return Err(format!(
+            "Full MCP tool count mismatch: expected {expected_full_len}, got {}",
+            full_arr.len()
+        ));
+    }
+
+    let aec_mcp = generate_mcp_tools_list(McpProfile::Aec);
+    let aec_arr = aec_mcp
+        .as_array()
+        .ok_or("AEC MCP tools list must be a JSON array")?;
+    let expected_aec_len = COMMAND_SPECS.len() + AEC_EXTRA_SPECS.len();
+    if aec_arr.len() != expected_aec_len {
+        return Err(format!(
+            "AEC MCP tool count mismatch: expected {expected_aec_len}, got {}",
+            aec_arr.len()
+        ));
+    }
+
+    let mcad_mcp = generate_mcp_tools_list(McpProfile::Mcad);
+    let mcad_arr = mcad_mcp
+        .as_array()
+        .ok_or("MCAD MCP tools list must be a JSON array")?;
+    let expected_mcad_len = COMMAND_SPECS.len() + MCAD_EXTRA_SPECS.len();
+    if mcad_arr.len() != expected_mcad_len {
+        return Err(format!(
+            "MCAD MCP tool count mismatch: expected {expected_mcad_len}, got {}",
+            mcad_arr.len()
+        ));
+    }
+
+    for alias in LEGACY_CLI_ALIASES {
+        generate_command_cli_schema_json(alias).map_err(|e| {
+            format!("Legacy alias '{alias}' missing from CLI schema lookup: {e}")
+        })?;
+    }
+
+    let ext_mcp = generate_mcp_tools_list(McpProfile::Extended);
+    let ext_arr = ext_mcp
+        .as_array()
+        .ok_or("Extended MCP tools list must be a JSON array")?;
+
+    for table in [FULL_LEGACY_EXTRA_SPECS, AEC_EXTRA_SPECS, MCAD_EXTRA_SPECS] {
+        for spec in table {
+            let mcp_tool = ext_arr
+                .iter()
+                .find(|t| t["name"].as_str() == Some(spec.mcp_tool_name))
+                .ok_or_else(|| {
+                    format!(
+                        "Extended MCP profile missing tool '{}' for CLI '{}'",
+                        spec.mcp_tool_name, spec.name
+                    )
+                })?;
+            verify_single_spec_parity(spec, mcp_tool)?;
+        }
+    }
+
+    Ok(())
+}
