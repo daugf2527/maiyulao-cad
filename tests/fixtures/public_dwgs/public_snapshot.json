@@ -1009,11 +1009,11 @@
       "title_block_title": null,
       "has_geodata": false,
       "xref_resolved": 0,
-      "total_net_area": 579.451,
+      "total_net_area": 577.907,
       "total_linear_length": 656.69,
       "audit_total_dims": 17,
       "drawing_regime": "multi_scale_detail",
-      "total_gross_area": 603.68
+      "total_gross_area": 603.696
     },
     {
       "file": "plot_screening_and_fill_patterns.dwg",
