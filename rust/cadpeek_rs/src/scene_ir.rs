@@ -4764,7 +4764,7 @@ impl<'a> BuildCtx<'a> {
 }
 
 /// Clip a closed polygon against an arbitrary 2D clipping contour (rectangular OR concave /
-/// circular non-rectangular `VPCLIP`) using `i_overlay 9.3`'s robust snap-rounded boolean engine.
+/// circular non-rectangular `VPCLIP`) using `i_overlay 9.3`'s robust `i64` snap-rounded boolean engine.
 pub(crate) fn clip_polygon_by_contour(
     poly: &[[f64; 2]],
     clip_contour: &[[f64; 2]],
@@ -4774,7 +4774,7 @@ pub(crate) fn clip_polygon_by_contour(
     }
     let subj = poly.to_vec();
     let clip = clip_contour.to_vec();
-    let shapes = subj.overlay(&clip, OverlayRule::Intersect, FillRule::EvenOdd);
+    let shapes = subj.overlay_as::<i64>(&clip, OverlayRule::Intersect, FillRule::EvenOdd);
     let mut out = Vec::new();
     for shape in shapes {
         if let Some(outer) = shape.into_iter().next() {

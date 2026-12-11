@@ -412,12 +412,15 @@ def test_g14_elongated_frames_and_ac1018_sab_3dsolid_parity(tmp_path: Path) -> N
     _, _, _, js = _run_cli("inspect", p, "--json")
     assert (((js or {}).get("inspect") or {}).get("frames") or {}).get("frame_count") == 2
 
-    # W0 hardened: require exact degraded reason `acis_sab_3dsolid_unexploded` AND exact non-3DSOLID length parity
+    # Battle 2 + Stage 0: Binary SAB 3DSOLIDs in AC1018+ are now natively parsed via
+    # `acadrust::entities::acis::AcisData::parse` + `SatWriter` -> `explode()` without degradation.
     _, _, _, i18 = _run_cli("inspect", PUB_DWGS / "sample_AC1018.dwg", "--json")
     ins18 = (i18 or {}).get("inspect") or {}
     reasons18 = ins18.get("degraded_reasons") or []
-    assert ins18.get("degraded") is True
-    assert any("acis_sab_3dsolid_unexploded" in r for r in reasons18), f"reasons={reasons18}"
+    assert not any("acis_sab_3dsolid_unexploded" in r for r in reasons18), (
+        f"Binary SAB 3DSOLIDs should decode cleanly without acis_sab_3dsolid_unexploded: reasons={reasons18}"
+    )
+    assert int(ins18.get("visible_entities") or 0) >= 160
 
     _, _, _, q15 = _run_cli("query", PUB_DWGS / "sample_AC1015.dwg", "--limit", "50000", "--json")
     _, _, _, q18 = _run_cli("query", PUB_DWGS / "sample_AC1018.dwg", "--limit", "50000", "--json")

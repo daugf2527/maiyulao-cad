@@ -225,6 +225,10 @@ struct PdfEmitter<'a, 'b> {
     font: Option<KrillaFont>,
     base_lw: f32,
     clip_paths: Vec<Option<krilla::geom::Path>>,
+    /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
+    /// `ZlibEncoder::new` allocates 300KB per Form XObject stream, so we ONLY
+    /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
+    graphic_freq: HashMap<PdfGraphicKey, usize>,
     graphic_cache: HashMap<PdfGraphicKey, Graphic>,
     drawn: usize,
     text_drawn: usize,
@@ -249,6 +253,64 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             .iter()
             .map(|reg| vp.build_clip_path(reg))
             .collect();
+        let mut graphic_freq: HashMap<PdfGraphicKey, usize> = HashMap::new();
+        let cr = vp.clip_rect();
+        for prim in &ir.primitives {
+            let Some(style) = ir.styles.get(prim.style_id()) else {
+                continue;
+            };
+            let base_lw_mul = lut.effective_lw_mul(style);
+            let alpha_u8 = style.alpha;
+            match prim {
+                RichPrimitive::Circle {
+                    center,
+                    radius,
+                    width_mul,
+                    force_solid,
+                    ..
+                } => {
+                    let r_pt = radius.abs() * vp.scale;
+                    if r_pt >= 0.12 {
+                        let rgb_col = lut.resolve_resolved(style.color);
+                        let w = (base_lw * base_lw_mul * *width_mul).max(0.15);
+                        let (cx_f64, cy_f64) = vp.world_to_pt_f64(center[0], center[1]);
+                        let is_solid = *force_solid
+                            || resolve_linetype_dash_vector(
+                                &ir.linetypes,
+                                style.linetype_name.as_str(),
+                                style.world_lt_scale(),
+                                vp.scale,
+                                w,
+                                TAU * r_pt,
+                                ir.paper_space_linetype_scaling,
+                                ir.measurement_metric,
+                                0.68,
+                            )
+                            .is_none();
+                        if is_solid
+                            && cx_f64 - r_pt >= cr[0]
+                            && cx_f64 + r_pt <= cr[2]
+                            && cy_f64 - r_pt >= cr[1]
+                            && cy_f64 + r_pt <= cr[3]
+                        {
+                            let key = PdfGraphicKey::SolidCircle(
+                                (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
+                                rgb_col,
+                                (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
+                                alpha_u8,
+                            );
+                            *graphic_freq.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
+                RichPrimitive::PointMarker { .. } => {
+                    let rgb_col = lut.resolve_resolved(style.color);
+                    let key = PdfGraphicKey::PointCross(rgb_col, alpha_u8);
+                    *graphic_freq.entry(key).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
         Self {
             ir,
             lut,
@@ -257,6 +319,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             font,
             base_lw,
             clip_paths,
+            graphic_freq,
             graphic_cache: HashMap::new(),
             drawn: 0,
             text_drawn: 0,
@@ -264,6 +327,21 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             layer_map,
             current_ocg: None,
         }
+    }
+
+    /// Build an exact 4-segment cubic Bézier circle path centered at `(cx, cy)` with radius `r`.
+    /// Replaces 16-72 polyline chord approximations with smooth analytical PDF curves (`c` operator).
+    fn build_bezier_circle_path(cx: f32, cy: f32, r: f32) -> Option<krilla::geom::Path> {
+        const KAPPA: f32 = 0.552_284_8;
+        let k = r * KAPPA;
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + r, cy);
+        pb.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+        pb.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+        pb.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+        pb.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+        pb.close();
+        pb.finish()
     }
 
     fn emit_cached_solid_circle(
@@ -275,29 +353,25 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         w: f32,
         alpha_f: f32,
     ) {
+        const MIN_FORM_XOBJECT_REUSE: usize = 3;
         let key = PdfGraphicKey::SolidCircle(
             (r_pt * 100.0).round().clamp(1.0, u32::MAX as f64) as u32,
             rgb_col,
             (w * 100.0).round().clamp(1.0, u16::MAX as f32) as u16,
             (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8,
         );
+        // Mitigate krilla #496: never allocate a 300KB ZlibEncoder Form XObject stream
+        // for unique or rare circles (<3 occurrences); emit a compact 4-cubic-Bézier path inline.
+        if self.graphic_freq.get(&key).copied().unwrap_or(0) < MIN_FORM_XOBJECT_REUSE {
+            if let Some(path) = Self::build_bezier_circle_path(cx, cy, r_pt as f32) {
+                self.stroke_path(&path, rgb_col, w, alpha_f, None);
+            }
+            return;
+        }
         let graphic = if let Some(g) = self.graphic_cache.get(&key) {
             g.clone()
         } else {
-            let steps = ((r_pt * TAU / 2.5).ceil() as usize).clamp(16, 72);
-            let mut pb = PathBuilder::new();
-            for s in 0..steps {
-                let a = TAU * (s as f64) / (steps as f64);
-                let x = (r_pt * a.cos()) as f32;
-                let y = (r_pt * a.sin()) as f32;
-                if s == 0 {
-                    pb.move_to(x, y);
-                } else {
-                    pb.line_to(x, y);
-                }
-            }
-            pb.close();
-            let Some(path) = pb.finish() else {
+            let Some(path) = Self::build_bezier_circle_path(0.0, 0.0, r_pt as f32) else {
                 return;
             };
             let mut sb = self.surface.stream_builder();
@@ -331,10 +405,22 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 
     fn emit_cached_point_marker(&mut self, cx: f32, cy: f32, rgb_col: (u8, u8, u8), alpha_f: f32) {
+        const MIN_FORM_XOBJECT_REUSE: usize = 3;
         let key = PdfGraphicKey::PointCross(
             rgb_col,
             (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8,
         );
+        if self.graphic_freq.get(&key).copied().unwrap_or(0) < MIN_FORM_XOBJECT_REUSE {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - 1.2, cy);
+            pb.line_to(cx + 1.2, cy);
+            pb.move_to(cx, cy - 1.2);
+            pb.line_to(cx, cy + 1.2);
+            if let Some(path) = pb.finish() {
+                self.stroke_path(&path, rgb_col, 0.35, alpha_f, None);
+            }
+            return;
+        }
         let graphic = if let Some(g) = self.graphic_cache.get(&key) {
             g.clone()
         } else {
@@ -2269,6 +2355,52 @@ mod tests {
             bytes.len() < 16_384,
             "200 identical circles via Form XObject should stay compact (<16KB), got {} bytes",
             bytes.len()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stage0_krilla496_unique_circles_avoid_form_xobject_overhead() {
+        use acadrust::entities::{Circle, EntityType};
+        use acadrust::types::Vector3;
+        use acadrust::{CadDocument, DxfWriter};
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_pdf_uniq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dxf_p = dir.join("unique_circles.dxf");
+        let pdf_p = dir.join("unique_circles.pdf");
+
+        let mut doc = CadDocument::new();
+        for i in 0..5 {
+            let mut c = Circle::default();
+            c.center = Vector3::new((i as f64) * 40.0, 0.0, 0.0);
+            c.radius = 5.0 + (i as f64) * 3.0;
+            doc.add_entity(EntityType::Circle(c)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
+
+        let res = export_pdf_impl(
+            dxf_p.to_str().unwrap(),
+            pdf_p.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("export unique circles pdf");
+        assert!(res.ok && res.total_pages == 1);
+
+        let bytes = fs::read(&pdf_p).unwrap();
+        let has_form_xobj = find_subslice(&bytes, b"/Subtype/Form").is_some()
+            || find_subslice(&bytes, b"/Subtype /Form").is_some();
+        assert!(
+            !has_form_xobj,
+            "Unique circles (freq < 3) must NOT emit Form XObject (mitigates krilla #496 300KB ZlibEncoder overhead)"
         );
 
         let _ = fs::remove_dir_all(&dir);
