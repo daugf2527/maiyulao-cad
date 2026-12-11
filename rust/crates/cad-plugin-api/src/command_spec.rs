@@ -829,7 +829,6 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     ARG_WITH_AXES,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),
-    ARG_INCLUDE_OCCLUDED,
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,

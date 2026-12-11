@@ -2448,6 +2448,8 @@ struct BuildCtx<'a> {
     style_fonts: &'a HashMap<String, String>,
     xrefs: &'a HashMap<String, &'a crate::fidelity_ext::ResolvedXref>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
+    /// Active `$CANNOSCALE` name for annotative entity visibility & per-scale placement overrides.
+    anno_active_scale_name: String,
     entities: Vec<SceneEntity>,
     block_instances: Vec<BlockInstanceRow>,
     insert_handle_stack: Vec<String>,
@@ -2539,6 +2541,45 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
 
+        // Annotative scale visibility & per-scale placement override via `cad-enablers`.
+        // Fast path: non-annotative entities carry no extension dictionary and pay O(1) cost.
+        let mut eff_mat = mat;
+        if c.xdictionary_handle.is_some() {
+            let anno = cad_enablers::evaluate_annotative_visibility_and_transform(
+                self.doc,
+                c,
+                self.anno_active_scale_name.as_str(),
+            );
+            if anno.is_annotative {
+                if !anno.visible {
+                    return None;
+                }
+                if let Some(ov_loc) = anno.override_location {
+                    let base_loc = match e {
+                        EntityType::Text(t) => Some((t.insertion_point.x, t.insertion_point.y)),
+                        EntityType::MText(m) => Some((m.insertion_point.x, m.insertion_point.y)),
+                        EntityType::Insert(ins) => Some((ins.insert_point.x, ins.insert_point.y)),
+                        _ => None,
+                    };
+                    if let Some((bx, by)) = base_loc {
+                        let dx = ov_loc[0] - bx;
+                        let dy = ov_loc[1] - by;
+                        if dx.is_finite() && dy.is_finite() && (dx.abs() > 1e-9 || dy.abs() > 1e-9) {
+                            let shift = SceneMat2D {
+                                a: 1.0,
+                                b: 0.0,
+                                c: 0.0,
+                                d: 1.0,
+                                tx: dx,
+                                ty: dy,
+                            };
+                            eff_mat = eff_mat.mul(&shift);
+                        }
+                    }
+                }
+            }
+        }
+
         let handle = c.handle.value();
         let handle_hex = format!("{:X}", handle);
         let etype = dxftype_name(e).to_string();
@@ -2546,7 +2587,7 @@ impl<'a> BuildCtx<'a> {
         if let EntityType::Insert(ins) = e {
             return self.visit_insert(
                 ins,
-                mat,
+                eff_mat,
                 &eff_layer,
                 space,
                 block_path,
@@ -2556,7 +2597,7 @@ impl<'a> BuildCtx<'a> {
                 stack,
             );
         }
-        self.visit_leaf_entity(e, mat, eff_layer, space, block_path, clips, handle, handle_hex, etype)
+        self.visit_leaf_entity(e, eff_mat, eff_layer, space, block_path, clips, handle, handle_hex, etype)
     }
 
     #[inline(never)]
@@ -4455,6 +4496,7 @@ impl<'a> BuildCtx<'a> {
                         style_fonts: &xref_style_fonts,
                         xrefs: &child_xref_map,
                         proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xref.doc),
+                        anno_active_scale_name: cad_enablers::document_annotation_scale(&xref.doc).name,
                         entities: Vec::new(),
                         block_instances: Vec::new(),
                         insert_handle_stack: self.insert_handle_stack.clone(),
@@ -4920,6 +4962,7 @@ pub fn build_normalized_scene_with_opts(
         style_fonts: &style_fonts,
         xrefs: &xref_map,
         proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
+        anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         entities: Vec::with_capacity(ents.len()),
         block_instances: Vec::new(),
         insert_handle_stack: Vec::with_capacity(MAX_BLOCK_DEPTH + 1),
@@ -6207,7 +6250,12 @@ fn node_open_segments_local_with_limits(
             )),
         );
     }
-    let clock_budget = budget_ms.map(|ms| (std::time::Instant::now(), std::time::Duration::from_millis(ms)));
+    // Purely deterministic operation step budget (zero wall-clock Instant::now() non-determinism).
+    let eff_max_pair_checks: u64 = max_pair_checks.unwrap_or_else(|| {
+        budget_ms
+            .map(|ms| ms.saturating_mul(25_000).max(1))
+            .unwrap_or(50_000_000)
+    });
 
     let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = segments
         .iter()
@@ -6252,7 +6300,7 @@ fn node_open_segments_local_with_limits(
     let mut total_splits: usize = 0;
     let mut pair_checks: u64 = 0;
     for i in 0..n {
-        if (i & 1023) == 0 && clock_budget.is_some_and(|(st, dur)| st.elapsed() >= dur) {
+        if pair_checks > eff_max_pair_checks {
             return (
                 segments.to_vec(),
                 Some(format!(
@@ -6276,11 +6324,7 @@ fn node_open_segments_local_with_limits(
                 continue;
             }
             pair_checks += 1;
-            if total_splits > max_total_splits
-                || max_pair_checks.is_some_and(|cap| pair_checks > cap)
-                || ((pair_checks & 4_095) == 0
-                    && clock_budget.is_some_and(|(st, dur)| st.elapsed() >= dur))
-            {
+            if total_splits > max_total_splits || pair_checks > eff_max_pair_checks {
                 return (
                     segments.to_vec(),
                     Some(format!(
@@ -7260,8 +7304,8 @@ fn snap_open_segments_with_tol_local(
             )),
         );
     }
-    let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_millis(budget_ms);
+    let step_budget: u64 = budget_ms.saturating_mul(25_000).max(1);
+    let mut snap_steps: u64 = 0;
     let mut eps: Vec<(f64, f64)> = Vec::with_capacity(n * 2);
     for s in segments {
         eps.push(s.a);
@@ -7293,7 +7337,8 @@ fn snap_open_segments_with_tol_local(
     let conn_tol = (gap_tol * 0.05).max(eps_len);
     let mut connected = vec![false; n * 2];
     for (ei, &p) in eps.iter().enumerate() {
-        if (ei & 2047) == 0 && started.elapsed() >= budget {
+        snap_steps += 1;
+        if snap_steps > step_budget {
             return (
                 segments.to_vec(),
                 0,

@@ -29,7 +29,7 @@ jobs:
       - name: Check version sync, kernel boundaries & release binary size (<= 23 MiB)
         run: |
           python3 scripts/ci/sync_versions.py --check
-          python3 scripts/ci/verify_architecture_gates.py --phase p0 --check-binary
+          python3 scripts/ci/verify_architecture_gates.py --phase p1 --check-binary
           ls -lh rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Smoke test CLI
         run: |

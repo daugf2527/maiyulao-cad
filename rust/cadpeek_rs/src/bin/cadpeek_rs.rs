@@ -972,6 +972,12 @@ AI AGENT NOTES:
         /// Color theme: color | dark | bw
         #[arg(long, default_value = "color")]
         theme: String,
+        /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
+        #[arg(long)]
+        context: Option<String>,
+        /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
+        #[arg(long)]
+        save_context: bool,
         /// Output machine-readable JSON diff summary
         #[arg(long)]
         json: bool,
@@ -1201,6 +1207,12 @@ AI AGENT NOTES:
         /// Explicitly allow lossy DWG version upgrade or stripping non-encodable custom records when writing .dwg
         #[arg(long)]
         allow_lossy_dwg: bool,
+        /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
+        #[arg(long)]
+        context: Option<String>,
+        /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
+        #[arg(long)]
+        save_context: bool,
         /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
@@ -2604,6 +2616,7 @@ fn run() -> Result<(), String> {
             } = *args;
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if v7_bridge::is_dst_path(Path::new(&file)) {
                 let mut val = v7_bridge::inspect_dst_path(Path::new(&file))?;
                 if let Some(ctx_v) =
@@ -3015,6 +3028,7 @@ fn run() -> Result<(), String> {
         } => {
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if like_bbox.is_some() && (text.is_some() || instances || block.is_some()) {
                 return Err(
                     "InvalidArgs: `--like-bbox` cannot be combined with `--text`, `--instances`, or `--block`"
@@ -3466,6 +3480,7 @@ fn run() -> Result<(), String> {
         } => {
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let (eff_unit, eff_scale, unit_from_context) =
                 v7_bridge::resolve_measure_priors(unit.as_deref(), scale, &pack);
             if layout.eq_ignore_ascii_case("all") {
@@ -3827,6 +3842,7 @@ fn run() -> Result<(), String> {
             } = *boxed;
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             let v7_ctx = Some((source_file.as_deref(), &pack));
             let layers = parse_csv_list(&layer);
             let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
@@ -4194,6 +4210,7 @@ fn run() -> Result<(), String> {
         } => {
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
+            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if Path::new(&file).is_dir() || v7_bridge::is_dst_path(Path::new(&file)) {
                 let mut val = v7_bridge::audit_project_graph_path(Path::new(&file))?;
                 if let Some(ctx_v) =
@@ -4409,8 +4426,15 @@ fn run() -> Result<(), String> {
             pdf,
             jpg,
             theme,
+            context,
+            save_context,
             json,
         } => {
+            let (source_file, pack) = v7_bridge::resolve_rule_pack(
+                Path::new(&file_b),
+                context.as_deref(),
+                save_context,
+            )?;
             let out_is_pdf = out
                 .as_deref()
                 .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
@@ -4434,6 +4458,19 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("Failed serializing diff result: {e}"))?;
                 if with_axes {
                     attach_axis_locations_to_json(&mut val, &file_b, &layout, !no_rotate)?;
+                }
+                if let (Ok(cached), Some(obj)) = (load_cad_doc_cached(&file_b), val.as_object_mut()) {
+                    let snap = Value::Object(obj.clone());
+                    v7_bridge::attach_elicitation_and_context(
+                        obj,
+                        VerbKind::Diff,
+                        &cached.doc,
+                        Some(&snap),
+                        None,
+                        source_file.as_deref(),
+                        &pack,
+                        None,
+                    );
                 }
                 print_json_pretty(&val)?;
             } else {
@@ -4735,8 +4772,15 @@ fn run() -> Result<(), String> {
             layout,
             no_rotate,
             allow_lossy_dwg,
+            context,
+            save_context,
             json,
         } => {
+            let (source_file, pack) = v7_bridge::resolve_rule_pack(
+                Path::new(&file),
+                context.as_deref(),
+                save_context,
+            )?;
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
             if let Some(ref np) = notes_json {
                 all_notes.extend(parse_notes_json_file(np)?);
@@ -4755,7 +4799,22 @@ fn run() -> Result<(), String> {
                 allow_lossy_dwg,
             )?;
             if json {
-                print_json_pretty(&res)?;
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
+                if let (Ok(cached), Some(obj)) = (load_cad_doc_cached(&file), val.as_object_mut()) {
+                    let snap = Value::Object(obj.clone());
+                    v7_bridge::attach_elicitation_and_context(
+                        obj,
+                        VerbKind::Annotate,
+                        &cached.doc,
+                        Some(&snap),
+                        None,
+                        source_file.as_deref(),
+                        &pack,
+                        None,
+                    );
+                }
+                print_json_pretty(&val)?;
             } else {
                 println!(
                     "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
@@ -5391,11 +5450,17 @@ mod tests {
             let name = sub.get_name();
             let sch = schema::build_command_schema(name)
                 .unwrap_or_else(|e| panic!("missing schema for core subcommand '{name}': {e}"));
-            let sch_flags: HashSet<String> = sch["flags"]
+            let sch_flags_map: std::collections::HashMap<String, &serde_json::Value> = sch["flags"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(|f| f["name"].as_str().map(String::from))
+                .filter_map(|f| f["name"].as_str().map(|s| (s.to_string(), f)))
+                .collect();
+            let sch_flags: HashSet<String> = sch_flags_map.keys().cloned().collect();
+            let mut clap_flags: HashSet<String> = top_cmd
+                .get_arguments()
+                .filter(|a| a.is_global_set())
+                .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
                 .collect();
             for arg in sub.get_arguments() {
                 let Some(long_name) = arg.get_long() else {
@@ -5405,11 +5470,69 @@ mod tests {
                     continue;
                 }
                 let flag = format!("--{long_name}");
+                clap_flags.insert(flag.clone());
                 assert!(
                     sch_flags.contains(&flag),
-                    "CLI/Schema drift on '{name}': Clap flag '{flag}' missing from cli_schema::build_command_schema(\"{name}\")! schema={sch_flags:?}"
+                    "CLI/Schema drift on '{name}': Clap flag '{flag}' missing from command_spec! schema={sch_flags:?}"
+                );
+                // Short flag & boolean-vs-value type check
+                let spec_entry = sch_flags_map[&flag];
+                if let Some(sh) = arg.get_short() {
+                    let expected_short = format!("-{sh}");
+                    assert_eq!(
+                        spec_entry.get("short").and_then(|v| v.as_str()),
+                        Some(expected_short.as_str()),
+                        "Short flag mismatch on '{name} {flag}'"
+                    );
+                }
+                let clap_is_bool = matches!(
+                    arg.get_action(),
+                    clap::ArgAction::SetTrue | clap::ArgAction::SetFalse | clap::ArgAction::Count
+                );
+                let spec_is_bool = spec_entry.get("type").and_then(|v| v.as_str()) == Some("bool");
+                assert_eq!(
+                    clap_is_bool, spec_is_bool,
+                    "Bool type mismatch on '{name} {flag}': clap_is_bool={clap_is_bool}, spec={spec_entry}"
                 );
             }
+            // Reverse direction: every flag in command_spec MUST exist on the Clap subcommand!
+            for sflag in &sch_flags {
+                assert!(
+                    clap_flags.contains(sflag),
+                    "Reverse CLI/Schema drift on '{name}': command_spec flag '{sflag}' does NOT exist on Clap AST! clap={clap_flags:?}"
+                );
+            }
+            // Positional argument bidirectional check
+            let clap_pos: HashSet<String> = sub
+                .get_positionals()
+                .map(|a| a.get_id().as_str().to_string())
+                .collect();
+            let spec_pos: HashSet<String> = sch["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|a| a["name"].as_str().map(String::from))
+                .collect();
+            assert_eq!(
+                clap_pos.len(),
+                spec_pos.len(),
+                "Positional count mismatch on '{name}': clap={clap_pos:?}, spec={spec_pos:?}"
+            );
         }
+    }
+
+    #[test]
+    fn test_clap_ast_matches_command_spec_1_to_1() {
+        use clap::CommandFactory;
+        let top_cmd = Cli::command();
+        // Verify all 7 core verbs + 3 meta commands + 16 legacy aliases are registered in command_spec
+        for sub in top_cmd.get_subcommands() {
+            let name = sub.get_name();
+            let spec = cad_plugin_api::find_command_spec(name)
+                .unwrap_or_else(|| panic!("Clap subcommand '{name}' missing from cad_plugin_api::COMMAND_SPECS"));
+            assert_eq!(spec.name, name);
+        }
+        // Verify MCP <-> CLI parity self-check from cad-plugin-api
+        cad_plugin_api::verify_cli_mcp_flag_parity().expect("cad_plugin_api CLI<->MCP parity must pass");
     }
 }

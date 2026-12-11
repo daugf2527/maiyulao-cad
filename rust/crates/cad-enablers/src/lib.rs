@@ -15,8 +15,13 @@
 
 pub mod annotative;
 pub mod dynamic_blocks;
+pub mod enablers_impl;
 pub mod native_engines;
 pub mod vertical_classes;
+
+pub use enablers_impl::{
+    default_enabler_registry, AcadArchEnabler, Civil3dEnabler, Map3dEnabler, TarchEnabler,
+};
 
 pub use annotative::{
     document_anno_all_visible, document_annotation_scale,

@@ -211,12 +211,16 @@ fn overlay_difference_area_and_pt(
 
 fn is_explicit_wall_layer(layer: &str) -> bool {
     let up = layer.to_ascii_uppercase();
-    up.contains("WALL") || layer.contains('墙') || up.contains("A-WA") || up.contains("S-WA")
+    let hit = up.contains("WALL") || layer.contains('墙') || up.contains("A-WA") || up.contains("S-WA");
+    if hit {
+        crate::rule_telemetry::record_hit("aec_rooms.explicit_wall_layer");
+    }
+    hit
 }
 
 fn is_non_wall_layer(layer: &str) -> bool {
     let up = layer.to_ascii_uppercase();
-    up.contains("AXIS")
+    let hit = up.contains("AXIS")
         || up.contains("GRID")
         || up.contains("DOTE")
         || up.contains("DIM")
@@ -240,18 +244,26 @@ fn is_non_wall_layer(layer: &str) -> bool {
         || layer.contains("门窗")
         || layer.contains("填充")
         || layer.contains("图框")
-        || layer.contains("标高")
+        || layer.contains("标高");
+    if hit {
+        crate::rule_telemetry::record_hit("aec_rooms.non_wall_layer_excluded");
+    }
+    hit
 }
 
 fn is_column_or_shaft_layer(layer: &str) -> bool {
     let up = layer.to_ascii_uppercase();
-    up.contains("COL")
+    let hit = up.contains("COL")
         || up.contains("PILLAR")
         || up.contains("SHAFT")
         || up.contains("DUCT")
         || layer.contains('柱')
         || layer.contains("管井")
-        || layer.contains("风井")
+        || layer.contains("风井");
+    if hit {
+        crate::rule_telemetry::record_hit("aec_rooms.column_or_shaft_island");
+    }
+    hit
 }
 
 fn is_opening_name(name: &str) -> bool {
@@ -1025,8 +1037,27 @@ pub fn extract_virtual_rooms_from_doc(
             }
         };
         let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
-        let is_wall_ly = is_explicit_wall_layer(&layer);
-        let non_wall_ly = is_non_wall_layer(&layer);
+        let common = e.common();
+        let sem_layer = crate::v7_bridge::resolve_active_semantic_layer(
+            &layer,
+            Some(common.color.approximate_index()),
+            common.line_weight.millimeters(),
+            if common.linetype.is_empty() {
+                None
+            } else {
+                Some(common.linetype.as_str())
+            },
+            None,
+        );
+        let sem_is_wall = sem_layer
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("wall"))
+            .unwrap_or(false);
+        if sem_is_wall {
+            crate::rule_telemetry::record_hit("aec_rooms.semantic_layer_wall_override");
+        }
+        let is_wall_ly = is_explicit_wall_layer(&layer) || sem_is_wall;
+        let non_wall_ly = !sem_is_wall && is_non_wall_layer(&layer);
 
         match e {
             EntityType::Line(ln) => {

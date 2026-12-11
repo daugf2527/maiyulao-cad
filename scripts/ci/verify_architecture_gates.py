@@ -244,6 +244,14 @@ def check_p1() -> list[str]:
             for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
                 if "Instant::now" in code:
                     errors.append(f"[P1-WALLCLOCK] {rel}:{ln} uses Instant::now() in deterministic kernel")
+    # 9. Heuristic rule_telemetry coverage (>= 25 distinct rule IDs)
+    telemetry_ids: set[str] = set()
+    for p in sorted(SRC_ROOT.rglob("*.rs")):
+        for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            for rid in re.findall(r'rule_telemetry::record_hit\("([^"]+)"\)', code):
+                telemetry_ids.add(rid)
+    if len(telemetry_ids) < 25:
+        errors.append(f"[P1-TELEMETRY] distinct rule_telemetry::record_hit IDs = {len(telemetry_ids)} < 25")
     return errors
 
 

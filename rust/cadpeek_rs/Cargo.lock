@@ -203,6 +203,7 @@ name = "cad-enablers"
 version = "11.1.0"
 dependencies = [
  "acadrust",
+ "cad-plugin-api",
  "encoding_rs",
  "regex",
  "serde",

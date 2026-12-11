@@ -21,7 +21,8 @@ use cad_enablers::{
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, discover_context_for_drawing,
     save_or_merge_context_toml, AnonymousBlockStat, CalibratedDimStats, ElicitationEnvelope,
-    FrameSummaryBrief, RulePack, SceneSummaryView, VerbKind, ZeroLayerStyleCluster,
+    FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView, VerbKind,
+    ZeroLayerStyleCluster,
 };
 use cad_sidecar::{detect_exploded_stroke_text, eval_autolisp, ProjectGraph, StrokeOcrConfig};
 use cad_standards::{
@@ -29,9 +30,126 @@ use cad_standards::{
     load_standards_from_toml_file, read_dst_file, read_las_file,
     validate_document_against_layer_state,
 };
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{RTree, AABB};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+thread_local! {
+    static ACTIVE_RULE_PACK: RefCell<Option<RulePack>> = const { RefCell::new(None) };
+}
+
+pub struct ActiveRulePackGuard {
+    prev: Option<RulePack>,
+}
+
+impl Drop for ActiveRulePackGuard {
+    fn drop(&mut self) {
+        ACTIVE_RULE_PACK.with(|slot| {
+            *slot.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Enter an RAII thread-local [`RulePack`] scope. Restores previous pack on drop.
+#[must_use]
+pub fn enter_active_rule_pack(pack: &RulePack) -> ActiveRulePackGuard {
+    let prev = ACTIVE_RULE_PACK.with(|slot| slot.borrow_mut().replace(pack.clone()));
+    ActiveRulePackGuard { prev }
+}
+
+/// Scope an active [`RulePack`] on the current thread so downstream domain modules
+/// (`domains/titleblock.rs`, `domains/aec_rooms.rs`, `domains/aec.rs`) consume
+/// `[titleblock_aliases]` and `[semantic_layers]` without mutating kernel signatures.
+pub fn with_active_rule_pack<R, F: FnOnce() -> R>(pack: &RulePack, f: F) -> R {
+    let _guard = enter_active_rule_pack(pack);
+    f()
+}
+
+/// Evaluate active `[semantic_layers]` rules against an entity's raw layer + visual style.
+pub fn resolve_active_semantic_layer(
+    raw_layer: &str,
+    aci_color: Option<i16>,
+    lineweight_mm: Option<f64>,
+    linetype: Option<&str>,
+    block_name: Option<&str>,
+) -> Option<String> {
+    ACTIVE_RULE_PACK.with(|slot| {
+        let borrow = slot.borrow();
+        let pack = borrow.as_ref()?;
+        if pack.semantic_layers.is_empty() {
+            return None;
+        }
+        pack.resolve_virtual_semantic_layer_with_block(
+            raw_layer,
+            aci_color,
+            lineweight_mm,
+            linetype,
+            block_name,
+        )
+        .map(str::to_string)
+    })
+}
+
+fn canonical_tb_key_from_slot(slot_name: &str) -> Option<(&'static str, bool)> {
+    match slot_name.trim().to_ascii_lowercase().as_str() {
+        "drawing_title" | "title" => Some(("DRAWING TITLE", false)),
+        "drawing_no" | "dwg_no" | "doc_no" => Some(("DRAWING NO", false)),
+        "scale" => Some(("SCALE", false)),
+        "date" | "issue_date" => Some(("DATE", true)),
+        "project" | "project_name" => Some(("PROJECT", false)),
+        "company" | "firm" | "design_institute" => Some(("COMPANY", false)),
+        "author" | "drawn" | "designed" => Some(("DRAWN", false)),
+        "revision" | "rev" => Some(("REVISION", false)),
+        "sheet" | "sheet_no" => Some(("SHEET", false)),
+        _ => None,
+    }
+}
+
+/// Match a normalized uppercase title-block label against active `[titleblock_aliases]`
+/// from `.maiyulao-context.toml` / `--context`.
+pub fn match_active_titleblock_alias(norm_upper: &str) -> Option<(&'static str, bool)> {
+    let compact: String = norm_upper
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
+        .collect();
+    if compact.is_empty() {
+        return None;
+    }
+    ACTIVE_RULE_PACK.with(|slot| {
+        let borrow = slot.borrow();
+        let pack = borrow.as_ref()?;
+        if pack.titleblock_aliases.is_empty() {
+            return None;
+        }
+        for (slot_key, aliases) in &pack.titleblock_aliases {
+            let Some(canon) = canonical_tb_key_from_slot(slot_key) else {
+                continue;
+            };
+            for alias in aliases {
+                let alias_norm: String = alias
+                    .trim()
+                    .trim_end_matches([':', '：', ';', '；', '.'])
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_uppercase();
+                let alias_compact: String = alias_norm
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if (!alias_norm.is_empty() && norm_upper == alias_norm)
+                    || (!alias_compact.is_empty() && compact == alias_compact)
+                {
+                    return Some(canon);
+                }
+            }
+        }
+        None
+    })
+}
 
 /// Resolve effective [`RulePack`] for a target drawing or directory:
 /// 1. Auto-discover `<dir>/.maiyulao-context.toml` walking upward via `discover_context_for_drawing`.
@@ -330,6 +448,264 @@ fn compute_doc_quick_bbox(doc: &CadDocument) -> Option<[f64; 4]> {
     }
 }
 
+/// Compute real `parallel_pair_ratio` and `long_line_ratio` for a set of 2D segments
+/// using an R*-Tree spatial index (deterministic, zero hardcoded stubs).
+fn compute_cluster_segment_ratios(
+    segs: &[([f64; 2], [f64; 2])],
+    sheet_diag: f64,
+    med_h: f64,
+) -> (f64, f64) {
+    let n = segs.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let long_thresh = (0.25 * sheet_diag).max(1e-3);
+    let min_sep = (0.5 * med_h).max(20.0);
+    let max_sep = (8.0 * med_h).max(600.0);
+
+    let mut long_count = 0usize;
+    let mut lengths = Vec::with_capacity(n);
+    let mut dirs = Vec::with_capacity(n);
+    let mut rtree_items = Vec::with_capacity(n);
+
+    for (i, &(a, b)) in segs.iter().enumerate() {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        lengths.push(len);
+        if len >= long_thresh {
+            long_count += 1;
+        }
+        if len > 1e-6 {
+            dirs.push([dx / len, dy / len]);
+            rtree_items.push(GeomWithData::new(
+                Rectangle::from_corners(
+                    [a[0].min(b[0]), a[1].min(b[1])],
+                    [a[0].max(b[0]), a[1].max(b[1])],
+                ),
+                i,
+            ));
+        } else {
+            dirs.push([0.0, 0.0]);
+        }
+    }
+
+    let tree = RTree::bulk_load(rtree_items);
+    let mut has_pair = vec![false; n];
+    let cos_5deg = 5.0_f64.to_radians().cos();
+
+    for (i, &(a, b)) in segs.iter().enumerate() {
+        let li = lengths[i];
+        if li <= 1e-6 {
+            continue;
+        }
+        let ui = dirs[i];
+        let ni = [-ui[1], ui[0]];
+        let env = AABB::from_corners(
+            [a[0].min(b[0]) - max_sep, a[1].min(b[1]) - max_sep],
+            [a[0].max(b[0]) + max_sep, a[1].max(b[1]) + max_sep],
+        );
+        for hit in tree.locate_in_envelope_intersecting(env) {
+            let j = hit.data;
+            if j <= i {
+                continue;
+            }
+            let lj = lengths[j];
+            if lj <= 1e-6 {
+                continue;
+            }
+            let uj = dirs[j];
+            if (ui[0] * uj[0] + ui[1] * uj[1]).abs() < cos_5deg {
+                continue;
+            }
+            let (ja, jb) = segs[j];
+            let mx = 0.5 * (ja[0] + jb[0]) - a[0];
+            let my = 0.5 * (ja[1] + jb[1]) - a[1];
+            let perp = (mx * ni[0] + my * ni[1]).abs();
+            if perp < min_sep || perp > max_sep {
+                continue;
+            }
+            let ta0 = 0.0_f64;
+            let ta1 = li;
+            let tb0 = (ja[0] - a[0]) * ui[0] + (ja[1] - a[1]) * ui[1];
+            let tb1 = (jb[0] - a[0]) * ui[0] + (jb[1] - a[1]) * ui[1];
+            let lo = ta0.max(tb0.min(tb1));
+            let hi = ta1.min(tb0.max(tb1));
+            let overlap = (hi - lo).max(0.0);
+            if overlap >= 0.60 * li.min(lj) {
+                has_pair[i] = true;
+                has_pair[j] = true;
+            }
+        }
+    }
+
+    let pair_count = has_pair.iter().filter(|&&v| v).count();
+    (pair_count as f64 / n as f64, long_count as f64 / n as f64)
+}
+
+/// Build an open-segment dangling-endpoint gap histogram using an R*-Tree.
+fn compute_open_gap_histogram(
+    segs: &[([f64; 2], [f64; 2])],
+    unit_to_mm: f64,
+) -> Vec<GapHistogramBucket> {
+    if segs.len() < 2 {
+        return Vec::new();
+    }
+    let scale = if unit_to_mm.is_finite() && unit_to_mm > 0.0 {
+        unit_to_mm
+    } else {
+        1.0
+    };
+    let q_eps = (0.04 / scale).max(1e-5);
+    let q_key = |p: [f64; 2]| -> (i64, i64) {
+        ((p[0] / q_eps).round() as i64, (p[1] / q_eps).round() as i64)
+    };
+
+    let mut deg: HashMap<(i64, i64), usize> = HashMap::with_capacity(segs.len() * 2);
+    for &(a, b) in segs {
+        *deg.entry(q_key(a)).or_insert(0) += 1;
+        *deg.entry(q_key(b)).or_insert(0) += 1;
+    }
+
+    #[derive(Clone, Copy)]
+    struct DanglingEp {
+        pt: [f64; 2],
+        dir: [f64; 2],
+        seg_idx: usize,
+    }
+
+    let mut dangles: Vec<DanglingEp> = Vec::new();
+    for (idx, &(a, b)) in segs.iter().enumerate() {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len <= 1e-6 {
+            continue;
+        }
+        let u = [dx / len, dy / len];
+        if deg.get(&q_key(a)).copied().unwrap_or(0) == 1 {
+            dangles.push(DanglingEp {
+                pt: a,
+                dir: [-u[0], -u[1]],
+                seg_idx: idx,
+            });
+        }
+        if deg.get(&q_key(b)).copied().unwrap_or(0) == 1 {
+            dangles.push(DanglingEp {
+                pt: b,
+                dir: u,
+                seg_idx: idx,
+            });
+        }
+    }
+    if dangles.len() < 2 {
+        return Vec::new();
+    }
+    if dangles.len() > 16_000 {
+        dangles.truncate(16_000);
+    }
+
+    let items: Vec<GeomWithData<[f64; 2], usize>> = dangles
+        .iter()
+        .enumerate()
+        .map(|(i, d)| GeomWithData::new(d.pt, i))
+        .collect();
+    let tree = RTree::bulk_load(items);
+
+    const BINS: &[(f64, f64)] = &[
+        (0.05, 2.5),
+        (2.5, 25.0),
+        (25.0, 200.0),
+        (200.0, 600.0),
+        (600.0, 1500.0),
+    ];
+    let max_search_cad = 1500.0 / scale;
+    let mut counts = [0usize; 5];
+    let mut parallel_hits = [0usize; 5];
+    let mut visited_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let cos_10deg = 10.0_f64.to_radians().cos();
+
+    for (i, d) in dangles.iter().enumerate() {
+        let env = AABB::from_corners(
+            [d.pt[0] - max_search_cad, d.pt[1] - max_search_cad],
+            [d.pt[0] + max_search_cad, d.pt[1] + max_search_cad],
+        );
+        let mut best_j: Option<(usize, f64, bool)> = None;
+        for hit in tree.locate_in_envelope(env) {
+            let j = hit.data;
+            if j == i || dangles[j].seg_idx == d.seg_idx {
+                continue;
+            }
+            let dist_cad = (dangles[j].pt[0] - d.pt[0]).hypot(dangles[j].pt[1] - d.pt[1]);
+            let dist_mm = dist_cad * scale;
+            if dist_mm < 0.05 || dist_mm > 1500.0 {
+                continue;
+            }
+            let aligned =
+                (d.dir[0] * dangles[j].dir[0] + d.dir[1] * dangles[j].dir[1]).abs() >= cos_10deg;
+            if best_j.map(|(_, bd, _)| dist_mm < bd).unwrap_or(true) {
+                best_j = Some((j, dist_mm, aligned));
+            }
+        }
+        if let Some((j, dist_mm, aligned)) = best_j {
+            let pair = if i < j { (i, j) } else { (j, i) };
+            if visited_pairs.insert(pair) {
+                for (bi, &(lo, hi)) in BINS.iter().enumerate() {
+                    if dist_mm >= lo && dist_mm <= hi {
+                        counts[bi] += 1;
+                        if aligned {
+                            parallel_hits[bi] += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (bi, &(lo, hi)) in BINS.iter().enumerate() {
+        if counts[bi] > 0 {
+            out.push(GapHistogramBucket {
+                gap_min: lo,
+                gap_max: hi,
+                count: counts[bi],
+                between_parallel_lines_ratio: parallel_hits[bi] as f64 / counts[bi] as f64,
+            });
+        }
+    }
+    out
+}
+
+fn dim_text_has_tolerance(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let up = s.to_ascii_uppercase();
+    if s.contains('±')
+        || up.contains("%%P")
+        || up.contains("\\S")
+        || up.contains("+/-")
+        || up.contains("+0.")
+        || up.contains("-0.")
+        || up.contains("MIN")
+        || up.contains("MAX")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    for i in 1..bytes.len().saturating_sub(1) {
+        if bytes[i - 1].is_ascii_digit()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Build a read-only [`SceneSummaryView`] from a loaded [`CadDocument`] plus optional
 /// primary verb JSON output and frame summaries for epistemic ambiguity evaluation.
 pub fn build_scene_summary_view(
@@ -345,12 +721,20 @@ pub fn build_scene_summary_view(
     let mut layer_distribution: BTreeMap<String, usize> = BTreeMap::new();
     let mut text_heights: Vec<f64> = Vec::new();
     let mut zero_style_counts: BTreeMap<(i16, i32, String), usize> = BTreeMap::new();
+    let mut zero_style_segs: BTreeMap<(i16, i32, String), Vec<([f64; 2], [f64; 2])>> =
+        BTreeMap::new();
+    let mut open_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut anonymous_block_frequency: BTreeMap<String, AnonymousBlockStat> = BTreeMap::new();
     let mut text_count = 0usize;
     let mut dim_count = 0usize;
+    let mut dim_ratios: Vec<f64> = Vec::new();
+    let mut has_untoleranced_dims = false;
     let mut has_general_tolerance_note = false;
     let mut has_seismic_grade_note = false;
     let mut has_concrete_grade_note = false;
+
+    const MAX_COLLECT_SEGS: usize = 24_000;
+    const MAX_REC_DEPTH: usize = 8;
 
     let mut check_note_text = |raw: &str| {
         let up = raw.to_ascii_uppercase();
@@ -371,16 +755,50 @@ pub fn build_scene_summary_view(
         }
     };
 
-    for ent in doc.model_space_entities() {
+    #[allow(clippy::too_many_arguments)]
+    fn visit_entity_rec(
+        doc: &CadDocument,
+        ent: &EntityType,
+        mat: [f64; 6],
+        parent_layer: &str,
+        depth: usize,
+        visited_blocks: &mut HashSet<String>,
+        layer_distribution: &mut BTreeMap<String, usize>,
+        text_heights: &mut Vec<f64>,
+        zero_style_counts: &mut BTreeMap<(i16, i32, String), usize>,
+        zero_style_segs: &mut BTreeMap<(i16, i32, String), Vec<([f64; 2], [f64; 2])>>,
+        open_segs: &mut Vec<([f64; 2], [f64; 2])>,
+        anonymous_block_frequency: &mut BTreeMap<String, AnonymousBlockStat>,
+        text_count: &mut usize,
+        dim_count: &mut usize,
+        dim_ratios: &mut Vec<f64>,
+        has_untoleranced_dims: &mut bool,
+        check_note_text: &mut impl FnMut(&str),
+    ) {
         let common = ent.common();
-        let layer_name = if common.layer.is_empty() {
-            "0".to_string()
+        if common.invisible {
+            return;
+        }
+        let raw_ly = if common.layer.is_empty() {
+            "0"
         } else {
-            common.layer.clone()
+            common.layer.as_str()
         };
-        *layer_distribution.entry(layer_name.clone()).or_insert(0) += 1;
+        let layer_name = if raw_ly == "0" && depth > 0 && !parent_layer.is_empty() {
+            parent_layer.to_string()
+        } else {
+            raw_ly.to_string()
+        };
 
-        if layer_name == "0" {
+        let xform = |x: f64, y: f64| -> [f64; 2] {
+            [
+                mat[0] * x + mat[1] * y + mat[4],
+                mat[2] * x + mat[3] * y + mat[5],
+            ]
+        };
+        let scale_mag = 0.5 * (mat[0].hypot(mat[2]) + mat[1].hypot(mat[3])).max(1e-9);
+
+        let zero_key = if layer_name == "0" {
             let aci = common.color.approximate_index();
             let lw_mm = common.line_weight.millimeters().unwrap_or(0.25);
             let lw_bucket_100 = (lw_mm * 100.0).round() as i32;
@@ -389,60 +807,218 @@ pub fn build_scene_summary_view(
             } else {
                 common.linetype.to_ascii_uppercase()
             };
-            *zero_style_counts.entry((aci, lw_bucket_100, lt)).or_insert(0) += 1;
+            Some((aci, lw_bucket_100, lt))
+        } else {
+            None
+        };
+
+        if depth == 0 {
+            *layer_distribution.entry(layer_name.clone()).or_insert(0) += 1;
+            if let Some(ref zk) = zero_key {
+                *zero_style_counts.entry(zk.clone()).or_insert(0) += 1;
+            }
+        } else if !matches!(ent, EntityType::Insert(_)) {
+            if let Some(ref zk) = zero_key {
+                *zero_style_counts.entry(zk.clone()).or_insert(0) += 1;
+            }
         }
 
+        let mut push_seg = |a: [f64; 2], b: [f64; 2], is_open: bool| {
+            if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
+                return;
+            }
+            if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-6 {
+                return;
+            }
+            if is_open && open_segs.len() < MAX_COLLECT_SEGS {
+                open_segs.push((a, b));
+            }
+            if let Some(ref zk) = zero_key {
+                let vec = zero_style_segs.entry(zk.clone()).or_default();
+                if vec.len() < 4000 {
+                    vec.push((a, b));
+                }
+            }
+        };
+
         match ent {
+            EntityType::Line(l) => {
+                push_seg(xform(l.start.x, l.start.y), xform(l.end.x, l.end.y), true);
+            }
+            EntityType::LwPolyline(pl) => {
+                let pts: Vec<[f64; 2]> = pl
+                    .vertices
+                    .iter()
+                    .map(|v| xform(v.location.x, v.location.y))
+                    .collect();
+                for w in pts.windows(2) {
+                    push_seg(w[0], w[1], !pl.is_closed);
+                }
+                if pl.is_closed && pts.len() >= 3 {
+                    push_seg(*pts.last().unwrap(), pts[0], false);
+                }
+            }
+            EntityType::Polyline2D(pl) => {
+                let pts: Vec<[f64; 2]> = pl
+                    .vertices
+                    .iter()
+                    .map(|v| xform(v.location.x, v.location.y))
+                    .collect();
+                for w in pts.windows(2) {
+                    push_seg(w[0], w[1], !pl.is_closed());
+                }
+                if pl.is_closed() && pts.len() >= 3 {
+                    push_seg(*pts.last().unwrap(), pts[0], false);
+                }
+            }
             EntityType::Text(t) => {
                 if !t.value.trim().is_empty() {
-                    text_count += 1;
+                    *text_count += 1;
                     check_note_text(&t.value);
                 }
-                if t.height.is_finite() && t.height > 1e-6 && t.height < 1e7 {
-                    text_heights.push(t.height);
+                let h = t.height * scale_mag;
+                if h.is_finite() && h > 1e-6 && h < 1e7 {
+                    text_heights.push(h);
                 }
             }
             EntityType::MText(m) => {
                 if !m.value.trim().is_empty() {
-                    text_count += 1;
+                    *text_count += 1;
                     check_note_text(&m.value);
                 }
-                if m.height.is_finite() && m.height > 1e-6 && m.height < 1e7 {
-                    text_heights.push(m.height);
+                let h = m.height * scale_mag;
+                if h.is_finite() && h > 1e-6 && h < 1e7 {
+                    text_heights.push(h);
                 }
             }
             EntityType::AttributeEntity(a) => {
                 if !a.value.trim().is_empty() {
-                    text_count += 1;
+                    *text_count += 1;
                     check_note_text(&a.value);
                 }
-                if a.height.is_finite() && a.height > 1e-6 && a.height < 1e7 {
-                    text_heights.push(a.height);
+                let h = a.height * scale_mag;
+                if h.is_finite() && h > 1e-6 && h < 1e7 {
+                    text_heights.push(h);
                 }
             }
-            EntityType::Dimension(_) => {
-                dim_count += 1;
+            EntityType::Dimension(d) => {
+                *dim_count += 1;
+                let eff = crate::effective_dim(doc, d, scale_mag);
+                if !eff.angular {
+                    if eff.measured_cad > 1e-6
+                        && eff.shown_numeric.is_finite()
+                        && eff.shown_numeric > 1e-6
+                    {
+                        let ratio = eff.shown_numeric / eff.measured_cad;
+                        if ratio.is_finite() && ratio > 1e-4 && ratio < 1e5 {
+                            dim_ratios.push(ratio);
+                        }
+                    }
+                    if !dim_text_has_tolerance(&eff.shown_text)
+                        && !dim_text_has_tolerance(&eff.override_raw)
+                    {
+                        *has_untoleranced_dims = true;
+                    }
+                }
             }
             EntityType::Insert(ins) => {
                 for att in &ins.attributes {
                     if !att.flags.invisible && !att.value.trim().is_empty() {
-                        text_count += 1;
+                        *text_count += 1;
                         check_note_text(&att.value);
-                        if att.height.is_finite() && att.height > 1e-6 && att.height < 1e7 {
-                            text_heights.push(att.height);
+                        let h = att.height * scale_mag;
+                        if h.is_finite() && h > 1e-6 && h < 1e7 {
+                            text_heights.push(h);
                         }
                     }
                 }
-                let bn_up = ins.block_name.to_ascii_uppercase();
-                if bn_up.starts_with("A$C") || bn_up.starts_with("*U") {
-                    let entry = anonymous_block_frequency
-                        .entry(ins.block_name.clone())
-                        .or_default();
-                    entry.count += 1;
+                if depth == 0 {
+                    let bn_up = ins.block_name.to_ascii_uppercase();
+                    if bn_up.starts_with("A$C") || bn_up.starts_with("*U") {
+                        let entry = anonymous_block_frequency
+                            .entry(ins.block_name.clone())
+                            .or_default();
+                        entry.count += 1;
+                    }
+                }
+                if depth < MAX_REC_DEPTH && open_segs.len() < MAX_COLLECT_SEGS {
+                    let key_up = ins.block_name.to_ascii_uppercase();
+                    if !visited_blocks.contains(&key_up) {
+                        if let Some(blk) = doc.block_records.get(&ins.block_name) {
+                            visited_blocks.insert(key_up.clone());
+                            let (sr, cr) = ins.rotation.sin_cos();
+                            let sx = ins.x_scale();
+                            let sy = ins.y_scale();
+                            let local = [
+                                cr * sx,
+                                -sr * sy,
+                                sr * sx,
+                                cr * sy,
+                                ins.insert_point.x,
+                                ins.insert_point.y,
+                            ];
+                            let child_mat = [
+                                mat[0] * local[0] + mat[1] * local[2],
+                                mat[0] * local[1] + mat[1] * local[3],
+                                mat[2] * local[0] + mat[3] * local[2],
+                                mat[2] * local[1] + mat[3] * local[3],
+                                mat[0] * local[4] + mat[1] * local[5] + mat[4],
+                                mat[2] * local[4] + mat[3] * local[5] + mat[5],
+                            ];
+                            for &eh in &blk.entity_handles {
+                                let Some(sub) = doc.get_entity(eh) else {
+                                    continue;
+                                };
+                                visit_entity_rec(
+                                    doc,
+                                    sub,
+                                    child_mat,
+                                    &layer_name,
+                                    depth + 1,
+                                    visited_blocks,
+                                    layer_distribution,
+                                    text_heights,
+                                    zero_style_counts,
+                                    zero_style_segs,
+                                    open_segs,
+                                    anonymous_block_frequency,
+                                    text_count,
+                                    dim_count,
+                                    dim_ratios,
+                                    has_untoleranced_dims,
+                                    check_note_text,
+                                );
+                            }
+                            visited_blocks.remove(&key_up);
+                        }
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    let mut visited_blocks = HashSet::new();
+    for ent in doc.model_space_entities() {
+        visit_entity_rec(
+            doc,
+            ent,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            "0",
+            0,
+            &mut visited_blocks,
+            &mut layer_distribution,
+            &mut text_heights,
+            &mut zero_style_counts,
+            &mut zero_style_segs,
+            &mut open_segs,
+            &mut anonymous_block_frequency,
+            &mut text_count,
+            &mut dim_count,
+            &mut dim_ratios,
+            &mut has_untoleranced_dims,
+            &mut check_note_text,
+        );
     }
 
     let median_text_height = if !text_heights.is_empty() {
@@ -452,15 +1028,29 @@ pub fn build_scene_summary_view(
         None
     };
 
+    let sheet_diag = sheet_bbox
+        .map(|b| (b[2] - b[0]).hypot(b[3] - b[1]))
+        .filter(|d| d.is_finite() && *d > 1e-6)
+        .unwrap_or(1000.0);
+    let eff_med_h = median_text_height.unwrap_or(sheet_diag * 0.005).max(1.0);
+
     let mut zero_layer_style_histogram: Vec<ZeroLayerStyleCluster> = zero_style_counts
         .into_iter()
-        .map(|((aci_color, lw_100, linetype), entity_count)| ZeroLayerStyleCluster {
-            aci_color,
-            lineweight_bucket_mm: (lw_100 as f64) / 100.0,
-            linetype,
-            entity_count,
-            parallel_pair_ratio: 0.0,
-            long_line_ratio: 0.0,
+        .map(|((aci_color, lw_100, linetype), entity_count)| {
+            let segs = zero_style_segs
+                .get(&(aci_color, lw_100, linetype.clone()))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let (parallel_pair_ratio, long_line_ratio) =
+                compute_cluster_segment_ratios(segs, sheet_diag, eff_med_h);
+            ZeroLayerStyleCluster {
+                aci_color,
+                lineweight_bucket_mm: (lw_100 as f64) / 100.0,
+                linetype,
+                entity_count,
+                parallel_pair_ratio,
+                long_line_ratio,
+            }
         })
         .collect();
     zero_layer_style_histogram.sort_by(|a, b| b.entity_count.cmp(&a.entity_count));
@@ -475,6 +1065,7 @@ pub fn build_scene_summary_view(
     let mut blocked_xrefs: Vec<String> = Vec::new();
     let mut overridden_dims = 0usize;
     let mut calibrated_unit_hint: Option<String> = None;
+    let mut median_dim_ratio_from_json: Option<f64> = None;
 
     if let Some(root) = inner_root {
         if let Some(arr) = root.get("missing_shx_fonts").and_then(Value::as_array) {
@@ -509,16 +1100,52 @@ pub fn build_scene_summary_view(
         if let Some(arr) = root.get("dim_anomalies").and_then(Value::as_array) {
             overridden_dims = arr.len();
         }
-        if let Some(unit_name) = root
-            .get("calibrated_scale")
-            .and_then(|v| v.get("inferred_unit"))
-            .and_then(Value::as_str)
-        {
-            if !unit_name.is_empty() && !unit_name.eq_ignore_ascii_case("unitless") {
-                calibrated_unit_hint = Some(unit_name.to_string());
+        if let Some(cs) = root.get("calibrated_scale") {
+            if let Some(unit_name) = cs.get("inferred_unit").and_then(Value::as_str) {
+                if !unit_name.is_empty() && !unit_name.eq_ignore_ascii_case("unitless") {
+                    calibrated_unit_hint = Some(unit_name.to_string());
+                }
+            }
+            if let Some(r) = cs
+                .get("median_ratio")
+                .or_else(|| cs.get("scale_factor"))
+                .and_then(Value::as_f64)
+            {
+                if r.is_finite() && r > 0.0 {
+                    median_dim_ratio_from_json = Some(r);
+                }
             }
         }
     }
+
+    let median_dim_ratio = median_dim_ratio_from_json.or_else(|| {
+        if dim_ratios.is_empty() {
+            None
+        } else {
+            dim_ratios.sort_by(|a, b| a.total_cmp(b));
+            Some(dim_ratios[dim_ratios.len() / 2])
+        }
+    });
+
+    let unit_to_mm = match insunits {
+        1 => 25.4,
+        2 => 304.8,
+        4 => 1.0,
+        5 => 10.0,
+        6 => 1000.0,
+        _ => match calibrated_unit_hint
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("m" | "meter" | "meters") => 1000.0,
+            Some("cm" | "centimeter" | "centimeters") => 10.0,
+            Some("in" | "inch" | "inches") => 25.4,
+            Some("ft" | "foot" | "feet") => 304.8,
+            _ => 1.0,
+        },
+    };
+    let gap_histogram = compute_open_gap_histogram(&open_segs, unit_to_mm);
 
     let frames_brief: Vec<FrameSummaryBrief> = if let Some(fb) = frames_brief_opt {
         fb
@@ -598,15 +1225,15 @@ pub fn build_scene_summary_view(
         }
     };
 
-    SceneSummaryView {
+    let mut view = SceneSummaryView {
         sheet_bbox,
         insunits,
         calibrating_dim_stats: CalibratedDimStats {
             total_dims: dim_count,
             overridden_dims,
-            median_dim_ratio: None,
+            median_dim_ratio,
             calibrated_unit_hint,
-            has_untoleranced_dims: false,
+            has_untoleranced_dims,
             has_general_tolerance_note,
             has_seismic_grade_note,
             has_concrete_grade_note,
@@ -614,7 +1241,7 @@ pub fn build_scene_summary_view(
         median_text_height,
         layer_distribution,
         zero_layer_style_histogram,
-        gap_histogram: Vec::new(),
+        gap_histogram,
         anonymous_block_frequency,
         missing_shx_fonts,
         blocked_xrefs,
@@ -628,7 +1255,10 @@ pub fn build_scene_summary_view(
         stroke_cluster_count,
         domain_scores: BTreeMap::new(),
         custom_classes,
-    }
+    };
+    let analyzers = crate::domains::default_domain_analyzer_registry();
+    view.domain_scores = analyzers.score_all(&view);
+    view
 }
 
 /// Evaluate epistemic ambiguities for a given verb, document, and active [`RulePack`].
@@ -991,5 +1621,220 @@ mod tests {
     #[test]
     fn test_cli_mcp_flag_parity_from_bridge() {
         cad_plugin_api::verify_cli_mcp_flag_parity().expect("CLI/MCP CommandSpec parity");
+    }
+
+    #[test]
+    fn test_p1_v7_bridge_real_layer0_ratios_gap_histogram_and_dim_stats() {
+        use acadrust::entities::{Dimension, DimensionAligned, Line, Text};
+        use acadrust::types::{Color, LineWeight, Vector3};
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+
+        // 1. Layer 0 white thick (0.35mm) parallel double-line walls (200mm spacing) with 900mm doorway gap
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 2000.0, 0.0),
+            (0.0, 200.0, 2000.0, 200.0),
+            (2900.0, 0.0, 5000.0, 0.0),
+            (2900.0, 200.0, 5000.0, 200.0),
+            (0.0, 3000.0, 5000.0, 3000.0),
+            (0.0, 3200.0, 5000.0, 3200.0),
+        ] {
+            let mut l = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            l.common.layer = "0".into();
+            l.common.color = Color::from_index(7);
+            l.common.line_weight = LineWeight::W0_35;
+            l.common.linetype = "CONTINUOUS".into();
+            doc.add_entity(EntityType::Line(l)).unwrap();
+        }
+        // Plus a micro-gap of 1.2mm on layer 0
+        for (x0, y0, x1, y1) in [
+            (100.0, 1000.0, 500.0, 1000.0),
+            (501.2, 1000.0, 900.0, 1000.0),
+        ] {
+            let mut l = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            l.common.layer = "0".into();
+            l.common.color = Color::from_index(7);
+            l.common.line_weight = LineWeight::W0_35;
+            l.common.linetype = "CONTINUOUS".into();
+            doc.add_entity(EntityType::Line(l)).unwrap();
+        }
+
+        // 2. Layer 0 red dashed long spanning lines (axis lines)
+        for y in [500.0, 1500.0, 2500.0] {
+            let mut l = Line::from_coords(-200.0, y, 0.0, 5200.0, y, 0.0);
+            l.common.layer = "0".into();
+            l.common.color = Color::from_index(1);
+            l.common.line_weight = LineWeight::W0_15;
+            l.common.linetype = "CENTER".into();
+            doc.add_entity(EntityType::Line(l)).unwrap();
+        }
+
+        // 3. Text to establish median text height (200mm)
+        let mut t = Text::default();
+        t.value = "ROOM A".into();
+        t.height = 200.0;
+        t.insertion_point = Vector3::new(1000.0, 1500.0, 0.0);
+        doc.add_entity(EntityType::Text(t)).unwrap();
+
+        // 4. Untoleranced aligned dimension (1000mm)
+        let mut da = DimensionAligned::default();
+        da.base.definition_point = Vector3::new(1000.0, 0.0, 0.0);
+        da.first_point = Vector3::new(0.0, 0.0, 0.0);
+        da.second_point = Vector3::new(1000.0, 0.0, 0.0);
+        da.base.actual_measurement = 1000.0;
+        da.base.text = "1000".into();
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(da)))).unwrap();
+
+        let view = build_scene_summary_view(&doc, None, None);
+
+        // Verify real parallel_pair_ratio on white thick cluster (no longer hardcoded 0.0!)
+        let white_cluster = view
+            .zero_layer_style_histogram
+            .iter()
+            .find(|c| c.aci_color == 7)
+            .expect("white layer-0 cluster");
+        assert!(
+            white_cluster.parallel_pair_ratio >= 0.70,
+            "expected white wall parallel_pair_ratio >= 0.70, got {}",
+            white_cluster.parallel_pair_ratio
+        );
+
+        // Verify real long_line_ratio on red CENTER cluster (no longer hardcoded 0.0!)
+        let red_cluster = view
+            .zero_layer_style_histogram
+            .iter()
+            .find(|c| c.aci_color == 1)
+            .expect("red layer-0 cluster");
+        assert!(
+            red_cluster.long_line_ratio >= 0.90,
+            "expected red axis long_line_ratio >= 0.90, got {}",
+            red_cluster.long_line_ratio
+        );
+
+        // Verify real gap_histogram has BOTH micro-gap (0.05..=2.5) and doorway gap (600..=1500)!
+        assert!(
+            view.gap_histogram.iter().any(|b| b.gap_max <= 2.5 && b.count >= 1),
+            "expected micro-gap bucket in gap_histogram: {:?}",
+            view.gap_histogram
+        );
+        assert!(
+            view.gap_histogram.iter().any(|b| b.gap_min >= 600.0 && b.count >= 1),
+            "expected doorway-gap bucket in gap_histogram: {:?}",
+            view.gap_histogram
+        );
+
+        // Verify real CalibratedDimStats (no longer hardcoded None / false!)
+        assert!(
+            view.calibrating_dim_stats.has_untoleranced_dims,
+            "expected has_untoleranced_dims == true"
+        );
+        assert!(
+            view.calibrating_dim_stats
+                .median_dim_ratio
+                .map(|r| (r - 1.0).abs() < 1e-3)
+                .unwrap_or(false),
+            "expected median_dim_ratio ~= 1.0, got {:?}",
+            view.calibrating_dim_stats.median_dim_ratio
+        );
+    }
+
+    #[test]
+    fn test_p1_rulepack_titleblock_aliases_and_semantic_layers_live_wiring() {
+        let pack = RulePack::from_json_str(
+            r#"{
+                "titleblock_aliases": {
+                    "drawing_no": ["卷册检索号", "ARCHIVE CODE"]
+                },
+                "semantic_layers": {
+                    "wall": [{"layer": "0", "aci_color": 7, "min_lineweight_mm": 0.30}]
+                }
+            }"#,
+        )
+        .expect("parse custom rulepack");
+
+        // Outside scope: unrecognized custom label returns None
+        assert!(crate::domains::titleblock::match_canonical_tb_label("卷册检索号").is_none());
+        assert!(resolve_active_semantic_layer("0", Some(7), Some(0.35), Some("CONTINUOUS"), None).is_none());
+
+        // Inside active RulePack scope: BOTH titleblock_aliases and semantic_layers resolve live!
+        with_active_rule_pack(&pack, || {
+            assert_eq!(
+                crate::domains::titleblock::match_canonical_tb_label("卷册检索号"),
+                Some(("DRAWING NO", false))
+            );
+            assert_eq!(
+                crate::domains::titleblock::match_canonical_tb_label("Archive Code:"),
+                Some(("DRAWING NO", false))
+            );
+            assert_eq!(
+                resolve_active_semantic_layer("0", Some(7), Some(0.35), Some("CONTINUOUS"), None).as_deref(),
+                Some("wall")
+            );
+            assert!(
+                resolve_active_semantic_layer("0", Some(7), Some(0.13), Some("CONTINUOUS"), None).is_none()
+            );
+        });
+
+        // After scope drops: cleanly restored to None
+        assert!(crate::domains::titleblock::match_canonical_tb_label("卷册检索号").is_none());
+    }
+
+    #[test]
+    fn test_p1_domain_analyzers_and_diesel_field_decode_ctx_wiring() {
+        use acadrust::entities::Text;
+        use acadrust::objects::{Dictionary, Field, ObjectType};
+        use acadrust::types::Vector3;
+
+        // 1. Verify DomainAnalyzer registry scores AEC vs MCAD scenes cleanly
+        let reg = crate::domains::default_domain_analyzer_registry();
+        assert_eq!(reg.len(), 3);
+        let mut aec_view = SceneSummaryView::default();
+        aec_view.custom_classes.push("TCH_WALL".into());
+        aec_view.layer_distribution.insert("A-WALL".into(), 120);
+        let scores = reg.score_all(&aec_view);
+        assert!(scores["aec"] >= 0.80, "expected high AEC score: {scores:?}");
+        let mut elicit = cad_plugin_api::ElicitationCollector::new(VerbKind::Audit);
+        let aec_out = reg
+            .analyze_domain("aec", &aec_view, &RulePack::default(), &mut elicit)
+            .expect("aec analyzer output");
+        assert_eq!(aec_out["domain"], "aec");
+
+        // 2. Verify DIESEL AcDbField overrides stale "####" cache inside DocDecodeCtx::from_doc
+        let mut doc = CadDocument::new();
+        let mut txt = Text::default();
+        txt.value = "####".into();
+        txt.height = 5.0;
+        txt.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+        let txt_h = doc.add_entity(EntityType::Text(txt)).unwrap();
+
+        let field_h = doc.allocate_handle();
+        let xdict_h = doc.allocate_handle();
+
+        let mut field = Field::default();
+        field.handle = field_h;
+        field.owner = xdict_h;
+        field.evaluator_id = "AcDiesel".into();
+        field.code = r#"%<\AcDiesel $(upper,"pump room")>%"#.into();
+        field.value_string = "####".into();
+        doc.objects.insert(field_h, ObjectType::Field(field));
+
+        let mut xdict = Dictionary::new();
+        xdict.handle = xdict_h;
+        xdict.owner = txt_h;
+        xdict.entries.push(("ACAD_FIELD".into(), field_h));
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+
+        if let Some(EntityType::Text(t)) = doc.get_entity_mut(txt_h) {
+            t.common.xdictionary_handle = Some(xdict_h);
+        }
+
+        let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+        let resolved = ctx.resolve_entity_field_text(&doc, Some(xdict_h), "");
+        assert_eq!(
+            resolved.as_deref(),
+            Some("PUMP ROOM"),
+            "DIESEL field must evaluate live and override stale #### cache"
+        );
     }
 }

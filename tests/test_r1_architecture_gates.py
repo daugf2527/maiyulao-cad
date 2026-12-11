@@ -18,17 +18,17 @@ def test_version_sync_gate():
     assert cp.returncode == 0, f"Version sync failed:\n{cp.stdout}\n{cp.stderr}"
 
 
-def test_p0_architecture_boundary_and_binary_size_gate():
+def test_p1_architecture_boundary_traits_wallclock_and_binary_size_gate():
     cp = subprocess.run(
         [
             sys.executable,
             str(ROOT / "scripts/ci/verify_architecture_gates.py"),
             "--phase",
-            "p0",
+            "p1",
             "--check-binary",
         ],
         cwd=ROOT,
         capture_output=True,
         text=True,
     )
-    assert cp.returncode == 0, f"P0 architecture gate failed:\n{cp.stdout}\n{cp.stderr}"
+    assert cp.returncode == 0, f"P1 architecture gate failed:\n{cp.stdout}\n{cp.stderr}"

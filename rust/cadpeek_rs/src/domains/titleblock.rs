@@ -152,6 +152,11 @@ pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
     if lexicon_ablation_enabled() {
         return None;
     }
+    let norm_top = norm_unicode_upper(raw);
+    if let Some(custom_hit) = crate::v7_bridge::match_active_titleblock_alias(&norm_top) {
+        crate::rule_telemetry::record_hit("titleblock.custom_rulepack_alias");
+        return Some(custom_hit);
+    }
     const CANON_ZH: &[&str] = &[
         "工程名称", "项目名称", "设计单位", "建设单位", "施工单位", "监理单位", "业主单位",
         "合同编号", "招标编号", "核定", "审定", "审定人", "审查", "校核", "设计", "制图",
@@ -292,14 +297,20 @@ pub fn is_titleblock_label(raw: &str) -> bool {
         return false;
     }
     if match_canonical_tb_label(trimmed).is_some() {
+        crate::rule_telemetry::record_hit("titleblock.label_canonical");
         return true;
     }
     let zh = compact_zh(trimmed);
     if LABEL_ZH.contains(&zh.as_str()) {
+        crate::rule_telemetry::record_hit("titleblock.label_zh");
         return true;
     }
     let en = norm_en(trimmed).replace('.', "");
-    LABEL_EN.contains(&en.as_str())
+    let hit = LABEL_EN.contains(&en.as_str());
+    if hit {
+        crate::rule_telemetry::record_hit("titleblock.label_en");
+    }
+    hit
 }
 
 /// True when `raw` is an explicit title label (`图名` / `TITLE` / `DRAWING TITLE` / `BENENNUNG` / `図面名称` / `도면명`).
@@ -775,15 +786,19 @@ pub fn count_tb_label_hits_in_cells<'a>(cells: impl IntoIterator<Item = &'a str>
 /// Domain hook for localized CJK linetype fallback names when `LTYPE` lacks dash elements.
 pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
     if base_lower.contains("实线") {
+        crate::rule_telemetry::record_hit("titleblock.cjk_linetype_solid");
         return Some(None);
     }
     if base_lower.contains("点画") || base_lower.contains("点划") {
+        crate::rule_telemetry::record_hit("titleblock.cjk_linetype_center");
         return Some(Some(vec![12.0, 3.2, 2.4, 3.2]));
     }
     if base_lower.contains("点线") {
+        crate::rule_telemetry::record_hit("titleblock.cjk_linetype_dotted");
         return Some(Some(vec![1.5, 3.6]));
     }
     if base_lower.contains("虚线") {
+        crate::rule_telemetry::record_hit("titleblock.cjk_linetype_dashed");
         return Some(Some(vec![7.0, 4.0]));
     }
     None
@@ -791,13 +806,17 @@ pub fn cjk_linetype_fallback(base_lower: &str) -> Option<Option<Vec<f32>>> {
 
 /// Domain hook for Chinese border/frame block & layer naming hints (`batch_frames`).
 pub fn is_cjk_border_name_hint(name_lower: &str) -> bool {
-    name_lower.contains("图框") || name_lower.contains("标准框")
+    let hit = name_lower.contains("图框") || name_lower.contains("标准框");
+    if hit {
+        crate::rule_telemetry::record_hit("titleblock.cjk_border_name_hint");
+    }
+    hit
 }
 
 /// Domain table-title keyword predicate (`lib.rs` grid-table caption ranking).
 pub fn is_table_title_keyword(s: &str) -> bool {
     let su = s.to_ascii_uppercase();
-    s.ends_with('表')
+    let hit = s.ends_with('表')
         || s.contains("一览表")
         || s.contains("特性表")
         || s.contains("参数表")
@@ -814,14 +833,18 @@ pub fn is_table_title_keyword(s: &str) -> bool {
         || su.contains("BILL OF MATERIALS")
         || su.contains("LEGEND")
         || su.contains("LIST")
-        || su.contains("SUMMARY")
+        || su.contains("SUMMARY");
+    if hit {
+        crate::rule_telemetry::record_hit("titleblock.table_title_keyword");
+    }
+    hit
 }
 
 /// Domain design-note heading predicate (`lib.rs` short note clustering).
 pub fn is_plain_note_heading_domain(s: &str) -> bool {
     let t = s.trim();
     let up = t.to_ascii_uppercase();
-    t.ends_with(':')
+    let hit = t.ends_with(':')
         || t.ends_with('：')
         || matches!(
             t,
@@ -830,7 +853,11 @@ pub fn is_plain_note_heading_domain(s: &str) -> bool {
         || matches!(
             up.as_str(),
             "NOTES" | "NOTE" | "GENERAL NOTES" | "SPECIFICATIONS"
-        )
+        );
+    if hit {
+        crate::rule_telemetry::record_hit("titleblock.design_note_heading");
+    }
+    hit
 }
 
 /// Lookup canonical title-block slot value from `fields: BTreeMap<String, String>`.
@@ -986,6 +1013,46 @@ pub fn titleblock_domain_hooks() -> crate::cad_protocol::TitleBlockDomainHooks {
         is_localized_date: is_zh_date_token,
         lookup_canonical_field: lookup_canonical_tb_field,
         is_title_key: is_canonical_title_key,
+    }
+}
+
+/// Read-only `DomainAnalyzer` plugin for title-block / multi-frame sheet semantics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TitleblockAnalyzer;
+
+impl cad_plugin_api::DomainAnalyzer for TitleblockAnalyzer {
+    fn domain_id(&self) -> &'static str {
+        "titleblock"
+    }
+
+    fn auto_detect_score(&self, scene: &cad_plugin_api::SceneSummaryView) -> f32 {
+        let mut score = 0.0_f32;
+        if scene.detected_frame_count >= 1 {
+            score += 0.50;
+        }
+        if !scene.headerless_titleblock_cells.is_empty() {
+            score += 0.30;
+        }
+        if scene.text_count >= 6 {
+            score += 0.20;
+        }
+        score.clamp(0.0, 1.0)
+    }
+
+    fn analyze(
+        &self,
+        scene: &cad_plugin_api::SceneSummaryView,
+        pack: &cad_plugin_api::RulePack,
+        _elicit: &mut cad_plugin_api::ElicitationCollector,
+    ) -> serde_json::Value {
+        crate::rule_telemetry::record_hit("titleblock.domain_analyzer");
+        serde_json::json!({
+            "domain": "titleblock",
+            "detected_frame_count": scene.detected_frame_count,
+            "headerless_cells_count": scene.headerless_titleblock_cells.len(),
+            "custom_alias_slots": pack.titleblock_aliases.keys().cloned().collect::<Vec<_>>(),
+            "lexicon_ablation_enabled": lexicon_ablation_enabled(),
+        })
     }
 }
 

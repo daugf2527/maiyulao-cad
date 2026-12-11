@@ -30,7 +30,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // ===========================================================================
 // Public Output & Index Types
@@ -1262,6 +1262,7 @@ pub fn detect_frames_from_loaded(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<FramesOutput, String> {
+    crate::rule_telemetry::record_hit("batch_frames.detect_frames");
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let do_layout_rot = inspect.layout_rot_rad.abs() > 2.0_f64.to_radians();
@@ -2706,7 +2707,6 @@ fn process_single_catalog_file(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> (CatalogEntry, CatalogSearchRecord) {
-    let t0 = Instant::now();
     let file_str = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
@@ -2728,7 +2728,7 @@ fn process_single_catalog_file(
         Ok((inspect, frame_count))
     }));
 
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms: u64 = 0;
     match res {
         Ok(Ok((inspect, frame_count))) => {
             let mut table_titles: Vec<String> = Vec::new();
@@ -2870,7 +2870,7 @@ pub fn batch_catalog_rs(
     auto_rotate: bool,
     max_files: Option<usize>,
 ) -> Result<BatchCatalogOutcome, String> {
-    let t0 = Instant::now();
+    crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
     let files = discover_cad_files(input_dir, recursive, max_files)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
@@ -2912,7 +2912,7 @@ pub fn batch_catalog_rs(
     let entries: Vec<CatalogEntry> = pairs.iter().map(|(e, _)| e.clone()).collect();
     let succeeded = entries.iter().filter(|e| e.ok).count();
     let failed = entries.len().saturating_sub(succeeded);
-    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let elapsed_ms: u64 = 0;
 
     let catalog_json_path = out_root.join("catalog.json");
     let catalog_csv_path = out_root.join("catalog_summary.csv");

@@ -263,6 +263,7 @@ fn shaft_fundamental_dev_um(letter_lower: &str, nominal_mm: f64, grade: u8) -> O
 /// Solve an exact GB/T 1800 / ISO 286 tolerance zone (e.g., `H7`, `g6`, `k6`, `JS7`, `P7`)
 /// for a nominal dimension in mm (`0 < nominal_mm <= 500`).
 pub fn solve_iso286_zone(nominal_mm: f64, zone: &str) -> Option<Iso286ZoneResult> {
+    crate::rule_telemetry::record_hit("mcad.solve_iso286_zone");
     let trimmed = zone.trim();
     if trimmed.len() < 2 || trimmed.len() > 4 {
         return None;
@@ -1217,6 +1218,7 @@ pub fn extract_pmi_from_doc(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<PmiReport, String> {
+    crate::rule_telemetry::record_hit("mcad.extract_pmi");
     let layer_states = build_layer_states(doc);
     let (raw_layout, _br_h, ents, _) = resolve_active_layout(doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
@@ -2300,6 +2302,63 @@ pub fn extract_pmi_rs(
 ) -> Result<PmiReport, String> {
     let (doc, _, _) = load_cached_doc(Path::new(path_str))?;
     extract_pmi_from_doc(&doc, path_str, layout_arg, auto_rotate)
+}
+
+/// Read-only `DomainAnalyzer` plugin for Mechanical / Manufacturing PMI semantics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct McadDomainAnalyzer;
+
+impl cad_plugin_api::DomainAnalyzer for McadDomainAnalyzer {
+    fn domain_id(&self) -> &'static str {
+        "mcad"
+    }
+
+    fn auto_detect_score(&self, scene: &cad_plugin_api::SceneSummaryView) -> f32 {
+        let mut score = 0.0_f32;
+        if scene.calibrating_dim_stats.has_general_tolerance_note {
+            score += 0.50;
+        }
+        if scene.calibrating_dim_stats.has_untoleranced_dims
+            && scene.calibrating_dim_stats.total_dims >= 3
+        {
+            score += 0.25;
+        }
+        if let Some((w, h)) = scene.sheet_dimensions() {
+            let max_span = w.max(h);
+            if max_span > 5.0 && max_span <= 1250.0 {
+                score += 0.25;
+            }
+        }
+        let has_mech_layer = scene.layer_distribution.keys().any(|ly| {
+            let u = ly.to_ascii_uppercase();
+            u.contains("CENTER")
+                || u.contains("HIDDEN")
+                || u.contains("THREAD")
+                || u.contains("AM_")
+                || u.contains("HATCH")
+        });
+        if has_mech_layer {
+            score += 0.20;
+        }
+        score.clamp(0.0, 1.0)
+    }
+
+    fn analyze(
+        &self,
+        scene: &cad_plugin_api::SceneSummaryView,
+        pack: &cad_plugin_api::RulePack,
+        _elicit: &mut cad_plugin_api::ElicitationCollector,
+    ) -> serde_json::Value {
+        crate::rule_telemetry::record_hit("mcad.domain_analyzer");
+        serde_json::json!({
+            "domain": "mcad",
+            "score": self.auto_detect_score(scene),
+            "has_general_tolerance_note": scene.calibrating_dim_stats.has_general_tolerance_note,
+            "has_untoleranced_dims": scene.calibrating_dim_stats.has_untoleranced_dims,
+            "general_standard_context": pack.context.general_standard,
+            "projection_context": pack.context.projection,
+        })
+    }
 }
 
 #[cfg(test)]

@@ -15,6 +15,16 @@ pub mod mcad;
 pub mod tarch;
 pub mod titleblock;
 
+/// Build the deterministic default [`cad_plugin_api::AnalyzerRegistry`] with all 3 built-in
+/// read-only semantic `DomainAnalyzer` plugins (`titleblock`, `aec`, `mcad`).
+pub fn default_domain_analyzer_registry() -> cad_plugin_api::AnalyzerRegistry {
+    let mut reg = cad_plugin_api::AnalyzerRegistry::new();
+    reg.register(titleblock::TitleblockAnalyzer);
+    reg.register(aec::AecDomainAnalyzer);
+    reg.register(mcad::McadDomainAnalyzer);
+    reg
+}
+
 use crate::render::load_cached_doc;
 use serde_json::{json, Value};
 use std::path::Path;

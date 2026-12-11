@@ -150,6 +150,7 @@ pub fn decode_rebar_private_codes_hook(
     }
     let cls = classify_rebar_shx_font(font_name, shx_registry);
     if cls.is_rebar {
+        crate::rule_telemetry::record_hit("aec.rebar_pua_decode");
         Some((replace_rebar_private_codes(raw), cls.inferred_by_name))
     } else {
         None
@@ -158,7 +159,11 @@ pub fn decode_rebar_private_codes_hook(
 
 /// Domain predicate for Chinese structural seismic-grade design notes (`v7_bridge` elicitation).
 pub fn is_seismic_grade_note(raw: &str) -> bool {
-    raw.contains("抗震等级") || raw.contains("抗震设防")
+    let hit = raw.contains("抗震等级") || raw.contains("抗震设防");
+    if hit {
+        crate::rule_telemetry::record_hit("aec.seismic_grade_note");
+    }
+    hit
 }
 
 // ============================================================================
@@ -414,7 +419,25 @@ fn detect_bubbles_and_segments(
                 let st = ir.styles.get(*style);
                 let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
                 let lt = st.map(|s| s.linetype_name.as_str()).unwrap_or("");
-                let hint = is_axis_layer_or_linetype(&layer, lt);
+                let aci = st.and_then(|s| match s.color {
+                    crate::rich_ir::ResolvedColor::Aci(idx) => Some(idx as i16),
+                    _ => None,
+                });
+                let lw_mm = st.and_then(|s| s.lineweight_mm_x100.map(|v| (v as f64) / 100.0));
+                let sem_axis = crate::v7_bridge::resolve_active_semantic_layer(
+                    &layer,
+                    aci,
+                    lw_mm,
+                    if lt.is_empty() { None } else { Some(lt) },
+                    None,
+                )
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("axis") || s.eq_ignore_ascii_case("grid"))
+                .unwrap_or(false);
+                if sem_axis {
+                    crate::rule_telemetry::record_hit("aec.semantic_layer_axis_override");
+                }
+                let hint = is_axis_layer_or_linetype(&layer, lt) || sem_axis;
                 if *closed && pts.len() >= 12 {
                     // Check if tessellated circle (axis bubble written as closed polyline)
                     let xpts: Vec<[f64; 2]> = pts.iter().map(|&p| xf(p)).collect();
@@ -473,7 +496,25 @@ fn detect_bubbles_and_segments(
                 let st = ir.styles.get(*style);
                 let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
                 let lt = st.map(|s| s.linetype_name.as_str()).unwrap_or("");
-                let hint = is_axis_layer_or_linetype(&layer, lt);
+                let aci = st.and_then(|s| match s.color {
+                    crate::rich_ir::ResolvedColor::Aci(idx) => Some(idx as i16),
+                    _ => None,
+                });
+                let lw_mm = st.and_then(|s| s.lineweight_mm_x100.map(|v| (v as f64) / 100.0));
+                let sem_axis = crate::v7_bridge::resolve_active_semantic_layer(
+                    &layer,
+                    aci,
+                    lw_mm,
+                    if lt.is_empty() { None } else { Some(lt) },
+                    None,
+                )
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("axis") || s.eq_ignore_ascii_case("grid"))
+                .unwrap_or(false);
+                if sem_axis {
+                    crate::rule_telemetry::record_hit("aec.semantic_layer_axis_override");
+                }
+                let hint = is_axis_layer_or_linetype(&layer, lt) || sem_axis;
                 for &(a, b) in segments {
                     let xa = xf(a);
                     let xb = xf(b);
@@ -1037,6 +1078,7 @@ pub fn extract_axis_grid_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<AxisGrid, String> {
+    crate::rule_telemetry::record_hit("aec.extract_axis_grid");
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
@@ -1335,6 +1377,7 @@ pub fn cross_check_schedule_rs(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<CrossCheckReport, String> {
+    crate::rule_telemetry::record_hit("aec.cross_check_schedule");
     let inspect = inspect_impl(path_str, layout_arg, auto_rotate)?;
     let axis_grid = extract_axis_grid_rs(path_str, layout_arg, auto_rotate).ok();
     let instances = list_block_instances_rs_opts(
@@ -1772,6 +1815,78 @@ pub fn overlay_check_rs(
         clashes_truncated,
         clashes,
     })
+}
+
+/// Read-only `DomainAnalyzer` plugin for AEC (Architecture / Structural / MEP) semantics.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AecDomainAnalyzer;
+
+impl cad_plugin_api::DomainAnalyzer for AecDomainAnalyzer {
+    fn domain_id(&self) -> &'static str {
+        "aec"
+    }
+
+    fn auto_detect_score(&self, scene: &cad_plugin_api::SceneSummaryView) -> f32 {
+        let mut score = 0.0_f32;
+        let has_aec_class = scene.custom_classes.iter().any(|c| {
+            let u = c.to_ascii_uppercase();
+            u.starts_with("TCH_") || u.starts_with("AEC_")
+        });
+        if has_aec_class {
+            score += 0.55;
+        }
+        let has_aec_layer = scene.layer_distribution.keys().any(|ly| {
+            let u = ly.to_ascii_uppercase();
+            u.contains("WALL")
+                || u.contains("AXIS")
+                || u.contains("DOTE")
+                || u.contains("DOOR")
+                || u.contains("WINDOW")
+                || u.starts_with("A-")
+                || u.starts_with("S-")
+                || u.starts_with("M-")
+        });
+        if has_aec_layer {
+            score += 0.35;
+        }
+        if scene.calibrating_dim_stats.has_seismic_grade_note
+            || scene.calibrating_dim_stats.has_concrete_grade_note
+        {
+            score += 0.25;
+        }
+        if scene
+            .zero_layer_style_histogram
+            .iter()
+            .any(|c| c.parallel_pair_ratio >= 0.45)
+        {
+            score += 0.20;
+        }
+        if scene
+            .gap_histogram
+            .iter()
+            .any(|b| b.gap_min >= 600.0 && b.count >= 2)
+        {
+            score += 0.15;
+        }
+        score.clamp(0.0, 1.0)
+    }
+
+    fn analyze(
+        &self,
+        scene: &cad_plugin_api::SceneSummaryView,
+        pack: &cad_plugin_api::RulePack,
+        _elicit: &mut cad_plugin_api::ElicitationCollector,
+    ) -> serde_json::Value {
+        crate::rule_telemetry::record_hit("aec.domain_analyzer");
+        serde_json::json!({
+            "domain": "aec",
+            "score": self.auto_detect_score(scene),
+            "has_seismic_grade_note": scene.calibrating_dim_stats.has_seismic_grade_note,
+            "has_concrete_grade_note": scene.calibrating_dim_stats.has_concrete_grade_note,
+            "semantic_layers_configured": pack.semantic_layers.keys().cloned().collect::<Vec<_>>(),
+            "zero_layer_ratio": scene.zero_layer_ratio(),
+        })
+    }
 }
 
 #[cfg(test)]
