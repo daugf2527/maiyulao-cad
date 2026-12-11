@@ -1,11 +1,33 @@
 {
   "name": "maiyulao-cad",
   "version": "11.0.0",
-  "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust Scene-IR binary DWG/DXF reading, entity query, closed-loop extraction, VLM cropping, engineering auditing, revision diffing, and Slippy/Deep-Zoom tiling toolkit for AI Agents.",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust) .dwg/.dxf engine: deterministic BOM takeoff, exact closed-room net area, fake-dimension audit, searchable CJK vector PDF, RANSAC revision diff, and GIS tiles via 7 MCP tools + SOP skill.",
   "author": {
     "name": "Maiyulao CAD Contributors",
     "url": "https://github.com/daugf2527/maiyulao-cad"
   },
+  "homepage": "https://github.com/daugf2527/maiyulao-cad#readme",
+  "repository": "https://github.com/daugf2527/maiyulao-cad",
+  "license": "MIT",
+  "keywords": [
+    "cad",
+    "dwg",
+    "dxf",
+    "autocad",
+    "bom",
+    "quantity-takeoff",
+    "engineering",
+    "aec",
+    "mcad",
+    "vector-pdf",
+    "svg",
+    "gis",
+    "tiles",
+    "mcp",
+    "rust",
+    "vlm",
+    "tarch"
+  ],
   "skills": [
     "./skills/maiyulao-cad"
   ],
@@ -16,7 +38,5 @@
         "mcp"
       ]
     }
-  },
-  "repository": "https://github.com/daugf2527/maiyulao-cad",
-  "license": "MIT"
+  }
 }

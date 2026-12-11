@@ -1,22 +1,33 @@
 {
   "name": "maiyulao-cad",
   "version": "11.0.0",
-  "description": "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust RichSceneIR binary DWG/DXF reading, entity query, closed-loop takeoff, VLM cropping, engineering QA audit, revision diff, and GIS tiling toolkit.",
+  "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust) .dwg/.dxf engine: deterministic BOM takeoff, exact closed-room net area, fake-dimension audit, searchable CJK vector PDF, RANSAC diff & GIS tiles.",
   "author": {
     "name": "Maiyulao CAD Contributors",
     "url": "https://github.com/daugf2527/maiyulao-cad"
   },
+  "homepage": "https://github.com/daugf2527/maiyulao-cad#readme",
   "repository": "https://github.com/daugf2527/maiyulao-cad",
   "license": "MIT",
+  "logo": "./assets/logo-400.png",
   "keywords": [
     "cad",
     "dwg",
     "dxf",
-    "engineering",
+    "autocad",
     "bom",
+    "quantity-takeoff",
+    "engineering",
+    "aec",
+    "mcad",
+    "vector-pdf",
+    "svg",
+    "gis",
+    "tiles",
     "mcp",
     "rust",
-    "gis"
+    "vlm",
+    "tarch"
   ],
   "skills": "./skills/",
   "mcpServers": "./mcp.json"

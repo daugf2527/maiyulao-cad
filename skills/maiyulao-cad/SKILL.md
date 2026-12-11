@@ -46,3 +46,18 @@ description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJS
 - **Exit codes**: `0` = success, `1` = runtime/parse/I/O error, `2` = CLI argument/usage error.
 - **Structured `--json` errors**: inspect `error_code` (`FILE_NOT_FOUND`, `INVALID_BBOX`, `INVALID_ARGS`, `EMPTY_DRAWING`, `UNSUPPORTED_FORMAT`, `PARSE_ERROR`, `RUNTIME_ERROR`) and `hint`.
 - **Missing CJK / SHX glyphs**: run `maiyulao-cad doctor --json`, pass `--font <path>` or `--shx-dir <dir>` (or set `CADPEEK_SHX_DIR`). Built-in single-line `.shx` fallback is bundled automatically.
+
+## 6. Quick Start Prompts & Recipes (中英文典型使用示例)
+- **BOM 算量 & 净面积 / BOM & Net Area**:
+  - *"Inspect `floor_plan.dwg`, export block BOM counts to `./bom_csv`, and calculate closed-room net areas with `1.0mm` gap healing."*
+  - *"帮我统计 `floor_plan.dwg` 里所有门窗和设备数量导出 CSV，并按闭合房间算出净面积。"*
+- **防篡改审图 & 专业校验 / QA Audit**:
+  - *"Run `audit` on `structural.dwg` with `--domain aec --with-axes` to catch any faked `DIMOVERRIDE` dimensions and cross-check door/window schedules."*
+  - *"检查 `structural.dwg` 有没有手改假尺寸（画 1200 标 1500），并核对门窗表和平面图数量是否一致。"*
+- **图纸版本对比 & 批注写回 / Revision Diff & Markup**:
+  - *"Diff `v1.dwg` and `v2.dwg` with `--auto-align` and export a wavy revision-cloud `redline.pdf`, then annotate `v2.dwg` with audit notes into `reviewed.dwg`."*
+  - *"对比 `v1.dwg` 和 `v2.dwg` 的修改点（自动纠偏对齐），生成带云线的红线 PDF。"*
+- **批量拆图 & 矢量 PDF / Sheet Splitting & Vector PDF**:
+  - *"Split all sub-frames in `sheets.dwg` into searchable CJK vector PDFs under `./out_pdfs`."*
+- **总平图转卫星瓦片 / Site Plan to GIS Tiles**:
+  - *"Georeference `site_plan.dwg` using `--gcp` control points and export Leaflet slippy tiles + GeoJSON."*

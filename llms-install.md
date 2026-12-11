@@ -10,6 +10,10 @@ Choose the appropriate installer for the user's OS:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
   ```
+  - China mirror (中国大陆镜像加速):
+    ```bash
+    GH_PROXY=https://gh-proxy.com curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
+    ```
 - **Windows (PowerShell)**:
   ```powershell
   irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
