@@ -20,7 +20,7 @@ jobs:
           workspaces: rust/cadpeek_rs
       - name: Install dependencies & build release CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
@@ -52,29 +52,24 @@ jobs:
           assert full_pass >= base["full_pass"], f"Regression: {full_pass} < {base['full_pass']}"
           PY
 
-  upstream-acadrust-master:
-    name: Non-blocking acadrust master compatibility check
+  upstream-acadrust-main:
+    name: Non-blocking acadrust main compatibility check
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Point Cargo.toml to acadrust upstream master & test
+      - name: Point Cargo.toml to acadrust upstream main & test
         working-directory: rust/cadpeek_rs
         run: |
           python3 - <<'PY'
           from pathlib import Path
           p = Path("Cargo.toml")
           txt = p.read_text(encoding="utf-8")
-          import re
-          new_txt, n = re.subn(
-              r'^acadrust\s*=\s*"[^"]+"',
-              'acadrust = { git = "https://github.com/hakanaktt/acadrust", branch = "master" }',
-              txt,
-              flags=re.MULTILINE,
-          )
-          assert n == 1, f"Expected 1 acadrust pin, replaced {n}"
-          p.write_text(new_txt, encoding="utf-8")
+          patch = '\n[patch.crates-io]\nacadrust = { git = "https://github.com/hakanaktt/acadrust", branch = "main" }\n'
+          if "[patch.crates-io]" not in txt:
+              txt = txt.rstrip() + "\n" + patch
+          p.write_text(txt, encoding="utf-8")
           PY
           cargo update -p acadrust
           cargo test --no-default-features --features cli
