@@ -297,16 +297,26 @@ fn format_cad_num(v: f64) -> String {
 }
 
 pub(crate) fn resolve_field_object_text(doc: &CadDocument, h: Handle, depth: usize) -> String {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    resolve_field_object_text_with_ctx(doc, &decode_ctx, h, depth)
+}
+
+pub(crate) fn resolve_field_object_text_with_ctx(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    h: Handle,
+    depth: usize,
+) -> String {
     if depth > MAX_BLOCK_DEPTH || h.is_null() {
         return String::new();
     }
     match doc.objects.get(&h) {
         Some(ObjectType::Field(f)) => {
-            let s = strip_mtext_formatting(&f.value_string);
+            let s = decode_ctx.strip_mtext(&f.value_string, "");
             if !s.is_empty() {
                 return s;
             }
-            let d = strip_mtext_formatting(f.value.display());
+            let d = decode_ctx.strip_mtext(f.value.display(), "");
             if !d.is_empty() {
                 return d;
             }
@@ -319,7 +329,7 @@ pub(crate) fn resolve_field_object_text(doc: &CadDocument, h: Handle, depth: usi
             }
             let mut parts = Vec::new();
             for &ch in &f.child_fields {
-                let cs = resolve_field_object_text(doc, ch, depth + 1);
+                let cs = resolve_field_object_text_with_ctx(doc, decode_ctx, ch, depth + 1);
                 if !cs.is_empty() {
                     parts.push(cs);
                 }
@@ -329,7 +339,7 @@ pub(crate) fn resolve_field_object_text(doc: &CadDocument, h: Handle, depth: usi
         Some(ObjectType::FieldList(fl)) => {
             let mut parts = Vec::new();
             for &ch in &fl.fields {
-                let cs = resolve_field_object_text(doc, ch, depth + 1);
+                let cs = resolve_field_object_text_with_ctx(doc, decode_ctx, ch, depth + 1);
                 if !cs.is_empty() {
                     parts.push(cs);
                 }
@@ -375,15 +385,34 @@ pub(crate) fn resolve_effective_block_name_rs(
     (ins.block_name.clone(), is_anon_dyn)
 }
 
+pub(crate) fn iter_object_entries_deterministic<'a>(
+    doc: &'a CadDocument,
+) -> Vec<(acadrust::Handle, &'a ObjectType)> {
+    let mut pairs: Vec<(acadrust::Handle, &'a ObjectType)> =
+        doc.objects.iter().map(|(&h, obj)| (h, obj)).collect();
+    pairs.sort_unstable_by_key(|(h, _)| h.value());
+    pairs
+}
+
+/// Iterate all `doc.objects` in deterministic ascending `Handle` order,
+/// avoiding randomized `HashMap` (`RandomState`) iteration order across runs.
+pub(crate) fn iter_objects_deterministic<'a>(doc: &'a CadDocument) -> Vec<&'a ObjectType> {
+    iter_object_entries_deterministic(doc)
+        .into_iter()
+        .map(|(_, obj)| obj)
+        .collect()
+}
+
 /// Extract structured `ACAD_FIELD` formula/reference records from `doc.objects`.
 pub(crate) fn collect_dynamic_fields_rs(doc: &CadDocument) -> Vec<DynamicFieldItem> {
     const MAX_FIELDS: usize = 4096;
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut out = Vec::new();
-    for obj in doc.objects.values() {
+    for obj in iter_objects_deterministic(doc) {
         let ObjectType::Field(f) = obj else {
             continue;
         };
-        let value = resolve_field_object_text(doc, f.handle, 0);
+        let value = resolve_field_object_text_with_ctx(doc, &decode_ctx, f.handle, 0);
         let code = f.code.trim().to_string();
         if value.is_empty() && code.is_empty() {
             continue;
@@ -414,12 +443,21 @@ pub(crate) fn resolve_table_cell_text(
     doc: &CadDocument,
     cell: &acadrust::entities::TableCell,
 ) -> String {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    resolve_table_cell_text_with_ctx(doc, &decode_ctx, cell)
+}
+
+pub(crate) fn resolve_table_cell_text_with_ctx(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    cell: &acadrust::entities::TableCell,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     for content in &cell.contents {
-        let mut piece = strip_mtext_formatting(content.value.display());
+        let mut piece = decode_ctx.strip_mtext(content.value.display(), "");
         if piece.is_empty() {
             if let Some(fh) = content.field_handle {
-                piece = resolve_field_object_text(doc, fh, 0);
+                piece = resolve_field_object_text_with_ctx(doc, decode_ctx, fh, 0);
             }
         }
         if piece.is_empty()
@@ -2028,7 +2066,7 @@ pub fn dxftype_name(e: &EntityType) -> &'static str {
 
 pub fn collect_layouts(doc: &CadDocument) -> Vec<(String, Handle)> {
     let mut layouts: Vec<(i16, String, Handle)> = Vec::new();
-    for obj in doc.objects.values() {
+    for obj in iter_objects_deterministic(doc) {
         if let ObjectType::Layout(ly) = obj {
             layouts.push((ly.tab_order, ly.name.clone(), ly.block_record));
         }
@@ -2111,6 +2149,7 @@ pub fn resolve_active_layout_with_reason<'a>(
     layout_arg: &str,
     layer_states: &HashMap<String, LayerState>,
 ) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>, String), String> {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let all_layouts = collect_layouts(doc);
     let mut summaries = Vec::with_capacity(all_layouts.len());
     let mut cached_ents: Vec<(String, Handle, Vec<&'a EntityType>, usize, usize)> = Vec::new();
@@ -2136,7 +2175,7 @@ pub fn resolve_active_layout_with_reason<'a>(
             }
         }
         summaries.push(LayoutSummary {
-            name: decode_cad_text_rs(&raw_name),
+            name: decode_ctx.decode_text(&raw_name, ""),
             raw_name: raw_name.clone(),
             entities: vis,
             annotations: ann,
@@ -2146,7 +2185,7 @@ pub fn resolve_active_layout_with_reason<'a>(
 
     if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
         for (raw_name, br_h, ents, _, _) in cached_ents {
-            if raw_name == layout_arg || decode_cad_text_rs(&raw_name) == layout_arg {
+            if raw_name == layout_arg || decode_ctx.decode_text(&raw_name, "") == layout_arg {
                 return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
             }
         }
@@ -2248,9 +2287,10 @@ pub fn resolve_measure_layout_with_reason(
     layout_arg: &str,
     layer_states: &HashMap<String, LayerState>,
 ) -> Result<(String, String, Option<String>), String> {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let (tilemode_raw, _tm_h, _tm_ents, summaries, _tm_reason) =
         resolve_active_layout_with_reason(doc, "auto", layer_states)?;
-    let tilemode_decoded = Some(decode_cad_text_rs(&tilemode_raw));
+    let tilemode_decoded = Some(decode_ctx.decode_text(&tilemode_raw, ""));
 
     if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
         let (raw_explicit, _, _, _, _) =
@@ -2410,8 +2450,11 @@ fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
     if is_finite_box(b) { Some(b) } else { None }
 }
 
-pub(crate) fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f64, f64); 4]> {
-    let txt = decode_cad_text_rs(&t.value);
+pub(crate) fn text_visual_corners_2d(
+    t: &acadrust::entities::Text,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Option<[(f64, f64); 4]> {
+    let txt = decode_ctx.decode_text(&t.value, "");
     let trimmed = txt.trim();
     if trimmed.is_empty() {
         return None;
@@ -2475,8 +2518,11 @@ pub(crate) fn text_visual_corners_2d(t: &acadrust::entities::Text) -> Option<[(f
     ])
 }
 
-pub(crate) fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[(f64, f64); 4]> {
-    let txt = strip_mtext_formatting(&m.value);
+pub(crate) fn mtext_visual_corners_2d(
+    m: &acadrust::entities::MText,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Option<[(f64, f64); 4]> {
+    let txt = decode_ctx.strip_mtext(&m.value, "");
     let trimmed = txt.trim();
     if trimmed.is_empty() {
         return None;
@@ -2529,11 +2575,12 @@ pub(crate) fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[
 
 pub(crate) fn attrib_visual_corners_2d(
     att: &acadrust::entities::AttributeEntity,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<[(f64, f64); 4]> {
     if att.flags.invisible {
         return None;
     }
-    let txt = decode_cad_text_rs(&att.value);
+    let txt = decode_ctx.decode_text(&att.value, "");
     let trimmed = txt.trim();
     if trimmed.is_empty() {
         return None;
@@ -2607,7 +2654,15 @@ fn ellipse_sample_points_2d(el: &acadrust::entities::Ellipse) -> Vec<(f64, f64)>
     pts
 }
 
+#[cfg(test)]
 fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
+    entity_raw_bbox_2d_with_ctx(e, &crate::decode_ctx::DocDecodeCtx::default_western())
+}
+
+fn entity_raw_bbox_2d_with_ctx(
+    e: &EntityType,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Option<(f64, f64, f64, f64)> {
     match e {
         EntityType::Ray(_)
         | EntityType::XLine(_)
@@ -2617,8 +2672,8 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
             let b = (p.location.x, p.location.y, p.location.x, p.location.y);
             return if is_finite_box(b) { Some(b) } else { None };
         }
-        EntityType::Text(t) => return text_visual_corners_2d(t).and_then(|pts| aabb_of_4(&pts)),
-        EntityType::MText(m) => return mtext_visual_corners_2d(m).and_then(|pts| aabb_of_4(&pts)),
+        EntityType::Text(t) => return text_visual_corners_2d(t, decode_ctx).and_then(|pts| aabb_of_4(&pts)),
+        EntityType::MText(m) => return mtext_visual_corners_2d(m, decode_ctx).and_then(|pts| aabb_of_4(&pts)),
         EntityType::Circle(c) => {
             let r = c.radius.abs();
             if !r.is_finite() || r <= 1e-12 {
@@ -2752,7 +2807,7 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
             return if is_finite_box(b) { Some(b) } else { None };
         }
         EntityType::AttributeEntity(att) => {
-            return attrib_visual_corners_2d(att).and_then(|pts| aabb_of_4(&pts));
+            return attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| aabb_of_4(&pts));
         }
         EntityType::LwPolyline(lp) => {
             let n = lp.vertices.len();
@@ -2895,7 +2950,7 @@ fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
                     }
                 }
             }
-            if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
+            if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx) {
                 if !pf.is_placeholder {
                     if let Some(((x0, y0), (x1, y1))) = pf.bounds {
                         let b = (x0, y0, x1, y1);
@@ -3007,6 +3062,7 @@ pub(crate) fn dimension_bbox_points_2d(
     }
 
     // 3. Anonymous `*D` block geometry (when present) OR blockless exploded geometry
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
     if !bname.is_empty() {
         if let Some(dbr) = doc.block_records.get(bname) {
@@ -3023,14 +3079,14 @@ pub(crate) fn dimension_bbox_points_2d(
                 }
                 match be {
                     EntityType::Text(t) => {
-                        if let Some(corners) = text_visual_corners_2d(t) {
+                        if let Some(corners) = text_visual_corners_2d(t, &decode_ctx) {
                             for (cx, cy) in corners {
                                 push_valid(cx + shift_x, cy + shift_y);
                             }
                         }
                     }
                     EntityType::MText(m) => {
-                        if let Some(corners) = mtext_visual_corners_2d(m) {
+                        if let Some(corners) = mtext_visual_corners_2d(m, &decode_ctx) {
                             for (cx, cy) in corners {
                                 push_valid(cx + shift_x, cy + shift_y);
                             }
@@ -3040,7 +3096,9 @@ pub(crate) fn dimension_bbox_points_2d(
                         // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
                     }
                     _ => {
-                        if let Some((bx0, by0, bx1, by1)) = entity_raw_bbox_2d(be) {
+                        if let Some((bx0, by0, bx1, by1)) =
+                            entity_raw_bbox_2d_with_ctx(be, &decode_ctx)
+                        {
                             push_valid(bx0 + shift_x, by0 + shift_y);
                             push_valid(bx1 + shift_x, by1 + shift_y);
                         }
@@ -3066,21 +3124,23 @@ pub(crate) fn dimension_bbox_points_2d(
                     }
                 }
                 EntityType::Text(t) => {
-                    if let Some(corners) = text_visual_corners_2d(&t) {
+                    if let Some(corners) = text_visual_corners_2d(&t, &decode_ctx) {
                         for (cx, cy) in corners {
                             push_valid(cx, cy);
                         }
                     }
                 }
                 EntityType::MText(m) => {
-                    if let Some(corners) = mtext_visual_corners_2d(&m) {
+                    if let Some(corners) = mtext_visual_corners_2d(&m, &decode_ctx) {
                         for (cx, cy) in corners {
                             push_valid(cx, cy);
                         }
                     }
                 }
                 _ => {
-                    if let Some((bx0, by0, bx1, by1)) = entity_raw_bbox_2d(&sub) {
+                    if let Some((bx0, by0, bx1, by1)) =
+                        entity_raw_bbox_2d_with_ctx(&sub, &decode_ctx)
+                    {
                         push_valid(bx0, by0);
                         push_valid(bx1, by1);
                     }
@@ -3175,16 +3235,19 @@ fn transform_insert_local_box_rotated(
         }
     }
 
-    for att in &ins.attributes {
-        if let Some(pts) = attrib_visual_corners_2d(att) {
-            for (ax, ay) in pts {
-                let (rx, ry) = rot_xy(ax, ay, cos_a, sin_a);
-                if rx.is_finite() && ry.is_finite() {
-                    xmin = xmin.min(rx);
-                    ymin = ymin.min(ry);
-                    xmax = xmax.max(rx);
-                    ymax = ymax.max(ry);
-                    any = true;
+    if !ins.attributes.is_empty() {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        for att in &ins.attributes {
+            if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+                for (ax, ay) in pts {
+                    let (rx, ry) = rot_xy(ax, ay, cos_a, sin_a);
+                    if rx.is_finite() && ry.is_finite() {
+                        xmin = xmin.min(rx);
+                        ymin = ymin.min(ry);
+                        xmax = xmax.max(rx);
+                        ymax = ymax.max(ry);
+                        any = true;
+                    }
                 }
             }
         }
@@ -3263,14 +3326,17 @@ fn transform_insert_local_box(
         }
     }
 
-    for att in &ins.attributes {
-        if let Some(pts) = attrib_visual_corners_2d(att) {
-            if let Some((ax0, ay0, ax1, ay1)) = aabb_of_4(&pts) {
-                xmin = xmin.min(ax0);
-                ymin = ymin.min(ay0);
-                xmax = xmax.max(ax1);
-                ymax = ymax.max(ay1);
-                any = true;
+    if !ins.attributes.is_empty() {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        for att in &ins.attributes {
+            if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+                if let Some((ax0, ay0, ax1, ay1)) = aabb_of_4(&pts) {
+                    xmin = xmin.min(ax0);
+                    ymin = ymin.min(ay0);
+                    xmax = xmax.max(ax1);
+                    ymax = ymax.max(ay1);
+                    any = true;
+                }
             }
         }
     }
@@ -3284,6 +3350,7 @@ fn transform_insert_local_box(
 
 fn compute_block_bbox_rec(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     block_name: &str,
     layer_states: &HashMap<String, LayerState>,
     xclip_map: Option<&XClipMap>,
@@ -3316,6 +3383,7 @@ fn compute_block_bbox_rec(
                 EntityType::Insert(sub) => {
                     let sub_blk_box = compute_block_bbox_rec(
                         doc,
+                        decode_ctx,
                         &sub.block_name,
                         layer_states,
                         xclip_map,
@@ -3348,7 +3416,7 @@ fn compute_block_bbox_rec(
                         }
                     }
                 }
-                _ => entity_raw_bbox_2d(e),
+                _ => entity_raw_bbox_2d_with_ctx(e, decode_ctx),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -3374,6 +3442,7 @@ pub(crate) fn compute_block_bboxes_with_xclip(
     layer_states: &HashMap<String, LayerState>,
     xclip_map: Option<&XClipMap>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut memo: HashMap<String, Option<(f64, f64, f64, f64)>> = HashMap::new();
     let mut visiting: HashSet<String> = HashSet::new();
     let mut out = HashMap::new();
@@ -3383,6 +3452,7 @@ pub(crate) fn compute_block_bboxes_with_xclip(
         }
         if let Some(bb) = compute_block_bbox_rec(
             doc,
+            &decode_ctx,
             &br.name,
             layer_states,
             xclip_map,
@@ -3408,11 +3478,11 @@ pub(crate) fn compute_block_bboxes(
 pub struct XClipMap(pub HashMap<u64, bool>);
 
 impl XClipMap {
-    /// Build inverted-XClip lookup map in a single pass over `doc.objects.values()`,
+    /// Build inverted-XClip lookup map in a single deterministic pass over `doc.objects`,
     /// inspecting `ACAD_XREC_ROUNDTRIP`'s group `70` integer flag (`!= 0` => inverted).
     pub fn from_doc(doc: &CadDocument) -> Self {
         let mut inverted = HashMap::new();
-        for obj in doc.objects.values() {
+        for obj in iter_objects_deterministic(doc) {
             if let ObjectType::Dictionary(d) = obj {
                 for (k, xh) in &d.entries {
                     if k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP") {
@@ -3519,7 +3589,7 @@ pub(crate) fn resolve_insert_xclip_wcs(
     ins: &acadrust::entities::Insert,
 ) -> Option<(f64, f64, f64, f64)> {
     let sf = find_insert_spatial_filter(doc, ins)?;
-    let is_inverted = doc.objects.values().any(|obj| {
+    let is_inverted = iter_objects_deterministic(doc).into_iter().any(|obj| {
         if let ObjectType::Dictionary(d) = obj {
             d.owner == sf.handle
                 && d.entries
@@ -3537,6 +3607,7 @@ pub(crate) fn resolve_insert_xclip_wcs(
 
 fn expand_insert_boxes_rec(
     doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     parent_mat: [f64; 6], // [a, b, c, d, tx, ty]
@@ -3599,6 +3670,7 @@ fn expand_insert_boxes_rec(
             EntityType::Insert(sub) => {
                 expand_insert_boxes_rec(
                     doc,
+                    decode_ctx,
                     sub,
                     layer_states,
                     cur,
@@ -3635,7 +3707,7 @@ fn expand_insert_boxes_rec(
                             }
                         }
                     }
-                    _ => entity_raw_bbox_2d(be),
+                    _ => entity_raw_bbox_2d_with_ctx(be, decode_ctx),
                 };
                 if let Some((bx0, by0, bx1, by1)) = raw_bb {
                     let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
@@ -3672,7 +3744,7 @@ fn expand_insert_boxes_rec(
                 continue;
             }
         }
-        if let Some(corners) = attrib_visual_corners_2d(att) {
+        if let Some(corners) = attrib_visual_corners_2d(att, decode_ctx) {
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
             let mut xmax = f64::NEG_INFINITY;
@@ -3704,9 +3776,11 @@ pub(crate) fn expand_insert_boxes_for_smart_bbox(
     depth: usize,
     out: &mut Vec<(f64, f64, f64, f64)>,
 ) {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut stack = Vec::new();
     expand_insert_boxes_rec(
         doc,
+        &decode_ctx,
         ins,
         layer_states,
         [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
@@ -3765,12 +3839,13 @@ pub(crate) fn entity_bbox_rotated_indexed(
         if is_finite_box(b) { Some(b) } else { None }
     };
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     match e {
         EntityType::Text(t) => {
-            return text_visual_corners_2d(t).and_then(|pts| box_of_pts(&pts));
+            return text_visual_corners_2d(t, &decode_ctx).and_then(|pts| box_of_pts(&pts));
         }
         EntityType::MText(m) => {
-            return mtext_visual_corners_2d(m).and_then(|pts| box_of_pts(&pts));
+            return mtext_visual_corners_2d(m, &decode_ctx).and_then(|pts| box_of_pts(&pts));
         }
         EntityType::Dimension(d) => {
             let pts = dimension_bbox_points_2d(doc, e, d);
@@ -3899,7 +3974,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
         _ => {}
     }
 
-    let raw = entity_raw_bbox_2d(e)?;
+    let raw = entity_raw_bbox_2d_with_ctx(e, &decode_ctx)?;
     if !do_rot {
         return Some(raw);
     }
@@ -4505,18 +4580,21 @@ fn exact_insert_bbox_mat4(
     }
 
     // Include attached attributes (in parent space OCS)
-    for att in &ins.attributes {
-        if att.flags.invisible {
-            continue;
-        }
-        if let Some(pts) = attrib_visual_corners_2d(att) {
-            for (ax, ay) in pts {
-                let (wx, wy) = parent_mat.apply_xy(ax, ay);
-                if wx.is_finite() && wy.is_finite() {
-                    xmin = xmin.min(wx);
-                    ymin = ymin.min(wy);
-                    xmax = xmax.max(wx);
-                    ymax = ymax.max(wy);
+    if !ins.attributes.is_empty() {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        for att in &ins.attributes {
+            if att.flags.invisible {
+                continue;
+            }
+            if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
+                for (ax, ay) in pts {
+                    let (wx, wy) = parent_mat.apply_xy(ax, ay);
+                    if wx.is_finite() && wy.is_finite() {
+                        xmin = xmin.min(wx);
+                        ymin = ymin.min(wy);
+                        xmax = xmax.max(wx);
+                        ymax = ymax.max(wy);
+                    }
                 }
             }
         }
@@ -4824,8 +4902,9 @@ pub(crate) fn effective_dim(
         measured_cad * dimlfac_eff
     };
 
-    let override_raw = decode_cad_text_rs(&base.text).trim().to_string();
-    let override_clean = strip_mtext_formatting(&base.text).trim().to_string();
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let override_raw = decode_ctx.decode_text(&base.text, "").trim().to_string();
+    let override_clean = decode_ctx.strip_mtext(&base.text, "").trim().to_string();
     let has_assoc = override_raw.contains("<>") || override_clean.contains("<>");
     let is_explicit_override = !override_clean.is_empty() && !has_assoc;
 
@@ -4837,14 +4916,14 @@ pub(crate) fn effective_dim(
                 if let Some(de) = doc.get_entity(dh) {
                     match de {
                         EntityType::MText(m) => {
-                            let s = strip_mtext_formatting(&m.value);
+                            let s = decode_ctx.strip_mtext(&m.value, "");
                             if !s.is_empty() {
                                 blk_shown = s;
                                 break;
                             }
                         }
                         EntityType::Text(t) => {
-                            let s = decode_cad_text_rs(&t.value).trim().to_string();
+                            let s = decode_ctx.decode_text(&t.value, "").trim().to_string();
                             if !s.is_empty() {
                                 blk_shown = s;
                                 break;
@@ -5963,6 +6042,8 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
             || s.contains("平面尺寸")
             || s.contains("结构尺寸")
             || s.contains("建筑尺寸")
+            || s.contains("几何尺寸")
+            || s.contains("未注尺寸")
     };
     let has_local_cue = |s: &str| -> bool {
         let up = s.to_ascii_uppercase();
@@ -6059,6 +6140,7 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
             || core.contains("尺寸")
             || core.contains("结构")
             || core.contains("建筑")
+            || core.contains("几何")
             || core.contains("未注")
             || up.contains("ALL DIMENSION");
         !has_dim_subject
@@ -6734,18 +6816,43 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 return (Some(hm), cal_opt, "insunits".to_string(), None, false);
             }
             // Check independent corroboration (unit note, explicit unit-bearing dim text)
-            if let Some(dm) = declared_to_m {
-                if (dm - hm).abs() / hm <= 0.02 {
+            if let Some(nm) = note_m {
+                if (nm - hm).abs() / hm <= 0.02 {
+                    if let Some(em) = explicit_em {
+                        if (em - hm).abs() / hm > 0.02 {
+                            cal.confidence = "low";
+                            return (
+                                None,
+                                cal_opt,
+                                "uncalibrated".to_string(),
+                                Some("dim_unit_conflicts_with_insunits".to_string()),
+                                true,
+                            );
+                        }
+                    }
                     cal.confidence = "high";
                     cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
                     return (Some(hm), cal_opt, "insunits".to_string(), None, false);
                 }
-                // Explicit drawing unit note overrides template default $INSUNITS unless unit-bearing dims prove $INSUNITS
-                if explicit_em.is_none_or(|em| (em - dm).abs() / dm <= 0.02) {
-                    cal.confidence = if explicit_em.is_some() { "high" } else { "medium" };
-                    cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => dm);
-                    return (Some(dm), cal_opt, "note".to_string(), None, false);
+                // Explicit drawing unit note overrides template default $INSUNITS unless unit-bearing dims contradict the note
+                if let Some(em) = explicit_em {
+                    if (em - nm).abs() / nm <= 0.02 {
+                        cal.confidence = "high";
+                        cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => nm);
+                        return (Some(nm), cal_opt, "note".to_string(), None, false);
+                    }
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "uncalibrated".to_string(),
+                        Some("dim_unit_conflicts_with_unit_note".to_string()),
+                        true,
+                    );
                 }
+                cal.confidence = "medium";
+                cad_trace!("scale.calibration", "status" => "verified", "source" => "note", "m_per_cad" => nm);
+                return (Some(nm), cal_opt, "note".to_string(), None, false);
             }
             if let Some(em) = explicit_em {
                 if (em - hm).abs() / hm <= 0.02 {
@@ -6761,13 +6868,6 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                     Some("dim_unit_conflicts_with_insunits".to_string()),
                     true,
                 );
-            }
-            if let Some(nm) = note_m {
-                if (nm - hm).abs() / hm <= 0.02 {
-                    cal.confidence = "high";
-                    cad_trace!("scale.calibration", "status" => "verified", "source" => "insunits", "m_per_cad" => hm);
-                    return (Some(hm), cal_opt, "insunits".to_string(), None, false);
-                }
             }
             // Single source ($INSUNITS + DIMLFAC=1 without second independent corroborating source)
             cal.confidence = "medium";
@@ -6904,8 +7004,35 @@ pub(crate) fn resolve_m_per_cad_with_vote(
                 }
             }
         }
-        let base_m = dimpost_m.or(declared_to_m).unwrap_or(hm);
-        cal.confidence = if dimpost_m.is_some() || note_m.is_some() {
+        if let Some(nm) = dimpost_m.or(note_m) {
+            if let Some(em) = explicit_em {
+                let denom = (dimlfac * nm).max(1e-12);
+                if (em - dimlfac * nm).abs() / denom > 0.02 {
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "conflict".to_string(),
+                        Some("dim_unit_conflicts_with_unit_note".to_string()),
+                        true,
+                    );
+                }
+            }
+        } else if let Some(em) = explicit_em {
+            let denom = (dimlfac * hm).max(1e-12);
+            if (em - dimlfac * hm).abs() / denom > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "conflict".to_string(),
+                    Some("dim_unit_conflicts_with_insunits".to_string()),
+                    true,
+                );
+            }
+        }
+        let base_m = dimpost_m.or(note_m).unwrap_or(hm);
+        cal.confidence = if dimpost_m.is_some() || note_m.is_some() || explicit_em.is_some() {
             "high"
         } else {
             "medium"
@@ -6970,11 +7097,22 @@ pub(crate) fn resolve_m_per_cad_with_vote(
         );
     }
     if let Some(nm) = note_m {
-        cal.confidence = if explicit_em.is_some_and(|em| (em - dimlfac * nm).abs() / (dimlfac * nm) <= 0.02) {
-            "high"
+        if let Some(em) = explicit_em {
+            let denom = (dimlfac * nm).max(1e-12);
+            if (em - dimlfac * nm).abs() / denom > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "conflict".to_string(),
+                    Some("dim_unit_conflicts_with_unit_note".to_string()),
+                    true,
+                );
+            }
+            cal.confidence = "high";
         } else {
-            "medium"
-        };
+            cal.confidence = "medium";
+        }
         return (Some(dimlfac * nm), cal_opt, "note".to_string(), None, false);
     }
     if let Some(em) = explicit_em {
@@ -7019,6 +7157,7 @@ pub fn detect_unit_mismatch_for_doc(
 ) -> Option<UnitMismatchWarning> {
     fn collect_unit_texts_rec(
         doc: &CadDocument,
+        decode_ctx: &crate::decode_ctx::DocDecodeCtx,
         e: &EntityType,
         depth: usize,
         stack: &mut Vec<String>,
@@ -7029,20 +7168,20 @@ pub fn detect_unit_mismatch_for_doc(
         }
         match e {
             EntityType::MText(m) => {
-                let s = strip_mtext_formatting(&m.value);
+                let s = decode_ctx.strip_mtext(&m.value, "");
                 if !s.is_empty() {
                     out.push(s);
                 }
             }
             EntityType::Text(t) => {
-                let s = decode_cad_text_rs(&t.value);
+                let s = decode_ctx.decode_text(&t.value, "");
                 if !s.is_empty() {
                     out.push(s);
                 }
             }
             EntityType::Insert(ins) => {
                 for att in &ins.attributes {
-                    let s = decode_cad_text_rs(&att.value);
+                    let s = decode_ctx.decode_text(&att.value, "");
                     if !s.is_empty() {
                         out.push(s);
                     }
@@ -7052,7 +7191,7 @@ pub fn detect_unit_mismatch_for_doc(
                         stack.push(ins.block_name.clone());
                         for &bh in &br.entity_handles {
                             if let Some(be) = doc.get_entity(bh) {
-                                collect_unit_texts_rec(doc, be, depth + 1, stack, out);
+                                collect_unit_texts_rec(doc, decode_ctx, be, depth + 1, stack, out);
                             }
                         }
                         stack.pop();
@@ -7063,10 +7202,11 @@ pub fn detect_unit_mismatch_for_doc(
         }
     }
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut snippets: Vec<String> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     for &e in ents {
-        collect_unit_texts_rec(doc, e, 0, &mut stack, &mut snippets);
+        collect_unit_texts_rec(doc, &decode_ctx, e, 0, &mut stack, &mut snippets);
     }
     detect_unit_mismatch_from_texts(
         doc.header.insertion_units,
@@ -7381,6 +7521,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
     #[allow(clippy::too_many_arguments)]
     fn walk_angles(
         doc: &CadDocument,
+        decode_ctx: &crate::decode_ctx::DocDecodeCtx,
         e: &EntityType,
         layer_states: &HashMap<String, LayerState>,
         mat: [f64; 6],
@@ -7433,7 +7574,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
         let char_weight = |s: &str| -> usize { s.chars().filter(|c| !c.is_whitespace()).count() };
         match e {
             EntityType::Text(t) => {
-                let w = char_weight(&decode_cad_text_rs(&t.value));
+                let w = char_weight(&decode_ctx.decode_text(&t.value, ""));
                 if w > 0 {
                     if let Some(a) = dir_angle(t.rotation) {
                         let (ox, oy) = out_xy(t.insertion_point.x, t.insertion_point.y);
@@ -7442,7 +7583,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                 }
             }
             EntityType::MText(m) => {
-                let w = char_weight(&strip_mtext_formatting(&m.value));
+                let w = char_weight(&decode_ctx.strip_mtext(&m.value, ""));
                 if w > 0 {
                     if let Some(a) = dir_angle(m.rotation) {
                         let (ox, oy) = out_xy(m.insertion_point.x, m.insertion_point.y);
@@ -7451,7 +7592,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                 }
             }
             EntityType::MultiLeader(ml) => {
-                let w = char_weight(&strip_mtext_formatting(&ml.context.text_string));
+                let w = char_weight(&decode_ctx.strip_mtext(&ml.context.text_string, ""));
                 if w > 0 {
                     let td = ml.context.text_direction;
                     let local_ang = if td.x.hypot(td.y) > 1e-9 {
@@ -7470,7 +7611,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                     if att.flags.invisible || att.common.invisible {
                         continue;
                     }
-                    let w = char_weight(&decode_cad_text_rs(&att.value));
+                    let w = char_weight(&decode_ctx.decode_text(&att.value, ""));
                     if w > 0 {
                         if let Some(a) = dir_angle(att.rotation) {
                             let (ox, oy) = out_xy(att.insertion_point.x, att.insertion_point.y);
@@ -7486,6 +7627,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                             if let Some(be) = doc.get_entity(bh) {
                                 walk_angles(
                                     doc,
+                                    decode_ctx,
                                     be,
                                     layer_states,
                                     next_mat,
@@ -7508,11 +7650,13 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
         }
     }
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut stack = Vec::new();
     let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     for &e in ents {
         walk_angles(
             doc,
+            &decode_ctx,
             e,
             layer_states,
             ident,
@@ -8218,6 +8362,7 @@ pub fn inspect_doc_rs_with_opts(
             }
         };
 
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         let mut cell_count = 0usize;
         let n_rows = tb.rows.len().max(1) as f64;
         let mut blk_texts: Vec<(f64, f64, String)> = Vec::new();
@@ -8227,7 +8372,11 @@ pub fn inspect_doc_rs_with_opts(
                     if let Some(be) = doc.get_entity(bh) {
                         match be {
                             EntityType::MText(m) => {
-                                let s = strip_mtext_formatting(&m.value).replace('\n', " ").trim().to_string();
+                                let s = decode_ctx
+                                    .strip_mtext(&m.value, "")
+                                    .replace('\n', " ")
+                                    .trim()
+                                    .to_string();
                                 if !s.is_empty() {
                                     let (wx, wy) = affine_apply(
                                         mat,
@@ -8239,7 +8388,7 @@ pub fn inspect_doc_rs_with_opts(
                                 }
                             }
                             EntityType::Text(t) => {
-                                let s = decode_cad_text_rs(&t.value).trim().to_string();
+                                let s = decode_ctx.decode_text(&t.value, "").trim().to_string();
                                 if !s.is_empty() {
                                     let (wx, wy) = affine_apply(
                                         mat,
@@ -8521,7 +8670,7 @@ pub fn inspect_doc_rs_with_opts(
                         let (cwx, cwy) = affine_apply(parent_mat, cox, coy);
                         let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
                         let vb = visual_corners_aabb_xf(
-                            text_visual_corners_2d(t),
+                            text_visual_corners_2d(t, decode_ctx),
                             Some(parent_mat),
                             do_rot,
                             cos_a,
@@ -8558,7 +8707,7 @@ pub fn inspect_doc_rs_with_opts(
                         let (cwx, cwy) = affine_apply(parent_mat, cox, coy);
                         let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
                         let vb = visual_corners_aabb_xf(
-                            mtext_visual_corners_2d(m),
+                            mtext_visual_corners_2d(m, decode_ctx),
                             Some(parent_mat),
                             do_rot,
                             cos_a,
@@ -8593,7 +8742,7 @@ pub fn inspect_doc_rs_with_opts(
                             if in_clip(wx, wy) {
                                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                                 let vb = visual_corners_aabb_xf(
-                                    attrib_visual_corners_2d(att),
+                                    attrib_visual_corners_2d(att, decode_ctx),
                                     Some(parent_mat),
                                     do_rot,
                                     cos_a,
@@ -8804,7 +8953,7 @@ pub fn inspect_doc_rs_with_opts(
                                     h_hex.clone()
                                 };
                                 let vb = visual_corners_aabb_xf(
-                                    attrib_visual_corners_2d(att),
+                                    attrib_visual_corners_2d(att, decode_ctx),
                                     Some(parent_mat),
                                     do_rot,
                                     cos_a,
@@ -9054,7 +9203,7 @@ pub fn inspect_doc_rs_with_opts(
                     let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     let vb = visual_corners_aabb_xf(
-                        text_visual_corners_2d(t),
+                        text_visual_corners_2d(t, &decode_ctx),
                         None,
                         do_rot,
                         cos_a,
@@ -9090,7 +9239,7 @@ pub fn inspect_doc_rs_with_opts(
                     let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     let vb = visual_corners_aabb_xf(
-                        mtext_visual_corners_2d(m),
+                        mtext_visual_corners_2d(m, &decode_ctx),
                         None,
                         do_rot,
                         cos_a,
@@ -9242,7 +9391,7 @@ pub fn inspect_doc_rs_with_opts(
                             h_hex_str.clone()
                         };
                         let vb = visual_corners_aabb_xf(
-                            attrib_visual_corners_2d(att),
+                            attrib_visual_corners_2d(att, &decode_ctx),
                             None,
                             do_rot,
                             cos_a,
@@ -9909,7 +10058,7 @@ pub fn inspect_doc_rs_with_opts(
                             let (ox, oy) = text_anchor_ocs(t);
                             let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
                             let vb = visual_corners_aabb_xf(
-                                text_visual_corners_2d(t),
+                                text_visual_corners_2d(t, &decode_ctx),
                                 None,
                                 false,
                                 1.0,
@@ -9939,7 +10088,7 @@ pub fn inspect_doc_rs_with_opts(
                         if !txt.is_empty() {
                             let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
                             let vb = visual_corners_aabb_xf(
-                                mtext_visual_corners_2d(m),
+                                mtext_visual_corners_2d(m, &decode_ctx),
                                 None,
                                 false,
                                 1.0,
@@ -9992,7 +10141,7 @@ pub fn inspect_doc_rs_with_opts(
                             if !txt.is_empty() {
                                 let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
                                 let vb = visual_corners_aabb_xf(
-                                    attrib_visual_corners_2d(att),
+                                    attrib_visual_corners_2d(att, &decode_ctx),
                                     None,
                                     false,
                                     1.0,

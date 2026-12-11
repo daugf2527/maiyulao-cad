@@ -162,7 +162,7 @@ pub fn extract_layout_plot_info(
     doc: &CadDocument,
     raw_layout_name: &str,
 ) -> Option<LayoutPlotInfo> {
-    for obj in doc.objects.values() {
+    for obj in crate::iter_objects_deterministic(doc) {
         if let ObjectType::Layout(lay) = obj {
             if lay.name.eq_ignore_ascii_case(raw_layout_name) {
                 let plot_rotation_deg = match lay.plot_rotation {

@@ -20,7 +20,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, collect_layouts, decode_cad_text_rs, entity_is_visible, layout_entities,
+    build_layer_states, collect_layouts, entity_is_visible, layout_entities,
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
@@ -405,7 +405,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
 
     fn estimate_line_width_pt(s: &str, font_pt: f32) -> f32 {
         let mut w = 0.0_f32;
-        for ch in s.chars() {
+        for ch in crate::render::expand_single_line_tabs(s, 512) {
             if ch == ' ' {
                 w += font_pt * 0.56;
             } else if ch.is_ascii() {
@@ -433,7 +433,10 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let Some(ref font) = self.font else {
             return;
         };
-        let cleaned = text.trim();
+        let expanded: String = crate::render::expand_single_line_tabs(text.trim(), 512)
+            .into_iter()
+            .collect();
+        let cleaned = expanded.as_str();
         if cleaned.is_empty() {
             return;
         }
@@ -1264,6 +1267,7 @@ pub fn export_pdf_impl_with_layers(
     let mut layer_map: HashMap<String, usize> = HashMap::new();
 
     if layout_arg.eq_ignore_ascii_case("all") {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
         let layer_states = build_layer_states(&doc);
         let all_layouts = collect_layouts(&doc);
         for (raw_name, br_h) in all_layouts {
@@ -1272,7 +1276,7 @@ pub fn export_pdf_impl_with_layers(
             if !has_vis {
                 continue;
             }
-            let decoded = decode_cad_text_rs(&raw_name);
+            let decoded = decode_ctx.decode_text(&raw_name, "");
             let prepared = PreparedLayout::prepare_for_block(
                 &doc,
                 path,
