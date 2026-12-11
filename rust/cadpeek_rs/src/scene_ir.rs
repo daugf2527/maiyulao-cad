@@ -24,7 +24,7 @@ use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
-use i_overlay::float::relate::FloatRelate;
+use i_overlay::float::relate::{FloatPredicateOverlay, FloatRelate};
 use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::string::clip::ClipRule;
@@ -6513,6 +6513,7 @@ struct StitchedCycleLocal {
     layer: String,
     exact_area: Option<f64>,
     exact_perim: Option<f64>,
+    tagged_edge_count: usize,
 }
 
 /// Exact adaptive two-stage 2D orientation predicate (Dekker/Shewchuk error-free transformation):
@@ -6999,9 +7000,13 @@ fn decompose_face_at_pinch_vertices(
         let mut sum_len = 0.0_f64;
         let mut has_curve = false;
         let mut cyc_layer: Option<String> = None;
+        let mut tagged_edge_count = 0usize;
         let k = pts.len();
         for i in 0..k {
             let st = &sub_steps[i];
+            if st.layer == "V" {
+                tagged_edge_count += 1;
+            }
             if st.has_curve {
                 has_curve = true;
                 sum_delta += st.delta_area;
@@ -7024,6 +7029,7 @@ fn decompose_face_at_pinch_vertices(
                 layer: cyc_layer.unwrap_or_else(|| "MIXED".to_string()),
                 exact_area: has_curve.then_some(signed),
                 exact_perim: has_curve.then_some(sum_len),
+                tagged_edge_count,
             })
         } else {
             None
@@ -7083,9 +7089,11 @@ fn extract_cycles_from_open_segments_local(
         Some(noding_budget_ms()),
         20_000_000,
         None,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_cycles_from_open_segments_local_with_limits(
     segments: &[OpenSeg],
     snap_tol: f64,
@@ -7094,6 +7102,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
     budget_ms: Option<u64>,
     max_total_splits: usize,
     max_pair_checks: Option<u64>,
+    minimal_faces_only: bool,
 ) -> (Vec<StitchedCycleLocal>, bool, Option<String>) {
     if segments.len() < 3 {
         return (Vec::new(), false, None);
@@ -7377,11 +7386,14 @@ fn extract_cycles_from_open_segments_local_with_limits(
         if fids.is_empty() {
             continue;
         }
-        let neg_faces: Vec<usize> = fids
-            .iter()
-            .copied()
-            .filter(|&fid| raw_faces[fid].signed_area < -eps_area)
-            .collect();
+        let neg_faces: Vec<usize> = if minimal_faces_only {
+            Vec::new()
+        } else {
+            fids.iter()
+                .copied()
+                .filter(|&fid| raw_faces[fid].signed_area < -eps_area)
+                .collect()
+        };
         if neg_faces.len() == 1 {
             let f_inf = neg_faces[0];
             // Residual-Eulerian theorem (`P1-C`, `ADV61-13`):
@@ -7947,6 +7959,7 @@ pub(crate) fn extract_cycles_from_point_segments_deterministic(
         None,
         max_total_splits,
         Some(max_pair_checks),
+        false,
     );
     if budget_reason.is_some() {
         return (Vec::new(), true);
@@ -7956,6 +7969,71 @@ pub(crate) fn extract_cycles_from_point_segments_deterministic(
         .map(|c| c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect())
         .collect();
     (out, false)
+}
+
+/// Shared kernel minimal bounded CCW face extractor for tagged planar segment graphs
+/// (used by `domains::aec_rooms` to eliminate duplicate planar noding & half-edge DCEL code).
+/// Each segment is `(a_world, b_world, is_tagged)`; returns `(ccw_world_ring, tagged_edge_count)`.
+pub(crate) fn extract_minimal_faces_with_tag(
+    segs_world: &[([f64; 2], [f64; 2], bool)],
+    snap_tol: f64,
+    min_seg_len: f64,
+) -> Vec<(Vec<[f64; 2]>, usize)> {
+    if segs_world.len() < 3 {
+        return Vec::new();
+    }
+    let (mut ox, mut oy) = (0.0_f64, 0.0_f64);
+    let mut cnt = 0usize;
+    for &(a, b, _) in segs_world {
+        if a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite() {
+            ox += a[0] + b[0];
+            oy += a[1] + b[1];
+            cnt += 2;
+        }
+    }
+    if cnt == 0 {
+        return Vec::new();
+    }
+    ox /= cnt as f64;
+    oy /= cnt as f64;
+    let eps_len = min_seg_len.max(1e-9);
+    let eps_area = eps_len * eps_len;
+    let wrapped: Vec<OpenSeg> = segs_world
+        .iter()
+        .filter_map(|&(a, b, is_tagged)| {
+            let la = (a[0] - ox, a[1] - oy);
+            let lb = (b[0] - ox, b[1] - oy);
+            if (lb.0 - la.0).hypot(lb.1 - la.1) > eps_len {
+                Some(OpenSeg::straight(
+                    la,
+                    lb,
+                    if is_tagged { "V".to_string() } else { "R".to_string() },
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if wrapped.len() < 3 {
+        return Vec::new();
+    }
+    let (cycles, _trunc, _budget) = extract_cycles_from_open_segments_local_with_limits(
+        &wrapped,
+        snap_tol.max(eps_len),
+        eps_len,
+        eps_area,
+        Some(noding_budget_ms()),
+        2_000_000,
+        None,
+        true,
+    );
+    cycles
+        .into_iter()
+        .map(|c| {
+            let world_pts = c.pts.into_iter().map(|[x, y]| [x + ox, y + oy]).collect();
+            (world_pts, c.tagged_edge_count)
+        })
+        .collect()
 }
 
 /// Booth's `O(n)` lexicographically minimal cyclic rotation index for a vertex sequence.
@@ -8240,36 +8318,6 @@ struct ContourNode {
     is_curved_exact: bool,
 }
 
-/// True iff segments `(p1, p2)` and `(q1, q2)` strictly cross in their interiors (using exact
-/// Shewchuk `robust::orient2d`; boundary/vertex contact does NOT count as a crossing).
-#[inline]
-fn segments_strictly_cross(
-    p1: [f64; 2],
-    p2: [f64; 2],
-    q1: [f64; 2],
-    q2: [f64; 2],
-    eps: f64,
-) -> bool {
-    if p1[0].max(p2[0]) + eps < q1[0].min(q2[0])
-        || q1[0].max(q2[0]) + eps < p1[0].min(p2[0])
-        || p1[1].max(p2[1]) + eps < q1[1].min(q2[1])
-        || q1[1].max(q2[1]) + eps < p1[1].min(p2[1])
-    {
-        return false;
-    }
-    let lp = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
-    let lq = (q2[0] - q1[0]).hypot(q2[1] - q1[1]);
-    let tp = eps * lp;
-    let tq = eps * lq;
-    let o1 = orient2d_pt((p1[0], p1[1]), (p2[0], p2[1]), (q1[0], q1[1]));
-    let o2 = orient2d_pt((p1[0], p1[1]), (p2[0], p2[1]), (q2[0], q2[1]));
-    let o3 = orient2d_pt((q1[0], q1[1]), (q2[0], q2[1]), (p1[0], p1[1]));
-    let o4 = orient2d_pt((q1[0], q1[1]), (q2[0], q2[1]), (p2[0], p2[1]));
-    let cross_ab = (o1 > tp && o2 < -tp) || (o1 < -tp && o2 > tp);
-    let cross_cd = (o3 > tq && o4 < -tq) || (o3 < -tq && o4 > tq);
-    cross_ab && cross_cd
-}
-
 /// True iff point `p` lies strictly inside `poly` OR within `eps` of its boundary.
 fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]], eps: f64) -> bool {
     let n = poly.len();
@@ -8291,47 +8339,9 @@ fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]], eps: f64) -> bool {
     point_in_polygon(p[0], p[1], poly)
 }
 
-/// Find a guaranteed interior point of `poly` (preferring centroid if inside, else slight inward
-/// perturbation of the longest edge midpoint).
-fn sample_interior_point(poly: &[[f64; 2]], eps: f64) -> [f64; 2] {
-    let c = polygon_centroid(poly);
-    if point_in_polygon(c[0], c[1], poly) {
-        return c;
-    }
-    let ccw = contour_signed_area(poly) >= 0.0;
-    let n = poly.len();
-    let mut best_len = 0.0_f64;
-    let mut best_i = 0usize;
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        let l = (b[0] - a[0]).hypot(b[1] - a[1]);
-        if l > best_len {
-            best_len = l;
-            best_i = i;
-        }
-    }
-    if best_len > 0.0 {
-        let a = poly[best_i];
-        let b = poly[(best_i + 1) % n];
-        let mx = 0.5 * (a[0] + b[0]);
-        let my = 0.5 * (a[1] + b[1]);
-        let sgn = if ccw { 1.0 } else { -1.0 };
-        let nx = sgn * -(b[1] - a[1]) / best_len;
-        let ny = sgn * (b[0] - a[0]) / best_len;
-        for scale in [1e-3, 1e-2, 1e-4, 5e-2] {
-            let d = (best_len * scale).max(eps * 2.0);
-            let cand = [mx + nx * d, my + ny * d];
-            if point_in_polygon(cand[0], cand[1], poly) {
-                return cand;
-            }
-        }
-    }
-    c
-}
-
 /// True iff `inner` is strictly contained within `outer` (allowing shared/touching boundaries
-/// inward, NEVER partial overlap sticking outside `outer`).
+/// inward, NEVER partial overlap sticking outside `outer`), powered by `i_overlay 9.3`'s
+/// exact O((n+m) log(n+m)) `FloatPredicateOverlay::<[f64; 2], i64>::within()`.
 fn polygon_strictly_contained_in(inner: &ContourNode, outer: &ContourNode, eps: f64) -> bool {
     if outer.area <= inner.area * (1.0 + 1e-6) {
         return false;
@@ -8339,48 +8349,41 @@ fn polygon_strictly_contained_in(inner: &ContourNode, outer: &ContourNode, eps: 
     if !bbox_contained_in(inner.bbox, outer.bbox, eps) {
         return false;
     }
-    // Interior point of `inner` must lie inside `outer` (rejects adjacent rooms & concave-notch faces).
-    let ip = sample_interior_point(&inner.pts, eps);
-    if !point_in_polygon(ip[0], ip[1], &outer.pts) {
+    // Fast O(n) single-vertex rejection before allocating a sweep-line FloatPredicateOverlay.
+    if let Some(&p0) = inner.pts.first() {
+        if !point_in_or_on_polygon(p0, &outer.pts, eps) {
+            return false;
+        }
+    }
+    let mut rel = FloatPredicateOverlay::<[f64; 2], i64>::from_subj_and_clip(&inner.pts, &outer.pts);
+    if rel.within() {
+        return true;
+    }
+    // CAD arc/chord drafting rounding can leave a microscopic sliver (e.g. 1e-7) of an inner hole
+    // outside a shared curved boundary; accept containment iff `Area(inner \ outer) <= 1e-4 * inner.area`
+    // AND no vertex of `inner` lies strictly outside `outer` by more than `eps`.
+    if inner
+        .pts
+        .iter()
+        .any(|&p| !point_in_or_on_polygon(p, &outer.pts, eps))
+    {
         return false;
     }
-    // Every vertex and edge midpoint of `inner` must lie inside or on the boundary of `outer`.
-    let ni = inner.pts.len();
-    for i in 0..ni {
-        let a = inner.pts[i];
-        if !point_in_or_on_polygon(a, &outer.pts, eps) {
-            return false;
-        }
-        let b = inner.pts[(i + 1) % ni];
-        let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
-        if !point_in_or_on_polygon(mid, &outer.pts, eps) {
-            return false;
-        }
-    }
-    // No edge of `inner` may strictly cross an edge of `outer`.
-    let no = outer.pts.len();
-    let ibb = inner.bbox;
-    let ib0 = ibb[0] - eps;
-    let ib1 = ibb[1] - eps;
-    let ib2 = ibb[2] + eps;
-    let ib3 = ibb[3] + eps;
-    for j in 0..no {
-        let q1 = outer.pts[j];
-        let q2 = outer.pts[(j + 1) % no];
-        if q1[0].max(q2[0]) < ib0
-            || q1[0].min(q2[0]) > ib2
-            || q1[1].max(q2[1]) < ib1
-            || q1[1].min(q2[1]) > ib3
-        {
-            continue;
-        }
-        for i in 0..ni {
-            if segments_strictly_cross(inner.pts[i], inner.pts[(i + 1) % ni], q1, q2, eps) {
-                return false;
+    let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&inner.pts, &outer.pts);
+    let diff_shapes = ov.overlay(OverlayRule::Difference, FillRule::EvenOdd);
+    let mut outside_area = 0.0_f64;
+    for shape in diff_shapes {
+        if let Some(outer_ring) = shape.first() {
+            let mut a = contour_signed_area(outer_ring).abs();
+            for h in &shape[1..] {
+                a -= contour_signed_area(h).abs();
+            }
+            if a > 0.0 {
+                outside_area += a;
             }
         }
     }
-    true
+    outside_area <= inner.area * 1e-4
 }
 
 /// Compute longest-path nesting depth in the strict-containment DAG for a set of local contours:
@@ -8428,51 +8431,6 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Vec<usi
     depths
 }
 
-/// Check whether two closed polygons have any edge crossing, shared edge, collinear touch,
-/// or vertex-on-edge contact within tolerance `eps` (using Shewchuk `robust::orient2d`).
-fn polygons_touch_or_cross(a: &[[f64; 2]], b: &[[f64; 2]], eps: f64) -> bool {
-    let segs_touch_or_cross = |p1: [f64; 2], p2: [f64; 2], q1: [f64; 2], q2: [f64; 2]| -> bool {
-        if p1[0].max(p2[0]) + eps < q1[0].min(q2[0])
-            || q1[0].max(q2[0]) + eps < p1[0].min(p2[0])
-            || p1[1].max(p2[1]) + eps < q1[1].min(q2[1])
-            || q1[1].max(q2[1]) + eps < p1[1].min(p2[1])
-        {
-            return false;
-        }
-        let d1 = orient2d_pt((p1[0], p1[1]), (p2[0], p2[1]), (q1[0], q1[1]));
-        let d2 = orient2d_pt((p1[0], p1[1]), (p2[0], p2[1]), (q2[0], q2[1]));
-        let d3 = orient2d_pt((q1[0], q1[1]), (q2[0], q2[1]), (p1[0], p1[1]));
-        let d4 = orient2d_pt((q1[0], q1[1]), (q2[0], q2[1]), (p2[0], p2[1]));
-        let lp = (p2[0] - p1[0]).hypot(p2[1] - p1[1]).max(eps);
-        let lq = (q2[0] - q1[0]).hypot(q2[1] - q1[1]).max(eps);
-        let t_p = eps * lp;
-        let t_q = eps * lq;
-        if (d1 * d2 <= t_p * t_p) && (d3 * d4 <= t_q * t_q) {
-            if (d1 > t_p && d2 > t_p)
-                || (d1 < -t_p && d2 < -t_p)
-                || (d3 > t_q && d4 > t_q)
-                || (d3 < -t_q && d4 < -t_q)
-            {
-                return false;
-            }
-            return true;
-        }
-        false
-    };
-    let na = a.len();
-    let nb = b.len();
-    for i in 0..na {
-        let p1 = a[i];
-        let p2 = a[(i + 1) % na];
-        for j in 0..nb {
-            if segs_touch_or_cross(p1, p2, b[j], b[(j + 1) % nb]) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Union area of a family of contours at a single nesting level `d`, using exact closed-form
 /// Green's Theorem sum whenever curved analytic shapes are pairwise disjoint, and `i_overlay`
 /// `FillRule::NonZero` union otherwise.
@@ -8491,9 +8449,11 @@ fn union_area_of_level(nodes: &[&ContourNode], eps_len: f64) -> (f64, usize) {
             let inf_i = [bi[0] - eps_len, bi[1] - eps_len, bi[2] + eps_len, bi[3] + eps_len];
             for j in (i + 1)..nodes.len() {
                 if boxes_intersect(inf_i, nodes[j].bbox)
-                    && (polygons_touch_or_cross(&nodes[i].pts, &nodes[j].pts, eps_len)
-                        || point_in_polygon(nodes[i].pts[0][0], nodes[i].pts[0][1], &nodes[j].pts)
-                        || point_in_polygon(nodes[j].pts[0][0], nodes[j].pts[0][1], &nodes[i].pts))
+                    && FloatPredicateOverlay::<[f64; 2], i64>::from_subj_and_clip(
+                        &nodes[i].pts,
+                        &nodes[j].pts,
+                    )
+                    .intersects()
                 {
                     any_overlap = true;
                     break 'chk;
