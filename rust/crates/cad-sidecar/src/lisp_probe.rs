@@ -522,6 +522,7 @@ pub struct LispSandbox<'a> {
     config: LispConfig,
     globals: BTreeMap<String, LispValue>,
     functions: BTreeMap<String, LispValue>,
+    dynamic_frames: Vec<BTreeMap<String, LispValue>>,
     steps_used: usize,
     call_depth: usize,
 }
@@ -558,6 +559,7 @@ impl<'a> LispSandbox<'a> {
             config,
             globals,
             functions: BTreeMap::new(),
+            dynamic_frames: Vec::new(),
             steps_used: 0,
             call_depth: 0,
         }
@@ -597,6 +599,11 @@ impl<'a> LispSandbox<'a> {
         if let Some(v) = locals.get(name) {
             return v.clone();
         }
+        for frame in self.dynamic_frames.iter().rev() {
+            if let Some(v) = frame.get(name) {
+                return v.clone();
+            }
+        }
         if let Some(v) = self.globals.get(name) {
             return v.clone();
         }
@@ -609,9 +616,15 @@ impl<'a> LispSandbox<'a> {
     fn set_var(&mut self, name: &str, val: LispValue, locals: &mut BTreeMap<String, LispValue>) {
         if locals.contains_key(name) {
             locals.insert(name.to_string(), val);
-        } else {
-            self.globals.insert(name.to_string(), val);
+            return;
         }
+        for frame in self.dynamic_frames.iter_mut().rev() {
+            if frame.contains_key(name) {
+                frame.insert(name.to_string(), val);
+                return;
+            }
+        }
+        self.globals.insert(name.to_string(), val);
     }
 
     fn take_var(&mut self, name: &str, locals: &mut BTreeMap<String, LispValue>) -> LispValue {
@@ -623,6 +636,11 @@ impl<'a> LispSandbox<'a> {
         }
         if let Some(slot) = locals.get_mut(name) {
             return std::mem::replace(slot, LispValue::Nil);
+        }
+        for frame in self.dynamic_frames.iter_mut().rev() {
+            if let Some(slot) = frame.get_mut(name) {
+                return std::mem::replace(slot, LispValue::Nil);
+            }
         }
         if let Some(slot) = self.globals.get_mut(name) {
             return std::mem::replace(slot, LispValue::Nil);
@@ -936,12 +954,19 @@ impl<'a> LispSandbox<'a> {
                             }
                             let min_len = lists.iter().map(Vec::len).min().unwrap_or(0);
                             let mut results = Vec::with_capacity(min_len);
-                            for i in 0..min_len {
-                                let call_args: Vec<LispValue> =
-                                    lists.iter().map(|l| l[i].clone()).collect();
-                                results.push(self.apply(&func_val, &call_args)?);
+                            self.dynamic_frames.push(std::mem::take(locals));
+                            let map_res = (|| {
+                                for i in 0..min_len {
+                                    let call_args: Vec<LispValue> =
+                                        lists.iter().map(|l| l[i].clone()).collect();
+                                    results.push(self.apply(&func_val, &call_args)?);
+                                }
+                                Ok(LispValue::from_vec(results))
+                            })();
+                            if let Some(restored) = self.dynamic_frames.pop() {
+                                *locals = restored;
                             }
-                            return Ok(LispValue::from_vec(results));
+                            return map_res;
                         }
                         "APPLY" => {
                             if args.len() != 2 {
@@ -951,7 +976,12 @@ impl<'a> LispSandbox<'a> {
                             }
                             let func_val = self.eval(&args[0], locals)?;
                             let arg_list = self.eval(&args[1], locals)?.to_vec()?;
-                            return self.apply(&func_val, &arg_list);
+                            self.dynamic_frames.push(std::mem::take(locals));
+                            let apply_res = self.apply(&func_val, &arg_list);
+                            if let Some(restored) = self.dynamic_frames.pop() {
+                                *locals = restored;
+                            }
+                            return apply_res;
                         }
                         _ => {}
                     }
@@ -961,7 +991,12 @@ impl<'a> LispSandbox<'a> {
                     for a in args {
                         eval_args.push(self.eval(a, locals)?);
                     }
-                    return self.call_by_name(op, &eval_args);
+                    self.dynamic_frames.push(std::mem::take(locals));
+                    let call_res = self.call_by_name(op, &eval_args);
+                    if let Some(restored) = self.dynamic_frames.pop() {
+                        *locals = restored;
+                    }
+                    return call_res;
                 }
 
                 // Head is an expression evaluating to a Lambda or Symbol
@@ -970,7 +1005,12 @@ impl<'a> LispSandbox<'a> {
                 for a in args {
                     eval_args.push(self.eval(a, locals)?);
                 }
-                self.apply(&callee, &eval_args)
+                self.dynamic_frames.push(std::mem::take(locals));
+                let apply_res = self.apply(&callee, &eval_args);
+                if let Some(restored) = self.dynamic_frames.pop() {
+                    *locals = restored;
+                }
+                apply_res
             }
         }
     }
@@ -1334,12 +1374,25 @@ impl<'a> LispSandbox<'a> {
                 }
                 Ok(LispValue::Real(best))
             }
-            "=" | "EQUAL" | "EQ" => {
+            "=" | "EQ" => {
                 if args.len() < 2 {
                     return Err(LispError::ArityError(format!("{op} requires >= 2 args")));
                 }
                 let eq = args.windows(2).all(|w| lisp_equal(&w[0], &w[1]));
                 Ok(lisp_bool(eq))
+            }
+            "EQUAL" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return Err(LispError::ArityError(
+                        "equal requires 2 or 3 args (a b [fuzz])".into(),
+                    ));
+                }
+                let fuzz = if args.len() == 3 {
+                    args[2].as_f64()?.abs()
+                } else {
+                    1e-9
+                };
+                Ok(lisp_bool(lisp_equal_tol(&args[0], &args[1], fuzz)))
             }
             "/=" => {
                 require_arity(op, args, 2)?;
@@ -1610,6 +1663,7 @@ fn entity_type_name(ent: &EntityType) -> &'static str {
         }
         EntityType::Solid(_) => "SOLID",
         EntityType::Solid3D(_) => "3DSOLID",
+        EntityType::Dimension(_) => "DIMENSION",
         EntityType::Viewport(_) => "VIEWPORT",
         EntityType::Wipeout(_) => "WIPEOUT",
         _ => "UNKNOWN",
@@ -1981,6 +2035,10 @@ fn lisp_bool(b: bool) -> LispValue {
 }
 
 fn lisp_equal(a: &LispValue, b: &LispValue) -> bool {
+    lisp_equal_tol(a, b, 1e-9)
+}
+
+fn lisp_equal_tol(a: &LispValue, b: &LispValue, fuzz: f64) -> bool {
     let mut stack = vec![(a, b)];
     while let Some((lhs, rhs)) = stack.pop() {
         match (lhs, rhs) {
@@ -1991,17 +2049,17 @@ fn lisp_equal(a: &LispValue, b: &LispValue) -> bool {
                 }
             }
             (LispValue::Int(x), LispValue::Int(y)) => {
-                if x != y {
+                if ((*x as f64) - (*y as f64)).abs() > fuzz {
                     return false;
                 }
             }
             (LispValue::Real(x), LispValue::Real(y)) => {
-                if (x - y).abs() > 1e-9 {
+                if (x - y).abs() > fuzz {
                     return false;
                 }
             }
             (LispValue::Int(x), LispValue::Real(y)) | (LispValue::Real(y), LispValue::Int(x)) => {
-                if ((*x as f64) - y).abs() > 1e-9 {
+                if ((*x as f64) - y).abs() > fuzz {
                     return false;
                 }
             }

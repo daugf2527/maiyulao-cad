@@ -1145,11 +1145,18 @@ fn extract_schedule_definitions(sh: &ExtractedSheet, out: &mut Vec<ScheduleDefin
                 }
             }
             if quantity.is_none() {
-                // Heuristic: a standalone small integer cell (< 300, distinct from mm dimensions)
-                for (_, val) in &numeric_cells {
-                    if *val >= 1.0 && *val < 300.0 && (val.fract() == 0.0) {
+                // Only infer quantity from a trailing integer cell when no explicit header column was
+                // found, skipping column 0 (row index / tag) and cells already consumed as width/height.
+                if let Some((col_idx, val)) = numeric_cells.last() {
+                    let is_dim_val = width_mm.is_some_and(|w| (w - *val).abs() < 1e-6)
+                        || height_mm.is_some_and(|h| (h - *val).abs() < 1e-6);
+                    if *col_idx >= 2
+                        && !is_dim_val
+                        && *val >= 1.0
+                        && *val < 300.0
+                        && (val.fract() == 0.0)
+                    {
                         quantity = Some(*val as usize);
-                        break;
                     }
                 }
             }

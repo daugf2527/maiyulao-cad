@@ -481,5 +481,13 @@ fn decode_text_with_bom(bytes: &[u8]) -> Result<String, StandardsError> {
         return String::from_utf16(&units)
             .map_err(|e| StandardsError::Parse(format!("invalid UTF-16BE .las: {e}")));
     }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.to_string());
+    }
+    // Fallback for legacy Chinese AutoCAD .las files encoded in GBK/GB18030
+    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+    if !had_errors {
+        return Ok(decoded.into_owned());
+    }
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }

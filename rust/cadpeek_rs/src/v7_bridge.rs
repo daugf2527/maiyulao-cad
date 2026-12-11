@@ -74,6 +74,12 @@ pub fn with_active_rule_pack<R, F: FnOnce() -> R>(pack: &RulePack, f: F) -> R {
     f()
 }
 
+/// Snapshot the currently active thread-local [`cad_plugin_api::ProjectContext`] if any
+/// `--context` or `.maiyulao-context.toml` rule pack is in scope.
+pub fn active_project_context() -> Option<cad_plugin_api::ProjectContext> {
+    ACTIVE_RULE_PACK.with(|slot| slot.borrow().as_ref().map(|p| p.context.clone()))
+}
+
 /// Evaluate active `[semantic_layers]` rules against an entity's raw layer + visual style.
 pub fn resolve_active_semantic_layer(
     raw_layer: &str,
@@ -961,7 +967,7 @@ pub fn build_scene_summary_view(
                     }
                 }
                 if depth < MAX_REC_DEPTH && open_segs.len() < MAX_COLLECT_SEGS {
-                    cad_kernel::walk_insert_entities(
+                    cad_kernel::walk_insert_entities_rec(
                         doc,
                         ins,
                         mat,
@@ -970,7 +976,7 @@ pub fn build_scene_summary_view(
                         MAX_REC_DEPTH,
                         64,
                         visited_blocks,
-                        &mut |sub, child_mat, eff_parent, next_depth| {
+                        &mut |sub, child_mat, eff_parent, next_depth, active_visited| {
                             if open_segs.len() < MAX_COLLECT_SEGS {
                                 visit_entity_rec(
                                     doc,
@@ -978,7 +984,7 @@ pub fn build_scene_summary_view(
                                     child_mat,
                                     eff_parent,
                                     next_depth,
-                                    &mut HashSet::new(),
+                                    active_visited,
                                     layer_distribution,
                                     text_heights,
                                     zero_style_counts,
@@ -1227,6 +1233,109 @@ pub fn build_scene_summary_view(
         }
     };
 
+    // Real signal 1: missing underlays (PDF/DWF/DGN) referenced by UnderlayDefinition objects
+    let mut missing_underlays: Vec<String> = Vec::new();
+    let host_dir = primary_json
+        .and_then(|v| v.get("file").and_then(Value::as_str))
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    for ent in doc.entities() {
+        if let EntityType::Underlay(ul) = ent {
+            if let Some(acadrust::objects::ObjectType::UnderlayDefinition(def)) =
+                doc.objects.get(&ul.definition_handle)
+            {
+                let raw = def.file_path.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let p = Path::new(raw);
+                let exists = p.is_file()
+                    || host_dir.as_ref().is_some_and(|dir| {
+                        dir.join(raw).is_file()
+                            || raw
+                                .replace('\\', "/")
+                                .rsplit('/')
+                                .find(|seg| !seg.is_empty())
+                                .is_some_and(|bn| {
+                                    dir.join(bn).is_file()
+                                        || ["underlays", "pdf", "assets", "xrefs"]
+                                            .iter()
+                                            .any(|sub| dir.join(sub).join(bn).is_file())
+                                })
+                    });
+                if !exists && !missing_underlays.iter().any(|x| x == raw) {
+                    missing_underlays.push(raw.to_string());
+                }
+            }
+        }
+    }
+
+    // Real signal 2: R14 / ANSI_1252 high-byte mojibake suspicion
+    let is_legacy_cp = dwg_codepage
+        .as_deref()
+        .map(|cp| {
+            let up = cp.to_ascii_uppercase();
+            up.contains("1252") || up.contains("8859")
+        })
+        .unwrap_or(false)
+        || matches!(
+            doc.version,
+            acadrust::DxfVersion::AC1009 | acadrust::DxfVersion::AC1012 | acadrust::DxfVersion::AC1014
+        );
+    let r14_high_byte_suspicion = if is_legacy_cp {
+        let mut latin1_hi_hits = 0usize;
+        for ent in doc.model_space_entities().take(2000) {
+            let txt_opt: Option<&str> = match ent {
+                EntityType::Text(t) => Some(t.value.as_str()),
+                EntityType::MText(m) => Some(m.value.as_str()),
+                _ => None,
+            };
+            if let Some(s) = txt_opt {
+                if s.chars().any(|c| ('\u{0080}'..='\u{00FF}').contains(&c))
+                    && !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                {
+                    latin1_hi_hits += 1;
+                    if latin1_hi_hits >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        latin1_hi_hits >= 2
+    } else {
+        false
+    };
+
+    // Real signal 3: headerless titleblock cells (raw_cells present, all structured slots empty)
+    let mut headerless_titleblock_cells: Vec<String> = Vec::new();
+    if let Some(tb) = primary_json.and_then(|v| v.get("title_block")).and_then(Value::as_object) {
+        let any_structured = ["drawing_title", "drawing_no", "scale", "date", "author"]
+            .iter()
+            .any(|k| {
+                tb.get(*k)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+        if !any_structured {
+            if let Some(cells) = tb
+                .get("raw_cells")
+                .or_else(|| tb.get("title_block_raw_cells"))
+                .and_then(Value::as_array)
+            {
+                for c in cells {
+                    let s = c
+                        .as_str()
+                        .or_else(|| c.get("text").and_then(Value::as_str))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !s.is_empty() && headerless_titleblock_cells.len() < 4 {
+                        headerless_titleblock_cells.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let mut view = SceneSummaryView {
         sheet_bbox,
         insunits,
@@ -1247,12 +1356,12 @@ pub fn build_scene_summary_view(
         anonymous_block_frequency,
         missing_shx_fonts,
         blocked_xrefs,
-        missing_underlays: Vec::new(),
+        missing_underlays,
         dwg_codepage,
-        r14_high_byte_suspicion: false,
+        r14_high_byte_suspicion,
         detected_frame_count,
         frames_brief,
-        headerless_titleblock_cells: Vec::new(),
+        headerless_titleblock_cells,
         text_count,
         stroke_cluster_count,
         domain_scores: BTreeMap::new(),
@@ -1572,12 +1681,13 @@ pub fn stage_or_run_accore_plugin(
     let staged = json!({
         "mode": "staged_dry_run",
         "plugin_kinds": kinds,
+        "sandbox_dir": sandbox_dir.display().to_string(),
         "script_path": inv.script_path.display().to_string(),
         "sandbox_dwg": inv.sandbox_dwg.display().to_string(),
         "host_binary_configured": host_bin.is_some(),
         "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe to execute Windows .arx/.dll plugins headlessly",
     });
-    let _ = std::fs::remove_dir_all(&sandbox_dir);
+    // Keep staged sandbox files intact on disk so callers/CI can actually inspect or invoke them.
     Ok(staged)
 }
 

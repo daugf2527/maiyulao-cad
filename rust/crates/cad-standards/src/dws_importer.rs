@@ -641,6 +641,14 @@ pub fn check_document_against_standards_with_metrics(
             let key = style.name.to_ascii_lowercase();
             let Some(expected) = std_text_styles.get(&key) else {
                 non_standard_textstyles_count += 1;
+                total_checks += 1;
+                failed_checks += 1;
+                text_style_violations.push(TextStyleViolation {
+                    style_name: style.name.clone(),
+                    property: "standard_membership".to_string(),
+                    expected: "defined_in_standards".to_string(),
+                    actual: "non_standard".to_string(),
+                });
                 continue;
             };
 
@@ -701,6 +709,14 @@ pub fn check_document_against_standards_with_metrics(
             let key = dim.name.to_ascii_lowercase();
             let Some(expected) = std_dim_styles.get(&key) else {
                 non_standard_dimstyles_count += 1;
+                total_checks += 1;
+                failed_checks += 1;
+                dim_style_violations.push(DimStyleViolation {
+                    style_name: dim.name.clone(),
+                    property: "standard_membership".to_string(),
+                    expected: "defined_in_standards".to_string(),
+                    actual: "non_standard".to_string(),
+                });
                 continue;
             };
 
@@ -855,6 +871,43 @@ pub fn check_document_against_standards_with_metrics(
     }
 }
 
+fn entity_matches_where_prop(
+    ent: &acadrust::EntityType,
+    where_prop: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    let common = ent.common();
+    let ent_type = format!("{ent:?}")
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for (k, allowed) in where_prop {
+        if allowed.is_empty() {
+            continue;
+        }
+        let kl = k.trim().to_ascii_lowercase();
+        let actual: String = match kl.as_str() {
+            "layer" => common.layer.trim().to_string(),
+            "linetype" => common.linetype.trim().to_string(),
+            "entity_type" | "type" => ent_type.clone(),
+            "color" | "aci" => match common.color {
+                acadrust::types::Color::Index(i) => i.to_string(),
+                acadrust::types::Color::ByLayer => "bylayer".to_string(),
+                acadrust::types::Color::ByBlock => "byblock".to_string(),
+                _ => "other".to_string(),
+            },
+            _ => return false,
+        };
+        if !allowed
+            .iter()
+            .any(|v| v.trim().eq_ignore_ascii_case(actual.as_str()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn lookup_metric_value(map: &BTreeMap<String, f64>, target: &str) -> Option<f64> {
     if let Some(&v) = map.get(target) {
         return Some(v);
@@ -876,8 +929,24 @@ fn evaluate_single_compliance_rule(
     let effective_equals = rule.equals.clone();
     let severity = rule.effective_severity();
 
-    let metric_opt = lookup_metric_value(extra_metrics, &rule.target)
+    let mut metric_opt = lookup_metric_value(extra_metrics, &rule.target)
         .or_else(|| lookup_metric_value(builtin_metrics, &rule.target));
+
+    // Evaluate declarative `where_prop` filters against document entities when no external metric
+    // was supplied and the rule checks entity-level counts/presence (not external geometric widths/areas).
+    if metric_opt.is_none()
+        && !rule.where_prop.is_empty()
+        && rule.assert_min_width_mm.is_none()
+        && rule.assert_max_width_mm.is_none()
+        && rule.assert_min_area_m2.is_none()
+        && rule.assert_max_area_m2.is_none()
+    {
+        let matched = target_doc
+            .model_space_entities()
+            .filter(|ent| entity_matches_where_prop(ent, &rule.where_prop))
+            .count();
+        metric_opt = Some(matched as f64);
+    }
 
     if let Some(obs_num) = metric_opt {
         let obs_str = format_metric_number(obs_num);

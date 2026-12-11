@@ -1205,7 +1205,6 @@ fn is_qty_header(cell: &str) -> bool {
         || up == "COUNT"
         || up == "TOTAL"
         || up == "NOS"
-        || up == "NO."
         || up.contains("QUANTITY")
 }
 

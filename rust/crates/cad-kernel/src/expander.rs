@@ -464,6 +464,45 @@ pub fn walk_insert_entities<'a, F>(
     visited_blocks.remove(&key_up);
 }
 
+/// Same as [`walk_insert_entities`], but passes the active `visited_blocks` cycle-detection set
+/// through to the visitor callback so recursive callers never have to allocate a fresh empty
+/// `HashSet` (which would disable cycle protection across nested blocks).
+#[allow(clippy::too_many_arguments)]
+pub fn walk_insert_entities_rec<'a, F>(
+    doc: &'a CadDocument,
+    ins: &'a Insert,
+    parent_mat: [f64; 6],
+    parent_layer: &str,
+    depth: usize,
+    max_depth: usize,
+    max_cells: usize,
+    visited_blocks: &mut HashSet<String>,
+    visitor: &mut F,
+) where
+    F: FnMut(&'a EntityType, [f64; 6], &str, usize, &mut HashSet<String>),
+{
+    if depth >= max_depth || ins.block_name.is_empty() {
+        return;
+    }
+    let key_up = ins.block_name.to_ascii_uppercase();
+    if !visited_blocks.insert(key_up.clone()) {
+        return;
+    }
+    if let Some(blk) = resolve_insert_block(doc, ins) {
+        let cells = expand_insert_cells(doc, ins, max_cells);
+        let eff_parent_layer = effective_child_layer(ins.common.layer.as_str(), parent_layer, depth + 1);
+        for cell in cells {
+            let child_mat = compose_mat2d(parent_mat, cell.mat2d);
+            for &eh in &blk.entity_handles {
+                if let Some(sub) = doc.get_entity(eh) {
+                    visitor(sub, child_mat, eff_parent_layer, depth + 1, visited_blocks);
+                }
+            }
+        }
+    }
+    visited_blocks.remove(&key_up);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

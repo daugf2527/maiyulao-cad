@@ -191,6 +191,12 @@ fn shaft_fundamental_dev_um(letter_lower: &str, nominal_mm: f64, grade: u8) -> O
         }
         "b" => Some([-140.0, -140.0, -150.0, -150.0, -160.0, -170.0, -190.0, -220.0, -260.0, -340.0, -480.0, -600.0, -760.0][m_idx]),
         "a" => Some([-270.0, -270.0, -280.0, -290.0, -300.0, -310.0, -340.0, -380.0, -460.0, -660.0, -920.0, -1200.0, -1500.0][m_idx]),
+        "j" => match grade {
+            5 | 6 => Some([-2.0, -2.0, -2.0, -3.0, -4.0, -5.0, -7.0, -9.0, -11.0, -13.0, -16.0, -18.0, -20.0][m_idx]),
+            7 => Some([-4.0, -4.0, -5.0, -6.0, -8.0, -10.0, -12.0, -15.0, -18.0, -22.0, -25.0, -29.0, -32.0][m_idx]),
+            8 => Some([-6.0, -8.0, -10.0, -12.0, -13.0, -15.0, -18.0, -20.0, -25.0, -30.0, -35.0, -40.0, -45.0][m_idx]),
+            _ => None,
+        },
         "k" => {
             if (4..=7).contains(&grade) {
                 Some([0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0, 5.0][m_idx])
@@ -300,27 +306,41 @@ pub fn solve_iso286_zone(nominal_mm: f64, zone: &str) -> Option<Iso286ZoneResult
         }
     } else {
         // Hole: uppercase A..U
-        let shaft_dev = shaft_fundamental_dev_um(&ll, nominal_mm, grade)?;
-        if matches!(ll.as_str(), "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h") {
-            let ei = -shaft_dev;
-            (ei + it_um, ei)
-        } else {
-            // ISO 286-1 delta rule:
-            // K, M, N for grades <= 8 (except N9..N18 where ES=0 for >3mm); P..ZC for grades <= 7
-            let delta = if (matches!(ll.as_str(), "k" | "m" | "n") && grade <= 8)
-                || (matches!(ll.as_str(), "p" | "r" | "s" | "t" | "u") && grade <= 7)
-            {
-                let prev_it = iso286_it_um(nominal_mm, grade.saturating_sub(1)).unwrap_or(it_um);
-                it_um - prev_it
-            } else {
-                0.0
-            };
-            let es = if ll == "n" && grade > 8 && nominal_mm > 3.0 {
-                0.0
-            } else {
-                -shaft_dev + delta
+        if ll == "j" {
+            let m_idx = MAIN_UPPER_MM
+                .iter()
+                .position(|&hi| nominal_mm <= hi)
+                .unwrap_or(12);
+            let es = match grade {
+                6 => [2.0, 5.0, 5.0, 6.0, 8.0, 10.0, 13.0, 16.0, 18.0, 22.0, 25.0, 29.0, 33.0][m_idx],
+                7 => [4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 18.0, 22.0, 26.0, 30.0, 36.0, 39.0, 43.0][m_idx],
+                8 => [6.0, 10.0, 12.0, 15.0, 20.0, 24.0, 28.0, 34.0, 41.0, 47.0, 55.0, 60.0, 66.0][m_idx],
+                _ => return None,
             };
             (es, es - it_um)
+        } else {
+            let shaft_dev = shaft_fundamental_dev_um(&ll, nominal_mm, grade)?;
+            if matches!(ll.as_str(), "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h") {
+                let ei = -shaft_dev;
+                (ei + it_um, ei)
+            } else {
+                // ISO 286-1 delta rule:
+                // K, M, N for grades <= 8 (except N9..N18 where ES=0 for >3mm); P..ZC for grades <= 7
+                let delta = if (matches!(ll.as_str(), "k" | "m" | "n") && grade <= 8)
+                    || (matches!(ll.as_str(), "p" | "r" | "s" | "t" | "u") && grade <= 7)
+                {
+                    let prev_it = iso286_it_um(nominal_mm, grade.saturating_sub(1)).unwrap_or(it_um);
+                    it_um - prev_it
+                } else {
+                    0.0
+                };
+                let es = if ll == "n" && grade > 8 && nominal_mm > 3.0 {
+                    0.0
+                } else {
+                    -shaft_dev + delta
+                };
+                (es, es - it_um)
+            }
         }
     };
 
@@ -2036,6 +2056,17 @@ pub fn extract_pmi_from_doc(
     }
 
     // Apply GB/T 1804 / ISO 2768 general tolerance table to every untoleranced dimension
+    // Fall back to user-confirmed `--context general_standard` when sheet text lacks a general tolerance note.
+    if general_tolerance_spec.is_none() {
+        if let Some(ctx_std) =
+            crate::v7_bridge::active_project_context().and_then(|c| c.general_standard)
+        {
+            if let Some(spec) = parse_general_tolerance_spec(&ctx_std) {
+                general_tolerance_spec = Some(spec);
+            }
+        }
+    }
+
     let mut general_toleranced_dims: Vec<GeneralTolerancedDim> = Vec::new();
     if let Some(ref spec) = general_tolerance_spec {
         let cls_ch = spec.linear_class.chars().next().unwrap_or('m');

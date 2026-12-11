@@ -976,15 +976,35 @@ pub fn collect_scene_ambiguities_into(
             scene
                 .domain_scores
                 .iter()
+                .filter(|(k, v)| **v > 0.0 && !k.eq_ignore_ascii_case("titleblock"))
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(k, _)| k.as_str())
         });
-        let is_mcad = inferred_domain.map(|d| d.contains("mcad")).unwrap_or(false)
-            || (scene.calibrating_dim_stats.has_untoleranced_dims
+        let domain_lower = inferred_domain.map(|d| d.to_ascii_lowercase());
+        let is_explicit_aec = domain_lower.as_deref().is_some_and(|d| {
+            d == "aec"
+                || d.starts_with("aec_")
+                || d.contains("arch")
+                || d.contains("struct")
+                || d.contains("mep")
+                || d.contains("civil")
+        });
+        let is_struct = domain_lower
+            .as_deref()
+            .is_some_and(|d| d.contains("struct"))
+            || (is_explicit_aec && scene.calibrating_dim_stats.has_concrete_grade_note);
+        let is_explicit_mcad = domain_lower
+            .as_deref()
+            .is_some_and(|d| d == "mcad" || d.contains("mcad") || d.contains("mech"));
+        // Only infer mechanical tolerance elicitation when the drawing is explicitly/highest-scored MCAD,
+        // or when no domain signal exists at all (never hijack AEC/structural drawings!).
+        let is_mcad = is_explicit_mcad
+            || (domain_lower.is_none()
+                && !is_explicit_aec
+                && !scene.calibrating_dim_stats.has_concrete_grade_note
+                && !scene.calibrating_dim_stats.has_seismic_grade_note
+                && scene.calibrating_dim_stats.has_untoleranced_dims
                 && !scene.calibrating_dim_stats.has_general_tolerance_note);
-        let is_struct = inferred_domain
-            .map(|d| d.contains("struct"))
-            .unwrap_or(false);
 
         if is_mcad
             && scene.calibrating_dim_stats.has_untoleranced_dims
@@ -1034,7 +1054,8 @@ pub fn collect_scene_ambiguities_into(
                 priority_score: 80.0,
                 requested_schema: schema,
             });
-        } else if is_struct
+        }
+        if is_struct
             && !scene.calibrating_dim_stats.has_seismic_grade_note
             && context.seismic_grade.is_none()
         {

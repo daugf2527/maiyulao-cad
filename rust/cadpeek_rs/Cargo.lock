@@ -252,6 +252,7 @@ name = "cad-standards"
 version = "11.1.0"
 dependencies = [
  "acadrust",
+ "encoding_rs",
  "regex",
  "serde",
  "serde_json",

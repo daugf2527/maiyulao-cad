@@ -384,7 +384,14 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
                 }
             }
         }
-        let Some((characteristic, symbol)) = char_hit else {
+        // Composite Feature Control Frame: a continuation row starts with an empty characteristic
+        // compartment (e.g. `%%v%%c0.05%%vA`) and inherits the geometric characteristic from row 1.
+        let (characteristic, symbol) = if let Some(hit) = char_hit {
+            (hit.0.to_string(), hit.1.to_string())
+        } else if first.is_empty() && !rows.is_empty() {
+            let prev: &GdtRow = rows.last().unwrap();
+            (prev.characteristic.clone(), prev.symbol.clone())
+        } else {
             continue;
         };
 
@@ -408,8 +415,8 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
         }
 
         rows.push(GdtRow {
-            characteristic: characteristic.to_string(),
-            symbol: symbol.to_string(),
+            characteristic,
+            symbol,
             diameter_zone,
             tolerance_value: tol_num,
             raw_tolerance: tol_decoded.trim().to_string(),

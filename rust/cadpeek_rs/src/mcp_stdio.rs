@@ -2216,6 +2216,11 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
 
 fn tool_cad_axes(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let grid = aec::extract_axis_grid_rs(file, layout, !no_rotate)?;
@@ -2249,15 +2254,34 @@ fn tool_cad_axes(args: &Value) -> Result<Value, String> {
             }
         }
     }
+    if let (Some(obj), Some(ctx_val)) = (
+        val.as_object_mut(),
+        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+    ) {
+        obj.insert("context_applied".into(), ctx_val);
+    }
     Ok(val)
 }
 
 fn tool_cad_cross_check(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let rep = aec::cross_check_schedule_rs(file, layout, !no_rotate)?;
-    serde_json::to_value(&rep).map_err(|e| format!("Failed serializing cross_check result: {e}"))
+    let mut val = serde_json::to_value(&rep)
+        .map_err(|e| format!("Failed serializing cross_check result: {e}"))?;
+    if let (Some(obj), Some(ctx_val)) = (
+        val.as_object_mut(),
+        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+    ) {
+        obj.insert("context_applied".into(), ctx_val);
+    }
+    Ok(val)
 }
 
 fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
@@ -2265,6 +2289,11 @@ fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
     if files.len() < 2 {
         return Err("InvalidArgs: 'files' must contain at least 2 CAD paths".to_string());
     }
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(&files[0]), context_arg.as_deref(), save_context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let base_layers = opt_string_list(args, "base_layers");
@@ -2280,20 +2309,46 @@ fn tool_cad_overlay_check(args: &Value) -> Result<Value, String> {
         clash_tol,
         limit,
     )?;
-    serde_json::to_value(&rep).map_err(|e| format!("Failed serializing overlay_check result: {e}"))
+    let mut val = serde_json::to_value(&rep)
+        .map_err(|e| format!("Failed serializing overlay_check result: {e}"))?;
+    if let (Some(obj), Some(ctx_val)) = (
+        val.as_object_mut(),
+        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+    ) {
+        obj.insert("context_applied".into(), ctx_val);
+    }
+    Ok(val)
 }
 
 fn tool_cad_pmi(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let rep = mcad::extract_pmi_rs(file, layout, !no_rotate)?;
-    serde_json::to_value(&rep).map_err(|e| format!("Failed serializing pmi result: {e}"))
+    let mut val =
+        serde_json::to_value(&rep).map_err(|e| format!("Failed serializing pmi result: {e}"))?;
+    if let (Some(obj), Some(ctx_val)) = (
+        val.as_object_mut(),
+        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+    ) {
+        obj.insert("context_applied".into(), ctx_val);
+    }
+    Ok(val)
 }
 
 fn tool_cad_diff(args: &Value) -> Result<Value, String> {
     let file_a = req_str(args, "file_a")?;
     let file_b = req_str(args, "file_b")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file_b), context_arg.as_deref(), save_context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let tol = args
@@ -2326,6 +2381,12 @@ fn tool_cad_diff(args: &Value) -> Result<Value, String> {
         serde_json::to_value(&res).map_err(|e| format!("Failed serializing diff result: {e}"))?;
     if with_axes {
         attach_axis_locations_to_json(&mut val, file_b, layout, !no_rotate)?;
+    }
+    if let (Some(obj), Some(ctx_val)) = (
+        val.as_object_mut(),
+        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+    ) {
+        obj.insert("context_applied".into(), ctx_val);
     }
     Ok(val)
 }
@@ -2420,6 +2481,11 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
 fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let out = req_str(args, "out")?;
+    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+    let save_context = opt_bool(args, "save_context", false);
+    let (source_file, pack) =
+        v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
+    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
@@ -2455,7 +2521,15 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         !no_rotate,
         allow_lossy_dwg,
     )?;
-    serde_json::to_value(&res).map_err(|e| format!("Failed serializing annotate result: {e}"))
+    let mut val = serde_json::to_value(&res)
+        .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
+    if let (Some(obj), Some(ctx_val)) = (
+        val.as_object_mut(),
+        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack),
+    ) {
+        obj.insert("context_applied".into(), ctx_val);
+    }
+    Ok(val)
 }
 
 // ---------------------------------------------------------------------------

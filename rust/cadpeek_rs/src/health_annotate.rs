@@ -314,12 +314,22 @@ fn resolve_external_asset_exists(raw_path: &str, host_path: &Path) -> bool {
         return true;
     }
     let normalized = trimmed.replace('\\', "/");
+    let raw_p = Path::new(&normalized);
+    if raw_p.is_file() {
+        return true;
+    }
     let parent_dir = host_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    if parent_dir.join(raw_p).is_file() {
+        return true;
+    }
     if let Some(basename) = normalized.rsplit('/').find(|seg| !seg.is_empty()) {
-        for sub in ["images", "Images", "img", "assets", "underlays"] {
+        if parent_dir.join(basename).is_file() {
+            return true;
+        }
+        for sub in ["images", "Images", "img", "assets", "underlays", "pdf", "xrefs"] {
             if parent_dir.join(sub).join(basename).is_file() {
                 return true;
             }
@@ -413,7 +423,9 @@ fn collect_doc_hygiene_counts(
             }
             EntityType::Unknown(_) => {
                 let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
-                    .map(|pf| !pf.polylines.is_empty() || !pf.texts.is_empty())
+                    .map(|pf| {
+                        !pf.is_placeholder && (!pf.polylines.is_empty() || !pf.texts.is_empty())
+                    })
                     .unwrap_or(false);
                 if !has_gfx {
                     unexploded_proxy_count += 1;
@@ -421,9 +433,13 @@ fn collect_doc_hygiene_counts(
             }
             EntityType::Extended(ext) => {
                 if matches!(ext.data, ExtendedEntityData::Proxy(_)) {
-                    let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
-                        .map(|pf| !pf.polylines.is_empty() || !pf.texts.is_empty())
-                        .unwrap_or(false);
+                    let has_gfx =
+                        crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
+                            .map(|pf| {
+                                !pf.is_placeholder
+                                    && (!pf.polylines.is_empty() || !pf.texts.is_empty())
+                            })
+                            .unwrap_or(false);
                     if !has_gfx {
                         unexploded_proxy_count += 1;
                     }

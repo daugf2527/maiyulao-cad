@@ -208,7 +208,7 @@ pub fn detect_declared_unit_vote_from_texts<'a>(
             return Some((5, "centimeters", 1e-2, 1e-4));
         }
         if dm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
-            return Some((13, "decimeters", 1e-1, 1e-2));
+            return Some((14, "decimeters", 1e-1, 1e-2));
         }
         if in_re.as_ref().is_some_and(|r| r.is_match(cl)) {
             return Some((1, "inches", 0.0254, 0.0254 * 0.0254));

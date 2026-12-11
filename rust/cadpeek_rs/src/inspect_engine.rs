@@ -2924,15 +2924,14 @@ pub fn apply_inspect_token_budget(
     }
 
     // Step 3: If still over budget, prune optional v7 enrichments, secondary count maps, and bulky raw title_block arrays
-    // while strictly preserving title_block structured fields, bboxes, degraded_reasons & calibrated_scale.
+    // while strictly preserving title_block structured fields, bboxes, degraded_reasons, calibrated_scale,
+    // and interactive elicitation/context_applied contracts.
     for opt_field in [
         "dynamic_blocks",
         "evaluated_fields",
         "vertical_classes",
         "annotative_scale",
         "exploded_stroke_text",
-        "elicitation",
-        "context_applied",
     ] {
         if cur_len(obj) <= max_bytes {
             break;

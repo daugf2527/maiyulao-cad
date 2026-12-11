@@ -688,12 +688,14 @@ fn resolve_entity_color(
         Color::ByBlock => parent_color,
         Color::Index(0) => parent_color,
         Color::ByLayer | Color::None => {
-            let aci = layer_states
-                .get(eff_layer_lower)
-                .map(|ls| ls.aci)
-                .unwrap_or(7)
-                .clamp(1, 255) as u8;
-            ResolvedColor::Aci(aci)
+            if let Some(ls) = layer_states.get(eff_layer_lower) {
+                if let Some((r, g, b)) = ls.true_color {
+                    return ResolvedColor::Rgb([r, g, b]);
+                }
+                ResolvedColor::Aci(ls.aci.clamp(1, 255) as u8)
+            } else {
+                ResolvedColor::Aci(7)
+            }
         }
         Color::Index(idx) => ResolvedColor::Aci(idx),
         Color::Rgb { r, g, b } => ResolvedColor::Rgb([r, g, b]),

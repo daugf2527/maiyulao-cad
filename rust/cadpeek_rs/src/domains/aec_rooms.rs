@@ -340,12 +340,18 @@ fn poly_signed_area(pts: &[[f64; 2]]) -> f64 {
     if pts.len() < 3 {
         return 0.0;
     }
+    // Shift by first vertex to prevent catastrophic cancellation on large geodetic coords (e.g., CGCS2000).
+    let (ox, oy) = (pts[0][0], pts[0][1]);
     let mut sum = 0.0_f64;
     let n = pts.len();
     for i in 0..n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
-        sum += a[0] * b[1] - b[0] * a[1];
+        let ax = a[0] - ox;
+        let ay = a[1] - oy;
+        let bx = b[0] - ox;
+        let by = b[1] - oy;
+        sum += ax * by - bx * ay;
     }
     0.5 * sum
 }
@@ -384,17 +390,22 @@ fn poly_centroid(pts: &[[f64; 2]]) -> [f64; 2] {
         let bb = poly_bbox(pts);
         return [0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])];
     }
+    let (ox, oy) = (pts[0][0], pts[0][1]);
     let mut cx = 0.0_f64;
     let mut cy = 0.0_f64;
     let n = pts.len();
     for i in 0..n {
         let p0 = pts[i];
         let p1 = pts[(i + 1) % n];
-        let cross = p0[0] * p1[1] - p1[0] * p0[1];
-        cx += (p0[0] + p1[0]) * cross;
-        cy += (p0[1] + p1[1]) * cross;
+        let x0 = p0[0] - ox;
+        let y0 = p0[1] - oy;
+        let x1 = p1[0] - ox;
+        let y1 = p1[1] - oy;
+        let cross = x0 * y1 - x1 * y0;
+        cx += (x0 + x1) * cross;
+        cy += (y0 + y1) * cross;
     }
-    [cx / (6.0 * a), cy / (6.0 * a)]
+    [ox + cx / (6.0 * a), oy + cy / (6.0 * a)]
 }
 
 #[inline]
@@ -872,7 +883,12 @@ fn extract_planar_minimal_faces(
     faces
 }
 
-fn format_room_axis_location(grid: &AxisGrid, centroid: [f64; 2], bbox: [f64; 4]) -> Option<String> {
+fn format_room_axis_location(
+    grid: &AxisGrid,
+    centroid: [f64; 2],
+    bbox: [f64; 4],
+    mm_to_unit: f64,
+) -> Option<String> {
     if !grid.has_grid() {
         return None;
     }
@@ -884,7 +900,7 @@ fn format_room_axis_location(grid: &AxisGrid, centroid: [f64; 2], bbox: [f64; 4]
         }
         let mut sorted: Vec<&crate::domains::aec::AxisLine> = axes.iter().collect();
         sorted.sort_by(|a, b| a.coord.total_cmp(&b.coord));
-        let tol = ((hi - lo) * 0.25).max(300.0);
+        let tol = ((hi - lo) * 0.25).max(300.0 * mm_to_unit);
         let left = sorted
             .iter()
             .rev()
@@ -953,8 +969,22 @@ pub fn extract_virtual_rooms_from_doc(
     }
     let note_unit_to_mm = crate::detect_declared_unit_from_texts(pre_texts.iter().map(|s| s.as_str()))
         .map(|(_, _, len_to_m, _, _)| len_to_m * 1000.0);
-    let (unit_to_mm, unit_inferred) =
-        infer_unit_to_mm(&scale_ctx, !pre_texts.is_empty(), note_unit_to_mm);
+    let ctx_unit_to_mm = crate::v7_bridge::active_project_context()
+        .and_then(|c| c.base_unit)
+        .and_then(|u| match u.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeter" | "millimeters" => Some(1.0),
+            "cm" | "centimeter" | "centimeters" => Some(10.0),
+            "dm" | "decimeter" | "decimeters" => Some(100.0),
+            "m" | "meter" | "meters" => Some(1000.0),
+            "in" | "inch" | "inches" => Some(25.4),
+            "ft" | "foot" | "feet" => Some(304.8),
+            _ => None,
+        });
+    let (unit_to_mm, unit_inferred) = if let Some(u_mm) = ctx_unit_to_mm {
+        (u_mm, false)
+    } else {
+        infer_unit_to_mm(&scale_ctx, !pre_texts.is_empty(), note_unit_to_mm)
+    };
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let area_to_m2 = (unit_to_mm / 1000.0).powi(2);
 
@@ -2262,7 +2292,8 @@ pub fn extract_virtual_rooms_from_doc(
             }
         }
 
-        let axis_location = axis_grid.and_then(|g| format_room_axis_location(g, centroid, bb));
+        let axis_location =
+            axis_grid.and_then(|g| format_room_axis_location(g, centroid, bb, mm_to_unit));
         let area_m2 = Some(r3(kr.net_area * area_to_m2));
 
         virtual_rooms.push(VirtualRoom {

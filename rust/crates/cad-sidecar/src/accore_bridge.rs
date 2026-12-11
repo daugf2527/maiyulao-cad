@@ -310,8 +310,13 @@ pub fn build_accore_invocation(
     }
     if config.save_sandbox_copy {
         lines.push("QSAVE".to_string());
+        lines.push("QUIT".to_string());
+    } else {
+        // When a drawing is modified without saving, AutoCAD prompts
+        // "Really want to discard all changes? <N>" on QUIT; feed "Y" to avoid hanging.
+        lines.push("QUIT".to_string());
+        lines.push("Y".to_string());
     }
-    lines.push("QUIT".to_string());
 
     let script_contents = format!("{}\n", lines.join("\n"));
     let script_path = sandbox_dir.join("run.scr");
