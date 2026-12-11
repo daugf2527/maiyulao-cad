@@ -13,10 +13,10 @@ use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
 use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
-    extract_design_notes_rs, extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc,
-    maybe_trim_heap, ocs_xy, resolve_active_layout, rot_xy, search_file_rs, BBoxDict,
-    DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem, TextItem,
-    TitleBlockInfo,
+    extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
+    load_cad_doc, maybe_trim_heap, ocs_xy, resolve_active_layout, rot_xy, search_file_rs,
+    BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
+    TextItem, TitleBlockInfo,
 };
 use acadrust::{CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType, Handle, Vector3};
 use rayon::prelude::*;
@@ -1424,6 +1424,18 @@ pub fn detect_frames_from_loaded(
     let text_tree = RTree::bulk_load(text_rtree_items);
 
     let mut frames: Vec<FrameInfo> = Vec::new();
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let text_style_fonts: HashMap<String, (String, String)> = doc
+        .text_styles
+        .iter()
+        .map(|ts| {
+            (
+                ts.name.to_ascii_lowercase(),
+                (ts.font_file.clone(), ts.big_font_file.clone()),
+            )
+        })
+        .collect();
+    let mut pslg_budget_capped = false;
     for cand in deduped {
         let (xmin, ymin, xmax, ymax) = cand.bbox;
         let w = xmax - xmin;
@@ -1491,7 +1503,22 @@ pub fn detect_frames_from_loaded(
             width: w,
             height: h,
         };
-        let matched_tb = extract_title_block_rs(&frame_texts, &frame_grid_tables, Some(&frame_bbox_dict));
+        let matched_tb = extract_title_block_layered_rs(
+            doc,
+            &decode_ctx,
+            &ents,
+            &layer_states,
+            &text_style_fonts,
+            &blk_bboxes,
+            &frame_texts,
+            &frame_grid_tables,
+            &frame_native_tables,
+            Some(&frame_bbox_dict),
+            do_rot,
+            cos_a,
+            sin_a,
+            &mut pslg_budget_capped,
+        );
 
         // Require >= 1.5% extent for general frames, or a verified title block when raw terrain inflates smart_area.
         // Repeated topologically-closed border-block inserts (e.g. elongated A1x3/A1x4 road profile sheets)

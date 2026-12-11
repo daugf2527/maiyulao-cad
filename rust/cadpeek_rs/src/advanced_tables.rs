@@ -1647,33 +1647,38 @@ fn build_bounded_grid_with_merges(
 
 
 // ---------------------------------------------------------------------------
-// Case 2: OLE2 CFB (`cfb` crate) + BIFF5/BIFF8 `.xls` (`calamine::Xls`)
+// Case 2: OLE2 CFB (`acadrust::compound_file`) + BIFF5/BIFF8 `.xls` (`calamine::Xls`)
 // ---------------------------------------------------------------------------
+
+fn collect_compound_streams(
+    storage: &acadrust::compound_file::CompoundStorage,
+    out: &mut Vec<(String, Vec<u8>)>,
+) {
+    for entry in &storage.entries {
+        match entry {
+            acadrust::compound_file::CompoundEntry::Storage(sub) => {
+                collect_compound_streams(sub, out);
+            }
+            acadrust::compound_file::CompoundEntry::Stream(st) => {
+                let mut buf = st.content.encode();
+                if buf.len() > MAX_CFB_STREAM_BYTES {
+                    buf.truncate(MAX_CFB_STREAM_BYTES);
+                }
+                out.push((st.name.clone(), buf));
+            }
+        }
+    }
+}
 
 fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     if data.len() < 512 || data.len() > crate::DEFAULT_MAX_OLE_BYTES || !data.starts_with(&CFB_MAGIC)
     {
         return None;
     }
-    let mut comp = cfb::CompoundFile::open(Cursor::new(data)).ok()?;
-    let paths: Vec<(String, String)> = comp
-        .walk()
-        .filter(|e| e.is_stream())
-        .map(|e| (e.path().to_string_lossy().into_owned(), e.name().to_string()))
-        .collect();
-    let mut out = Vec::with_capacity(paths.len());
-    for (full_path, name) in paths {
-        if let Ok(stream) = comp.open_stream(&full_path) {
-            let mut buf = Vec::new();
-            if stream
-                .take(MAX_CFB_STREAM_BYTES as u64)
-                .read_to_end(&mut buf)
-                .is_ok()
-            {
-                out.push((name, buf));
-            }
-        }
-    }
+    let payload = acadrust::compound_file::StructuredStoragePayload::decode(data);
+    let comp = payload.compound_file?;
+    let mut out = Vec::new();
+    collect_compound_streams(&comp.root, &mut out);
     Some(out)
 }
 
@@ -2789,14 +2794,26 @@ mod tests {
         cursor.into_inner()
     }
 
-    /// Wrap a raw BIFF8 Workbook stream inside a valid OLE2 CFB container via `cfb::CompoundFile`.
+    /// Wrap a raw BIFF8 Workbook stream inside a valid OLE2 CFB container via `acadrust::compound_file`.
     fn wrap_biff8_in_cfb(workbook_stream: &[u8]) -> Vec<u8> {
-        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
-        {
-            let mut s = comp.create_stream("/Workbook").unwrap();
-            s.write_all(workbook_stream).unwrap();
+        use acadrust::compound_file::{
+            BinaryRecord, CompoundEntry, CompoundFile, CompoundStorage, CompoundStream,
+            CompoundStreamContent,
+        };
+        let mut root = CompoundStorage::root();
+        root.entries.push(CompoundEntry::Stream(CompoundStream {
+            name: "Workbook".to_string(),
+            class_id: [0; 16],
+            state_bits: 0,
+            creation_time: 0,
+            modified_time: 0,
+            content: CompoundStreamContent::Binary(BinaryRecord::split(workbook_stream, 4096)),
+        }));
+        CompoundFile {
+            root,
+            ..CompoundFile::default()
         }
-        comp.into_inner().into_inner()
+        .encode()
     }
 
     #[test]

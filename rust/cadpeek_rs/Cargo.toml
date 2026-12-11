@@ -41,20 +41,17 @@ cad-plugin-api = { path = "../crates/cad-plugin-api" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
 calamine = { version = "0.40", features = ["chrono"] }
-cfb = "0.17"
 clap = { version = "4", features = ["derive"], optional = true }
 encoding_rs = "0.8"
 flate2 = "1"
 fontdue = "0.9"
 i_overlay = { version = "9.3", features = ["allow_multithreading"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
-jpeg-encoder = "0.6"
 krilla = "0.8.2"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"], optional = true }
 quick-xml = { version = "0.42", features = ["encoding"] }
 rayon = "1.10"
 regex = "1"
-robust = "1"
 rstar = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

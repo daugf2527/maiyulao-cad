@@ -15,7 +15,6 @@ use crate::{rot_xy, ProbeInfo};
 use acadrust::types::Transparency;
 use acadrust::{CadDocument, Color, Handle};
 use fontdue::{Font, FontSettings, Metrics};
-use jpeg_encoder::{ColorType, Encoder};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -1116,87 +1115,7 @@ pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
     None
 }
 
-pub(crate) fn elems_to_dash_vec(elems: &[f64], px_per_unit: f64) -> Option<Vec<f32>> {
-    if elems.len() < 2 || !px_per_unit.is_finite() || px_per_unit <= 0.0 {
-        return None;
-    }
-    let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
-    for &v in elems {
-        if !v.is_finite() {
-            return None;
-        }
-        let is_dash = v >= 0.0;
-        let is_dot = v == 0.0;
-        let alen = v.abs();
-        if let Some(last) = norm.last_mut() {
-            if last.0 == is_dash {
-                last.2 += alen;
-                last.1 = last.1 && is_dot;
-                continue;
-            }
-        }
-        norm.push((is_dash, is_dot, alen));
-    }
-    // All pen-down (or all pen-up) definitions have no dash/gap alternation -> solid line.
-    if norm.len() < 2 {
-        return None;
-    }
-    if !norm[0].0 {
-        let first = norm.remove(0);
-        norm.push(first);
-    }
-    if norm.len() % 2 == 1 {
-        let tail = norm.last().map(|x| x.2).unwrap_or(1.0);
-        norm.push((false, false, tail.max(0.5)));
-    }
-    let min_nz_world = norm
-        .iter()
-        .filter(|x| !x.1 && x.2 > 1e-9)
-        .map(|x| x.2)
-        .fold(f64::INFINITY, f64::min);
-    let dot_world = if min_nz_world.is_finite() {
-        min_nz_world * 0.24
-    } else {
-        0.25
-    };
-    let mut raw: Vec<(bool, f64)> = Vec::with_capacity(norm.len());
-    for &(is_dash, is_dot, alen) in &norm {
-        let w = if is_dot { dot_world } else { alen };
-        raw.push((is_dash && is_dot, w * px_per_unit));
-    }
-    let period: f64 = raw.iter().map(|x| x.1).sum();
-    let max_gap: f64 = raw
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 1)
-        .map(|(_, &(_, v))| v)
-        .fold(0.0_f64, f64::max);
-    // Honor physical dash/gap scale without forcing sub-pixel or mega-period lines to become dashed:
-    // - period < 0.45 or max_gap < 0.15: gaps coalesce under stroke ink -> visually solid in AutoCAD
-    // - period > 10_000: single dash dwarfs an entire A3/4K page -> effectively solid
-    if !period.is_finite() || period < 0.45 || period > 10_000.0 || max_gap < 0.15 {
-        return None;
-    }
-    let mut arr: Vec<f32> = Vec::with_capacity(raw.len());
-    for (idx, &(is_dot, v)) in raw.iter().enumerate() {
-        let is_gap = idx % 2 == 1;
-        let val = if is_dot {
-            (v as f32).clamp(0.45, 1.5)
-        } else if is_gap {
-            (v as f32).max(0.15)
-        } else {
-            (v as f32).max(0.25)
-        };
-        arr.push(val);
-    }
-    if arr.len() >= 2 && arr.len() % 2 == 0 && arr.iter().all(|v| v.is_finite() && *v > 0.0) {
-        Some(arr)
-    } else {
-        None
-    }
-}
-
-/// Vector-medium linetype dash resolver (PDF / SVG) obeying the AutoCAD 4-variable linetype
+/// Vector-medium linetype dash resolver (PDF / SVG / PNG / Tiles) obeying the AutoCAD 4-variable linetype
 /// protocol (`$LTSCALE`, `$CELTSCALE`, `$PSLTSCALE`, `$MEASUREMENT`) and physical stroke-gap
 /// resolvability (`max_gap_pt > max(0.03 pt, 0.35 * stroke_width_pt)` and `cycles <= 10_000`).
 #[allow(clippy::too_many_arguments)]
@@ -1371,44 +1290,6 @@ fn elems_to_vector_dash_vec(
     None
 }
 
-/// Authoritative linetype dash resolver shared across PDF, raster PNG, SVG, and tile backends.
-/// When `lt_lower` is defined in the drawing's `LTYPE` table (`linetypes`), its definition is
-/// strictly authoritative (empty or all-positive definitions ALWAYS stay `None` = solid, never
-/// falling through to name heuristics). Name fallback runs ONLY for missing/external linetypes.
-pub(crate) fn resolve_linetype_dash(
-    linetypes: &HashMap<String, Vec<f64>>,
-    lt_lower: &str,
-    px_per_unit: f64,
-    fallback_scale: f32,
-) -> Option<Vec<f32>> {
-    let trimmed = lt_lower.trim();
-    if trimmed.is_empty()
-        || trimmed == "continuous"
-        || trimmed == "continous"
-        || trimmed == "solid"
-        || trimmed == "bylayer"
-        || trimmed == "byblock"
-    {
-        return None;
-    }
-    if let Some(elems) = linetypes.get(trimmed) {
-        return elems_to_dash_vec(elems, px_per_unit);
-    }
-    let base = strip_linetype_xref_prefix(trimmed);
-    if base != trimmed {
-        if let Some(elems) = linetypes.get(base) {
-            return elems_to_dash_vec(elems, px_per_unit);
-        }
-    }
-    name_fallback_dash_px(trimmed).map(|v| {
-        if (fallback_scale - 1.0).abs() <= 1e-6 {
-            v
-        } else {
-            v.into_iter().map(|x| x * fallback_scale).collect()
-        }
-    })
-}
-
 /// Wrap MTEXT raw content into visual lines matching `render_file_ex` line-breaking.
 /// Delegates decoding & stacking directly to `DocDecodeCtx::strip_mtext` so document `$DWGCODEPAGE`,
 /// SHX glyph tables, and `StackingType::Limit` separators stay 100% consistent (`P1-8`).
@@ -1535,6 +1416,45 @@ pub(crate) fn expand_single_line_tabs(text: &str, max_chars: usize) -> Vec<char>
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
 /// Compute the visual pixel bounds & render single-line styled text with `fontdue`.
+/// Unified `tiny-skia` stroke dash resolver shared by `render.rs` and `tiles.rs`,
+/// honoring `$PSLTSCALE` (`paper_space_linetype_scaling`) and `$MEASUREMENT` (`measurement_metric`).
+pub(crate) fn resolve_ir_skia_dash(
+    ir: &RichSceneIR,
+    style: &StyleEntry,
+    force_solid: bool,
+    explicit_dash_px: Option<[f32; 2]>,
+    px_scale: f64,
+    stroke_w: f32,
+) -> Option<StrokeDash> {
+    if let Some([a, b]) = explicit_dash_px {
+        return StrokeDash::new(vec![a, b], 0.0);
+    }
+    if force_solid {
+        return None;
+    }
+    resolve_linetype_dash_vector(
+        &ir.linetypes,
+        style.linetype_name.as_str(),
+        style.world_lt_scale(),
+        px_scale,
+        stroke_w,
+        0.0,
+        ir.paper_space_linetype_scaling,
+        ir.measurement_metric,
+        1.0,
+    )
+    .and_then(|arr| StrokeDash::new(arr, 0.0))
+}
+
+/// Shared RGB8 -> JPEG encoder powered by `image::codecs::jpeg::JpegEncoder` (eliminates duplicate `jpeg-encoder` crate).
+pub(crate) fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(65536);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    enc.encode(rgb, w, h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("jpeg encode failed: {e}"))?;
+    Ok(buf)
+}
+
 impl<'a> RasterEmitter<'a> {
     fn new(
         ir: &'a RichSceneIR,
@@ -1688,15 +1608,14 @@ impl<'a> RasterEmitter<'a> {
         force_solid: bool,
         explicit_dash_px: Option<[f32; 2]>,
     ) -> Option<StrokeDash> {
-        if let Some([a, b]) = explicit_dash_px {
-            return StrokeDash::new(vec![a, b], 0.0);
-        }
-        if force_solid {
-            return None;
-        }
-        let eff_scale = style.world_lt_scale() * self.vp.scale;
-        resolve_linetype_dash(&self.ir.linetypes, style.linetype_name.as_str(), eff_scale, 1.0)
-            .and_then(|arr| StrokeDash::new(arr, 0.0))
+        resolve_ir_skia_dash(
+            self.ir,
+            style,
+            force_solid,
+            explicit_dash_px,
+            self.vp.scale,
+            self.stroke_w,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2750,11 +2669,7 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
     let max_bytes = max_kb * 1024;
     let mut best = Vec::new();
     for &q in &[84u8, 76, 68, 60, 52, 44, 36, 28] {
-        let mut buf = Vec::with_capacity(65536);
-        let enc = Encoder::new(&mut buf, q);
-        enc.encode(&rgb, w, h, ColorType::Rgb)
-            .map_err(|e| format!("jpeg encode failed: {e}"))?;
-        best = buf;
+        best = encode_rgb_jpeg(&rgb, w as u32, h as u32, q)?;
         if max_bytes == 0 || best.len() <= max_bytes {
             break;
         }
@@ -2775,11 +2690,7 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
             }
         }
         for &q in &[56u8, 44, 32] {
-            let mut buf = Vec::with_capacity(65536);
-            let enc = Encoder::new(&mut buf, q);
-            enc.encode(&ds, nw as u16, nh as u16, ColorType::Rgb)
-                .map_err(|e| format!("jpeg encode failed: {e}"))?;
-            best = buf;
+            best = encode_rgb_jpeg(&ds, nw as u32, nh as u32, q)?;
             if best.len() <= max_bytes {
                 break;
             }

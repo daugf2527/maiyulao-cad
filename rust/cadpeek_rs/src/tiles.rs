@@ -8,7 +8,7 @@
 
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::render::{
-    cached_shx_registry, load_cached_doc, resolve_linetype_dash, PaletteLut, ThemeMode,
+    cached_shx_registry, load_cached_doc, PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichFillRule, RichPrimitive,
@@ -19,7 +19,6 @@ use crate::{is_finite_box, rot_xy};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 use fontdue::{Font, Metrics};
-use jpeg_encoder::{ColorType, Encoder};
 use rayon::prelude::*;
 use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -1479,15 +1478,14 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         force_solid: bool,
         explicit_dash_px: Option<[f32; 2]>,
     ) -> Option<StrokeDash> {
-        if let Some([a, b]) = explicit_dash_px {
-            return StrokeDash::new(vec![a, b], 0.0);
-        }
-        if force_solid {
-            return None;
-        }
-        let eff_scale = style.world_lt_scale() * self.proj.px_scale();
-        resolve_linetype_dash(&self.ir.linetypes, style.linetype_name.as_str(), eff_scale, 1.0)
-            .and_then(|arr| StrokeDash::new(arr, 0.0))
+        crate::render::resolve_ir_skia_dash(
+            self.ir,
+            style,
+            force_solid,
+            explicit_dash_px,
+            self.proj.px_scale(),
+            self.stroke_w,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1821,7 +1819,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         }
         let px_h = px_h.clamp(3.0, 96.0);
         let quant_h = (px_h.round() as u16).clamp(3, 96);
-        let wf = (width_factor as f32).clamp(0.35, 1.8);
+        let wf = ((width_factor as f32) * 0.78).clamp(0.25, 1.5);
         let (base_x, base_y) = self.proj.to_px(wx, wy);
         let (tw, th) = self.proj.dims();
         let w = tw as i32;
@@ -1839,11 +1837,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         let cos_r = eff_rot.cos() as f32;
         let sin_r = eff_rot.sin() as f32;
 
-        let chars: Vec<char> = text
-            .chars()
-            .take(512)
-            .take_while(|&c| c != '\r' && c != '\n')
-            .collect();
+        let chars = crate::render::expand_single_line_tabs(text, 512);
         if chars.is_empty() {
             return;
         }
@@ -1947,7 +1941,7 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         if underlined && total_w > 1.5 {
             let ux0 = -total_w * align_x;
             let ux1 = ux0 + total_w;
-            let uy = y_shift + (px_h * 0.14).max(1.2);
+            let uy = y_shift + (px_h * 0.12).max(1.0);
             let (sx0, sy0) = if rotated {
                 (
                     base_x + ux0 * cos_r - uy * sin_r,
@@ -2245,8 +2239,8 @@ fn encode_tile_bytes(pixmap: &Pixmap, format: &str) -> Result<Vec<u8>, String> {
             .encode_png()
             .map_err(|e| format!("tile png encode failed: {e}"))
     } else {
-        let w = pixmap.width() as u16;
-        let h = pixmap.height() as u16;
+        let w = pixmap.width();
+        let h = pixmap.height();
         let src = pixmap.data();
         let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
         for px in src.chunks_exact(4) {
@@ -2254,11 +2248,8 @@ fn encode_tile_bytes(pixmap: &Pixmap, format: &str) -> Result<Vec<u8>, String> {
             rgb.push(px[1]);
             rgb.push(px[2]);
         }
-        let mut buf = Vec::with_capacity(32768);
-        Encoder::new(&mut buf, 84)
-            .encode(&rgb, w, h, ColorType::Rgb)
-            .map_err(|e| format!("tile jpeg encode failed: {e}"))?;
-        Ok(buf)
+        crate::render::encode_rgb_jpeg(&rgb, w, h, 84)
+            .map_err(|e| format!("tile {e}"))
     }
 }
 

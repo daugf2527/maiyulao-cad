@@ -159,8 +159,21 @@ pub fn extract_dynamic_block_instance(
     let mut flip_labels: HashMap<i32, (String, String)> = HashMap::new();
     let mut flip_handles: HashMap<Handle, bool> = HashMap::new();
 
-    // 1. Collect parameter metadata from BlockEvaluationGraph nodes first so we
-    //    know node_id -> handle mappings, flip state labels, and alignment params.
+    // 0. Query authoritative `acadrust::CadDocument::dynamic_block_properties` FIRST
+    //    (handles uniform scaling, FlipAction-reflected rotations, constraints, user params).
+    //    Manual graph evaluation below only fills parameters not already resolved upstream.
+    let upstream_props_by_handle: HashMap<Handle, _> = def_handle
+        .and_then(|def_h| doc.dynamic_block_properties(def_h, Some(insert.common.handle)).ok())
+        .map(|props| {
+            props
+                .into_iter()
+                .map(|p| (p.parameter_handle, p))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Collect parameter metadata from BlockEvaluationGraph nodes so we know
+    //    node_id -> handle mappings, flip state labels, lookup/property tables, and fallback values.
     let mut lookup_params: Vec<(Handle, &BlockLookupParameter)> = Vec::new();
     let mut lookup_actions: HashMap<i32, &BlockLookupAction> = HashMap::new();
     let mut prop_tables: Vec<(Handle, &BlockPropertiesTable)> = Vec::new();
@@ -172,6 +185,7 @@ pub fn extract_dynamic_block_instance(
             let Some(obj) = doc.objects.get(&node.expression) else {
                 continue;
             };
+            let has_upstream = upstream_props_by_handle.contains_key(&node.expression);
             match obj {
                 ObjectType::BlockVisibilityParameter(v) => {
                     record_visibility_meta(
@@ -203,54 +217,69 @@ pub fn extract_dynamic_block_instance(
                         param_name_to_node.insert(v.name.clone(), v.eval_node_id);
                     }
                     DynamicBlockData::LinearParameter(p) => {
-                        let val = evaluate_linear_parameter(doc, insert, p);
                         let nid = p.parameter.parameter.element.eval.node_id;
-                        record_param(
-                            &p.distance_name,
-                            node.expression,
-                            nid,
-                            DynamicParamValue::Real(val),
-                            &mut parameters,
-                            &mut node_values,
-                            &mut handle_values,
-                            &mut param_handle_to_node,
-                            &mut param_name_to_node,
-                        );
+                        if has_upstream {
+                            param_handle_to_node.insert(node.expression, nid);
+                            param_name_to_node.insert(p.distance_name.clone(), nid);
+                        } else {
+                            let val = evaluate_linear_parameter(doc, insert, p);
+                            record_param(
+                                &p.distance_name,
+                                node.expression,
+                                nid,
+                                DynamicParamValue::Real(val),
+                                &mut parameters,
+                                &mut node_values,
+                                &mut handle_values,
+                                &mut param_handle_to_node,
+                                &mut param_name_to_node,
+                            );
+                        }
                     }
                     DynamicBlockData::FlipParameter(p) => {
-                        let flipped = evaluate_flip_parameter(doc, insert, p);
                         let nid = p.parameter.parameter.element.eval.node_id;
                         flip_labels.insert(
                             nid,
                             (p.base_state_label.clone(), p.flipped_state_label.clone()),
                         );
                         flip_handles.insert(node.expression, true);
-                        record_param(
-                            &p.flip_label,
-                            node.expression,
-                            nid,
-                            DynamicParamValue::Bool(flipped),
-                            &mut parameters,
-                            &mut node_values,
-                            &mut handle_values,
-                            &mut param_handle_to_node,
-                            &mut param_name_to_node,
-                        );
+                        if has_upstream {
+                            param_handle_to_node.insert(node.expression, nid);
+                            param_name_to_node.insert(p.flip_label.clone(), nid);
+                        } else {
+                            let flipped = evaluate_flip_parameter(doc, insert, p);
+                            record_param(
+                                &p.flip_label,
+                                node.expression,
+                                nid,
+                                DynamicParamValue::Bool(flipped),
+                                &mut parameters,
+                                &mut node_values,
+                                &mut handle_values,
+                                &mut param_handle_to_node,
+                                &mut param_name_to_node,
+                            );
+                        }
                     }
                     DynamicBlockData::RotationParameter(p) => {
-                        let angle = evaluate_rotation_parameter(doc, insert, p);
                         let nid = p.parameter.parameter.element.eval.node_id;
-                        record_param(
-                            &p.angle_name,
-                            node.expression,
-                            nid,
-                            DynamicParamValue::Real(angle),
-                            &mut parameters,
-                            &mut node_values,
-                            &mut handle_values,
-                            &mut param_handle_to_node,
-                            &mut param_name_to_node,
-                        );
+                        if has_upstream {
+                            param_handle_to_node.insert(node.expression, nid);
+                            param_name_to_node.insert(p.angle_name.clone(), nid);
+                        } else {
+                            let angle = evaluate_rotation_parameter(doc, insert, p);
+                            record_param(
+                                &p.angle_name,
+                                node.expression,
+                                nid,
+                                DynamicParamValue::Real(angle),
+                                &mut parameters,
+                                &mut node_values,
+                                &mut handle_values,
+                                &mut param_handle_to_node,
+                                &mut param_name_to_node,
+                            );
+                        }
                     }
                     DynamicBlockData::XYParameter(p) => {
                         let (xv, yv) = evaluate_xy_parameter(doc, insert, p);
@@ -311,29 +340,26 @@ pub fn extract_dynamic_block_instance(
         }
     }
 
-    // 2. Overlay authoritative values from `CadDocument::dynamic_block_properties`
-    //    (handles uniform scaling, flip-reflected rotations, constraints, user params).
-    if let Some(def_h) = def_handle {
-        if let Ok(props) = doc.dynamic_block_properties(def_h, Some(insert.common.handle)) {
-            for prop in props {
-                let is_flip = flip_handles.contains_key(&prop.parameter_handle);
-                let typed = if is_flip {
-                    match prop.value {
-                        BlockEvalValue::Short(v) => DynamicParamValue::Bool(v != 0),
-                        BlockEvalValue::Long(v) => DynamicParamValue::Bool(v != 0),
-                        other => DynamicParamValue::from_eval_value(&other),
-                    }
-                } else {
-                    DynamicParamValue::from_eval_value(&prop.value)
-                };
-                if let Some(&nid) = param_handle_to_node.get(&prop.parameter_handle) {
-                    node_values.insert(nid, typed.clone());
-                }
-                handle_values.insert(prop.parameter_handle, typed.clone());
-                parameters.insert(prop.name.clone(), typed);
+    // 2. Apply authoritative values from `CadDocument::dynamic_block_properties`
+    for prop in upstream_props_by_handle.into_values() {
+        let is_flip = flip_handles.contains_key(&prop.parameter_handle);
+        let typed = if is_flip {
+            match prop.value {
+                BlockEvalValue::Short(v) => DynamicParamValue::Bool(v != 0),
+                BlockEvalValue::Long(v) => DynamicParamValue::Bool(v != 0),
+                other => DynamicParamValue::from_eval_value(&other),
             }
+        } else {
+            DynamicParamValue::from_eval_value(&prop.value)
+        };
+        if let Some(&nid) = param_handle_to_node.get(&prop.parameter_handle) {
+            node_values.insert(nid, typed.clone());
         }
+        handle_values.insert(prop.parameter_handle, typed.clone());
+        parameters.insert(prop.name.clone(), typed);
+    }
 
+    if def_handle.is_some() {
         // Also check `CadDocument::dynamic_visibility_for_insert` side-view when
         // visibility parameter was stored as a side view rather than in the graph.
         if visibility_state.is_none() {
