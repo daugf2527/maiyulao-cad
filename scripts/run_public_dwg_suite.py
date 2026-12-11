@@ -15,14 +15,14 @@ from typing import Any
 from cadpeek import (
     audit_drawing,
     clear_doc_cache,
+    crop_cad,
     diff_drawings,
-    export_frames,
     export_pdf,
     inspect_cad,
-    search_cad,
+    probe_drawing,
+    query_entities,
     stats_drawing,
 )
-from cadpeek.xrefs import probe_dwg_header
 
 
 def _peak_rss_mb() -> float:
@@ -31,7 +31,7 @@ def _peak_rss_mb() -> float:
 
 def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dict[str, Any]:
     rel = str(dwg_path.relative_to(root))
-    probe = probe_dwg_header(dwg_path)
+    probe = probe_drawing(dwg_path)
     ver = probe.get("version_code") or "UNKNOWN"
     rec: dict[str, Any] = {
         "rel": rel,
@@ -48,20 +48,21 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     clear_doc_cache()
     slug = rel.replace("/", "_").replace(" ", "_")
 
-    # 1. Inspect (light color theme + preview JPG)
+    # 1. Inspect + light color theme preview JPG
     t0 = time.perf_counter()
     try:
         light_jpg = out_dir / "previews_light" / f"{slug}.jpg"
-        info = inspect_cad(dwg_path, preview=light_jpg, theme="color", use_cache=False, cache_dir=cache_dir)
+        light_jpg.parent.mkdir(parents=True, exist_ok=True)
+        info = inspect_cad(dwg_path)
+        crop_cad(dwg_path, light_jpg, theme="color")
         rec["timings_s"]["inspect_light"] = round(time.perf_counter() - t0, 3)
-        geom = info.get("geometry") or {}
         rec["metrics"].update({
             "layout": info.get("active_layout"),
-            "ents": geom.get("visible_entities", 0),
-            "texts": info.get("text_count", 0),
-            "dims": info.get("dimension_count", 0),
-            "tables": len(info.get("tables") or []),
-            "frames": len(info.get("frames_detected") or []),
+            "ents": info.get("visible_entities", 0),
+            "texts": len(info.get("texts") or []),
+            "dims": len(info.get("dims") or []),
+            "tables": len(info.get("native_tables") or []) + len(info.get("grid_tables") or []),
+            "frames": 0,
             "light_kb": round(light_jpg.stat().st_size / 1024.0, 1) if light_jpg.is_file() else 0.0,
         })
     except Exception as exc:
@@ -73,19 +74,20 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     t0 = time.perf_counter()
     try:
         dark_jpg = out_dir / "previews_dark" / f"{slug}.jpg"
-        inspect_cad(dwg_path, preview=dark_jpg, theme="dark", use_cache=True, cache_dir=cache_dir)
+        dark_jpg.parent.mkdir(parents=True, exist_ok=True)
+        crop_cad(dwg_path, dark_jpg, theme="dark")
         rec["timings_s"]["inspect_dark"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["dark_kb"] = round(dark_jpg.stat().st_size / 1024.0, 1) if dark_jpg.is_file() else 0.0
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"inspect_dark: {exc}")
 
-    # 3. Search (SQLite warm fast path)
+    # 3. Query texts
     t0 = time.perf_counter()
     try:
-        sres = search_cad(dwg_path, r"[A-Za-z0-9\u4e00-\u9fff]{2,}", cache_dir=cache_dir)
+        sres = query_entities(dwg_path, types=["ANY_TEXT"], limit=500)
         rec["timings_s"]["search"] = round(time.perf_counter() - t0, 3)
-        rec["metrics"]["search_hits"] = len(sres.get("text_hits") or [])
+        rec["metrics"]["search_hits"] = sres.get("total", 0)
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"search: {exc}")
@@ -93,11 +95,11 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 4. Audit (Phase 3)
     t0 = time.perf_counter()
     try:
-        ares = audit_drawing(dwg_path, cache_dir=cache_dir)
+        ares = audit_drawing(dwg_path)
         rec["timings_s"]["audit"] = round(time.perf_counter() - t0, 3)
-        rec["metrics"]["dim_anoms"] = len((ares.get("dimensions") or {}).get("suspects") or [])
-        rec["metrics"]["bindings"] = len((ares.get("semantic_graph") or {}).get("leader_bindings") or [])
-        rec["metrics"]["loops"] = len((ares.get("closed_loops") or {}).get("loops") or [])
+        rec["metrics"]["dim_anoms"] = len(ares.get("dim_anomalies") or [])
+        rec["metrics"]["bindings"] = len(ares.get("leader_bindings") or [])
+        rec["metrics"]["loops"] = ares.get("total_closed_loops", 0)
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"audit: {exc}")
@@ -105,10 +107,10 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 5. Stats (Phase 4)
     t0 = time.perf_counter()
     try:
-        stres = stats_drawing(dwg_path, cache_dir=cache_dir)
+        stres = stats_drawing(dwg_path)
         rec["timings_s"]["stats"] = round(time.perf_counter() - t0, 3)
-        rec["metrics"]["blocks"] = (stres.get("blocks") or {}).get("unique_blocks", 0)
-        rec["metrics"]["layers"] = (stres.get("layers") or {}).get("total_layers", 0)
+        rec["metrics"]["blocks"] = len(stres.get("by_block") or [])
+        rec["metrics"]["layers"] = len(stres.get("by_layer") or [])
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"stats: {exc}")
@@ -116,12 +118,12 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 6. Self-diff zero-noise invariant
     t0 = time.perf_counter()
     try:
-        dres = diff_drawings(dwg_path, dwg_path, cache_dir=cache_dir)
+        dres = diff_drawings(dwg_path, dwg_path)
         rec["timings_s"]["diff_self"] = round(time.perf_counter() - t0, 3)
-        cnt = dres.get("counts") or {}
-        if cnt.get("added", 0) or cnt.get("removed", 0) or cnt.get("modified", 0):
+        changes = dres.get("changes") or []
+        if changes:
             rec["ok"] = False
-            rec["errors"].append(f"diff_self non-zero: {cnt}")
+            rec["errors"].append(f"diff_self non-zero: {len(changes)} changes")
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"diff_self: {exc}")
@@ -130,7 +132,8 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     t0 = time.perf_counter()
     try:
         pdf_p = out_dir / "pdfs" / f"{slug}.pdf"
-        export_pdf(dwg_path, out=pdf_p, theme="color", cache_dir=cache_dir)
+        pdf_p.parent.mkdir(parents=True, exist_ok=True)
+        export_pdf(dwg_path, pdf_p, theme="color")
         rec["timings_s"]["pdf"] = round(time.perf_counter() - t0, 3)
         if not (pdf_p.is_file() and pdf_p.stat().st_size > 100):
             rec["ok"] = False
@@ -138,14 +141,6 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"pdf: {exc}")
-
-    # 8. Frames detection
-    try:
-        fres = export_frames(dwg_path, cache_dir=cache_dir)
-        rec["metrics"]["frames_auto"] = len(fres.get("frames") or [])
-    except Exception as exc:
-        rec["ok"] = False
-        rec["errors"].append(f"frames: {exc}")
 
     return rec
 

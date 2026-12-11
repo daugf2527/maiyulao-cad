@@ -7,7 +7,8 @@
 
 use crate::ctb::parse_ctb_file;
 use crate::render::{
-    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash, PaletteLut, ThemeMode,
+    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash_vector, PaletteLut,
+    ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -791,6 +792,7 @@ pub fn export_labels_json_rs(
             aci: 7,
             height: (it.height_px * scale_inv).max(1e-3),
             handle: it.handle.clone(),
+            visual_bbox: None,
         })
         .collect();
     let (_consumed, added) = crate::collect_stitched_numeric_tokens(&as_text_items);
@@ -977,8 +979,17 @@ impl<'a> SvgEmitter<'a> {
         if force_solid {
             return None;
         }
-        let eff_scale = style.world_lt_scale() * self.vp.scale;
-        resolve_linetype_dash(&self.ir.linetypes, style.linetype_name.as_str(), eff_scale, 1.0)
+        resolve_linetype_dash_vector(
+            &self.ir.linetypes,
+            style.linetype_name.as_str(),
+            style.world_lt_scale(),
+            self.vp.scale,
+            1.0,
+            0.0,
+            self.ir.paper_space_linetype_scaling,
+            self.ir.measurement_metric,
+            1.0,
+        )
     }
 
     fn clip_attr(&self, clip_id: Option<u32>, override_clip: Option<&str>) -> String {
@@ -1582,11 +1593,7 @@ pub fn export_svg_with_layers(
     };
     let target_bbox = prepared.framed_bbox(bbox_override);
 
-    let theme_mode = match theme {
-        "dark" => ThemeMode::Dark,
-        "bw" => ThemeMode::Bw,
-        _ => ThemeMode::Light,
-    };
+    let theme_mode = ThemeMode::parse(theme);
     let ctb_map = ctb_path
         .map(|cp| parse_ctb_file(Path::new(cp)))
         .filter(|m| !m.is_empty());

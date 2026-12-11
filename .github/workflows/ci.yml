@@ -25,6 +25,7 @@ jobs:
       - name: Smoke test CLI
         run: |
           ./rust/cadpeek_rs/target/release/maiyulao-cad --version
+          ./rust/cadpeek_rs/target/release/maiyulao-cad --version --json
           ./rust/cadpeek_rs/target/release/maiyulao-cad doctor --json
           ./rust/cadpeek_rs/target/release/maiyulao-cad schema --json
 
@@ -45,13 +46,14 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
           python -m venv .venv
           .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy
-          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
       - name: Build standalone CLI for CLI/agent integration tests
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
+      - name: Build & install PyO3 extension into .venv
+        run: VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
       - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
         run: |
-          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version()); assert '-pure-rust-' in _rust_core.version()"
+          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
           .venv/bin/pytest -q -rs tests/
       - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
         run: |

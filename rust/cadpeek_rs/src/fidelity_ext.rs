@@ -4,7 +4,11 @@
 //! 3. `ACAD_PROXY_ENTITY` / `Extended` / `Unknown` AcGi stream & DXF fallback extractor.
 //! 4. Chunked unlimited-vertex polyline stroke helper (removes 8192-vertex cap).
 
+use crate::decode_ctx::DocDecodeCtx;
 use crate::{build_layer_states, build_text_style_map, load_cad_doc, LayerState};
+use acadrust::entities::proxy_graphics::{
+    CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand,
+};
 use acadrust::entities::ExtendedEntityData;
 use acadrust::types::Vector3;
 use acadrust::{CadDocument, EntityType};
@@ -13,7 +17,19 @@ use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+static ALLOW_EXTERNAL_XREFS_CLI: AtomicBool = AtomicBool::new(false);
+
+/// Set the process-level `--allow-external-xrefs` CLI override (default `false` -> `SameDirOrSubdir`).
+pub fn set_allow_external_xrefs(allow: bool) {
+    ALLOW_EXTERNAL_XREFS_CLI.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_external_xrefs_enabled() -> bool {
+    ALLOW_EXTERNAL_XREFS_CLI.load(Ordering::Relaxed)
+}
 
 /// Default maximum recursion depth when resolving nested external references.
 pub const DEFAULT_XREF_MAX_DEPTH: usize = 4;
@@ -37,6 +53,7 @@ pub struct ResolvedXref {
     pub resolved_path: PathBuf,
     pub is_overlay: bool,
     pub doc: Arc<CadDocument>,
+    pub decode_ctx: Arc<DocDecodeCtx>,
     pub layer_states: HashMap<String, LayerState>,
     pub text_styles: HashMap<String, (f64, f64)>,
     pub children: Vec<ResolvedXref>,
@@ -50,11 +67,14 @@ pub struct XrefStatusItem {
     pub resolved_path: Option<String>,
     pub found: bool,
     pub is_overlay: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked_by_sandbox: bool,
 }
 
 #[derive(Clone)]
 struct CachedXrefDoc {
     doc: Arc<CadDocument>,
+    decode_ctx: Arc<DocDecodeCtx>,
     layer_states: HashMap<String, LayerState>,
     text_styles: HashMap<String, (f64, f64)>,
 }
@@ -143,14 +163,39 @@ fn is_allowed_image_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Read the active XREF sandbox policy from `CADPEEK_XREF_SANDBOX`.
+/// Read the active XREF sandbox policy (`V6-15`: defaults to `SameDirOrSubdir` = `StrictDir(parent)`).
+///
+/// Priority:
+/// 1. Explicit CLI `--allow-external-xrefs` -> `AllowLocal`
+/// 2. `CADPEEK_XREF_ROOT=<dir>` -> `StrictDir(dir)`
+/// 3. `CADPEEK_XREF_SANDBOX`:
+///    - `"allow"` / `"allow_local"` -> `AllowLocal`
+///    - `"disabled"` / `"off"` / `"0"` / `"none"` -> `Disabled`
+///    - `"strict"` / `"same_dir"` / unset / empty -> `StrictDir(parent_dir)`
+///    - `"strict:<dir>"` -> `StrictDir(dir)`
 pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
+    if allow_external_xrefs_enabled() {
+        return XrefSandboxPolicy::AllowLocal;
+    }
+    if let Ok(root_env) = std::env::var("CADPEEK_XREF_ROOT") {
+        let rt = root_env.trim();
+        if !rt.is_empty() {
+            return XrefSandboxPolicy::StrictDir(PathBuf::from(rt));
+        }
+    }
     let raw = match std::env::var("CADPEEK_XREF_SANDBOX") {
         Ok(v) => v,
-        Err(_) => return XrefSandboxPolicy::AllowLocal,
+        Err(_) => return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path)),
     };
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("allow") {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("strict")
+        || trimmed.eq_ignore_ascii_case("same_dir")
+        || trimmed.eq_ignore_ascii_case("same_dir_or_subdir")
+    {
+        return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path));
+    }
+    if trimmed.eq_ignore_ascii_case("allow") || trimmed.eq_ignore_ascii_case("allow_local") {
         return XrefSandboxPolicy::AllowLocal;
     }
     if trimmed.eq_ignore_ascii_case("disabled")
@@ -159,9 +204,6 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
         || trimmed.eq_ignore_ascii_case("none")
     {
         return XrefSandboxPolicy::Disabled;
-    }
-    if trimmed.eq_ignore_ascii_case("strict") {
-        return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path));
     }
     if let Some(rest) = trimmed
         .strip_prefix("strict:")
@@ -175,6 +217,36 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
     }
     // Fail-closed on unrecognized policy values.
     XrefSandboxPolicy::Disabled
+}
+
+fn is_path_traversal_outside_root(normalized: &str, parent_dir: &Path, root: &Path) -> bool {
+    let has_parent_hop = normalized.split('/').any(|seg| seg == "..");
+    if has_parent_hop {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            let rel = parent_dir.join(normalized);
+            if let Ok(canon_cand) = fs::canonicalize(&rel) {
+                return !canon_cand.starts_with(&canon_root);
+            }
+            // Syntactic check when file doesn't exist so we never leak existence via basename fallback
+            let mut depth: i32 = 0;
+            for seg in normalized.split('/') {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    depth -= 1;
+                    if depth < 0 {
+                        return true;
+                    }
+                } else {
+                    depth += 1;
+                }
+            }
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_candidate_with_ext(
@@ -224,6 +296,13 @@ fn resolve_external_path_inner(
     }
 
     let parent_dir = parent_search_dir(parent_path);
+
+    // Block explicit `..` parent traversal escaping the sandbox root (`V6-15`) without leaking target existence.
+    if let XrefSandboxPolicy::StrictDir(ref root) = policy {
+        if is_path_traversal_outside_root(&normalized, &parent_dir, root) {
+            return None;
+        }
+    }
 
     // (2) Relative to parent_path.parent().
     if !normalized.starts_with('/') && !is_windows_absolute(&normalized) {
@@ -302,21 +381,34 @@ pub fn resolve_external_image_path(raw_path: &str, parent_path: &Path) -> Option
     resolve_external_path_inner(raw_path, parent_path, &policy, is_allowed_image_extension)
 }
 
-/// Report resolved vs missing XREFs for all external-reference block records in `doc`.
+/// Report resolved vs missing vs sandbox-blocked XREFs for all external-reference block records in `doc`.
 pub fn collect_xref_status_rs(doc: &CadDocument, parent_path: &Path) -> Vec<XrefStatusItem> {
+    let policy = current_xref_sandbox_policy(parent_path);
+    let parent_dir = parent_search_dir(parent_path);
     let mut items = Vec::new();
     for br in doc.block_records.iter() {
         let is_xref = br.flags.is_xref || br.flags.is_xref_overlay || !br.xref_path.trim().is_empty();
         if !is_xref {
             continue;
         }
-        let resolved = resolve_xref_path(&br.xref_path, parent_path);
+        let resolved = resolve_xref_path_with_policy(&br.xref_path, parent_path, &policy);
+        let normalized = br.xref_path.trim().replace('\\', "/");
+        let blocked_by_sandbox = resolved.is_none()
+            && match &policy {
+                XrefSandboxPolicy::StrictDir(root) => {
+                    is_path_traversal_outside_root(&normalized, &parent_dir, root)
+                        || (normalized.starts_with('/') && !normalized.is_empty())
+                }
+                XrefSandboxPolicy::Disabled => !normalized.is_empty(),
+                XrefSandboxPolicy::AllowLocal => false,
+            };
         items.push(XrefStatusItem {
             block_name: br.name.clone(),
             raw_xref_path: br.xref_path.clone(),
             resolved_path: resolved.as_ref().map(|p| p.to_string_lossy().into_owned()),
             found: resolved.is_some(),
             is_overlay: br.flags.is_xref_overlay,
+            blocked_by_sandbox,
         });
     }
     items
@@ -372,6 +464,10 @@ fn resolve_xrefs_inner(
         if br.xref_path.trim().is_empty() {
             continue;
         }
+        // AutoCAD protocol: Overlay XREFs are never loaded transitively at depth > 0.
+        if depth > 0 && br.flags.is_xref_overlay {
+            continue;
+        }
         let Some(resolved_path) = resolve_xref_path_with_policy(&br.xref_path, parent_path, policy)
         else {
             continue;
@@ -387,10 +483,12 @@ fn resolve_xrefs_inner(
             let Ok((child_doc, _probe)) = load_cad_doc(&canon) else {
                 continue;
             };
+            let child_ctx = DocDecodeCtx::from_doc(&child_doc, Some(&canon));
             let entry = CachedXrefDoc {
                 layer_states: build_layer_states(&child_doc),
                 text_styles: build_text_style_map(&child_doc),
                 doc: Arc::new(child_doc),
+                decode_ctx: child_ctx,
             };
             cache.insert(canon.clone(), entry.clone());
             entry
@@ -414,6 +512,7 @@ fn resolve_xrefs_inner(
             resolved_path: canon,
             is_overlay: br.flags.is_xref_overlay,
             doc: cached.doc,
+            decode_ctx: cached.decode_ctx,
             layer_states: cached.layer_states,
             text_styles: cached.text_styles,
             children,
@@ -642,6 +741,15 @@ pub struct ProxyFallback {
 ///
 /// Returns `None` for standard non-proxy/non-extended entities.
 pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
+    extract_proxy_fallback_with_ctx(e, &DocDecodeCtx::default_western())
+}
+
+/// Extract geometry, texts, and bounds from `ACAD_PROXY_ENTITY` / `Extended` / `Unknown`
+/// using an explicit `DocDecodeCtx` for codepage-faithful legacy text decoding.
+pub fn extract_proxy_fallback_with_ctx(
+    e: &EntityType,
+    ctx: &DocDecodeCtx,
+) -> Option<ProxyFallback> {
     let class_name = match e {
         EntityType::Extended(ext) => match &ext.data {
             ExtendedEntityData::Proxy(p) if !p.dxf_subclass.trim().is_empty() => {
@@ -669,19 +777,19 @@ pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
     let mut texts: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut bounds: Option<((f64, f64), (f64, f64))> = None;
 
-    // 1. Try AcGi binary proxy graphics stream from ProxyEntityData::graphics or common.graphic_data.
+    // 1. Decode AcGi binary proxy graphics directly via `acadrust::entities::proxy_graphics::CheckedProxyGraphics`.
     if let EntityType::Extended(ext) = e {
         if let ExtendedEntityData::Proxy(proxy) = &ext.data {
             let proxy_bytes = proxy.graphics.data();
             if !proxy_bytes.is_empty() {
-                parse_acgi_proxy_stream(&proxy_bytes, &mut polylines, &mut texts, &mut bounds);
+                parse_acgi_proxy_stream_with_ctx(&proxy_bytes, ctx, &mut polylines, &mut texts, &mut bounds);
             }
         }
     }
     if polylines.is_empty() && texts.is_empty() {
         if let Some(raw_graphics) = e.common().graphic_data.as_deref() {
             if !raw_graphics.is_empty() {
-                parse_acgi_proxy_stream(raw_graphics, &mut polylines, &mut texts, &mut bounds);
+                parse_acgi_proxy_stream_with_ctx(raw_graphics, ctx, &mut polylines, &mut texts, &mut bounds);
             }
         }
     }
@@ -761,7 +869,7 @@ pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
             }
             ExtendedEntityData::Proxy(proxy) => {
                 if polylines.is_empty() && texts.is_empty() && !proxy.dxf_data.is_empty() {
-                    extract_from_dxf_codes(&proxy.dxf_data, &mut polylines, &mut texts, &mut bounds);
+                    extract_from_dxf_codes(&proxy.dxf_data, ctx, &mut polylines, &mut texts, &mut bounds);
                 }
             }
             _ => {}
@@ -769,7 +877,7 @@ pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
         EntityType::Unknown(u) => {
             if polylines.is_empty() && texts.is_empty() {
                 if let Some(codes) = u.raw_dxf_codes.as_deref() {
-                    extract_from_dxf_codes(codes, &mut polylines, &mut texts, &mut bounds);
+                    extract_from_dxf_codes(codes, ctx, &mut polylines, &mut texts, &mut bounds);
                 }
             }
         }
@@ -859,6 +967,7 @@ fn extend_bounds_point(bounds: &mut Option<((f64, f64), (f64, f64))>, x: f64, y:
 
 fn extract_from_dxf_codes(
     codes: &[(i32, String)],
+    ctx: &DocDecodeCtx,
     polylines: &mut Vec<Vec<(f64, f64)>>,
     texts: &mut Vec<(f64, f64, f64, String)>,
     bounds: &mut Option<((f64, f64), (f64, f64))>,
@@ -921,7 +1030,7 @@ fn extract_from_dxf_codes(
     }
 
     if !hex_bytes.is_empty() {
-        parse_acgi_proxy_stream(&hex_bytes, polylines, texts, bounds);
+        parse_acgi_proxy_stream_with_ctx(&hex_bytes, ctx, polylines, texts, bounds);
         if !polylines.is_empty() || !texts.is_empty() {
             return;
         }
@@ -966,39 +1075,6 @@ fn read_vec3_le(data: &[u8], offset: usize) -> Option<Vector3> {
         read_f64_le(data, offset + 8)?,
         read_f64_le(data, offset + 16)?,
     ))
-}
-
-fn read_utf16_cstr(data: &[u8], offset: usize) -> Option<(String, usize)> {
-    let tail = data.get(offset..)?;
-    let term = tail.chunks_exact(2).position(|c| c == [0, 0])?;
-    let units: Vec<u16> = tail[..term * 2]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let text = String::from_utf16(&units).ok()?;
-    let mut next = offset + (term + 1) * 2;
-    while next % 4 != 0 {
-        next += 1;
-    }
-    Some((text, next))
-}
-
-fn read_byte_cstr(data: &[u8], offset: usize) -> Option<(String, usize)> {
-    let tail = data.get(offset..)?;
-    let term = tail.iter().position(|&b| b == 0)?;
-    let raw = &tail[..term];
-    let text = match std::str::from_utf8(raw) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let (decoded, _) = encoding_rs::GB18030.decode_without_bom_handling(raw);
-            decoded.into_owned()
-        }
-    };
-    let mut next = offset + term + 1;
-    while next % 4 != 0 {
-        next += 1;
-    }
-    Some((text, next))
 }
 
 fn arbitrary_axis_basis(normal: Vector3) -> (Vector3, Vector3) {
@@ -1123,84 +1199,50 @@ fn tessellate_arc_pts(
     Some(pts)
 }
 
-/// Parse an AutoCAD binary AcGi proxy graphics metafile stream into 2D polylines, texts, and extents.
-pub fn parse_acgi_proxy_stream(
+/// Decode an AutoCAD AcGi proxy graphics metafile stream via `acadrust::entities::proxy_graphics::CheckedProxyGraphics`
+/// using an explicit `DocDecodeCtx` (zero manual binary stream parser, zero hardcoded `GB18030`).
+pub fn parse_acgi_proxy_stream_with_ctx(
     data: &[u8],
+    ctx: &DocDecodeCtx,
     polylines: &mut Vec<Vec<(f64, f64)>>,
     texts: &mut Vec<(f64, f64, f64, String)>,
     bounds: &mut Option<((f64, f64), (f64, f64))>,
 ) -> bool {
-    const HEADER_SIZE: usize = 8;
-    const REC_HEADER_SIZE: usize = 8;
-    const MAX_RECORDS: usize = 200_000;
-
-    let Some(total_size_u32) = read_u32_le(data, 0) else {
+    let Ok(checked) = CheckedProxyGraphics::decode_checked(data) else {
         return false;
     };
-    let Some(record_count_u32) = read_u32_le(data, 4) else {
-        return false;
-    };
-    let total_size = total_size_u32 as usize;
-    let record_count = (record_count_u32 as usize).min(MAX_RECORDS);
-    if total_size < HEADER_SIZE || total_size > data.len() {
-        return false;
-    }
-
-    let mut offset = HEADER_SIZE;
     let mut xform_stack: Vec<[f64; 16]> = Vec::new();
-    let mut parsed_any_record = false;
+    let parsed_any = !checked.records.is_empty();
 
-    for _ in 0..record_count {
-        if offset + REC_HEADER_SIZE > total_size {
-            break;
-        }
-        let Some(rec_size_u32) = read_u32_le(data, offset) else {
-            break;
-        };
-        let Some(rec_type) = read_u32_le(data, offset + 4) else {
-            break;
-        };
-        let rec_size = rec_size_u32 as usize;
-        let Some(rec_end) = offset.checked_add(rec_size) else {
-            break;
-        };
-        if rec_size < REC_HEADER_SIZE || rec_end > total_size {
-            break;
-        }
-        let payload = &data[offset + REC_HEADER_SIZE..rec_end];
-        parsed_any_record = true;
-
-        match rec_type {
-            // 1: Extents (min Vector3, max Vector3)
-            1 => {
-                if let (Some(min_p), Some(max_p)) = (read_vec3_le(payload, 0), read_vec3_le(payload, 24)) {
+    for rec in checked.records {
+        match rec {
+            CheckedProxyGraphicRecord::UnicodeText(ut) => {
+                if !ut.text.trim().is_empty() {
+                    let (px, py) = apply_xform_stack(&xform_stack, ut.position);
+                    texts.push((px, py, ut.height.abs().max(0.5), ut.text));
+                }
+            }
+            CheckedProxyGraphicRecord::Command(cmd) => match cmd {
+                ProxyGraphicCommand::Extents([min_p, max_p]) => {
                     let (ax, ay) = apply_xform_stack(&xform_stack, min_p);
                     let (bx, by) = apply_xform_stack(&xform_stack, max_p);
                     extend_bounds_point(bounds, ax, ay);
                     extend_bounds_point(bounds, bx, by);
                 }
-            }
-            // 2: Circle (center, radius, normal)
-            2 => {
-                if let (Some(center), Some(radius), Some(normal)) = (
-                    read_vec3_le(payload, 0),
-                    read_f64_le(payload, 24),
-                    read_vec3_le(payload, 32),
-                ) {
+                ProxyGraphicCommand::Circle {
+                    center,
+                    radius,
+                    normal,
+                } => {
                     if let Some(pts) = tessellate_circle_pts(center, radius, normal, &xform_stack) {
                         polylines.push(pts);
                     }
                 }
-            }
-            // 3: Circle3 (3 points)
-            3 => {
-                if let (Some(p1), Some(p2), Some(p3)) = (
-                    read_vec3_le(payload, 0),
-                    read_vec3_le(payload, 24),
-                    read_vec3_le(payload, 48),
-                ) {
+                ProxyGraphicCommand::Circle3([p1, p2, p3]) => {
                     if let Some((center, radius, normal)) = circle_from_three_points(p1, p2, p3) {
-                        if let Some(pts) = tessellate_circle_pts(center, radius, normal, &xform_stack) {
+                        if let Some(pts) =
+                            tessellate_circle_pts(center, radius, normal, &xform_stack)
+                        {
                             polylines.push(pts);
                         }
                     } else {
@@ -1211,45 +1253,30 @@ pub fn parse_acgi_proxy_stream(
                         ]);
                     }
                 }
-            }
-            // 4: CircularArc (center, radius, normal, start_dir, sweep_angle, arc_type)
-            4 => {
-                if let (
-                    Some(center),
-                    Some(radius),
-                    Some(normal),
-                    Some(start_dir),
-                    Some(sweep),
-                    Some(arc_type),
-                ) = (
-                    read_vec3_le(payload, 0),
-                    read_f64_le(payload, 24),
-                    read_vec3_le(payload, 32),
-                    read_vec3_le(payload, 56),
-                    read_f64_le(payload, 80),
-                    read_i32_le(payload, 88),
-                ) {
+                ProxyGraphicCommand::CircularArc {
+                    center,
+                    radius,
+                    normal,
+                    start_direction,
+                    sweep_angle,
+                    arc_type,
+                } => {
                     if let Some(pts) = tessellate_arc_pts(
                         center,
                         radius,
                         normal,
-                        start_dir,
-                        sweep,
+                        start_direction,
+                        sweep_angle,
                         arc_type,
                         &xform_stack,
                     ) {
                         polylines.push(pts);
                     }
                 }
-            }
-            // 5: CircularArc3 (3 points, arc_type)
-            5 => {
-                if let (Some(p1), Some(p2), Some(p3), Some(arc_type)) = (
-                    read_vec3_le(payload, 0),
-                    read_vec3_le(payload, 24),
-                    read_vec3_le(payload, 48),
-                    read_i32_le(payload, 72),
-                ) {
+                ProxyGraphicCommand::CircularArc3 {
+                    points: [p1, p2, p3],
+                    arc_type,
+                } => {
                     if let Some((center, radius, normal)) = circle_from_three_points(p1, p2, p3) {
                         let u = (p1 - center).normalize();
                         let v = normal.cross(&u).normalize();
@@ -1281,46 +1308,71 @@ pub fn parse_acgi_proxy_stream(
                         ]);
                     }
                 }
-            }
-            // 6: Polyline, 7: Polygon, 32: PolylineWithNormal
-            6 | 7 | 32 => {
-                if let Some(count_u32) = read_u32_le(payload, 0) {
-                    let count = count_u32 as usize;
-                    let max_possible = payload.len().saturating_sub(4) / 24;
-                    if count >= 2 && count <= max_possible {
-                        let mut pts = Vec::with_capacity(count + usize::from(rec_type == 7));
-                        let mut ok = true;
-                        for i in 0..count {
-                            if let Some(v) = read_vec3_le(payload, 4 + i * 24) {
-                                pts.push(apply_xform_stack(&xform_stack, v));
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if ok && pts.len() >= 2 {
-                            if rec_type == 7 && pts.first() != pts.last() {
-                                pts.push(pts[0]);
-                            }
-                            polylines.push(pts);
-                        }
+                ProxyGraphicCommand::Polyline(verts)
+                | ProxyGraphicCommand::PolylineWithNormal {
+                    vertices: verts, ..
+                } => {
+                    let pts: Vec<(f64, f64)> = verts
+                        .into_iter()
+                        .map(|v| apply_xform_stack(&xform_stack, v))
+                        .collect();
+                    if pts.len() >= 2 {
+                        polylines.push(pts);
                     }
                 }
-            }
-            // 8: Mesh (rows u32, cols u32, rows*cols Vector3 vertices)
-            8 => {
+                ProxyGraphicCommand::Polygon(verts) => {
+                    let mut pts: Vec<(f64, f64)> = verts
+                        .into_iter()
+                        .map(|v| apply_xform_stack(&xform_stack, v))
+                        .collect();
+                    if pts.len() >= 2 {
+                        if pts.first() != pts.last() {
+                            pts.push(pts[0]);
+                        }
+                        polylines.push(pts);
+                    }
+                }
+                ProxyGraphicCommand::StyledUnicodeText(st) => {
+                    if !st.text.trim().is_empty() {
+                        let (px, py) = apply_xform_stack(&xform_stack, st.position);
+                        texts.push((px, py, st.height.abs().max(0.5), st.text));
+                    }
+                }
+                ProxyGraphicCommand::LegacyText(lt) => {
+                    let decoded = ctx.decode_legacy_bytes(&lt.text);
+                    if !decoded.trim().is_empty() {
+                        let (px, py) = apply_xform_stack(&xform_stack, lt.position);
+                        texts.push((px, py, lt.height.abs().max(0.5), decoded));
+                    }
+                }
+                ProxyGraphicCommand::PushTransform(m) => {
+                    if xform_stack.len() < 32 {
+                        xform_stack.push(m);
+                    }
+                }
+                ProxyGraphicCommand::PopTransform => {
+                    let _ = xform_stack.pop();
+                }
+                _ => {}
+            },
+            // AcGi record 8 (Mesh) and 9 (Shell) are preserved in `Unknown` by acadrust 0.6.9
+            CheckedProxyGraphicRecord::Unknown {
+                record_type: 8,
+                data: payload,
+            } => {
                 if let (Some(rows_u32), Some(cols_u32)) =
-                    (read_u32_le(payload, 0), read_u32_le(payload, 4))
+                    (read_u32_le(&payload, 0), read_u32_le(&payload, 4))
                 {
                     let rows = rows_u32 as usize;
                     let cols = cols_u32 as usize;
                     if let Some(total_verts) = rows.checked_mul(cols) {
                         let max_verts = payload.len().saturating_sub(8) / 24;
-                        if rows > 0 && cols > 0 && total_verts <= max_verts && total_verts <= 100_000 {
+                        if rows > 0 && cols > 0 && total_verts <= max_verts && total_verts <= 100_000
+                        {
                             let mut grid = Vec::with_capacity(total_verts);
                             let mut ok = true;
                             for i in 0..total_verts {
-                                if let Some(v) = read_vec3_le(payload, 8 + i * 24) {
+                                if let Some(v) = read_vec3_le(&payload, 8 + i * 24) {
                                     grid.push(apply_xform_stack(&xform_stack, v));
                                 } else {
                                     ok = false;
@@ -1335,9 +1387,8 @@ pub fn parse_acgi_proxy_stream(
                                 }
                                 if rows >= 2 {
                                     for c in 0..cols {
-                                        let col_pts: Vec<(f64, f64)> =
-                                            (0..rows).map(|r| grid[r * cols + c]).collect();
-                                        polylines.push(col_pts);
+                                        polylines
+                                            .push((0..rows).map(|r| grid[r * cols + c]).collect());
                                     }
                                 }
                             }
@@ -1345,9 +1396,11 @@ pub fn parse_acgi_proxy_stream(
                     }
                 }
             }
-            // 9: Shell (vertex_count u32, vertices, face_list_size u32, face_list [i32])
-            9 => {
-                if let Some(vcount_u32) = read_u32_le(payload, 0) {
+            CheckedProxyGraphicRecord::Unknown {
+                record_type: 9,
+                data: payload,
+            } => {
+                if let Some(vcount_u32) = read_u32_le(&payload, 0) {
                     let vcount = vcount_u32 as usize;
                     let max_verts = payload.len().saturating_sub(8) / 24;
                     if vcount > 0 && vcount <= max_verts && vcount <= 200_000 {
@@ -1355,7 +1408,7 @@ pub fn parse_acgi_proxy_stream(
                         let mut verts = Vec::with_capacity(vcount);
                         let mut ok = true;
                         for i in 0..vcount {
-                            if let Some(v) = read_vec3_le(payload, 4 + i * 24) {
+                            if let Some(v) = read_vec3_le(&payload, 4 + i * 24) {
                                 verts.push(apply_xform_stack(&xform_stack, v));
                             } else {
                                 ok = false;
@@ -1363,14 +1416,16 @@ pub fn parse_acgi_proxy_stream(
                             }
                         }
                         if ok {
-                            if let Some(fl_size_u32) = read_u32_le(payload, verts_end) {
+                            if let Some(fl_size_u32) = read_u32_le(&payload, verts_end) {
                                 let fl_size = fl_size_u32 as usize;
                                 let fl_start = verts_end + 4;
                                 let max_fl = payload.len().saturating_sub(fl_start) / 4;
                                 if fl_size > 0 && fl_size <= max_fl && fl_size <= 500_000 {
                                     let mut idx = 0usize;
                                     while idx < fl_size {
-                                        let Some(raw_cnt) = read_i32_le(payload, fl_start + idx * 4) else {
+                                        let Some(raw_cnt) =
+                                            read_i32_le(&payload, fl_start + idx * 4)
+                                        else {
                                             break;
                                         };
                                         idx += 1;
@@ -1380,11 +1435,12 @@ pub fn parse_acgi_proxy_stream(
                                         }
                                         let mut loop_pts = Vec::with_capacity(cnt + 1);
                                         for j in 0..cnt {
-                                            let Some(vi) = read_i32_le(payload, fl_start + (idx + j) * 4) else {
-                                                break;
-                                            };
-                                            if vi >= 0 && (vi as usize) < verts.len() {
-                                                loop_pts.push(verts[vi as usize]);
+                                            if let Some(vi) =
+                                                read_i32_le(&payload, fl_start + (idx + j) * 4)
+                                            {
+                                                if vi >= 0 && (vi as usize) < verts.len() {
+                                                    loop_pts.push(verts[vi as usize]);
+                                                }
                                             }
                                         }
                                         idx += cnt;
@@ -1399,84 +1455,26 @@ pub fn parse_acgi_proxy_stream(
                     }
                 }
             }
-            // 10: Legacy Text (no styling), 11: Legacy Text (with styling)
-            10 | 11 => {
-                if let Some(pos) = read_vec3_le(payload, 0) {
-                    let (px, py) = apply_xform_stack(&xform_stack, pos);
-                    if rec_type == 10 {
-                        if let (Some(h), Some((txt, _))) =
-                            (read_f64_le(payload, 72), read_byte_cstr(payload, 96))
-                        {
-                            if !txt.trim().is_empty() {
-                                texts.push((px, py, h.abs().max(0.5), txt));
-                            }
-                        }
-                    } else if let Some((txt, after_txt)) = read_byte_cstr(payload, 72) {
-                        // declared_len (4B), processing_mode (4B), then height (8B)
-                        if let Some(h) = read_f64_le(payload, after_txt + 8) {
-                            if !txt.trim().is_empty() {
-                                texts.push((px, py, h.abs().max(0.5), txt));
-                            }
-                        }
-                    }
-                }
-            }
-            // 36: UnicodeText
-            36 => {
-                if let (Some(pos), Some(h), Some((txt, _))) = (
-                    read_vec3_le(payload, 0),
-                    read_f64_le(payload, 72),
-                    read_utf16_cstr(payload, 96),
-                ) {
-                    if !txt.trim().is_empty() {
-                        let (px, py) = apply_xform_stack(&xform_stack, pos);
-                        texts.push((px, py, h.abs().max(0.5), txt));
-                    }
-                }
-            }
-            // 38: StyledUnicodeText
-            38 => {
-                if let Some(pos) = read_vec3_le(payload, 0) {
-                    if let Some((txt, after_txt)) = read_utf16_cstr(payload, 72) {
-                        // declared_len (4B), processing_mode (4B), then height (8B)
-                        if let Some(h) = read_f64_le(payload, after_txt + 8) {
-                            if !txt.trim().is_empty() {
-                                let (px, py) = apply_xform_stack(&xform_stack, pos);
-                                texts.push((px, py, h.abs().max(0.5), txt));
-                            }
-                        }
-                    }
-                }
-            }
-            // 29: PushTransform (4x4 row-major f64 matrix)
-            29 => {
-                if payload.len() >= 128 && xform_stack.len() < 32 {
-                    let mut m = [0.0; 16];
-                    let mut ok = true;
-                    for (i, slot) in m.iter_mut().enumerate() {
-                        if let Some(v) = read_f64_le(payload, i * 8) {
-                            *slot = v;
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        xform_stack.push(m);
-                    }
-                }
-            }
-            // 31: PopTransform
-            31 => {
-                let _ = xform_stack.pop();
-            }
             _ => {}
         }
-
-        offset = rec_end;
     }
+    parsed_any
+}
 
-    parsed_any_record
+/// Backward-compatible wrapper using default Western context.
+pub fn parse_acgi_proxy_stream(
+    data: &[u8],
+    polylines: &mut Vec<Vec<(f64, f64)>>,
+    texts: &mut Vec<(f64, f64, f64, String)>,
+    bounds: &mut Option<((f64, f64), (f64, f64))>,
+) -> bool {
+    parse_acgi_proxy_stream_with_ctx(
+        data,
+        &DocDecodeCtx::default_western(),
+        polylines,
+        texts,
+        bounds,
+    )
 }
 
 // ============================================================================

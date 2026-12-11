@@ -1125,13 +1125,12 @@ fn collect_raw_frame_candidates(
                 if !block_looks_like_border(doc, &ins.block_name, local_bb, layer_states, 0) {
                     continue;
                 }
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let sx = mir * ins.x_scale();
-                let sy = ins.y_scale();
-                let eff_rot = mir * ins.rotation;
-                let cr = eff_rot.cos();
-                let sr = eff_rot.sin();
-                let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+                let base_pt = doc
+                    .block_records
+                    .get(&ins.block_name)
+                    .map(|br| br.base_point)
+                    .unwrap_or(acadrust::types::Vector3::ZERO);
+                let ins_mat = crate::transform::Mat4::from_insert_cell(ins, base_pt, 0, 0, None);
                 let corners_local = [
                     (local_bb.0, local_bb.1),
                     (local_bb.2, local_bb.1),
@@ -1141,9 +1140,8 @@ fn collect_raw_frame_candidates(
                 let corners_world: Vec<(f64, f64)> = corners_local
                     .iter()
                     .map(|&(cx, cy)| {
-                        let tx = cx * sx;
-                        let ty = cy * sy;
-                        apply_r(ix + tx * cr - ty * sr, iy + tx * sr + ty * cr)
+                        let (wx, wy) = ins_mat.apply_xy(cx, cy);
+                        apply_r(wx, wy)
                     })
                     .collect();
                 if let Some(bb) = is_rect_vertices(&corners_world) {
@@ -1190,7 +1188,7 @@ fn collect_raw_frame_candidates(
                         continue;
                     }
                     let asp = w.max(h) / w.min(h).max(1e-9);
-                    if !(1.0..=3.6).contains(&asp) {
+                    if !(1.0..=10.0).contains(&asp) {
                         continue;
                     }
                     let xmin = 0.5 * (x1a + x2a);
@@ -1357,7 +1355,7 @@ pub fn detect_frames_from_loaded(
                 return false;
             }
             let asp_long = w.max(h) / w.min(h).max(1e-9);
-            if !(1.0..=3.6).contains(&asp_long) {
+            if !(1.0..=10.0).contains(&asp_long) {
                 return false;
             }
             let area = w * h;
@@ -1367,6 +1365,14 @@ pub fn detect_frames_from_loaded(
 
     let (deduped, total_frames_detected_raw, frames_truncated) =
         deduplicate_nested_frames_with_stats(geom_filtered);
+
+    // Track repeated identical border-block sources (e.g. elongated road/railway sheets inserted >= 2 times)
+    let mut border_source_counts: HashMap<String, usize> = HashMap::new();
+    for c in &deduped {
+        if c.source.starts_with("insert:") {
+            *border_source_counts.entry(c.source.clone()).or_insert(0) += 1;
+        }
+    }
 
     // Build R*-tree over inspect.texts for O(log N) per-frame text lookup
     let text_rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = inspect
@@ -1447,11 +1453,17 @@ pub fn detect_frames_from_loaded(
         };
         let matched_tb = extract_title_block_rs(&frame_texts, &frame_grid_tables, Some(&frame_bbox_dict));
 
-        // Require >= 1.5% extent for general frames, or a verified title block when raw terrain inflates smart_area
+        // Require >= 1.5% extent for general frames, or a verified title block when raw terrain inflates smart_area.
+        // Repeated topologically-closed border-block inserts (e.g. elongated A1x3/A1x4 road profile sheets)
+        // are recognized as distinct sheets even without inner text annotations.
+        let is_repeated_border_block = cand.source.starts_with("insert:")
+            && border_source_counts.get(&cand.source).copied().unwrap_or(0) >= 2
+            && (smart_area <= 0.0 || area >= smart_area * 0.10);
         let passes_area = smart_area <= 0.0
             || area >= smart_area * 0.015
             || (matched_tb.is_some() && area >= smart_area * 0.002);
-        let passes_content = frame_texts.len() >= 3 || matched_tb.is_some();
+        let passes_content =
+            frame_texts.len() >= 3 || matched_tb.is_some() || is_repeated_border_block;
         if !passes_area || !passes_content {
             continue;
         }

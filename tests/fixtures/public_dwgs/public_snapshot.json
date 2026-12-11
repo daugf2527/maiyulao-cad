@@ -1,0 +1,1171 @@
+{
+  "snapshot_kind": "regression_change_detection_not_ground_truth",
+  "evidence_generator": "scripts/eval/update_public_snapshot.py",
+  "ground_truth_oracles": [
+    "scripts/eval/t5_oracle.py (ODA DXF -> ezdxf -> Shapely planar union; excludes nonplot layers & DIMENSION/ACAD_TABLE annotations)",
+    "scripts/eval/face_diff.py (symmetric face-by-face missing/extra residual breakdown)",
+    "scripts/eval/metamorphic_real.py (translate / rot30 / scale2 invariance)",
+    "tests/test_p0_p1_runtime_audit_gate.py + tests/test_v5_plan_gates.py (analytic / protocol gates)"
+  ],
+  "field_update_evidence": {
+    "ACadSharp_geoloc.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Inches",
+      "units_source": "insunits",
+      "oracle_gross": 0.0,
+      "tool_gross": 0.0,
+      "tool_loops_union": 0.0,
+      "gross_rel_diff_pct": 0.0,
+      "missing_area": 0.0,
+      "missing_pct": 0.0,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [],
+      "top_extra_regions": []
+    },
+    "architectural_example-imperial.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Inches",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_net_area": "158804.782 -> 288049.848",
+        "drawing_regime": "schematic_or_diagram -> multi_scale_detail",
+        "total_gross_area": "158815.391 -> 288049.848"
+      },
+      "oracle_gross": 288235.569,
+      "tool_gross": 288049.847797,
+      "tool_loops_union": 288049.848,
+      "gross_rel_diff_pct": 0.0644,
+      "missing_area": 185.722,
+      "missing_pct": 0.0644,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [
+        {
+          "area": 185.722,
+          "bbox": [
+            316.64,
+            199.03,
+            775.14,
+            212.51
+          ]
+        },
+        {
+          "area": 0.0,
+          "bbox": [
+            295.14,
+            197.51,
+            339.15,
+            812.51
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.0,
+          "bbox": [
+            295.14,
+            212.51,
+            775.14,
+            812.51
+          ]
+        }
+      ]
+    },
+    "blocks_and_tables_-_metric.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "ISO A1",
+      "units": "Meters",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "active_layout": "Model -> ISO A1",
+        "visible_entities": "497 -> 8",
+        "texts_count": "75 -> 175",
+        "has_title_block": "False -> True",
+        "title_block_title": "None -> FLOOR PLANS",
+        "total_net_area": "97.467 -> 148.512",
+        "total_gross_area": "114.791 -> 238.226"
+      },
+      "oracle_gross": 238.232,
+      "tool_gross": 238.225835571,
+      "tool_loops_union": 238.226,
+      "gross_rel_diff_pct": 0.0026,
+      "missing_area": 0.006,
+      "missing_pct": 0.0026,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [
+        {
+          "area": 0.003,
+          "bbox": [
+            148.23,
+            169.95,
+            148.3,
+            170.0
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            148.21,
+            169.85,
+            148.26,
+            169.92
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            148.21,
+            170.03,
+            148.26,
+            170.1
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.0,
+          "bbox": [
+            122.26,
+            171.7,
+            128.32,
+            178.83
+          ]
+        },
+        {
+          "area": 0.0,
+          "bbox": [
+            139.17,
+            165.06,
+            147.71,
+            175.12
+          ]
+        },
+        {
+          "area": 0.0,
+          "bbox": [
+            122.26,
+            165.91,
+            122.72,
+            171.7
+          ]
+        }
+      ]
+    },
+    "canteen.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Millimeters",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "tables_count": "3 -> 2",
+        "total_net_area": "366359661.597 -> 1933731579.51",
+        "total_gross_area": "415725924.55 -> 2116652686.95"
+      },
+      "oracle_gross": 2141265705.479,
+      "tool_gross": 2116652686.95,
+      "tool_loops_union": 2116652686.951,
+      "gross_rel_diff_pct": 1.1495,
+      "missing_area": 43054664.673,
+      "missing_pct": 2.0107,
+      "extra_area": 18441646.145,
+      "extra_pct": 0.8612,
+      "top_missing_regions": [
+        {
+          "area": 32428594.3,
+          "bbox": [
+            20197.53,
+            21005.15,
+            34012.06,
+            23470.2
+          ]
+        },
+        {
+          "area": 6533370.11,
+          "bbox": [
+            35212.06,
+            21005.15,
+            43132.29,
+            23576.2
+          ]
+        },
+        {
+          "area": 437644.935,
+          "bbox": [
+            14845.85,
+            20870.15,
+            18096.27,
+            21125.15
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 18340143.756,
+          "bbox": [
+            13907.08,
+            14870.15,
+            18092.06,
+            20870.15
+          ]
+        },
+        {
+          "area": 101194.969,
+          "bbox": [
+            6065.03,
+            30427.59,
+            7200.68,
+            31267.59
+          ]
+        },
+        {
+          "area": 274.328,
+          "bbox": [
+            89323.67,
+            44517.62,
+            89343.29,
+            44637.62
+          ]
+        }
+      ]
+    },
+    "lineweights.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Letter Size",
+      "units": "Unitless",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "active_layout": "Model -> Letter Size",
+        "visible_entities": "95 -> 2",
+        "total_net_area": "63.547 -> 20.453",
+        "total_gross_area": "84.0 -> 20.453"
+      },
+      "oracle_gross": 20.453,
+      "tool_gross": 20.453125,
+      "tool_loops_union": 20.453,
+      "gross_rel_diff_pct": 0.0,
+      "missing_area": 0.0,
+      "missing_pct": 0.0,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [],
+      "top_extra_regions": [],
+      "excluded_nonplot_layers": [
+        {
+          "layer": "Vport",
+          "entities": 1,
+          "length": 37.0
+        }
+      ]
+    },
+    "map-of-uae.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Millimeters",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_net_area": "19832648.058 -> 19893116.854"
+      },
+      "oracle_gross": 19933246.534,
+      "tool_gross": 19933306.6103,
+      "tool_loops_union": 19933306.61,
+      "gross_rel_diff_pct": 0.0003,
+      "missing_area": 608.879,
+      "missing_pct": 0.0031,
+      "extra_area": 668.955,
+      "extra_pct": 0.0034,
+      "top_missing_regions": [
+        {
+          "area": 21.88,
+          "bbox": [
+            13146.64,
+            7963.25,
+            13166.92,
+            8042.53
+          ]
+        },
+        {
+          "area": 11.36,
+          "bbox": [
+            13125.38,
+            7910.6,
+            13146.64,
+            7963.24
+          ]
+        },
+        {
+          "area": 10.939,
+          "bbox": [
+            13166.93,
+            8042.54,
+            13172.28,
+            8083.14
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 22.443,
+          "bbox": [
+            11804.83,
+            4748.41,
+            11932.14,
+            4797.7
+          ]
+        },
+        {
+          "area": 14.4,
+          "bbox": [
+            12961.86,
+            8264.32,
+            13004.12,
+            8363.24
+          ]
+        },
+        {
+          "area": 11.222,
+          "bbox": [
+            11731.79,
+            4716.16,
+            11804.82,
+            4748.41
+          ]
+        }
+      ]
+    },
+    "mechanical_example-imperial.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Inches",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_net_area": "444.751 -> 579.451",
+        "drawing_regime": "schematic_or_diagram -> multi_scale_detail",
+        "total_gross_area": "602.39 -> 603.68"
+      },
+      "oracle_gross": 603.874,
+      "tool_gross": 603.680356064,
+      "tool_loops_union": 603.68,
+      "gross_rel_diff_pct": 0.032,
+      "missing_area": 0.276,
+      "missing_pct": 0.0457,
+      "extra_area": 0.082,
+      "extra_pct": 0.0137,
+      "top_missing_regions": [
+        {
+          "area": 0.005,
+          "bbox": [
+            66.6,
+            48.83,
+            67.25,
+            49.05
+          ]
+        },
+        {
+          "area": 0.005,
+          "bbox": [
+            58.98,
+            48.83,
+            59.63,
+            49.05
+          ]
+        },
+        {
+          "area": 0.005,
+          "bbox": [
+            66.6,
+            26.1,
+            67.25,
+            26.32
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.002,
+          "bbox": [
+            74.71,
+            40.23,
+            74.81,
+            40.62
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            74.71,
+            34.52,
+            74.81,
+            34.91
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            51.42,
+            40.23,
+            51.52,
+            40.62
+          ]
+        }
+      ]
+    },
+    "plot_screening_and_fill_patterns.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Screening 100%",
+      "units": "Unitless",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "active_layout": "Model -> Screening 100%",
+        "visible_entities": "322 -> 2",
+        "texts_count": "58 -> 1"
+      },
+      "oracle_gross": 0.0,
+      "tool_gross": 0.0,
+      "tool_loops_union": 0.0,
+      "gross_rel_diff_pct": 0.0,
+      "missing_area": 0.0,
+      "missing_pct": 0.0,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [],
+      "top_extra_regions": []
+    },
+    "sample_AC1014.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Unitless",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_linear_length": "6837.728 -> 6847.818"
+      },
+      "oracle_gross": 468554.05,
+      "tool_gross": 468553.041088,
+      "tool_loops_union": 468548.762,
+      "gross_rel_diff_pct": 0.0002,
+      "missing_area": 5.864,
+      "missing_pct": 0.0013,
+      "extra_area": 0.575,
+      "extra_pct": 0.0001,
+      "top_missing_regions": [
+        {
+          "area": 3.406,
+          "bbox": [
+            132.55,
+            41.0,
+            134.68,
+            42.6
+          ]
+        },
+        {
+          "area": 0.053,
+          "bbox": [
+            649.37,
+            23.73,
+            649.47,
+            27.75
+          ]
+        },
+        {
+          "area": 0.029,
+          "bbox": [
+            649.06,
+            21.44,
+            649.34,
+            23.36
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.004,
+          "bbox": [
+            50.52,
+            6.2,
+            50.55,
+            7.15
+          ]
+        },
+        {
+          "area": 0.003,
+          "bbox": [
+            1013.24,
+            16.99,
+            1013.55,
+            18.17
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            43.2,
+            6.98,
+            43.27,
+            7.44
+          ]
+        }
+      ]
+    },
+    "sample_AC1015.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Inches",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_linear_length": "6837.728 -> 6847.818"
+      },
+      "oracle_gross": 468554.05,
+      "tool_gross": 468553.041088,
+      "tool_loops_union": 468548.762,
+      "gross_rel_diff_pct": 0.0002,
+      "missing_area": 5.864,
+      "missing_pct": 0.0013,
+      "extra_area": 0.575,
+      "extra_pct": 0.0001,
+      "top_missing_regions": [
+        {
+          "area": 3.406,
+          "bbox": [
+            132.55,
+            41.0,
+            134.68,
+            42.6
+          ]
+        },
+        {
+          "area": 0.053,
+          "bbox": [
+            649.37,
+            23.73,
+            649.47,
+            27.75
+          ]
+        },
+        {
+          "area": 0.029,
+          "bbox": [
+            649.06,
+            21.44,
+            649.34,
+            23.36
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.004,
+          "bbox": [
+            50.52,
+            6.2,
+            50.55,
+            7.15
+          ]
+        },
+        {
+          "area": 0.003,
+          "bbox": [
+            1013.24,
+            16.99,
+            1013.55,
+            18.17
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            43.2,
+            6.98,
+            43.27,
+            7.44
+          ]
+        }
+      ]
+    },
+    "sample_AC1018.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Inches",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_linear_length": "6707.497 -> 6717.587"
+      },
+      "oracle_gross": 468554.05,
+      "tool_gross": 468553.041088,
+      "tool_loops_union": 468548.762,
+      "gross_rel_diff_pct": 0.0002,
+      "missing_area": 5.864,
+      "missing_pct": 0.0013,
+      "extra_area": 0.575,
+      "extra_pct": 0.0001,
+      "top_missing_regions": [
+        {
+          "area": 3.406,
+          "bbox": [
+            132.55,
+            41.0,
+            134.68,
+            42.6
+          ]
+        },
+        {
+          "area": 0.053,
+          "bbox": [
+            649.37,
+            23.73,
+            649.47,
+            27.75
+          ]
+        },
+        {
+          "area": 0.029,
+          "bbox": [
+            649.06,
+            21.44,
+            649.34,
+            23.36
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.004,
+          "bbox": [
+            50.52,
+            6.2,
+            50.55,
+            7.15
+          ]
+        },
+        {
+          "area": 0.003,
+          "bbox": [
+            1013.24,
+            16.99,
+            1013.55,
+            18.17
+          ]
+        },
+        {
+          "area": 0.002,
+          "bbox": [
+            43.2,
+            6.98,
+            43.27,
+            7.44
+          ]
+        }
+      ]
+    },
+    "title_block-iso.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Millimeters",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "total_net_area": "45946.695 -> 45938.791"
+      },
+      "oracle_gross": 499554.0,
+      "tool_gross": 499554.0,
+      "tool_loops_union": 499554.0,
+      "gross_rel_diff_pct": 0.0,
+      "missing_area": 0.0,
+      "missing_pct": 0.0,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [],
+      "top_extra_regions": []
+    },
+    "xref_office/Landscaping_REV1.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Millimeters",
+      "units_source": "insunits",
+      "oracle_gross": 7621203.226,
+      "tool_gross": 7621203.22465,
+      "tool_loops_union": 7621203.225,
+      "gross_rel_diff_pct": 0.0,
+      "missing_area": 0.002,
+      "missing_pct": 0.0,
+      "extra_area": 0.001,
+      "extra_pct": 0.0,
+      "top_missing_regions": [
+        {
+          "area": 0.001,
+          "bbox": [
+            11675.07,
+            2772.47,
+            13436.25,
+            4090.03
+          ]
+        },
+        {
+          "area": 0.0,
+          "bbox": [
+            12769.71,
+            6299.46,
+            14102.78,
+            7375.35
+          ]
+        },
+        {
+          "area": 0.0,
+          "bbox": [
+            11675.07,
+            5223.58,
+            11675.07,
+            7375.35
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.001,
+          "bbox": [
+            13436.25,
+            4090.03,
+            14102.78,
+            6299.46
+          ]
+        },
+        {
+          "area": 0.001,
+          "bbox": [
+            11675.07,
+            4090.03,
+            12769.71,
+            5223.58
+          ]
+        },
+        {
+          "area": 0.0,
+          "bbox": [
+            11675.07,
+            7375.35,
+            12769.71,
+            7375.35
+          ]
+        }
+      ]
+    },
+    "xref_office/new-office-layout-with-xref.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Millimeters",
+      "units_source": "insunits",
+      "delta_vs_prev_snapshot": {
+        "title_block_title": "None -> Office Layout",
+        "total_gross_area": "60322196.029 -> 60526977.022 (+204780.99 mm², recovering 99.87% of 205049.271 missing PLANTS fit-point SPLINE oracle area via v6 curves.rs Natural C2 spline)",
+        "total_net_area": "47203390.597 -> 47412216.647",
+        "total_linear_length": "369700.021 -> 378304.510 (+2.33% across 1520 PLANTS fit-point SPLINEs)"
+      },
+      "oracle_gross": 52905029.204,
+      "tool_gross": 60322196.0287,
+      "tool_loops_union": 60322196.029,
+      "gross_rel_diff_pct": 14.0198,
+      "missing_area": 205049.271,
+      "missing_pct": 0.3876,
+      "extra_area": 7622216.095,
+      "extra_pct": 14.4074,
+      "top_missing_regions": [
+        {
+          "area": 460.977,
+          "bbox": [
+            4619.75,
+            940.74,
+            4659.98,
+            999.55
+          ]
+        },
+        {
+          "area": 460.977,
+          "bbox": [
+            5619.75,
+            940.74,
+            5659.98,
+            999.55
+          ]
+        },
+        {
+          "area": 460.977,
+          "bbox": [
+            6619.75,
+            940.74,
+            6659.98,
+            999.55
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 7621203.231,
+          "bbox": [
+            275.07,
+            2447.69,
+            14102.78,
+            7647.69
+          ]
+        },
+        {
+          "area": 63.265,
+          "bbox": [
+            3768.85,
+            2942.24,
+            3806.5,
+            3021.84
+          ]
+        },
+        {
+          "area": 63.265,
+          "bbox": [
+            3319.62,
+            3391.47,
+            3399.22,
+            3429.12
+          ]
+        }
+      ]
+    },
+    "xref_office/title-block.dwg": {
+      "measure_layout": "Model",
+      "layout_selection_reason": "measure_defaults_to_model_space",
+      "active_layout_per_tilemode": "Model",
+      "units": "Millimeters",
+      "units_source": "insunits",
+      "oracle_gross": 124430.922,
+      "tool_gross": 124430.921787,
+      "tool_loops_union": 124430.922,
+      "gross_rel_diff_pct": 0.0,
+      "missing_area": 0.0,
+      "missing_pct": 0.0,
+      "extra_area": 0.0,
+      "extra_pct": 0.0,
+      "top_missing_regions": [
+        {
+          "area": 0.0,
+          "bbox": [
+            2768.02,
+            1088.8,
+            3188.27,
+            1384.88
+          ]
+        }
+      ],
+      "top_extra_regions": [
+        {
+          "area": 0.0,
+          "bbox": [
+            3188.27,
+            1088.8,
+            3188.27,
+            1384.67
+          ]
+        }
+      ]
+    }
+  },
+  "count": 15,
+  "files": [
+    {
+      "file": "ACadSharp_geoloc.dwg",
+      "version_code": "AC1032",
+      "active_layout": "Model",
+      "visible_entities": 0,
+      "has_bbox": false,
+      "texts_count": 0,
+      "dims_count": 0,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": true,
+      "xref_resolved": 0,
+      "total_net_area": 0.0,
+      "total_linear_length": 0.0,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 0.0
+    },
+    {
+      "file": "architectural_example-imperial.dwg",
+      "version_code": "AC1024",
+      "active_layout": "Model",
+      "visible_entities": 48,
+      "has_bbox": true,
+      "texts_count": 0,
+      "dims_count": 14,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 288049.848,
+      "total_linear_length": 7930.832,
+      "audit_total_dims": 14,
+      "drawing_regime": "multi_scale_detail",
+      "total_gross_area": 288049.848
+    },
+    {
+      "file": "blocks_and_tables_-_metric.dwg",
+      "version_code": "AC1021",
+      "active_layout": "ISO A1",
+      "visible_entities": 8,
+      "has_bbox": true,
+      "texts_count": 175,
+      "dims_count": 0,
+      "tables_count": 3,
+      "has_title_block": true,
+      "title_block_title": "FLOOR PLANS",
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 148.512,
+      "total_linear_length": 869.68,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 238.226
+    },
+    {
+      "file": "canteen.dwg",
+      "version_code": "AC1021",
+      "active_layout": "Model",
+      "visible_entities": 25123,
+      "has_bbox": true,
+      "texts_count": 295,
+      "dims_count": 28,
+      "tables_count": 2,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 1933731579.51,
+      "total_linear_length": 14586015.178,
+      "audit_total_dims": 28,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 2116652686.95
+    },
+    {
+      "file": "lineweights.dwg",
+      "version_code": "AC1021",
+      "active_layout": "Letter Size",
+      "visible_entities": 2,
+      "has_bbox": true,
+      "texts_count": 59,
+      "dims_count": 0,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 20.453,
+      "total_linear_length": 199.5,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 20.453
+    },
+    {
+      "file": "map-of-uae.dwg",
+      "version_code": "AC1021",
+      "active_layout": "Model",
+      "visible_entities": 129,
+      "has_bbox": true,
+      "texts_count": 32,
+      "dims_count": 0,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 19893116.854,
+      "total_linear_length": 73289.492,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 19933306.61
+    },
+    {
+      "file": "mechanical_example-imperial.dwg",
+      "version_code": "AC1024",
+      "active_layout": "Model",
+      "visible_entities": 88,
+      "has_bbox": true,
+      "texts_count": 0,
+      "dims_count": 17,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 579.451,
+      "total_linear_length": 656.69,
+      "audit_total_dims": 17,
+      "drawing_regime": "multi_scale_detail",
+      "total_gross_area": 603.68
+    },
+    {
+      "file": "plot_screening_and_fill_patterns.dwg",
+      "version_code": "AC1021",
+      "active_layout": "Screening 100%",
+      "visible_entities": 2,
+      "has_bbox": true,
+      "texts_count": 1,
+      "dims_count": 0,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 0.0,
+      "total_linear_length": 0.0,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 0.0
+    },
+    {
+      "file": "sample_AC1014.dwg",
+      "version_code": "AC1014",
+      "active_layout": "Model",
+      "visible_entities": 163,
+      "has_bbox": true,
+      "texts_count": 75,
+      "dims_count": 11,
+      "tables_count": 2,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 468138.651,
+      "total_linear_length": 6847.818,
+      "audit_total_dims": 11,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 468553.041
+    },
+    {
+      "file": "sample_AC1015.dwg",
+      "version_code": "AC1015",
+      "active_layout": "Model",
+      "visible_entities": 163,
+      "has_bbox": true,
+      "texts_count": 75,
+      "dims_count": 11,
+      "tables_count": 2,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 468138.651,
+      "total_linear_length": 6847.818,
+      "audit_total_dims": 11,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 468553.041
+    },
+    {
+      "file": "sample_AC1018.dwg",
+      "version_code": "AC1018",
+      "active_layout": "Model",
+      "visible_entities": 163,
+      "has_bbox": true,
+      "texts_count": 75,
+      "dims_count": 11,
+      "tables_count": 2,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 468138.651,
+      "total_linear_length": 6717.587,
+      "audit_total_dims": 11,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 468553.041
+    },
+    {
+      "file": "title_block-iso.dwg",
+      "version_code": "AC1024",
+      "active_layout": "Model",
+      "visible_entities": 1,
+      "has_bbox": true,
+      "texts_count": 10,
+      "dims_count": 0,
+      "tables_count": 0,
+      "has_title_block": true,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 45938.791,
+      "total_linear_length": 9080.21,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 499554.0
+    },
+    {
+      "file": "xref_office/Landscaping_REV1.dwg",
+      "version_code": "AC1027",
+      "active_layout": "Model",
+      "visible_entities": 3,
+      "has_bbox": true,
+      "texts_count": 0,
+      "dims_count": 0,
+      "tables_count": 0,
+      "has_title_block": false,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 7621203.225,
+      "total_linear_length": 19735.297,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 7621203.225
+    },
+    {
+      "file": "xref_office/new-office-layout-with-xref.dwg",
+      "version_code": "AC1032",
+      "active_layout": "Model",
+      "visible_entities": 68,
+      "has_bbox": true,
+      "texts_count": 0,
+      "dims_count": 0,
+      "tables_count": 1,
+      "has_title_block": true,
+      "title_block_title": "Office Layout",
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 47412216.647,
+      "total_linear_length": 378304.51,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 60526977.022
+    },
+    {
+      "file": "xref_office/title-block.dwg",
+      "version_code": "AC1032",
+      "active_layout": "Model",
+      "visible_entities": 77,
+      "has_bbox": true,
+      "texts_count": 15,
+      "dims_count": 0,
+      "tables_count": 1,
+      "has_title_block": true,
+      "title_block_title": null,
+      "has_geodata": false,
+      "xref_resolved": 0,
+      "total_net_area": 4359.611,
+      "total_linear_length": 8004.138,
+      "audit_total_dims": 0,
+      "drawing_regime": "scaled_detail",
+      "total_gross_area": 124430.922
+    }
+  ]
+}

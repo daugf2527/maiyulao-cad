@@ -33,12 +33,12 @@ use crate::render::{
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
     compute_block_bboxes_with_xclip, compute_smart_bbox_unrounded_rs,
-    compute_smart_bbox_with_stats, decode_cad_text_rs, decode_cad_text_with_font_rs,
+    compute_smart_bbox_with_stats, decode_cad_text_rs,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, format_dim_override_text, is_finite_box, ocs_xy,
+    expand_insert_boxes_for_smart_bbox, is_finite_box, ocs_xy,
     parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
     resolve_insert_xclip_wcs_indexed, resolve_style_wf_h, resolve_table_cell_text, rot_xy,
-    strip_mtext_formatting, text_anchor_ocs, LayerState, SmartBBoxResult, XClipMap,
+    text_anchor_ocs, LayerState, SmartBBoxResult, XClipMap,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -524,13 +524,8 @@ fn collect_xref_insert_boxes(
         return;
     };
     let br_opt = parent_doc.block_records.get(&ins.block_name);
-    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
     let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
     let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-    let cr = ins.rotation.cos();
-    let sr = ins.rotation.sin();
-    let eff_sx = mir * ins.x_scale();
-    let eff_rot = mir * ins.rotation;
 
     let child_xref_map: HashMap<String, &ResolvedXref> = xref
         .children
@@ -560,28 +555,17 @@ fn collect_xref_insert_boxes(
     let col_idxs: Vec<usize> = if cols > 1 { vec![0, cols - 1] } else { vec![0] };
 
     stack.push(ins.block_name.clone());
+    let base_pt = br_opt.map(|br| br.base_point).unwrap_or(acadrust::types::Vector3::ZERO);
+    let insbase = xref.doc.header.model_space_insertion_base;
     for &r in &row_idxs {
         for &c in &col_idxs {
-            let gx = (c as f64) * ins.column_spacing;
-            let gy = (r as f64) * ins.row_spacing;
-            let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
-            let oy = ins.insert_point.y + gx * sr + gy * cr;
-            let sub_mat = parent_mat.mul(&Mat2D::from_insert(ox, oy, eff_sx, ins.y_scale(), eff_rot));
-            let eff_mat = if let Some(br) = br_opt {
-                if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
-                    sub_mat.mul(&Mat2D::from_insert(
-                        -br.base_point.x,
-                        -br.base_point.y,
-                        1.0,
-                        1.0,
-                        0.0,
-                    ))
-                } else {
-                    sub_mat
-                }
-            } else {
-                sub_mat
-            };
+            let eff_mat = parent_mat.mul(&Mat2D::from_insert_cell(
+                ins,
+                base_pt,
+                r as u16,
+                c as u16,
+                Some(insbase),
+            ));
 
             for &xe in &msp_ents {
                 if !entity_is_visible(xe, &xref.layer_states) {
@@ -737,6 +721,7 @@ fn resolve_lineweight_mm_x100(
 
 struct RichBuildCtx<'a> {
     doc: &'a CadDocument,
+    decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     parent_path: &'a Path,
     layer_states: &'a HashMap<String, LayerState>,
     sort_index: SortOrderIndex<'a>,
@@ -756,6 +741,7 @@ struct RichBuildCtx<'a> {
     vp_frozen_layers: HashSet<String>,
     layer_filter: Option<HashSet<String>>,
     raster_cache: HashMap<PathBuf, Option<Arc<raster_vpclip::DecodedRasterImage>>>,
+    proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
 
     // Build configuration
     px_per_unit: f64,
@@ -1497,7 +1483,7 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) else {
+        let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx) else {
             return false;
         };
         if !pf.polylines.is_empty() || !pf.texts.is_empty() {
@@ -1531,6 +1517,7 @@ impl<'a> RichBuildCtx<'a> {
             for (tx, ty, th, txt) in &pf.texts {
                 let trimmed = txt.trim();
                 if trimmed.is_empty()
+                    || self.proxy_banners.is_proxy_banner(trimmed, &pf.class_name)
                     || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
                 {
                     continue;
@@ -1645,7 +1632,7 @@ impl<'a> RichBuildCtx<'a> {
             .unwrap_or(true);
         if is_xref_or_empty {
             if let Some(xref) = self.xref_map.get(&bname.to_ascii_lowercase()).copied() {
-                let eff_mat = if let Some(br) = br_opt {
+                let mut eff_mat = if let Some(br) = br_opt {
                     if br.base_point.x.abs() > 1e-9 || br.base_point.y.abs() > 1e-9 {
                         mat.mul(&Mat2D::from_insert(
                             -br.base_point.x,
@@ -1660,6 +1647,16 @@ impl<'a> RichBuildCtx<'a> {
                 } else {
                     mat
                 };
+                let insbase = xref.doc.header.model_space_insertion_base;
+                if insbase.x.abs() > 1e-12 || insbase.y.abs() > 1e-12 {
+                    eff_mat = eff_mat.mul(&Mat2D::from_insert(
+                        -insbase.x,
+                        -insbase.y,
+                        1.0,
+                        1.0,
+                        0.0,
+                    ));
+                }
                 let child_xref_map: HashMap<String, &'a ResolvedXref> = xref
                     .children
                     .iter()
@@ -1680,6 +1677,8 @@ impl<'a> RichBuildCtx<'a> {
                 let child_sort = SortOrderIndex::build(&xref.doc);
 
                 let old_doc = self.doc;
+                let old_decode_ctx =
+                    std::mem::replace(&mut self.decode_ctx, Arc::clone(&xref.decode_ctx));
                 let old_ls = self.layer_states;
                 let old_sort = std::mem::replace(&mut self.sort_index, child_sort);
                 let old_ts = std::mem::replace(&mut self.text_styles, xref.text_styles.clone());
@@ -1689,6 +1688,10 @@ impl<'a> RichBuildCtx<'a> {
                 let old_xref_map = std::mem::replace(&mut self.xref_map, child_xref_map);
                 let old_xclip_map =
                     std::mem::replace(&mut self.xclip_map, XClipMap::from_doc(&xref.doc));
+                let old_proxy_banners = std::mem::replace(
+                    &mut self.proxy_banners,
+                    crate::cad_protocol::ProxyBannerRegistry::from_doc(&xref.doc),
+                );
                 let old_lt_scale = self.global_lt_scale;
 
                 self.doc = &xref.doc;
@@ -1717,6 +1720,7 @@ impl<'a> RichBuildCtx<'a> {
                 stack.pop();
 
                 self.doc = old_doc;
+                self.decode_ctx = old_decode_ctx;
                 self.layer_states = old_ls;
                 self.sort_index = old_sort;
                 self.text_styles = old_ts;
@@ -1725,6 +1729,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.complex_linetypes = old_complex_lt;
                 self.xref_map = old_xref_map;
                 self.xclip_map = old_xclip_map;
+                self.proxy_banners = old_proxy_banners;
                 self.global_lt_scale = old_lt_scale;
                 return;
             }
@@ -1890,7 +1895,12 @@ impl<'a> RichBuildCtx<'a> {
                         .vertices
                         .iter()
                         .map(|v| {
-                            let (ox, oy) = ocs_xy(lp.normal.z, v.location.x, v.location.y);
+                            let (ox, oy) = crate::ocs_to_wcs_xy(
+                                lp.normal,
+                                v.location.x,
+                                v.location.y,
+                                lp.elevation,
+                            );
                             let (wx, wy) = mat.apply(ox, oy);
                             (wx, wy, v.start_width * mat_scale, v.end_width * mat_scale)
                         })
@@ -1923,19 +1933,38 @@ impl<'a> RichBuildCtx<'a> {
                     });
                     return;
                 }
+                let tilted = lp.normal.x.abs() >= 1e-6 || lp.normal.y.abs() >= 1e-6;
                 let mir_bulge = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-                local_pts.push(ocs_xy(
-                    lp.normal.z,
-                    lp.vertices[0].location.x,
-                    lp.vertices[0].location.y,
-                ));
-                for i in 0..segs {
-                    let v0 = &lp.vertices[i];
-                    let v1 = &lp.vertices[(i + 1) % n];
-                    let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
-                    let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
-                    append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * mir_bulge, px_scale);
+                if tilted {
+                    local_pts.push((lp.vertices[0].location.x, lp.vertices[0].location.y));
+                    for i in 0..segs {
+                        let v0 = &lp.vertices[i];
+                        let v1 = &lp.vertices[(i + 1) % n];
+                        append_bulge_arc(
+                            &mut local_pts,
+                            (v0.location.x, v0.location.y),
+                            (v1.location.x, v1.location.y),
+                            v0.bulge,
+                            px_scale,
+                        );
+                    }
+                    for pt in &mut local_pts {
+                        *pt = crate::ocs_to_wcs_xy(lp.normal, pt.0, pt.1, lp.elevation);
+                    }
+                } else {
+                    local_pts.push(ocs_xy(
+                        lp.normal.z,
+                        lp.vertices[0].location.x,
+                        lp.vertices[0].location.y,
+                    ));
+                    for i in 0..segs {
+                        let v0 = &lp.vertices[i];
+                        let v1 = &lp.vertices[(i + 1) % n];
+                        let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
+                        let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                        append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * mir_bulge, px_scale);
+                    }
                 }
                 let world_pts: Vec<[f64; 2]> = local_pts
                     .into_iter()
@@ -1967,19 +1996,38 @@ impl<'a> RichBuildCtx<'a> {
                 let n = p.vertices.len();
                 let closed = p.flags.is_closed();
                 let segs = if closed { n } else { n - 1 };
+                let tilted = p.normal.x.abs() >= 1e-6 || p.normal.y.abs() >= 1e-6;
                 let mir_bulge = if p.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let mut pts = Vec::with_capacity(n + 8);
-                pts.push(ocs_xy(
-                    p.normal.z,
-                    p.vertices[0].location.x,
-                    p.vertices[0].location.y,
-                ));
-                for i in 0..segs {
-                    let v0 = &p.vertices[i];
-                    let v1 = &p.vertices[(i + 1) % n];
-                    let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
-                    let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
-                    append_bulge_arc(&mut pts, p0, p1, v0.bulge * mir_bulge, px_scale);
+                if tilted {
+                    pts.push((p.vertices[0].location.x, p.vertices[0].location.y));
+                    for i in 0..segs {
+                        let v0 = &p.vertices[i];
+                        let v1 = &p.vertices[(i + 1) % n];
+                        append_bulge_arc(
+                            &mut pts,
+                            (v0.location.x, v0.location.y),
+                            (v1.location.x, v1.location.y),
+                            v0.bulge,
+                            px_scale,
+                        );
+                    }
+                    for pt in &mut pts {
+                        *pt = crate::ocs_to_wcs_xy(p.normal, pt.0, pt.1, p.elevation);
+                    }
+                } else {
+                    pts.push(ocs_xy(
+                        p.normal.z,
+                        p.vertices[0].location.x,
+                        p.vertices[0].location.y,
+                    ));
+                    for i in 0..segs {
+                        let v0 = &p.vertices[i];
+                        let v1 = &p.vertices[(i + 1) % n];
+                        let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
+                        let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
+                        append_bulge_arc(&mut pts, p0, p1, v0.bulge * mir_bulge, px_scale);
+                    }
                 }
                 let wpts: Vec<[f64; 2]> = pts
                     .into_iter()
@@ -2052,17 +2100,23 @@ impl<'a> RichBuildCtx<'a> {
                 if self.subpixel_cull && r_px < 0.25 {
                     return;
                 }
+                let tilted = ci.normal.x.abs() >= 1e-6 || ci.normal.y.abs() >= 1e-6;
                 let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
                 let sx = mat.a.hypot(mat.c);
                 let sy = mat.b.hypot(mat.d);
-                let uniform_scale = (sx - sy).abs() <= 1e-4 * sx.max(1e-9);
+                let scale_ref = sx.max(sy).max(1e-9);
+                let col_dot = mat.a * mat.b + mat.c * mat.d;
+                // Strict 2D similarity (conformal) check: equal column norms AND orthogonal columns!
+                // Prevents sheared circles (`S(2,1) * R(45°)`) from being drawn as circles.
+                let uniform_scale = (sx - sy).abs() <= 1e-6 * scale_ref
+                    && col_dot.abs() <= 1e-6 * scale_ref * scale_ref;
                 let is_complex_lt = self.expand_complex_linetypes
                     && self
                         .complex_linetypes
                         .get(&lt_name.to_ascii_lowercase())
                         .map(|lt| linetype::is_complex_linetype(lt))
                         .unwrap_or(false);
-                if uniform_scale && !is_complex_lt {
+                if uniform_scale && !is_complex_lt && !tilted {
                     let (wcx, wcy) = mat.apply(cx, cy);
                     self.primitives.push(RichPrimitive::Circle {
                         center: [wcx, wcy],
@@ -2077,7 +2131,17 @@ impl<'a> RichBuildCtx<'a> {
                     let mut pts = Vec::with_capacity(steps);
                     for s in 0..steps {
                         let a = TAU * (s as f64) / (steps as f64);
-                        let (wx, wy) = mat.apply(cx + r * a.cos(), cy + r * a.sin());
+                        let (ox, oy) = if tilted {
+                            crate::ocs_to_wcs_xy(
+                                ci.normal,
+                                ci.center.x + r * a.cos(),
+                                ci.center.y + r * a.sin(),
+                                ci.center.z,
+                            )
+                        } else {
+                            (cx + r * a.cos(), cy + r * a.sin())
+                        };
+                        let (wx, wy) = mat.apply(ox, oy);
                         pts.push([wx, wy]);
                     }
                     self.emit_polyline_with_linetype(
@@ -2110,10 +2174,11 @@ impl<'a> RichBuildCtx<'a> {
                 let mut pts = Vec::with_capacity(steps + 1);
                 for s in 0..=steps {
                     let a = ar.start_angle + sweep * (s as f64) / (steps as f64);
-                    let (ox, oy) = ocs_xy(
-                        ar.normal.z,
+                    let (ox, oy) = crate::ocs_to_wcs_xy(
+                        ar.normal,
                         ar.center.x + r * a.cos(),
                         ar.center.y + r * a.sin(),
+                        ar.center.z,
                     );
                     let (wx, wy) = mat.apply(ox, oy);
                     pts.push([wx, wy]);
@@ -2210,10 +2275,10 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Solid(so) => {
                 // AutoCAD SOLID uses bow-tie order: 1, 2, 4, 3
-                let p0 = ocs_xy(so.normal.z, so.first_corner.x, so.first_corner.y);
-                let p1 = ocs_xy(so.normal.z, so.second_corner.x, so.second_corner.y);
-                let p2 = ocs_xy(so.normal.z, so.fourth_corner.x, so.fourth_corner.y);
-                let p3 = ocs_xy(so.normal.z, so.third_corner.x, so.third_corner.y);
+                let p0 = crate::ocs_to_wcs_xy(so.normal, so.first_corner.x, so.first_corner.y, so.first_corner.z);
+                let p1 = crate::ocs_to_wcs_xy(so.normal, so.second_corner.x, so.second_corner.y, so.second_corner.z);
+                let p2 = crate::ocs_to_wcs_xy(so.normal, so.fourth_corner.x, so.fourth_corner.y, so.fourth_corner.z);
+                let p3 = crate::ocs_to_wcs_xy(so.normal, so.third_corner.x, so.third_corner.y, so.third_corner.z);
                 let w0 = mat.apply(p0.0, p0.1);
                 let w1 = mat.apply(p1.0, p1.1);
                 let w2 = mat.apply(p2.0, p2.1);
@@ -2265,7 +2330,7 @@ impl<'a> RichBuildCtx<'a> {
                     ocs_ymin = ocs_ymin.min(ly);
                     ocs_xmax = ocs_xmax.max(lx);
                     ocs_ymax = ocs_ymax.max(ly);
-                    let (ox, oy) = ocs_xy(h.normal.z, lx, ly);
+                    let (ox, oy) = crate::ocs_to_wcs_xy(h.normal, lx, ly, h.elevation);
                     let (wx, wy) = mat.apply(ox, oy);
                     pts.push([wx, wy]);
                 };
@@ -2350,8 +2415,8 @@ impl<'a> RichBuildCtx<'a> {
                                 }
                             }
                             BoundaryEdge::Spline(se) => {
-                                for cp in &se.control_points {
-                                    push_ocs(cp.x, cp.y, &mut pts);
+                                for (sx, sy) in crate::curves::eval_hatch_spline_edge_2d(se) {
+                                    push_ocs(sx, sy, &mut pts);
                                 }
                             }
                         }
@@ -2403,8 +2468,8 @@ impl<'a> RichBuildCtx<'a> {
                             let segments: Vec<([f64; 2], [f64; 2])> = pat_segs
                                 .into_iter()
                                 .map(|((x0, y0), (x1, y1))| {
-                                    let (ox0, oy0) = ocs_xy(h.normal.z, x0, y0);
-                                    let (ox1, oy1) = ocs_xy(h.normal.z, x1, y1);
+                                    let (ox0, oy0) = crate::ocs_to_wcs_xy(h.normal, x0, y0, h.elevation);
+                                    let (ox1, oy1) = crate::ocs_to_wcs_xy(h.normal, x1, y1, h.elevation);
                                     let w0 = mat.apply(ox0, oy0);
                                     let w1 = mat.apply(ox1, oy1);
                                     ([w0.0, w0.1], [w1.0, w1.1])
@@ -2448,7 +2513,7 @@ impl<'a> RichBuildCtx<'a> {
                         .vertices
                         .iter()
                         .map(|v| {
-                            let (ox, oy) = ocs_xy(ld.normal.z, v.x, v.y);
+                            let (ox, oy) = crate::ocs_to_wcs_xy(ld.normal, v.x, v.y, v.z);
                             let (wx, wy) = mat.apply(ox, oy);
                             [wx, wy]
                         })
@@ -2543,7 +2608,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 }
-                let txt = strip_mtext_formatting(&ml.context.text_string);
+                let txt = self.decode_ctx.strip_mtext(&ml.context.text_string, "");
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
                     self.primitives.push(RichPrimitive::PositionedText {
@@ -2601,15 +2666,8 @@ impl<'a> RichBuildCtx<'a> {
                             );
                         }
                     } else {
-                        let ov = decode_cad_text_rs(&base.text).trim().to_string();
-                        let m = d.measurement();
-                        let shown = if m.is_finite() {
-                            format_dim_override_text(&ov, m)
-                        } else if !ov.is_empty() && ov != "<>" {
-                            ov
-                        } else {
-                            String::new()
-                        };
+                        let eff = crate::effective_dim(self.doc, d, mat_scale);
+                        let shown = eff.shown_text;
                         if !shown.is_empty() {
                             let (wx, wy) =
                                 mat.apply(base.text_middle_point.x, base.text_middle_point.y);
@@ -2765,8 +2823,15 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Text(t) => {
-                let underlined = cad_text_has_underline(&t.value);
-                let txt = decode_cad_text_with_font_rs(&t.value, self.style_font_name(&t.style))
+                let sfont = self.style_font_name(&t.style);
+                let field_txt = self.decode_ctx.resolve_entity_field_text(
+                    self.doc,
+                    t.common.xdictionary_handle,
+                    sfont,
+                );
+                let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
+                let txt = field_txt
+                    .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont))
                     .trim()
                     .to_string();
                 if !txt.is_empty() {
@@ -2839,8 +2904,15 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MText(m) => {
-                let underlined = cad_text_has_underline(&m.value);
-                let raw = decode_cad_text_with_font_rs(&m.value, self.style_font_name(&m.style));
+                let sfont = self.style_font_name(&m.style);
+                let field_txt = self.decode_ctx.resolve_entity_field_text(
+                    self.doc,
+                    m.common.xdictionary_handle,
+                    sfont,
+                );
+                let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&m.value));
+                let raw = field_txt
+                    .unwrap_or_else(|| self.decode_ctx.decode_text(&m.value, sfont));
                 let (base_wf, base_h) =
                     resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
                 let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
@@ -2899,7 +2971,7 @@ impl<'a> RichBuildCtx<'a> {
                     None
                 };
                 let full_text = if grp.is_some() {
-                    Some(strip_mtext_formatting(&raw).trim().to_string())
+                    Some(self.decode_ctx.strip_mtext(&raw, ""))
                 } else {
                     None
                 };
@@ -2944,12 +3016,11 @@ impl<'a> RichBuildCtx<'a> {
                     return;
                 }
                 let underlined = cad_text_has_underline(&att.value);
-                let txt = decode_cad_text_with_font_rs(
-                    &att.value,
+                let txt = self.decode_ctx.extract_attrib_text(
+                    self.doc,
+                    att,
                     self.style_font_name(&att.text_style),
-                )
-                .trim()
-                .to_string();
+                );
                 if !txt.is_empty() {
                     let (wf, eff_h) = resolve_style_wf_h(
                         &self.text_styles,
@@ -2981,7 +3052,7 @@ impl<'a> RichBuildCtx<'a> {
                     } else {
                         att.insertion_point
                     };
-                    let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+                    let (ox, oy) = crate::ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
                     let (wx, wy) = mat.apply(ox, oy);
                     let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
                     let (pf, bf) = self.style_font_pair(&att.text_style);
@@ -3008,21 +3079,32 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::AttributeDefinition(attdef) => {
-                // Only standalone template ATTDEF entities (depth == 0) should be drawn as text;
-                // block-internal ATTDEFs are templates overridden by Insert::attributes.
-                if depth == 0 && !attdef.flags.invisible {
-                    let raw_val = if !attdef.default_value.trim().is_empty() {
+                // Standalone template ATTDEF (depth == 0) OR constant ATTDEF instantiated inside an INSERT
+                // (`flags.constant && !flags.invisible`, where AutoCAD never emits a separate ATTRIB).
+                let is_const_inst = depth > 0 && attdef.flags.constant && !attdef.flags.invisible;
+                let is_top_tpl = depth == 0 && !attdef.flags.invisible;
+                if is_const_inst || is_top_tpl {
+                    let raw_val = if is_const_inst {
+                        &attdef.default_value
+                    } else if !attdef.default_value.trim().is_empty() {
                         &attdef.default_value
                     } else {
                         &attdef.tag
                     };
                     let underlined = cad_text_has_underline(raw_val);
-                    let txt = decode_cad_text_with_font_rs(
-                        raw_val,
-                        self.style_font_name(&attdef.text_style),
-                    )
-                    .trim()
-                    .to_string();
+                    let txt = if is_const_inst || !attdef.default_value.trim().is_empty() || attdef.embedded_mtext.is_some() {
+                        self.decode_ctx.extract_attdef_text(
+                            self.doc,
+                            attdef,
+                            self.style_font_name(&attdef.text_style),
+                            raw_val,
+                        )
+                    } else {
+                        self.decode_ctx
+                            .decode_text(&attdef.tag, self.style_font_name(&attdef.text_style))
+                            .trim()
+                            .to_string()
+                    };
                     if !txt.is_empty() {
                         let (wf, eff_h) = resolve_style_wf_h(
                             &self.text_styles,
@@ -3057,7 +3139,7 @@ impl<'a> RichBuildCtx<'a> {
                         } else {
                             attdef.insertion_point
                         };
-                        let (ox, oy) = ocs_xy(attdef.normal.z, pt.x, pt.y);
+                        let (ox, oy) = crate::ocs_to_wcs_xy(attdef.normal, pt.x, pt.y, pt.z);
                         let (wx, wy) = mat.apply(ox, oy);
                         let arot = effective_text_rot(attdef.rotation, attdef.normal.z, &mat);
                         let (pf, bf) = self.style_font_pair(&attdef.text_style);
@@ -3090,15 +3172,8 @@ impl<'a> RichBuildCtx<'a> {
                 let cr = base_rot.cos();
                 let sr = base_rot.sin();
                 let rot = effective_text_rot(base_rot, 1.0, &mat);
-                // Estimate FCF text height from dimstyle/header dim_text_height * dim_scale (default 3.5)
-                let dim_h = (self.doc.header.dim_text_height.abs()
-                    * self.doc.header.dim_scale.abs().max(1.0))
-                .clamp(1.8, 50.0);
-                let text_h = if dim_h.is_finite() && dim_h > 0.5 {
-                    dim_h
-                } else {
-                    3.5
-                };
+                // Scale-adaptive FCF text height from $DIMTXT * $DIMSCALE (zero hardcoded mm clamp)
+                let text_h = crate::tolerance_text_height_world(self.doc);
                 if !gdt_rows.is_empty() {
                     let box_h = text_h * 1.95;
                     let ix = tol.insertion_point.x;
@@ -3382,7 +3457,9 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 } else {
-                    let txt = strip_mtext_formatting(&tol.text)
+                    let txt = self
+                        .decode_ctx
+                        .strip_mtext(&tol.text, "")
                         .replace("%%v", " | ")
                         .replace("%%V", " | ");
                     if !txt.trim().is_empty() {
@@ -3495,25 +3572,16 @@ impl<'a> RichBuildCtx<'a> {
                     clip_id
                 };
 
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
                 let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                let cr = ins.rotation.cos();
-                let sr = ins.rotation.sin();
-                let eff_sx = mir * ins.x_scale();
-                let eff_rot = mir * ins.rotation;
                 for r in 0..rows {
                     for cc in 0..cols {
-                        let gx = (cc as f64) * ins.column_spacing;
-                        let gy = (r as f64) * ins.row_spacing;
-                        let ox = mir * (ins.insert_point.x + gx * cr - gy * sr);
-                        let oy = ins.insert_point.y + gx * sr + gy * cr;
-                        let sub_mat = mat.mul(&Mat2D::from_insert(
-                            ox,
-                            oy,
-                            eff_sx,
-                            ins.y_scale(),
-                            eff_rot,
+                        let sub_mat = mat.mul(&Mat2D::from_insert_cell(
+                            ins,
+                            acadrust::types::Vector3::ZERO,
+                            r as u16,
+                            cc as u16,
+                            None,
                         ));
                         self.visit_block(
                             &ins.block_name,
@@ -3535,12 +3603,11 @@ impl<'a> RichBuildCtx<'a> {
                         continue;
                     }
                     let underlined = cad_text_has_underline(&att.value);
-                    let txt = decode_cad_text_with_font_rs(
-                        &att.value,
+                    let txt = self.decode_ctx.extract_attrib_text(
+                        self.doc,
+                        att,
                         self.style_font_name(&att.text_style),
-                    )
-                    .trim()
-                    .to_string();
+                    );
                     if !txt.is_empty() {
                         let a_layer = if (att.common.layer.is_empty() || att.common.layer == "0")
                             && !eff_layer.is_empty()
@@ -3598,7 +3665,7 @@ impl<'a> RichBuildCtx<'a> {
                         } else {
                             att.insertion_point
                         };
-                        let (ox, oy) = ocs_xy(att.normal.z, pt.x, pt.y);
+                        let (ox, oy) = crate::ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
                         let a_color = resolve_entity_color(
                             att.common.color,
                             &a_layer_lower,
@@ -3744,7 +3811,12 @@ impl<'a> RichBuildCtx<'a> {
                     1.0
                 };
                 let (cr, sr) = (shp.rotation.cos(), shp.rotation.sin());
-                let (ox, oy) = ocs_xy(shp.normal.z, shp.insertion_point.x, shp.insertion_point.y);
+                let (ox, oy) = crate::ocs_to_wcs_xy(
+                    shp.normal,
+                    shp.insertion_point.x,
+                    shp.insertion_point.y,
+                    shp.insertion_point.z,
+                );
                 let xf_shape = |lx: f64, ly: f64| -> [f64; 2] {
                     let sx = lx * sz * wf;
                     let sy = ly * sz;
@@ -3841,6 +3913,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
     prepared: &'a PreparedLayout<'a>,
     opts: &RichBuildOptions,
 ) -> RichSceneIR {
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (linetypes, lt_by_handle) = build_linetype_tables(doc);
     let complex_linetypes: HashMap<String, &LineType> = doc
@@ -3868,6 +3941,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
 
     let mut ctx = RichBuildCtx {
         doc,
+        decode_ctx,
         parent_path,
         layer_states: &prepared.layer_states,
         sort_index: SortOrderIndex::build(doc),
@@ -3891,6 +3965,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
             if norm.is_empty() { None } else { Some(norm) }
         }),
         raster_cache: HashMap::new(),
+        proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
         px_per_unit: opts.px_per_unit.max(1e-9),
         view_span_world: opts.view_span_world.max(1e-3),
         subpixel_cull: opts.allow_subpixel_cull && prepared.visible_entities > 60_000,
@@ -4083,6 +4158,9 @@ pub fn build_rich_scene_ir_prepared<'a>(
         styles: ctx.styles,
         clips: ctx.clips,
         linetypes: ctx.merged_linetypes,
+        paper_space_linetype_scaling: doc.header.paper_space_linetype_scaling,
+        measurement_metric: doc.header.measurement != 0
+            || matches!(doc.header.insertion_units, 4 | 5 | 6 | 7 | 13 | 14),
         primitives: ctx.primitives,
         visible_entities: prepared.visible_entities,
         visible_texts: prepared.visible_texts,

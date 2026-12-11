@@ -28,6 +28,114 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 // ============================================================================
+// 0. AEC Rebar SHX Font Code-Point Decoding (Glyph-First, Narrow Fallback)
+// ============================================================================
+
+/// Result of classifying whether a font encodes Chinese structural rebar symbols at `130..=134`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebarFontClassification {
+    pub is_rebar: bool,
+    /// `true` ONLY when no `.shx` file was found on disk and classification fell back to the
+    /// narrowed known-rebar filename whitelist.
+    pub inferred_by_name: bool,
+}
+
+/// Narrowed fallback filename whitelist used ONLY when the `.shx` file is unavailable on disk.
+/// Deliberately excludes general national-standard GB text fonts (`gbenor`, `gbcbig`, `hztxt`,
+/// `china`, `khz`) so generic GB drawings never misinterpret `%%130..134`.
+fn is_confirmed_rebar_font_name(font_name: &str) -> bool {
+    let fl = font_name.trim().to_ascii_lowercase();
+    if fl.is_empty() {
+        return false;
+    }
+    let stem = fl
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&fl)
+        .strip_suffix(".shx")
+        .unwrap_or(&fl);
+    stem.starts_with("tssd")
+        || stem.starts_with("sjqy")
+        || stem.starts_with("fsdb")
+        || stem.contains("rebar")
+        || stem.contains("钢筋")
+}
+
+/// Classify a font using glyph geometry first (when the `.shx` file is available via
+/// `shx_registry`), falling back to the narrowed rebar-only filename whitelist otherwise.
+pub fn classify_rebar_shx_font(
+    font_name: &str,
+    shx_registry: Option<&crate::shx_font::ShxFontRegistry>,
+) -> RebarFontClassification {
+    let trimmed = font_name.trim();
+    if trimmed.is_empty() {
+        return RebarFontClassification {
+            is_rebar: false,
+            inferred_by_name: false,
+        };
+    }
+    if let Some(reg) = shx_registry {
+        if let Some(font) = reg.get(trimmed) {
+            return RebarFontClassification {
+                is_rebar: font.is_rebar_font_by_glyph_geometry(),
+                inferred_by_name: false,
+            };
+        }
+    }
+    if is_confirmed_rebar_font_name(trimmed) {
+        RebarFontClassification {
+            is_rebar: true,
+            inferred_by_name: true,
+        }
+    } else {
+        RebarFontClassification {
+            is_rebar: false,
+            inferred_by_name: false,
+        }
+    }
+}
+
+/// Returns `true` when `font_name` is a Chinese structural rebar SHX font (checking actual loaded
+/// `.shx` glyph geometry first via `ShxFontRegistry::global_snapshot()`, then narrowed whitelist).
+pub fn is_rebar_shx_font(font_name: &str) -> bool {
+    let reg = crate::shx_font::ShxFontRegistry::global_snapshot();
+    classify_rebar_shx_font(font_name, Some(&reg)).is_rebar
+}
+
+/// Returns `true` if `raw` contains any rebar private code escapes (`%%130..134` or `0x82..0x86`).
+pub fn has_rebar_private_codes(raw: &str) -> bool {
+    raw.contains("%%130")
+        || raw.contains("%%131")
+        || raw.contains("%%132")
+        || raw.contains("%%133")
+        || raw.contains("%%134")
+        || raw.chars().any(|c| ('\u{0082}'..='\u{0086}').contains(&c))
+}
+
+/// Domain-specific AEC rebar SHX escape translation (`%%130..%%134` and raw `0x82..0x86`).
+/// Activated ONLY when `is_rebar_shx_font(font_name)` holds; standard fonts pass through untouched
+/// so the core kernel decodes `%%nnn` strictly via `$DWGCODEPAGE`.
+pub fn decode_rebar_shx_codes(raw: &str, font_name: &str) -> String {
+    if !is_rebar_shx_font(font_name) {
+        return raw.to_string();
+    }
+    replace_rebar_private_codes(raw)
+}
+
+pub fn replace_rebar_private_codes(raw: &str) -> String {
+    raw.replace("%%130", "Φ(Ⅰ)")
+        .replace("%%131", "Φ(Ⅱ)")
+        .replace("%%132", "Φ(Ⅲ)")
+        .replace("%%133", "Φ(Ⅳ)")
+        .replace("%%134", "Φ(R)")
+        .replace('\u{0082}', "Φ(Ⅰ)")
+        .replace('\u{0083}', "Φ(Ⅱ)")
+        .replace('\u{0084}', "Φ(Ⅲ)")
+        .replace('\u{0085}', "Φ(Ⅳ)")
+        .replace('\u{0086}', "Φ(R)")
+}
+
+// ============================================================================
 // 1. Axis Grid Topology & Coordinate Locator
 // ============================================================================
 

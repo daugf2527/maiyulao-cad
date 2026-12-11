@@ -20,7 +20,8 @@ use _rust_core::batch_frames::{
     split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
 use _rust_core::health_annotate::{
-    annotate_review_dxf_with_opts, compute_health_filtered_rs, compute_health_rs, ReviewAnnotation,
+    annotate_review_dxf_with_full_opts, compute_health_filtered_rs, compute_health_rs,
+    ReviewAnnotation,
 };
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
 use _rust_core::pdf_export::export_pdf_impl_with_layers;
@@ -29,18 +30,21 @@ use _rust_core::render::{
     RenderOutcome,
 };
 use _rust_core::scene_ir::{
-    clear_scene_cache, extract_closed_loops_rs_with_unit_scale, list_block_instances_rs_opts,
-    list_block_instances_rs_paged, query_scene_entities_rs_paged, BlockInstancesResult,
+    clear_scene_cache, extract_closed_loops_rs_with_gap_tol, list_block_instances_rs_opts,
+    list_block_instances_rs_paged, query_scene_entities_rs_with_text_paged_opts,
+    BlockInstancesResult,
 };
 use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use _rust_core::symbol_match::match_symbol_file_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use _rust_core::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use _rust_core::{
-    attach_frames_to_inspect_obj, clear_cad_doc_cache, format_inspect_obj_value, inspect_doc_rs,
-    inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
-    load_cad_doc_cached_with_hit, maybe_trim_heap, search_file_rs_filtered_paged,
-    stats_impl_with_measure_opts, InspectOutput, CORE_VERSION,
+    attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
+    inspect_doc_rs, inspect_impl, list_target_layouts_for_all_file, load_cad_doc_cached,
+    load_cad_doc_cached_with_hit, maybe_trim_heap, resolve_measure_layout_with_reason,
+    search_file_rs_filtered_paged, stats_impl_with_gap_tol, InspectOutput, BUILD_GIT_HEAD,
+    BUILD_ID, BUILD_SRC_HASH,
+    CORE_VERSION,
 };
 use clap::{Args, Parser, Subcommand};
 
@@ -110,8 +114,174 @@ CRITICAL RULES FOR AI AGENTS:
     after_long_help = AGENT_AFTER_HELP
 )]
 struct Cli {
+    /// Allow external XREF resolution outside the drawing's directory tree (overrides default SameDirOrSubdir sandbox)
+    #[arg(long = "allow-external-xrefs", global = true)]
+    allow_external_xrefs: bool,
     #[command(subcommand)]
     command: Commands,
+}
+
+fn format_top_level_version_args(args: &[String]) -> Option<String> {
+    // Only trigger when no subcommand precedes `--version` / `-V` (only flags like `--json`, `--version`, `-V`).
+    if args.len() <= 1 {
+        return None;
+    }
+    let tail = &args[1..];
+    let mut has_ver = false;
+    let mut has_json = false;
+    for a in tail {
+        match a.as_str() {
+            "--version" | "-V" => has_ver = true,
+            "--json" => has_json = true,
+            _ => return None,
+        }
+    }
+    if !has_ver {
+        return None;
+    }
+    if has_json {
+        let obj = json!({
+            "ok": true,
+            "name": "maiyulao-cad",
+            "version": CORE_VERSION,
+            "build_id": BUILD_ID,
+            "git_head": BUILD_GIT_HEAD,
+            "src_hash": BUILD_SRC_HASH,
+        });
+        Some(serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string()))
+    } else {
+        Some(format!("maiyulao-cad {} ({})", CORE_VERSION, BUILD_ID))
+    }
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    /// Path to .dwg/.dxf file or directory of drawings
+    #[arg(value_name = "PATH")]
+    file: String,
+    /// Layout name ('auto' picks richest layout, or 'Model' / PaperSpace name)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Optional path to simultaneously render an overview JPEG (file mode)
+    #[arg(long)]
+    preview: Option<String>,
+    /// Color theme for --preview: color | dark | bw
+    #[arg(long, default_value = "color")]
+    theme: String,
+    /// Optional AutoCAD .ctb plot-style file for --preview
+    #[arg(long)]
+    ctb: Option<String>,
+    /// Overlay CAD world coordinate ruler grid on --preview
+    #[arg(long)]
+    grid: bool,
+    /// Max image edge in pixels for --preview
+    #[arg(long, default_value_t = 980)]
+    max_px: u32,
+    /// Target max JPEG file size in KB for --preview
+    #[arg(long, default_value_t = 98)]
+    max_kb: usize,
+    /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)
+    #[arg(long)]
+    fields: Option<String>,
+    /// Include full unfiltered texts and dims in --json output (entity_rows still requires --include-entities)
+    #[arg(long)]
+    full: bool,
+    /// Include entity_rows in --json output (omitted by default even with --full)
+    #[arg(long)]
+    include_entities: bool,
+    /// Max items for texts, dims, and callout_clusters in default summary --json mode
+    #[arg(long, default_value_t = 80)]
+    max_texts: usize,
+    /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB)
+    #[arg(long)]
+    budget_tokens: Option<usize>,
+    /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
+    #[arg(short = 'o', long = "out")]
+    out: Option<String>,
+    /// Recursively scan subdirectories in directory mode (default: true; pass --no-recursive to disable)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+    recursive: bool,
+    /// Disable recursive subdirectory scanning in directory mode
+    #[arg(long)]
+    no_recursive: bool,
+    /// Optional max number of files to process in directory mode
+    #[arg(long)]
+    max_files: Option<usize>,
+    /// Output machine-readable JSON (recommended for AI Agents)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PdfArgs {
+    /// Path to .dwg or .dxf file
+    file: String,
+    /// Output PDF path (or output directory when --split-frames is set)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// Layout name ('auto', 'all' for multi-page, 'Model', or PaperSpace name)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Color theme: color | dark | bw
+    #[arg(long, default_value = "color")]
+    theme: String,
+    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
+    /// Optional AutoCAD .ctb plot-style file
+    #[arg(long)]
+    ctb: Option<String>,
+    /// Overlay CAD world coordinate ruler grid
+    #[arg(long)]
+    grid: bool,
+    /// Optional explicit TTF/TTC/OTF CJK font file path
+    #[arg(long)]
+    font: Option<String>,
+    /// Auto-detect all drawing frames and export per-frame PDFs into -o dir
+    #[arg(long)]
+    split_frames: bool,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SvgArgs {
+    /// Path to .dwg or .dxf file
+    file: String,
+    /// Output SVG file path
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    #[arg(long, allow_hyphen_values = true)]
+    bbox: Option<String>,
+    /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
+    #[arg(long, allow_hyphen_values = true)]
+    norm: Option<String>,
+    /// Layout name (default: auto)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Color theme: color | dark | bw
+    #[arg(long, default_value = "color")]
+    theme: String,
+    /// Max output viewport edge in SVG pixels (8..4096)
+    #[arg(long, default_value_t = 1600)]
+    max_px: u32,
+    /// Optional AutoCAD .ctb plot-style file
+    #[arg(long)]
+    ctb: Option<String>,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -318,65 +488,7 @@ AI AGENT NOTES:
   native_tables, grid_tables, stitched_tables, ole_tables, diagonal_headers, frames summary,
   dims, geodata (AcDbGeoData EPSG), xref_status, bbox, and needs_oda_fallback.
   On a directory, routes to parallel batch catalog indexing (default -o <dir>/.cadpeek_catalog).")]
-    Inspect {
-        /// Path to .dwg/.dxf file or directory of drawings
-        #[arg(value_name = "PATH")]
-        file: String,
-        /// Layout name ('auto' picks richest layout, or 'Model' / PaperSpace name)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Optional path to simultaneously render an overview JPEG (file mode)
-        #[arg(long)]
-        preview: Option<String>,
-        /// Color theme for --preview: color | dark | bw
-        #[arg(long, default_value = "color")]
-        theme: String,
-        /// Optional AutoCAD .ctb plot-style file for --preview
-        #[arg(long)]
-        ctb: Option<String>,
-        /// Overlay CAD world coordinate ruler grid on --preview
-        #[arg(long)]
-        grid: bool,
-        /// Max image edge in pixels for --preview
-        #[arg(long, default_value_t = 980)]
-        max_px: u32,
-        /// Target max JPEG file size in KB for --preview
-        #[arg(long, default_value_t = 98)]
-        max_kb: usize,
-        /// Optional comma-separated top-level inspect fields (e.g. title_block,grid_tables,frames,bbox)
-        #[arg(long)]
-        fields: Option<String>,
-        /// Include full unfiltered texts and dims in --json output (entity_rows still requires --include-entities)
-        #[arg(long)]
-        full: bool,
-        /// Include entity_rows in --json output (omitted by default even with --full)
-        #[arg(long)]
-        include_entities: bool,
-        /// Max items for texts, dims, and callout_clusters in default summary --json mode
-        #[arg(long, default_value_t = 80)]
-        max_texts: usize,
-        /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB)
-        #[arg(long)]
-        budget_tokens: Option<usize>,
-        /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
-        #[arg(short = 'o', long = "out")]
-        out: Option<String>,
-        /// Recursively scan subdirectories in directory mode (default: true; pass --no-recursive to disable)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
-        recursive: bool,
-        /// Disable recursive subdirectory scanning in directory mode
-        #[arg(long)]
-        no_recursive: bool,
-        /// Optional max number of files to process in directory mode
-        #[arg(long)]
-        max_files: Option<usize>,
-        /// Output machine-readable JSON (recommended for AI Agents)
-        #[arg(long)]
-        json: bool,
-    },
+    Inspect(Box<InspectArgs>),
     /// Search text, MTEXT, MULTILEADER, DIMENSION, tables & design notes with CAD coordinates
     #[command(hide = true, after_long_help = "\
 EXAMPLES:
@@ -446,6 +558,9 @@ AI AGENT NOTES:
         /// Include full vertex coordinates on each returned entity
         #[arg(long)]
         include_points: bool,
+        /// Include entities occluded behind higher-draw-order WIPEOUT masks
+        #[arg(long)]
+        include_occluded: bool,
         /// Text substring or regex pattern to search (file or catalog directory)
         #[arg(long)]
         text: Option<String>,
@@ -563,6 +678,12 @@ AI AGENT NOTES:
         /// Optional linear scale multiplier (e.g. --scale 20 for 1:20 detail views)
         #[arg(long)]
         scale: Option<f64>,
+        /// Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations
+        #[arg(long)]
+        include_nonplot_layers: bool,
+        /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
+        #[arg(long)]
+        gap_tol: Option<f64>,
         /// Optional directory to export blocks.csv & layers.csv
         #[arg(long)]
         csv_dir: Option<String>,
@@ -620,6 +741,9 @@ AI AGENT NOTES:
         /// Omit polygon vertex coordinates from output
         #[arg(long)]
         no_vertices: bool,
+        /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
+        #[arg(long)]
+        gap_tol: Option<f64>,
         /// Maximum number of loops to return (0 = unlimited)
         #[arg(long, default_value_t = 200)]
         limit: usize,
@@ -644,40 +768,7 @@ EXAMPLES:
   maiyulao-cad pdf multi.dwg -o ./frames_pdf --split-frames --json
 AI AGENT NOTES:
   Legacy alias; prefer `maiyulao-cad render drawing.dwg -o drawing.pdf`!")]
-    Pdf {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Output PDF path (or output directory when --split-frames is set)
-        #[arg(short = 'o', long = "out")]
-        out: String,
-        /// Layout name ('auto', 'all' for multi-page, 'Model', or PaperSpace name)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Color theme: color | dark | bw
-        #[arg(long, default_value = "color")]
-        theme: String,
-        /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Optional AutoCAD .ctb plot-style file
-        #[arg(long)]
-        ctb: Option<String>,
-        /// Overlay CAD world coordinate ruler grid
-        #[arg(long)]
-        grid: bool,
-        /// Optional explicit TTF/TTC/OTF CJK font file path
-        #[arg(long)]
-        font: Option<String>,
-        /// Auto-detect all drawing frames and export per-frame PDFs into -o dir
-        #[arg(long)]
-        split_frames: bool,
-        /// Output machine-readable JSON metadata
-        #[arg(long)]
-        json: bool,
-    },
+    Pdf(Box<PdfArgs>),
     /// Detect multi-frame drawing sheets and optionally batch-export JPGs / multi-page PDF
     #[command(hide = true, after_long_help = "\
 EXAMPLES:
@@ -1004,37 +1095,7 @@ EXAMPLES:
   maiyulao-cad svg drawing.dwg -o drawing.svg --json
 AI AGENT NOTES:
   Legacy alias; prefer `maiyulao-cad render drawing.dwg -o drawing.svg`!")]
-    Svg {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Output SVG file path
-        #[arg(short = 'o', long = "out")]
-        out: String,
-        /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
-        #[arg(long, allow_hyphen_values = true)]
-        norm: Option<String>,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Color theme: color | dark | bw
-        #[arg(long, default_value = "color")]
-        theme: String,
-        /// Max output viewport edge in SVG pixels (8..4096)
-        #[arg(long, default_value_t = 1600)]
-        max_px: u32,
-        /// Optional AutoCAD .ctb plot-style file
-        #[arg(long)]
-        ctb: Option<String>,
-        /// Output machine-readable JSON metadata
-        #[arg(long)]
-        json: bool,
-    },
+    Svg(Box<SvgArgs>),
     /// Report objective CAD drawing engineering hygiene findings and advisories
     #[command(hide = true, after_long_help = "\
 EXAMPLES:
@@ -1088,6 +1149,9 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
+        /// Explicitly allow lossy DWG version upgrade or stripping non-encodable custom records when writing .dwg
+        #[arg(long)]
+        allow_lossy_dwg: bool,
         /// Output machine-readable JSON metadata
         #[arg(long)]
         json: bool,
@@ -1138,6 +1202,16 @@ fn resolve_bbox_or_norm(
     resolve_bbox_or_norm_opts(file, layout, auto_rotate, bbox, norm, false)
 }
 
+fn resolve_effective_measure_layout(file: &str, layout: &str) -> Result<String, String> {
+    if !layout.is_empty() && !layout.eq_ignore_ascii_case("auto") {
+        return Ok(layout.to_string());
+    }
+    let cached = load_cad_doc_cached(file)?;
+    let layer_states = build_layer_states(&cached.doc);
+    let (eff, _, _) = resolve_measure_layout_with_reason(&cached.doc, layout, &layer_states)?;
+    Ok(eff)
+}
+
 fn resolve_bbox_or_norm_opts(
     file: &str,
     layout: &str,
@@ -1164,12 +1238,19 @@ fn resolve_bbox_or_norm_opts(
             compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
         let w = (xmax - xmin).abs();
         let h = (ymax - ymin).abs();
-        let eps_x = (w * 1e-6).max(1e-9);
-        let eps_y = (h * 1e-6).max(1e-9);
-        let x0 = xmin + w * u0.min(u1) - if u0.min(u1) == 0.0 { eps_x } else { 0.0 };
-        let y0 = ymax - h * v0.max(v1) - if v0.max(v1) == 1.0 { eps_y } else { 0.0 };
-        let x1 = xmin + w * u0.max(u1) + if u0.max(u1) == 1.0 { eps_x } else { 0.0 };
-        let y1 = ymax - h * v0.min(v1) + if v0.min(v1) == 0.0 { eps_y } else { 0.0 };
+        // Match `render::Viewport`'s 2.5% overview canvas margin (`margin / (1 - 2*margin) = 0.025/0.95`)
+        // so `--norm` coordinates read off a rendered overview image align pixel-exact with world space
+        // and `--norm 0,0,0.99,0.99` never clips border geometry touching `xmax`/`ymin` (`V6-07`).
+        const OVERVIEW_PAD_RATIO: f64 = 0.025 / 0.95;
+        let px = w * OVERVIEW_PAD_RATIO;
+        let py = h * OVERVIEW_PAD_RATIO;
+        let (cxmin, cymin, cxmax, cymax) = (xmin - px, ymin - py, xmax + px, ymax + py);
+        let cw = cxmax - cxmin;
+        let ch = cymax - cymin;
+        let x0 = cxmin + cw * u0.min(u1);
+        let y0 = cymax - ch * v0.max(v1);
+        let x1 = cxmin + cw * u0.max(u1);
+        let y1 = cymax - ch * v0.min(v1);
         Ok(Some((x0, y0, x1, y1)))
     } else {
         Ok(None)
@@ -1326,6 +1407,15 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
             "FILE_NOT_FOUND",
             "Verify the input file or directory path exists and is readable.",
         )
+    } else if msg.contains("InvalidArgs")
+        || msg.contains("InvalidUnit")
+        || msg.contains("InvalidScale")
+        || msg.contains("InvalidGapTol")
+    {
+        (
+            "INVALID_ARGS",
+            "Check mutually exclusive or unsupported query/command filter flags; run `maiyulao-cad schema` for valid combinations.",
+        )
     } else if msg.contains("InvalidBBox")
         || msg.contains("--norm expects")
         || msg.contains("Expected 4 comma-separated numbers")
@@ -1355,6 +1445,11 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
         (
             "UNSUPPORTED_FORMAT",
             "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
+        )
+    } else if msg.contains("LOSSY_DWG_WRITE_REFUSED") {
+        (
+            "LOSSY_DWG_WRITE_REFUSED",
+            "Write annotated output to a .dxf file (recommended, lossless) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
         )
     } else if msg.contains("ExpansionBudgetExceeded") || msg.contains("ResourceLimitExceeded") {
         (
@@ -1414,7 +1509,6 @@ fn print_inspect_full_streaming(
 
     #[derive(Serialize)]
     struct InspectFullInner<'a> {
-        ok: bool,
         #[serde(flatten)]
         base: &'a InspectOutput,
         summary_mode: bool,
@@ -1441,7 +1535,6 @@ fn print_inspect_full_streaming(
     }
 
     let inner = InspectFullInner {
-        ok: true,
         base: res,
         summary_mode: false,
         texts_total: res.texts.len(),
@@ -1480,6 +1573,9 @@ fn build_doctor_json() -> Value {
     serde_json::json!({
         "ok": true,
         "version": CORE_VERSION,
+        "build_id": BUILD_ID,
+        "git_head": BUILD_GIT_HEAD,
+        "src_hash": BUILD_SRC_HASH,
         "runtime": "pure-rust-standalone",
         "allocator": allocator,
         "python_required": false,
@@ -1754,6 +1850,7 @@ fn execute_instances_cmd(
     execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_stats_cmd(
     file: &str,
     layout: &str,
@@ -1763,9 +1860,21 @@ fn execute_stats_cmd(
     unit: Option<&str>,
     scale: Option<f64>,
     csv_dir: Option<&str>,
+    include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
     json: bool,
 ) -> Result<(), String> {
-    let res = stats_impl_with_measure_opts(file, layout, !no_rotate, layer, bb, unit, scale)?;
+    let res = stats_impl_with_gap_tol(
+        file,
+        layout,
+        !no_rotate,
+        layer,
+        bb,
+        unit,
+        scale,
+        include_nonplot_layers,
+        gap_tol,
+    )?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
         fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
@@ -1799,7 +1908,7 @@ fn execute_stats_cmd(
         print_json_pretty(&res)?;
     } else {
         println!(
-            "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:.2}",
+            "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:?}",
             res.active_layout,
             res.total_visible_entities,
             res.total_inserts,
@@ -1833,9 +1942,11 @@ fn execute_loops_cmd(
     limit: usize,
     unit: Option<&str>,
     scale: Option<f64>,
+    include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
     json: bool,
 ) -> Result<(), String> {
-    let res = extract_closed_loops_rs_with_unit_scale(
+    let res = extract_closed_loops_rs_with_gap_tol(
         file,
         layout,
         !no_rotate,
@@ -1846,16 +1957,19 @@ fn execute_loops_cmd(
         limit,
         unit,
         scale,
+        include_nonplot_layers,
+        gap_tol,
     )?;
     if json {
         print_json_pretty(&res)?;
     } else {
         println!(
-            "Layout: {} | Loops: {} (returned={}, truncated={}) | Net Area: {:.2} ({:?} m2)",
+            "Layout: {} | Loops: {} (returned={}, truncated={}, incomplete={}) | Net Area: {:?} ({:?} m2)",
             res.active_layout,
             res.total,
             res.returned,
             res.truncated,
+            res.loops_incomplete,
             res.total_net_area,
             res.total_net_area_m2
         );
@@ -2230,6 +2344,11 @@ fn execute_tile_cmd(
 }
 
 fn run() -> Result<(), String> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(ver_out) = format_top_level_version_args(&raw_args) {
+        println!("{ver_out}");
+        return Ok(());
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -2256,6 +2375,9 @@ fn run() -> Result<(), String> {
             e.exit();
         }
     };
+    if cli.allow_external_xrefs {
+        _rust_core::fidelity_ext::set_allow_external_xrefs(true);
+    }
     match cli.command {
         Commands::Doctor { json } => {
             let obj = build_doctor_json();
@@ -2274,27 +2396,28 @@ fn run() -> Result<(), String> {
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
             }
         }
-        Commands::Inspect {
-            file,
-            layout,
-            no_rotate,
-            preview,
-            theme,
-            ctb,
-            grid,
-            max_px,
-            max_kb,
-            fields,
-            full,
-            include_entities,
-            max_texts,
-            budget_tokens,
-            out,
-            recursive,
-            no_recursive,
-            max_files,
-            json,
-        } => {
+        Commands::Inspect(args) => {
+            let InspectArgs {
+                file,
+                layout,
+                no_rotate,
+                preview,
+                theme,
+                ctb,
+                grid,
+                max_px,
+                max_kb,
+                fields,
+                full,
+                include_entities,
+                max_texts,
+                budget_tokens,
+                out,
+                recursive,
+                no_recursive,
+                max_files,
+                json,
+            } = *args;
             if Path::new(&file).is_dir() {
                 let effective_recursive = recursive && !no_recursive;
                 let default_out = Path::new(&file)
@@ -2541,6 +2664,7 @@ fn run() -> Result<(), String> {
             entity_type,
             block,
             include_points,
+            include_occluded,
             text,
             regex,
             instances,
@@ -2553,6 +2677,18 @@ fn run() -> Result<(), String> {
             limit,
             json,
         } => {
+            if like_bbox.is_some() && (text.is_some() || instances || block.is_some()) {
+                return Err(
+                    "InvalidArgs: `--like-bbox` cannot be combined with `--text`, `--instances`, or `--block`"
+                        .to_string(),
+                );
+            }
+            if instances && text.is_some() {
+                return Err(
+                    "InvalidArgs: `--instances` cannot be combined with `--text`; omit `--instances` to filter entities by both `--block` and `--text`"
+                        .to_string(),
+                );
+            }
             if let Some(ref sample_bb) = like_bbox {
                 let layers = parse_csv_list(&layer);
                 if json && with_axes {
@@ -2591,6 +2727,12 @@ fn run() -> Result<(), String> {
                 let etypes = parse_csv_list(&entity_type);
                 let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
                 if Path::new(&file).is_dir() {
+                    if block.is_some() || bbox.is_some() || norm.is_some() || !layers.is_empty() || !etypes.is_empty() {
+                        return Err(
+                            "InvalidArgs: directory catalog `--text` search does not accept `--block`, `--bbox`, `--norm`, `--layer`, or `--type`"
+                                .to_string(),
+                        );
+                    }
                     let cat_dir = resolve_catalog_dir_for_query(&file);
                     let res = search_dir_or_catalog_rs(
                         &cat_dir,
@@ -2623,9 +2765,118 @@ fn run() -> Result<(), String> {
                             );
                         }
                     }
+                } else if block.is_some() {
+                    // Compositional predicate intersection on NormalizedScene:
+                    // P_bbox ∧ P_layer ∧ P_type ∧ P_block ∧ P_text (never drop `--block`).
+                    if layout.eq_ignore_ascii_case("all") {
+                        let layout_names = list_target_layouts_for_all_file(&file)?;
+                        let mut all_items: Vec<Value> = Vec::new();
+                        for lay in &layout_names {
+                            let bb = resolve_bbox_or_norm_opts(
+                                &file,
+                                lay,
+                                !no_rotate,
+                                bbox.as_deref(),
+                                norm.as_deref(),
+                                true,
+                            )?
+                            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                            let res = query_scene_entities_rs_with_text_paged_opts(
+                                &file,
+                                lay,
+                                !no_rotate,
+                                bb,
+                                &layers,
+                                &etypes,
+                                block.as_deref(),
+                                Some((pattern.as_str(), regex)),
+                                include_points,
+                                include_occluded,
+                                0,
+                                0,
+                            )?;
+                            for it in &res.entities {
+                                if let Ok(mut iv) = serde_json::to_value(it) {
+                                    if let Some(im) = iv.as_object_mut() {
+                                        im.insert("layout".into(), json!(res.active_layout));
+                                    }
+                                    all_items.push(iv);
+                                }
+                            }
+                        }
+                        let total = all_items.len();
+                        let slice_start = offset.min(total);
+                        let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
+                        let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
+                        let returned = items.len();
+                        let truncated = slice_start + returned < total;
+                        let next_offset = if truncated { Some(slice_start + returned) } else { None };
+                        let val = json!({
+                            "ok": true,
+                            "multi_layout": true,
+                            "active_layout": "all",
+                            "layout_count": layout_names.len(),
+                            "query": pattern,
+                            "total": total,
+                            "offset": slice_start,
+                            "returned": returned,
+                            "truncated": truncated,
+                            "next_offset": next_offset,
+                            "entities": items,
+                        });
+                        if json {
+                            print_json_pretty(&val)?;
+                        } else {
+                            println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), total);
+                        }
+                    } else {
+                        let bb = resolve_bbox_or_norm_opts(
+                            &file,
+                            &layout,
+                            !no_rotate,
+                            bbox.as_deref(),
+                            norm.as_deref(),
+                            true,
+                        )?
+                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                        let res = query_scene_entities_rs_with_text_paged_opts(
+                            &file,
+                            &layout,
+                            !no_rotate,
+                            bb,
+                            &layers,
+                            &etypes,
+                            block.as_deref(),
+                            Some((pattern.as_str(), regex)),
+                            include_points,
+                            include_occluded,
+                            offset,
+                            eff_limit,
+                        )?;
+                        if json {
+                            let mut val = serde_json::to_value(&res)
+                                .map_err(|e| format!("Failed serializing query result: {e}"))?;
+                            if with_axes {
+                                attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                            }
+                            print_json_pretty(&val)?;
+                        } else {
+                            println!(
+                                "Layout: {} | Matched entities: {} (showing {})",
+                                res.active_layout, res.total, res.returned
+                            );
+                            for e in &res.entities {
+                                println!(
+                                    "  [{}] {} | layer={} | block={:?} | text={:?}",
+                                    e.handle_hex, e.etype, e.layer, e.block_path, e.text
+                                );
+                            }
+                        }
+                    }
                 } else if layout.eq_ignore_ascii_case("all") && !Path::new(&file).is_dir() {
                     let layout_names = list_target_layouts_for_all_file(&file)?;
                     let mut all_hits: Vec<Value> = Vec::new();
+                    let mut all_entities: Vec<Value> = Vec::new();
                     for lay in &layout_names {
                         let bb = resolve_bbox_or_norm_opts(
                             &file,
@@ -2655,11 +2906,20 @@ fn run() -> Result<(), String> {
                                 all_hits.push(hv);
                             }
                         }
+                        for ent in &out.entities {
+                            if let Ok(mut ev) = serde_json::to_value(ent) {
+                                if let Some(em) = ev.as_object_mut() {
+                                    em.insert("layout".into(), json!(out.active_layout));
+                                }
+                                all_entities.push(ev);
+                            }
+                        }
                     }
                     let total_hits = all_hits.len();
                     let slice_start = offset.min(total_hits);
                     let cap = if eff_limit == 0 { total_hits - slice_start } else { eff_limit };
                     let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(cap).collect();
+                    let entities_all: Vec<Value> = all_entities.into_iter().skip(slice_start).take(cap).collect();
                     let returned = hits_all.len();
                     let truncated = slice_start + returned < total_hits;
                     let next_offset = if truncated { Some(slice_start + returned) } else { None };
@@ -2676,6 +2936,7 @@ fn run() -> Result<(), String> {
                         "truncated": truncated,
                         "next_offset": next_offset,
                         "hits": hits_all,
+                        "entities": entities_all,
                     });
                     if json {
                         print_json_pretty(&val)?;
@@ -2760,7 +3021,7 @@ fn run() -> Result<(), String> {
                             }
                         }
                     } else {
-                        let res = query_scene_entities_rs_paged(
+                        let res = query_scene_entities_rs_with_text_paged_opts(
                             &file,
                             lay,
                             !no_rotate,
@@ -2768,7 +3029,9 @@ fn run() -> Result<(), String> {
                             &layers,
                             &etypes,
                             block.as_deref(),
+                            None,
                             include_points,
+                            include_occluded,
                             0,
                             0,
                         )?;
@@ -2864,7 +3127,7 @@ fn run() -> Result<(), String> {
                     }
                 } else {
                     let etypes = parse_csv_list(&entity_type);
-                    let res = query_scene_entities_rs_paged(
+                    let res = query_scene_entities_rs_with_text_paged_opts(
                         &file,
                         &layout,
                         !no_rotate,
@@ -2872,7 +3135,9 @@ fn run() -> Result<(), String> {
                         &layers,
                         &etypes,
                         block.as_deref(),
+                        None,
                         include_points,
+                        include_occluded,
                         offset,
                         limit,
                     )?;
@@ -2945,6 +3210,8 @@ fn run() -> Result<(), String> {
             instances,
             unit,
             scale,
+            include_nonplot_layers,
+            gap_tol,
             csv_dir,
             offset,
             limit,
@@ -2955,7 +3222,7 @@ fn run() -> Result<(), String> {
                 let layers = parse_csv_list(&layer);
                 let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
                 let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                let mut total_net_area_cad = 0.0_f64;
+                let mut total_net_area_cad: Option<f64> = Some(0.0);
                 let mut total_linear_length = 0.0_f64;
                 if instances && !loops {
                     let mut all_instances: Vec<Value> = Vec::new();
@@ -3031,7 +3298,7 @@ fn run() -> Result<(), String> {
                         )?;
                         let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                         if loops {
-                            let res = extract_closed_loops_rs_with_unit_scale(
+                            let res = extract_closed_loops_rs_with_gap_tol(
                                 &file,
                                 lay,
                                 !no_rotate,
@@ -3042,11 +3309,16 @@ fn run() -> Result<(), String> {
                                 limit,
                                 unit.as_deref(),
                                 scale,
+                                include_nonplot_layers,
+                                gap_tol,
                             )?;
-                            total_net_area_cad += res.total_net_area;
+                            total_net_area_cad = match (total_net_area_cad, res.total_net_area) {
+                                (Some(acc), Some(v)) => Some(acc + v),
+                                _ => None,
+                            };
                             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
                         } else {
-                            let res = stats_impl_with_measure_opts(
+                            let res = stats_impl_with_gap_tol(
                                 &file,
                                 lay,
                                 !no_rotate,
@@ -3054,8 +3326,13 @@ fn run() -> Result<(), String> {
                                 bb,
                                 unit.as_deref(),
                                 scale,
+                                include_nonplot_layers,
+                                gap_tol,
                             )?;
-                            total_net_area_cad += res.total_net_area;
+                            total_net_area_cad = match (total_net_area_cad, res.total_net_area) {
+                                (Some(acc), Some(v)) => Some(acc + v),
+                                _ => None,
+                            };
                             total_linear_length += res.total_linear_length;
                             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
                         }
@@ -3073,7 +3350,7 @@ fn run() -> Result<(), String> {
                         print_json_pretty(&val)?;
                     } else {
                         println!(
-                            "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:.2}",
+                            "Measure Layout: all ({} layouts) | total_linear_length={:.2} | total_net_area={:?}",
                             layout_names.len(),
                             total_linear_length,
                             total_net_area_cad
@@ -3081,9 +3358,14 @@ fn run() -> Result<(), String> {
                     }
                 }
             } else {
+                let norm_layout = if norm.is_some() && !instances && layout.eq_ignore_ascii_case("auto") {
+                    resolve_effective_measure_layout(&file, &layout)?
+                } else {
+                    layout.clone()
+                };
                 let bb = resolve_bbox_or_norm_opts(
                     &file,
-                    &layout,
+                    &norm_layout,
                     !no_rotate,
                     bbox.as_deref(),
                     norm.as_deref(),
@@ -3103,6 +3385,8 @@ fn run() -> Result<(), String> {
                         limit,
                         unit.as_deref(),
                         scale,
+                        include_nonplot_layers,
+                        gap_tol,
                         json,
                     )?;
                 } else if instances {
@@ -3128,6 +3412,8 @@ fn run() -> Result<(), String> {
                         unit.as_deref(),
                         scale,
                         csv_dir.as_deref(),
+                        include_nonplot_layers,
+                        gap_tol,
                         json,
                     )?;
                 }
@@ -3282,6 +3568,7 @@ fn run() -> Result<(), String> {
             bbox,
             min_area,
             no_vertices,
+            gap_tol,
             limit,
             json,
         } => {
@@ -3304,6 +3591,8 @@ fn run() -> Result<(), String> {
                 limit,
                 None,
                 None,
+                false,
+                gap_tol,
                 json,
             )?;
         }
@@ -3346,19 +3635,20 @@ fn run() -> Result<(), String> {
                 json,
             )?;
         }
-        Commands::Pdf {
-            file,
-            out,
-            layout,
-            no_rotate,
-            theme,
-            bbox,
-            ctb,
-            grid,
-            font,
-            split_frames,
-            json,
-        } => {
+        Commands::Pdf(args) => {
+            let PdfArgs {
+                file,
+                out,
+                layout,
+                no_rotate,
+                theme,
+                bbox,
+                ctb,
+                grid,
+                font,
+                split_frames,
+                json,
+            } = *args;
             execute_pdf_cmd(
                 &file,
                 &out,
@@ -3488,6 +3778,8 @@ fn run() -> Result<(), String> {
                     None,
                     None,
                     csv_dir.as_deref(),
+                    false,
+                    None,
                     json,
                 )?;
             }
@@ -3561,9 +3853,14 @@ fn run() -> Result<(), String> {
                     );
                 }
             } else {
+                let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
+                    resolve_effective_measure_layout(&file, &layout)?
+                } else {
+                    layout.clone()
+                };
                 let bbox_arr = resolve_bbox_or_norm_opts(
                     &file,
-                    &layout,
+                    &norm_layout,
                     !no_rotate,
                     bbox.as_deref(),
                     norm.as_deref(),
@@ -3571,7 +3868,9 @@ fn run() -> Result<(), String> {
                 )?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let res = audit_impl_opts(&file, &layout, !no_rotate, bbox_arr, &layers)?;
-                let health = compute_health_filtered_rs(&file, &layout, !no_rotate, bbox_arr, &layers)?;
+                let eff_audit_layout = res.active_layout.clone();
+                let health =
+                    compute_health_filtered_rs(&file, &eff_audit_layout, !no_rotate, bbox_arr, &layers)?;
                 if json {
                     let health_val = serde_json::to_value(&health)
                         .map_err(|e| format!("Failed serializing health result: {e}"))?;
@@ -3581,11 +3880,22 @@ fn run() -> Result<(), String> {
                         obj.insert("domain".into(), json!(domain));
                         obj.insert("health".into(), health_val);
                         enrich_audit_json_with_domain_filtered(
-                            obj, &file, &layout, !no_rotate, &domain, bbox_arr, &layers,
+                            obj,
+                            &file,
+                            &eff_audit_layout,
+                            !no_rotate,
+                            &domain,
+                            bbox_arr,
+                            &layers,
                         )?;
                     }
                     if with_axes {
-                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        attach_axis_locations_to_json(
+                            &mut val,
+                            &file,
+                            &eff_audit_layout,
+                            !no_rotate,
+                        )?;
                     }
                     print_json_pretty(&val)?;
                 } else {
@@ -3600,7 +3910,7 @@ fn run() -> Result<(), String> {
                         res.leader_bindings.len()
                     );
                     println!(
-                        "Topology    : {} open segments -> {} stitched cycles | i_overlay shapes: {} | net area: {:.2}",
+                        "Topology    : {} open segments -> {} stitched cycles | i_overlay shapes: {} | net area: {:?}",
                         res.open_segments_processed,
                         res.stitched_open_cycles,
                         res.overlay_shapes_count,
@@ -3892,18 +4202,19 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        Commands::Svg {
-            file,
-            out,
-            bbox,
-            norm,
-            layout,
-            no_rotate,
-            theme,
-            max_px,
-            ctb,
-            json,
-        } => {
+        Commands::Svg(args) => {
+            let SvgArgs {
+                file,
+                out,
+                bbox,
+                norm,
+                layout,
+                no_rotate,
+                theme,
+                max_px,
+                ctb,
+                json,
+            } = *args;
             execute_svg_cmd(
                 &file,
                 &out,
@@ -3955,6 +4266,7 @@ fn run() -> Result<(), String> {
             layer,
             layout,
             no_rotate,
+            allow_lossy_dwg,
             json,
         } => {
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
@@ -3964,7 +4276,7 @@ fn run() -> Result<(), String> {
             for raw_note in &note {
                 all_notes.push(parse_review_note_arg(raw_note)?);
             }
-            let res = annotate_review_dxf_with_opts(
+            let res = annotate_review_dxf_with_full_opts(
                 &file,
                 &out,
                 &all_notes,
@@ -3972,6 +4284,7 @@ fn run() -> Result<(), String> {
                 Some(&layer),
                 &layout,
                 !no_rotate,
+                allow_lossy_dwg,
             )?;
             if json {
                 print_json_pretty(&res)?;
@@ -4010,7 +4323,7 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {e}");
             }
-            if error_code == "INVALID_BBOX" {
+            if error_code.starts_with("INVALID_") {
                 ExitCode::from(2)
             } else {
                 ExitCode::from(1)
@@ -4230,6 +4543,7 @@ mod tests {
     fn test_format_inspect_json_preserves_dims_and_safety_flags_with_fields() {
         use _rust_core::{BBoxDict, DimItem, ProbeInfo};
         let out = InspectOutput {
+            ok: true,
             probe: ProbeInfo {
                 version_code: None,
                 tianzheng_suspected: false,
@@ -4245,6 +4559,7 @@ mod tests {
             },
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),
+            layout_selection_reason: "explicit_arg".to_string(),
             ucs_deg: 0.0,
             visible_entities: 1,
             bbox: Some(BBoxDict {
@@ -4318,6 +4633,8 @@ mod tests {
             ole_tables: Vec::new(),
             xref_status: Vec::new(),
             missing_shx_fonts: Vec::new(),
+            rebar_font_inferred_by_name: false,
+            undecodable_percent_codes: 0,
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
             cycle_refs_count: 0,
@@ -4388,7 +4705,8 @@ mod tests {
         assert!(matches!(
             q,
             Ok(Cli {
-                command: Commands::Query { no_rotate: true, .. }
+                command: Commands::Query { no_rotate: true, .. },
+                ..
             })
         ));
 
@@ -4396,7 +4714,8 @@ mod tests {
         assert!(matches!(
             lp,
             Ok(Cli {
-                command: Commands::Loops { no_rotate: true, .. }
+                command: Commands::Loops { no_rotate: true, .. },
+                ..
             })
         ));
 
@@ -4413,7 +4732,8 @@ mod tests {
         assert!(matches!(
             ann,
             Ok(Cli {
-                command: Commands::Annotate { layout, no_rotate: true, .. }
+                command: Commands::Annotate { layout, no_rotate: true, .. },
+                ..
             }) if layout == "Layout1"
         ));
     }
@@ -4464,268 +4784,105 @@ mod tests {
         );
 
         // M3 CLI flags parse cleanly on core verbs
-        let q_sym = Cli::try_parse_from([
-            "maiyulao-cad",
-            "query",
-            "a.dwg",
-            "--like-bbox",
-            "-10,-20,30,40",
-            "--min-score",
-            "0.88",
-            "--allow-scale",
-            "--allow-mirror",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            q_sym.command,
-            Commands::Query {
-                like_bbox: Some(_),
-                allow_scale: true,
-                allow_mirror: true,
-                ..
-            }
+            Cli::try_parse_from([
+                "maiyulao-cad", "query", "a.dwg", "--like-bbox", "-10,-20,30,40",
+                "--min-score", "0.88", "--allow-scale", "--allow-mirror", "--json",
+            ]).unwrap().command,
+            Commands::Query { like_bbox: Some(_), allow_scale: true, allow_mirror: true, .. }
         ));
-
-        let d_align = Cli::try_parse_from([
-            "maiyulao-cad",
-            "diff",
-            "old.dwg",
-            "new.dwg",
-            "--auto-align",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            d_align.command,
-            Commands::Diff {
-                auto_align: true,
-                ..
-            }
+            Cli::try_parse_from(["maiyulao-cad", "diff", "old.dwg", "new.dwg", "--auto-align", "--json"])
+                .unwrap().command,
+            Commands::Diff { auto_align: true, .. }
         ));
-
-        let r_gcp = Cli::try_parse_from([
-            "maiyulao-cad",
-            "render",
-            "site.dwg",
-            "-o",
-            "./tiles",
-            "--tiles",
-            "--format",
-            "geojson",
-            "--gcp",
-            "0,0,114.05,22.54",
-            "--gcp",
-            "100,0,114.06,22.54",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            r_gcp.command,
+            Cli::try_parse_from([
+                "maiyulao-cad", "render", "site.dwg", "-o", "./tiles", "--tiles",
+                "--format", "geojson", "--gcp", "0,0,114.05,22.54", "--gcp", "100,0,114.06,22.54", "--json",
+            ]).unwrap().command,
             Commands::Render(ref a) if a.tiles && a.gcp.len() == 2
         ));
-
-        let f_cad = Cli::try_parse_from([
-            "maiyulao-cad",
-            "frames",
-            "multi.dwg",
-            "--export-cad-dir",
-            "./sheets",
-            "--cad-format",
-            "dwg",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            f_cad.command,
-            Commands::Frames {
-                export_cad_dir: Some(_),
-                ref cad_format,
-                ..
-            } if cad_format == "dwg"
+            Cli::try_parse_from([
+                "maiyulao-cad", "frames", "multi.dwg", "--export-cad-dir", "./sheets",
+                "--cad-format", "dwg", "--json",
+            ]).unwrap().command,
+            Commands::Frames { export_cad_dir: Some(_), ref cad_format, .. } if cad_format == "dwg"
         ));
-
-        // New measure primitive
-        let ms_loops = Cli::try_parse_from([
-            "maiyulao-cad",
-            "measure",
-            "a.dwg",
-            "--loops",
-            "--min-area",
-            "15.5",
-            "--no-vertices",
-            "--norm",
-            "0.1,0.1,0.9,0.9",
-            "--layer",
-            "A-AREA",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            ms_loops.command,
-            Commands::Measure {
-                loops: true,
-                no_vertices: true,
-                ..
-            }
+            Cli::try_parse_from([
+                "maiyulao-cad", "measure", "a.dwg", "--loops", "--min-area", "15.5",
+                "--no-vertices", "--norm", "0.1,0.1,0.9,0.9", "--layer", "A-AREA", "--json",
+            ]).unwrap().command,
+            Commands::Measure { loops: true, no_vertices: true, .. }
         ));
-
-        let ms_bom = Cli::try_parse_from([
-            "maiyulao-cad",
-            "measure",
-            "a.dwg",
-            "--csv-dir",
-            "./bom",
-            "--instances",
-            "--block",
-            "VALVE",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            ms_bom.command,
-            Commands::Measure {
-                instances: true,
-                csv_dir: Some(_),
-                block: Some(_),
-                ..
-            }
+            Cli::try_parse_from([
+                "maiyulao-cad", "measure", "a.dwg", "--csv-dir", "./bom",
+                "--instances", "--block", "VALVE", "--json",
+            ]).unwrap().command,
+            Commands::Measure { instances: true, csv_dir: Some(_), block: Some(_), .. }
         ));
-
-        // New render primitive
-        let rn_tiles = Cli::try_parse_from([
-            "maiyulao-cad",
-            "render",
-            "map.dwg",
-            "-o",
-            "./tiles",
-            "--tiles",
-            "--min-zoom",
-            "1",
-            "--max-zoom",
-            "3",
-            "--format",
-            "jpg",
-            "--epsg",
-            "3857",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            rn_tiles.command,
+            Cli::try_parse_from([
+                "maiyulao-cad", "render", "map.dwg", "-o", "./tiles", "--tiles",
+                "--min-zoom", "1", "--max-zoom", "3", "--format", "jpg", "--epsg", "3857", "--json",
+            ]).unwrap().command,
             Commands::Render(ref a) if a.tiles && a.min_zoom == 1 && a.max_zoom == 3 && a.epsg == Some(3857)
         ));
-
-        let rn_pdf = Cli::try_parse_from([
-            "maiyulao-cad",
-            "render",
-            "a.dwg",
-            "-o",
-            "out.pdf",
-            "--split-frames",
-            "--norm",
-            "0.2,0.2,0.8,0.8",
-            "--layer",
-            "A-WALL",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            rn_pdf.command,
+            Cli::try_parse_from([
+                "maiyulao-cad", "render", "a.dwg", "-o", "out.pdf", "--split-frames",
+                "--norm", "0.2,0.2,0.8,0.8", "--layer", "A-WALL", "--json",
+            ]).unwrap().command,
             Commands::Render(ref a) if a.split_frames
         ));
-
-        // Polymorphic inspect & query
-        let ins_dir = Cli::try_parse_from([
-            "maiyulao-cad",
-            "inspect",
-            "./drawings",
-            "-o",
-            "./cat",
-            "--no-recursive",
-            "--max-files",
-            "10",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            ins_dir.command,
-            Commands::Inspect {
-                no_recursive: true,
-                max_files: Some(10),
-                out: Some(_),
-                ..
-            }
+            Cli::try_parse_from([
+                "maiyulao-cad", "inspect", "./drawings", "-o", "./cat",
+                "--no-recursive", "--max-files", "10", "--json",
+            ]).unwrap().command,
+            Commands::Inspect(ref a) if a.no_recursive && a.max_files == Some(10) && a.out.is_some()
         ));
-
-        let q_text = Cli::try_parse_from([
-            "maiyulao-cad",
-            "query",
-            "a.dwg",
-            "--text",
-            "M10|DN100",
-            "--regex",
-            "--instances",
-            "--norm",
-            "0.0,0.0,1.0,1.0",
-        ])
-        .unwrap();
         assert!(matches!(
-            q_text.command,
-            Commands::Query {
-                text: Some(_),
-                regex: true,
-                instances: true,
-                norm: Some(_),
-                ..
-            }
+            Cli::try_parse_from([
+                "maiyulao-cad", "query", "a.dwg", "--text", "M10|DN100",
+                "--regex", "--instances", "--norm", "0.0,0.0,1.0,1.0",
+            ]).unwrap().command,
+            Commands::Query { text: Some(_), regex: true, instances: true, norm: Some(_), .. }
         ));
-
-        // Audit with domain & 5-piece filters, diff with -o/--theme, mcp with --profile
-        let au = Cli::try_parse_from([
-            "maiyulao-cad",
-            "audit",
-            "a.dwg",
-            "--domain",
-            "aec",
-            "--bbox",
-            "-10,-10,100,100",
-            "--layer",
-            "A-DIM",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            au.command,
+            Cli::try_parse_from([
+                "maiyulao-cad", "audit", "a.dwg", "--domain", "aec",
+                "--bbox", "-10,-10,100,100", "--layer", "A-DIM", "--json",
+            ]).unwrap().command,
             Commands::Audit { domain, .. } if domain == "aec"
         ));
-
-        let df = Cli::try_parse_from([
-            "maiyulao-cad",
-            "diff",
-            "v1.dwg",
-            "v2.dwg",
-            "-o",
-            "redline.pdf",
-            "--theme",
-            "dark",
-        ])
-        .unwrap();
         assert!(matches!(
-            df.command,
+            Cli::try_parse_from([
+                "maiyulao-cad", "diff", "v1.dwg", "v2.dwg", "-o", "redline.pdf", "--theme", "dark",
+            ]).unwrap().command,
             Commands::Diff { out: Some(_), theme, .. } if theme == "dark"
         ));
-
-        let mcp_default = Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap();
         assert!(matches!(
-            mcp_default.command,
+            Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap().command,
             Commands::Mcp { profile } if profile == "core"
         ));
-        let mcp_full = Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap();
         assert!(matches!(
-            mcp_full.command,
+            Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap().command,
             Commands::Mcp { profile } if profile == "full"
         ));
+        // Top-level --version --json returns structured build_id JSON
+        let vj = format_top_level_version_args(&[
+            "maiyulao-cad".to_string(),
+            "--version".to_string(),
+            "--json".to_string(),
+        ])
+        .expect("--version --json");
+        let parsed: serde_json::Value = serde_json::from_str(&vj).unwrap();
+        assert_eq!(parsed["build_id"], BUILD_ID);
+        assert_eq!(parsed["src_hash"], BUILD_SRC_HASH);
 
         // All 11 hidden legacy aliases continue parsing
         for args in [
@@ -4742,6 +4899,47 @@ mod tests {
             vec!["maiyulao-cad", "catalog-search", "./cat", "TITLE"],
         ] {
             assert!(Cli::try_parse_from(args.clone()).is_ok(), "failed to parse legacy alias: {args:?}");
+        }
+    }
+
+    #[test]
+    fn test_v6_schema_matches_all_clap_core_flags() {
+        use clap::CommandFactory;
+        let top_cmd = Cli::command();
+        let top_schema = schema::build_top_schema();
+        let top_text = top_schema.to_string();
+        assert!(top_text.contains("--allow-external-xrefs"));
+        assert!(top_text.contains("--include-nonplot-layers"));
+        assert!(top_text.contains("--allow-lossy-dwg"));
+        assert!(top_text.contains("--gap-tol"));
+        assert!(top_text.contains("--include-occluded"));
+
+        for sub in top_cmd.get_subcommands() {
+            if sub.is_hide_set() {
+                continue;
+            }
+            let name = sub.get_name();
+            let sch = schema::build_command_schema(name)
+                .unwrap_or_else(|e| panic!("missing schema for core subcommand '{name}': {e}"));
+            let sch_flags: HashSet<String> = sch["flags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|f| f["name"].as_str().map(String::from))
+                .collect();
+            for arg in sub.get_arguments() {
+                let Some(long_name) = arg.get_long() else {
+                    continue;
+                };
+                if matches!(long_name, "help" | "version" | "allow-external-xrefs") {
+                    continue;
+                }
+                let flag = format!("--{long_name}");
+                assert!(
+                    sch_flags.contains(&flag),
+                    "CLI/Schema drift on '{name}': Clap flag '{flag}' missing from cli_schema::build_command_schema(\"{name}\")! schema={sch_flags:?}"
+                );
+            }
         }
     }
 }

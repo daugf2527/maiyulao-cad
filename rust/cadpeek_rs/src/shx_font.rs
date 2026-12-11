@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_SUBSHAPE_DEPTH: usize = 8;
 const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
@@ -94,16 +95,39 @@ impl ShxFont {
         self.glyphs.contains_key(&code)
     }
 
+    /// Analyze glyphs `130..=134` directly from this `.shx` font's vector geometry to determine
+    /// whether it defines Chinese structural rebar grade symbols (`Φ` circle + vertical/slanted
+    /// stem / horizontal grade bars) at those private code points.
+    ///
+    /// First-principles protocol rule (v5 §4): when an `.shx` file is present, its own glyph
+    /// geometry is authoritative — NEVER overridden by filename heuristics.
+    pub fn is_rebar_font_by_glyph_geometry(&self) -> bool {
+        let mut defined = 0usize;
+        let mut rebar_like = 0usize;
+        for code in 130u16..=134 {
+            let Some(strokes) = self.decode_glyph(code, 10.0, 1.0) else {
+                continue;
+            };
+            defined += 1;
+            if glyph_strokes_match_rebar_symbol(&strokes.polylines) {
+                rebar_like += 1;
+            }
+        }
+        defined >= 1 && rebar_like >= 1 && rebar_like * 2 >= defined
+    }
+
     /// Lookup a shape number by its compiled ASCII shape name (for Shapes files).
     pub fn code_by_name(&self, shape_name: &str) -> Option<u16> {
         self.names.get(&shape_name.to_ascii_uppercase()).copied()
     }
 
-    /// Map a Unicode scalar `char` to the native 16-bit glyph code in this font.
-    ///
-    /// For BigFont files, non-ASCII characters are encoded via `encoding_rs::GB18030`
-    /// into big-endian 2-byte GBK/GB2312 codes (e.g. `'相'` -> `0xCFE0`).
-    pub fn encode_char(&self, ch: char) -> Option<u16> {
+    /// Map a Unicode scalar `char` to the native 16-bit glyph code in this font using the
+    /// specified document code-page encoding (falling back across CJK BigFont code pages).
+    pub fn encode_char_with_encoding(
+        &self,
+        ch: char,
+        primary_enc: &'static encoding_rs::Encoding,
+    ) -> Option<u16> {
         if self.is_bigfont {
             if ch.is_ascii() {
                 let code = ch as u16;
@@ -111,16 +135,27 @@ impl ShxFont {
             }
             let mut utf8 = [0u8; 4];
             let s = ch.encode_utf8(&mut utf8);
-            let (encoded, _, had_unmappable) = encoding_rs::GB18030.encode(s);
-            if had_unmappable {
-                return None;
+            for enc in [
+                primary_enc,
+                encoding_rs::GB18030,
+                encoding_rs::SHIFT_JIS,
+                encoding_rs::BIG5,
+                encoding_rs::EUC_KR,
+            ] {
+                let (encoded, _, had_unmappable) = enc.encode(s);
+                if had_unmappable {
+                    continue;
+                }
+                let code = match encoded.as_ref() {
+                    [b0] => *b0 as u16,
+                    [b0, b1] => ((*b0 as u16) << 8) | (*b1 as u16),
+                    _ => continue,
+                };
+                if self.glyphs.contains_key(&code) {
+                    return Some(code);
+                }
             }
-            let code = match encoded.as_ref() {
-                [b0] => *b0 as u16,
-                [b0, b1] => ((*b0 as u16) << 8) | (*b1 as u16),
-                _ => return None,
-            };
-            return self.glyphs.contains_key(&code).then_some(code);
+            return None;
         }
 
         let cp = ch as u32;
@@ -131,6 +166,11 @@ impl ShxFont {
             }
         }
         None
+    }
+
+    /// Map a Unicode scalar `char` to the native 16-bit glyph code in this font.
+    pub fn encode_char(&self, ch: char) -> Option<u16> {
+        self.encode_char_with_encoding(ch, encoding_rs::GB18030)
     }
 
     /// Decode a glyph by raw code into polylines scaled to `height` and `width_factor`.
@@ -1327,6 +1367,78 @@ impl ShxFontRegistry {
         (primary, big)
     }
 
+    /// Return a cached snapshot of the process SHX font registry (automatically refreshed when
+    /// `CADPEEK_SHX_DIR` changes so runtime test fixtures are picked up immediately).
+    pub fn global_snapshot() -> Arc<Self> {
+        static CACHE: OnceLock<Mutex<(String, Arc<ShxFontRegistry>)>> = OnceLock::new();
+        let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
+        let lock = CACHE.get_or_init(|| {
+            Mutex::new((env_key.clone(), Arc::new(ShxFontRegistry::new())))
+        });
+        if let Ok(mut guard) = lock.lock() {
+            if guard.0 != env_key {
+                guard.0 = env_key;
+                guard.1 = Arc::new(ShxFontRegistry::new());
+            }
+            return Arc::clone(&guard.1);
+        }
+        Arc::new(ShxFontRegistry::new())
+    }
+
+    /// Build or reuse a registry that automatically discovers `.shx` files bundled in
+    /// `doc_dir` (plus case-insensitive `fonts/` and `shx/` subdirectories) without needing
+    /// `CADPEEK_SHX_DIR` (`V6-20`).
+    pub fn for_doc_dir(doc_dir: Option<&Path>) -> Arc<Self> {
+        let Some(dir) = doc_dir.filter(|d| d.is_dir()) else {
+            return Self::global_snapshot();
+        };
+        let mut local_dirs: Vec<PathBuf> = Vec::new();
+        let mut has_local_shx = false;
+        let dir_has_shx = |d: &Path| -> bool {
+            fs::read_dir(d)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let p = e.path();
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("shx"))
+                })
+        };
+        if dir_has_shx(dir) {
+            local_dirs.push(dir.to_path_buf());
+            has_local_shx = true;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.eq_ignore_ascii_case("fonts") || n.eq_ignore_ascii_case("shx")
+                            })
+                })
+                .collect();
+            subdirs.sort();
+            for sd in subdirs {
+                if dir_has_shx(&sd) {
+                    local_dirs.push(sd);
+                    has_local_shx = true;
+                }
+            }
+        }
+        if !has_local_shx {
+            return Self::global_snapshot();
+        }
+        Arc::new(Self::with_dirs(&local_dirs))
+    }
+
     /// Layout `text` into world-unit baseline polylines `(strokes, total_width)` using `.shx` fonts.
     ///
     /// Preserves partial SHX strokes whenever at least one glyph is found in the loaded SHX
@@ -1534,10 +1646,12 @@ fn shx_ref_exists_on_disk(raw: &str, reg: &ShxFontRegistry) -> bool {
     p.is_file()
 }
 
-/// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk.
-pub fn find_missing_shx_fonts(doc: &CadDocument, extra_dirs: &[PathBuf]) -> Vec<String> {
-    let reg = ShxFontRegistry::with_dirs(extra_dirs);
-
+/// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk
+/// using an explicit `ShxFontRegistry` (e.g. `decode_ctx.shx_registry`).
+pub fn find_missing_shx_fonts_with_registry(
+    doc: &CadDocument,
+    reg: &ShxFontRegistry,
+) -> Vec<String> {
     let mut used_styles: HashSet<String> = HashSet::new();
     for e in doc.entities() {
         match e {
@@ -1574,7 +1688,7 @@ pub fn find_missing_shx_fonts(doc: &CadDocument, extra_dirs: &[PathBuf]) -> Vec<
                     || (!stem.is_empty()
                         && is_known_shx_stem(&stem)
                         && (stem != "txt" || style_used));
-                if check_primary && !shx_ref_exists_on_disk(primary, &reg) {
+                if check_primary && !shx_ref_exists_on_disk(primary, reg) {
                     let label = primary.rsplit(['/', '\\']).next().unwrap_or(primary).trim();
                     missing.insert(label.to_string());
                 }
@@ -1585,13 +1699,139 @@ pub fn find_missing_shx_fonts(doc: &CadDocument, extra_dirs: &[PathBuf]) -> Vec<
         if !big.is_empty() {
             let lower = big.to_ascii_lowercase();
             let is_ttf = lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf");
-            if !is_ttf && !shx_ref_exists_on_disk(big, &reg) {
+            if !is_ttf && !shx_ref_exists_on_disk(big, reg) {
                 let label = big.rsplit(['/', '\\']).next().unwrap_or(big).trim();
                 missing.insert(label.to_string());
             }
         }
     }
     missing.into_iter().collect()
+}
+
+/// Report referenced `.shx` / BigFont files in `doc.text_styles` that cannot be found on disk.
+pub fn find_missing_shx_fonts(doc: &CadDocument, extra_dirs: &[PathBuf]) -> Vec<String> {
+    let reg = ShxFontRegistry::with_dirs(extra_dirs);
+    find_missing_shx_fonts_with_registry(doc, &reg)
+}
+
+/// Geometric signature check for Chinese structural rebar grade glyphs (`Φ` / `ΦⅠ..Ⅳ`):
+/// verifies that decoded vector strokes contain BOTH a curved/closed ring (`O` loop of `Φ`)
+/// AND a crossing/vertical/diagonal bar stroke (`|` stem or grade bar).
+fn glyph_strokes_match_rebar_symbol(polylines: &[Vec<(f64, f64)>]) -> bool {
+    if polylines.is_empty() {
+        return false;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    let mut total_segs = 0usize;
+    for pl in polylines {
+        if pl.len() < 2 {
+            continue;
+        }
+        total_segs += pl.len() - 1;
+        for &(x, y) in pl {
+            if x.is_finite() && y.is_finite() {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if total_segs < 4 || !min_x.is_finite() {
+        return false;
+    }
+    let gw = max_x - min_x;
+    let gh = max_y - min_y;
+    if gw < 1.5 || gh < 3.5 {
+        return false;
+    }
+
+    let mut has_loop_or_ring = false;
+    let mut has_long_stem = false;
+    let mut ring_center: Option<(f64, f64)> = None;
+
+    for pl in polylines {
+        if pl.len() < 2 {
+            continue;
+        }
+        let (mut px0, mut py0, mut px1, mut py1) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        let mut path_len = 0.0_f64;
+        for &(x, y) in pl {
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+        let mut total_turn = 0.0_f64;
+        for i in 0..(pl.len() - 1) {
+            let d = (pl[i + 1].0 - pl[i].0).hypot(pl[i + 1].1 - pl[i].1);
+            path_len += d;
+            if i + 2 < pl.len() {
+                let u = (pl[i + 1].0 - pl[i].0, pl[i + 1].1 - pl[i].1);
+                let v = (pl[i + 2].0 - pl[i + 1].0, pl[i + 2].1 - pl[i + 1].1);
+                let lu = u.0.hypot(u.1);
+                let lv = v.0.hypot(v.1);
+                if lu > 1e-6 && lv > 1e-6 {
+                    let cos_a = ((u.0 * v.0 + u.1 * v.1) / (lu * lv)).clamp(-1.0, 1.0);
+                    total_turn += cos_a.acos();
+                }
+            }
+        }
+        let diag = (px1 - px0).hypot(py1 - py0);
+        let end_dist = (pl[pl.len() - 1].0 - pl[0].0).hypot(pl[pl.len() - 1].1 - pl[0].1);
+
+        // Ring / closed circle component (`O` part of `Φ`)
+        if pl.len() >= 5 && diag >= gh * 0.25 && (end_dist <= diag * 0.35 || total_turn >= 4.2) {
+            has_loop_or_ring = true;
+            ring_center = Some((0.5 * (px0 + px1), 0.5 * (py0 + py1)));
+        }
+        // Straight vertical/slanted stem (`|` part of `Φ` spanning >= 50% of glyph height)
+        let chord = end_dist;
+        if chord >= gh * 0.50 && path_len <= chord * 1.15 && (py1 - py0) >= gh * 0.45 {
+            has_long_stem = true;
+        }
+    }
+
+    // Also allow two semicircular arcs forming a full ring across two polylines
+    if !has_loop_or_ring && polylines.len() >= 3 {
+        let curved_count = polylines
+            .iter()
+            .filter(|pl| {
+                if pl.len() < 4 {
+                    return false;
+                }
+                let mut turn = 0.0;
+                for i in 0..(pl.len() - 2) {
+                    let u = (pl[i + 1].0 - pl[i].0, pl[i + 1].1 - pl[i].1);
+                    let v = (pl[i + 2].0 - pl[i + 1].0, pl[i + 2].1 - pl[i + 1].1);
+                    let lu = u.0.hypot(u.1);
+                    let lv = v.0.hypot(v.1);
+                    if lu > 1e-6 && lv > 1e-6 {
+                        turn += ((u.0 * v.0 + u.1 * v.1) / (lu * lv))
+                            .clamp(-1.0, 1.0)
+                            .acos();
+                    }
+                }
+                turn >= 2.0
+            })
+            .count();
+        if curved_count >= 2 {
+            has_loop_or_ring = true;
+        }
+    }
+
+    let _ = ring_center;
+    has_loop_or_ring && has_long_stem
 }
 
 fn normalize_shx_key(raw: &str) -> String {
@@ -1900,5 +2140,61 @@ mod tests {
         assert!(reg
             .decode_glyph_with_builtin("arial.ttf", 'A', 2.0, 1.0)
             .is_none());
+    }
+
+    #[test]
+    fn test_rebar_glyph_geometry_classifier_authoritative_over_filename() {
+        // Synthesize a rebar glyph (circle via opcode 0x0A octant full circle + vertical stem)
+        // placed at codes 130..=132 inside a font with a generic filename "custom_gb.shx".
+        let rebar_glyph: Vec<u8> = vec![
+            0x00, // unifont no-name
+            0x02, 0x08, 4, 2, // pen up, move to (4, 2)
+            0x01, // pen down
+            0x0A, 3, 0x00, // full octant circle r=3
+            0x02, 0x08, 0, (-2i8) as u8, // move to bottom of stem
+            0x01, 0x08, 0, 10, // vertical stem height 10
+            0x02, 0x08, 6, 0,
+            0x00,
+        ];
+        let bin_rebar = build_unifont_shx(
+            "Custom Rebar",
+            10,
+            2,
+            0,
+            &[(130, &rebar_glyph), (131, &rebar_glyph), (132, &rebar_glyph)],
+        );
+        let f_rebar = ShxFont::parse("custom_gb", &bin_rebar).expect("parse custom rebar shx");
+        assert!(f_rebar.is_rebar_font_by_glyph_geometry());
+
+        // Synthesize a non-rebar font named "tssd_fake.shx" whose codes 130..=132 are simple short commas.
+        let comma_glyph: Vec<u8> = vec![
+            0x00, 0x01, 0x08, 1, 2, 0x02, 0x08, 3, 0, 0x00,
+        ];
+        let bin_plain = build_unifont_shx(
+            "Plain Punctuation",
+            10,
+            2,
+            0,
+            &[(130, &comma_glyph), (131, &comma_glyph), (132, &comma_glyph)],
+        );
+        let f_plain = ShxFont::parse("tssd_fake", &bin_plain).expect("parse plain shx");
+        assert!(!f_plain.is_rebar_font_by_glyph_geometry());
+
+        let mut reg = ShxFontRegistry::default();
+        reg.register_font(f_rebar);
+        reg.register_font(f_plain);
+
+        // Glyph geometry overrides filename!
+        let c1 = crate::domains::aec::classify_rebar_shx_font("custom_gb.shx", Some(&reg));
+        assert!(c1.is_rebar && !c1.inferred_by_name);
+        let c2 = crate::domains::aec::classify_rebar_shx_font("tssd_fake.shx", Some(&reg));
+        assert!(!c2.is_rebar && !c2.inferred_by_name);
+
+        // When SHX file is absent: narrowed whitelist accepts tssdeng (with inferred_by_name=true)
+        // and rejects general GB font gbenor.shx.
+        let c3 = crate::domains::aec::classify_rebar_shx_font("tssdeng.shx", Some(&reg));
+        assert!(c3.is_rebar && c3.inferred_by_name);
+        let c4 = crate::domains::aec::classify_rebar_shx_font("gbenor.shx", Some(&reg));
+        assert!(!c4.is_rebar && !c4.inferred_by_name);
     }
 }

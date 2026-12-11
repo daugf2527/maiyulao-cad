@@ -12,8 +12,8 @@
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::render::{
     font_cache_key, load_cached_doc, load_font_bytes, load_font_with_source, merge_missing_glyphs,
-    resolve_linetype_dash, scan_ir_missing_glyphs, scalloped_revcloud_pts, MissingGlyphsReport,
-    PaletteLut, ThemeMode,
+    resolve_linetype_dash_vector, scan_ir_missing_glyphs, scalloped_revcloud_pts,
+    MissingGlyphsReport, PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
@@ -324,7 +324,14 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         }
     }
 
-    fn resolve_dash(&self, style: &StyleEntry, force_solid: bool, explicit_dash_px: Option<[f32; 2]>) -> Option<StrokeDash> {
+    fn resolve_dash(
+        &self,
+        style: &StyleEntry,
+        force_solid: bool,
+        explicit_dash_px: Option<[f32; 2]>,
+        stroke_width_pt: f32,
+        path_len_pt: f64,
+    ) -> Option<StrokeDash> {
         if let Some([a, b]) = explicit_dash_px {
             return Some(StrokeDash {
                 array: vec![(a * 0.68).max(0.5), (b * 0.68).max(0.5)],
@@ -334,11 +341,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         if force_solid {
             return None;
         }
-        let scale_pt = style.world_lt_scale() * self.vp.scale;
-        let arr = resolve_linetype_dash(
+        let arr = resolve_linetype_dash_vector(
             &self.ir.linetypes,
             style.linetype_name.as_str(),
-            scale_pt,
+            style.world_lt_scale(),
+            self.vp.scale,
+            stroke_width_pt,
+            path_len_pt,
+            self.ir.paper_space_linetype_scaling,
+            self.ir.measurement_metric,
             0.68,
         )?;
         if arr.len() < 2 || arr.iter().any(|&v| !v.is_finite() || v <= 0.0) {
@@ -708,7 +719,22 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     } else {
                         (self.base_lw * base_lw_mul * *width_mul).max(0.15)
                     };
-                    let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
+                    let mut path_len_world = 0.0_f64;
+                    for pair in pts.windows(2) {
+                        path_len_world += (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
+                    }
+                    if *closed && pts.len() >= 2 {
+                        let a = pts[pts.len() - 1];
+                        let b = pts[0];
+                        path_len_world += (b[0] - a[0]).hypot(b[1] - a[1]);
+                    }
+                    let dash = self.resolve_dash(
+                        style,
+                        *force_solid,
+                        *explicit_dash_px,
+                        w,
+                        path_len_world * self.vp.scale,
+                    );
                     self.emit_polyline(pts, *closed, rgb_col, w, alpha_f, dash);
                 }
                 RichPrimitive::Circle {
@@ -729,7 +755,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         }
                         let rgb_col = self.lut.resolve_resolved(style.color);
                         let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
-                        let dash = self.resolve_dash(style, *force_solid, None);
+                        let dash = self.resolve_dash(style, *force_solid, None, w, TAU * r_pt);
                         self.emit_polyline(&pts, true, rgb_col, w, alpha_f, dash);
                     }
                 }
@@ -742,7 +768,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 } => {
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
-                    let dash = self.resolve_dash(style, *force_solid, None);
+                    let max_seg_pt = segments
+                        .iter()
+                        .map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) * self.vp.scale)
+                        .fold(0.0_f64, f64::max);
+                    let dash = self.resolve_dash(style, *force_solid, None, w, max_seg_pt);
                     let clip_rect = self.vp.clip_rect();
                     let mut pushed_hatch_clip = false;
                     if let Some((loops, rule)) = hatch_clip_loops {
@@ -1159,11 +1189,7 @@ fn attach_page_outlines(pdf_doc: &mut Document, pages: &[PdfPageInfo]) {
 }
 
 fn parse_theme(s: &str) -> ThemeMode {
-    match s.to_ascii_lowercase().as_str() {
-        "dark" | "black" => ThemeMode::Dark,
-        "bw" | "mono" | "monochrome" => ThemeMode::Bw,
-        _ => ThemeMode::Light,
-    }
+    ThemeMode::parse(s)
 }
 
 #[allow(clippy::too_many_arguments)]

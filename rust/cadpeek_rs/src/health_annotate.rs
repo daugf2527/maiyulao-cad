@@ -5,7 +5,6 @@
 
 use crate::fidelity_ext::{extract_proxy_fallback, resolve_external_image_path};
 use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
-use crate::shx_font::find_missing_shx_fonts;
 use crate::topology::{audit_doc, AuditOutcome};
 use crate::{
     build_layer_states, decode_cad_text_rs, detect_ucs_deg, entity_is_visible, inspect_impl,
@@ -433,7 +432,9 @@ fn collect_doc_hygiene_counts(
         }
     }
 
-    let missing_shx_fonts = find_missing_shx_fonts(doc, &[]);
+    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(host_path.parent());
+    let missing_shx_fonts =
+        crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
     DocHygieneCounts {
         missing_image_count,
         zero_length_count,
@@ -650,6 +651,10 @@ pub struct AnnotateReviewOutcome {
     pub omitted_arch_records: usize,
     #[serde(default)]
     pub write_warnings: Vec<String>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub degraded_reasons: Vec<String>,
 }
 
 fn same_target_path(input: &Path, output: &Path) -> bool {
@@ -903,12 +908,16 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
 /// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
 /// from an older DWG version after upgrading to `AC1027`), and purge their dangling handle
 /// references from parent `Dictionary` objects and `BlockRecord` entity lists.
-pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
+/// Non-destructively inspect which entities/objects in `doc` cannot be encoded cleanly
+/// by `acadrust::DwgWriter` at `target_ver` without being stripped.
+fn inspect_dwg_write_losses(
+    doc: &CadDocument,
+    target_ver: DxfVersion,
+) -> (Vec<(acadrust::Handle, String)>, Vec<(acadrust::Handle, String)>) {
     use acadrust::entities::ExtendedEntityData;
     use acadrust::objects::{BlockPropertiesTableValue, DynamicBlockData, ObjectType};
-    use std::collections::HashSet;
 
-    let ver = doc.version;
+    let ver = target_ver;
     let mut bad_entities: Vec<(acadrust::Handle, String)> = Vec::new();
     for e in doc.entities() {
         let h = e.common().handle;
@@ -1009,6 +1018,15 @@ pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>)
             bad_objects.push((h, r));
         }
     }
+    (bad_entities, bad_objects)
+}
+
+pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
+    use acadrust::objects::ObjectType;
+    use std::collections::HashSet;
+
+    let ver = doc.version;
+    let (bad_entities, bad_objects) = inspect_dwg_write_losses(doc, ver);
 
     let mut warnings: Vec<String> = Vec::new();
     let total_omitted = bad_entities.len() + bad_objects.len();
@@ -1083,6 +1101,29 @@ pub fn annotate_review_dxf_with_opts(
     layout: &str,
     auto_rotate: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
+    annotate_review_dxf_with_full_opts(
+        input_path,
+        out_dxf_path,
+        notes,
+        include_audit_anomalies,
+        layer_name,
+        layout,
+        auto_rotate,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn annotate_review_dxf_with_full_opts(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    include_audit_anomalies: bool,
+    layer_name: Option<&str>,
+    layout: &str,
+    auto_rotate: bool,
+    allow_lossy_dwg: bool,
+) -> Result<AnnotateReviewOutcome, String> {
     if out_dxf_path.trim().is_empty() {
         return Err("Output DXF path must not be empty".to_string());
     }
@@ -1095,10 +1136,18 @@ pub fn annotate_review_dxf_with_opts(
         );
     }
 
+    let is_dwg_out = out_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("dwg"))
+        .unwrap_or(false);
+
     let (doc_arc, _probe, _) = load_cached_doc(in_p)?;
     let mut doc = (*doc_arc).clone();
-    // Ensure UTF-8 DXF output (R2013+) so Chinese/Unicode review notes never corrupt on legacy codepages
-    if doc.version < DxfVersion::AC1021 {
+    let orig_version = doc.version;
+    // Only auto-upgrade to UTF-8 R2013 for DXF outputs; for DWG outputs, never silently mutate
+    // the source DWG version (which would also invalidate verbatim source-version custom records).
+    if !is_dwg_out && doc.version < DxfVersion::AC1021 {
         doc.version = DxfVersion::AC1027;
     }
 
@@ -1235,16 +1284,64 @@ pub fn annotate_review_dxf_with_opts(
         }
     }
 
-    let is_dwg_out = out_p
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("dwg"))
-        .unwrap_or(false);
+    let mut degraded = false;
+    let mut degraded_reasons: Vec<String> = Vec::new();
 
     let (omitted_arch_records, write_warnings) = if is_dwg_out {
-        let (omitted_cnt, warnings) = sanitize_doc_for_dwg_write(&mut doc);
-        DwgWriter::write_to_file(out_p, &doc)
-            .map_err(|e| format!("Failed to write annotated DWG '{}': {e}", out_p.display()))?;
+        let has_non_ascii_note = !target_layer.is_ascii()
+            || placements.iter().any(|p| !p.message.is_ascii());
+        let needs_version_upgrade = doc.version == DxfVersion::Unknown
+            || (doc.version < DxfVersion::AC1021 && has_non_ascii_note);
+        let target_ver = if needs_version_upgrade {
+            DxfVersion::AC1027
+        } else {
+            doc.version
+        };
+        let (bad_ents, bad_objs) = inspect_dwg_write_losses(&doc, target_ver);
+        let would_omit = bad_ents.len() + bad_objs.len();
+        let mut loss_reasons: Vec<String> = Vec::new();
+        if needs_version_upgrade {
+            loss_reasons.push(format!(
+                "dwg_version_upgrade({orig_version:?}->{target_ver:?})"
+            ));
+        }
+        if would_omit > 0 {
+            loss_reasons.push(format!(
+                "dwg_omitted_custom_records({would_omit})"
+            ));
+        }
+        if !loss_reasons.is_empty() && !allow_lossy_dwg {
+            return Err(format!(
+                "LOSSY_DWG_WRITE_REFUSED: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
+                out_p.display(),
+                loss_reasons.join(", ")
+            ));
+        }
+        if needs_version_upgrade {
+            doc.version = target_ver;
+        }
+        let (omitted_cnt, warnings) = if would_omit > 0 {
+            sanitize_doc_for_dwg_write(&mut doc)
+        } else {
+            (0, Vec::new())
+        };
+        if !loss_reasons.is_empty() {
+            degraded = true;
+            degraded_reasons.extend(loss_reasons);
+        }
+        if let Err(e) = DwgWriter::write_to_file(out_p, &doc) {
+            let _ = fs::remove_file(out_p);
+            if !allow_lossy_dwg {
+                return Err(format!(
+                    "LOSSY_DWG_WRITE_REFUSED: native lossless DWG write failed for '{}' ({orig_version:?}: {e}). Write to a .dxf output path instead or pass --allow-lossy-dwg.",
+                    out_p.display()
+                ));
+            }
+            return Err(format!(
+                "Failed to write annotated DWG '{}': {e}",
+                out_p.display()
+            ));
+        }
         (omitted_cnt, warnings)
     } else {
         let writer = DxfWriter::new(&doc);
@@ -1277,6 +1374,8 @@ pub fn annotate_review_dxf_with_opts(
         target_layout: decode_cad_text_rs(&raw_layout),
         omitted_arch_records,
         write_warnings,
+        degraded,
+        degraded_reasons,
     })
 }
 

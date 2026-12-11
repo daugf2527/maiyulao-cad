@@ -1,0 +1,509 @@
+"""v6 Master First-Principles Architecture & Surgical Regression Gate.
+
+Verifies all 20 mathematical, physical, CAD-protocol, data-structure, security,
+and schema-parity invariants on the compiled release `maiyulao-cad` binary.
+Every expected value is an exact analytic / protocol ground truth.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+import subprocess
+from pathlib import Path
+
+import ezdxf
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+BIN = REPO / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
+PUB = REPO / "tests" / "fixtures" / "public_dwgs"
+
+
+def _run_cli(*args, env_extra: dict[str, str] | None = None, timeout: int = 90):
+    assert BIN.is_file(), f"Release binary missing: {BIN}"
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    p = subprocess.run(
+        [str(BIN), *map(str, args)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+    js = None
+    try:
+        js = json.loads(p.stdout)
+    except Exception:
+        pass
+    return p.returncode, p.stdout, p.stderr, js
+
+
+def _rel(a: float, b: float) -> float:
+    return abs(a - b) / max(abs(b), 1e-300)
+
+
+def test_v6_static_zero_tls_decode_guard():
+    src_root = REPO / "rust" / "cadpeek_rs" / "src"
+    forbidden = ("ACTIVE_DECODE_SCOPE", "CURRENT_DOC_TEXT_CTX", "DocTextDecodeGuard")
+    hits = []
+    for rs in src_root.rglob("*.rs"):
+        txt = rs.read_text(encoding="utf-8", errors="ignore")
+        for sym in forbidden:
+            if sym in txt:
+                hits.append(f"{rs.relative_to(REPO)}:{sym}")
+    assert not hits, f"Forbidden TLS decode symbols still present: {hits}"
+
+
+def test_v6_01_mtext_tabs_colors_stack_overline_and_shift_jis(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    m = d.modelspace()
+    m.add_mtext(r"{\pxi-2,l4,t4;1.\tPump A\P2.\tPump B}", dxfattribs={"insert": (0, 0), "char_height": 3.0})
+    m.add_mtext(r"\C1;2400", dxfattribs={"insert": (0, 20), "char_height": 3.0})
+    m.add_mtext(r"\C2;120.5", dxfattribs={"insert": (0, 40), "char_height": 3.0})
+    m.add_mtext(r"50{\S+0.05;}", dxfattribs={"insert": (0, 60), "char_height": 3.0})
+    m.add_mtext(r"\OOVER\o \KSTRIKE\k", dxfattribs={"insert": (0, 100), "char_height": 3.0})
+    m.add_text(r"SJIS=\M+182A0", dxfattribs={"insert": (0, 80), "height": 3.0})
+    fp = tmp_path / "v6_01_mtext.dxf"
+    d.saveas(fp)
+    rc, _, _, jq = _run_cli("query", fp, "--type", "ANY_TEXT", "--json")
+    assert rc == 0
+    txts = [e.get("text") or "" for e in (jq or {}).get("entities") or []]
+    joined = " | ".join(txts)
+    assert "Pump A" in joined and "Pump B" in joined
+    assert any(t.strip() == "2400" for t in txts)
+    assert any(t.strip() == "120.5" for t in txts)
+    assert any(t.strip() == "50+0.05" for t in txts)
+    assert any(t.strip() == "OVER STRIKE" for t in txts)
+    assert "あ" in joined
+
+
+def test_v6_02_acad_table_large_integer_cell_not_killed(tmp_path: Path):
+    fp = tmp_path / "v6_02_table.dxf"
+    fp.write_text(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1024\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nACAD_TABLE\n5\n90\n8\n0\n100\nAcDbEntity\n100\nAcDbBlockReference\n10\n0\n20\n0\n30\n0\n"
+        "100\nAcDbTable\n90\n2\n91\n1\n92\n1\n"
+        "301\nCELL_VALUE\n90\n1\n91\n2500000\n304\nACVALUE_END\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="ascii",
+    )
+    rc, _, err, js = _run_cli("inspect", fp, "--json")
+    assert rc == 0, f"err={err}"
+    assert (js or {}).get("ok") or ((js or {}).get("inspect") or {}).get("ok")
+
+
+def test_v6_03_multiscale_modelspace_scale_zones_and_header_fallback(tmp_path: Path):
+    d = ezdxf.new("R2018", setup=True)
+    d.header["$INSUNITS"] = 4
+    m = d.modelspace()
+    m.add_lwpolyline([(0, 0), (10000, 0), (10000, 10000), (0, 10000)], close=True)  # 100 m2
+    for i in range(9):
+        m.add_linear_dim(
+            base=(0, -300 * (i + 1)),
+            p1=(0, 0),
+            p2=(10000, 0),
+            dimstyle="Standard",
+            override={"dimlfac": 1.0, "dimtxt": 200},
+        ).render()
+    m.add_lwpolyline([(30000, 0), (50000, 0), (50000, 20000), (30000, 20000)], close=True)  # 10x detail -> 4 m2
+    for i in range(2):
+        m.add_linear_dim(
+            base=(30000, -500 * (i + 1)),
+            p1=(30000, 0),
+            p2=(50000, 0),
+            dimstyle="Standard",
+            override={"dimlfac": 0.1, "dimtxt": 200},
+        ).render()
+    fp = tmp_path / "v6_03_multiscale.dxf"
+    d.saveas(fp)
+    rc, _, _, jm = _run_cli("measure", fp, "--json")
+    assert rc == 0
+    m2 = jm.get("total_net_area_m2")
+    assert m2 is None or _rel(m2, 104.0) <= 1e-2
+    assert jm.get("area_m2_unavailable_reason") == "multi_scale_modelspace"
+    zones = jm.get("scale_zones") or []
+    assert len(zones) == 2
+    zone_sum = sum(z["net_area_m2"] for z in zones)
+    assert _rel(zone_sum, 104.0) <= 1e-4
+
+    # Dual-tier header fallback on unannotated drawing with explicit $INSUNITS=4
+    d_un = ezdxf.new("R2018", setup=True)
+    d_un.header["$INSUNITS"] = 4
+    d_un.modelspace().add_lwpolyline([(0, 0), (5000, 0), (5000, 4000), (0, 4000)], close=True)
+    fp_un = tmp_path / "v6_03_unannotated.dxf"
+    d_un.saveas(fp_un)
+    _, _, _, j_un = _run_cli("measure", fp_un, "--json")
+    assert j_un.get("total_net_area_m2") is None
+    assert _rel(j_un.get("header_insunits_area_m2") or 0.0, 20.0) <= 1e-6
+    assert j_un.get("area_m2_confidence") == "header_declared_unverified"
+
+
+def test_v6_04_clause_split_unit_note_voting(tmp_path: Path):
+    def unit_case(tag: str, notes: list[tuple[str, tuple[float, float]]]):
+        dd = ezdxf.new("R2018", setup=True)
+        dd.header["$INSUNITS"] = 0
+        mm = dd.modelspace()
+        mm.add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+        for p1, p2, base, ang in [
+            ((0, 0), (10, 0), (0, -1), 0),
+            ((0, 0), (0, 10), (-1, 0), 90),
+            ((0, 10), (10, 10), (0, 11), 0),
+        ]:
+            mm.add_linear_dim(base=base, p1=p1, p2=p2, angle=ang, dimstyle="Standard", override={"dimtxt": 0.3}).render()
+        for txt, pos in notes:
+            mm.add_mtext(txt, dxfattribs={"insert": pos, "char_height": 0.4})
+        fp = tmp_path / f"v6_04_{tag}.dxf"
+        dd.saveas(fp)
+        _, _, _, jj = _run_cli("measure", fp, "--json")
+        return (jj or {}).get("total_net_area_m2")
+
+    u_a = unit_case("a", [("说明：本图尺寸均以米为单位。", (0, 14))])
+    u_b = unit_case("b", [("1. 标高以米计。\\P2. 平面尺寸均以米计。", (0, 14))])
+    u_c = unit_case("c", [("大样A尺寸以mm计", (20, 2)), ("总说明：1. 本图尺寸均以米计。", (0, 14))])
+    u_conflict = unit_case("d", [("总说明：本图尺寸均以mm计。", (0, 14)), ("设计说明：全图尺寸均以米计。", (0, 18))])
+    assert u_a is not None and _rel(u_a, 100.0) <= 1e-3
+    assert u_b is not None and _rel(u_b, 100.0) <= 1e-3
+    assert u_c is None or _rel(u_c, 100.0) <= 1e-3
+    assert u_conflict is None
+
+
+def test_v6_05_spaced_chinese_scale_accepted(tmp_path: Path):
+    d = ezdxf.new("R2007")
+    m = d.modelspace()
+    for x0, y0, x1, y1 in [
+        (0, 0, 841, 0), (841, 0, 841, 594), (841, 594, 0, 594), (0, 594, 0, 0),
+        (600, 0, 841, 0), (600, 25, 841, 25), (600, 50, 841, 50),
+        (600, 0, 600, 50), (670, 0, 670, 25), (841, 0, 841, 50),
+    ]:
+        m.add_line((x0, y0), (x1, y1))
+    m.add_text("施工总平面布置图", dxfattribs={"insert": (610, 32), "height": 6.0})
+    m.add_text("比 例", dxfattribs={"insert": (605, 8), "height": 3.5})
+    m.add_text("见  图", dxfattribs={"insert": (680, 8), "height": 3.5})
+    fp = tmp_path / "v6_05.dxf"
+    d.saveas(fp)
+    _, _, _, ji = _run_cli("inspect", fp, "--json")
+    sc = (((ji or {}).get("inspect") or {}).get("title_block") or {}).get("scale")
+    assert sc is not None and "见" in sc and "图" in sc
+
+
+def test_v6_06_tilemode0_inspect_query_text_parity():
+    for fn in ("plot_screening_and_fill_patterns.dwg", "blocks_and_tables_-_metric.dwg"):
+        fp = PUB / fn
+        if not fp.is_file():
+            pytest.skip(f"missing public fixture {fp}")
+        _, _, _, ji = _run_cli("inspect", fp, "--full", "--json")
+        ins = (ji or {}).get("inspect") or {}
+        ly = ins.get("raw_layout") or ins.get("active_layout")
+        _, _, _, jq = _run_cli("query", fp, "--layout", ly, "--type", "ANY_TEXT", "--limit", "1", "--json")
+        assert ins.get("texts_total") == (jq or {}).get("total"), fn
+
+
+def test_v6_07_tilemode0_measure_norm_and_audit_health_layout(tmp_path: Path):
+    d = ezdxf.new("R2018", setup=True)
+    d.header["$INSUNITS"] = 6
+    d.header["$TILEMODE"] = 0
+    d.modelspace().add_lwpolyline([(5000, 5000), (5010, 5000), (5010, 5010), (5000, 5010)], close=True)
+    ps = d.layouts.get("Layout1")
+    ps.add_lwpolyline([(0, 0), (841, 0), (841, 594), (0, 594)], close=True)
+    ps.add_viewport(center=(400, 300), size=(200, 200), view_center_point=(5005, 5005), view_height=20)
+    fp = tmp_path / "v6_07.dxf"
+    d.saveas(fp)
+    _, _, _, jm = _run_cli("measure", fp, "--norm", "0,0,0.99,0.99", "--json")
+    _, _, _, ja = _run_cli("audit", fp, "--json")
+    assert _rel((jm or {}).get("total_gross_area") or 0.0, 100.0) <= 1e-4
+    assert (ja or {}).get("active_layout") == "Model"
+    assert ((ja or {}).get("health") or {}).get("layout") == "Model"
+
+
+def test_v6_08_sheared_circle_exact_ellipse_bbox(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    bc = d.blocks.new("BC")
+    bc.add_circle((0, 0), 10.0)
+    bm = d.blocks.new("BM")
+    bm.add_blockref("BC", (0, 0), dxfattribs={"rotation": 45.0})
+    d.modelspace().add_blockref("BM", (0, 0), dxfattribs={"xscale": 2.0, "yscale": 1.0})
+    fp = tmp_path / "v6_08.dxf"
+    d.saveas(fp)
+    _, _, _, jr = _run_cli("render", fp, "-o", tmp_path / "v6_08.svg", "--json")
+    _, _, _, jq = _run_cli("query", fp, "--json")
+    rbb = (jr or {}).get("bbox") or [0, 0, 0, 0]
+    qbb = (((jq or {}).get("entities") or [{}])[0]).get("bbox") or [0, 0, 0, 0]
+    assert max(
+        abs(rbb[0] + 20), abs(rbb[1] + 10), abs(rbb[2] - 20), abs(rbb[3] - 10),
+        abs(qbb[0] + 20), abs(qbb[1] + 10), abs(qbb[2] - 20), abs(qbb[3] - 10),
+    ) <= 0.05
+
+
+def test_v6_09_affine_jacobian_and_curved_slot(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    d.header["$INSUNITS"] = 4
+    bs = d.blocks.new("SEMI")
+    bs.add_lwpolyline([(0, 0, 0, 0, 1.0), (20, 0, 0, 0, 0.0)], format="xyseb", close=True)
+    d.modelspace().add_blockref("SEMI", (0, 0), dxfattribs={"xscale": 3.0, "yscale": 1.0})
+    f1 = tmp_path / "v6_09a.dxf"
+    d.saveas(f1)
+    _, _, _, jm1 = _run_cli("measure", f1, "--json")
+    assert _rel(jm1["total_gross_area"], 150.0 * math.pi) <= 1e-5
+
+    d2 = ezdxf.new("R2018")
+    d2.header["$INSUNITS"] = 4
+    m2 = d2.modelspace()
+    m2.add_line((0, -10), (20, -10))
+    m2.add_line((20, 10), (0, 10))
+    m2.add_arc((20, 0), 10, -90, 90)
+    m2.add_arc((0, 0), 10, 90, 270)
+    f2 = tmp_path / "v6_09b.dxf"
+    d2.saveas(f2)
+    _, _, _, jm2 = _run_cli("measure", f2, "--loops", "--no-vertices", "--json")
+    lp = jm2["loops"][0]
+    assert _rel(lp["area"], 400.0 + 100.0 * math.pi) <= 1e-5
+    assert _rel(lp["perimeter"], 40.0 + 20.0 * math.pi) <= 1e-5
+
+
+def test_v6_10_fit_point_only_natural_cubic_c2_spline(tmp_path: Path):
+    # Exact AutoCAD/BricsCAD chord-length Natural C^2 cubic spline (M_0 = M_{n-1} = 0)
+    # through (0,0)-(50,40)-(100,0): y(u) = 40*(1.5*u - 0.5*u^3), exact analytic arc length = 131.536028
+    # (vs straight chord polyline = 128.062485, quadratic parabola = 133.370540).
+    d = ezdxf.new("R2018")
+    d.header["$INSUNITS"] = 4
+    d.modelspace().add_spline(fit_points=[(0, 0, 0), (50, 40, 0), (100, 0, 0)])
+    fp = tmp_path / "v6_10.dxf"
+    d.saveas(fp)
+    _, _, _, jm = _run_cli("measure", fp, "--json")
+    got = jm["total_linear_length"]
+    assert abs(got - 131.536028) <= 0.05, f"got={got}"
+
+
+def test_v6_11_pinch_vertex_open_line_hole_subtracted(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    d.header["$INSUNITS"] = 4
+    m = d.modelspace()
+    for p1, p2 in [((0, 0), (50, 0)), ((50, 0), (100, 0)), ((100, 0), (100, 100)), ((100, 100), (0, 100)), ((0, 100), (0, 0))]:
+        m.add_line(p1, p2)
+    for p1, p2 in [((50, 0), (70, 20)), ((70, 20), (50, 40)), ((50, 40), (30, 20)), ((30, 20), (50, 0))]:
+        m.add_line(p1, p2)
+    fp = tmp_path / "v6_11.dxf"
+    d.saveas(fp)
+    _, _, _, jm = _run_cli("measure", fp, "--json")
+    assert _rel(jm["total_gross_area"], 10000.0) <= 1e-6
+    assert _rel(jm["total_net_area"], 9200.0) <= 1e-6
+
+
+def test_v6_12_gap_tol_closes_wall_corner(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    d.header["$INSUNITS"] = 4
+    m = d.modelspace()
+    m.add_line((0, 0), (6000, 0))
+    m.add_line((6000, 0.5), (6000, 4000))
+    m.add_line((6000, 4000), (0, 4000))
+    m.add_line((0, 4000), (0, 0))
+    fp = tmp_path / "v6_12.dxf"
+    d.saveas(fp)
+    rc, _, _, jm = _run_cli("measure", fp, "--gap-tol", "1.0", "--json")
+    assert rc == 0
+    assert _rel(jm["total_gross_area"], 24_000_000.0) <= 1e-3
+
+
+def test_v6_13_diff_translation_invariant_no_grid_cliff(tmp_path: Path):
+    dc1 = ezdxf.new("R2018")
+    dc1.modelspace().add_lwpolyline([(0.0049, 0), (100.0049, 0), (100.0049, 60), (0.0049, 60)], close=True)
+    dc2 = ezdxf.new("R2018")
+    dc2.modelspace().add_lwpolyline([(0.0051, 0), (100.0051, 0), (100.0051, 60), (0.0051, 60)], close=True)
+    f1, f2 = tmp_path / "v6_13a.dxf", tmp_path / "v6_13b.dxf"
+    dc1.saveas(f1)
+    dc2.saveas(f2)
+    _, _, _, jdf = _run_cli("diff", f1, f2, "--tol", "0.01", "--json")
+    assert len(jdf.get("changes") or []) == 0
+
+
+def test_v6_14_per_doc_xref_codepage_isolation(tmp_path: Path):
+    f_ch = tmp_path / "v6_14_child.dxf"
+    f_ch.write_text(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1024\n9\n$DWGCODEPAGE\n3\nANSI_1252\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\n0\n7\nStandard\n10\n0\n20\n0\n30\n0\n40\n5\n1\nCHILD=%%131\n0\nENDSEC\n0\nEOF\n",
+        encoding="ascii",
+    )
+    dh = ezdxf.new("R2010")
+    dh.add_xref_def(filename="v6_14_child.dxf", name="XCH")
+    dh.modelspace().add_blockref("XCH", (0, 0))
+    dh.modelspace().add_text("HOST=%%132", dxfattribs={"insert": (0, 30), "height": 5})
+    f_ho = tmp_path / "v6_14_host.dxf"
+    dh.saveas(f_ho)
+    f_ho.write_bytes(f_ho.read_bytes().replace(b"ANSI_1252", b"ANSI_936"))
+    _, _, _, jq = _run_cli("query", f_ho, "--type", "ANY_TEXT", "--json")
+    got = sorted(e.get("text") or "" for e in jq.get("entities") or [])
+    assert got == ["CHILD=ƒ", "HOST=%%132"]
+
+
+def test_v6_15_default_xref_sandbox_blocks_traversal(tmp_path: Path):
+    sub_d = tmp_path / "sandbox_sub"
+    sub_d.mkdir()
+    sec = tmp_path / "outside_secret.dxf"
+    ds = ezdxf.new("R2018")
+    ds.modelspace().add_text("LEAKED_OUTSIDE_SECRET", dxfattribs={"height": 5})
+    ds.saveas(sec)
+    dhs = ezdxf.new("R2018")
+    dhs.add_xref_def(filename="../outside_secret.dxf", name="XOUT")
+    dhs.modelspace().add_blockref("XOUT", (0, 0))
+    f15 = sub_d / "host.dxf"
+    dhs.saveas(f15)
+    _, _, _, jq = _run_cli("query", f15, "--type", "ANY_TEXT", "--json")
+    leaked = [e.get("text") for e in jq.get("entities") or [] if "LEAKED_OUTSIDE_SECRET" in (e.get("text") or "")]
+    assert not leaked
+
+
+def test_v6_16_wipeout_occlusion_and_opt_in_flag(tmp_path: Path):
+    d = ezdxf.new("R2018", setup=True)
+    d.header["$INSUNITS"] = 4
+    m = d.modelspace()
+    m.add_text("WIPED_OUT_OLD_TEXT", dxfattribs={"insert": (10, 10), "height": 5.0})
+    m.add_lwpolyline([(0, 0), (100, 0), (100, 40), (0, 40)], close=True)
+    m.add_wipeout([(-5, -5), (120, -5), (120, 50), (-5, 50)])
+    m.add_text("ACTIVE_VISIBLE_TEXT", dxfattribs={"insert": (10, 80), "height": 5.0})
+    fp = tmp_path / "v6_16.dxf"
+    d.saveas(fp)
+    _, _, _, jq = _run_cli("query", fp, "--type", "ANY_TEXT", "--json")
+    active = [e.get("text") for e in jq.get("entities") or [] if not e.get("occluded_by_wipeout")]
+    assert "WIPED_OUT_OLD_TEXT" not in active and "ACTIVE_VISIBLE_TEXT" in active
+
+    _, _, _, jq_inc = _run_cli("query", fp, "--type", "ANY_TEXT", "--include-occluded", "--json")
+    all_txts = {e.get("text"): e.get("occluded_by_wipeout") for e in jq_inc.get("entities") or []}
+    assert all_txts.get("WIPED_OUT_OLD_TEXT") is True
+
+
+def test_v6_17_r2018_multiline_attrib_embedded_mtext(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    bk = d.blocks.new("TB_ML")
+    bk.add_attdef("TITLE", (0, 0), dxfattribs={"height": 5.0, "prompt": "Drawing Title:"})
+    br = d.modelspace().add_blockref("TB_ML", (0, 0))
+    att = br.add_attrib("TITLE", "LINE1_ONLY", (0, 0), dxfattribs={"height": 5.0})
+    mp = ezdxf.new("R2018").modelspace().add_mtext(r"{\fSimHei;LINE1_FULL}\PLINE2_SUBTITLE")
+    att.embed_mtext(mp)
+    att.dxf.text = "LINE1_ONLY"
+    fp = tmp_path / "v6_17.dxf"
+    d.saveas(fp)
+    _, _, _, jq = _run_cli("query", fp, "--type", "ANY_TEXT", "--json")
+    joined = " ".join(e.get("text") or "" for e in jq.get("entities") or [])
+    assert "LINE1_FULL" in joined and "LINE2_SUBTITLE" in joined
+    assert "\\P" not in joined and "\\f" not in joined
+
+
+def test_v6_18_top_right_din_jis_three_line_table_and_2line_note(tmp_path: Path):
+    # Top-right TB
+    da = ezdxf.new("R2007")
+    ma = da.modelspace()
+    ma.add_lwpolyline([(0, 0), (841, 0), (841, 594), (0, 594)], close=True)
+    for x0, y0, x1, y1 in [
+        (600, 494, 841, 494), (600, 519, 841, 519), (600, 544, 841, 544),
+        (600, 569, 841, 569), (600, 594, 841, 594), (600, 494, 600, 594),
+        (670, 494, 670, 544), (841, 494, 841, 594),
+    ]:
+        ma.add_line((x0, y0), (x1, y1))
+    ma.add_text("MAIN SUBSTATION WIRING DIAGRAM", dxfattribs={"insert": (610, 552), "height": 7.0})
+    ma.add_text("DWG NO", dxfattribs={"insert": (605, 527), "height": 3.5})
+    ma.add_text("EL-TOP-01", dxfattribs={"insert": (680, 527), "height": 3.5})
+    ma.add_text("SCALE", dxfattribs={"insert": (605, 502), "height": 3.5})
+    ma.add_text("1:200", dxfattribs={"insert": (680, 502), "height": 3.5})
+    fa = tmp_path / "v6_18a.dxf"
+    da.saveas(fa)
+    tba = (_run_cli("inspect", fa, "--json")[3] or {}).get("inspect", {}).get("title_block") or {}
+    assert tba.get("drawing_no") == "EL-TOP-01"
+
+    # DIN German
+    db = ezdxf.new("R2007")
+    mb = db.modelspace()
+    mb.add_lwpolyline([(0, 0), (841, 0), (841, 594), (0, 594)], close=True)
+    for x0, y0, x1, y1 in [
+        (600, 0, 841, 0), (600, 25, 841, 25), (600, 50, 841, 50),
+        (600, 75, 841, 75), (600, 0, 600, 75), (690, 0, 690, 50), (841, 0, 841, 75),
+    ]:
+        mb.add_line((x0, y0), (x1, y1))
+    mb.add_text("PUMPENHAUS GRUNDRISS", dxfattribs={"insert": (610, 56), "height": 6.0})
+    mb.add_text("Zeichnungs-Nr.", dxfattribs={"insert": (605, 32), "height": 3.5})
+    mb.add_text("DE-405", dxfattribs={"insert": (700, 32), "height": 3.5})
+    mb.add_text("Maßstab", dxfattribs={"insert": (605, 8), "height": 3.5})
+    mb.add_text("1:50", dxfattribs={"insert": (700, 8), "height": 3.5})
+    fb = tmp_path / "v6_18b.dxf"
+    db.saveas(fb)
+    tbb = (_run_cli("inspect", fb, "--json")[3] or {}).get("inspect", {}).get("title_block") or {}
+    assert tbb.get("drawing_no") == "DE-405" and tbb.get("scale") == "1:50"
+
+    # Ablation check: MAIYULAO_DISABLE_DOMAIN_LEXICONS=1 disables domain lexicon matching
+    tbb_ab = (_run_cli("inspect", fb, "--json", env_extra={"MAIYULAO_DISABLE_DOMAIN_LEXICONS": "1"})[3] or {}).get("inspect", {}).get("title_block") or {}
+    assert tbb_ab.get("drawing_no") is None
+
+    # JIS Japanese
+    dj = ezdxf.new("R2007")
+    mj = dj.modelspace()
+    mj.add_lwpolyline([(0, 0), (841, 0), (841, 594), (0, 594)], close=True)
+    for x0, y0, x1, y1 in [
+        (600, 0, 841, 0), (600, 25, 841, 25), (600, 50, 841, 50),
+        (600, 75, 841, 75), (600, 0, 600, 75), (690, 0, 690, 50), (841, 0, 841, 75),
+    ]:
+        mj.add_line((x0, y0), (x1, y1))
+    mj.add_text("ポンプ室配管図", dxfattribs={"insert": (610, 56), "height": 6.0})
+    mj.add_text("図番", dxfattribs={"insert": (605, 32), "height": 3.5})
+    mj.add_text("JP-102", dxfattribs={"insert": (700, 32), "height": 3.5})
+    mj.add_text("縮尺", dxfattribs={"insert": (605, 8), "height": 3.5})
+    mj.add_text("1:100", dxfattribs={"insert": (700, 8), "height": 3.5})
+    fj = tmp_path / "v6_18j.dxf"
+    dj.saveas(fj)
+    tbj = (_run_cli("inspect", fj, "--json")[3] or {}).get("inspect", {}).get("title_block") or {}
+    assert tbj.get("drawing_no") == "JP-102" and tbj.get("scale") == "1:100"
+
+    # 3-line borderless table + 2-line MCAD technical note
+    dc = ezdxf.new("R2007")
+    mc = dc.modelspace()
+    for y in (200, 185, 125):
+        mc.add_line((100, y), (340, y))
+    for ri, row in enumerate([("编号", "型号", "数量"), ("P-01", "IS80-50", "2"), ("P-02", "IS100-65", "4"), ("V-01", "DN100", "8")]):
+        y = 190 if ri == 0 else 172 - (ri - 1) * 16
+        for ci, cell in enumerate(row):
+            mc.add_text(cell, dxfattribs={"insert": (110 + ci * 80, y), "height": 4.0})
+    mc.add_text("技术要求：", dxfattribs={"insert": (50, 80), "height": 4.0})
+    mc.add_text("1. 未注圆角R3，锐边倒钝。", dxfattribs={"insert": (50, 70), "height": 3.5})
+    fc = tmp_path / "v6_18c.dxf"
+    dc.saveas(fc)
+    insc = (_run_cli("inspect", fc, "--full", "--json")[3] or {}).get("inspect") or {}
+    assert len(insc.get("grid_tables") or []) >= 1
+    assert len(insc.get("design_notes") or []) >= 1
+
+
+def test_v6_19_query_text_schema_invariant_and_schema_flags(tmp_path: Path):
+    d = ezdxf.new("R2018")
+    bk = d.blocks.new("PUMP")
+    bk.add_text("VALVE_X", dxfattribs={"height": 5})
+    d.modelspace().add_blockref("PUMP", (0, 0))
+    fp = tmp_path / "v6_19.dxf"
+    d.saveas(fp)
+    _, _, _, qa = _run_cli("query", fp, "--text", "VALVE_X", "--json")
+    _, _, _, qb = _run_cli("query", fp, "--text", "VALVE_X", "--block", "PUMP", "--json")
+    _, _, _, jsch = _run_cli("schema", "--json")
+    assert "entities" in qa and "entities" in qb
+    assert len(qa["entities"]) >= 1 and len(qb["entities"]) >= 1
+    sch_text = json.dumps(jsch)
+    for fl in ("--include-nonplot-layers", "--allow-lossy-dwg", "--gap-tol", "--include-occluded", "--allow-external-xrefs"):
+        assert fl in sch_text
+
+
+def test_v6_20_bundled_shx_auto_discovered_without_env(tmp_path: Path):
+    buf = bytearray(b"AutoCAD-86 unifont 1.0\r\n\x1a")
+    rb_g = bytes([0x00, 0x02, 0x08, 4, 2, 0x01, 0x0A, 3, 0x00, 0x02, 0x08, 0, 254, 0x01, 0x08, 0, 10, 0x02, 0x08, 6, 0, 0x00])
+    info_blk = b"Custom\x00" + bytes([10, 2, 0, 0])
+    buf.extend(struct.pack("<IH", 2, len(info_blk)) + info_blk + struct.pack("<HH", 132, len(rb_g)) + rb_g)
+    (tmp_path / "local_custom.shx").write_bytes(bytes(buf))
+    d = ezdxf.new("R2010")
+    d.styles.add("S_LOC", font="local_custom.shx")
+    d.modelspace().add_text("LOC=%%13225", dxfattribs={"height": 5, "style": "S_LOC"})
+    fp = tmp_path / "v6_20.dxf"
+    d.saveas(fp)
+    _, _, _, ji = _run_cli("inspect", fp, "--json")
+    ins = (ji or {}).get("inspect") or {}
+    t20 = " ".join(t.get("text") or "" for t in (ins.get("texts") or []))
+    assert "Φ(Ⅲ)25" in t20
+    assert ins.get("rebar_font_inferred_by_name") is False
+    assert not ins.get("missing_shx_fonts")

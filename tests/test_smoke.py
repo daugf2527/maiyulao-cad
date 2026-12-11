@@ -11,9 +11,13 @@ from cadpeek import clear_doc_cache, crop_cad, export_pdf, inspect_cad, query_en
 
 def test_decode_chinese_and_rebar_via_rust(tmp_path: Path):
     doc = ezdxf.new("R2010")
+    doc.styles.add("REBAR_SHX", font="tssdeng.shx")
     msp = doc.modelspace()
     msp.add_text(r"\M+5B1AC\M+5C6C6", dxfattribs={"insert": (10, 10), "height": 5})
-    msp.add_text("%%13216@200 %%c50 %%d90 %%p2 %%u下划线%%u", dxfattribs={"insert": (10, 30), "height": 5})
+    msp.add_text(
+        "%%13216@200 %%c50 %%d90 %%p2 %%u下划线%%u",
+        dxfattribs={"insert": (10, 30), "height": 5, "style": "REBAR_SHX"},
+    )
     msp.add_text(r"\U+2162类围岩", dxfattribs={"insert": (10, 50), "height": 5})
     p = tmp_path / "decode.dxf"
     doc.saveas(str(p))
@@ -29,10 +33,14 @@ def test_decode_chinese_and_rebar_via_rust(tmp_path: Path):
 def test_ocs_mirrored_and_sdk_end_to_end(tmp_path: Path):
     clear_doc_cache()
     doc = ezdxf.new("R2010")
+    doc.styles.add("REBAR_SHX", font="tssdeng.shx")
     msp = doc.modelspace()
     msp.add_lwpolyline([(100, 100), (520, 100), (520, 397), (100, 397)], close=True)
     msp.add_circle((-300, 250), radius=40, dxfattribs={"extrusion": (0, 0, -1)})
-    msp.add_text("%%13220@150 爆破设计图", dxfattribs={"insert": (200, 350), "height": 12})
+    msp.add_text(
+        "%%13220@150 爆破设计图",
+        dxfattribs={"insert": (200, 350), "height": 12, "style": "REBAR_SHX"},
+    )
     dxf_path = tmp_path / "sample.dxf"
     doc.saveas(dxf_path)
 

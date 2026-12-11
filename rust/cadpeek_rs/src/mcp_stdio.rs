@@ -13,7 +13,8 @@ use crate::domains::{
     aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
 };
 use crate::health_annotate::{
-    annotate_review_dxf_with_opts, compute_health_filtered_rs, compute_health_rs, ReviewAnnotation,
+    annotate_review_dxf_with_full_opts, compute_health_filtered_rs, compute_health_rs,
+    ReviewAnnotation,
 };
 use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
@@ -21,6 +22,7 @@ use crate::render::{
 };
 use crate::scene_ir::{
     list_block_instances_rs_opts, list_block_instances_rs_paged, query_scene_entities_rs_paged,
+    query_scene_entities_rs_with_text_paged,
 };
 use crate::svg_labels::{export_labels_json_rs, export_svg_with_layers};
 use crate::symbol_match::match_symbol_file_rs;
@@ -29,7 +31,7 @@ use crate::topology::{audit_impl_opts, diff_impl_opts_with_theme};
 use crate::{
     attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_impl,
     list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
-    search_file_rs_filtered_paged, stats_impl_with_measure_opts,
+    search_file_rs_filtered_paged,
     truncate_json_array, CORE_VERSION,
 };
 use serde_json::{json, Value};
@@ -509,7 +511,11 @@ fn handle_tools_call(id: Value, params: Option<&Value>) -> String {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
-    match name {
+    let allow_ext = opt_bool(args, "allow_external_xrefs", false);
+    if allow_ext {
+        crate::fidelity_ext::set_allow_external_xrefs(true);
+    }
+    let res = match name {
         // 7 orthogonal core tools
         "cad_inspect" => tool_cad_inspect(args).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
@@ -535,7 +541,11 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), S
         "cad_tile" => tool_cad_tile(args).map(|v| (v, None)),
         "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
+    };
+    if allow_ext {
+        crate::fidelity_ext::set_allow_external_xrefs(false);
     }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -708,13 +718,17 @@ fn resolve_bbox_or_norm_cached_opts(
             compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
         let w = (xmax - xmin).abs();
         let h = (ymax - ymin).abs();
-        let eps_x = (w * 1e-6).max(1e-9);
-        let eps_y = (h * 1e-6).max(1e-9);
+        const OVERVIEW_PAD_RATIO: f64 = 0.025 / 0.95;
+        let px = w * OVERVIEW_PAD_RATIO;
+        let py = h * OVERVIEW_PAD_RATIO;
+        let (cxmin, cymin, cxmax, cymax) = (xmin - px, ymin - py, xmax + px, ymax + py);
+        let cw = cxmax - cxmin;
+        let ch = cymax - cymin;
         return Ok(Some((
-            xmin + w * u0.min(u1) - if u0.min(u1) == 0.0 { eps_x } else { 0.0 },
-            ymax - h * v0.max(v1) - if v0.max(v1) == 1.0 { eps_y } else { 0.0 },
-            xmin + w * u0.max(u1) + if u0.max(u1) == 1.0 { eps_x } else { 0.0 },
-            ymax - h * v0.min(v1) + if v0.min(v1) == 0.0 { eps_y } else { 0.0 },
+            cxmin + cw * u0.min(u1),
+            cymax - ch * v0.max(v1),
+            cxmin + cw * u0.max(u1),
+            cymax - ch * v0.min(v1),
         )));
     }
     Ok(None)
@@ -970,9 +984,24 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
     let file = req_str(args, "file")?;
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
-    let mut val = if args.get("like_bbox").is_some_and(|v| !v.is_null())
-        || args.get("sample_bbox").is_some_and(|v| !v.is_null())
-    {
+    let has_like = args.get("like_bbox").is_some_and(|v| !v.is_null())
+        || args.get("sample_bbox").is_some_and(|v| !v.is_null());
+    let has_text = opt_str(args, "text").or_else(|| opt_str(args, "pattern")).is_some();
+    let has_instances = opt_bool(args, "instances", false);
+    let has_block = opt_str(args, "block_name").or_else(|| opt_str(args, "block")).is_some();
+    if has_like && (has_text || has_instances || has_block) {
+        return Err(
+            "InvalidArgs: `like_bbox` cannot be combined with `text`, `instances`, or `block`"
+                .to_string(),
+        );
+    }
+    if has_instances && has_text {
+        return Err(
+            "InvalidArgs: `instances=true` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`"
+                .to_string(),
+        );
+    }
+    let mut val = if has_like {
         tool_cad_match_symbol(args)?
     } else {
         tool_cad_query_inner(args)?
@@ -1001,8 +1030,15 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
 
     if let Some(pattern) = opt_str(args, "text").or_else(|| opt_str(args, "pattern")) {
         let is_regex = opt_bool(args, "regex", false);
+        let include_points = opt_bool(args, "include_points", false);
         let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
         if Path::new(file).is_dir() {
+            if block_name.is_some() || !layers.is_empty() || !types.is_empty() {
+                return Err(
+                    "InvalidArgs: directory catalog text search does not accept `block`, `layer`, or `type`"
+                        .to_string(),
+                );
+            }
             let cat_dir = resolve_catalog_dir_for_query(file);
             let out = search_dir_or_catalog_rs(
                 &cat_dir,
@@ -1015,9 +1051,79 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
             return serde_json::to_value(&out)
                 .map_err(|e| format!("Failed serializing catalog search result: {e}"));
         }
+        if block_name.is_some() {
+            // Compositional predicate intersection: P_bbox ∧ P_layer ∧ P_type ∧ P_block ∧ P_text
+            if layout.eq_ignore_ascii_case("all") {
+                let layout_names = list_target_layouts_for_all_file(file)?;
+                let mut all_items = Vec::new();
+                for lay in &layout_names {
+                    let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                    let res = query_scene_entities_rs_with_text_paged(
+                        file,
+                        lay,
+                        !no_rotate,
+                        bbox,
+                        &layers,
+                        &types,
+                        block_name,
+                        Some((pattern, is_regex)),
+                        include_points,
+                        0,
+                        0,
+                    )?;
+                    for it in &res.entities {
+                        if let Ok(mut iv) = serde_json::to_value(it) {
+                            if let Some(im) = iv.as_object_mut() {
+                                im.insert("layout".into(), json!(res.active_layout));
+                            }
+                            all_items.push(iv);
+                        }
+                    }
+                }
+                let total = all_items.len();
+                let slice_start = offset.min(total);
+                let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
+                let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
+                let returned = items.len();
+                let truncated = slice_start + returned < total;
+                let next_offset = if truncated { Some(slice_start + returned) } else { None };
+                return Ok(json!({
+                    "ok": true,
+                    "multi_layout": true,
+                    "active_layout": "all",
+                    "layout_count": layout_names.len(),
+                    "query": pattern,
+                    "total": total,
+                    "offset": slice_start,
+                    "returned": returned,
+                    "truncated": truncated,
+                    "next_offset": next_offset,
+                    "entities": items,
+                }));
+            }
+            let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
+                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+            let res = query_scene_entities_rs_with_text_paged(
+                file,
+                layout,
+                !no_rotate,
+                bbox,
+                &layers,
+                &types,
+                block_name,
+                Some((pattern, is_regex)),
+                include_points,
+                offset,
+                eff_limit,
+            )?;
+            return serde_json::to_value(&res)
+                .map_err(|e| format!("Failed serializing query result: {e}"));
+        }
         if layout.eq_ignore_ascii_case("all") {
             let layout_names = list_target_layouts_for_all_file(file)?;
             let mut all_hits = Vec::new();
+            let mut all_entities = Vec::new();
             for lay in &layout_names {
                 let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -1041,11 +1147,20 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                         all_hits.push(hv);
                     }
                 }
+                for ent in &out.entities {
+                    if let Ok(mut ev) = serde_json::to_value(ent) {
+                        if let Some(em) = ev.as_object_mut() {
+                            em.insert("layout".into(), json!(out.active_layout));
+                        }
+                        all_entities.push(ev);
+                    }
+                }
             }
             let total_hits = all_hits.len();
             let slice_start = offset.min(total_hits);
             let cap = if eff_limit == 0 { total_hits - slice_start } else { eff_limit };
             let hits_all: Vec<Value> = all_hits.into_iter().skip(slice_start).take(cap).collect();
+            let entities_all: Vec<Value> = all_entities.into_iter().skip(slice_start).take(cap).collect();
             let returned = hits_all.len();
             let truncated = slice_start + returned < total_hits;
             let next_offset = if truncated { Some(slice_start + returned) } else { None };
@@ -1062,6 +1177,7 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                 "truncated": truncated,
                 "next_offset": next_offset,
                 "hits": hits_all,
+                "entities": entities_all,
             }));
         }
         let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
@@ -1170,7 +1286,14 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         });
     }
 
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
+    let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
+        let cached = load_cad_doc_cached(file)?;
+        let ls = crate::build_layer_states(&cached.doc);
+        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
+    } else {
+        layout.to_string()
+    };
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     if is_instances {
@@ -1230,6 +1353,8 @@ fn run_stats_or_instances_tool(
     let unit = opt_str(args, "unit");
     let scale = args.get("scale").and_then(|v| v.as_f64());
     let csv_dir = opt_str(args, "csv_dir");
+    let include_nonplot_layers = opt_bool(args, "include_nonplot_layers", false);
+    let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
 
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
@@ -1279,11 +1404,11 @@ fn run_stats_or_instances_tool(
             }));
         }
         let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut total_net_area = 0.0_f64;
+        let mut total_net_area: Option<f64> = Some(0.0);
         let mut total_linear_length = 0.0_f64;
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?;
-            let res = stats_impl_with_measure_opts(
+            let res = crate::stats_impl_with_gap_tol(
                 file,
                 lay,
                 !no_rotate,
@@ -1291,8 +1416,13 @@ fn run_stats_or_instances_tool(
                 bbox,
                 unit,
                 scale,
+                include_nonplot_layers,
+                gap_tol,
             )?;
-            total_net_area += res.total_net_area;
+            total_net_area = match (total_net_area, res.total_net_area) {
+                (Some(acc), Some(v)) => Some(acc + v),
+                _ => None,
+            };
             total_linear_length += res.total_linear_length;
             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
         }
@@ -1307,7 +1437,14 @@ fn run_stats_or_instances_tool(
         }));
     }
 
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?;
+    let norm_layout: String = if !instances && layout.eq_ignore_ascii_case("auto") {
+        let cached = load_cad_doc_cached(file)?;
+        let ls = crate::build_layer_states(&cached.doc);
+        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
+    } else {
+        layout.to_string()
+    };
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?;
 
     if instances {
         let bb = bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -1325,7 +1462,7 @@ fn run_stats_or_instances_tool(
             .map_err(|e| format!("Failed serializing stats instances: {e}"));
     }
 
-    let res = stats_impl_with_measure_opts(
+    let res = crate::stats_impl_with_gap_tol(
         file,
         layout,
         !no_rotate,
@@ -1333,6 +1470,8 @@ fn run_stats_or_instances_tool(
         bbox,
         unit,
         scale,
+        include_nonplot_layers,
+        gap_tol,
     )?;
     if let Some(dir) = csv_dir {
         let d = Path::new(dir);
@@ -1393,15 +1532,17 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
     let limit = opt_usize(args, "limit", 200);
     let unit = opt_str(args, "unit");
     let scale = args.get("scale").and_then(|v| v.as_f64());
+    let include_nonplot_layers = opt_bool(args, "include_nonplot_layers", false);
+    let gap_tol = args.get("gap_tol").and_then(|v| v.as_f64());
 
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
         let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut total_net_area = 0.0_f64;
+        let mut total_net_area: Option<f64> = Some(0.0);
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let res = crate::scene_ir::extract_closed_loops_rs_with_unit_scale(
+            let res = crate::scene_ir::extract_closed_loops_rs_with_gap_tol(
                 file,
                 lay,
                 !no_rotate,
@@ -1412,8 +1553,13 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
                 limit,
                 unit,
                 scale,
+                include_nonplot_layers,
+                gap_tol,
             )?;
-            total_net_area += res.total_net_area;
+            total_net_area = match (total_net_area, res.total_net_area) {
+                (Some(acc), Some(v)) => Some(acc + v),
+                _ => None,
+            };
             layouts_data.push(serde_json::to_value(&res).unwrap_or_else(|_| json!({})));
         }
         return Ok(json!({
@@ -1426,10 +1572,17 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         }));
     }
 
-    let bbox = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
+    let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
+        let cached = load_cad_doc_cached(file)?;
+        let ls = crate::build_layer_states(&cached.doc);
+        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
+    } else {
+        layout.to_string()
+    };
+    let bbox = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
-    let res = crate::scene_ir::extract_closed_loops_rs_with_unit_scale(
+    let res = crate::scene_ir::extract_closed_loops_rs_with_gap_tol(
         file,
         layout,
         !no_rotate,
@@ -1440,6 +1593,8 @@ fn tool_cad_loops(args: &Value) -> Result<Value, String> {
         limit,
         unit,
         scale,
+        include_nonplot_layers,
+        gap_tol,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing loops result: {e}"))
 }
@@ -1832,11 +1987,20 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         }));
     }
 
-    let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, layout, !no_rotate, true)?
+    let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
+        let cached = load_cad_doc_cached(file)?;
+        let ls = crate::build_layer_states(&cached.doc);
+        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
+    } else {
+        layout.to_string()
+    };
+    let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
         .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
 
     let res = audit_impl_opts(file, layout, !no_rotate, bbox_filter, &layers)?;
-    let health = compute_health_filtered_rs(file, layout, !no_rotate, bbox_filter, &layers)?;
+    let eff_audit_layout = res.active_layout.as_str();
+    let health =
+        compute_health_filtered_rs(file, eff_audit_layout, !no_rotate, bbox_filter, &layers)?;
     let health_val = serde_json::to_value(&health)
         .map_err(|e| format!("Failed serializing health result: {e}"))?;
 
@@ -1853,11 +2017,17 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         obj.insert("domain".into(), json!(domain));
         obj.insert("health".into(), health_val);
         enrich_audit_json_with_domain_filtered(
-            obj, file, layout, !no_rotate, domain, bbox_filter, &layers,
+            obj,
+            file,
+            eff_audit_layout,
+            !no_rotate,
+            domain,
+            bbox_filter,
+            &layers,
         )?;
     }
     if with_axes {
-        attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;
+        attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
     }
     Ok(val)
 }
@@ -2071,6 +2241,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
     let layout = opt_str(args, "layout").unwrap_or("auto");
     let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
+    let allow_lossy_dwg = opt_bool(args, "allow_lossy_dwg", false);
     let layer = opt_str(args, "layer");
 
     let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
@@ -2092,7 +2263,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
 
-    let res = annotate_review_dxf_with_opts(
+    let res = annotate_review_dxf_with_full_opts(
         file,
         out,
         &all_notes,
@@ -2100,6 +2271,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         layer,
         layout,
         !no_rotate,
+        allow_lossy_dwg,
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing annotate result: {e}"))
 }
@@ -2110,7 +2282,27 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
 
 pub fn mcp_tool_definitions_for_profile(profile: &str) -> Value {
     match profile.trim().to_ascii_lowercase().as_str() {
-        "full" => mcp_tool_definitions(),
+        // "full" is a strict superset of "core" (all 7 core orthogonal primitives + all legacy tools)
+        "full" => {
+            let mut tools = mcp_core_tool_definitions()
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut seen: HashSet<String> = tools
+                .iter()
+                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            if let Some(legacy) = mcp_tool_definitions().as_array() {
+                for t in legacy {
+                    if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                        if seen.insert(name.to_string()) {
+                            tools.push(t.clone());
+                        }
+                    }
+                }
+            }
+            Value::Array(tools)
+        }
         "aec" => {
             let mut tools = mcp_core_tool_definitions()
                 .as_array()
@@ -2219,6 +2411,7 @@ fn mcp_core_tool_definitions() -> Value {
                     "max_texts": { "type": "integer", "default": 80, "description": "Max items for texts, dims, and callout_clusters arrays in summary mode" },
                     "budget_tokens": { "type": "integer", "description": "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints while preserving title_block, bboxes, degraded_reasons & calibrated_scale)" },
                     "include_entities": { "type": "boolean", "default": false, "description": "Include raw entity_rows (false by default even when full=true; use cad_query instead)" },
+                    "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree (overrides default SameDirOrSubdir sandbox)" },
                     "out": { "type": "string", "description": "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)" },
                     "recursive": { "type": "boolean", "default": true, "description": "Recursively scan subdirectories when file is a directory" },
                     "max_files": { "type": "integer", "description": "Optional max files to process when file is a directory" }
@@ -2241,6 +2434,8 @@ fn mcp_core_tool_definitions() -> Value {
                     "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for physical text entities: TEXT/MTEXT/ATTRIB/MULTILEADER/TOLERANCE/ACAD_TABLE_CELL/ACAD_PROXY_TEXT; pass STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items)" },
                     "block_name": { "type": "string", "description": "Filter entities or block instances by block name" },
                     "include_points": { "type": "boolean", "default": false, "description": "Include geometry vertex points on each returned entity" },
+                    "include_occluded": { "type": "boolean", "default": false, "description": "Include entities occluded behind higher-draw-order WIPEOUT masks" },
+                    "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "text": { "type": "string", "description": "Optional substring or regex pattern to search texts, tables & notes (or catalog directory)" },
                     "regex": { "type": "boolean", "default": false, "description": "Treat text pattern as case-insensitive regular expression" },
                     "instances": { "type": "boolean", "default": false, "description": "Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs" },
@@ -2274,6 +2469,9 @@ fn mcp_core_tool_definitions() -> Value {
                     "instances": { "type": "boolean", "default": false, "description": "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes" },
                     "unit": { "type": "string", "enum": ["auto", "mm", "cm", "m", "in", "ft"], "default": "auto", "description": "Explicit drawing length unit override" },
                     "scale": { "type": "number", "description": "Optional linear scale multiplier (e.g. 20 for 1:20 detail view)" },
+                    "include_nonplot_layers": { "type": "boolean", "default": false, "description": "Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations" },
+                    "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
+                    "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination when instances=true" },
                     "limit": { "type": "integer", "default": 200, "description": "Max loops or instances to return (0 = unlimited)" }
@@ -2330,6 +2528,8 @@ fn mcp_core_tool_definitions() -> Value {
                     "norm": { "type": ["string", "array"], "description": "Optional normalized [0..1] bbox filter" },
                     "layers": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional layer filter" },
                     "domain": { "type": "string", "enum": ["core", "aec", "mcad"], "default": "core", "description": "Audit rule domain profile" },
+                    "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
+                    "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "with_axes": { "type": "boolean", "default": false, "description": "Attach structural axis grid coordinates to every anomaly & area check" },
                     "max_anomalies": { "type": "integer", "default": 150, "description": "Max dim_anomalies items to include in response" }
                 },
@@ -2374,7 +2574,8 @@ fn mcp_core_tool_definitions() -> Value {
                     "include_audit": { "type": "boolean", "default": false, "description": "Automatically include overridden dimension anomalies from audit" },
                     "layer": { "type": "string", "default": "AI_REVIEW_NOTES", "description": "Target DXF/DWG layer for review callouts" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
-                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" }
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "allow_lossy_dwg": { "type": "boolean", "default": false, "description": "Explicitly allow lossy DWG version upgrade or omitting non-encodable custom records when writing .dwg" }
                 },
                 "required": ["file", "out"]
             }
@@ -2432,6 +2633,8 @@ fn mcp_tool_definitions() -> Value {
                     "types": { "type": ["array", "string"], "items": { "type": "string" }, "description": "Optional entity type filter list or comma-separated string (e.g. LINE,ARC,INSERT, or ANY_TEXT for physical text entities: TEXT/MTEXT/ATTRIB/MULTILEADER/TOLERANCE/ACAD_TABLE_CELL/ACAD_PROXY_TEXT; pass STITCHED_TOKEN or ATTDEF explicitly for synthetic/template items)" },
                     "block_name": { "type": "string", "description": "Filter entities inside a specific block reference" },
                     "include_points": { "type": "boolean", "default": false, "description": "Include geometry vertex points on each returned entity" },
+                    "include_occluded": { "type": "boolean", "default": false, "description": "Include entities occluded behind higher-draw-order WIPEOUT masks" },
+                    "allow_external_xrefs": { "type": "boolean", "default": false, "description": "Allow resolving external XREFs outside the drawing's directory tree" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination" },
                     "limit": { "type": "integer", "default": 200, "description": "Maximum entities to return (0 = unlimited)" }
                 },
@@ -2451,6 +2654,8 @@ fn mcp_tool_definitions() -> Value {
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
                     "instances": { "type": "boolean", "default": false, "description": "Emit per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes" },
                     "block_filter": { "type": "string", "description": "Filter block instances by name substring when instances=true" },
+                    "include_nonplot_layers": { "type": "boolean", "default": false, "description": "Include non-plotting layers (Defpoints / Layer.plot=false) in area calculations" },
+                    "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "offset": { "type": "integer", "default": 0, "description": "Zero-based cursor offset for pagination when instances=true" },
                     "limit": { "type": "integer", "default": 500, "description": "Max block instances to return when instances=true (0 = unlimited)" },
                     "csv_dir": { "type": "string", "description": "Optional directory to write blocks.csv & layers.csv when instances=false" }
@@ -2471,6 +2676,8 @@ fn mcp_tool_definitions() -> Value {
                     "bbox": { "type": ["string", "array"], "description": "Optional CAD world bbox filter" },
                     "min_area": { "type": "number", "default": 0.0, "description": "Minimum polygon area in CAD squared units" },
                     "include_vertices": { "type": "boolean", "default": true, "description": "Include polygon vertices on each loop" },
+                    "include_nonplot_layers": { "type": "boolean", "default": false, "description": "Include non-plotting layers (Defpoints / Layer.plot=false) in loop calculations" },
+                    "gap_tol": { "type": "number", "description": "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps" },
                     "limit": { "type": "integer", "default": 200, "description": "Max loops to return (0 = unlimited)" }
                 },
                 "required": ["file"]
@@ -2603,7 +2810,8 @@ fn mcp_tool_definitions() -> Value {
                     "include_audit": { "type": "boolean", "default": false, "description": "Automatically include overridden dimension anomalies from audit" },
                     "layer": { "type": "string", "default": "AI_REVIEW_NOTES", "description": "Target DXF layer for review callouts" },
                     "layout": { "type": "string", "default": "auto", "description": "Layout name ('auto', 'Model', or PaperSpace name)" },
-                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" }
+                    "no_rotate": { "type": "boolean", "default": false, "description": "Disable automatic UCS rotation normalization" },
+                    "allow_lossy_dwg": { "type": "boolean", "default": false, "description": "Explicitly allow lossy DWG version upgrade or omitting non-encodable custom records when writing .dwg" }
                 },
                 "required": ["file", "out"]
             }
@@ -2800,42 +3008,51 @@ mod tests {
         .unwrap();
         let val: Value = serde_json::from_str(&raw).unwrap();
         let tools = val["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 15);
+        // Full profile is a strict superset of the 7 core tools + all legacy tools (17 unique tools).
+        assert_eq!(tools.len(), 17);
 
-        let expected = [
+        let names: HashSet<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for required in [
             "cad_inspect",
-            "cad_search",
             "cad_query",
+            "cad_measure",
+            "cad_render",
+            "cad_audit",
+            "cad_diff",
+            "cad_annotate",
+            "cad_search",
             "cad_stats",
             "cad_loops",
             "cad_crop",
             "cad_svg",
             "cad_pdf",
             "cad_frames",
-            "cad_audit",
             "cad_health",
-            "cad_annotate",
-            "cad_diff",
             "cad_tile",
             "cad_batch",
-        ];
-        for (tool, name) in tools.iter().zip(expected.iter()) {
-            assert_eq!(tool["name"], *name);
+        ] {
+            assert!(names.contains(required), "full profile missing tool {required}");
+        }
+        for tool in tools {
             assert!(tool["description"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["inputSchema"]["properties"].is_object());
             assert!(tool["inputSchema"]["required"].is_array());
         }
+        let find_tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
         assert_eq!(
-            tools[0]["inputSchema"]["properties"]["max_texts"]["default"],
+            find_tool("cad_inspect")["inputSchema"]["properties"]["max_texts"]["default"],
             80
         );
         assert_eq!(
-            tools[5]["inputSchema"]["properties"]["max_kb"]["default"],
+            find_tool("cad_crop")["inputSchema"]["properties"]["max_kb"]["default"],
             100
         );
         assert_eq!(
-            tools[14]["inputSchema"]["properties"]["recursive"]["default"],
+            find_tool("cad_batch")["inputSchema"]["properties"]["recursive"]["default"],
             true
         );
     }

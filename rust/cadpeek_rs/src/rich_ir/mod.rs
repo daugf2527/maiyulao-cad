@@ -41,33 +41,46 @@ impl<'a> SortOrderIndex<'a> {
         let mut by_block_handle: HashMap<u64, &'a SortEntitiesTable> = HashMap::new();
         let mut tables_by_handle: HashMap<u64, &'a SortEntitiesTable> = HashMap::new();
 
-        for obj in doc.objects.values() {
-            if let ObjectType::SortEntitiesTable(st) = obj {
-                if !st.handle.is_null() {
-                    tables_by_handle.insert(st.handle.value(), st);
-                }
-                if !st.block_owner_handle.is_null() {
-                    by_block_handle.insert(st.block_owner_handle.value(), st);
-                }
+        // Collect and sort deterministically by handle so duplicate SORTENTSTABLE objects
+        // always resolve identically across runs (zero HashMap iteration-order jitter).
+        let mut sort_tables: Vec<&'a SortEntitiesTable> = doc
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                ObjectType::SortEntitiesTable(st) => Some(st),
+                _ => None,
+            })
+            .collect();
+        sort_tables.sort_by_key(|st| (st.block_owner_handle.value(), st.handle.value()));
+
+        for st in sort_tables {
+            if !st.handle.is_null() {
+                tables_by_handle.insert(st.handle.value(), st);
+            }
+            if !st.block_owner_handle.is_null() {
+                // Later handles override earlier ones per AutoCAD DRAWORDER protocol.
+                by_block_handle.insert(st.block_owner_handle.value(), st);
             }
         }
 
         // Secondary resolution via Dictionary("ACAD_SORTENTS") -> SortEntitiesTable
         if !tables_by_handle.is_empty() {
-            for obj in doc.objects.values() {
-                if let ObjectType::Dictionary(dic) = obj {
-                    if !dic.owner.is_null() {
-                        if let Some(st_h) = dic
-                            .entries
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_SORTENTS"))
-                            .map(|(_, h)| *h)
-                        {
-                            if let Some(&st) = tables_by_handle.get(&st_h.value()) {
-                                by_block_handle.entry(dic.owner.value()).or_insert(st);
-                            }
-                        }
-                    }
+            let mut sort_dics: Vec<(u64, u64, u64)> = doc
+                .objects
+                .values()
+                .filter_map(|obj| match obj {
+                    ObjectType::Dictionary(dic) if !dic.owner.is_null() => dic
+                        .entries
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_SORTENTS"))
+                        .map(|(_, h)| (dic.owner.value(), dic.handle.value(), h.value())),
+                    _ => None,
+                })
+                .collect();
+            sort_dics.sort_unstable();
+            for (owner_h, _dic_h, st_h) in sort_dics {
+                if let Some(&st) = tables_by_handle.get(&st_h) {
+                    by_block_handle.entry(owner_h).or_insert(st);
                 }
             }
         }
@@ -527,6 +540,10 @@ pub struct RichSceneIR {
     pub clips: Vec<ClipRegion>,
     /// Merged dash-element tables from parent document and all resolved XREFs (keyed lowercase).
     pub linetypes: HashMap<String, Vec<f64>>,
+    /// `$PSLTSCALE` (AutoCAD paper-space linetype scaling flag).
+    pub paper_space_linetype_scaling: bool,
+    /// `$MEASUREMENT == 1` (true = Metric ISO mm `.lin`, false = Imperial ANSI inch `.lin`).
+    pub measurement_metric: bool,
     pub primitives: Vec<RichPrimitive>,
     pub visible_entities: usize,
     pub visible_texts: usize,

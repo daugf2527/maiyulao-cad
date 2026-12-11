@@ -20,6 +20,11 @@ def version() -> str:
     return _rust_core.version()
 
 
+def build_id() -> str:
+    """Return the deterministic `<git_head_12>-<src_sha256_16>` build identifier."""
+    return _rust_core.build_id()
+
+
 def clear_doc_cache() -> None:
     """Clear the process-level Rust CAD document cache."""
     _rust_core.clear_cache()
@@ -63,25 +68,26 @@ def extract_loops(
     path: str | Path, *, layout: str = "auto", layers: list[str] | None = None,
     bbox: tuple[float, float, float, float] | None = None, min_area: float = 0.0,
     include_vertices: bool = True, limit: int = 200, auto_rotate: bool = True,
-    unit: str | None = None, scale: float | None = None,
+    unit: str | None = None, scale: float | None = None, include_nonplot_layers: bool = False,
 ) -> dict[str, Any]:
     """Extract deterministic closed contours and overlay net areas."""
     return _call_json(
         _rust_core.loops_file, str(path), layout=layout, layers=layers, bbox=bbox,
         min_area=min_area, include_vertices=include_vertices, limit=limit,
-        auto_rotate=auto_rotate, unit=unit, scale=scale,
+        auto_rotate=auto_rotate, unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers,
     )
 
 
 def stats_drawing(
     path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
     layer_filter: str | None = None, region_bbox: tuple[float, float, float, float] | None = None,
-    unit: str | None = None, scale: float | None = None,
+    unit: str | None = None, scale: float | None = None, include_nonplot_layers: bool = False,
 ) -> dict[str, Any]:
     """Compute entity, polyline length, block, and closed-area statistics."""
     return _call_json(
         _rust_core.stats_file, str(path), layout=layout, auto_rotate=auto_rotate,
         layer_filter=layer_filter, region_bbox=region_bbox, unit=unit, scale=scale,
+        include_nonplot_layers=include_nonplot_layers,
     )
 
 

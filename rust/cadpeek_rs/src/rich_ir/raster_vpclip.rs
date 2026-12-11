@@ -514,84 +514,15 @@ fn tessellate_ocs_bulge_poly(
 }
 
 fn sample_spline_2d(sp: &acadrust::entities::Spline) -> Vec<[f64; 2]> {
-    let n_ctrl = sp.control_points.len();
-    let deg = sp.degree.max(1) as usize;
-    if n_ctrl >= 2 && deg < n_ctrl && sp.knots.len() >= n_ctrl + deg + 1 {
-        let k0 = sp.knots[deg];
-        let k1 = sp.knots[n_ctrl];
-        if k0.is_finite() && k1.is_finite() && (k1 - k0).abs() > 1e-9 {
-            let steps = (n_ctrl * 6).clamp(16, 128);
-            let mut out = Vec::with_capacity(steps + 1);
-            let has_w = sp.weights.len() == n_ctrl;
-            let mut d = vec![[0.0f64; 3]; deg + 1];
-            for step in 0..=steps {
-                let mut u = k0 + (k1 - k0) * (step as f64) / (steps as f64);
-                if step == steps {
-                    u = k1 - 1e-11 * (k1 - k0).abs().max(1.0);
-                }
-                let mut span = deg;
-                for i in deg..n_ctrl {
-                    if u >= sp.knots[i] && u < sp.knots[i + 1] {
-                        span = i;
-                        break;
-                    }
-                    if step == steps && u <= sp.knots[i + 1] {
-                        span = i;
-                    }
-                }
-                for j in 0..=deg {
-                    let idx = span - deg + j;
-                    let cp = sp.control_points[idx];
-                    let w = if has_w && sp.weights[idx] > 0.0 {
-                        sp.weights[idx]
-                    } else {
-                        1.0
-                    };
-                    d[j] = [cp.x * w, cp.y * w, w];
-                }
-                for r in 1..=deg {
-                    for j in (r..=deg).rev() {
-                        let i_k = span - deg + j;
-                        let denom = sp.knots[i_k + 1 + deg - r] - sp.knots[i_k];
-                        let alpha = if denom.abs() > 1e-12 {
-                            (u - sp.knots[i_k]) / denom
-                        } else {
-                            0.0
-                        };
-                        d[j][0] = (1.0 - alpha) * d[j - 1][0] + alpha * d[j][0];
-                        d[j][1] = (1.0 - alpha) * d[j - 1][1] + alpha * d[j][1];
-                        d[j][2] = (1.0 - alpha) * d[j - 1][2] + alpha * d[j][2];
-                    }
-                }
-                let w_sum = d[deg][2];
-                if w_sum.abs() > 1e-12 {
-                    let x = d[deg][0] / w_sum;
-                    let y = d[deg][1] / w_sum;
-                    if x.is_finite() && y.is_finite() {
-                        out.push([x, y]);
-                    }
-                }
-            }
-            if out.len() >= 3 {
-                if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied()) {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
-                        out.pop();
-                    }
-                }
-                return out;
+    let mut out = crate::curves::eval_spline_2d_arr(sp);
+    if out.len() >= 3 {
+        if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+                out.pop();
             }
         }
     }
-
-    let src = if !sp.fit_points.is_empty() {
-        &sp.fit_points
-    } else {
-        &sp.control_points
-    };
-    src.iter()
-        .filter(|p| p.x.is_finite() && p.y.is_finite())
-        .map(|p| [p.x, p.y])
-        .collect()
+    out
 }
 
 /// Extract non-rectangular PaperSpace `Viewport` clip polygon from `vp.clip_boundary_handle`

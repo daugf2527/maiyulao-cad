@@ -26,10 +26,10 @@ from cadpeek import (
     clear_doc_cache,
     diff_drawings,
     inspect_cad,
-    search_cad,
+    probe_drawing,
+    query_entities,
     stats_drawing,
 )
-from cadpeek.xrefs import probe_dwg_header
 
 
 def _peak_rss_mb() -> float:
@@ -50,7 +50,7 @@ def _discover_stratified(root: Path, sample_n: int, must_include: list[Path]) ->
         sz = rp.stat().st_size
         if sz == 0:
             continue
-        probe = probe_dwg_header(rp)
+        probe = probe_drawing(rp)
         ver = probe.get("version_code") or rp.suffix.lower()
         all_files.append({"path": rp, "size_bytes": sz, "version": ver, "probe": probe})
 
@@ -60,7 +60,7 @@ def _discover_stratified(root: Path, sample_n: int, must_include: list[Path]) ->
     for mp in must_include:
         rp = mp.expanduser().resolve()
         if rp.is_file() and rp not in sel_paths:
-            probe = probe_dwg_header(rp)
+            probe = probe_drawing(rp)
             selected.append({
                 "path": rp,
                 "size_bytes": rp.stat().st_size,
@@ -121,44 +121,42 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
         "metrics": {},
     }
 
-    # 1. Cold inspect (no preview reuse, fresh SQLite write)
+    # 1. Cold inspect (fresh Rust doc parse)
     clear_doc_cache()
     t0 = time.perf_counter()
     try:
-        info = inspect_cad(p, use_cache=False, cache_dir=cache_dir)
+        info = inspect_cad(p)
         rec["timings_s"]["inspect_cold"] = round(time.perf_counter() - t0, 3)
-        geom = info.get("geometry") or {}
         rec["metrics"].update({
             "layout": info.get("active_layout"),
-            "visible_entities": geom.get("visible_entities", 0),
-            "texts": info.get("text_count", 0),
-            "dims": info.get("dimension_count", 0),
-            "tables": len(info.get("tables") or []),
-            "frames": len(info.get("frames_detected") or []),
-            "ucs_deg": info.get("ucs_rotation_straightened_deg", 0.0),
-            "preview_kb": round(Path(info["preview_jpg"]).stat().st_size / 1024.0, 1)
-            if info.get("preview_jpg") and Path(info["preview_jpg"]).is_file() else 0.0,
+            "visible_entities": info.get("visible_entities", 0),
+            "texts": len(info.get("texts") or []),
+            "dims": len(info.get("dims") or []),
+            "tables": len(info.get("native_tables") or []) + len(info.get("grid_tables") or []),
+            "frames": 0,
+            "ucs_deg": info.get("ucs_deg", 0.0),
+            "preview_kb": 0.0,
         })
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"inspect_cold: {exc}")
         return rec
 
-    # 2. Warm inspect (SQLite cache hit)
+    # 2. Warm inspect (in-process Rust doc cache hit)
     t0 = time.perf_counter()
     try:
-        inspect_cad(p, use_cache=True, no_preview=True, cache_dir=cache_dir)
+        inspect_cad(p)
         rec["timings_s"]["inspect_warm"] = round(time.perf_counter() - t0, 3)
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"inspect_warm: {exc}")
 
-    # 3. Search (SQLite regex)
+    # 3. Query text entities
     t0 = time.perf_counter()
     try:
-        sres = search_cad(p, r"[\u4e00-\u9fff0-9]{2,}", cache_dir=cache_dir)
+        sres = query_entities(p, types=["ANY_TEXT"], limit=500)
         rec["timings_s"]["search"] = round(time.perf_counter() - t0, 3)
-        rec["metrics"]["search_hits"] = len(sres.get("text_hits") or [])
+        rec["metrics"]["search_hits"] = sres.get("total", 0)
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"search: {exc}")
@@ -172,11 +170,11 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 4. Audit (Phase 3)
     t0 = time.perf_counter()
     try:
-        ares = audit_drawing(p, cache_dir=cache_dir)
+        ares = audit_drawing(p)
         rec["timings_s"]["audit"] = round(time.perf_counter() - t0, 3)
-        rec["metrics"]["dim_anomalies"] = len((ares.get("dimensions") or {}).get("suspects") or [])
-        rec["metrics"]["leader_bindings"] = len((ares.get("semantic_graph") or {}).get("leader_bindings") or [])
-        rec["metrics"]["area_checks"] = len((ares.get("closed_loops") or {}).get("area_cross_checks") or [])
+        rec["metrics"]["dim_anomalies"] = len(ares.get("dim_anomalies") or [])
+        rec["metrics"]["leader_bindings"] = len(ares.get("leader_bindings") or [])
+        rec["metrics"]["area_checks"] = len(ares.get("area_checks") or [])
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"audit: {exc}")
@@ -184,9 +182,9 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 5. Stats (Phase 4)
     t0 = time.perf_counter()
     try:
-        stres = stats_drawing(p, cache_dir=cache_dir)
+        stres = stats_drawing(p)
         rec["timings_s"]["stats"] = round(time.perf_counter() - t0, 3)
-        rec["metrics"]["unique_blocks"] = (stres.get("summary") or {}).get("unique_blocks", 0)
+        rec["metrics"]["unique_blocks"] = len(stres.get("by_block") or [])
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"stats: {exc}")
@@ -194,12 +192,12 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 6. Self-diff sanity check (must produce 0 added/removed/modified)
     t0 = time.perf_counter()
     try:
-        dres = diff_drawings(p, p, cache_dir=cache_dir)
+        dres = diff_drawings(p, p)
         rec["timings_s"]["diff_self"] = round(time.perf_counter() - t0, 3)
-        dsum = dres.get("counts") or {}
-        if dsum.get("added", 0) != 0 or dsum.get("removed", 0) != 0 or dsum.get("modified", 0) != 0:
+        changes = dres.get("changes") or []
+        if changes:
             rec["ok"] = False
-            rec["errors"].append(f"diff_self non-zero: {dsum}")
+            rec["errors"].append(f"diff_self non-zero: {len(changes)} changes")
     except Exception as exc:
         rec["ok"] = False
         rec["errors"].append(f"diff_self: {exc}")

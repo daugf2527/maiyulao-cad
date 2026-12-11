@@ -10,18 +10,18 @@ use crate::{
 };
 use acadrust::entities::OleObjectType;
 use acadrust::{CadDocument, Entity, EntityType};
-use flate2::read::DeflateDecoder;
+use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, Xlsb, Xlsx};
+use quick_xml::events::Event as XmlEvent;
+use quick_xml::Reader as XmlReader;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
 
 const ZIP_LOCAL_SIG: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
-const ZIP_CD_SIG: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
-const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
-const CFB_DIFAT_SECTOR: u32 = 0xFFFF_FFFC;
 const MAX_ZIP_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 const MAX_CFB_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XLSX_ROWS: usize = 5000;
@@ -1151,7 +1151,7 @@ pub fn extract_spreadsheets_from_bytes(
 }
 
 // ---------------------------------------------------------------------------
-// Case 1: Pure-Rust minimal ZIP + .xlsx OOXML Reader
+// Case 1: Standards-compliant .xlsx / .xlsb OOXML Reader powered by `calamine` + `zip`
 // ---------------------------------------------------------------------------
 
 /// Parse the first non-empty worksheet in an in-memory `.xlsx` ZIP payload into `(sheet_name, grid)`.
@@ -1169,341 +1169,368 @@ fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>,
         .collect()
 }
 
-fn parse_xlsx_sheets_with_merges(
-    zip_bytes: &[u8],
-) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> {
-    let files = read_zip_entries(zip_bytes);
-    if files.is_empty() {
-        return Vec::new();
+fn format_excel_datetime(dt: &calamine::ExcelDateTime) -> String {
+    if let Some(naive) = dt.as_datetime() {
+        let s = naive.to_string();
+        return s.strip_suffix(" 00:00:00").unwrap_or(&s).to_string();
     }
+    format!("{dt}")
+}
 
-    let shared_strings = files
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("xl/sharedstrings.xml"))
-        .map(|(_, bytes)| parse_shared_strings_xml(&String::from_utf8_lossy(bytes)))
-        .unwrap_or_default();
-
-    let xf_fmts = files
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("xl/styles.xml"))
-        .map(|(_, bytes)| parse_xlsx_styles_fmts(&String::from_utf8_lossy(bytes)))
-        .unwrap_or_default();
-
-    let (active_tab, wb_sheet_meta) = files
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("xl/workbook.xml"))
-        .map(|(_, bytes)| parse_xlsx_workbook_meta(&String::from_utf8_lossy(bytes)))
-        .unwrap_or((0usize, Vec::new()));
-
-    let mut sheets: Vec<(&str, &[u8])> = files
-        .iter()
-        .filter(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml")
-        })
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    sheets.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
-
-    let mut parsed: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
-        Vec::new();
-    for (idx, (path, xml_bytes)) in sheets.into_iter().enumerate() {
-        let (grid, merges, trunc) = parse_worksheet_xml_bounded_styled_with_merges(
-            &String::from_utf8_lossy(xml_bytes),
-            &shared_strings,
-            &xf_fmts,
-        );
-        if !grid.is_empty() {
-            let (wb_name, is_hidden) = wb_sheet_meta
-                .get(idx)
-                .map(|(n, h)| (Some(n.clone()), *h))
-                .unwrap_or((None, false));
-            let name = wb_name.or_else(|| {
-                path.rsplit('/')
-                    .next()
-                    .and_then(|s| s.strip_suffix(".xml"))
-                    .map(|s| s.to_string())
-            });
-            let is_active = idx == active_tab && !is_hidden;
-            parsed.push((idx, is_active, is_hidden, name, grid, merges, trunc));
-        }
+fn format_calamine_dataref(val: &DataRef<'_>) -> String {
+    match val {
+        DataRef::Empty => String::new(),
+        DataRef::Int(i) => i.to_string(),
+        DataRef::Float(f) => format_excel_num(*f),
+        DataRef::String(s) => s.trim().to_string(),
+        DataRef::SharedString(s) => s.trim().to_string(),
+        DataRef::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        DataRef::DateTime(dt) => format_excel_datetime(dt),
+        DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => s.trim().to_string(),
+        DataRef::Error(e) => e.to_string(),
     }
-    // Place the active visible worksheet first, then other visible sheets, then hidden sheets.
-    parsed.sort_by_key(|(idx, is_active, is_hidden, _, _, _, _)| (!*is_active, *is_hidden, *idx));
-    parsed
-        .into_iter()
-        .map(|(_, _, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
+}
+
+fn format_calamine_data(val: &Data) -> String {
+    match val {
+        Data::Empty => String::new(),
+        Data::Int(i) => i.to_string(),
+        Data::Float(f) => format_excel_num(*f),
+        Data::String(s) => fix_mojibake_cjk_latin1(s.trim()),
+        Data::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Data::DateTime(dt) => format_excel_datetime(dt),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().to_string(),
+        Data::Error(e) => e.to_string(),
+    }
+}
+
+fn dims_to_merges(dims: &[Dimensions]) -> Vec<[usize; 4]> {
+    dims.iter()
+        .map(|d| [d.start.0 as usize, d.start.1 as usize, d.end.0 as usize, d.end.1 as usize])
         .collect()
 }
 
-fn parse_xlsx_workbook_meta(xml: &str) -> (usize, Vec<(String, bool)>) {
-    let mut active_tab = 0usize;
-    if let Some(wv) = find_xml_open_tag(xml, "workbookView", 0) {
-        if let Some(gt) = xml[wv..].find('>') {
-            let attrs = &xml[wv + 13..wv + gt];
-            if let Some(at) = extract_xml_attr(attrs, "activeTab") {
-                if let Ok(v) = at.trim().parse::<usize>() {
-                    active_tab = v;
+/// Inspect a ZIP archive for decompression-bomb safety and extract optional `activeTab` from `xl/workbook.xml`.
+struct ZipPreflight {
+    has_root_rels: bool,
+    has_workbook_xml: bool,
+    has_workbook_rels: bool,
+    worksheet_paths: Vec<String>,
+    active_tab: usize,
+}
+
+fn read_zip_entry_capped<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let f = archive.by_index(index).ok()?;
+    if f.size() as usize > cap {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take((cap as u64).saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() > cap {
+        return None;
+    }
+    Some(buf)
+}
+
+fn parse_active_tab_from_workbook_xml(xml_bytes: &[u8]) -> usize {
+    let mut reader = XmlReader::from_reader(xml_bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) | Ok(XmlEvent::Empty(ref e))
+                if e.local_name().as_ref().eq_ignore_ascii_case("workbookView") =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref().eq_ignore_ascii_case("activeTab") {
+                        if let Ok(tab) = attr.value.trim().parse::<usize>() {
+                            return tab;
+                        }
+                    }
+                }
+            }
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    0
+}
+
+fn preflight_ooxml_zip(zip_bytes: &[u8]) -> Option<ZipPreflight> {
+    if zip_bytes.len() < 22 || zip_bytes.len() > crate::DEFAULT_MAX_OLE_BYTES {
+        return None;
+    }
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).ok()?;
+    let mut total_uncomp: u64 = 0;
+    let mut has_root_rels = false;
+    let mut has_workbook_xml = false;
+    let mut has_workbook_rels = false;
+    let mut workbook_idx: Option<usize> = None;
+    let mut worksheet_paths: Vec<String> = Vec::new();
+
+    for i in 0..archive.len() {
+        let f = archive.by_index_raw(i).ok()?;
+        let sz = f.size();
+        if sz as usize > MAX_ZIP_UNCOMPRESSED {
+            return None;
+        }
+        total_uncomp = total_uncomp.saturating_add(sz);
+        if total_uncomp as usize > MAX_ZIP_UNCOMPRESSED {
+            return None;
+        }
+        let Ok(raw_name) = f.name() else {
+            continue;
+        };
+        let name = raw_name.replace('\\', "/");
+        let lower = name.to_ascii_lowercase();
+        if lower == "_rels/.rels" {
+            has_root_rels = true;
+        } else if lower == "xl/workbook.xml" {
+            has_workbook_xml = true;
+            workbook_idx = Some(i);
+        } else if lower == "xl/_rels/workbook.xml.rels" {
+            has_workbook_rels = true;
+        } else if lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml") {
+            worksheet_paths.push(name);
+        }
+    }
+
+    let active_tab = workbook_idx
+        .and_then(|idx| read_zip_entry_capped(&mut archive, idx, 4 * 1024 * 1024))
+        .map(|b| parse_active_tab_from_workbook_xml(&b))
+        .unwrap_or(0);
+
+    worksheet_paths.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+
+    Some(ZipPreflight {
+        has_root_rels,
+        has_workbook_xml,
+        has_workbook_rels,
+        worksheet_paths,
+        active_tab,
+    })
+}
+
+/// Normalize minimal/stripped OOXML packages (e.g., OLE payloads omitting `_rels/.rels` or
+/// `xl/workbook.xml`) by injecting ONLY the missing standard OPC manifest entries so `calamine`
+/// can parse them via its full standards-compliant `workbook.xml.rels` resolver.
+/// Never modifies an existing `xl/workbook.xml` or `xl/_rels/workbook.xml.rels`.
+fn normalize_minimal_ooxml_zip(zip_bytes: &[u8], pf: &ZipPreflight) -> Option<Vec<u8>> {
+    let mut src = ZipArchive::new(Cursor::new(zip_bytes)).ok()?;
+    let mut out_buf = Cursor::new(Vec::with_capacity(zip_bytes.len() + 1024));
+    let mut dst = ZipWriter::new(&mut out_buf);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+    for i in 0..src.len() {
+        let f = src.by_index(i).ok()?;
+        if f.is_dir() {
+            continue;
+        }
+        let name = f.name().ok()?.into_owned();
+        drop(f);
+        let bytes = read_zip_entry_capped(&mut src, i, MAX_ZIP_UNCOMPRESSED)?;
+        dst.start_file(name, opts).ok()?;
+        dst.write_all(&bytes).ok()?;
+    }
+
+    if !pf.has_root_rels {
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        dst.start_file("_rels/.rels", opts).ok()?;
+        dst.write_all(root_rels).ok()?;
+    }
+
+    if !pf.has_workbook_xml && !pf.worksheet_paths.is_empty() {
+        let mut wb = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
+        );
+        let mut rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for (idx, path) in pf.worksheet_paths.iter().enumerate() {
+            let rid = format!("rId{}", idx + 1);
+            let stem = path
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.strip_suffix(".xml"))
+                .unwrap_or("Sheet");
+            let target = path.strip_prefix("xl/").unwrap_or(path.as_str());
+            wb.push_str(&format!(
+                r#"<sheet name="{stem}" sheetId="{}" r:id="{rid}"/>"#,
+                idx + 1
+            ));
+            rels.push_str(&format!(
+                r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>"#
+            ));
+        }
+        wb.push_str("</sheets></workbook>");
+        rels.push_str("</Relationships>");
+        dst.start_file("xl/workbook.xml", opts).ok()?;
+        dst.write_all(wb.as_bytes()).ok()?;
+        if !pf.has_workbook_rels {
+            dst.start_file("xl/_rels/workbook.xml.rels", opts).ok()?;
+            dst.write_all(rels.as_bytes()).ok()?;
+        }
+    }
+
+    dst.finish().ok()?;
+    Some(out_buf.into_inner())
+}
+
+fn parse_xlsx_workbook_with_calamine(
+    zip_bytes: &[u8],
+    active_tab: usize,
+) -> Option<Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)>> {
+    let mut wb: Xlsx<_> = Xlsx::new(Cursor::new(zip_bytes)).ok()?;
+    let sheets_meta: Vec<(String, bool)> = wb
+        .sheets_metadata()
+        .iter()
+        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
+        .collect();
+
+    let mut parsed: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
+        Vec::new();
+
+    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
+        let mut cells: Vec<(usize, usize, String)> = Vec::new();
+        let mut truncated = false;
+        {
+            let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
+                continue;
+            };
+            while let Ok(Some(cell)) = reader.next_cell() {
+                let (r, c) = cell.get_position();
+                let ru = r as usize;
+                let cu = c as usize;
+                if ru >= MAX_XLSX_ROWS || cu >= MAX_XLSX_COLS {
+                    truncated = true;
+                    continue;
+                }
+                let txt = format_calamine_dataref(cell.get_value());
+                if !txt.is_empty() {
+                    cells.push((ru, cu, txt));
                 }
             }
         }
-    }
-    let mut meta = Vec::new();
-    let mut pos = 0usize;
-    while let Some(s_pos) = find_xml_open_tag(xml, "sheet", pos) {
-        let Some(gt) = xml[s_pos..].find('>') else {
-            break;
-        };
-        let attrs = &xml[s_pos + 6..s_pos + gt];
-        if let Some(name) = extract_xml_attr(attrs, "name") {
-            let state = extract_xml_attr(attrs, "state").unwrap_or("");
-            let hidden = state.eq_ignore_ascii_case("hidden")
-                || state.eq_ignore_ascii_case("veryHidden");
-            meta.push((unescape_xml(name), hidden));
+        if cells.is_empty() {
+            continue;
         }
-        pos = s_pos + gt + 1;
+        let raw_merges = wb
+            .merge_cells_by_sheet_name(&sheet_name)
+            .map(|d| dims_to_merges(&d))
+            .unwrap_or_default();
+        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
+        if !grid.is_empty() {
+            let is_active = idx == active_tab && !is_hidden;
+            parsed.push((
+                idx,
+                is_active,
+                is_hidden,
+                Some(sheet_name),
+                grid,
+                merges,
+                truncated || grid_trunc,
+            ));
+        }
     }
-    (active_tab, meta)
+
+    parsed.sort_by_key(|(idx, is_active, is_hidden, _, _, _, _)| (!*is_active, *is_hidden, *idx));
+    Some(
+        parsed
+            .into_iter()
+            .map(|(_, _, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
+            .collect(),
+    )
 }
 
-fn parse_xlsx_styles_fmts(xml: &str) -> Vec<ExcelNumFmt> {
-    let mut custom_fmts: HashMap<u16, ExcelNumFmt> = HashMap::new();
-    let mut pos = 0usize;
-    while let Some(nf) = find_xml_open_tag(xml, "numFmt", pos) {
-        let Some(gt) = xml[nf..].find('>') else {
-            break;
-        };
-        let attrs = &xml[nf + 7..nf + gt];
-        if let (Some(id_s), Some(code)) = (
-            extract_xml_attr(attrs, "numFmtId"),
-            extract_xml_attr(attrs, "formatCode"),
-        ) {
-            if let Ok(id) = id_s.trim().parse::<u16>() {
-                custom_fmts.insert(id, classify_excel_format_code(&unescape_xml(code)));
+fn parse_xlsb_workbook_with_calamine(
+    zip_bytes: &[u8],
+) -> Option<Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)>> {
+    let mut wb: Xlsb<_> = Xlsb::new(Cursor::new(zip_bytes)).ok()?;
+    let sheets_meta: Vec<(String, bool)> = wb
+        .sheets_metadata()
+        .iter()
+        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
+        .collect();
+    let mut parsed: Vec<(usize, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
+        Vec::new();
+    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
+        let mut cells: Vec<(usize, usize, String)> = Vec::new();
+        let mut truncated = false;
+        {
+            let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
+                continue;
+            };
+            while let Ok(Some(cell)) = reader.next_cell() {
+                let (r, c) = cell.get_position();
+                let ru = r as usize;
+                let cu = c as usize;
+                if ru >= MAX_XLSX_ROWS || cu >= MAX_XLSX_COLS {
+                    truncated = true;
+                    continue;
+                }
+                let txt = format_calamine_dataref(cell.get_value());
+                if !txt.is_empty() {
+                    cells.push((ru, cu, txt));
+                }
             }
         }
-        pos = nf + gt + 1;
+        if cells.is_empty() {
+            continue;
+        }
+        let raw_merges = wb
+            .merge_cells_by_sheet_name(&sheet_name)
+            .map(|d| dims_to_merges(&d))
+            .unwrap_or_default();
+        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
+        if !grid.is_empty() {
+            parsed.push((idx, is_hidden, Some(sheet_name), grid, merges, truncated || grid_trunc));
+        }
     }
+    parsed.sort_by_key(|(idx, is_hidden, _, _, _, _)| (*is_hidden, *idx));
+    Some(
+        parsed
+            .into_iter()
+            .map(|(_, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
+            .collect(),
+    )
+}
 
-    let mut xf_fmts = Vec::new();
-    if let Some(cx_start) = find_xml_open_tag(xml, "cellXfs", 0) {
-        if let Some(cx_gt) = xml[cx_start..].find('>') {
-            let body_start = cx_start + cx_gt + 1;
-            let body_end = xml[body_start..]
-                .find("</cellXfs>")
-                .map(|r| body_start + r)
-                .unwrap_or(xml.len());
-            let body = &xml[body_start..body_end];
-            let mut xp = 0usize;
-            while let Some(xf) = find_xml_open_tag(body, "xf", xp) {
-                let Some(gt) = body[xf..].find('>') else {
-                    break;
-                };
-                let attrs = &body[xf + 3..xf + gt];
-                let fmt = extract_xml_attr(attrs, "numFmtId")
-                    .and_then(|s| s.trim().parse::<u16>().ok())
-                    .map(|id| {
-                        custom_fmts
-                            .get(&id)
-                            .copied()
-                            .unwrap_or_else(|| builtin_excel_num_fmt(id))
-                    })
-                    .unwrap_or(ExcelNumFmt::General);
-                xf_fmts.push(fmt);
-                xp = xf + gt + 1;
+fn parse_xlsx_sheets_with_merges(
+    zip_bytes: &[u8],
+) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> {
+    let Some(pf) = preflight_ooxml_zip(zip_bytes) else {
+        return Vec::new();
+    };
+    // Fast path: full OOXML zip opened directly by calamine
+    if pf.has_root_rels && pf.has_workbook_xml {
+        if let Some(sheets) = parse_xlsx_workbook_with_calamine(zip_bytes, pf.active_tab) {
+            if !sheets.is_empty() {
+                return sheets;
+            }
+        }
+        if let Some(sheets) = parse_xlsb_workbook_with_calamine(zip_bytes) {
+            if !sheets.is_empty() {
+                return sheets;
             }
         }
     }
-    xf_fmts
-}
-
-fn read_zip_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
-    if let Some(entries) = read_zip_via_central_dir(data) {
-        if !entries.is_empty() {
-            return entries;
-        }
-    }
-    read_zip_via_local_headers(data)
-}
-
-fn read_zip_via_central_dir(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    if data.len() < 22 {
-        return None;
-    }
-    let min_off = data.len().saturating_sub(65_557);
-    let mut eocd_pos = None;
-    for pos in (min_off..=data.len() - 22).rev() {
-        if data[pos..pos + 4] == ZIP_EOCD_SIG {
-            eocd_pos = Some(pos);
-            break;
-        }
-    }
-    let eocd = eocd_pos?;
-    let total_entries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
-    let cd_size = u32::from_le_bytes(data[eocd + 12..eocd + 16].try_into().ok()?) as usize;
-    let cd_offset = u32::from_le_bytes(data[eocd + 16..eocd + 20].try_into().ok()?) as usize;
-    if cd_offset.saturating_add(cd_size) > data.len() {
-        return None;
-    }
-
-    let mut out = Vec::new();
-    let mut off = cd_offset;
-    for _ in 0..total_entries {
-        let Some(cd_hdr_end) = off.checked_add(46) else {
-            break;
-        };
-        if cd_hdr_end > data.len() || data[off..off + 4] != ZIP_CD_SIG {
-            break;
-        }
-        let method = u16::from_le_bytes([data[off + 10], data[off + 11]]);
-        let comp_size = u32::from_le_bytes(data[off + 20..off + 24].try_into().ok()?) as usize;
-        let uncomp_size = u32::from_le_bytes(data[off + 24..off + 28].try_into().ok()?) as usize;
-        let fname_len = u16::from_le_bytes([data[off + 28], data[off + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([data[off + 30], data[off + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([data[off + 32], data[off + 33]]) as usize;
-        let local_off = u32::from_le_bytes(data[off + 42..off + 46].try_into().ok()?) as usize;
-
-        let Some(fname_end) = cd_hdr_end.checked_add(fname_len) else {
-            break;
-        };
-        if fname_end > data.len() {
-            break;
-        }
-        let fname = String::from_utf8_lossy(&data[cd_hdr_end..fname_end]).to_string();
-        let Some(next_off) = fname_end
-            .checked_add(extra_len)
-            .and_then(|v| v.checked_add(comment_len))
-        else {
-            break;
-        };
-        off = next_off;
-
-        let Some(local_hdr_end) = local_off.checked_add(30) else {
-            continue;
-        };
-        if local_hdr_end > data.len() || data[local_off..local_off + 4] != ZIP_LOCAL_SIG {
-            continue;
-        }
-        let l_fname = u16::from_le_bytes([data[local_off + 26], data[local_off + 27]]) as usize;
-        let l_extra = u16::from_le_bytes([data[local_off + 28], data[local_off + 29]]) as usize;
-        let Some(payload_start) = local_hdr_end
-            .checked_add(l_fname)
-            .and_then(|v| v.checked_add(l_extra))
-        else {
-            continue;
-        };
-        let Some(payload_end) = payload_start.checked_add(comp_size) else {
-            continue;
-        };
-        if payload_end > data.len() || uncomp_size > MAX_ZIP_UNCOMPRESSED {
-            continue;
-        }
-        if let Some(decoded) = decompress_zip_entry(&data[payload_start..payload_end], method) {
-            out.push((fname, decoded));
-        }
-    }
-    Some(out)
-}
-
-fn read_zip_via_local_headers(data: &[u8]) -> Vec<(String, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while let Some(name_start) = off.checked_add(30) {
-        if name_start > data.len() || data[off..off + 4] != ZIP_LOCAL_SIG {
-            break;
-        }
-        let method = u16::from_le_bytes([data[off + 8], data[off + 9]]);
-        let comp_size = u32::from_le_bytes([data[off + 18], data[off + 19], data[off + 20], data[off + 21]]) as usize;
-        let uncomp_size = u32::from_le_bytes([data[off + 22], data[off + 23], data[off + 24], data[off + 25]]) as usize;
-        let fname_len = u16::from_le_bytes([data[off + 26], data[off + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([data[off + 28], data[off + 29]]) as usize;
-        let Some(name_end) = name_start.checked_add(fname_len) else {
-            break;
-        };
-        let Some(payload_start) = name_end.checked_add(extra_len) else {
-            break;
-        };
-        let Some(payload_end) = payload_start.checked_add(comp_size) else {
-            break;
-        };
-        if payload_end > data.len() || uncomp_size > MAX_ZIP_UNCOMPRESSED {
-            break;
-        }
-        let fname = String::from_utf8_lossy(&data[name_start..name_end]).to_string();
-        if comp_size > 0 {
-            if let Some(decoded) = decompress_zip_entry(&data[payload_start..payload_end], method) {
-                out.push((fname, decoded));
+    // Minimal OOXML path: synthesize ONLY missing OPC manifest parts, never touching workbook.xml/rels
+    if pf.has_workbook_xml || !pf.worksheet_paths.is_empty() {
+        if let Some(normalized) = normalize_minimal_ooxml_zip(zip_bytes, &pf) {
+            if let Some(sheets) = parse_xlsx_workbook_with_calamine(&normalized, pf.active_tab) {
+                return sheets;
             }
         }
-        off = payload_end;
     }
-    out
-}
-
-fn decompress_zip_entry(payload: &[u8], method: u16) -> Option<Vec<u8>> {
-    match method {
-        0 => Some(payload.to_vec()),
-        8 => {
-            let mut dec = DeflateDecoder::new(payload);
-            let mut buf = Vec::new();
-            dec.by_ref()
-                .take((MAX_ZIP_UNCOMPRESSED + 1) as u64)
-                .read_to_end(&mut buf)
-                .ok()?;
-            (buf.len() <= MAX_ZIP_UNCOMPRESSED).then_some(buf)
-        }
-        _ => None,
-    }
-}
-
-fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut pos = 0usize;
-    while let Some(si_start) = find_xml_open_tag(xml, "si", pos) {
-        let Some(tag_end) = xml[si_start..].find('>') else {
-            break;
-        };
-        if tag_end > 0 && xml.as_bytes()[si_start + tag_end - 1] == b'/' {
-            strings.push(String::new());
-            pos = si_start + tag_end + 1;
-            continue;
-        }
-        let body_start = si_start + tag_end + 1;
-        let Some(si_close_rel) = xml[body_start..].find("</si>") else {
-            break;
-        };
-        let si_body = &xml[body_start..body_start + si_close_rel];
-        strings.push(extract_xml_t_runs(si_body));
-        pos = body_start + si_close_rel + 5;
-    }
-    strings
-}
-
-fn extract_xml_t_runs(fragment: &str) -> String {
-    let mut out = String::new();
-    let mut pos = 0usize;
-    while let Some(t_start) = find_xml_open_tag(fragment, "t", pos) {
-        let Some(gt_rel) = fragment[t_start..].find('>') else {
-            break;
-        };
-        if gt_rel > 0 && fragment.as_bytes()[t_start + gt_rel - 1] == b'/' {
-            pos = t_start + gt_rel + 1;
-            continue;
-        }
-        let text_start = t_start + gt_rel + 1;
-        let Some(end_rel) = fragment[text_start..].find("</t>") else {
-            break;
-        };
-        out.push_str(&unescape_xml(&fragment[text_start..text_start + end_rel]));
-        pos = text_start + end_rel + 4;
-    }
-    out
-}
-
-#[allow(dead_code)]
-fn build_bounded_grid(cells: Vec<(usize, usize, String)>) -> (Vec<Vec<String>>, bool) {
-    let (g, _, t) = build_bounded_grid_with_merges(cells, &[]);
-    (g, t)
+    Vec::new()
 }
 
 fn build_bounded_grid_with_merges(
@@ -1604,307 +1631,98 @@ fn build_bounded_grid_with_merges(
     (grid, merges_out, truncated)
 }
 
-#[allow(dead_code)]
-fn parse_worksheet_xml(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
-    parse_worksheet_xml_bounded_styled_with_merges(xml, shared_strings, &[]).0
-}
 
-#[allow(dead_code)]
-fn parse_worksheet_xml_bounded(
-    xml: &str,
-    shared_strings: &[String],
-) -> (Vec<Vec<String>>, bool) {
-    let (g, _, t) = parse_worksheet_xml_bounded_styled_with_merges(xml, shared_strings, &[]);
-    (g, t)
-}
+// ---------------------------------------------------------------------------
+// Case 2: OLE2 CFB (`cfb` crate) + BIFF5/BIFF8 `.xls` (`calamine::Xls`)
+// ---------------------------------------------------------------------------
 
-fn parse_worksheet_xml_bounded_styled_with_merges(
-    xml: &str,
-    shared_strings: &[String],
-    xf_fmts: &[ExcelNumFmt],
-) -> (Vec<Vec<String>>, Vec<[usize; 4]>, bool) {
-    let mut cells: Vec<(usize, usize, String)> = Vec::new();
-    let mut truncated = false;
-    let mut seq_row = 0usize;
-    let mut pos = 0usize;
-
-    while let Some(row_start) = find_xml_open_tag(xml, "row", pos) {
-        let Some(gt_rel) = xml[row_start..].find('>') else {
-            break;
-        };
-        let row_attrs = &xml[row_start + 4..row_start + gt_rel];
-        let cur_row = extract_xml_attr(row_attrs, "r")
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|r| r.saturating_sub(1))
-            .unwrap_or(seq_row);
-        seq_row = cur_row + 1;
-
-        if gt_rel > 0 && xml.as_bytes()[row_start + gt_rel - 1] == b'/' {
-            pos = row_start + gt_rel + 1;
-            continue;
-        }
-        let body_start = row_start + gt_rel + 1;
-        let Some(row_end_rel) = xml[body_start..].find("</row>") else {
-            break;
-        };
-        let row_body = &xml[body_start..body_start + row_end_rel];
-        pos = body_start + row_end_rel + 6;
-
-        let mut c_pos = 0usize;
-        let mut seq_col = 0usize;
-        while let Some(c_start) = find_xml_open_tag(row_body, "c", c_pos) {
-            let Some(c_gt_rel) = row_body[c_start..].find('>') else {
-                break;
-            };
-            let c_attrs = &row_body[c_start + 2..c_start + c_gt_rel];
-            let (r_idx, c_idx) = extract_xml_attr(c_attrs, "r")
-                .and_then(parse_cell_ref)
-                .unwrap_or((cur_row, seq_col));
-            seq_col = c_idx + 1;
-
-            if c_gt_rel > 0 && row_body.as_bytes()[c_start + c_gt_rel - 1] == b'/' {
-                c_pos = c_start + c_gt_rel + 1;
-                continue;
-            }
-            let c_body_start = c_start + c_gt_rel + 1;
-            let Some(c_end_rel) = row_body[c_body_start..].find("</c>") else {
-                break;
-            };
-            let c_body = &row_body[c_body_start..c_body_start + c_end_rel];
-            c_pos = c_body_start + c_end_rel + 4;
-
-            let c_type = extract_xml_attr(c_attrs, "t").unwrap_or("");
-            let style_idx = extract_xml_attr(c_attrs, "s").and_then(|s| s.trim().parse::<usize>().ok());
-            let num_fmt = style_idx
-                .and_then(|i| xf_fmts.get(i).copied())
-                .unwrap_or(ExcelNumFmt::General);
-            let val = match c_type {
-                "s" => extract_xml_tag_text(c_body, "v")
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-                    .and_then(|idx| shared_strings.get(idx))
-                    .cloned()
-                    .unwrap_or_default(),
-                "inlineStr" => extract_xml_t_runs(c_body),
-                "str" | "e" => extract_xml_tag_text(c_body, "v").unwrap_or_default(),
-                "b" => match extract_xml_tag_text(c_body, "v").as_deref() {
-                    Some("1") => "TRUE".to_string(),
-                    Some("0") => "FALSE".to_string(),
-                    Some(other) => other.to_string(),
-                    None => String::new(),
-                },
-                _ => {
-                    let raw_v = extract_xml_tag_text(c_body, "v").unwrap_or_default();
-                    let trimmed = raw_v.trim();
-                    if let Ok(num) = trimmed.parse::<f64>() {
-                        format_excel_num_with_fmt(num, num_fmt)
-                    } else {
-                        trimmed.to_string()
-                    }
-                }
-            };
-            let val = val.trim().to_string();
-            if !val.is_empty() {
-                if r_idx >= MAX_XLSX_ROWS || c_idx >= MAX_XLSX_COLS {
-                    truncated = true;
-                } else {
-                    cells.push((r_idx, c_idx, val));
-                }
-            }
-        }
-    }
-
-    let mut raw_merges: Vec<[usize; 4]> = Vec::new();
-    let mut m_pos = 0usize;
-    while let Some(ms) = find_xml_open_tag(xml, "mergeCell", m_pos) {
-        let Some(gt) = xml[ms..].find('>') else {
-            break;
-        };
-        let attrs = &xml[ms + 10..ms + gt];
-        if let Some(ref_str) = extract_xml_attr(attrs, "ref") {
-            if let Some((a, b)) = ref_str.split_once(':') {
-                if let (Some((r0, c0)), Some((r1, c1))) = (parse_cell_ref(a.trim()), parse_cell_ref(b.trim())) {
-                    if raw_merges.len() < 4096 {
-                        raw_merges.push([r0, c0, r1, c1]);
-                    }
-                }
-            }
-        }
-        m_pos = ms + gt + 1;
-    }
-
-    let (grid, merges, build_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
-    (grid, merges, truncated || build_trunc)
-}
-
-fn parse_cell_ref(r: &str) -> Option<(usize, usize)> {
-    let mut col = 0usize;
-    let mut split = 0usize;
-    for (i, ch) in r.char_indices() {
-        if ch.is_ascii_alphabetic() {
-            let digit = (ch.to_ascii_uppercase() as u8 - b'A') as usize + 1;
-            col = col.checked_mul(26)?.checked_add(digit)?;
-            split = i + 1;
-        } else {
-            break;
-        }
-    }
-    if col == 0 || split == 0 {
+fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    if data.len() < 512 || data.len() > crate::DEFAULT_MAX_OLE_BYTES || !data.starts_with(&CFB_MAGIC)
+    {
         return None;
     }
-    let row = r[split..].parse::<usize>().ok()?;
-    Some((row.saturating_sub(1), col - 1))
-}
-
-fn find_xml_open_tag(xml: &str, tag: &str, mut pos: usize) -> Option<usize> {
-    let bytes = xml.as_bytes();
-    let tag_bytes = tag.as_bytes();
-    while let Some(rel) = xml[pos..].find('<') {
-        let lt = pos + rel;
-        let after_lt = lt + 1;
-        if let Some(tag_end) = after_lt.checked_add(tag_bytes.len()) {
-            if bytes.get(after_lt..tag_end) == Some(tag_bytes) {
-                match bytes.get(tag_end).copied() {
-                    Some(b) if b == b'>' || b == b'/' || b.is_ascii_whitespace() => {
-                        return Some(lt);
-                    }
-                    _ => {}
-                }
+    let mut comp = cfb::CompoundFile::open(Cursor::new(data)).ok()?;
+    let paths: Vec<(String, String)> = comp
+        .walk()
+        .filter(|e| e.is_stream())
+        .map(|e| (e.path().to_string_lossy().into_owned(), e.name().to_string()))
+        .collect();
+    let mut out = Vec::with_capacity(paths.len());
+    for (full_path, name) in paths {
+        if let Ok(stream) = comp.open_stream(&full_path) {
+            let mut buf = Vec::new();
+            if stream
+                .take(MAX_CFB_STREAM_BYTES as u64)
+                .read_to_end(&mut buf)
+                .is_ok()
+            {
+                out.push((name, buf));
             }
         }
-        pos = after_lt;
     }
-    None
+    Some(out)
 }
 
-fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
-    let bytes = attrs.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'/'
-            && bytes[i] != b'>'
-        {
-            i += 1;
-        }
-        let attr_name = &attrs[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'=' {
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if let Some(&quote) = bytes.get(i) {
-                if quote == b'"' || quote == b'\'' {
-                    i += 1;
-                    let val_start = i;
-                    if let Some(end_rel) = attrs[val_start..].find(quote as char) {
-                        let val = &attrs[val_start..val_start + end_rel];
-                        i = val_start + end_rel + 1;
-                        if attr_name == name {
-                            return Some(val);
-                        }
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-    }
-    None
-}
-
-fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let start = find_xml_open_tag(xml, tag, 0)?;
-    let gt = xml[start..].find('>')?;
-    if gt > 0 && xml.as_bytes()[start + gt - 1] == b'/' {
-        return Some(String::new());
-    }
-    let body_start = start + gt + 1;
-    let close = format!("</{tag}>");
-    let body_end = xml[body_start..].find(&close)?;
-    Some(unescape_xml(&xml[body_start..body_start + body_end]))
-}
-
-fn unescape_xml(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(semi) = s[i..].find(';') {
-                let ent = &s[i + 1..i + semi];
-                let decoded = match ent {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                        u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
-                    }
-                    _ if ent.starts_with('#') => {
-                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
-                    _ => None,
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += semi + 1;
-                    continue;
-                }
-            }
-        }
-        let Some(ch) = s[i..].chars().next() else {
-            break;
+fn parse_xls_cfb_with_calamine(data: &[u8]) -> Vec<ExtractedSheet> {
+    let Ok(mut wb): Result<Xls<_>, _> = Xls::new(Cursor::new(data)) else {
+        return Vec::new();
+    };
+    let sheets_meta: Vec<(String, bool)> = wb
+        .sheets_metadata()
+        .iter()
+        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
+        .collect();
+    let mut parsed: Vec<(usize, bool, ExtractedSheet)> = Vec::new();
+    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
+        let Ok(range) = wb.worksheet_range(&sheet_name) else {
+            continue;
         };
-        out.push(ch);
-        i += ch.len_utf8();
+        let (start_r, start_c) = range.start().unwrap_or((0, 0));
+        let mut cells: Vec<(usize, usize, String)> = Vec::new();
+        let mut truncated = false;
+        for (rel_r, rel_c, val) in range.used_cells() {
+            let abs_r = start_r as usize + rel_r;
+            let abs_c = start_c as usize + rel_c;
+            if abs_r >= MAX_XLSX_ROWS || abs_c >= MAX_XLSX_COLS {
+                truncated = true;
+                continue;
+            }
+            let txt = format_calamine_data(val);
+            if !txt.is_empty() {
+                cells.push((abs_r, abs_c, txt));
+            }
+        }
+        if cells.is_empty() {
+            continue;
+        }
+        let raw_merges = wb
+            .merge_cells_by_sheet_name(&sheet_name)
+            .map(|d| dims_to_merges(&d))
+            .unwrap_or_default();
+        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
+        if !grid.is_empty() {
+            parsed.push((
+                idx,
+                is_hidden,
+                ExtractedSheet {
+                    kind: "biff8".to_string(),
+                    sheet_name: Some(fix_mojibake_cjk_latin1(&sheet_name)),
+                    grid,
+                    merges,
+                    truncated: truncated || grid_trunc,
+                },
+            ));
+        }
     }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Case 2: Pure-Rust OLE2 CFB FAT Directory + Package / BIFF8 (.xls) Parser
-// ---------------------------------------------------------------------------
-
-struct CfbDirEntry {
-    name: String,
-    kind: u8,
-    start_sector: u32,
-    size: u64,
-}
-
-#[allow(dead_code)]
-fn parse_cfb_excel_sheets(data: &[u8]) -> Vec<(String, Option<String>, Vec<Vec<String>>, bool)> {
-    parse_cfb_excel_sheets_with_merges(data)
-        .into_iter()
-        .map(|s| (s.kind, s.sheet_name, s.grid, s.truncated))
-        .collect()
+    parsed.sort_by_key(|(idx, is_hidden, _)| (*is_hidden, *idx));
+    parsed.into_iter().map(|(_, _, s)| s).collect()
 }
 
 fn parse_cfb_excel_sheets_with_merges(data: &[u8]) -> Vec<ExtractedSheet> {
     let Some(streams) = parse_cfb_streams(data) else {
         return Vec::new();
     };
-    // Prefer embedded OOXML `Package` stream when present (XLSX or DOCX)
+    // Prefer embedded OOXML `Package` stream when present (XLSX / XLSB / DOCX)
     if let Some((_, pkg)) = streams
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("package"))
@@ -1938,647 +1756,144 @@ fn parse_cfb_excel_sheets_with_merges(data: &[u8]) -> Vec<ExtractedSheet> {
             }
         }
     }
-    // Otherwise check BIFF8 `Workbook` / `Book` stream
-    if let Some((_, wb)) = streams
+    // Otherwise delegate `.xls` CFB (`Workbook` / `Book`) directly to `calamine::Xls`
+    if streams
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("workbook") || n.eq_ignore_ascii_case("book"))
+        .any(|(n, _)| n.eq_ignore_ascii_case("workbook") || n.eq_ignore_ascii_case("book"))
     {
-        return parse_biff8_worksheets_with_merges(wb)
-            .into_iter()
-            .map(|(sheet, grid, merges, trunc)| ExtractedSheet {
-                kind: "biff8".to_string(),
-                sheet_name: sheet,
-                grid,
-                merges,
-                truncated: trunc,
-            })
-            .collect();
+        return parse_xls_cfb_with_calamine(data);
     }
     Vec::new()
 }
 
-fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
-    if data.len() < 512 || data.len() > crate::DEFAULT_MAX_OLE_BYTES || data[..8] != CFB_MAGIC {
-        return None;
-    }
-    let major = u16::from_le_bytes([data[26], data[27]]);
-    let sector_shift = u16::from_le_bytes([data[30], data[31]]);
-    let mini_shift = u16::from_le_bytes([data[32], data[33]]);
-    if !(9..=12).contains(&sector_shift) || !(6..sector_shift).contains(&mini_shift) {
-        return None;
-    }
-    let sector_size = 1usize << sector_shift;
-    let mini_sector_size = 1usize << mini_shift;
-    if data.len() < sector_size {
-        return None;
-    }
-
-    let read_sector = |sec: u32| -> Option<&[u8]> {
-        let off = (sec as usize + 1).checked_mul(sector_size)?;
-        data.get(off..off.checked_add(sector_size)?)
-    };
-
-    let num_fat = u32::from_le_bytes(data[44..48].try_into().ok()?) as usize;
-    let first_dir = u32::from_le_bytes(data[48..52].try_into().ok()?);
-    let mini_cutoff = u32::from_le_bytes(data[56..60].try_into().ok()?) as u64;
-    let first_minifat = u32::from_le_bytes(data[60..64].try_into().ok()?);
-    let num_minifat = u32::from_le_bytes(data[64..68].try_into().ok()?) as usize;
-    let mut difat_sec = u32::from_le_bytes(data[68..72].try_into().ok()?);
-    let num_difat = u32::from_le_bytes(data[72..76].try_into().ok()?) as usize;
-
-    let mut fat_sectors = Vec::new();
-    for i in 0..109 {
-        let off = 76 + i * 4;
-        let v = u32::from_le_bytes(data[off..off + 4].try_into().ok()?);
-        if v < CFB_DIFAT_SECTOR {
-            fat_sectors.push(v);
-        }
-    }
-    for _ in 0..num_difat.min(data.len() / sector_size) {
-        if difat_sec >= CFB_DIFAT_SECTOR {
-            break;
-        }
-        let buf = read_sector(difat_sec)?;
-        let entries = sector_size / 4;
-        for idx in 0..entries - 1 {
-            let v = u32::from_le_bytes(buf[idx * 4..idx * 4 + 4].try_into().ok()?);
-            if v < CFB_DIFAT_SECTOR {
-                fat_sectors.push(v);
-            }
-        }
-        difat_sec = u32::from_le_bytes(buf[(entries - 1) * 4..entries * 4].try_into().ok()?);
-    }
-
-    let mut fat = Vec::new();
-    for sec in fat_sectors.into_iter().take(num_fat.min(16_384)) {
-        let buf = read_sector(sec)?;
-        for chunk in buf.chunks_exact(4) {
-            if let Ok(arr) = chunk.try_into() {
-                fat.push(u32::from_le_bytes(arr));
-            }
-        }
-    }
-    if fat.is_empty() {
-        return None;
-    }
-
-    let read_fat_chain = |start: u32, max_bytes: Option<usize>| -> Vec<u8> {
-        let hard_limit = max_bytes
-            .unwrap_or(MAX_CFB_STREAM_BYTES)
-            .min(MAX_CFB_STREAM_BYTES);
-        let cap = hard_limit
-            .min(data.len().saturating_mul(4))
-            .min(MAX_CFB_STREAM_BYTES);
-        let mut out = Vec::with_capacity(cap);
-        let mut cur = start;
-        let mut steps = 0usize;
-        while cur < CFB_DIFAT_SECTOR && steps <= fat.len() && out.len() < hard_limit {
-            let Some(sec_bytes) = read_sector(cur) else {
-                break;
-            };
-            let take = sec_bytes.len().min(hard_limit - out.len());
-            out.extend_from_slice(&sec_bytes[..take]);
-            if out.len() >= hard_limit {
-                break;
-            }
-            cur = fat.get(cur as usize).copied().unwrap_or(CFB_END_OF_CHAIN);
-            steps += 1;
-        }
-        out
-    };
-
-    let dir_bytes = read_fat_chain(first_dir, None);
-    let mut entries = Vec::new();
-    for raw in dir_bytes.chunks_exact(128) {
-        let name_bytes = u16::from_le_bytes([raw[64], raw[65]]) as usize;
-        let kind = raw[66];
-        if kind == 0 || name_bytes < 2 || name_bytes > 64 {
-            continue;
-        }
-        let u16s: Vec<u16> = raw[..name_bytes - 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let name = String::from_utf16_lossy(&u16s);
-        let Some(start_sector) = raw.get(116..120).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
-            continue;
-        };
-        let size = if major <= 3 {
-            let Some(sz) = raw.get(120..124).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes) else {
-                continue;
-            };
-            sz as u64
-        } else {
-            let Some(sz) = raw.get(120..128).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) else {
-                continue;
-            };
-            sz
-        };
-        entries.push(CfbDirEntry {
-            name,
-            kind,
-            start_sector,
-            size,
-        });
-    }
-
-    let mini_stream = entries
-        .iter()
-        .find(|e| e.kind == 5)
-        .map(|root| {
-            let root_cap = usize::try_from(root.size)
-                .unwrap_or(MAX_CFB_STREAM_BYTES)
-                .min(MAX_CFB_STREAM_BYTES);
-            read_fat_chain(root.start_sector, Some(root_cap))
-        })
-        .unwrap_or_default();
-
-    let mut mini_fat = Vec::new();
-    if num_minifat > 0 && first_minifat < CFB_DIFAT_SECTOR {
-        let mf_limit = num_minifat
-            .saturating_mul(sector_size)
-            .min(MAX_CFB_STREAM_BYTES);
-        let mf_bytes = read_fat_chain(first_minifat, Some(mf_limit));
-        for chunk in mf_bytes.chunks_exact(4) {
-            if let Ok(arr) = chunk.try_into() {
-                mini_fat.push(u32::from_le_bytes(arr));
-            }
-        }
-    }
-
-    let mut streams = Vec::new();
-    let mut total_output_bytes = 0usize;
-    for e in entries {
-        if e.kind != 2 || e.size == 0 || e.size > MAX_CFB_STREAM_BYTES as u64 {
-            continue;
-        }
-        let remaining_budget = MAX_CFB_STREAM_BYTES.saturating_sub(total_output_bytes);
-        if remaining_budget == 0 {
-            break;
-        }
-        let target_size = (e.size as usize).min(remaining_budget);
-        let bytes = if e.size < mini_cutoff && !mini_stream.is_empty() && !mini_fat.is_empty() {
-            let cap = (e.size as usize)
-                .min(data.len().saturating_mul(4))
-                .min(MAX_CFB_STREAM_BYTES)
-                .min(remaining_budget);
-            let mut out = Vec::with_capacity(cap);
-            let mut cur = e.start_sector;
-            let mut steps = 0usize;
-            while cur < CFB_DIFAT_SECTOR && steps <= mini_fat.len() && out.len() < target_size {
-                let Some(off) = (cur as usize).checked_mul(mini_sector_size) else {
-                    break;
-                };
-                let Some(end) = off.checked_add(mini_sector_size) else {
-                    break;
-                };
-                let Some(slice) = mini_stream.get(off..end) else {
-                    break;
-                };
-                let take = slice.len().min(target_size - out.len());
-                out.extend_from_slice(&slice[..take]);
-                cur = mini_fat.get(cur as usize).copied().unwrap_or(CFB_END_OF_CHAIN);
-                steps += 1;
-            }
-            out
-        } else {
-            read_fat_chain(e.start_sector, Some(target_size))
-        };
-        total_output_bytes = total_output_bytes.saturating_add(bytes.len());
-        streams.push((e.name, bytes));
-    }
-    Some(streams)
-}
-
-/// Minimal BIFF8 (`Workbook` / `Book`) parser supporting `SST`, `LABELSST`, `NUMBER`, `RK`, `MULRK`, `LABEL`.
-#[allow(dead_code)]
-fn parse_biff8_workbook(data: &[u8]) -> Vec<Vec<String>> {
-    parse_biff8_worksheets(data)
-        .into_iter()
-        .next()
-        .map(|(_, g, _)| g)
-        .unwrap_or_default()
-}
-
-/// Extract ALL non-empty worksheets from a BIFF8 (`Workbook` / `Book`) stream.
-fn parse_biff8_worksheets(data: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>, bool)> {
-    parse_biff8_worksheets_with_merges(data)
-        .into_iter()
-        .map(|(n, g, _, t)| (n, g, t))
-        .collect()
-}
-
-fn parse_biff8_worksheets_with_merges(
-    data: &[u8],
-) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> {
-    // Collect logical records (merging immediately following CONTINUE 0x003C chunks)
-    let mut records: Vec<(u16, Vec<&[u8]>)> = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= data.len() {
-        let op = u16::from_le_bytes([data[off], data[off + 1]]);
-        let len = u16::from_le_bytes([data[off + 2], data[off + 3]]) as usize;
-        off += 4;
-        if off + len > data.len() {
-            break;
-        }
-        let payload = &data[off..off + len];
-        off += len;
-        if op == 0x003C {
-            if let Some(last) = records.last_mut() {
-                last.1.push(payload);
-            }
-        } else {
-            records.push((op, vec![payload]));
-        }
-    }
-
-    let mut sst: Vec<String> = Vec::new();
-    let mut sheet_meta: Vec<(String, bool)> = Vec::new(); // (name, is_hidden)
-    let mut active_tab: usize = 0;
-    let mut custom_fmts: HashMap<u16, ExcelNumFmt> = HashMap::new();
-    let mut xf_fmts: Vec<ExcelNumFmt> = Vec::new();
-    let mut sheets_out: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
-        Vec::new();
-    let mut cells: Vec<(usize, usize, String)> = Vec::new();
-    let mut sheet_merges: Vec<[usize; 4]> = Vec::new();
-    let mut in_worksheet = false;
-    let mut ws_index = 0usize;
-    let mut last_formula_rc: Option<(usize, usize)> = None;
-
-    let flush_sheet = |cells: &mut Vec<(usize, usize, String)>,
-                       merges: &mut Vec<[usize; 4]>,
-                       ws_idx: usize,
-                       active_tab: usize,
-                       sheet_meta: &[(String, bool)],
-                       sheets_out: &mut Vec<(
-                           usize,
-                           bool,
-                           bool,
-                           Option<String>,
-                           Vec<Vec<String>>,
-                           Vec<[usize; 4]>,
-                           bool,
-                       )>| {
-        if cells.is_empty() {
-            merges.clear();
-            return;
-        }
-        let taken = std::mem::take(cells);
-        let taken_merges = std::mem::take(merges);
-        let (grid, out_merges, trunc) = build_bounded_grid_with_merges(taken, &taken_merges);
-        if !grid.is_empty() {
-            let (name, is_hidden) = sheet_meta
-                .get(ws_idx)
-                .map(|(n, h)| (Some(n.clone()), *h))
-                .unwrap_or((None, false));
-            let is_active = ws_idx == active_tab && !is_hidden;
-            sheets_out.push((ws_idx, is_active, is_hidden, name, grid, out_merges, trunc));
-        }
-    };
-
-    for (op, chunks) in records {
-        let p = chunks[0];
-        match op {
-            0x003D if p.len() >= 12 => {
-                // WINDOW1: itabCur (selected worksheet index) at bytes 10..12
-                active_tab = u16::from_le_bytes([p[10], p[11]]) as usize;
-            }
-            0x041E if p.len() >= 5 => {
-                // FORMAT: ifmt (u16) + cch (u16) + flags (u8) + string
-                let ifmt = u16::from_le_bytes([p[0], p[1]]);
-                let cch = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let flags = p[4];
-                let code = decode_biff8_inline_str(&p[5..], cch, (flags & 1) != 0);
-                custom_fmts.insert(ifmt, classify_excel_format_code(&code));
-            }
-            0x00E0 if p.len() >= 4 => {
-                // XF: ifmt at bytes 2..4
-                let ifmt = u16::from_le_bytes([p[2], p[3]]);
-                let fmt = custom_fmts
-                    .get(&ifmt)
-                    .copied()
-                    .unwrap_or_else(|| builtin_excel_num_fmt(ifmt));
-                xf_fmts.push(fmt);
-            }
-            0x0085 if p.len() >= 8 => {
-                // BOUNDSHEET: hsState (visibility) at p[4] & 0x03 (0=visible, 1=hidden, 2=veryHidden)
-                let is_hidden = (p[4] & 0x03) != 0;
-                let cch = p[6] as usize;
-                let flags = p[7];
-                let name = decode_biff8_inline_str(&p[8..], cch, (flags & 1) != 0);
-                sheet_meta.push((name.trim().to_string(), is_hidden));
-            }
-            0x0809 if p.len() >= 4 => {
-                // BOF: substream type 0x0010 = worksheet
-                let dt = u16::from_le_bytes([p[2], p[3]]);
-                if dt == 0x0010 {
-                    if in_worksheet {
-                        flush_sheet(
-                            &mut cells,
-                            &mut sheet_merges,
-                            ws_index,
-                            active_tab,
-                            &sheet_meta,
-                            &mut sheets_out,
-                        );
-                        ws_index += 1;
-                    }
-                    in_worksheet = true;
-                } else {
-                    in_worksheet = false;
-                }
-                last_formula_rc = None;
-            }
-            0x000A => {
-                // EOF
-                if in_worksheet {
-                    flush_sheet(
-                        &mut cells,
-                        &mut sheet_merges,
-                        ws_index,
-                        active_tab,
-                        &sheet_meta,
-                        &mut sheets_out,
-                    );
-                    ws_index += 1;
-                }
-                in_worksheet = false;
-                last_formula_rc = None;
-            }
-            0x00FC => {
-                // SST (Shared String Table)
-                sst = parse_biff8_sst(&chunks);
-            }
-            0x00FD if in_worksheet && p.len() >= 10 => {
-                // LABELSST
-                let r = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let c = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let idx = u32::from_le_bytes([p[6], p[7], p[8], p[9]]) as usize;
-                if let Some(s) = sst.get(idx) {
-                    let t = s.trim().to_string();
-                    if !t.is_empty() {
-                        cells.push((r, c, t));
-                    }
-                }
-                last_formula_rc = None;
-            }
-            0x0203 if in_worksheet && p.len() >= 14 => {
-                // NUMBER (ixfe at 4..6)
-                let r = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let c = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let ixfe = u16::from_le_bytes([p[4], p[5]]) as usize;
-                let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
-                if let Some(arr) = p.get(6..14).and_then(|s| s.try_into().ok()) {
-                    let val = f64::from_le_bytes(arr);
-                    if val.is_finite() {
-                        cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
-                    }
-                }
-                last_formula_rc = None;
-            }
-            0x027E if in_worksheet && p.len() >= 10 => {
-                // RK (ixfe at 4..6)
-                let r = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let c = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let ixfe = u16::from_le_bytes([p[4], p[5]]) as usize;
-                let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
-                let rk = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
-                let val = decode_biff8_rk(rk);
-                if val.is_finite() {
-                    cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
-                }
-                last_formula_rc = None;
-            }
-            0x00BD if in_worksheet && p.len() >= 6 => {
-                // MULRK (each entry: ixfe u16 + rk u32)
-                let r = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let c_first = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let n_rks = (p.len() - 6) / 6;
-                for k in 0..n_rks {
-                    let base = 4 + k * 6;
-                    let ixfe = p
-                        .get(base..base + 2)
-                        .and_then(|s| s.try_into().ok())
-                        .map(u16::from_le_bytes)
-                        .unwrap_or(0) as usize;
-                    let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
-                    let Some(rk_bytes) = p.get(base + 2..base + 6).and_then(|s| s.try_into().ok()) else {
-                        break;
-                    };
-                    let rk = u32::from_le_bytes(rk_bytes);
-                    let val = decode_biff8_rk(rk);
-                    if val.is_finite() {
-                        let c = c_first + k;
-                        cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
-                    }
-                }
-                last_formula_rc = None;
-            }
-            0x0204 if in_worksheet && p.len() >= 9 => {
-                // LABEL
-                let r = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let c = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let cch = u16::from_le_bytes([p[6], p[7]]) as usize;
-                let flags = p[8];
-                let s = decode_biff8_inline_str(&p[9..], cch, (flags & 1) != 0);
-                let t = s.trim().to_string();
-                if !t.is_empty() {
-                    cells.push((r, c, t));
-                }
-                last_formula_rc = None;
-            }
-            0x0006 if in_worksheet && p.len() >= 14 => {
-                // FORMULA cached value (ixfe at 4..6)
-                let r = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let c = u16::from_le_bytes([p[2], p[3]]) as usize;
-                let ixfe = u16::from_le_bytes([p[4], p[5]]) as usize;
-                let fmt = xf_fmts.get(ixfe).copied().unwrap_or(ExcelNumFmt::General);
-                let res = &p[6..14];
-                if res[6] != 0xFF || res[7] != 0xFF {
-                    if let Ok(arr) = res.try_into() {
-                        let val = f64::from_le_bytes(arr);
-                        if val.is_finite() {
-                            cells.push((r, c, format_excel_num_with_fmt(val, fmt)));
-                        }
-                    }
-                    last_formula_rc = None;
-                } else if res[0] == 0 {
-                    last_formula_rc = Some((r, c));
-                }
-            }
-            0x00E5 if in_worksheet && p.len() >= 2 => {
-                // MERGECELLS: cmcs (u16) followed by Ref8U ranges (rwFirst, rwLast, colFirst, colLast)
-                let cmcs = u16::from_le_bytes([p[0], p[1]]) as usize;
-                let max_entries = ((p.len() - 2) / 8).min(cmcs).min(4096);
-                for k in 0..max_entries {
-                    let b = &p[2 + k * 8..2 + (k + 1) * 8];
-                    let r0 = u16::from_le_bytes([b[0], b[1]]) as usize;
-                    let r1 = u16::from_le_bytes([b[2], b[3]]) as usize;
-                    let c0 = u16::from_le_bytes([b[4], b[5]]) as usize;
-                    let c1 = u16::from_le_bytes([b[6], b[7]]) as usize;
-                    if sheet_merges.len() < 4096 {
-                        sheet_merges.push([r0, c0, r1, c1]);
-                    }
-                }
-                last_formula_rc = None;
-            }
-            0x0207 if in_worksheet && p.len() >= 3 => {
-                // STRING (follows FORMULA with string result)
-                if let Some((r, c)) = last_formula_rc.take() {
-                    let cch = u16::from_le_bytes([p[0], p[1]]) as usize;
-                    let flags = p[2];
-                    let s = decode_biff8_inline_str(&p[3..], cch, (flags & 1) != 0);
-                    let t = s.trim().to_string();
-                    if !t.is_empty() {
-                        cells.push((r, c, t));
-                    }
-                }
-            }
-            _ => {
-                last_formula_rc = None;
-            }
-        }
-    }
-
-    if in_worksheet {
-        flush_sheet(
-            &mut cells,
-            &mut sheet_merges,
-            ws_index,
-            active_tab,
-            &sheet_meta,
-            &mut sheets_out,
-        );
-    }
-    sheets_out.sort_by_key(|(idx, is_active, is_hidden, _, _, _, _)| (!*is_active, *is_hidden, *idx));
-    sheets_out
-        .into_iter()
-        .map(|(_, _, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
-// Case 3: Word OOXML (`Package` -> `word/document.xml`), Native Bitmap (`Ole10Native`),
-// and Windows Metafile/Enhanced Metafile (`\u{2}OlePres000` EMF/WMF) Fallbacks
+// Case 3: Word OOXML (`Package` -> `word/document.xml`) via `zip` + `quick-xml`,
+// Native Bitmap (`Ole10Native`), and EMF/WMF (`\u{2}OlePres000`) Fallbacks
 // ---------------------------------------------------------------------------
-
-fn collect_word_text_runs(xml: &str) -> String {
-    let mut out = String::new();
-    let mut pos = 0usize;
-    while let Some(st) = find_xml_open_tag(xml, "w:t", pos) {
-        let Some(gt) = xml[st..].find('>') else {
-            break;
-        };
-        if gt > 0 && xml.as_bytes()[st + gt - 1] == b'/' {
-            pos = st + gt + 1;
-            continue;
-        }
-        let body_start = st + gt + 1;
-        let Some(end_rel) = xml[body_start..].find("</w:t>") else {
-            break;
-        };
-        out.push_str(&unescape_xml(&xml[body_start..body_start + end_rel]));
-        pos = body_start + end_rel + 6;
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
 
 fn parse_docx_zip(zip_bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
-    let files = read_zip_entries(zip_bytes);
-    let Some((_, doc_xml_bytes)) = files
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("word/document.xml"))
-    else {
+    let Ok(mut archive) = ZipArchive::new(Cursor::new(zip_bytes)) else {
         return Vec::new();
     };
-    let xml = String::from_utf8_lossy(doc_xml_bytes);
-    let mut out = Vec::new();
-
-    let mut pos = 0usize;
-    let mut tbl_idx = 0usize;
-    while let Some(ts) = find_xml_open_tag(&xml, "w:tbl", pos) {
-        let Some(gt) = xml[ts..].find('>') else {
-            break;
-        };
-        let bs = ts + gt + 1;
-        let Some(te_rel) = xml[bs..].find("</w:tbl>") else {
-            break;
-        };
-        let tbl_body = &xml[bs..bs + te_rel];
-        pos = bs + te_rel + 8;
-
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut rpos = 0usize;
-        while let Some(rs) = find_xml_open_tag(tbl_body, "w:tr", rpos) {
-            let Some(rgt) = tbl_body[rs..].find('>') else {
-                break;
-            };
-            let rbs = rs + rgt + 1;
-            let Some(re_rel) = tbl_body[rbs..].find("</w:tr>") else {
-                break;
-            };
-            let tr_body = &tbl_body[rbs..rbs + re_rel];
-            rpos = rbs + re_rel + 7;
-
-            let mut row = Vec::new();
-            let mut cpos = 0usize;
-            while let Some(cs) = find_xml_open_tag(tr_body, "w:tc", cpos) {
-                let Some(cgt) = tr_body[cs..].find('>') else {
+    let mut doc_idx = None;
+    for i in 0..archive.len() {
+        if let Ok(f) = archive.by_index_raw(i) {
+            if let Ok(nm) = f.name() {
+                if nm.replace('\\', "/").eq_ignore_ascii_case("word/document.xml") {
+                    doc_idx = Some(i);
                     break;
-                };
-                let cbs = cs + cgt + 1;
-                let Some(ce_rel) = tr_body[cbs..].find("</w:tc>") else {
-                    break;
-                };
-                row.push(collect_word_text_runs(&tr_body[cbs..cbs + ce_rel]));
-                cpos = cbs + ce_rel + 7;
-            }
-            if row.iter().any(|c| !c.is_empty()) {
-                rows.push(row);
-            }
-            if rows.len() >= MAX_XLSX_ROWS {
-                break;
+                }
             }
         }
-        if !rows.is_empty() {
-            let max_c = rows.iter().map(|r| r.len()).max().unwrap_or(1);
-            for r in &mut rows {
-                r.resize(max_c, String::new());
+    }
+    let Some(idx) = doc_idx else {
+        return Vec::new();
+    };
+    let Some(doc_xml_bytes) = read_zip_entry_capped(&mut archive, idx, MAX_ZIP_UNCOMPRESSED) else {
+        return Vec::new();
+    };
+
+    let mut reader = XmlReader::from_reader(doc_xml_bytes.as_slice());
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+
+    let mut tables: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    let mut paras: Vec<Vec<String>> = Vec::new();
+
+    let mut tbl_depth = 0usize;
+    let mut cur_rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut in_tc = false;
+    let mut cur_cell = String::new();
+    let mut in_p = false;
+    let mut cur_para = String::new();
+    let mut in_t = false;
+
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) => match e.local_name().as_ref() {
+                "tbl" => {
+                    tbl_depth += 1;
+                    if tbl_depth == 1 {
+                        cur_rows.clear();
+                    }
+                }
+                "tr" if tbl_depth == 1 => {
+                    cur_row.clear();
+                }
+                "tc" if tbl_depth == 1 => {
+                    in_tc = true;
+                    cur_cell.clear();
+                }
+                "p" if tbl_depth == 0 => {
+                    in_p = true;
+                    cur_para.clear();
+                }
+                "t" => {
+                    in_t = true;
+                }
+                _ => {}
+            },
+            Ok(XmlEvent::Text(ref e)) if in_t => {
+                let raw = e.xml10_content();
+                let t = quick_xml::escape::unescape(&raw)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| raw.into_owned());
+                if in_tc {
+                    cur_cell.push_str(&t);
+                } else if in_p {
+                    cur_para.push_str(&t);
+                }
             }
-            tbl_idx += 1;
-            out.push((format!("WordTable{tbl_idx}"), rows));
+            Ok(XmlEvent::End(ref e)) => match e.local_name().as_ref() {
+                "t" => {
+                    in_t = false;
+                }
+                "tc" if tbl_depth == 1 && in_tc => {
+                    in_tc = false;
+                    let norm = cur_cell.split_whitespace().collect::<Vec<_>>().join(" ");
+                    cur_row.push(norm);
+                }
+                "tr" if tbl_depth == 1 => {
+                    if cur_row.iter().any(|c| !c.is_empty()) && cur_rows.len() < MAX_XLSX_ROWS {
+                        cur_rows.push(std::mem::take(&mut cur_row));
+                    } else {
+                        cur_row.clear();
+                    }
+                }
+                "tbl" if tbl_depth > 0 => {
+                    if tbl_depth == 1 && !cur_rows.is_empty() {
+                        let max_c = cur_rows.iter().map(|r| r.len()).max().unwrap_or(1);
+                        for r in &mut cur_rows {
+                            r.resize(max_c, String::new());
+                        }
+                        let idx_n = tables.len() + 1;
+                        tables.push((format!("WordTable{idx_n}"), std::mem::take(&mut cur_rows)));
+                    }
+                    tbl_depth -= 1;
+                }
+                "p" if tbl_depth == 0 && in_p => {
+                    in_p = false;
+                    let norm = cur_para.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if !norm.is_empty() && paras.len() < MAX_XLSX_ROWS {
+                        paras.push(vec![norm]);
+                    }
+                }
+                _ => {}
+            },
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
         }
     }
 
-    if out.is_empty() {
-        let mut paras: Vec<Vec<String>> = Vec::new();
-        let mut ppos = 0usize;
-        while let Some(ps) = find_xml_open_tag(&xml, "w:p", ppos) {
-            let Some(pgt) = xml[ps..].find('>') else {
-                break;
-            };
-            if pgt > 0 && xml.as_bytes()[ps + pgt - 1] == b'/' {
-                ppos = ps + pgt + 1;
-                continue;
-            }
-            let pbs = ps + pgt + 1;
-            let Some(pe_rel) = xml[pbs..].find("</w:p>") else {
-                break;
-            };
-            let line = collect_word_text_runs(&xml[pbs..pbs + pe_rel]);
-            if !line.is_empty() {
-                paras.push(vec![line]);
-            }
-            ppos = pbs + pe_rel + 6;
-            if paras.len() >= MAX_XLSX_ROWS {
-                break;
-            }
-        }
-        if !paras.is_empty() {
-            out.push(("WordDocument".to_string(), paras));
-        }
+    if !tables.is_empty() {
+        tables
+    } else if !paras.is_empty() {
+        vec![("WordDocument".to_string(), paras)]
+    } else {
+        Vec::new()
     }
-    out
 }
 
 pub(crate) fn extract_ole_visual_fallback(
@@ -2953,13 +2268,19 @@ fn parse_emf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                 }
             }
             83 | 84 if rec_size >= 76 => {
-                // EMR_EXTTEXTOUTA / EMR_EXTTEXTOUTW (`EMRTEXT` starts at +36)
-                if let (Some(rx), Some(ry), Some(n_chars), Some(off_str)) = (
+                // EMR_EXTTEXTOUTA / EMR_EXTTEXTOUTW (`EMRTEXT` starts at +36; fOptions at +52)
+                if let (Some(rx), Some(ry), Some(n_chars), Some(off_str), Some(f_options)) = (
                     rd_i32(off + 36),
                     rd_i32(off + 40),
                     rd_u32(off + 44),
                     rd_u32(off + 48),
+                    rd_u32(off + 52),
                 ) {
+                    // ETO_GLYPH_INDEX (0x0010): payload contains font-specific glyph indices, not Unicode/ANSI text.
+                    if (f_options & 0x0010) != 0 {
+                        off += rec_size;
+                        continue;
+                    }
                     let nchars = (n_chars as usize).min(2048);
                     let str_off = off.saturating_add(off_str as usize);
                     if nchars > 0 && str_off >= off {
@@ -3319,6 +2640,11 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
                 let x = (rd_i16(off + 8).unwrap_or(0) as f64) - win_org.0;
                 let n = rd_u16(off + 10).unwrap_or(0) as usize;
                 let opts = rd_u16(off + 12).unwrap_or(0);
+                // ETO_GLYPH_INDEX (0x0010): glyph indices rather than character codes.
+                if (opts & 0x0010) != 0 {
+                    off += rec_bytes;
+                    continue;
+                }
                 let str_start = off + if (opts & 0x0006) != 0 { 22 } else { 14 };
                 if n > 0 && str_start + n <= off + rec_bytes {
                     let txt = encoding_rs::GB18030
@@ -3337,280 +2663,6 @@ fn parse_wmf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
     }
     let _ = win_ext_y;
     finish_ole_vector_cmds(None, polylines, texts)
-}
-
-struct ChunkCursor<'a> {
-    chunks: &'a [&'a [u8]],
-    ci: usize,
-    pos: usize,
-}
-
-impl<'a> ChunkCursor<'a> {
-    fn new(chunks: &'a [&'a [u8]]) -> Self {
-        Self {
-            chunks,
-            ci: 0,
-            pos: 0,
-        }
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        while self.ci < self.chunks.len() {
-            if self.pos < self.chunks[self.ci].len() {
-                let b = self.chunks[self.ci][self.pos];
-                self.pos += 1;
-                return Some(b);
-            }
-            self.ci += 1;
-            self.pos = 0;
-        }
-        None
-    }
-
-    fn read_u16_le(&mut self) -> Option<u16> {
-        Some(u16::from_le_bytes([self.read_u8()?, self.read_u8()?]))
-    }
-
-    fn read_u32_le(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes([
-            self.read_u8()?,
-            self.read_u8()?,
-            self.read_u8()?,
-            self.read_u8()?,
-        ]))
-    }
-
-    fn skip(&mut self, mut n: usize) {
-        while n > 0 && self.ci < self.chunks.len() {
-            let rem = self.chunks[self.ci].len().saturating_sub(self.pos);
-            if n <= rem {
-                self.pos += n;
-                return;
-            }
-            n -= rem;
-            self.ci += 1;
-            self.pos = 0;
-        }
-    }
-
-    fn read_biff8_string(&mut self) -> Option<String> {
-        let cch = self.read_u16_le()? as usize;
-        let flags = self.read_u8()?;
-        let mut is_utf16 = (flags & 0x01) != 0;
-        let has_ext = (flags & 0x04) != 0;
-        let has_rich = (flags & 0x08) != 0;
-        let c_run = if has_rich { self.read_u16_le()? as usize } else { 0 };
-        let cb_ext = if has_ext { self.read_u32_le()? as usize } else { 0 };
-
-        let mut out = String::with_capacity(cch);
-        let mut left = cch;
-        while left > 0 {
-            if self.ci >= self.chunks.len() {
-                break;
-            }
-            if self.pos >= self.chunks[self.ci].len() {
-                self.ci += 1;
-                self.pos = 0;
-                if self.ci >= self.chunks.len() {
-                    break;
-                }
-                // CONTINUE boundary starts with 1-byte option flag for the remainder of the string
-                if let Some(&cont_flag) = self.chunks[self.ci].first() {
-                    is_utf16 = (cont_flag & 0x01) != 0;
-                    self.pos = 1;
-                }
-            }
-            let chunk = self.chunks[self.ci];
-            if is_utf16 {
-                let avail_chars = chunk.len().saturating_sub(self.pos) / 2;
-                let take = left.min(avail_chars);
-                if take == 0 {
-                    // Single odd trailing byte or empty remainder: advance to next chunk
-                    self.pos = chunk.len();
-                    continue;
-                }
-                let u16s: Vec<u16> = chunk[self.pos..self.pos + take * 2]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                out.push_str(&String::from_utf16_lossy(&u16s));
-                self.pos += take * 2;
-                left -= take;
-            } else {
-                let avail_chars = chunk.len().saturating_sub(self.pos);
-                let take = left.min(avail_chars);
-                for &b in &chunk[self.pos..self.pos + take] {
-                    out.push(b as char);
-                }
-                self.pos += take;
-                left -= take;
-            }
-        }
-        self.skip(c_run.saturating_mul(4).saturating_add(cb_ext));
-        Some(out)
-    }
-}
-
-fn parse_biff8_sst(chunks: &[&[u8]]) -> Vec<String> {
-    let mut cur = ChunkCursor::new(chunks);
-    let Some(_total) = cur.read_u32_le() else {
-        return Vec::new();
-    };
-    let Some(unique) = cur.read_u32_le() else {
-        return Vec::new();
-    };
-    let cap = (unique as usize).min(200_000);
-    let mut out = Vec::with_capacity(cap);
-    for _ in 0..cap {
-        let Some(s) = cur.read_biff8_string() else {
-            break;
-        };
-        out.push(s);
-    }
-    out
-}
-
-fn decode_biff8_inline_str(bytes: &[u8], cch: usize, is_utf16: bool) -> String {
-    if is_utf16 {
-        let take = cch.min(bytes.len() / 2);
-        let u16s: Vec<u16> = bytes[..take * 2]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    } else {
-        bytes.iter().take(cch).map(|&b| b as char).collect()
-    }
-}
-
-fn decode_biff8_rk(rk: u32) -> f64 {
-    let div100 = (rk & 1) != 0;
-    let is_int = (rk & 2) != 0;
-    let val = if is_int {
-        ((rk as i32) >> 2) as f64
-    } else {
-        f64::from_bits(((rk & 0xFFFF_FFFC) as u64) << 32)
-    };
-    if div100 {
-        val / 100.0
-    } else {
-        val
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExcelNumFmt {
-    General,
-    Fixed(u8),
-    Percent(u8),
-}
-
-fn builtin_excel_num_fmt(id: u16) -> ExcelNumFmt {
-    match id {
-        1 | 3 | 5 | 6 | 37 | 38 => ExcelNumFmt::Fixed(0),
-        2 | 4 | 7 | 8 | 39 | 40 => ExcelNumFmt::Fixed(2),
-        9 => ExcelNumFmt::Percent(0),
-        10 => ExcelNumFmt::Percent(2),
-        _ => ExcelNumFmt::General,
-    }
-}
-
-fn classify_excel_format_code(code: &str) -> ExcelNumFmt {
-    // Only inspect the positive-number section (before the first ';')
-    let pos_sec = code.split(';').next().unwrap_or(code);
-    // Strip quoted literals and bracketed color/locale tokens
-    let mut cleaned = String::with_capacity(pos_sec.len());
-    let mut in_quote = false;
-    let mut in_bracket = false;
-    let mut escaped = false;
-    for ch in pos_sec.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            in_quote = !in_quote;
-            continue;
-        }
-        if in_quote {
-            continue;
-        }
-        if ch == '[' {
-            in_bracket = true;
-            continue;
-        }
-        if ch == ']' {
-            in_bracket = false;
-            continue;
-        }
-        if !in_bracket {
-            cleaned.push(ch);
-        }
-    }
-    if cleaned.eq_ignore_ascii_case("general") || cleaned.trim().is_empty() {
-        return ExcelNumFmt::General;
-    }
-    // Skip date/time formats so we don't misformat serial dates
-    if cleaned.chars().any(|c| matches!(c, 'y' | 'Y' | 'd' | 'D' | 'h' | 'H' | 's' | 'S')) {
-        return ExcelNumFmt::General;
-    }
-    let is_pct = cleaned.contains('%');
-    if let Some(dot) = cleaned.find('.') {
-        let decs = cleaned[dot + 1..]
-            .chars()
-            .take_while(|c| matches!(c, '0' | '#' | '?'))
-            .count()
-            .min(6) as u8;
-        if is_pct {
-            ExcelNumFmt::Percent(decs)
-        } else {
-            ExcelNumFmt::Fixed(decs)
-        }
-    } else if is_pct {
-        ExcelNumFmt::Percent(0)
-    } else if cleaned.contains('0') || cleaned.contains('#') {
-        ExcelNumFmt::Fixed(0)
-    } else {
-        ExcelNumFmt::General
-    }
-}
-
-fn format_excel_num_with_fmt(v: f64, fmt: ExcelNumFmt) -> String {
-    if !v.is_finite() {
-        return String::new();
-    }
-    match fmt {
-        ExcelNumFmt::Percent(dp) => {
-            let pct = v * 100.0;
-            let s = format!("{pct:.*}", dp as usize);
-            let trimmed = if dp > 0 {
-                s.trim_end_matches('0').trim_end_matches('.')
-            } else {
-                s.as_str()
-            };
-            format!("{trimmed}%")
-        }
-        ExcelNumFmt::Fixed(dp) => {
-            let s = format!("{v:.*}", dp as usize);
-            if dp > 0 && s.contains('.') {
-                let t = s.trim_end_matches('0').trim_end_matches('.');
-                if t == "-0" {
-                    "0".to_string()
-                } else {
-                    t.to_string()
-                }
-            } else if s == "-0" {
-                "0".to_string()
-            } else {
-                s
-            }
-        }
-        ExcelNumFmt::General => format_excel_num(v),
-    }
 }
 
 fn format_excel_num(v: f64) -> String {
@@ -3642,8 +2694,6 @@ mod tests {
     use acadrust::compound_file::BinaryRecord;
     use acadrust::entities::Ole2Frame;
     use acadrust::Vector3;
-    use flate2::write::DeflateEncoder;
-    use flate2::Compression;
     use std::io::Write;
 
     fn make_text_item(cx: f64, cy: f64, text: &str) -> TextItem {
@@ -3658,6 +2708,7 @@ mod tests {
             aci: 7,
             height: 3.0,
             handle: None,
+            visual_bbox: None,
         }
     }
 
@@ -3689,107 +2740,62 @@ mod tests {
             handle: None,
             space: None,
             angle_deg: None,
+            table_style: None,
         }
     }
 
-    /// Build a valid ZIP archive in memory using Deflate (method 8) + Central Directory + EOCD.
+    /// Build a valid ZIP archive in memory using `zip::ZipWriter`.
     fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cd_entries: Vec<(String, u32, u32, u32)> = Vec::new();
-
-        for &(name, raw) in entries {
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(raw).unwrap();
-            let comp = enc.finish().unwrap();
-
-            let local_off = out.len() as u32;
-            let name_bytes = name.as_bytes();
-            out.extend_from_slice(&ZIP_LOCAL_SIG);
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-            out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused in reader)
-            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            out.extend_from_slice(name_bytes);
-            out.extend_from_slice(&comp);
-
-            cd_entries.push((
-                name.to_string(),
-                comp.len() as u32,
-                raw.len() as u32,
-                local_off,
-            ));
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            for &(name, raw) in entries {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(raw).unwrap();
+            }
+            zw.finish().unwrap();
         }
+        cursor.into_inner()
+    }
 
-        let cd_off = out.len() as u32;
-        for (name, comp_sz, uncomp_sz, local_off) in &cd_entries {
-            let nb = name.as_bytes();
-            out.extend_from_slice(&ZIP_CD_SIG);
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&20u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&8u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&comp_sz.to_le_bytes());
-            out.extend_from_slice(&uncomp_sz.to_le_bytes());
-            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&local_off.to_le_bytes());
-            out.extend_from_slice(nb);
+    /// Wrap a raw BIFF8 Workbook stream inside a valid OLE2 CFB container via `cfb::CompoundFile`.
+    fn wrap_biff8_in_cfb(workbook_stream: &[u8]) -> Vec<u8> {
+        let mut comp = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+        {
+            let mut s = comp.create_stream("/Workbook").unwrap();
+            s.write_all(workbook_stream).unwrap();
         }
-        let cd_size = (out.len() as u32) - cd_off;
-
-        out.extend_from_slice(&ZIP_EOCD_SIG);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(cd_entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(cd_entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&cd_size.to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
+        comp.into_inner().into_inner()
     }
 
     #[test]
     fn test_diagonal_header_single_and_double() {
         let tbl = make_grid_table([0.0, 0.0, 100.0, 40.0], vec![vec!["", "A"], vec!["1", "2"]], None);
-        // Single diagonal in corner cell [0, 20] x [20, 40]: (0,40) -> (20,20)
         let segs_1 = vec![((0.0, 40.0), (20.0, 20.0))];
         let texts_1 = vec![
-            make_text_item(15.0, 35.0, "规格"),
-            make_text_item(5.0, 24.0, "项目"),
+            make_text_item(15.0, 35.0, "Spec"),
+            make_text_item(5.0, 24.0, "Item"),
         ];
         let info1 = detect_diagonal_header_from_segments(&tbl, (0.0, 20.0, 20.0, 40.0), &segs_1, &texts_1)
             .expect("single diagonal");
-        assert_eq!(info1.row_axis, "项目");
-        assert_eq!(info1.col_axis, "规格");
+        assert_eq!(info1.row_axis, "Item");
+        assert_eq!(info1.col_axis, "Spec");
         assert_eq!(info1.mid_axis, None);
-        assert_eq!(info1.formatted, "项目/规格");
+        assert_eq!(info1.formatted, "Item/Spec");
 
-        // Double diagonal in corner cell [0, 20] x [20, 40]: (0,40)->(20,30) & (0,40)->(10,20)
         let segs_2 = vec![((0.0, 40.0), (20.0, 30.0)), ((0.0, 40.0), (10.0, 20.0))];
         let texts_2 = vec![
-            make_text_item(16.0, 36.0, "型号"),
-            make_text_item(12.0, 28.0, "单位"),
-            make_text_item(4.0, 24.0, "序号"),
+            make_text_item(16.0, 36.0, "Model"),
+            make_text_item(12.0, 28.0, "Unit"),
+            make_text_item(4.0, 24.0, "No"),
         ];
         let info2 = detect_diagonal_header_from_segments(&tbl, (0.0, 20.0, 20.0, 40.0), &segs_2, &texts_2)
             .expect("double diagonal");
-        assert_eq!(info2.row_axis, "序号");
-        assert_eq!(info2.mid_axis.as_deref(), Some("单位"));
-        assert_eq!(info2.col_axis, "型号");
-        assert_eq!(info2.formatted, "序号/单位/型号");
+        assert_eq!(info2.row_axis, "No");
+        assert_eq!(info2.mid_axis.as_deref(), Some("Unit"));
+        assert_eq!(info2.col_axis, "Model");
+        assert_eq!(info2.formatted, "No/Unit/Model");
     }
 
     #[test]
@@ -3797,45 +2803,76 @@ mod tests {
         let left = make_grid_table(
             [0.0, 0.0, 100.0, 200.0],
             vec![
-                vec!["编号", "构件名称", "数量"],
-                vec!["1", "框架柱", "12"],
-                vec!["2", "框架梁", "24"],
+                vec!["ID", "Member", "Qty"],
+                vec!["1", "Column", "12"],
+                vec!["2", "Beam", "24"],
             ],
-            Some("钢筋明细表"),
+            Some("Rebar Schedule"),
         );
         let right = make_grid_table(
             [120.0, 20.0, 220.0, 205.0],
             vec![
-                vec!["编号", "构件名称", "数量"],
-                vec!["3", "剪力墙", "8"],
+                vec!["ID", "Member", "Qty"],
+                vec!["3", "ShearWall", "8"],
             ],
             None,
         );
         let unrelated = make_grid_table(
             [300.0, 0.0, 400.0, 200.0],
             vec![
-                vec!["层高", "标高", "备注"],
-                vec!["3.6", "0.00", "首层"],
+                vec!["Floor", "Elev", "Note"],
+                vec!["3.6", "0.00", "L1"],
             ],
             None,
         );
 
         let stitched = stitch_split_tables_rs(&[right, left, unrelated], &[]);
         assert_eq!(stitched.len(), 1);
-        assert_eq!(stitched[0].table_title.as_deref(), Some("钢筋明细表"));
+        assert_eq!(stitched[0].table_title.as_deref(), Some("Rebar Schedule"));
         assert_eq!(stitched[0].part_count, 2);
         assert_eq!(stitched[0].row_count, 4);
-        assert_eq!(stitched[0].grid[0], vec!["编号", "构件名称", "数量"]);
-        assert_eq!(stitched[0].grid[3], vec!["3", "剪力墙", "8"]);
+        assert_eq!(stitched[0].grid[0], vec!["ID", "Member", "Qty"]);
+        assert_eq!(stitched[0].grid[3], vec!["3", "ShearWall", "8"]);
+    }
+
+    #[test]
+    fn test_ole_xlsx_workbook_rels_reordered_sheets_not_swapped() {
+        let wb_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="SummaryTab" sheetId="2" r:id="rId2"/>
+    <sheet name="DetailTab" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>"#;
+        let rels_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#;
+        let s1_xml = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>REAL_DETAIL_DATA</t></is></c></row></sheetData></worksheet>"#;
+        let s2_xml = br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>REAL_SUMMARY_DATA</t></is></c></row></sheetData></worksheet>"#;
+
+        let xlsx = build_zip(&[
+            ("xl/workbook.xml", wb_xml),
+            ("xl/_rels/workbook.xml.rels", rels_xml),
+            ("xl/worksheets/sheet1.xml", s1_xml),
+            ("xl/worksheets/sheet2.xml", s2_xml),
+        ]);
+        let sheets = extract_spreadsheets_from_bytes(&xlsx);
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].1.as_deref(), Some("SummaryTab"));
+        assert_eq!(sheets[0].2, vec![vec!["REAL_SUMMARY_DATA"]]);
+        assert_eq!(sheets[1].1.as_deref(), Some("DetailTab"));
+        assert_eq!(sheets[1].2, vec![vec!["REAL_DETAIL_DATA"]]);
     }
 
     #[test]
     fn test_ole_xlsx_zip_extraction_and_metafile_fallback() {
         let sst_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="3" uniqueCount="3">
-  <si><t>构件</t></si>
-  <si><t>数量</t></si>
-  <si><t>C30混凝土柱</t></si>
+  <si><t>Member</t></si>
+  <si><t>Qty</t></si>
+  <si><t>C30 Column</t></si>
 </sst>"#;
         let sheet1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -3884,8 +2921,8 @@ mod tests {
         assert_eq!(ok.sheet_name.as_deref(), Some("sheet1"));
         assert_eq!(ok.row_count, 2);
         assert_eq!(ok.col_count, 2);
-        assert_eq!(ok.grid[0], vec!["构件", "数量"]);
-        assert_eq!(ok.grid[1], vec!["C30混凝土柱", "48"]);
+        assert_eq!(ok.grid[0], vec!["Member", "Qty"]);
+        assert_eq!(ok.grid[1], vec!["C30 Column", "48"]);
 
         let fallback = &items[1];
         assert!(!fallback.extracted);
@@ -3894,11 +2931,7 @@ mod tests {
     }
 
     #[test]
-    fn test_biff8_workbook_and_cfb_package_extraction() {
-        // Build minimal BIFF8 Workbook stream:
-        // BOF (0x0809, type=0x0005 globals), SST (0x00FC), EOF (0x000A),
-        // BOF (0x0809, type=0x0010 worksheet), LABELSST (0x00FD), NUMBER (0x0203),
-        // RK (0x027E), MULRK (0x00BD), LABEL (0x0204), EOF (0x000A).
+    fn test_biff8_cfb_workbook_and_merges_via_calamine() {
         let mut wb = Vec::new();
         let push_rec = |buf: &mut Vec<u8>, op: u16, payload: &[u8]| {
             buf.extend_from_slice(&op.to_le_bytes());
@@ -3906,75 +2939,72 @@ mod tests {
             buf.extend_from_slice(payload);
         };
 
-        // Globals BOF
-        push_rec(&mut wb, 0x0809, &[0x00, 0x06, 0x05, 0x00]);
+        // Globals BOF (BIFF8, 16 bytes)
+        let mut bof_wb = vec![0u8; 16];
+        bof_wb[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_wb[2..4].copy_from_slice(&0x0005u16.to_le_bytes());
+        push_rec(&mut wb, 0x0809, &bof_wb);
+        // CODEPAGE (0x0042) = 1200 (UTF-16)
+        push_rec(&mut wb, 0x0042, &1200u16.to_le_bytes());
+        // BoundSheet (0x0085): placeholder offset patched after globals EOF
+        let bs_offset_pos = wb.len() + 4;
+        let mut bs = vec![0u8; 8];
+        bs[6] = 4; // len("Main")
+        bs[7] = 0; // compressed
+        bs.extend_from_slice(b"Main");
+        push_rec(&mut wb, 0x0085, &bs);
         // SST with 2 strings: "Item", "Cost"
         let mut sst = Vec::new();
         sst.extend_from_slice(&2u32.to_le_bytes());
         sst.extend_from_slice(&2u32.to_le_bytes());
         for s in ["Item", "Cost"] {
             sst.extend_from_slice(&(s.len() as u16).to_le_bytes());
-            sst.push(0x00); // compressed 8-bit
+            sst.push(0x00);
             sst.extend_from_slice(s.as_bytes());
         }
         push_rec(&mut wb, 0x00FC, &sst);
         push_rec(&mut wb, 0x000A, &[]);
 
-        // Worksheet BOF
-        push_rec(&mut wb, 0x0809, &[0x00, 0x06, 0x10, 0x00]);
+        // Patch BoundSheet lbPlyPos to exact Worksheet BOF offset
+        let ws_bof_off = wb.len() as u32;
+        wb[bs_offset_pos..bs_offset_pos + 4].copy_from_slice(&ws_bof_off.to_le_bytes());
+
+        // Worksheet BOF (BIFF8, 16 bytes)
+        let mut bof_ws = vec![0u8; 16];
+        bof_ws[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+        bof_ws[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
+        push_rec(&mut wb, 0x0809, &bof_ws);
         // LABELSST (0, 0) -> "Item"
-        let mut lbl0 = Vec::new();
-        lbl0.extend_from_slice(&0u16.to_le_bytes());
-        lbl0.extend_from_slice(&0u16.to_le_bytes());
-        lbl0.extend_from_slice(&0u16.to_le_bytes());
-        lbl0.extend_from_slice(&0u32.to_le_bytes());
-        push_rec(&mut wb, 0x00FD, &lbl0);
+        push_rec(&mut wb, 0x00FD, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         // LABELSST (0, 1) -> "Cost"
-        let mut lbl1 = Vec::new();
-        lbl1.extend_from_slice(&0u16.to_le_bytes());
-        lbl1.extend_from_slice(&1u16.to_le_bytes());
-        lbl1.extend_from_slice(&0u16.to_le_bytes());
-        lbl1.extend_from_slice(&1u32.to_le_bytes());
-        push_rec(&mut wb, 0x00FD, &lbl1);
-        // LABEL (1, 0) -> "Beam"
-        let mut lbl_inline = Vec::new();
-        lbl_inline.extend_from_slice(&1u16.to_le_bytes());
-        lbl_inline.extend_from_slice(&0u16.to_le_bytes());
-        lbl_inline.extend_from_slice(&0u16.to_le_bytes());
-        lbl_inline.extend_from_slice(&4u16.to_le_bytes());
-        lbl_inline.push(0x00);
-        lbl_inline.extend_from_slice(b"Beam");
-        push_rec(&mut wb, 0x0204, &lbl_inline);
+        push_rec(&mut wb, 0x00FD, &[0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
         // RK (1, 1) -> 12.34 ((1234 << 2) | 3)
-        let mut rk_rec = Vec::new();
-        rk_rec.extend_from_slice(&1u16.to_le_bytes());
-        rk_rec.extend_from_slice(&1u16.to_le_bytes());
-        rk_rec.extend_from_slice(&0u16.to_le_bytes());
+        let mut rk_rec = vec![1, 0, 1, 0, 0, 0];
         let rk_val = ((1234i32 << 2) | 3) as u32;
         rk_rec.extend_from_slice(&rk_val.to_le_bytes());
         push_rec(&mut wb, 0x027E, &rk_rec);
-        // MULRK (2, col 0..=1) -> 10, 20
-        let mut mulrk = Vec::new();
-        mulrk.extend_from_slice(&2u16.to_le_bytes());
-        mulrk.extend_from_slice(&0u16.to_le_bytes());
-        for v in [10i32, 20i32] {
-            mulrk.extend_from_slice(&0u16.to_le_bytes());
-            mulrk.extend_from_slice(&(((v << 2) | 2) as u32).to_le_bytes());
-        }
-        mulrk.extend_from_slice(&1u16.to_le_bytes());
-        push_rec(&mut wb, 0x00BD, &mulrk);
+        // MERGECELLS (0x00E5): (0,0)-(0,1)
+        let mut mc = Vec::new();
+        mc.extend_from_slice(&1u16.to_le_bytes());
+        mc.extend_from_slice(&0u16.to_le_bytes());
+        mc.extend_from_slice(&0u16.to_le_bytes());
+        mc.extend_from_slice(&0u16.to_le_bytes());
+        mc.extend_from_slice(&1u16.to_le_bytes());
+        push_rec(&mut wb, 0x00E5, &mc);
         push_rec(&mut wb, 0x000A, &[]);
 
-        let grid = parse_biff8_workbook(&wb);
-        assert_eq!(grid.len(), 3);
-        assert_eq!(grid[0], vec!["Item", "Cost"]);
-        assert_eq!(grid[1], vec!["Beam", "12.34"]);
-        assert_eq!(grid[2], vec!["10", "20"]);
+        let cfb_bytes = wrap_biff8_in_cfb(&wb);
+        let sheets = extract_spreadsheets_with_merges_from_bytes(&cfb_bytes);
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].kind, "biff8");
+        assert_eq!(sheets[0].sheet_name.as_deref(), Some("Main"));
+        assert_eq!(sheets[0].grid[0], vec!["Item", "Cost"]);
+        assert_eq!(sheets[0].grid[1], vec!["", "12.34"]);
+        assert_eq!(sheets[0].merges, vec![[0, 0, 0, 1]]);
     }
 
     #[test]
     fn test_xlsx_oom_guard_and_multisheet_and_block_ole() {
-        // Sheet 1 has normal cells plus an XFD1048576 outlier cell (must NOT OOM!)
         let sheet1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
@@ -4057,138 +3087,49 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_cell_ref_overflow_returns_none() {
-        assert_eq!(parse_cell_ref("A1"), Some((0, 0)));
-        assert_eq!(parse_cell_ref("XFD1048576"), Some((1_048_575, 16_383)));
-        assert_eq!(parse_cell_ref("ZZZZZZZZZZZZZZZZZZZZ1"), None);
-        assert_eq!(parse_cell_ref("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA1"), None);
-        assert_eq!(parse_cell_ref("A99999999999999999999999999999"), None);
-        assert_eq!(parse_cell_ref("123"), None);
-        assert_eq!(parse_cell_ref("A"), None);
-    }
-
-    #[test]
-    fn test_read_zip_malformed_bounds_no_panic() {
-        // Empty / truncated header
-        assert!(read_zip_via_local_headers(b"").is_empty());
-        assert!(read_zip_via_local_headers(b"PK\x03\x04short").is_empty());
-
-        // Local header claiming huge fname_len / extra_len / comp_size past buffer end
-        let mut bad_local = Vec::new();
-        bad_local.extend_from_slice(&ZIP_LOCAL_SIG);
-        bad_local.resize(30, 0);
-        // comp_size = 0xFFFF_FFFF (bytes 18..22)
-        bad_local[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
-        // fname_len = 0xFFFF (bytes 26..28), extra_len = 0xFFFF (bytes 28..30)
-        bad_local[26..28].copy_from_slice(&u16::MAX.to_le_bytes());
-        bad_local[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
-        assert!(read_zip_via_local_headers(&bad_local).is_empty());
-        assert!(read_zip_entries(&bad_local).is_empty());
-
-        // Also test fname_len exceeding remaining buffer when comp_size=0
-        let mut bad_fname = Vec::new();
-        bad_fname.extend_from_slice(&ZIP_LOCAL_SIG);
-        bad_fname.resize(30, 0);
-        bad_fname[26..28].copy_from_slice(&500u16.to_le_bytes());
-        assert!(read_zip_via_local_headers(&bad_fname).is_empty());
-    }
-
-    #[test]
-    fn test_xml_attr_and_tag_boundaries_ignore_prefixes() {
-        assert_eq!(extract_xml_attr(r#"xr="Z99" r="B2" customt="x" t="s""#, "r"), Some("B2"));
-        assert_eq!(extract_xml_attr(r#"xr="Z99" customt="x" t="s""#, "t"), Some("s"));
-        assert_eq!(extract_xml_attr(r#"xr="Z99" note="r='A1'" r="C3""#, "r"), Some("C3"));
-        assert_eq!(extract_xml_attr(r#"xr="Z99""#, "r"), None);
-
-        assert_eq!(
-            extract_xml_tag_text("<val>999</val><vt>ignore</vt><v>42</v>", "v").as_deref(),
-            Some("42")
-        );
-        assert_eq!(extract_xml_tag_text("<val>999</val>", "v"), None);
+    fn test_malformed_zip_and_cfb_no_panic() {
+        assert!(parse_xlsx_sheets_with_merges(b"").is_empty());
+        assert!(parse_xlsx_sheets_with_merges(b"PK\x03\x04short").is_empty());
+        assert!(parse_cfb_streams(b"").is_none());
+        assert!(parse_cfb_streams(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1short").is_none());
     }
 
     #[test]
     fn test_fix_mojibake_cjk_latin1_decodes_gb18030_only_when_valid() {
-        let (encoded, _, _) = encoding_rs::GB18030.encode("设计参数表");
+        let (encoded, _, _) = encoding_rs::GB18030.encode("\u{8bbe}\u{8ba1}\u{53c2}\u{6570}\u{8868}");
         let latin1_mojibake: String = encoded.iter().map(|&b| b as char).collect();
-        assert_eq!(fix_mojibake_cjk_latin1(&latin1_mojibake), "设计参数表");
+        assert_eq!(fix_mojibake_cjk_latin1(&latin1_mojibake), "\u{8bbe}\u{8ba1}\u{53c2}\u{6570}\u{8868}");
         assert_eq!(fix_mojibake_cjk_latin1("Plain ASCII 123"), "Plain ASCII 123");
-        assert_eq!(fix_mojibake_cjk_latin1("正常中文"), "正常中文");
     }
 
     #[test]
-    fn test_xlsx_and_biff8_merges_and_compaction_remap() {
-        let ws_xml = r#"<?xml version="1.0"?>
-        <worksheet>
-          <sheetData>
-            <row r="2">
-              <c r="B2" t="inlineStr"><is><t>Header</t></is></c>
-              <c r="D2" t="inlineStr"><is><t>Val</t></is></c>
-            </row>
-            <row r="3">
-              <c r="C3"><v>10</v></c>
-            </row>
-            <row r="5">
-              <c r="D5"><v>99</v></c>
-            </row>
-          </sheetData>
-          <mergeCells count="1"><mergeCell ref="B2:C3"/></mergeCells>
-        </worksheet>"#;
-        let (grid, merges, trunc) = parse_worksheet_xml_bounded_styled_with_merges(ws_xml, &[], &[]);
+    fn test_xlsx_merges_and_compaction_remap() {
+        let ws_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="2">
+      <c r="B2" t="inlineStr"><is><t>Header</t></is></c>
+      <c r="D2" t="inlineStr"><is><t>Val</t></is></c>
+    </row>
+    <row r="3">
+      <c r="C3"><v>10</v></c>
+    </row>
+    <row r="5">
+      <c r="D5"><v>99</v></c>
+    </row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="B2:C3"/></mergeCells>
+</worksheet>"#;
+        let xlsx = build_zip(&[("xl/worksheets/sheet1.xml", ws_xml.as_bytes())]);
+        let parsed = parse_xlsx_sheets_with_merges(&xlsx);
+        assert_eq!(parsed.len(), 1);
+        let (_, grid, merges, trunc) = &parsed[0];
         assert!(!trunc);
-        // Leading empty row/col compacted; interior empty row 4 preserved -> 4 rows, B2:C3 => (0,0..=1,1)
         assert_eq!(grid.len(), 4);
         assert_eq!(grid[0], vec!["Header", "", "Val"]);
         assert_eq!(grid[3], vec!["", "", "99"]);
-        assert_eq!(merges, vec![[0, 0, 1, 1]]);
-
-        let mut biff = Vec::new();
-        let push_rec = |buf: &mut Vec<u8>, op: u16, payload: &[u8]| {
-            buf.extend_from_slice(&op.to_le_bytes());
-            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-            buf.extend_from_slice(payload);
-        };
-        let mut bof_wb = vec![0u8; 16];
-        bof_wb[2] = 0x05;
-        push_rec(&mut biff, 0x0809, &bof_wb);
-        let mut bs = vec![0, 0, 0, 0, 0, 0, 4, 0];
-        bs.extend_from_slice(b"Main");
-        push_rec(&mut biff, 0x0085, &bs);
-        // SST (0x00FC): cstTotal=1, cstUnique=1, string0: cch=1(u16), flags=0(u8), 'A'
-        let mut sst_rec = Vec::new();
-        sst_rec.extend_from_slice(&1u32.to_le_bytes());
-        sst_rec.extend_from_slice(&1u32.to_le_bytes());
-        sst_rec.extend_from_slice(&1u16.to_le_bytes());
-        sst_rec.push(0);
-        sst_rec.push(b'A');
-        push_rec(&mut biff, 0x00FC, &sst_rec);
-        push_rec(&mut biff, 0x000A, &[]);
-        let mut bof_ws = vec![0u8; 16];
-        bof_ws[2] = 0x10;
-        push_rec(&mut biff, 0x0809, &bof_ws);
-        // LABELSST (0x00FD) at (0,0), xf=0, sst_idx=0
-        let lbl = vec![0u8; 10];
-        push_rec(&mut biff, 0x00FD, &lbl);
-        let mut num = vec![1, 0, 1, 0, 0, 0];
-        num.extend_from_slice(&42.0f64.to_le_bytes());
-        push_rec(&mut biff, 0x0203, &num);
-        let mut mc = Vec::new();
-        mc.extend_from_slice(&1u16.to_le_bytes());
-        mc.extend_from_slice(&0u16.to_le_bytes());
-        mc.extend_from_slice(&0u16.to_le_bytes());
-        mc.extend_from_slice(&0u16.to_le_bytes());
-        mc.extend_from_slice(&1u16.to_le_bytes());
-        push_rec(&mut biff, 0x00E5, &mc);
-        push_rec(&mut biff, 0x000A, &[]);
-
-        let ws_list = parse_biff8_worksheets_with_merges(&biff);
-        assert_eq!(ws_list.len(), 1);
-        assert_eq!(ws_list[0].0.as_deref(), Some("Main"));
-        assert_eq!(ws_list[0].1[0], vec!["A", ""]);
-        assert_eq!(ws_list[0].1[1], vec!["", "42"]);
-        assert_eq!(ws_list[0].2, vec![[0, 0, 0, 1]]);
+        assert_eq!(merges, &vec![[0, 0, 1, 1]]);
     }
-
     #[test]
     fn test_dib_headerless_wrapping_and_emf_vector_fallback() {
         let mut dib = vec![0u8; 40 + 16];

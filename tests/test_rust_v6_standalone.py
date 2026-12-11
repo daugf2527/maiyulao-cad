@@ -221,13 +221,20 @@ def test_pure_rust_diff_and_redline_pdf(tmp_path: Path):
 def test_real_paperspace_viewport_and_multipage_pdf(tmp_path: Path):
     colorwh = _find_first(PUBLIC_CACHE, "*colorwh*.dwg")
     if colorwh is not None:
+        # Default auto layout honors $TILEMODE=0 -> active *Paper_Space ("True Color", ~36k viewport primitives)
         jpg = tmp_path / "colorwh.jpg"
         r = json.loads(_rust_core.render_file(str(colorwh), str(jpg), max_px=900))
         assert r["ok"] is True
-        assert r["drawn_primitives"] > 50_000
+        assert r["drawn_primitives"] > 30_000
+        # Explicit multi-viewport PaperSpace sheet ("AutoCAD Color Index", ~109k viewport primitives)
+        jpg_aci = tmp_path / "colorwh_aci.jpg"
+        r_aci = json.loads(
+            _rust_core.render_file(str(colorwh), str(jpg_aci), layout="AutoCAD Color Index", max_px=900)
+        )
+        assert r_aci["ok"] is True and r_aci["drawn_primitives"] > 50_000
         pdf = tmp_path / "colorwh.pdf"
         pr = json.loads(_rust_core.export_pdf_file(str(colorwh), str(pdf)))
-        assert pr["ok"] is True and pr["pages"][0]["drawn_primitives"] > 50_000
+        assert pr["ok"] is True and pr["pages"][0]["drawn_primitives"] > 30_000
 
     futu = _find_first(OPTIONAL_CORPUS, "附图1-1*.dwg")
     if futu is not None:

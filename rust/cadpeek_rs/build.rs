@@ -1,54 +1,115 @@
-use std::env;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-/// Hard cap (5 MiB) for an opt-in embedded subset OFL CJK font so builds cannot
-/// accidentally bundle full multi-region TTCs (~19 MiB) or proprietary host fonts.
-const MAX_EMBEDDED_FONT_BYTES: usize = 5 * 1024 * 1024;
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || name_str.ends_with('~') || name_str.ends_with(".swp") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let norm = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((norm, path));
+            }
+        }
+    }
+}
+
+fn read_git_head(manifest_dir: &Path) -> String {
+    let git_dir_out = Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(manifest_dir)
+        .output();
+    if let Ok(out) = git_dir_out {
+        if out.status.success() {
+            let git_dir_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let git_dir = if Path::new(&git_dir_str).is_absolute() {
+                PathBuf::from(git_dir_str)
+            } else {
+                manifest_dir.join(git_dir_str)
+            };
+            let head_path = git_dir.join("HEAD");
+            if head_path.is_file() {
+                println!("cargo:rerun-if-changed={}", head_path.display());
+                if let Ok(head_txt) = fs::read_to_string(&head_path) {
+                    if let Some(ref_rel) = head_txt.trim().strip_prefix("ref: ") {
+                        let ref_path = git_dir.join(ref_rel.trim());
+                        if ref_path.is_file() {
+                            println!("cargo:rerun-if-changed={}", ref_path.display());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(manifest_dir)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() {
+                "nogit".to_string()
+            } else {
+                s
+            }
+        }
+        _ => "nogit".to_string(),
+    }
+}
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=MAIYULAO_EMBED_CJK_FONT");
-    if env::var_os("CARGO_FEATURE_EMBEDDED_CJK_FONT").is_none() {
-        return;
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for top in ["Cargo.toml", "Cargo.lock", "build.rs"] {
+        let p = manifest_dir.join(top);
+        if p.is_file() {
+            files.push((top.to_string(), p));
+        }
+    }
+    let src_dir = manifest_dir.join("src");
+    println!("cargo:rerun-if-changed={}", src_dir.display());
+    collect_files(&manifest_dir, &src_dir, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for (rel, path) in &files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        if let Ok(bytes) = fs::read(path) {
+            hasher.update(&bytes);
+        }
+        hasher.update([0u8]);
+    }
+    let digest = hasher.finalize();
+    let mut src_hash = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut src_hash, "{:02x}", b);
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    // Never auto-scan system/host fonts (macOS PingFang, Windows msyh, GPL wqy, or
-    // 19 MiB full Noto TTCs) to prevent proprietary/copyleft license contamination
-    // and accidental binary bloat.
-    let explicit = env::var("MAIYULAO_EMBED_CJK_FONT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            panic!(
-                "Feature `embedded-cjk-font` requires MAIYULAO_EMBED_CJK_FONT=/path/to/subset.ttf \
-                 pointing to an OFL-licensed subset CJK font (<= 5 MiB). \
-                 Automatic scanning of host system fonts is intentionally forbidden."
-            )
-        });
+    let git_head = read_git_head(&manifest_dir);
+    let git_short: String = git_head.chars().take(12).collect();
+    let src_short: String = src_hash.chars().take(16).collect();
+    let build_id = format!("{git_short}-{src_short}");
 
-    let font_path = Path::new(&explicit);
-    if !font_path.is_file() {
-        panic!("MAIYULAO_EMBED_CJK_FONT does not exist or is not a file: '{explicit}'");
-    }
-    println!("cargo:rerun-if-changed={explicit}");
-    let bytes = fs::read(font_path)
-        .unwrap_or_else(|e| panic!("Failed reading MAIYULAO_EMBED_CJK_FONT '{explicit}': {e}"));
-    if bytes.is_empty() {
-        panic!("MAIYULAO_EMBED_CJK_FONT is empty: '{explicit}'");
-    }
-    if bytes.len() > MAX_EMBEDDED_FONT_BYTES {
-        panic!(
-            "MAIYULAO_EMBED_CJK_FONT '{}' is {} bytes, exceeding the {} byte (5 MiB) subset cap. \
-             Subset an OFL font (e.g. Noto Sans SC subset) before embedding.",
-            explicit,
-            bytes.len(),
-            MAX_EMBEDDED_FONT_BYTES
-        );
-    }
-    fs::write(out_dir.join("embedded_cjk_font.bin"), &bytes)
-        .expect("Failed writing embedded_cjk_font.bin");
-    fs::write(out_dir.join("embedded_cjk_font_idx.txt"), "0")
-        .expect("Failed writing embedded_cjk_font_idx.txt");
+    println!("cargo:rustc-env=CADPEEK_GIT_HEAD={git_head}");
+    println!("cargo:rustc-env=CADPEEK_SRC_HASH={src_hash}");
+    println!("cargo:rustc-env=CADPEEK_BUILD_ID={build_id}");
 }

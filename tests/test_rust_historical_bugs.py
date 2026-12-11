@@ -44,14 +44,19 @@ def _contrast_ratio_on_black(rgb: tuple[int, int, int]) -> float:
 
 
 # ---------------------------------------------------------------------------
-# H01: Rebar %%130-134 + %%c/%%d/%%p/%%u/%%o + \U+XXXX decoding
+# H01: Rebar %%130-134 (rebar SHX font) + %%c/%%d/%%p/%%u/%%o + \U+XXXX decoding
 # ---------------------------------------------------------------------------
 def test_h01_rebar_and_control_codes_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     doc = ezdxf.new("R2010")
+    doc.styles.add("REBAR_SHX", font="tssdeng.shx")
     msp = doc.modelspace()
     msp.add_text(
         r"主筋 %%13012 %%13116 %%13225 %%13328 %%13410 %%u下划线 %%o上划线 %%c50 %%d90 %%p5 \U+6DF7\U+51DD\U+571F",
-        dxfattribs={"insert": (10, 10), "height": 4.0},
+        dxfattribs={"insert": (10, 10), "height": 4.0, "style": "REBAR_SHX"},
+    )
+    msp.add_text(
+        r"STD_D%%13012",
+        dxfattribs={"insert": (10, 30), "height": 4.0, "style": "Standard"},
     )
     p = tmp_path / "h01_rebar.dxf"
     doc.saveas(str(p))
@@ -63,6 +68,8 @@ def test_h01_rebar_and_control_codes_rust(tmp_path: Path, monkeypatch: pytest.Mo
     for expected in ("Φ(Ⅰ)12", "Φ(Ⅱ)16", "Φ(Ⅲ)25", "Φ(Ⅳ)28", "Φ(R)10", "下划线", "上划线", "Ø50", "°90", "±5", "混凝土"):
         assert expected in joined, f"Missing {expected!r} in {joined!r}"
     assert "%%" not in joined
+    std_texts = [t["text"] for t in info["texts"] if t["text"].startswith("STD_D")]
+    assert std_texts and all("Φ(Ⅰ)" not in t for t in std_texts), f"Standard font must not map rebar: {std_texts}"
 
     hits = query_entities(p, types=["TEXT"])
     assert any("Φ(Ⅲ)25" in (h.get("text") or "") for h in hits["entities"])

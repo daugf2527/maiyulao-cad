@@ -6,9 +6,13 @@
 
 pub mod advanced_tables;
 pub mod batch_frames;
+pub mod cad_protocol;
+pub mod cad_trace;
 #[cfg(feature = "cli")]
 pub mod cli_schema;
 pub mod ctb;
+pub mod curves;
+pub mod decode_ctx;
 pub mod domains;
 pub mod fidelity_ext;
 pub(crate) mod hatch_table;
@@ -24,6 +28,7 @@ pub mod svg_labels;
 pub mod symbol_match;
 pub mod tiles;
 pub mod topology;
+pub mod transform;
 
 use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
@@ -35,7 +40,7 @@ use pyo3::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -441,141 +446,205 @@ pub(crate) fn resolve_table_cell_text(
     parts.join(" ").replace('\n', " ").trim().to_string()
 }
 
-fn is_cjk_engineering_font(font_name: &str, raw: &str) -> bool {
-    let f = font_name.trim().to_ascii_lowercase();
-    if f.is_empty() {
-        return raw.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+enum DwgPercentCodePage {
+    SingleByte(&'static encoding_rs::Encoding),
+    MultiByte,
+}
+
+fn resolve_dwg_percent_code_page(code_page: &str) -> DwgPercentCodePage {
+    let norm = code_page
+        .trim()
+        .to_ascii_uppercase()
+        .replace('-', "_");
+    match norm.as_str() {
+        "ANSI_936" | "CP936" | "GB2312" | "GBK" | "GB18030" | "DOS936"
+        | "ANSI_932" | "CP932" | "SHIFT_JIS" | "SJIS" | "DOS932"
+        | "ANSI_949" | "CP949" | "EUC_KR" | "KS_C_5601" | "JOHAB"
+        | "ANSI_950" | "CP950" | "BIG5" => DwgPercentCodePage::MultiByte,
+        "ANSI_1250" | "CP1250" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1250),
+        "ANSI_1251" | "CP1251" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1251),
+        "ANSI_1253" | "CP1253" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1253),
+        "ANSI_1254" | "CP1254" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1254),
+        "ANSI_1255" | "CP1255" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1255),
+        "ANSI_1256" | "CP1256" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1256),
+        "ANSI_1257" | "CP1257" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1257),
+        "ANSI_1258" | "CP1258" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1258),
+        "ANSI_874" | "CP874" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_874),
+        // AutoCAD default Western code page (ANSI_1252 / empty / ISO8859-1 / UTF-8)
+        _ => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1252),
     }
-    let stem = f
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&f)
-        .trim_end_matches(".shx");
-    matches!(
-        stem,
-        "tssdeng"
-            | "tssdchn"
-            | "sjqy"
-            | "hztxt"
-            | "gbenor"
-            | "gbcbig"
-            | "chineset"
-            | "hzdx"
-            | "ht"
-            | "romans_c"
-    ) || stem.contains("tssd")
-        || stem.contains("sjqy")
-        || stem.contains("hztxt")
-        || stem.contains("gbenor")
-        || stem.contains("gbcbig")
-        || stem.contains("cjk")
-        || stem.starts_with("hz")
-        || font_name.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+/// Standard AutoCAD DXF `%%nnn` decimal codepoint decoder (1–3 digits) honoring `$DWGCODEPAGE`.
+///
+/// - Bytes `32..=127` decode as printable ASCII.
+/// - Bytes `128..=255` decode through the active `$DWGCODEPAGE` via `encoding_rs` (defaulting to
+///   `windows-1252`, so `%%131 -> 'ƒ'`, `%%132 -> '„'`, `%%233 -> 'é'`).
+/// - Under multi-byte code pages (`ANSI_936`, `ANSI_932`, `ANSI_949`, `ANSI_950`), a single byte
+///   `>= 0x80` cannot be decoded independently: the literal `%%nnn` token is preserved and
+///   `undecodable_percent_code` is counted.
+/// - Undefined single-byte slots or C1 control code points (`U+0080..=U+009F`) are NEVER emitted;
+///   they preserve literal `%%nnn` and increment `undecodable_percent_code`.
+pub(crate) fn decode_dxf_percent_codepoints_cp(s: &str, code_page: &str) -> (String, usize) {
+    if !s.contains("%%") {
+        return (s.to_string(), 0);
+    }
+    let cp_kind = resolve_dwg_percent_code_page(code_page);
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut undecodable = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '%' && i + 1 < n && chars[i + 1] == '%' {
+            if i + 2 < n && chars[i + 2] == '%' {
+                // %%% or %%%% -> literal '%'
+                if i + 3 < n && chars[i + 3] == '%' {
+                    out.push('%');
+                    i += 4;
+                } else {
+                    out.push('%');
+                    i += 3;
+                }
+                continue;
+            }
+            if i + 2 < n {
+                match chars[i + 2] {
+                    'c' | 'C' => {
+                        out.push('Ø');
+                        i += 3;
+                        continue;
+                    }
+                    'd' | 'D' => {
+                        out.push('°');
+                        i += 3;
+                        continue;
+                    }
+                    'p' | 'P' => {
+                        out.push('±');
+                        i += 3;
+                        continue;
+                    }
+                    'u' | 'U' | 'o' | 'O' | 'k' | 'K' => {
+                        i += 3;
+                        continue;
+                    }
+                    d if d.is_ascii_digit() => {
+                        let start = i + 2;
+                        let mut end = start;
+                        while end < n && end - start < 3 && chars[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                        let digits: String = chars[start..end].iter().collect();
+                        if let Ok(cp) = digits.parse::<u32>() {
+                            if (32..=127).contains(&cp) {
+                                out.push(cp as u8 as char);
+                                i = end;
+                                continue;
+                            } else if (128..=255).contains(&cp) {
+                                match cp_kind {
+                                    DwgPercentCodePage::MultiByte => {
+                                        // Single byte >= 0x80 cannot be independently decoded in DBCS
+                                        undecodable += 1;
+                                        for &ch in &chars[i..end] {
+                                            out.push(ch);
+                                        }
+                                        i = end;
+                                        continue;
+                                    }
+                                    DwgPercentCodePage::SingleByte(enc) => {
+                                        let byte = [cp as u8];
+                                        let (decoded, had_err) =
+                                            enc.decode_without_bom_handling(&byte);
+                                        let mut dec_chars = decoded.chars();
+                                        let valid_ch = match (dec_chars.next(), dec_chars.next()) {
+                                            (Some(ch), None)
+                                                if !had_err
+                                                    && ch != '\u{FFFD}'
+                                                    && !('\u{0080}'..='\u{009F}').contains(&ch) =>
+                                            {
+                                                Some(ch)
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(ch) = valid_ch {
+                                            out.push(ch);
+                                            i = end;
+                                            continue;
+                                        } else {
+                                            undecodable += 1;
+                                            for &ch in &chars[i..end] {
+                                                out.push(ch);
+                                            }
+                                            i = end;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            } else if cp > 255 {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    out.push(ch);
+                                    i = end;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, undecodable)
+}
+
+/// Strip C0 control chars (except `\n`, `\r`, `\t`), DEL (`0x7F`), and ALL C1 control chars
+/// (`U+0080..=U+009F`) so no text API ever emits unprintable control codes.
+#[inline]
+pub(crate) fn strip_control_chars_c0_c1(s: String) -> String {
+    if !s.chars().any(|c| {
+        let u = c as u32;
+        u == 0x7f
+            || (u < 0x20 && !matches!(c, '\n' | '\r' | '\t'))
+            || (0x80..=0x9f).contains(&u)
+    }) {
+        return s;
+    }
+    s.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            u != 0x7f
+                && (u >= 0x20 || matches!(c, '\n' | '\r' | '\t'))
+                && !(0x80..=0x9f).contains(&u)
+        })
+        .collect()
+}
+
+/// Full font- and code-page-aware CAD text decoder returning `(decoded, undecodable_percent_codes, rebar_inferred_by_name)`.
+pub fn decode_cad_text_with_font_cp_rs(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+) -> (String, usize, bool) {
+    let legacy_enc = acadrust::io::dxf::code_page::encoding_from_code_page(code_page)
+        .unwrap_or_else(|| acadrust::io::dxf::code_page::LegacyEncoding::from(encoding_rs::WINDOWS_1252));
+    let reg = crate::shx_font::ShxFontRegistry::global_snapshot();
+    crate::decode_ctx::decode_cad_text_with_registry(
+        raw,
+        font_name,
+        code_page,
+        legacy_enc,
+        Some(&reg),
+    )
 }
 
 pub fn decode_cad_text_with_font_rs(raw: &str, font_name: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let mut s = raw
-        .replace("%%130", "Φ(Ⅰ)")
-        .replace("%%131", "Φ(Ⅱ)")
-        .replace("%%132", "Φ(Ⅲ)")
-        .replace("%%133", "Φ(Ⅳ)")
-        .replace("%%134", "Φ(R)");
-    // Raw SHX single-byte rebar codes (tssdeng/sjqy: 0x82=130..0x86=134)
-    // Only translate for Chinese engineering SHX / legacy CJK styles so Latin/English styles stay intact.
-    if is_cjk_engineering_font(font_name, raw) {
-        s = s
-            .replace('\u{0082}', "Φ(Ⅰ)")
-            .replace('\u{0083}', "Φ(Ⅱ)")
-            .replace('\u{0084}', "Φ(Ⅲ)")
-            .replace('\u{0085}', "Φ(Ⅳ)")
-            .replace('\u{0086}', "Φ(R)");
-    }
-    s = s
-        .replace("%%c", "Ø")
-        .replace("%%C", "Ø")
-        .replace("%%d", "°")
-        .replace("%%D", "°")
-        .replace("%%p", "±")
-        .replace("%%P", "±")
-        .replace("%%176", "°")
-        .replace("%%177", "±")
-        .replace("%%178", "²")
-        .replace("%%179", "³")
-        .replace("%%216", "Ø")
-        .replace("%%248", "ø")
-        .replace("%%%", "%")
-        .replace("%%u", "")
-        .replace("%%U", "")
-        .replace("%%o", "")
-        .replace("%%O", "");
-
-    // Decode \M+5XXXX (AutoCAD GBK / CP936 hex escapes) via encoding_rs::GB18030
-    if s.contains("\\M+5") || s.contains("\\m+5") {
-        let chars: Vec<char> = s.chars().collect();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < chars.len() {
-            if i + 7 < chars.len()
-                && chars[i] == '\\'
-                && (chars[i + 1] == 'M' || chars[i + 1] == 'm')
-                && chars[i + 2] == '+'
-                && chars[i + 3] == '5'
-            {
-                let hex: String = chars[i + 4..i + 8].iter().collect();
-                if let Ok(val) = u16::from_str_radix(&hex, 16) {
-                    let bytes = [(val >> 8) as u8, (val & 0xFF) as u8];
-                    let (decoded, _) = encoding_rs::GB18030.decode_without_bom_handling(&bytes);
-                    out.push_str(&decoded);
-                    i += 8;
-                    continue;
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        s = out;
-    }
-
-    // Decode \U+XXXX Unicode escapes
-    if s.contains("\\U+") || s.contains("\\u+") {
-        let chars: Vec<char> = s.chars().collect();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < chars.len() {
-            if i + 6 < chars.len()
-                && chars[i] == '\\'
-                && (chars[i + 1] == 'U' || chars[i + 1] == 'u')
-                && chars[i + 2] == '+'
-            {
-                let hex: String = chars[i + 3..i + 7].iter().collect();
-                if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                    if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
-                        i += 7;
-                        continue;
-                    }
-                }
-            }
-            out.push(chars[i]);
-            i += 1;
-        }
-        s = out;
-    }
-    if s.bytes()
-        .any(|b| b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t'))
-    {
-        s = s
-            .chars()
-            .filter(|&c| {
-                let u = c as u32;
-                u != 0x7f && (u >= 0x20 || c == '\n' || c == '\r' || c == '\t')
-            })
-            .collect();
-    }
-    s
+    crate::decode_ctx::DocDecodeCtx::default_western().decode_text(raw, font_name)
 }
 
 pub fn decode_cad_text_rs(raw: &str) -> String {
@@ -636,7 +705,7 @@ pub(crate) fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
     ocs_xy(t.normal.z, pt.x, pt.y)
 }
 
-fn map_unicode_superscript(s: &str) -> Option<String> {
+pub(crate) fn map_unicode_superscript(s: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
@@ -667,7 +736,7 @@ fn map_unicode_superscript(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn map_unicode_subscript(s: &str) -> Option<String> {
+pub(crate) fn map_unicode_subscript(s: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
@@ -827,150 +896,10 @@ pub fn strip_mtext_formatting(raw: &str) -> String {
 }
 
 pub fn strip_mtext_formatting_with_font(raw: &str, font_name: &str) -> String {
-    let decoded = decode_cad_text_with_font_rs(raw, font_name);
-    let chars: Vec<char> = decoded.chars().collect();
-    let mut out = String::with_capacity(decoded.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '{' || c == '}' {
-            i += 1;
-            continue;
-        }
-        // Raw CR/LF bytes inside binary DWG MTEXT are soft line-wraps (DXF writers strip them,
-        // preserving only explicit `\P` paragraph breaks). Drop soft wraps between CJK/punctuation
-        // and replace Latin-word--Latin-word soft wraps with a single space so DWG == DXF.
-        if c == '\r' || c == '\n' {
-            i += 1;
-            while i < chars.len() && (chars[i] == '\r' || chars[i] == '\n') {
-                i += 1;
-            }
-            if out.chars().last().is_some_and(|p| p.is_ascii_alphanumeric())
-                && chars.get(i).copied().is_some_and(|n| n.is_ascii_alphanumeric())
-            {
-                out.push(' ');
-            }
-            continue;
-        }
-        if c == '\\' && i + 1 < chars.len() {
-            let n = chars[i + 1];
-            match n {
-                'P' | 'p' => {
-                    if n == 'p' {
-                        // Paragraph property \px...;
-                        i += 2;
-                        while i < chars.len() && chars[i] != ';' {
-                            i += 1;
-                        }
-                        if i < chars.len() {
-                            i += 1;
-                        }
-                    } else {
-                        out.push('\n');
-                        i += 2;
-                    }
-                    continue;
-                }
-                '~' => {
-                    out.push(' ');
-                    i += 2;
-                    continue;
-                }
-                '\\' | '{' | '}' => {
-                    out.push(n);
-                    i += 2;
-                    continue;
-                }
-                'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {
-                    i += 2;
-                    continue;
-                }
-                'S' | 's' => {
-                    // Stacked fraction \Snum/den; or superscript \S3^ ; or subscript \S ^2; or tolerance \S+0.02^-0.02;
-                    i += 2;
-                    let start = i;
-                    while i < chars.len() && chars[i] != ';' {
-                        i += 1;
-                    }
-                    let frac: String = chars[start..i].iter().collect();
-                    let cleaned = if let Some((num, den)) = frac.split_once('^') {
-                        let nt = num.trim();
-                        let dt = den.trim();
-                        if dt.is_empty() {
-                            map_unicode_superscript(nt).unwrap_or_else(|| nt.to_string())
-                        } else if nt.is_empty() {
-                            map_unicode_subscript(dt).unwrap_or_else(|| dt.to_string())
-                        } else if let (Some(pos), Some(neg)) = (nt.strip_prefix('+'), dt.strip_prefix('-')) {
-                            if !pos.is_empty() && pos == neg {
-                                format!("±{}", pos)
-                            } else {
-                                format!("{}/{}", nt, dt)
-                            }
-                        } else {
-                            format!("{}/{}", nt, dt)
-                        }
-                    } else if let Some((num, den)) = frac.split_once('#') {
-                        let nt = num.trim();
-                        let dt = den.trim();
-                        if dt.is_empty() {
-                            map_unicode_superscript(nt).unwrap_or_else(|| nt.to_string())
-                        } else {
-                            format!("{}/{}", nt, dt)
-                        }
-                    } else {
-                        frac.trim().to_string()
-                    };
-                    // Prevent stacked tolerance gluing onto nominal diameter (e.g. `Ø201` + `0/-0.25` -> `Ø201 0/-0.25`, NOT `Ø2010/-0.25`!)
-                    if out.chars().last().is_some_and(|ch| ch.is_ascii_digit())
-                        && cleaned.chars().next().is_some_and(|ch| ch.is_ascii_digit())
-                    {
-                        out.push(' ');
-                    }
-                    out.push_str(&cleaned);
-                    if i < chars.len() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                'f' | 'F' | 'h' | 'H' | 'C' | 'c' | 'w' | 'W' | 't' | 'T' | 'q' | 'Q' | 'a'
-                | 'A' | 'n' | 'N' | 'x' | 'X' => {
-                    i += 2;
-                    while i < chars.len() && chars[i] != ';' {
-                        i += 1;
-                    }
-                    if i < chars.len() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(c);
-        i += 1;
+    if raw.is_empty() {
+        return String::new();
     }
-    // Collapse horizontal runs of whitespace while preserving \P line breaks cleanly
-    let mut lines: Vec<String> = Vec::new();
-    for raw_line in out.replace('\r', "").split('\n') {
-        let mut collapsed = String::with_capacity(raw_line.len());
-        let mut prev_ws = true;
-        for ch in raw_line.chars() {
-            if ch.is_whitespace() {
-                if !prev_ws {
-                    collapsed.push(' ');
-                    prev_ws = true;
-                }
-            } else {
-                collapsed.push(ch);
-                prev_ws = false;
-            }
-        }
-        let trimmed = collapsed.trim();
-        if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
-        }
-    }
-    lines.join("\n")
+    crate::decode_ctx::DocDecodeCtx::default_western().strip_mtext(raw, font_name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,8 +1177,16 @@ fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
     }
 
     let ole_limit = max_ole_bytes();
-    const MAX_DECLARED_COUNT: i64 = 1_000_000;
     const MAX_LTYPE_ELEMS: i64 = 100_000;
+    const MAX_DXF_FILE_BYTES: u64 = 512 * 1024 * 1024;
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > MAX_DXF_FILE_BYTES {
+            return Err(format!(
+                "ResourceLimitExceeded: DXF file size ({} bytes) exceeds safety limit ({MAX_DXF_FILE_BYTES})",
+                meta.len()
+            ));
+        }
+    }
 
     let mut cur_kind = String::new();
     let mut cur_ole_bytes: usize = 0;
@@ -1303,15 +1240,14 @@ fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
                         }
                     }
                 }
-            } else if (cur_kind == "ACAD_TABLE"
-                || cur_kind == "TABLECONTENT"
-                || cur_kind.starts_with("ACDBASSOC"))
-                && matches!(code, 90 | 91 | 92 | 94)
-            {
+            } else if cur_kind.starts_with("ACDBASSOC") && code == 90 {
+                // Guard against associative-network count bombs (e.g. 500M) without ever rejecting
+                // legitimate `ACAD_TABLE` / `TABLECONTENT` integer cell values (group 91/92).
+                const MAX_ASSOC_COUNT: i64 = 50_000_000;
                 if let Ok(cnt) = val.parse::<i64>() {
-                    if cnt > MAX_DECLARED_COUNT {
+                    if cnt > MAX_ASSOC_COUNT {
                         return Err(format!(
-                            "ResourceLimitExceeded: declared element count ({cnt}) in DXF {cur_kind} (group {code}) exceeds safety limit ({MAX_DECLARED_COUNT})"
+                            "ResourceLimitExceeded: {cur_kind} declared count ({cnt}) exceeds safety limit ({MAX_ASSOC_COUNT})"
                         ));
                     }
                 }
@@ -1346,8 +1282,19 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
 
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), String> {
         if ext == "dwg" {
-            let mut r = DwgReader::from_file(path).map_err(|e| format!("{e}"))?;
+            let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
+            let opts = acadrust::io::dwg::DwgReadOptions::failsafe()
+                .with_max_decompressed_bytes(max_dwg_bytes);
+            let mut r = DwgReader::from_file_with_options(path, opts).map_err(|e| format!("{e}"))?;
             let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
+            if (out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0)
+                && !out.stats.has_usable_drawing_data()
+            {
+                return Err(format!(
+                    "DwgRecoveryFailed: no usable drawing data ({} skipped, {} errors)",
+                    out.stats.skipped_source_records, out.stats.recovered_errors
+                ));
+            }
             Ok((
                 out.document,
                 out.stats.skipped_source_records,
@@ -1455,6 +1402,7 @@ const TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 pub struct CachedCadDoc {
     pub doc: Arc<CadDocument>,
     pub probe: ProbeInfo,
+    pub decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
 }
 
 pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
@@ -1474,12 +1422,60 @@ pub(crate) fn estimate_doc_bytes(file_size_bytes: u64, entity_count: usize) -> u
     by_file.max(by_entities)
 }
 
+pub(crate) fn file_cas_fingerprint(meta: &fs::Metadata) -> (u64, u64, u64, u128) {
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    (dev, ino, size, mtime_ns)
+}
+
+const FULL_CAS_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Streaming full-file 128-bit content hash via `xxhash-rust` (`XXH3-128`, reads EVERY byte).
+/// Used as Level-2 CAS verification when `(dev, ino, mtime_ns)` changes with identical `size`
+/// (e.g., `os.utime()` / `touch` without content change vs in-place same-size byte edits).
+pub(crate) fn compute_full_file_cas_hash(path: &Path, size: u64) -> Option<[u64; 2]> {
+    if size > FULL_CAS_HASH_MAX_BYTES {
+        return None;
+    }
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 65536];
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut total: u64 = 0;
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if total != size {
+        return None;
+    }
+    let d128 = hasher.digest128();
+    Some([d128 as u64, (d128 >> 64) as u64])
+}
+
 struct DocCacheEntry {
     canon_path: String,
     raw_path: String,
+    dev: u64,
+    ino: u64,
     size: u64,
     mtime_ns: u128,
-    fingerprint: u64,
+    content_hash: Option<[u64; 2]>,
     est_bytes: usize,
     cached: Arc<CachedCadDoc>,
 }
@@ -1499,31 +1495,50 @@ impl DocLruCache {
         self.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.est_bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_matching(
         &mut self,
-        path: &Path,
         path_str: &str,
         canon_path: &str,
+        dev: u64,
+        ino: u64,
         size: u64,
         mtime_ns: u128,
+        probe_cas_hash: impl FnOnce() -> Option<[u64; 2]>,
     ) -> Option<Arc<CachedCadDoc>> {
-        let idx = self.entries.iter().position(|e| {
-            (e.canon_path == canon_path || e.raw_path == path_str) && e.size == size
-        })?;
-        if self.entries[idx].mtime_ns == mtime_ns {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.canon_path == canon_path || e.raw_path == path_str)?;
+        // Level-1 stat fast-path: identical (dev, ino, size, mtime_ns) -> 0-I/O hit
+        let stat_hit = {
+            let e = &self.entries[idx];
+            e.dev == dev && e.ino == ino && e.size == size && e.mtime_ns == mtime_ns
+        };
+        if stat_hit {
             let entry = self.entries.remove(idx);
             let out = Arc::clone(&entry.cached);
             self.entries.push(entry);
             return Some(out);
         }
-        let fp = fast_file_fingerprint(path, size);
-        if fp == self.entries[idx].fingerprint {
-            let mut entry = self.entries.remove(idx);
-            entry.mtime_ns = mtime_ns;
-            let out = Arc::clone(&entry.cached);
-            self.entries.push(entry);
-            return Some(out);
+        // Level-2 full-file CAS verification: if size matches and every byte matches the full
+        // 128-bit content hash (zero sampling blind spots), refresh metadata and keep cache hot.
+        if self.entries[idx].size == size {
+            if let Some(cached_h) = self.entries[idx].content_hash {
+                if let Some(cur_h) = probe_cas_hash() {
+                    if cur_h == cached_h {
+                        let mut entry = self.entries.remove(idx);
+                        entry.dev = dev;
+                        entry.ino = ino;
+                        entry.mtime_ns = mtime_ns;
+                        let out = Arc::clone(&entry.cached);
+                        self.entries.push(entry);
+                        return Some(out);
+                    }
+                }
+            }
         }
+        self.entries.remove(idx);
         None
     }
 
@@ -1538,6 +1553,11 @@ impl DocLruCache {
         }
         if budget_bytes == 0 {
             evicted.extend(self.entries.drain(..));
+            return evicted;
+        }
+        // Refuse to pin an over-budget mega-drawing into the global cache.
+        if entry.est_bytes > budget_bytes {
+            evicted.push(entry);
             return evicted;
         }
         while !self.entries.is_empty()
@@ -1570,30 +1590,6 @@ pub(crate) fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn fast_file_fingerprint(path: &Path, size: u64) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325 ^ size;
-    let Ok(mut f) = File::open(path) else {
-        return h;
-    };
-    let mut buf = [0u8; 16384];
-    let offsets: [u64; 3] = if size <= 49152 {
-        [0, size / 2, size.saturating_sub(16384)]
-    } else {
-        [0, size / 2, size - 16384]
-    };
-    for &off in &offsets {
-        if f.seek(SeekFrom::Start(off)).is_ok() {
-            if let Ok(n) = f.read(&mut buf) {
-                for &b in &buf[..n] {
-                    h ^= b as u64;
-                    h = h.wrapping_mul(0x100000001b3);
-                }
-            }
-        }
-    }
-    h
-}
-
 pub fn clear_cad_doc_cache() {
     let evicted = CORE_DOC_CACHE
         .get()
@@ -1611,33 +1607,33 @@ pub fn clear_cad_doc_cache() {
 pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>, bool), String> {
     let path = Path::new(path_str);
     let meta = fs::metadata(path).map_err(|_| format!("FileNotFound: {}", path.display()))?;
-    let size = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let (dev, ino, size, mtime_ns) = file_cas_fingerprint(&meta);
     let canon_path = fs::canonicalize(path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path_str.to_string());
 
     let budget_bytes = parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB);
     let cell = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
+    let mut computed_hash: Option<[u64; 2]> = None;
     if budget_bytes > 0 {
         if let Ok(mut guard) = cell.lock() {
-            if let Some(hit) = guard.get_matching(path, path_str, &canon_path, size, mtime_ns) {
+            if let Some(hit) = guard.get_matching(path_str, &canon_path, dev, ino, size, mtime_ns, || {
+                computed_hash = compute_full_file_cas_hash(path, size);
+                computed_hash
+            }) {
                 return Ok((hit, true));
             }
         }
     }
 
-    let fp = fast_file_fingerprint(path, size);
     let (doc, probe) = load_cad_doc(path)?;
+    let content_hash = computed_hash.or_else(|| compute_full_file_cas_hash(path, size));
     let est_bytes = estimate_doc_bytes(size, doc.entities().count());
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
     let cached = Arc::new(CachedCadDoc {
         doc: Arc::new(doc),
         probe,
+        decode_ctx,
     });
     let evicted = if budget_bytes == 0 {
         cell.lock()
@@ -1649,9 +1645,11 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
             DocCacheEntry {
                 canon_path,
                 raw_path: path_str.to_string(),
+                dev,
+                ino,
                 size,
                 mtime_ns,
-                fingerprint: fp,
+                content_hash,
                 est_bytes,
                 cached: Arc::clone(&cached),
             },
@@ -1742,6 +1740,39 @@ pub fn rot_xy(x: f64, y: f64, cos_a: f64, sin_a: f64) -> (f64, f64) {
     (x * cos_a - y * sin_a, x * sin_a + y * cos_a)
 }
 
+/// Canonical 2D affine matrix composition for an `Insert` entity inside a parent `[a, b, c, d, tx, ty]`
+/// frame, delegated directly to the single SE(3) `transform::Mat4` chain.
+#[inline]
+pub(crate) fn compose_insert_mat_2d(
+    parent: [f64; 6],
+    ins: &acadrust::entities::Insert,
+    br: &acadrust::tables::BlockRecord,
+) -> [f64; 6] {
+    crate::transform::Mat4::from_affine2d(parent)
+        .child_insert_matrix(ins, br.base_point, 0, 0, None)
+        .to_affine2d()
+}
+
+/// Compute scale-adaptive GD&T `TOLERANCE` (FCF) text height from `$DIMTXT * $DIMSCALE`
+/// (falling back to `$INSUNITS`-scaled 2.5 mm without any hardcoded millimeter floor).
+#[inline]
+pub(crate) fn tolerance_text_height_world(doc: &CadDocument) -> f64 {
+    let raw_txt = doc.header.dim_text_height.abs();
+    let raw_scale = doc.header.dim_scale.abs();
+    let dim_scale = if raw_scale.is_finite() && raw_scale > 1e-9 {
+        raw_scale
+    } else {
+        1.0
+    };
+    if raw_txt.is_finite() && raw_txt > 1e-6 {
+        return (raw_txt * dim_scale).max(1e-5);
+    }
+    let unit_default = DrawingScaleContext::insunits_scale_to_mm(doc.header.insertion_units)
+        .map(|mm_per_unit| 2.5 / mm_per_unit)
+        .unwrap_or(2.5);
+    (unit_default * dim_scale).max(1e-5)
+}
+
 pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
     if normal_z < -0.999 {
         (-x, y)
@@ -1751,39 +1782,10 @@ pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
 }
 
 /// Full AutoCAD Arbitrary Axis Algorithm: map an OCS point `(x, y, elevation)` with
-/// extrusion `normal` to 2D world `(wx, wy)` (fast-pathing standard `(0, 0, ±1)` normals).
+/// extrusion `normal` to 2D world `(wx, wy)`, delegated to `transform::ocs_to_wcs_2d`.
 #[inline]
 pub fn ocs_to_wcs_xy(normal: acadrust::types::Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
-    let nx = normal.x;
-    let ny = normal.y;
-    let nz = normal.z;
-    if nx.abs() < 1e-6 && ny.abs() < 1e-6 {
-        return ocs_xy(nz, x, y);
-    }
-    let len_sq = nx * nx + ny * ny + nz * nz;
-    if !len_sq.is_finite() || len_sq <= 1e-18 {
-        return (x, y);
-    }
-    let inv = 1.0 / len_sq.sqrt();
-    let (azx, azy, azz) = (nx * inv, ny * inv, nz * inv);
-    let (rx, ry, rz) = if azx.abs() < (1.0 / 64.0) && azy.abs() < (1.0 / 64.0) {
-        (0.0, 1.0, 0.0)
-    } else {
-        (0.0, 0.0, 1.0)
-    };
-    let ax0 = ry * azz - rz * azy;
-    let ay0 = rz * azx - rx * azz;
-    let az0 = rx * azy - ry * azx;
-    let alen = (ax0 * ax0 + ay0 * ay0 + az0 * az0).sqrt();
-    if alen <= 1e-12 {
-        return ocs_xy(nz, x, y);
-    }
-    let (axx, axy, axz) = (ax0 / alen, ay0 / alen, az0 / alen);
-    let ayx = azy * axz - azz * axy;
-    let ayy = azz * axx - azx * axz;
-    let wx = x * axx + y * ayx + elevation * azx;
-    let wy = x * axy + y * ayy + elevation * azy;
-    (wx, wy)
+    crate::transform::ocs_to_wcs_2d(normal, x, y, elevation)
 }
 
 /// Canonical entity type label for text recovered from `ACAD_PROXY_ENTITY` AcGi streams.
@@ -1839,13 +1841,13 @@ pub(crate) fn push_ocs_bulge_segment(
     }
 }
 
-/// Sample exact 2D WCS boundary points for a `HATCH` entity without inflating partial circular
-/// or elliptic arcs into full `center ± radius` circles.
-pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f64, f64)> {
+/// Sample exact 2D WCS boundary loops for a `HATCH` entity (one contour per non-degenerate boundary
+/// path), without inflating partial circular or elliptic arcs into full `center ± radius` circles.
+pub(crate) fn hatch_boundary_loops_2d(h: &acadrust::entities::Hatch) -> Vec<Vec<(f64, f64)>> {
     use acadrust::entities::BoundaryEdge;
     use std::f64::consts::TAU;
 
-    let mut pts: Vec<(f64, f64)> = Vec::new();
+    let mut loops: Vec<Vec<(f64, f64)>> = Vec::with_capacity(h.paths.len());
 
     for path in &h.paths {
         let mut path_pts: Vec<(f64, f64)> = Vec::new();
@@ -1936,14 +1938,8 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
                     }
                 }
                 BoundaryEdge::Spline(sp) => {
-                    if !sp.control_points.is_empty() {
-                        for p in &sp.control_points {
-                            push_ocs(p.x, p.y);
-                        }
-                    } else {
-                        for p in &sp.fit_points {
-                            push_ocs(p.x, p.y);
-                        }
+                    for (sx, sy) in crate::curves::eval_hatch_spline_edge_2d(sp) {
+                        push_ocs(sx, sy);
                     }
                 }
             }
@@ -1963,12 +1959,18 @@ pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f6
             px1 = px1.max(x);
             py1 = py1.max(y);
         }
-        if (px1 - px0).abs() <= 1e-9 && (py1 - py0).abs() <= 1e-9 {
+        if (px1 - px0).abs() <= 1e-15 && (py1 - py0).abs() <= 1e-15 {
             continue;
         }
-        pts.extend(path_pts);
+        loops.push(path_pts);
     }
-    pts
+    loops
+}
+
+/// Sample exact 2D WCS boundary points for a `HATCH` entity without inflating partial circular
+/// or elliptic arcs into full `center ± radius` circles.
+pub(crate) fn hatch_boundary_points_2d(h: &acadrust::entities::Hatch) -> Vec<(f64, f64)> {
+    hatch_boundary_loops_2d(h).into_iter().flatten().collect()
 }
 
 pub fn dxftype_name(e: &EntityType) -> &'static str {
@@ -2024,7 +2026,11 @@ pub fn collect_layouts(doc: &CadDocument) -> Vec<(String, Handle)> {
             layouts.push((ly.tab_order, ly.name.clone(), ly.block_record));
         }
     }
-    layouts.sort_by_key(|(ord, _, _)| *ord);
+    layouts.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.value().cmp(&b.2.value()))
+    });
     if layouts.is_empty() {
         if let Some(br) = doc.block_records.get("*Model_Space") {
             layouts.push((0, "Model".to_string(), br.handle));
@@ -2080,6 +2086,24 @@ pub fn resolve_active_layout<'a>(
     layout_arg: &str,
     layer_states: &HashMap<String, LayerState>,
 ) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>), String> {
+    let (n, h, ents, summaries, _reason) =
+        resolve_active_layout_with_reason(doc, layout_arg, layer_states)?;
+    Ok((n, h, ents, summaries))
+}
+
+/// Protocol-first active layout selection (`$TILEMODE` + `*Paper_Space` block record) with
+/// explicit `layout_selection_reason` provenance:
+/// - Explicit `--layout` -> `"explicit_arg"`
+/// - `$TILEMODE=1` (`doc.header.show_model_space == true`) -> `"tilemode_1_model"` (never overridden
+///   by aspect-ratio heuristics when Model has visible entities; falls back to active PaperSpace only
+///   when Model is completely empty).
+/// - `$TILEMODE=0` (`doc.header.show_model_space == false`) -> layout owning `*Paper_Space`
+///   (`"tilemode_0_active_paperspace"`), falling back to richest non-Model layout.
+pub fn resolve_active_layout_with_reason<'a>(
+    doc: &'a CadDocument,
+    layout_arg: &str,
+    layer_states: &HashMap<String, LayerState>,
+) -> Result<(String, Handle, Vec<&'a EntityType>, Vec<LayoutSummary>, String), String> {
     let all_layouts = collect_layouts(doc);
     let mut summaries = Vec::with_capacity(all_layouts.len());
     let mut cached_ents: Vec<(String, Handle, Vec<&'a EntityType>, usize, usize)> = Vec::new();
@@ -2116,88 +2140,143 @@ pub fn resolve_active_layout<'a>(
     if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
         for (raw_name, br_h, ents, _, _) in cached_ents {
             if raw_name == layout_arg || decode_cad_text_rs(&raw_name) == layout_arg {
-                return Ok((raw_name, br_h, ents, summaries));
+                return Ok((raw_name, br_h, ents, summaries, "explicit_arg".to_string()));
             }
         }
         let avail: Vec<String> = summaries.iter().map(|s| s.name.clone()).collect();
         return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
     }
 
-    // Auto selection:
-    // 1. If Model has zero annotations and a PaperSpace layout has >10 entities, pick the richest PaperSpace.
-    // 2. Hybrid draft-in-Model + plotted-sheet-in-PaperSpace heuristic: if Model has an extreme
-    //    aspect ratio (>3.5, e.g. scattered side-by-side drafts without a standard sheet border)
-    //    AND a PaperSpace layout has at least one active non-paper VIEWPORT plus >=10 visible
-    //    PaperSpace entities (title block / border) with >=4 annotations, prefer that PaperSpace sheet.
     let model_idx = cached_ents
         .iter()
         .position(|(n, _, _, _, _)| n.eq_ignore_ascii_case("Model"));
+    let active_ps_handle = doc.block_records.get("*Paper_Space").map(|br| br.handle);
+    let active_ps_idx = active_ps_handle.and_then(|ps_h| {
+        cached_ents
+            .iter()
+            .position(|(n, bh, _, _, _)| !n.eq_ignore_ascii_case("Model") && *bh == ps_h)
+    });
+
+    if !doc.header.show_model_space {
+        // Protocol `$TILEMODE=0`: PaperSpace is active; prefer the layout bound to `*Paper_Space`.
+        if let Some(ps_i) = active_ps_idx {
+            if cached_ents[ps_i].3 > 0 || model_idx.is_none() {
+                let (n, bh, ents, _, _) = cached_ents.swap_remove(ps_i);
+                return Ok((
+                    n,
+                    bh,
+                    ents,
+                    summaries,
+                    "tilemode_0_active_paperspace".to_string(),
+                ));
+            }
+        }
+        if let Some((best_i, _)) = cached_ents
+            .iter()
+            .enumerate()
+            .filter(|(i, (_, _, _, vis, _))| Some(*i) != model_idx && *vis > 0)
+            .max_by_key(|(_, (_, _, _, vis, _))| *vis)
+        {
+            let (n, bh, ents, _, _) = cached_ents.swap_remove(best_i);
+            return Ok((
+                n,
+                bh,
+                ents,
+                summaries,
+                "tilemode_0_fallback_paperspace".to_string(),
+            ));
+        }
+    }
+
+    // Protocol `$TILEMODE=1` (Model active): honor Model directly whenever it has visible entities.
     if let Some(mi) = model_idx {
-        if cached_ents[mi].4 == 0 {
+        if cached_ents[mi].3 == 0 {
+            if let Some(ps_i) = active_ps_idx {
+                if cached_ents[ps_i].3 > 0 {
+                    let (n, bh, ents, _, _) = cached_ents.swap_remove(ps_i);
+                    return Ok((
+                        n,
+                        bh,
+                        ents,
+                        summaries,
+                        "empty_model_fallback_active_paperspace".to_string(),
+                    ));
+                }
+            }
             if let Some((best_i, _)) = cached_ents
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != mi)
-                .max_by_key(|(_, (_, _, ents, _, _))| ents.len())
-            {
-                if cached_ents[best_i].2.len() > 10 {
-                    let (n, h, ents, _, _) = cached_ents.swap_remove(best_i);
-                    return Ok((n, h, ents, summaries));
-                }
-            }
-        } else {
-            let best_ps_sheet = cached_ents
-                .iter()
-                .enumerate()
-                .filter(|(i, (_, _, ents, vis, ann))| {
-                    if *i == mi || *vis < 10 || *ann < 4 {
-                        return false;
-                    }
-                    ents.iter().any(|e| match e {
-                        EntityType::Viewport(vp) => {
-                            vp.id != 1
-                                && vp.width.abs() > 1e-3
-                                && vp.height.abs() > 1e-3
-                                && vp.view_height.abs() > 1e-3
-                        }
-                        _ => false,
-                    })
-                })
+                .filter(|(i, (_, _, _, vis, _))| *i != mi && *vis > 0)
                 .max_by_key(|(_, (_, _, _, vis, _))| *vis)
-                .map(|(i, _)| i);
-
-            if let Some(ps_i) = best_ps_sheet {
-                let blk_bboxes = compute_block_bboxes(doc, layer_states);
-                let mut m_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
-                for &e in &cached_ents[mi].2 {
-                    if !entity_is_visible(e, layer_states) {
-                        continue;
-                    }
-                    if let Some(b) = entity_bbox_rotated(doc, e, &blk_bboxes, 1.0, 0.0, false) {
-                        m_boxes.push(b);
-                    }
-                }
-                if let Some(m_bb) = compute_smart_bbox_rs(&m_boxes) {
-                    let w = m_bb.width.abs();
-                    let h = m_bb.height.abs();
-                    if w > 1e-6 && h > 1e-6 {
-                        let ar = (w / h).max(h / w);
-                        if ar > 3.5 {
-                            let (n, bh, ents, _, _) = cached_ents.swap_remove(ps_i);
-                            return Ok((n, bh, ents, summaries));
-                        }
-                    }
-                }
+            {
+                let (n, bh, ents, _, _) = cached_ents.swap_remove(best_i);
+                return Ok((
+                    n,
+                    bh,
+                    ents,
+                    summaries,
+                    "empty_model_fallback_paperspace".to_string(),
+                ));
             }
         }
         let (n, h, ents, _, _) = cached_ents.swap_remove(mi);
-        return Ok((n, h, ents, summaries));
+        return Ok((n, h, ents, summaries, "tilemode_1_model".to_string()));
     }
 
     if let Some((n, h, ents, _, _)) = cached_ents.into_iter().next() {
-        return Ok((n, h, ents, summaries));
+        return Ok((n, h, ents, summaries, "first_available_layout".to_string()));
     }
     Err("No layouts found in CAD document".to_string())
+}
+
+/// Measure-specific layout resolution (`v5 §2`, user-approved Scheme A):
+/// - Explicit `--layout <name>` -> honors `<name>` (`"explicit_arg"`).
+/// - `auto` / empty -> defaults to `"Model"` whenever Model has visible entities (or no non-Model
+///   layout has visible entities), with `layout_selection_reason = "measure_defaults_to_model_space"`
+///   and `active_layout_per_tilemode` recording what `$TILEMODE` would select.
+/// - Pure PaperSpace drawings (Model completely empty, PaperSpace non-empty) fall back to the
+///   `$TILEMODE` PaperSpace layout (`"measure_fallback_empty_model"`).
+pub fn resolve_measure_layout_with_reason(
+    doc: &CadDocument,
+    layout_arg: &str,
+    layer_states: &HashMap<String, LayerState>,
+) -> Result<(String, String, Option<String>), String> {
+    let (tilemode_raw, _tm_h, _tm_ents, summaries, _tm_reason) =
+        resolve_active_layout_with_reason(doc, "auto", layer_states)?;
+    let tilemode_decoded = Some(decode_cad_text_rs(&tilemode_raw));
+
+    if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
+        let (raw_explicit, _, _, _, _) =
+            resolve_active_layout_with_reason(doc, layout_arg, layer_states)?;
+        return Ok((raw_explicit, "explicit_arg".to_string(), tilemode_decoded));
+    }
+
+    let model_summary = summaries
+        .iter()
+        .find(|s| s.raw_name.eq_ignore_ascii_case("Model"));
+    let any_non_model_vis = summaries
+        .iter()
+        .any(|s| !s.raw_name.eq_ignore_ascii_case("Model") && s.entities > 0);
+
+    if let Some(ms) = model_summary {
+        if ms.entities > 0 || !any_non_model_vis {
+            return Ok((
+                ms.raw_name.clone(),
+                "measure_defaults_to_model_space".to_string(),
+                tilemode_decoded,
+            ));
+        }
+        return Ok((
+            tilemode_raw,
+            "measure_fallback_empty_model".to_string(),
+            tilemode_decoded,
+        ));
+    }
+    Ok((
+        tilemode_raw,
+        "measure_fallback_no_model".to_string(),
+        tilemode_decoded,
+    ))
 }
 
 pub fn detect_ucs_deg(
@@ -2409,16 +2488,21 @@ pub(crate) fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[
         AttachmentPoint::BottomCenter => (0.5, 0.0),
         AttachmentPoint::BottomRight => (1.0, 0.0),
     };
-    let raw_w = estimate_cad_text_width(trimmed, h, eff_wf).max(h * 0.25);
-    let vis_w = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        raw_w.min(m.rectangle_width)
+    let raw_lines: Vec<&str> = trimmed.lines().collect();
+    let max_line_w = raw_lines
+        .iter()
+        .map(|l| estimate_cad_text_width(l.trim(), h, eff_wf))
+        .fold(0.0_f64, f64::max)
+        .max(h * 0.25);
+    let (vis_w, n_lines) = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
+        let mut wrapped = 0usize;
+        for l in &raw_lines {
+            let lw = estimate_cad_text_width(l.trim(), h, eff_wf);
+            wrapped += ((lw / m.rectangle_width).ceil() as usize).max(1);
+        }
+        (max_line_w.min(m.rectangle_width), wrapped.max(1))
     } else {
-        raw_w
-    };
-    let n_lines = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        ((raw_w / m.rectangle_width).ceil() as usize).max(trimmed.lines().count().max(1))
-    } else {
-        trimmed.lines().count().max(1)
+        (max_line_w, raw_lines.len().max(1))
     };
     let total_h = (n_lines as f64) * h * 1.25;
     let lx0 = -align_x * vis_w;
@@ -2427,8 +2511,7 @@ pub(crate) fn mtext_visual_corners_2d(m: &acadrust::entities::MText) -> Option<[
     let ly1 = (1.0 - align_y) * total_h;
     let cr = m.rotation.cos();
     let sr = m.rotation.sin();
-    let ox = m.insertion_point.x;
-    let oy = m.insertion_point.y;
+    let (ox, oy) = ocs_to_wcs_xy(m.normal, m.insertion_point.x, m.insertion_point.y, m.insertion_point.z);
     Some([
         (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
         (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
@@ -2844,30 +2927,126 @@ pub(crate) fn dimension_bbox_points_2d(
     dim_ent: &EntityType,
     d: &acadrust::entities::Dimension,
 ) -> Vec<(f64, f64)> {
+    use acadrust::entities::Dimension;
     let base = d.base();
-    let (tx, ty) = ocs_xy(base.normal.z, base.text_middle_point.x, base.text_middle_point.y);
-    let mut pts = Vec::with_capacity(16);
-    if coord_is_valid(tx) && coord_is_valid(ty) {
-        pts.push((tx, ty));
+    let mut pts = Vec::with_capacity(24);
+    let mut push_valid = |x: f64, y: f64| {
+        if coord_is_valid(x) && coord_is_valid(y) {
+            pts.push((x, y));
+        }
+    };
+
+    // 1. Text middle point (OCS -> WCS)
+    let (tx, ty) = ocs_to_wcs_xy(
+        base.normal,
+        base.text_middle_point.x,
+        base.text_middle_point.y,
+        base.text_middle_point.z,
+    );
+    push_valid(tx, ty);
+
+    // 2. All subtype geometric definition points (DXF groups 10/13/14/15/16)
+    let mut push_vec3 = |v: acadrust::types::Vector3| {
+        push_valid(v.x, v.y);
+    };
+    match d {
+        Dimension::Linear(dl) => {
+            push_vec3(dl.first_point);
+            push_vec3(dl.second_point);
+            push_vec3(dl.definition_point);
+        }
+        Dimension::Aligned(da) => {
+            push_vec3(da.first_point);
+            push_vec3(da.second_point);
+            push_vec3(da.definition_point);
+        }
+        Dimension::Radius(dr) => {
+            push_vec3(dr.angle_vertex);
+            push_vec3(dr.definition_point);
+        }
+        Dimension::Diameter(dd) => {
+            push_vec3(dd.angle_vertex);
+            push_vec3(dd.definition_point);
+        }
+        Dimension::Angular2Ln(da2) => {
+            push_vec3(da2.first_point);
+            push_vec3(da2.second_point);
+            push_vec3(da2.angle_vertex);
+            push_vec3(da2.dimension_arc);
+            push_vec3(da2.definition_point);
+        }
+        Dimension::Angular3Pt(da3) => {
+            push_vec3(da3.first_point);
+            push_vec3(da3.second_point);
+            push_vec3(da3.angle_vertex);
+            push_vec3(da3.definition_point);
+        }
+        Dimension::Ordinate(do_) => {
+            push_vec3(do_.feature_location);
+            push_vec3(do_.leader_endpoint);
+        }
+        Dimension::Arc(da) => {
+            push_vec3(da.first_extension_point);
+            push_vec3(da.second_extension_point);
+            push_vec3(da.definition_point);
+            push_vec3(da.first_leader_point);
+            push_vec3(da.second_leader_point);
+        }
+        Dimension::LargeRadial(dlr) => {
+            push_vec3(dlr.chord_point);
+            push_vec3(dlr.definition_point);
+            push_vec3(dlr.jog_point);
+        }
     }
-    let dx = base.definition_point.x;
-    let dy = base.definition_point.y;
-    let def_is_origin_sentinel = dx.abs() <= 1e-6
-        && dy.abs() <= 1e-6
-        && (tx.abs() > 1e-3 || ty.abs() > 1e-3);
-    if !def_is_origin_sentinel && coord_is_valid(dx) && coord_is_valid(dy) {
-        pts.push((dx, dy));
-    }
-    if crate::rich_ir::explode_bridge::is_blockless_dimension(doc, dim_ent) {
+
+    // 3. Anonymous `*D` block geometry (when present) OR blockless exploded geometry
+    let bname = base.block_name.trim();
+    if !bname.is_empty() {
+        if let Some(dbr) = doc.block_records.get(bname) {
+            let ox = base.insertion_point.x - dbr.base_point.x;
+            let oy = base.insertion_point.y - dbr.base_point.y;
+            let shift_x = if ox.is_finite() { ox } else { 0.0 };
+            let shift_y = if oy.is_finite() { oy } else { 0.0 };
+            for &bh in dbr.entity_handles.iter().take(256) {
+                let Some(be) = doc.get_entity(bh) else {
+                    continue;
+                };
+                if be.common().invisible {
+                    continue;
+                }
+                match be {
+                    EntityType::Text(t) => {
+                        if let Some(corners) = text_visual_corners_2d(t) {
+                            for (cx, cy) in corners {
+                                push_valid(cx + shift_x, cy + shift_y);
+                            }
+                        }
+                    }
+                    EntityType::MText(m) => {
+                        if let Some(corners) = mtext_visual_corners_2d(m) {
+                            for (cx, cy) in corners {
+                                push_valid(cx + shift_x, cy + shift_y);
+                            }
+                        }
+                    }
+                    EntityType::Point(_) => {
+                        // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
+                    }
+                    _ => {
+                        if let Some((bx0, by0, bx1, by1)) = entity_raw_bbox_2d(be) {
+                            push_valid(bx0 + shift_x, by0 + shift_y);
+                            push_valid(bx1 + shift_x, by1 + shift_y);
+                        }
+                    }
+                }
+            }
+        }
+    } else if crate::rich_ir::explode_bridge::is_blockless_dimension(doc, dim_ent) {
         for sub in crate::rich_ir::explode_bridge::explode_blockless_dimension(doc, dim_ent) {
             match sub {
                 EntityType::Line(ln) => {
-                    if coord_is_valid(ln.start.x) && coord_is_valid(ln.start.y) {
-                        pts.push((ln.start.x, ln.start.y));
-                    }
-                    if coord_is_valid(ln.end.x) && coord_is_valid(ln.end.y) {
-                        pts.push((ln.end.x, ln.end.y));
-                    }
+                    push_valid(ln.start.x, ln.start.y);
+                    push_valid(ln.end.x, ln.end.y);
                 }
                 EntityType::Solid(so) => {
                     for v in [
@@ -2876,12 +3055,29 @@ pub(crate) fn dimension_bbox_points_2d(
                         so.third_corner,
                         so.fourth_corner,
                     ] {
-                        if coord_is_valid(v.x) && coord_is_valid(v.y) {
-                            pts.push((v.x, v.y));
+                        push_valid(v.x, v.y);
+                    }
+                }
+                EntityType::Text(t) => {
+                    if let Some(corners) = text_visual_corners_2d(&t) {
+                        for (cx, cy) in corners {
+                            push_valid(cx, cy);
                         }
                     }
                 }
-                _ => {}
+                EntityType::MText(m) => {
+                    if let Some(corners) = mtext_visual_corners_2d(&m) {
+                        for (cx, cy) in corners {
+                            push_valid(cx, cy);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some((bx0, by0, bx1, by1)) = entity_raw_bbox_2d(&sub) {
+                        push_valid(bx0, by0);
+                        push_valid(bx1, by1);
+                    }
+                }
             }
         }
     }
@@ -2900,13 +3096,6 @@ fn transform_insert_local_box_rotated(
     if !do_rot {
         return transform_insert_local_box(doc, ins, blk_box, xclip_map);
     }
-    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let sx = mir * ins.x_scale();
-    let sy = ins.y_scale();
-    let eff_rot = mir * ins.rotation;
-    let cr = eff_rot.cos();
-    let sr = eff_rot.sin();
-    let (ix, iy) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
     let cols = ins.column_count.max(1).min(200) as usize;
     let rows = ins.row_count.max(1).min(200) as usize;
     let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
@@ -2919,23 +3108,17 @@ fn transform_insert_local_box_rotated(
     let mut any = false;
 
     if let Some((bx0, by0, bx1, by1)) = blk_box {
-        let (bpx, bpy) = doc
+        let base_pt = doc
             .block_records
             .get(&ins.block_name)
-            .map(|br| (br.base_point.x, br.base_point.y))
-            .unwrap_or((0.0, 0.0));
+            .map(|br| br.base_point)
+            .unwrap_or(acadrust::types::Vector3::ZERO);
         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
         for &r in row_idxs {
             for &c in col_idxs {
-                let gx = (c as f64) * ins.column_spacing;
-                let gy = (r as f64) * ins.row_spacing;
-                let ox = ix + gx * cr - gy * sr;
-                let oy = iy + gx * sr + gy * cr;
+                let m = crate::transform::Mat4::from_insert_cell(ins, base_pt, r as u16, c as u16, None);
                 for &(lx, ly) in &corners {
-                    let tx = (lx - bpx) * sx;
-                    let ty = (ly - bpy) * sy;
-                    let wx = ox + tx * cr - ty * sr;
-                    let wy = oy + tx * sr + ty * cr;
+                    let (wx, wy) = m.apply_xy(lx, ly);
                     let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
                     if rx.is_finite() && ry.is_finite() {
                         xmin = xmin.min(rx);
@@ -3013,13 +3196,6 @@ fn transform_insert_local_box(
     blk_box: Option<(f64, f64, f64, f64)>,
     xclip_map: Option<&XClipMap>,
 ) -> Option<(f64, f64, f64, f64)> {
-    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let sx = mir * ins.x_scale();
-    let sy = ins.y_scale();
-    let eff_rot = mir * ins.rotation;
-    let cr = eff_rot.cos();
-    let sr = eff_rot.sin();
-    let (ix, iy) = ocs_to_wcs_xy(ins.normal, ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
     let cols = ins.column_count.max(1).min(200) as usize;
     let rows = ins.row_count.max(1).min(200) as usize;
     let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
@@ -3032,23 +3208,17 @@ fn transform_insert_local_box(
     let mut any = false;
 
     if let Some((bx0, by0, bx1, by1)) = blk_box {
-        let (bpx, bpy) = doc
+        let base_pt = doc
             .block_records
             .get(&ins.block_name)
-            .map(|br| (br.base_point.x, br.base_point.y))
-            .unwrap_or((0.0, 0.0));
+            .map(|br| br.base_point)
+            .unwrap_or(acadrust::types::Vector3::ZERO);
         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
         for &r in row_idxs {
             for &c in col_idxs {
-                let gx = (c as f64) * ins.column_spacing;
-                let gy = (r as f64) * ins.row_spacing;
-                let ox = ix + gx * cr - gy * sr;
-                let oy = iy + gx * sr + gy * cr;
+                let m = crate::transform::Mat4::from_insert_cell(ins, base_pt, r as u16, c as u16, None);
                 for &(lx, ly) in &corners {
-                    let tx = (lx - bpx) * sx;
-                    let ty = (ly - bpy) * sy;
-                    let wx = ox + tx * cr - ty * sr;
-                    let wy = oy + tx * sr + ty * cr;
+                    let (wx, wy) = m.apply_xy(lx, ly);
                     if wx.is_finite() && wy.is_finite() {
                         xmin = xmin.min(wx);
                         ymin = ymin.min(wy);
@@ -3231,16 +3401,18 @@ pub(crate) fn compute_block_bboxes(
 pub struct XClipMap(pub HashMap<u64, bool>);
 
 impl XClipMap {
-    /// Build inverted-XClip lookup map in a single pass over `doc.objects.values()`.
+    /// Build inverted-XClip lookup map in a single pass over `doc.objects.values()`,
+    /// inspecting `ACAD_XREC_ROUNDTRIP`'s group `70` integer flag (`!= 0` => inverted).
     pub fn from_doc(doc: &CadDocument) -> Self {
         let mut inverted = HashMap::new();
         for obj in doc.objects.values() {
             if let ObjectType::Dictionary(d) = obj {
-                if d.entries
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP"))
-                {
-                    inverted.insert(d.owner.value(), true);
+                for (k, xh) in &d.entries {
+                    if k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP") {
+                        if crate::scene_ir::is_xrec_roundtrip_inverted(doc, *xh) {
+                            inverted.insert(d.owner.value(), true);
+                        }
+                    }
                 }
             }
         }
@@ -3293,9 +3465,22 @@ fn transform_spatial_filter_wcs(
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
     let mut ymax = f64::NEG_INFINITY;
-    for pt in &sf.boundary_points {
-        let tx = pt.x * sx;
-        let ty = pt.y * sy;
+    let raw_pts: Vec<[f64; 2]> = if sf.boundary_points.len() == 2 {
+        let p0 = sf.boundary_points[0];
+        let p1 = sf.boundary_points[1];
+        let (x0, x1) = (p0.x.min(p1.x), p0.x.max(p1.x));
+        let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
+        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    } else {
+        sf.boundary_points.iter().map(|p| [p.x, p.y]).collect()
+    };
+    for [px, py] in raw_pts {
+        let p_ref = sf
+            .clip_bound_transform
+            .transform_point(acadrust::types::Vector3::new(px, py, 0.0));
+        let p_blk = sf.inverse_block_transform.transform_point(p_ref);
+        let tx = p_blk.x * sx;
+        let ty = p_blk.y * sy;
         let wx = ix + tx * cr - ty * sr;
         let wy = iy + tx * sr + ty * cr;
         xmin = xmin.min(wx);
@@ -3585,6 +3770,27 @@ pub(crate) fn entity_bbox_rotated_indexed(
             return box_of_pts(&pts);
         }
         EntityType::Insert(ins) => {
+            // Exact 3D Mat4 leaf-level traversal for small/moderate blocks (<= 2048 leaf entities)
+            // eliminates cascaded rotated-AABB 41.4% bloat on sheared/rotated circles & geometry (`V6-08`),
+            // falling back to cached block AABBs only for giant blocks.
+            let base_rot = if do_rot {
+                crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a))
+            } else {
+                crate::transform::Mat4::IDENTITY
+            };
+            let mut visited_leaf_budget = 2048usize;
+            let mut visiting_exact: HashSet<String> = HashSet::new();
+            if let Some(exact_bb) = exact_insert_bbox_mat4(
+                doc,
+                ins,
+                &base_rot,
+                xclip_map,
+                &mut visiting_exact,
+                &mut visited_leaf_budget,
+                0,
+            ) {
+                return Some(exact_bb);
+            }
             let blk_box_opt = blk_bboxes.get(&ins.block_name).copied();
             return transform_insert_local_box_rotated(
                 doc,
@@ -4036,86 +4242,280 @@ pub(crate) fn compute_smart_bbox_with_stats(
     })
 }
 
-/// True Cox-de Boor rational/non-rational B-spline evaluator for DXF/DWG `SPLINE` entities.
+/// True Cox-de Boor NURBS + chord-length C² cubic fit-point spline evaluator.
+/// Delegates to the single canonical implementation in [`crate::curves`].
 pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
-    let n = sp.control_points.len();
-    let deg = (sp.degree.max(1) as usize).min(n.saturating_sub(1));
-    let expected_knots = n + deg + 1;
-    if n >= 2 && deg >= 1 && sp.knots.len() >= expected_knots {
-        let t_min = sp.knots[deg];
-        let t_max = sp.knots[n];
-        if t_min.is_finite() && t_max.is_finite() && t_max > t_min + 1e-9 {
-            let samples = (n * 8).clamp(16, 256);
-            let has_weights = sp.weights.len() == n;
-            let mut out = Vec::with_capacity(samples + 1);
-            let mut basis = vec![0.0_f64; deg + 1];
-            for s in 0..=samples {
-                let mut u = t_min + (t_max - t_min) * (s as f64 / samples as f64);
-                if s == samples {
-                    u = t_max - 1e-12;
+    crate::curves::eval_spline_2d(sp)
+}
+
+/// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
+/// Returns `None` if the hierarchy exceeds `leaf_budget` (signaling caller to use cached block AABBs)
+/// or contains unsupported/empty geometry.
+fn exact_insert_bbox_mat4(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    parent_mat: &crate::transform::Mat4,
+    xclip_map: Option<&XClipMap>,
+    visiting: &mut HashSet<String>,
+    leaf_budget: &mut usize,
+    depth: usize,
+) -> Option<(f64, f64, f64, f64)> {
+    if depth >= MAX_BLOCK_DEPTH || *leaf_budget == 0 {
+        return None;
+    }
+    let br = doc.block_records.get(&ins.block_name)?;
+    if br.flags.is_xref {
+        return None;
+    }
+    let key = ins.block_name.to_ascii_lowercase();
+    if !visiting.insert(key.clone()) {
+        return None;
+    }
+
+    let cols = ins.column_count.max(1).min(200) as usize;
+    let rows = ins.row_count.max(1).min(200) as usize;
+    if cols.saturating_mul(rows) > 16 || br.entity_handles.len() > *leaf_budget {
+        visiting.remove(&key);
+        return None;
+    }
+
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut any = false;
+    let mut overflowed = false;
+
+    macro_rules! push_box {
+        ($b:expr) => {{
+            let b = $b;
+            if is_finite_box(b) {
+                xmin = xmin.min(b.0);
+                ymin = ymin.min(b.1);
+                xmax = xmax.max(b.2);
+                ymax = ymax.max(b.3);
+                any = true;
+            }
+        }};
+    }
+    macro_rules! push_xy {
+        ($x:expr, $y:expr) => {{
+            let (x, y) = ($x, $y);
+            if x.is_finite() && y.is_finite() {
+                xmin = xmin.min(x);
+                ymin = ymin.min(y);
+                xmax = xmax.max(x);
+                ymax = ymax.max(y);
+                any = true;
+            }
+        }};
+    }
+
+    for r in 0..rows {
+        for c in 0..cols {
+            let cell_m = parent_mat.child_insert_matrix(
+                ins,
+                br.base_point,
+                r as u16,
+                c as u16,
+                None,
+            );
+            for h in &br.entity_handles {
+                if *leaf_budget == 0 {
+                    overflowed = true;
+                    break;
                 }
-                let mut k = deg;
-                for i in deg..n {
-                    if u >= sp.knots[i] && u < sp.knots[i + 1] {
-                        k = i;
-                        break;
+                let Some(e) = doc.get_entity(*h) else {
+                    continue;
+                };
+                if e.common().invisible {
+                    continue;
+                }
+                match e {
+                    EntityType::AttributeDefinition(_) => {}
+                    EntityType::Insert(sub) => {
+                        if let Some(sub_bb) = exact_insert_bbox_mat4(
+                            doc,
+                            sub,
+                            &cell_m,
+                            xclip_map,
+                            visiting,
+                            leaf_budget,
+                            depth + 1,
+                        ) {
+                            push_box!(sub_bb);
+                        } else if *leaf_budget == 0 {
+                            overflowed = true;
+                            break;
+                        }
                     }
-                }
-                if s == samples {
-                    k = n - 1;
-                }
-                for b in &mut basis {
-                    *b = 0.0;
-                }
-                basis[0] = 1.0;
-                for j in 1..=deg {
-                    let mut saved = 0.0;
-                    for r in 0..j {
-                        let left = u - sp.knots[k + 1 - j + r];
-                        let right = sp.knots[k + 1 + r] - u;
-                        let denom = right + left;
-                        let term = if denom.abs() > 1e-12 {
-                            basis[r] / denom
-                        } else {
-                            0.0
-                        };
-                        basis[r] = saved + right * term;
-                        saved = left * term;
+                    EntityType::Circle(ci) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        if let Some(b) = cell_m.transform_circle_bbox_xy(ci.center, ci.radius, ci.normal) {
+                            push_box!(b);
+                        }
                     }
-                    basis[j] = saved;
-                }
-                let mut x = 0.0;
-                let mut y = 0.0;
-                let mut w_sum = 0.0;
-                for r in 0..=deg {
-                    let ci = (k + r).saturating_sub(deg);
-                    if ci < n {
-                        let w = if has_weights {
-                            sp.weights[ci].max(1e-6)
-                        } else {
-                            1.0
-                        };
-                        let bw = basis[r] * w;
-                        x += bw * sp.control_points[ci].x;
-                        y += bw * sp.control_points[ci].y;
-                        w_sum += bw;
+                    EntityType::Arc(ar) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        if let Some(b) = cell_m.transform_arc_bbox_xy(
+                            ar.center,
+                            ar.radius,
+                            ar.start_angle,
+                            ar.end_angle,
+                            ar.normal,
+                        ) {
+                            push_box!(b);
+                        }
                     }
-                }
-                if w_sum > 1e-12 && x.is_finite() && y.is_finite() {
-                    out.push((x / w_sum, y / w_sum));
+                    EntityType::Ellipse(el) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        if let Some(b) = cell_m.transform_ellipse_bbox_xy(
+                            el.center,
+                            el.major_axis,
+                            el.minor_axis_ratio,
+                            el.normal,
+                            el.start_parameter,
+                            el.end_parameter,
+                        ) {
+                            push_box!(b);
+                        }
+                    }
+                    EntityType::Line(l) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        let (x0, y0) = cell_m.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
+                        let (x1, y1) = cell_m.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+                        push_xy!(x0, y0);
+                        push_xy!(x1, y1);
+                    }
+                    EntityType::LwPolyline(lp) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        let m_ocs = cell_m.mul(&crate::transform::Mat4::from_ocs_arbitrary_axis(lp.normal));
+                        let nv = lp.vertices.len();
+                        let segs = if lp.is_closed && nv >= 2 { nv } else { nv.saturating_sub(1) };
+                        for v in &lp.vertices {
+                            let (wx, wy) = m_ocs.apply_xyz_xy(v.location.x, v.location.y, lp.elevation);
+                            push_xy!(wx, wy);
+                        }
+                        for i in 0..segs {
+                            let v0 = &lp.vertices[i];
+                            let b = v0.bulge;
+                            if b.abs() > 1e-6 && b.is_finite() {
+                                let v1 = &lp.vertices[(i + 1) % nv];
+                                let (x0, y0) = (v0.location.x, v0.location.y);
+                                let (x1, y1) = (v1.location.x, v1.location.y);
+                                let chord = (x1 - x0).hypot(y1 - y0);
+                                if chord > 1e-12 {
+                                    let theta = 4.0 * b.atan();
+                                    let half = theta * 0.5;
+                                    let sin_h = half.sin();
+                                    if sin_h.abs() > 1e-12 {
+                                        let r = (chord * 0.5 / sin_h).abs();
+                                        let h_c = chord * 0.5 / half.tan();
+                                        let mx = 0.5 * (x0 + x1);
+                                        let my = 0.5 * (y0 + y1);
+                                        let nx = -(y1 - y0) / chord;
+                                        let ny = (x1 - x0) / chord;
+                                        let cx = mx + nx * h_c;
+                                        let cy = my + ny * h_c;
+                                        let a0 = (y0 - cy).atan2(x0 - cx);
+                                        let (sa, ea) = if theta >= 0.0 {
+                                            (a0, a0 + theta)
+                                        } else {
+                                            (a0 + theta, a0)
+                                        };
+                                        if let Some(ab) = cell_m.transform_arc_bbox_xy(
+                                            acadrust::types::Vector3::new(cx, cy, lp.elevation),
+                                            r,
+                                            sa,
+                                            ea,
+                                            lp.normal,
+                                        ) {
+                                            push_box!(ab);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    EntityType::Spline(sp) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        for p in crate::curves::eval_spline_3d(sp) {
+                            let (wx, wy) = cell_m.apply_xyz_xy(p.x, p.y, p.z);
+                            push_xy!(wx, wy);
+                        }
+                    }
+                    EntityType::Point(p) => {
+                        *leaf_budget = leaf_budget.saturating_sub(1);
+                        let (wx, wy) = cell_m.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
+                        push_xy!(wx, wy);
+                    }
+                    _ => {
+                        // Fall back cleanly on complex entities (TEXT, HATCH, TABLE, etc.)
+                        // so block_bboxes path handles full visual corners & layer visibility.
+                        visiting.remove(&key);
+                        return None;
+                    }
                 }
             }
-            if out.len() >= 2 {
-                return out;
+            if overflowed {
+                break;
+            }
+        }
+        if overflowed {
+            break;
+        }
+    }
+    visiting.remove(&key);
+    if overflowed || !any {
+        return None;
+    }
+
+    // Apply XCLIP if present
+    let xclip = match xclip_map {
+        Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
+        None => resolve_insert_xclip_wcs(doc, ins),
+    };
+    if let Some((cx0, cy0, cx1, cy1)) = xclip {
+        // Transform xclip corners by parent_mat
+        let mut tcx0 = f64::INFINITY;
+        let mut tcy0 = f64::INFINITY;
+        let mut tcx1 = f64::NEG_INFINITY;
+        let mut tcy1 = f64::NEG_INFINITY;
+        for (px, py) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
+            let (wx, wy) = parent_mat.apply_xy(px, py);
+            tcx0 = tcx0.min(wx);
+            tcy0 = tcy0.min(wy);
+            tcx1 = tcx1.max(wx);
+            tcy1 = tcy1.max(wy);
+        }
+        xmin = xmin.max(tcx0);
+        ymin = ymin.max(tcy0);
+        xmax = xmax.min(tcx1);
+        ymax = ymax.min(tcy1);
+        if xmin > xmax || ymin > ymax {
+            return None;
+        }
+    }
+
+    // Include attached attributes (in parent space OCS)
+    for att in &ins.attributes {
+        if att.flags.invisible {
+            continue;
+        }
+        if let Some(pts) = attrib_visual_corners_2d(att) {
+            for (ax, ay) in pts {
+                let (wx, wy) = parent_mat.apply_xy(ax, ay);
+                if wx.is_finite() && wy.is_finite() {
+                    xmin = xmin.min(wx);
+                    ymin = ymin.min(wy);
+                    xmax = xmax.max(wx);
+                    ymax = ymax.max(wy);
+                }
             }
         }
     }
-    let src = if !sp.fit_points.is_empty() {
-        &sp.fit_points
-    } else {
-        &sp.control_points
-    };
-    src.iter().map(|p| (p.x, p.y)).collect()
+
+    is_finite_box((xmin, ymin, xmax, ymax)).then_some((xmin, ymin, xmax, ymax))
 }
 
 // ---------------------------------------------------------------------------
@@ -4161,7 +4561,7 @@ pub struct LayoutSummary {
     pub annotations: usize,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 pub struct TextItem {
     pub x: f64,
     pub y: f64,
@@ -4177,6 +4577,42 @@ pub struct TextItem {
     pub height: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// Exact visual 4-corner OBB envelope projected into the sheet's active reference frame.
+    #[serde(skip)]
+    pub visual_bbox: Option<[f64; 4]>,
+}
+
+fn visual_corners_aabb_xf(
+    corners: Option<[(f64, f64); 4]>,
+    mat: Option<[f64; 6]>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Option<[f64; 4]> {
+    let pts = corners?;
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for (px, py) in pts {
+        let (wx, wy) = if let Some(m) = mat {
+            (m[0] * px + m[1] * py + m[4], m[2] * px + m[3] * py + m[5])
+        } else {
+            (px, py)
+        };
+        let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+        if rx.is_finite() && ry.is_finite() {
+            x0 = x0.min(rx);
+            y0 = y0.min(ry);
+            x1 = x1.max(rx);
+            y1 = y1.max(ry);
+        }
+    }
+    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -4233,9 +4669,33 @@ struct GeomAnchorEntry {
     shape: GeomAnchorShape,
 }
 
-pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dimension) -> Option<f64> {
+/// Single source of truth for DIMENSION measurement, DIMLFAC/DIMPOST/DIMLUNIT style overrides,
+/// and rendered display text across `inspect`, `query`, `audit`, `diff`, and `render`.
+#[derive(Clone, Debug)]
+pub(crate) struct EffectiveDim {
+    pub measured_cad: f64,
+    pub dimlfac_eff: f64,
+    pub dimpost_eff: String,
+    pub shown_numeric: f64,
+    pub shown_text: String,
+    pub blk_shown: String,
+    pub override_raw: String,
+    pub override_clean: String,
+    pub angular: bool,
+    pub is_explicit_override: bool,
+}
+
+fn resolve_dim_style_overrides(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+) -> (Option<f64>, String, i16) {
     use acadrust::xdata::XDataValue;
     let base = d.base();
+    let style = doc.dim_styles.get(&base.style_name);
+    let mut dimlfac_xdata: Option<f64> = None;
+    let mut dimpost_xdata: Option<String> = None;
+    let mut dimlunit_xdata: Option<i16> = None;
+
     if let Some(rec) = base
         .common
         .extended_data
@@ -4250,8 +4710,11 @@ pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dime
                 in_dstyle = true;
                 continue;
             }
-            if in_dstyle {
-                if let XDataValue::Integer16(144) = vals[i] {
+            if !in_dstyle {
+                continue;
+            }
+            match vals[i] {
+                XDataValue::Integer16(144) => {
                     if let Some(next) = vals.get(i + 1) {
                         let v = match next {
                             XDataValue::Real(f)
@@ -4260,98 +4723,111 @@ pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dime
                             _ => None,
                         };
                         if let Some(f) = v.filter(|x| x.is_finite() && *x > 0.0) {
-                            return Some((f * 10_000.0).round() / 10_000.0);
+                            dimlfac_xdata = Some(f);
                         }
                     }
                 }
-            }
-        }
-    }
-    let f = doc
-        .dim_styles
-        .get(&base.style_name)
-        .map(|s| s.dimlfac)
-        .unwrap_or(doc.header.dim_linear_scale);
-    if f.is_finite() && f > 0.0 {
-        Some((f * 10_000.0).round() / 10_000.0)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn dim_calibration_ratio(
-    doc: &CadDocument,
-    d: &acadrust::entities::Dimension,
-    scale_est: f64,
-) -> Option<f64> {
-    let base = d.base();
-    if base.is_angular() {
-        return None;
-    }
-    let ov = decode_cad_text_rs(&base.text).trim().to_string();
-    let is_explicit_override = !ov.is_empty() && !ov.contains("<>");
-    if is_explicit_override {
-        return None;
-    }
-    let meas = d.measurement().abs() * scale_est.abs().max(1e-9);
-    if !meas.is_finite() || meas <= 1e-6 {
-        return None;
-    }
-    if !base.block_name.is_empty() {
-        if let Some(dbr) = doc.block_records.get(&base.block_name) {
-            for dh in &dbr.entity_handles {
-                if let Some(de) = doc.get_entity(*dh) {
-                    let s = match de {
-                        EntityType::MText(m) => strip_mtext_formatting(&m.value),
-                        EntityType::Text(t) => decode_cad_text_rs(&t.value).trim().to_string(),
-                        _ => String::new(),
-                    };
-                    if !s.is_empty() {
-                        if s.contains('°') || s.to_ascii_lowercase().contains("%%d") {
-                            return None;
-                        }
-                        if let Some(v) = parse_first_positive_dim_number(&s) {
-                            let r = v / meas;
-                            if r.is_finite() && r > 1e-4 && r < 1e5 {
-                                return Some(r);
-                            }
-                        }
-                        break;
+                XDataValue::Integer16(3) => {
+                    if let Some(XDataValue::String(s)) = vals.get(i + 1) {
+                        dimpost_xdata = Some(s.clone());
                     }
                 }
+                XDataValue::Integer16(277) => {
+                    if let Some(XDataValue::Integer16(u)) = vals.get(i + 1) {
+                        dimlunit_xdata = Some(*u);
+                    }
+                }
+                _ => {}
             }
         }
     }
-    resolve_dimlfac_rs(doc, d).filter(|&f| f.is_finite() && f > 1e-4 && f < 1e5)
-}
 
-fn build_dim_item_rs(
-    doc: &CadDocument,
-    d: &acadrust::entities::Dimension,
-    parent_mat: [f64; 6],
-    sc: f64,
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
-    ly: String,
-    aci: u16,
-    handle: Option<String>,
-) -> Option<DimItem> {
-    use acadrust::entities::Dimension;
-    let base = d.base();
-    let ov = decode_cad_text_rs(&base.text).trim().to_string();
-    let is_angular = base.is_angular();
-    let meas = d.measurement() * if is_angular { 1.0 } else { sc };
-    let meas_opt = if meas.is_finite() {
-        Some((meas * 1000.0).round() / 1000.0)
+    let dimlfac = dimlfac_xdata.or_else(|| {
+        let f = style
+            .map(|s| s.dimlfac)
+            .unwrap_or(doc.header.dim_linear_scale);
+        (f.is_finite() && f > 0.0).then_some(f)
+    });
+    let dimpost = if let Some(xd) = dimpost_xdata {
+        if xd.trim() == "." {
+            String::new()
+        } else {
+            xd
+        }
+    } else if let Some(st) = style {
+        let t = st.dimpost.trim();
+        if t == "." {
+            String::new()
+        } else if !t.is_empty() && t != "<>" {
+            st.dimpost.clone()
+        } else {
+            let hp = doc.header.dim_post.trim();
+            if hp == "." || hp == "<>" {
+                String::new()
+            } else {
+                doc.header.dim_post.clone()
+            }
+        }
     } else {
-        None
+        let hp = doc.header.dim_post.trim();
+        if hp == "." || hp == "<>" {
+            String::new()
+        } else {
+            doc.header.dim_post.clone()
+        }
     };
+    let dimlunit = dimlunit_xdata
+        .or_else(|| style.map(|s| s.dimlunit))
+        .unwrap_or(2);
+    (dimlfac, dimpost, dimlunit)
+}
+
+pub(crate) fn resolve_dimlfac_rs(doc: &CadDocument, d: &acadrust::entities::Dimension) -> Option<f64> {
+    let (f_opt, _, _) = resolve_dim_style_overrides(doc, d);
+    f_opt.filter(|&f| f.is_finite() && f > 0.0)
+}
+
+pub(crate) fn effective_dim(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    insert_scale: f64,
+) -> EffectiveDim {
+    let base = d.base();
+    let angular = base.is_angular();
+    let sc = insert_scale.abs().max(1e-12);
+    // Note: acadrust `Dimension::measurement()` ALREADY returns degrees for angular dimensions.
+    let raw_meas = d.measurement();
+    let measured_cad = if angular {
+        raw_meas
+    } else if raw_meas.is_finite() {
+        raw_meas * sc
+    } else {
+        raw_meas
+    };
+
+    let (dimlfac_opt, dimpost_eff, _dimlunit_eff) = resolve_dim_style_overrides(doc, d);
+    let dimlfac_eff = if angular {
+        1.0
+    } else {
+        dimlfac_opt.unwrap_or(1.0)
+    };
+    let shown_numeric = if angular {
+        measured_cad
+    } else {
+        measured_cad * dimlfac_eff
+    };
+
+    let override_raw = decode_cad_text_rs(&base.text).trim().to_string();
+    let override_clean = strip_mtext_formatting(&base.text).trim().to_string();
+    let has_assoc = override_raw.contains("<>") || override_clean.contains("<>");
+    let is_explicit_override = !override_clean.is_empty() && !has_assoc;
+
     let mut blk_shown = String::new();
-    if !base.block_name.is_empty() {
-        if let Some(dbr) = doc.block_records.get(&base.block_name) {
-            for dh in &dbr.entity_handles {
-                if let Some(de) = doc.get_entity(*dh) {
+    let bname = base.block_name.trim();
+    if !bname.is_empty() {
+        if let Some(dbr) = doc.block_records.get(bname) {
+            for &dh in &dbr.entity_handles {
+                if let Some(de) = doc.get_entity(dh) {
                     match de {
                         EntityType::MText(m) => {
                             let s = strip_mtext_formatting(&m.value);
@@ -4373,11 +4849,257 @@ fn build_dim_item_rs(
             }
         }
     }
-    let shown = if !blk_shown.is_empty() {
-        blk_shown
-    } else {
-        format_dim_override_text(&ov, meas)
+
+    let formatted_from_formula = {
+        let base_num = format_dim_override_text("", shown_numeric);
+        let post_clean = dimpost_eff.trim();
+        let with_post = if !post_clean.is_empty() && post_clean != "." && !base_num.is_empty() {
+            if post_clean.contains("<>") {
+                post_clean.replace("<>", &base_num)
+            } else {
+                format!("{base_num}{post_clean}")
+            }
+        } else {
+            base_num
+        };
+        if override_clean.is_empty() {
+            with_post
+        } else if override_clean.contains("<>") {
+            override_clean.replace("<>", &with_post)
+        } else {
+            override_clean.clone()
+        }
     };
+
+    let shown_text = if is_explicit_override {
+        override_clean.clone()
+    } else if !blk_shown.is_empty() {
+        blk_shown.clone()
+    } else {
+        formatted_from_formula
+    };
+
+    EffectiveDim {
+        measured_cad,
+        dimlfac_eff,
+        dimpost_eff,
+        shown_numeric,
+        shown_text,
+        blk_shown,
+        override_raw,
+        override_clean,
+        angular,
+        is_explicit_override,
+    }
+}
+
+/// Round a floating-point output metric to 12 significant digits (scale-invariant,
+/// preserving micro/meter-scale precision such as `0.00010016` instead of truncating via `r3()`).
+#[inline]
+pub(crate) fn round_sig12(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 {
+        return 0.0;
+    }
+    let abs_v = v.abs();
+    let exp = abs_v.log10().floor() as i32;
+    let shift = 11 - exp;
+    if shift.abs() > 300 {
+        return v;
+    }
+    let factor = 10_f64.powi(shift);
+    if factor.is_finite() && factor > 0.0 {
+        let r = (v * factor).round() / factor;
+        if r.is_finite() {
+            return r;
+        }
+    }
+    v
+}
+
+/// Parse an explicit physical length string that MUST carry an explicit unit suffix
+/// (`10'-0"`, `1/2"`, `2000mm`, `12.5m`, `50cm`) into `(numeric_value, meters_per_unit)`.
+/// Never guesses from unitless text or "first positive number" (eliminating `2X <>` bugs).
+pub(crate) fn parse_explicit_dim_value_and_unit_m(raw: &str) -> Option<(f64, f64)> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.contains('°') || s.to_ascii_lowercase().contains("%%d") {
+        return None;
+    }
+    // Strip optional parametric constraint prefix (`bldDEPTH=50'-0"`)
+    if let Some((lhs, rhs)) = s.split_once('=') {
+        let lhs_t = lhs.trim();
+        if !lhs_t.is_empty()
+            && lhs_t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+            && lhs_t.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            s = rhs.trim();
+        }
+    }
+    // 1. Imperial feet/inches (`10'-0"`, `10'-6"`, `1/2"`, `6"`)
+    if let Some(inches) = crate::cad_protocol::parse_imperial_feet_inches_to_inches(s) {
+        if inches.is_finite() && inches > 0.0 {
+            return Some((inches, 0.0254));
+        }
+    }
+    // 2. Metric length with explicit unit suffix (`2000mm`, `50cm`, `12.5m`, `1.2km`)
+    if let Some(mm) = crate::cad_protocol::parse_metric_length_to_mm(s) {
+        if mm.is_finite() && mm > 0.0 {
+            return Some((mm, 0.001));
+        }
+    }
+    None
+}
+
+/// Parse a `DIMPOST` template (e.g. `<>mm`, `L=<>mm`, `mm`, `<> m`, `<>cm`, `<>"`) into display
+/// meters/unit. Prefix-only templates (`M<>`, `Ø<>`, `L=<>`, `TYP.<>`) strictly return `None`.
+pub(crate) fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
+    let raw = dimpost.trim();
+    if raw.is_empty() || raw == "." {
+        return None;
+    }
+    // AutoCAD DIMPOST protocol: when `<>` is present, text before `<>` is a prefix and ONLY text
+    // strictly after the last `<>` is the unit suffix; when `<>` is absent, the whole string is a suffix.
+    let suffix = if let Some((_, after)) = raw.rsplit_once("<>") {
+        after
+    } else {
+        raw
+    };
+    let cleaned = suffix
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ' ' | '\t'))
+        .to_ascii_lowercase();
+    match cleaned.as_str() {
+        "mm" | "毫米" => Some(0.001),
+        "cm" | "厘米" => Some(0.01),
+        "dm" | "分米" => Some(0.1),
+        "m" | "米" => Some(1.0),
+        "km" | "千米" | "公里" => Some(1000.0),
+        "in" | "inch" | "inches" | "\"" => Some(0.0254),
+        "ft" | "feet" | "'" => Some(0.3048),
+        _ => None,
+    }
+}
+
+/// Check whether a non-unity `DIMLFAC` matches a standard unit-conversion multiplier
+/// (`10^k`, `25.4^{±1}`, `304.8^{±1}`, `12^{±1}`, `2.54^{±1}`), which is physically ambiguous
+/// between drawing scale and display-unit conversion unless corroborated by independent evidence.
+pub(crate) fn is_standard_unit_conversion_factor(f: f64) -> bool {
+    if !f.is_finite() || f <= 0.0 || (f - 1.0).abs() <= 1e-3 {
+        return false;
+    }
+    const FACTORS: &[f64] = &[
+        1e-6,
+        1e-3,
+        1e-2,
+        1e-1,
+        10.0,
+        100.0,
+        1000.0,
+        1e6,
+        12.0,
+        1.0 / 12.0,
+        25.4,
+        1.0 / 25.4,
+        2.54,
+        1.0 / 2.54,
+        0.0254,
+        1.0 / 0.0254,
+        304.8,
+        1.0 / 304.8,
+        0.3048,
+        1.0 / 0.3048,
+    ];
+    FACTORS
+        .iter()
+        .any(|&cand| (f - cand).abs() / cand <= 1e-3)
+}
+
+/// Protocol-derived dimension scale sample for dimensional-homogeneity `m_per_cad` resolution.
+#[derive(Clone, Debug)]
+pub struct DimScaleSample {
+    pub bbox: [f64; 4],
+    pub dimlfac: f64,
+    pub dimpost_unit_to_m: Option<f64>,
+    pub explicit_m_per_cad: Option<f64>,
+}
+
+pub(crate) fn extract_dim_scale_sample(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    bbox: [f64; 4],
+    scale_est: f64,
+) -> Option<DimScaleSample> {
+    let eff = effective_dim(doc, d, scale_est);
+    if eff.angular || !eff.measured_cad.is_finite() || eff.measured_cad.abs() <= 1e-12 {
+        return None;
+    }
+    let meas = eff.measured_cad.abs();
+    let dimpost_unit_to_m = parse_dimpost_unit_to_m(&eff.dimpost_eff);
+    if eff.is_explicit_override {
+        // Explicit full-string override (no `<>`): only accept if it specifies BOTH value & explicit unit.
+        let (val, u_m) = parse_explicit_dim_value_and_unit_m(&eff.override_clean)?;
+        let em = (val * u_m) / meas;
+        return (em.is_finite() && em > 1e-9 && em < 1e6).then_some(DimScaleSample {
+            bbox,
+            dimlfac: eff.dimlfac_eff,
+            dimpost_unit_to_m,
+            explicit_m_per_cad: Some(em),
+        });
+    }
+    // Standard associative dimension (empty or contains `<>`): read protocol `DIMLFAC` directly,
+    // NEVER reverse-engineer ratios from "first positive number" in text like `2X <>`.
+    // Only treat `*D` block text as independent explicit-unit evidence when it was NOT simply
+    // rendered from `DIMPOST` itself (otherwise `DIMPOST` would self-corroborate to `confidence="high"`).
+    let explicit_m_per_cad = (dimpost_unit_to_m.is_none() && !eff.blk_shown.is_empty())
+        .then(|| parse_explicit_dim_value_and_unit_m(&eff.blk_shown))
+        .flatten()
+        .map(|(val, u_m)| (val * u_m) / meas)
+        .filter(|&em| em.is_finite() && em > 1e-9 && em < 1e6);
+    if !eff.dimlfac_eff.is_finite() || eff.dimlfac_eff <= 1e-6 || eff.dimlfac_eff >= 1e7 {
+        return None;
+    }
+    Some(DimScaleSample {
+        bbox,
+        dimlfac: eff.dimlfac_eff,
+        dimpost_unit_to_m,
+        explicit_m_per_cad,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn dim_calibration_ratio(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    scale_est: f64,
+) -> Option<f64> {
+    extract_dim_scale_sample(doc, d, [0.0; 4], scale_est).map(|s| s.dimlfac)
+}
+
+fn build_dim_item_rs(
+    doc: &CadDocument,
+    d: &acadrust::entities::Dimension,
+    parent_mat: [f64; 6],
+    sc: f64,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    ly: String,
+    aci: u16,
+    handle: Option<String>,
+) -> Option<DimItem> {
+    use acadrust::entities::Dimension;
+    let base = d.base();
+    let eff = effective_dim(doc, d, sc);
+    let ov = eff.override_raw.clone();
+    let is_angular = eff.angular;
+    let meas = eff.measured_cad;
+    let meas_opt = if meas.is_finite() {
+        Some((meas * 1000.0).round() / 1000.0)
+    } else {
+        None
+    };
+    let shown = eff.shown_text;
     if shown.is_empty() {
         return None;
     }
@@ -4476,7 +5198,10 @@ fn build_dim_item_rs(
             Some((da2.second_point.x, da2.second_point.y)),
             Some((da2.dimension_arc.x, da2.dimension_arc.y)),
             None,
-            Some(((d.measurement().to_degrees()) * 1000.0).round() / 1000.0),
+            // `eff.measured_cad` is already in degrees (from `Dimension::measurement()`).
+            eff.measured_cad
+                .is_finite()
+                .then(|| (eff.measured_cad * 1000.0).round() / 1000.0),
         ),
         Dimension::Angular3Pt(da3) => (
             "angular_3pt",
@@ -4484,7 +5209,9 @@ fn build_dim_item_rs(
             Some((da3.second_point.x, da3.second_point.y)),
             Some((da3.definition_point.x, da3.definition_point.y)),
             None,
-            Some(((d.measurement().to_degrees()) * 1000.0).round() / 1000.0),
+            eff.measured_cad
+                .is_finite()
+                .then(|| (eff.measured_cad * 1000.0).round() / 1000.0),
         ),
         Dimension::Ordinate(do_) => {
             let (x_ax, y_ax) = do_.local_axes();
@@ -4935,6 +5662,8 @@ pub struct GridTableItem {
     pub space: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_style: Option<&'static str>,
 }
 
 pub(crate) fn estimate_cad_text_width(text: &str, height: f64, width_factor: f64) -> f64 {
@@ -5133,54 +5862,158 @@ pub struct UnitMismatchWarning {
 /// Detect explicit drawing-unit declarations in design notes / text annotations
 /// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") that conflict
 /// with the CAD header `$INSUNITS` value (commonly left at template default `4 = mm`).
-pub fn detect_unit_mismatch_from_texts<'a>(
-    header_insunits: i16,
+/// Extract an explicit drawing-level unit declaration from text notes, regardless of `$INSUNITS`.
+/// Returns `(insunits_code, unit_name, len_to_m, area_to_m2, evidence_snippet)`.
+pub(crate) fn detect_declared_unit_from_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
-) -> Option<UnitMismatchWarning> {
+) -> Option<(i16, &'static str, f64, f64, String)> {
     use regex::Regex;
     use std::sync::OnceLock;
 
     static CM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static MM_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static DM_RE: OnceLock<Option<Regex>> = OnceLock::new();
     static M_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static IN_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static FT_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let cm_re = CM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|尺寸|图中尺寸|本图尺寸|均)[^\n。；;]{0,12}(?:以|为)\s*(?:cm|厘米)\s*计?|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?))").ok()
-    });
+    // Order matters: match mm / cm / dm before single-letter `m`, with explicit boundary checks.
+    // Supports "以米为单位", "均以米计", "采用米", "单位：米", "all dimensions in m/meters", etc. (`V6-04`).
     let mm_re = MM_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|尺寸|图中尺寸|本图尺寸|均)[^\n。；;]{0,12}(?:以|为)\s*(?:mm|毫米)\s*计?|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?))").ok()
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:mm|毫米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:mm|毫米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:mm|millimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:mm|millimeters?)(?:[^A-Za-z]|$))").ok()
+    });
+    let cm_re = CM_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:cm|厘米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:cm|厘米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:cm|centimeters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:cm|centimeters?)(?:[^A-Za-z]|$))").ok()
+    });
+    let dm_re = DM_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:dm|分米)(?:[^A-Za-z]|$)|单位\s*[：:为]\s*(?:dm|分米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:dm|decimeters?)(?:[^A-Za-z]|$))").ok()
     });
     let m_re = M_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:(?:其余|其它|其他|尺寸|图中尺寸|本图尺寸|均)[^\n。；;]{0,12}(?:以|为)\s*(?:m|米)\s*计|单位\s*[：:为]\s*(?:m|米)(?:[^mA-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+meters?)").ok()
+        Regex::new(r"(?i)(?:(?:其余|其它|其他|平面尺寸|图中尺寸|本图尺寸|全图尺寸|尺寸|均|皆|都|按|采用)[^\n。；;，,]{0,16}(?:以|按|为|采用)\s*(?:m|米)\s*(?:计|为单位|作单位|标注|[^A-Za-z]|$)|单位\s*[：:为]\s*(?:m|米)(?:[^A-Za-z]|$)|all\s+dimensions?\s+(?:are\s+)?in\s+(?:m|meters?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*(?:m|meters?)(?:[^A-Za-z]|$))").ok()
+    });
+    let in_re = IN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:in\.?|inch(?:es)?)(?:[^A-Za-z]|$)|units?\s*[:=]\s*inch(?:es)?(?:[^A-Za-z]|$))").ok()
+    });
+    let ft_re = FT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:all\s+dimensions?\s+(?:are\s+)?in\s+(?:ft\.?|feet)(?:[^A-Za-z]|$)|units?\s*[:=]\s*feet(?:[^A-Za-z]|$))").ok()
     });
 
-    // Check cm & mm first because notes like "高程以m计，其余尺寸均以cm计" declare cm as the primary unit.
-    let mut detected: Option<(i16, &'static str, f64, f64, String)> = None;
+    let has_global_cue = |s: &str| -> bool {
+        let up = s.to_ascii_uppercase();
+        s.contains("总说明")
+            || s.contains("设计说明")
+            || s.contains("施工说明")
+            || s.contains("本图")
+            || s.contains("全图")
+            || s.contains("图中")
+            || s.contains("其余")
+            || s.contains("其它")
+            || s.contains("其他")
+            || s.contains("除标高")
+            || s.contains("除高程")
+            || s.contains("平面尺寸")
+            || s.contains("未注")
+            || up.contains("GENERAL NOTE")
+            || up.contains("ALL DIMENSION")
+    };
+    let has_local_cue = |s: &str| -> bool {
+        let up = s.to_ascii_uppercase();
+        s.contains("大样")
+            || s.contains("详图")
+            || s.contains("节点")
+            || s.contains("局部")
+            || s.contains("剖面")
+            || s.contains("放大")
+            || up.contains("DETAIL ")
+            || up.contains("SECTION ")
+    };
+    let is_elevation_only_clause = |cl: &str| -> bool {
+        let up = cl.to_ascii_uppercase();
+        let has_elev = cl.contains("标高")
+            || cl.contains("高程")
+            || cl.contains("桩号")
+            || cl.contains("里程")
+            || up.contains("ELEV")
+            || up.contains("EL.");
+        if !has_elev {
+            return false;
+        }
+        // Only treat as elevation-only when the clause itself does NOT also declare general/plan dimensions.
+        let has_dim_subject = cl.contains("其余")
+            || cl.contains("其它")
+            || cl.contains("其他")
+            || cl.contains("平面")
+            || cl.contains("尺寸")
+            || cl.contains("未注")
+            || up.contains("ALL DIMENSION");
+        !has_dim_subject
+    };
+
+    type UnitTuple = (i16, &'static str, f64, f64);
+    let match_clause_unit = |cl: &str| -> Option<UnitTuple> {
+        if mm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+            return Some((4, "millimeters", 1e-3, 1e-6));
+        }
+        if cm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+            return Some((5, "centimeters", 1e-2, 1e-4));
+        }
+        if dm_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+            return Some((13, "decimeters", 1e-1, 1e-2));
+        }
+        if in_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+            return Some((1, "inches", 0.0254, 0.0254 * 0.0254));
+        }
+        if ft_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+            return Some((2, "feet", 0.3048, 0.3048 * 0.3048));
+        }
+        if m_re.as_ref().is_some_and(|r| r.is_match(cl)) {
+            return Some((6, "meters", 1.0, 1.0));
+        }
+        None
+    };
+
+    // Whole-drawing clause-level scoped voting (zero first-hit short-circuit, `V6-04`).
+    let mut global_votes: Vec<(UnitTuple, String)> = Vec::new();
     for raw in texts {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if cm_re.as_ref().is_some_and(|r| r.is_match(trimmed)) {
-            let ev: String = trimmed.chars().take(120).collect();
-            detected = Some((5, "centimeters", 1e-2, 1e-4, ev));
-            break;
-        }
-        if mm_re.as_ref().is_some_and(|r| r.is_match(trimmed)) {
-            let ev: String = trimmed.chars().take(120).collect();
-            detected = Some((4, "millimeters", 1e-3, 1e-6, ev));
-            break;
-        }
-        if detected.is_none() && m_re.as_ref().is_some_and(|r| r.is_match(trimmed)) {
-            // Skip elevation-only clauses like "高程以m计" when not followed by a global dimension statement
-            if !trimmed.contains("高程以") && !trimmed.contains("标高以") {
-                let ev: String = trimmed.chars().take(120).collect();
-                detected = Some((6, "meters", 1.0, 1.0, ev));
+        let block_is_local_only = has_local_cue(trimmed) && !has_global_cue(trimmed);
+        let normalized = trimmed.replace("\\P", "\n").replace("\\p", "\n");
+        for clause in normalized.split(['。', '；', ';', '\n', '\r', '，', ',']) {
+            let cl = clause.trim();
+            if cl.is_empty() || is_elevation_only_clause(cl) {
+                continue;
+            }
+            let Some(u) = match_clause_unit(cl) else {
+                continue;
+            };
+            let is_local = (has_local_cue(cl) || block_is_local_only) && !has_global_cue(cl);
+            if !is_local {
+                let ev: String = cl.chars().take(120).collect();
+                global_votes.push((u, ev));
             }
         }
     }
 
-    let (decl_code, decl_name, decl_len_m, decl_area_m2, evidence) = detected?;
+    if global_votes.is_empty() {
+        return None;
+    }
+    let first = global_votes[0].0;
+    // If two global drawing-wide unit clauses contradict each other, fail closed (`None`).
+    if global_votes.iter().any(|(u, _)| u.0 != first.0) {
+        return None;
+    }
+    Some((first.0, first.1, first.2, first.3, global_votes[0].1.clone()))
+}
+
+pub fn detect_unit_mismatch_from_texts<'a>(
+    header_insunits: i16,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> Option<UnitMismatchWarning> {
+    let (decl_code, decl_name, decl_len_m, decl_area_m2, evidence) =
+        detect_declared_unit_from_texts(texts)?;
     if decl_code == header_insunits {
         return None;
     }
@@ -5215,44 +6048,15 @@ pub fn detect_unit_mismatch_from_texts<'a>(
     })
 }
 
-/// Parse the first positive floating-point number from a dimension display string.
-pub(crate) fn parse_first_positive_dim_number(s: &str) -> Option<f64> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            let mut seen_dot = false;
-            while i < bytes.len() {
-                let b = bytes[i];
-                if b.is_ascii_digit() {
-                    i += 1;
-                } else if b == b'.' && !seen_dot {
-                    seen_dot = true;
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if let Ok(v) = s[start..i].parse::<f64>() {
-                if v.is_finite() && v > 0.0 {
-                    return Some(v);
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Compute dimension-calibrated scale `{value, n_dims, spread, confidence}` from linear
-/// non-override `shown_value / measured_cad` ratios.
+/// Compute protocol `DIMLFAC` summary `{value, n_dims, spread, confidence}` from linear samples.
+/// Note: multiple dimensions sharing the same `DIMLFAC` are NOT independent corroborating sources;
+/// `confidence` starts at `"medium"` and is promoted to `"high"` ONLY when corroborated by ≥2
+/// independent sources (`$INSUNITS`, `DIMPOST`, explicit unit note, or unit-bearing dimension text).
 pub(crate) fn compute_calibrated_scale_from_ratios(raw_ratios: &[f64]) -> Option<CalibratedScale> {
     let mut ratios: Vec<f64> = raw_ratios
         .iter()
         .copied()
-        .filter(|&r| r.is_finite() && r > 1e-4 && r < 1e5)
+        .filter(|&r| r.is_finite() && r > 1e-6 && r < 1e7)
         .collect();
     if ratios.is_empty() {
         return None;
@@ -5264,7 +6068,7 @@ pub(crate) fn compute_calibrated_scale_from_ratios(raw_ratios: &[f64]) -> Option
     } else {
         0.5 * (ratios[n / 2 - 1] + ratios[n / 2])
     };
-    if !median.is_finite() || median <= 1e-9 {
+    if !median.is_finite() || median <= 1e-12 {
         return None;
     }
     let mut rel_devs: Vec<f64> = ratios
@@ -5272,22 +6076,158 @@ pub(crate) fn compute_calibrated_scale_from_ratios(raw_ratios: &[f64]) -> Option
         .map(|&r| (r - median).abs() / median)
         .collect();
     rel_devs.sort_by(f64::total_cmp);
-    let p80_idx = ((n * 80) / 100).min(n - 1);
-    let spread = rel_devs[p80_idx];
-    let confidence = if n >= 3 && spread <= 0.02 {
-        "high"
-    } else if n >= 2 && spread <= 0.10 {
-        "medium"
-    } else {
-        "low"
-    };
-    let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    // Strict worst-case deviation across ALL protocol DIMLFAC samples (`V6-03`):
+    // never use `p80_idx` to hide a minority cluster of enlarged/reduced detail dims!
+    let spread = rel_devs[n - 1];
+    let confidence = if spread <= 0.05 { "medium" } else { "low" };
     Some(CalibratedScale {
-        value: r4(median),
+        value: round_sig12(median),
         n_dims: n,
-        spread: r4(spread),
+        spread: round_sig12(spread),
         confidence,
     })
+}
+
+/// Per-zone scale partition emitted when ModelSpace mixes multiple `DIMLFAC` clusters (`V6-03`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ScaleZoneRow {
+    pub cluster_id: usize,
+    pub bbox: [f64; 4],
+    pub dimlfac: f64,
+    pub dim_count: usize,
+    pub net_area_cad: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_area_m2: Option<f64>,
+}
+
+/// Count distinct relative scale modes (5% clustering gap) in `ratios`.
+pub(crate) fn count_distinct_scale_modes(ratios: &[f64]) -> usize {
+    let mut vals: Vec<f64> = ratios
+        .iter()
+        .copied()
+        .filter(|&r| r.is_finite() && r > 1e-6 && r < 1e7)
+        .collect();
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_by(f64::total_cmp);
+    let mut modes = 1usize;
+    let mut prev = vals[0];
+    for &v in vals.iter().skip(1) {
+        if (v - prev) / prev.max(1e-12) > 0.05 {
+            modes += 1;
+            prev = v;
+        }
+    }
+    modes
+}
+
+/// Partition multi-scale ModelSpace closed loops into `ScaleZoneRow`s by nearest `DIMLFAC` cluster.
+pub(crate) fn compute_scale_zones_for_loops(
+    samples: &[DimScaleSample],
+    rows: &[crate::scene_ir::ClosedLoopRow],
+    header_insunits: i16,
+    header_to_m: Option<f64>,
+    area_scale: f64,
+) -> Vec<ScaleZoneRow> {
+    if samples.len() < 2 {
+        return Vec::new();
+    }
+    let mut sorted_idx: Vec<usize> = (0..samples.len())
+        .filter(|&i| samples[i].dimlfac.is_finite() && samples[i].dimlfac > 1e-6)
+        .collect();
+    sorted_idx.sort_by(|&a, &b| samples[a].dimlfac.total_cmp(&samples[b].dimlfac));
+    if sorted_idx.is_empty() {
+        return Vec::new();
+    }
+    // Group samples into distinct `dimlfac` modes (5% gap)
+    let mut clusters: Vec<Vec<usize>> = vec![vec![sorted_idx[0]]];
+    for &idx in sorted_idx.iter().skip(1) {
+        let prev_val = samples[*clusters.last().unwrap().last().unwrap()].dimlfac;
+        let cur_val = samples[idx].dimlfac;
+        if (cur_val - prev_val) / prev_val.max(1e-12) > 0.05 {
+            clusters.push(vec![idx]);
+        } else {
+            clusters.last_mut().unwrap().push(idx);
+        }
+    }
+    if clusters.len() < 2 {
+        return Vec::new();
+    }
+    struct ClusterMeta {
+        dimlfac: f64,
+        dim_count: usize,
+        bbox: [f64; 4],
+        area_cad: f64,
+    }
+    let mut metas: Vec<ClusterMeta> = clusters
+        .into_iter()
+        .map(|idxs| {
+            let mid = samples[idxs[idxs.len() / 2]].dimlfac;
+            let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for &i in &idxs {
+                let sb = samples[i].bbox;
+                bb[0] = bb[0].min(sb[0]);
+                bb[1] = bb[1].min(sb[1]);
+                bb[2] = bb[2].max(sb[2]);
+                bb[3] = bb[3].max(sb[3]);
+            }
+            ClusterMeta {
+                dimlfac: mid,
+                dim_count: idxs.len(),
+                bbox: bb,
+                area_cad: 0.0,
+            }
+        })
+        .collect();
+    let box_dist = |a: [f64; 4], b: [f64; 4]| -> f64 {
+        let dx = (a[0] - b[2]).max(b[0] - a[2]).max(0.0);
+        let dy = (a[1] - b[3]).max(b[1] - a[3]).max(0.0);
+        dx.hypot(dy)
+    };
+    for row in rows {
+        if !row.area.is_finite() || row.area <= 0.0 {
+            continue;
+        }
+        let mut best_c = 0usize;
+        let mut best_d = f64::INFINITY;
+        for (ci, cm) in metas.iter().enumerate() {
+            let d = box_dist(row.bbox, cm.bbox);
+            if d < best_d {
+                best_d = d;
+                best_c = ci;
+            }
+        }
+        metas[best_c].area_cad += row.area * area_scale;
+        metas[best_c].bbox[0] = metas[best_c].bbox[0].min(row.bbox[0]);
+        metas[best_c].bbox[1] = metas[best_c].bbox[1].min(row.bbox[1]);
+        metas[best_c].bbox[2] = metas[best_c].bbox[2].max(row.bbox[2]);
+        metas[best_c].bbox[3] = metas[best_c].bbox[3].max(row.bbox[3]);
+    }
+    let valid_hdr_m = if header_insunits != 0 { header_to_m } else { None };
+    metas
+        .into_iter()
+        .enumerate()
+        .map(|(cid, cm)| {
+            let m2 = valid_hdr_m.map(|hm| {
+                let eff_m = hm * cm.dimlfac;
+                round_sig12(cm.area_cad * eff_m * eff_m)
+            });
+            ScaleZoneRow {
+                cluster_id: cid,
+                bbox: [
+                    round_sig12(cm.bbox[0]),
+                    round_sig12(cm.bbox[1]),
+                    round_sig12(cm.bbox[2]),
+                    round_sig12(cm.bbox[3]),
+                ],
+                dimlfac: round_sig12(cm.dimlfac),
+                dim_count: cm.dim_count,
+                net_area_cad: round_sig12(cm.area_cad),
+                net_area_m2: m2,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<CalibratedScale> {
@@ -5307,21 +6247,409 @@ pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<Cal
         if is_explicit_override {
             continue;
         }
-        let Some(meas) = d.measured_cad.filter(|m| m.is_finite() && m.abs() > 1e-6) else {
-            continue;
-        };
-        if let Some(shown_v) = parse_first_positive_dim_number(&d.shown) {
-            let r = shown_v / meas.abs();
-            if r.is_finite() && r > 1e-4 && r < 1e5 {
-                ratios.push(r);
-            }
+        // Use protocol `DIMLFAC` directly — never reverse-engineer ratios from "first positive number"
+        let f = d.dimlfac.unwrap_or(1.0);
+        if f.is_finite() && f > 1e-6 && f < 1e7 {
+            ratios.push(f);
         }
     }
     compute_calibrated_scale_from_ratios(&ratios)
 }
 
-/// Resolve `(cad_unit_to_meters, scale_source, unavailable_reason, should_emit_unit_warning)`
-/// using priority: explicit override -> calibrated dims (+ note / $INSUNITS) -> null when uncalibrated.
+fn median_f64(vals: &[f64]) -> Option<f64> {
+    let mut v: Vec<f64> = vals.iter().copied().filter(|x| x.is_finite() && *x > 0.0).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    })
+}
+
+/// Single authoritative `m_per_cad` resolver used by `measure`, `measure --loops`, and `audit`.
+///
+/// Physical law: `L_meters = L_cad * m_per_cad`, `A_m2 = A_cad * m_per_cad^2`.
+/// Returns `(m_per_cad, refined_calibrated_scale, scale_source, unavailable_reason, emit_unit_warn)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_m_per_cad(
+    explicit_to_m: Option<f64>,
+    scale_arg: Option<f64>,
+    header_insunits: i16,
+    header_to_m: Option<f64>,
+    raw_unit_mismatch: Option<&UnitMismatchWarning>,
+    declared_note_to_m: Option<f64>,
+    samples: &[DimScaleSample],
+    fallback_calibrated: Option<&CalibratedScale>,
+) -> (
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+) {
+    let dimlfac_vals: Vec<f64> = samples.iter().map(|s| s.dimlfac).collect();
+    let mut cal_opt = if !dimlfac_vals.is_empty() {
+        compute_calibrated_scale_from_ratios(&dimlfac_vals)
+    } else {
+        fallback_calibrated.cloned()
+    };
+
+    if explicit_to_m.is_some() || scale_arg.is_some() {
+        let m = explicit_to_m.or(header_to_m);
+        let reason = if m.is_none() {
+            Some("unitless_header_requires_explicit_unit".to_string())
+        } else {
+            None
+        };
+        return (m, cal_opt, "explicit_override".to_string(), reason, false);
+    }
+
+    let declared_to_m = raw_unit_mismatch.map(|w| w.declared_scale_to_m);
+    let note_m = declared_note_to_m.or(declared_to_m);
+    let hdr_valid_to_m = if header_insunits != 0 { header_to_m } else { None };
+    let dimpost_m = median_f64(
+        &samples
+            .iter()
+            .filter_map(|s| s.dimpost_unit_to_m)
+            .collect::<Vec<_>>(),
+    );
+    let explicit_em = median_f64(
+        &samples
+            .iter()
+            .filter_map(|s| s.explicit_m_per_cad)
+            .collect::<Vec<_>>(),
+    );
+
+    let Some(ref mut cal) = cal_opt else {
+        return (
+            None,
+            None,
+            "uncalibrated".to_string(),
+            Some("no_calibrating_dimensions".to_string()),
+            false,
+        );
+    };
+
+    if cal.n_dims >= 2 && cal.spread > 0.05 {
+        let spread_pct = cal.spread * 100.0;
+        let n_modes = count_distinct_scale_modes(&dimlfac_vals);
+        cal.confidence = "low";
+        let warn = raw_unit_mismatch.is_some();
+        let reason = if n_modes >= 2 {
+            "multi_scale_modelspace".to_string()
+        } else if cal.spread > 0.10 {
+            format!("dim_scale_spread_gt_10pct({:.1}%)", spread_pct)
+        } else {
+            format!("dim_scale_spread_gt_5pct({:.1}%)", spread_pct)
+        };
+        cad_trace!("scale.calibration", "status" => "rejected", "reason" => &reason, "n_modes" => n_modes, "spread" => cal.spread);
+        return (None, cal_opt, "uncalibrated".to_string(), Some(reason), warn);
+    }
+
+    let dimlfac = cal.value;
+    let dimlfac_is_unity = (dimlfac - 1.0).abs() <= 0.01;
+
+    // Case A: Valid $INSUNITS + DIMLFAC_eff ≈ 1
+    if let Some(hm) = hdr_valid_to_m {
+        if dimlfac_is_unity {
+            if let Some(pm) = dimpost_m {
+                // Guardrail 1: DIMPOST contradicts $INSUNITS
+                if (pm - hm).abs() / hm > 0.02 {
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "uncalibrated".to_string(),
+                        Some("dimpost_conflicts_with_insunits".to_string()),
+                        true,
+                    );
+                }
+                // Guardrail 3: Unit note contradicts DIMPOST
+                if let Some(nm) = note_m {
+                    if (nm - pm).abs() / pm > 0.02 {
+                        cal.confidence = "low";
+                        return (
+                            None,
+                            cal_opt,
+                            "uncalibrated".to_string(),
+                            Some("dimpost_conflicts_with_unit_note".to_string()),
+                            true,
+                        );
+                    }
+                }
+                if let Some(em) = explicit_em {
+                    if (em - pm).abs() / pm > 0.02 {
+                        cal.confidence = "low";
+                        return (
+                            None,
+                            cal_opt,
+                            "uncalibrated".to_string(),
+                            Some("dim_unit_conflicts_with_insunits".to_string()),
+                            true,
+                        );
+                    }
+                }
+                cal.confidence = "high";
+                return (Some(hm), cal_opt, "insunits".to_string(), None, false);
+            }
+            // Check independent corroboration (unit note, explicit unit-bearing dim text)
+            if let Some(dm) = declared_to_m {
+                if (dm - hm).abs() / hm <= 0.02 {
+                    cal.confidence = "high";
+                    return (Some(hm), cal_opt, "insunits".to_string(), None, false);
+                }
+                // Explicit drawing unit note overrides template default $INSUNITS unless unit-bearing dims prove $INSUNITS
+                if explicit_em.is_none_or(|em| (em - dm).abs() / dm <= 0.02) {
+                    cal.confidence = if explicit_em.is_some() { "high" } else { "medium" };
+                    return (Some(dm), cal_opt, "note".to_string(), None, false);
+                }
+            }
+            if let Some(em) = explicit_em {
+                if (em - hm).abs() / hm <= 0.02 {
+                    cal.confidence = "high";
+                    return (Some(hm), cal_opt, "insunits".to_string(), None, false);
+                }
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "uncalibrated".to_string(),
+                    Some("dim_unit_conflicts_with_insunits".to_string()),
+                    true,
+                );
+            }
+            if let Some(nm) = note_m {
+                if (nm - hm).abs() / hm <= 0.02 {
+                    cal.confidence = "high";
+                    return (Some(hm), cal_opt, "insunits".to_string(), None, false);
+                }
+            }
+            // Single source ($INSUNITS + DIMLFAC=1 without second independent corroborating source)
+            cal.confidence = "medium";
+            return (Some(hm), cal_opt, "insunits".to_string(), None, false);
+        }
+
+        // Case B: Valid $INSUNITS + DIMLFAC_eff != 1 and DIMLFAC is a standard unit-conversion factor.
+        // Per v5 §6 & §10: ONLY protocol `DIMPOST` (or explicit unit-bearing dim text) may resolve
+        // ambiguous unit-conversion DIMLFAC; unit-note text alone NEVER decides and can only corroborate
+        // or veto. All three conflict guardrails return `None` + `confidence = "low"`.
+        if is_standard_unit_conversion_factor(dimlfac) {
+            if let Some(pm) = dimpost_m {
+                let m = dimlfac * pm;
+                // Guardrail 1: DIMPOST × DIMLFAC contradicts $INSUNITS
+                if (m - hm).abs() / hm > 0.02 {
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "uncalibrated".to_string(),
+                        Some("dimpost_conflicts_with_insunits".to_string()),
+                        true,
+                    );
+                }
+                // Guardrail 3: Unit note contradicts DIMPOST display unit
+                let note_corroborates = if let Some(nm) = note_m {
+                    if (nm - pm).abs() / pm > 0.02 {
+                        cal.confidence = "low";
+                        return (
+                            None,
+                            cal_opt,
+                            "uncalibrated".to_string(),
+                            Some("dimpost_conflicts_with_unit_note".to_string()),
+                            true,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
+                // Check explicit unit-bearing dimension text agreement/conflict
+                let explicit_corroborates = if let Some(em) = explicit_em {
+                    if (em - m).abs() / m > 0.02 {
+                        cal.confidence = "low";
+                        return (
+                            None,
+                            cal_opt,
+                            "uncalibrated".to_string(),
+                            Some("dim_unit_conflicts_with_dimpost".to_string()),
+                            true,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
+                cal.confidence = if note_corroborates || explicit_corroborates {
+                    "high"
+                } else {
+                    "medium"
+                };
+                return (Some(m), cal_opt, "dimpost".to_string(), None, false);
+            }
+            if let Some(em) = explicit_em {
+                if (em - hm).abs() / hm > 0.02 {
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "uncalibrated".to_string(),
+                        Some("dim_unit_conflicts_with_insunits".to_string()),
+                        true,
+                    );
+                }
+                let note_corroborates = if let Some(nm) = note_m {
+                    let expected_disp = em / dimlfac;
+                    if (nm - expected_disp).abs() / expected_disp > 0.02 {
+                        cal.confidence = "low";
+                        return (
+                            None,
+                            cal_opt,
+                            "uncalibrated".to_string(),
+                            Some("dim_unit_conflicts_with_unit_note".to_string()),
+                            true,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                };
+                cal.confidence = if note_corroborates { "high" } else { "medium" };
+                return (
+                    Some(em),
+                    cal_opt,
+                    "insunits+dimlfac_evidence".to_string(),
+                    None,
+                    false,
+                );
+            }
+            // Unit note text alone NEVER decides ambiguous unit-conversion DIMLFAC.
+            cal.confidence = "low";
+            return (
+                None,
+                cal_opt,
+                "uncalibrated".to_string(),
+                Some("dimlfac_scale_or_unit_ambiguous".to_string()),
+                false,
+            );
+        }
+
+        // Case C: Valid $INSUNITS + non-unit-conversion DIMLFAC (e.g. 0.2 enlarged 5:1 detail, 0.5, 2.0)
+        if let Some(pm) = dimpost_m {
+            if (pm - hm).abs() / hm > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "uncalibrated".to_string(),
+                    Some("dimpost_conflicts_with_insunits".to_string()),
+                    true,
+                );
+            }
+            if let Some(nm) = note_m {
+                if (nm - pm).abs() / pm > 0.02 {
+                    cal.confidence = "low";
+                    return (
+                        None,
+                        cal_opt,
+                        "uncalibrated".to_string(),
+                        Some("dimpost_conflicts_with_unit_note".to_string()),
+                        true,
+                    );
+                }
+            }
+        }
+        let base_m = dimpost_m.or(declared_to_m).unwrap_or(hm);
+        cal.confidence = if dimpost_m.is_some() || note_m.is_some() {
+            "high"
+        } else {
+            "medium"
+        };
+        return (
+            Some(base_m * dimlfac),
+            cal_opt,
+            "insunits×dimlfac_local".to_string(),
+            None,
+            false,
+        );
+    }
+
+    // Case D: $INSUNITS == 0 (unitless header) — resolve via protocol DIMPOST (or explicit note at DIMLFAC=1)
+    if let Some(pm) = dimpost_m {
+        let m = dimlfac * pm;
+        let note_corroborates = if let Some(nm) = note_m {
+            if (nm - pm).abs() / pm > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "uncalibrated".to_string(),
+                    Some("dimpost_conflicts_with_unit_note".to_string()),
+                    true,
+                );
+            }
+            true
+        } else {
+            false
+        };
+        let explicit_corroborates = if let Some(em) = explicit_em {
+            if (em - m).abs() / m > 0.02 {
+                cal.confidence = "low";
+                return (
+                    None,
+                    cal_opt,
+                    "uncalibrated".to_string(),
+                    Some("dim_unit_conflicts_with_dimpost".to_string()),
+                    true,
+                );
+            }
+            true
+        } else {
+            false
+        };
+        cal.confidence = if note_corroborates || explicit_corroborates {
+            "high"
+        } else {
+            "medium"
+        };
+        return (Some(m), cal_opt, "dimpost".to_string(), None, false);
+    }
+    if is_standard_unit_conversion_factor(dimlfac) && explicit_em.is_none() {
+        cal.confidence = "low";
+        return (
+            None,
+            cal_opt,
+            "uncalibrated".to_string(),
+            Some("dimlfac_scale_or_unit_ambiguous".to_string()),
+            false,
+        );
+    }
+    if let Some(nm) = note_m {
+        cal.confidence = if explicit_em.is_some_and(|em| (em - dimlfac * nm).abs() / (dimlfac * nm) <= 0.02) {
+            "high"
+        } else {
+            "medium"
+        };
+        return (Some(dimlfac * nm), cal_opt, "note".to_string(), None, false);
+    }
+    if let Some(em) = explicit_em {
+        cal.confidence = "medium";
+        return (Some(em), cal_opt, "note".to_string(), None, false);
+    }
+    cal.confidence = "low";
+    (
+        None,
+        cal_opt,
+        "uncalibrated".to_string(),
+        Some("unitless_header_and_no_unit_note".to_string()),
+        false,
+    )
+}
+
+/// Backward-compatible wrapper delegating directly to `resolve_m_per_cad`.
 pub(crate) fn resolve_area_m2_calibration(
     explicit_to_m: Option<f64>,
     scale_arg: Option<f64>,
@@ -5330,66 +6658,17 @@ pub(crate) fn resolve_area_m2_calibration(
     raw_unit_mismatch: Option<&UnitMismatchWarning>,
     calibrated: Option<&CalibratedScale>,
 ) -> (Option<f64>, String, Option<String>, bool) {
-    if explicit_to_m.is_some() || scale_arg.is_some() {
-        let m = explicit_to_m.or(header_to_m);
-        let reason = if m.is_none() {
-            Some("unitless_header_requires_explicit_unit".to_string())
-        } else {
-            None
-        };
-        return (m, "explicit_override".to_string(), reason, false);
-    }
-
-    let declared_to_m = raw_unit_mismatch.map(|w| w.declared_scale_to_m);
-    let hdr_valid_to_m = if header_insunits != 0 { header_to_m } else { None };
-
-    if let Some(cal) = calibrated {
-        if cal.n_dims >= 2 && cal.spread > 0.10 {
-            let warn = raw_unit_mismatch.is_some();
-            return (
-                None,
-                "uncalibrated".to_string(),
-                Some(format!("dim_scale_spread_gt_10pct({:.1}%)", cal.spread * 100.0)),
-                warn,
-            );
-        }
-        // Consistent calibrating dimensions (spread <= 10%)
-        if let Some(dm) = declared_to_m {
-            // Note declared display-dim unit + consistent dim ratio resolves true meters cleanly;
-            // suppress noisy template-$INSUNITS mismatch warning since m2 is calibrated accurately.
-            return (
-                Some(cal.value * dm),
-                "calibrated_dims_and_note".to_string(),
-                None,
-                false,
-            );
-        }
-        if let Some(hm) = hdr_valid_to_m {
-            return (
-                Some(cal.value * hm),
-                "calibrated_dims_and_insunits".to_string(),
-                None,
-                false,
-            );
-        }
-        return (
-            None,
-            "uncalibrated".to_string(),
-            Some("unitless_header_and_no_unit_note".to_string()),
-            false,
-        );
-    }
-
-    // Zero calibrating dimensions -> never fabricate m2 from unverified $INSUNITS template defaults.
-    // Because m2 is null (not computed from $INSUNITS), do not emit a spurious "$INSUNITS m² mismatch"
-    // warning; keep unit_mismatch_warning strictly for genuine multi-source contradictions (e.g.
-    // high-spread dimensions conflicting with note/$INSUNITS).
-    (
-        None,
-        "uncalibrated".to_string(),
-        Some("no_calibrating_dimensions".to_string()),
-        false,
-    )
+    let (m, _cal, src, rsn, warn) = resolve_m_per_cad(
+        explicit_to_m,
+        scale_arg,
+        header_insunits,
+        header_to_m,
+        raw_unit_mismatch,
+        raw_unit_mismatch.map(|w| w.declared_scale_to_m),
+        &[],
+        calibrated,
+    );
+    (m, src, rsn, warn)
 }
 
 pub fn detect_unit_mismatch_for_doc(
@@ -5468,9 +6747,12 @@ pub struct DynamicFieldItem {
 
 #[derive(Serialize, Clone)]
 pub struct InspectOutput {
+    pub ok: bool,
     pub probe: ProbeInfo,
     pub active_layout: String,
     pub raw_layout: String,
+    #[serde(default)]
+    pub layout_selection_reason: String,
     pub ucs_deg: f64,
     pub visible_entities: usize,
     pub bbox: Option<BBoxDict>,
@@ -5528,6 +6810,10 @@ pub struct InspectOutput {
     pub xref_status: Vec<fidelity_ext::XrefStatusItem>,
     #[serde(default)]
     pub missing_shx_fonts: Vec<String>,
+    #[serde(default)]
+    pub rebar_font_inferred_by_name: bool,
+    #[serde(default)]
+    pub undecodable_percent_codes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
     #[serde(default)]
@@ -5579,19 +6865,45 @@ pub struct LayerStatRow {
 
 #[derive(Serialize, Clone)]
 pub struct StatsOutput {
+    pub ok: bool,
     pub probe: ProbeInfo,
     pub active_layout: String,
+    #[serde(default)]
+    pub layout_selection_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layout_per_tilemode: Option<String>,
+    pub units: crate::scene_ir::DrawingUnits,
+    #[serde(default)]
+    pub units_source: String,
     pub ucs_deg: f64,
     pub total_visible_entities: usize,
     pub total_inserts: usize,
     pub total_linear_length: f64,
-    pub total_closed_area: f64,
+    pub total_closed_area: Option<f64>,
+    pub total_net_area: Option<f64>,
+    pub total_gross_area: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_net_area_lower_bound: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_gross_area_lower_bound: Option<f64>,
     #[serde(default)]
-    pub total_net_area: f64,
+    pub hatch_area: f64,
     #[serde(default)]
-    pub total_gross_area: f64,
+    pub loops_incomplete: bool,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub degraded_reasons: Vec<String>,
+    #[serde(default)]
+    pub excluded_nonplot_layers: Vec<crate::scene_ir::ExcludedNonplotLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_insunits_area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub area_m2_confidence: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scale_zones: Vec<ScaleZoneRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_net_area_m2_declared: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5614,6 +6926,20 @@ pub struct StatsOutput {
     pub measure_unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure_scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<crate::scene_ir::PaperNativeMeasure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewports: Option<Vec<crate::scene_ir::ViewportMeasureEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_visible_union: Option<crate::scene_ir::ViewportModelArea>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_tol_applied: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_usize_lib")]
+    pub gap_snapped_count: usize,
+}
+
+fn is_zero_usize_lib(v: &usize) -> bool {
+    *v == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -5678,6 +7004,7 @@ pub(crate) fn rotate_text_item_copy(t: &TextItem, cos_a: f64, sin_a: f64) -> Tex
     out.y = r2(ny);
     out.cx = ncx;
     out.cy = ncy;
+    out.visual_bbox = t.visual_bbox.map(|vb| rot_bbox_aabb(vb, cos_a, sin_a));
     out
 }
 
@@ -5801,22 +7128,7 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
                     if let Some(br) = doc.block_records.get(&ins.block_name) {
-                        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                        let sx = mir * ins.x_scale();
-                        let sy = ins.y_scale();
-                        let eff_rot = mir * ins.rotation;
-                        let (cr, sr) = (eff_rot.cos(), eff_rot.sin());
-                        let (la, lb, lc, ld) = (cr * sx, -sr * sy, sr * sx, cr * sy);
-                        let ox = mir * ins.insert_point.x;
-                        let oy = ins.insert_point.y;
-                        let next_mat = [
-                            mat[0] * la + mat[1] * lc,
-                            mat[0] * lb + mat[1] * ld,
-                            mat[2] * la + mat[3] * lc,
-                            mat[2] * lb + mat[3] * ld,
-                            mat[0] * ox + mat[1] * oy + mat[4],
-                            mat[2] * ox + mat[3] * oy + mat[5],
-                        ];
+                        let next_mat = compose_insert_mat_2d(mat, ins, br);
                         stack.push(ins.block_name.clone());
                         for &bh in &br.entity_handles {
                             if let Some(be) = doc.get_entity(bh) {
@@ -5971,39 +7283,21 @@ fn has_axis_aligned_outer_border(
         }
     };
 
-    fn walk_border_segs<F: FnMut((f64, f64), (f64, f64))>(
-        doc: &CadDocument,
-        e: &EntityType,
-        layer_states: &HashMap<String, LayerState>,
-        mat: [f64; 6],
-        parent_layer: &str,
-        depth: usize,
-        seen: &mut usize,
-        feed: &mut F,
-    ) {
-        if depth > 2 || *seen >= 20_000 {
-            return;
-        }
-        let raw_ly = &e.common().layer;
-        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            raw_ly.as_str()
-        };
-        if e.common().invisible
-            || !layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        *seen += 1;
-        let xf = |x: f64, y: f64| -> (f64, f64) {
-            (mat[0] * x + mat[1] * y + mat[4], mat[2] * x + mat[3] * y + mat[5])
-        };
-        match e {
-            EntityType::Line(l) => feed(xf(l.start.x, l.start.y), xf(l.end.x, l.end.y)),
+    crate::transform::walk_entity_dag_with_mat4(
+        doc,
+        ents,
+        layer_states,
+        crate::transform::Mat4::IDENTITY,
+        crate::transform::DagWalkOpts {
+            max_depth: 4,
+            max_entities: 20_000,
+            max_minsert_dim: 4,
+        },
+        &mut |_d, e, mat, _eff_ly, _depth| match e {
+            EntityType::Line(l) => feed_seg(
+                mat.apply_xyz_xy(l.start.x, l.start.y, l.start.z),
+                mat.apply_xyz_xy(l.end.x, l.end.y, l.end.z),
+            ),
             EntityType::LwPolyline(lp) => {
                 let n = lp.vertices.len();
                 if n >= 2 {
@@ -6012,9 +7306,10 @@ fn has_axis_aligned_outer_border(
                         let a = lp.vertices[i];
                         let b = lp.vertices[(i + 1) % n];
                         if a.bulge.abs() <= 1e-4 {
-                            let pa = ocs_to_wcs_xy(lp.normal, a.location.x, a.location.y, lp.elevation);
-                            let pb = ocs_to_wcs_xy(lp.normal, b.location.x, b.location.y, lp.elevation);
-                            feed(xf(pa.0, pa.1), xf(pb.0, pb.1));
+                            feed_seg(
+                                mat.apply_ocs_xy(lp.normal, a.location.x, a.location.y, lp.elevation),
+                                mat.apply_ocs_xy(lp.normal, b.location.x, b.location.y, lp.elevation),
+                            );
                         }
                     }
                 }
@@ -6027,47 +7322,17 @@ fn has_axis_aligned_outer_border(
                         let a = &p.vertices[i];
                         let b = &p.vertices[(i + 1) % n];
                         if a.bulge.abs() <= 1e-4 {
-                            let pa = ocs_to_wcs_xy(p.normal, a.location.x, a.location.y, p.elevation);
-                            let pb = ocs_to_wcs_xy(p.normal, b.location.x, b.location.y, p.elevation);
-                            feed(xf(pa.0, pa.1), xf(pb.0, pb.1));
-                        }
-                    }
-                }
-            }
-            EntityType::Insert(ins) if depth < 2 => {
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
-                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                    let sx = mir * ins.x_scale();
-                    let sy = ins.y_scale();
-                    let eff_rot = mir * ins.rotation;
-                    let (cr, sr) = (eff_rot.cos(), eff_rot.sin());
-                    let (la, lb, lc, ld) = (cr * sx, -sr * sy, sr * sx, cr * sy);
-                    let ox = mir * ins.insert_point.x;
-                    let oy = ins.insert_point.y;
-                    let next_mat = [
-                        mat[0] * la + mat[1] * lc,
-                        mat[0] * lb + mat[1] * ld,
-                        mat[2] * la + mat[3] * lc,
-                        mat[2] * lb + mat[3] * ld,
-                        mat[0] * ox + mat[1] * oy + mat[4],
-                        mat[2] * ox + mat[3] * oy + mat[5],
-                    ];
-                    for &bh in &br.entity_handles {
-                        if let Some(be) = doc.get_entity(bh) {
-                            walk_border_segs(doc, be, layer_states, next_mat, eff_ly, depth + 1, seen, feed);
+                            feed_seg(
+                                mat.apply_ocs_xy(p.normal, a.location.x, a.location.y, p.elevation),
+                                mat.apply_ocs_xy(p.normal, b.location.x, b.location.y, p.elevation),
+                            );
                         }
                     }
                 }
             }
             _ => {}
-        }
-    }
-
-    let mut seen = 0usize;
-    let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for &e in ents {
-        walk_border_segs(doc, e, layer_states, ident, "", 0, &mut seen, &mut feed_seg);
-    }
+        },
+    );
     let has_top = top_x.1 > top_x.0 && (top_x.1 - top_x.0) >= bb.width * 0.45;
     let has_bot = bot_x.1 > bot_x.0 && (bot_x.1 - bot_x.0) >= bb.width * 0.45;
     let has_left = left_y.1 > left_y.0 && (left_y.1 - left_y.0) >= bb.height * 0.45;
@@ -6078,7 +7343,7 @@ fn has_axis_aligned_outer_border(
 // ---------------------------------------------------------------------------
 // Phase 4.4: Title-block field format validators
 // ---------------------------------------------------------------------------
-fn validate_title_drawing_no<F, G>(
+pub(crate) fn validate_title_drawing_no<F, G>(
     val: &str,
     is_date_fn: F,
     is_boilerplate_fn: G,
@@ -6222,7 +7487,7 @@ pub(crate) fn is_strict_calendar_date(s: &str) -> bool {
 /// Accepts every format in [`is_strict_calendar_date`] PLUS standard 2-digit-year dates
 /// (`"22.09.12"`, `"22-09-12"`, `"09/12/22"`, `"12-Sep-22"`, `"Sep-22"`, `"22.09"`).
 pub(crate) fn is_valid_date_field(s: &str) -> bool {
-    if is_strict_calendar_date(s) {
+    if crate::cad_protocol::is_valid_date_bnf(s) || is_strict_calendar_date(s) {
         return true;
     }
     let trimmed = s.trim();
@@ -6302,26 +7567,20 @@ fn validate_title_scale(val: &str) -> Option<&'static str> {
     if t.is_empty() {
         return Some("empty");
     }
-    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-    let cu = compact.to_ascii_uppercase();
-    let stripped = cu.trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】'));
-    // Standard non-numeric scale phrases (bilingual ZH + EN).
-    // Strictly whole-cell exact match ONLY — NEVER `.contains()`, so stray words/names
-    // like "TINA", "MANAGER", "DRAINAGE", or "无锡..." cannot bypass validation.
-    const VALID_NON_NUMERIC: &[&str] = &[
-        "见图", "见各图", "见图示", "见详图", "示意", "示意图", "无比例", "不按比例", "图上注明",
-        "按图", "无", "NTS", "N.T.S.", "N.T.S", "NOTTOSCALE", "NONE", "ASSHOWN", "VARIES",
-        "FULL", "FULLSIZE", "SEEDWG", "SEEDRAWING", "SEEPLAN", "NA", "N/A",
-    ];
-    if VALID_NON_NUMERIC.iter().any(|&p| stripped == p) {
+    if crate::cad_protocol::validate_scale_bnf(t).is_none() {
         return None;
     }
-    // Numeric scale ratio: `digit [:：/] digit` (e.g. `1:100`, `2:1`, `1/50`, `1:100,1:200`)
-    let chars: Vec<char> = compact.chars().collect();
-    for i in 1..chars.len().saturating_sub(1) {
-        if matches!(chars[i], ':' | '：' | '/')
-            && chars[i - 1].is_ascii_digit()
-            && chars[i + 1].is_ascii_digit()
+    // Support multi-scale compound strings such as "1:100, 1:200" where every part matches BNF scale grammar
+    if t.contains(',') || t.contains('、') || t.contains(';') {
+        let parts: Vec<&str> = t
+            .split([',', '、', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !parts.is_empty()
+            && parts
+                .iter()
+                .all(|p| crate::cad_protocol::validate_scale_bnf(p).is_none())
         {
             return None;
         }
@@ -6406,11 +7665,13 @@ pub fn inspect_doc_rs(
     auto_rotate: bool,
 ) -> Result<InspectOutput, String> {
     let path = Path::new(path_str);
+    let decode_ctx = decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
     let layer_states = build_layer_states(doc);
     let text_styles = build_text_style_map(doc);
     let text_style_fonts = render::build_text_style_font_map(doc);
     let xclip_map = XClipMap::from_doc(doc);
-    let (raw_layout, _br_h, ents, layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
+    let (raw_layout, _br_h, ents, layouts, layout_selection_reason) =
+        resolve_active_layout_with_reason(doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
         detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
     } else {
@@ -6424,6 +7685,9 @@ pub fn inspect_doc_rs(
     let mut visible_entities = 0usize;
     let mut proxy_fallback_extracted_count = 0usize;
     let mut unextracted_proxy_count = 0usize;
+    let mut proxy_banners_filtered = 0usize;
+    let mut unexploded_acis_count = 0usize;
+    let proxy_banners = crate::cad_protocol::ProxyBannerRegistry::from_doc(doc);
     let mut entity_types: BTreeMap<String, usize> = BTreeMap::new();
     let mut layers_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut aci_counts: BTreeMap<u16, usize> = BTreeMap::new();
@@ -6467,25 +7731,14 @@ pub fn inspect_doc_rs(
         row: usize,
         col: usize,
     ) -> [f64; 6] {
-        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-        let gcr = ins.rotation.cos();
-        let gsr = ins.rotation.sin();
-        let gx = (col as f64) * ins.column_spacing;
-        let gy = (row as f64) * ins.row_spacing;
-        let ix = mir * (ins.insert_point.x + gx * gcr - gy * gsr);
-        let iy = ins.insert_point.y + gx * gsr + gy * gcr;
-        let sx = mir * ins.x_scale();
-        let sy = ins.y_scale();
-        let eff_rot = mir * ins.rotation;
-        let cr = eff_rot.cos();
-        let sr = eff_rot.sin();
-        let la = cr * sx;
-        let lb = -sr * sy;
-        let lc = sr * sx;
-        let ld = cr * sy;
-        let ltx = ix - (la * bp.0 + lb * bp.1);
-        let lty = iy - (lc * bp.0 + ld * bp.1);
-        [la, lb, lc, ld, ltx, lty]
+        crate::transform::Mat4::from_insert_cell(
+            ins,
+            acadrust::types::Vector3::new(bp.0, bp.1, 0.0),
+            row as u16,
+            col as u16,
+            None,
+        )
+        .to_affine2d()
     }
 
     fn style_font_name<'a>(
@@ -6660,6 +7913,7 @@ pub fn inspect_doc_rs(
                         aci,
                         height: 0.0,
                         handle: handle_str.clone(),
+                        visual_bbox: None,
                     });
                 }
             }
@@ -6750,6 +8004,7 @@ pub fn inspect_doc_rs(
                     aci,
                     height: 0.0,
                     handle: handle_str.clone(),
+                    visual_bbox: None,
                 });
                 extra_formula_vals.push(btxt);
             }
@@ -6772,6 +8027,7 @@ pub fn inspect_doc_rs(
                     aci,
                     height: 0.0,
                     handle: handle_str.clone(),
+                    visual_bbox: None,
                 });
                 extra_formula_vals.push(ftxt);
             }
@@ -6812,6 +8068,7 @@ pub fn inspect_doc_rs(
     #[allow(clippy::too_many_arguments)]
     fn collect_block_annotations(
         doc: &CadDocument,
+        decode_ctx: &decode_ctx::DocDecodeCtx,
         bname: &str,
         layer_states: &HashMap<String, LayerState>,
         text_styles: &HashMap<String, (f64, f64)>,
@@ -6833,6 +8090,8 @@ pub fn inspect_doc_rs(
         out_dims: &mut Vec<DimItem>,
         out_tables: &mut Vec<NativeTableItem>,
         out_anchors: &mut Option<&mut Vec<GeomAnchorEntry>>,
+        proxy_banners: &crate::cad_protocol::ProxyBannerRegistry,
+        proxy_banners_filtered: &mut usize,
     ) {
         if depth > MAX_BLOCK_DEPTH
             || bname.is_empty()
@@ -6866,7 +8125,10 @@ pub fn inspect_doc_rs(
             match be {
                 EntityType::Text(t) => {
                     referenced_styles.insert(t.style.to_ascii_lowercase());
-                    let txt = decode_cad_text_with_font_rs(&t.value, style_font_name(text_style_fonts, &t.style))
+                    let sfont = style_font_name(text_style_fonts, &t.style);
+                    let txt = decode_ctx
+                        .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
+                        .unwrap_or_else(|| decode_ctx.decode_text(&t.value, sfont))
                         .trim()
                         .to_string();
                     if !txt.is_empty() {
@@ -6879,6 +8141,13 @@ pub fn inspect_doc_rs(
                         let (cox, coy) = text_entity_visual_center_ocs(t, &txt, text_styles);
                         let (cwx, cwy) = affine_apply(parent_mat, cox, coy);
                         let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
+                        let vb = visual_corners_aabb_xf(
+                            text_visual_corners_2d(t),
+                            Some(parent_mat),
+                            do_rot,
+                            cos_a,
+                            sin_a,
+                        );
                         out_texts.push(TextItem {
                             x: r2(rx),
                             y: r2(ry),
@@ -6890,12 +8159,16 @@ pub fn inspect_doc_rs(
                             aci,
                             height: r2(t.height * sc),
                             handle: h_hex,
+                            visual_bbox: vb,
                         });
                     }
                 }
                 EntityType::MText(m) => {
                     referenced_styles.insert(m.style.to_ascii_lowercase());
-                    let txt = strip_mtext_formatting_with_font(&m.value, style_font_name(text_style_fonts, &m.style));
+                    let sfont = style_font_name(text_style_fonts, &m.style);
+                    let txt = decode_ctx
+                        .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
+                        .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
                     if !txt.is_empty() {
                         let (wx, wy) = affine_apply(parent_mat, m.insertion_point.x, m.insertion_point.y);
                         if !in_clip(wx, wy) {
@@ -6905,6 +8178,13 @@ pub fn inspect_doc_rs(
                         let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, text_styles);
                         let (cwx, cwy) = affine_apply(parent_mat, cox, coy);
                         let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
+                        let vb = visual_corners_aabb_xf(
+                            mtext_visual_corners_2d(m),
+                            Some(parent_mat),
+                            do_rot,
+                            cos_a,
+                            sin_a,
+                        );
                         out_texts.push(TextItem {
                             x: r2(rx),
                             y: r2(ry),
@@ -6916,23 +8196,30 @@ pub fn inspect_doc_rs(
                             aci,
                             height: r2(m.height * sc),
                             handle: h_hex,
+                            visual_bbox: vb,
                         });
                     }
                 }
                 EntityType::AttributeEntity(att) => {
                     if !att.flags.invisible {
                         referenced_styles.insert(att.text_style.to_ascii_lowercase());
-                        let txt = decode_cad_text_with_font_rs(
-                            &att.value,
+                        let txt = decode_ctx.extract_attrib_text(
+                            doc,
+                            att,
                             style_font_name(text_style_fonts, &att.text_style),
-                        )
-                        .trim()
-                        .to_string();
+                        );
                         if !txt.is_empty() {
                             let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
                             let (wx, wy) = affine_apply(parent_mat, ox, oy);
                             if in_clip(wx, wy) {
                                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                                let vb = visual_corners_aabb_xf(
+                                    attrib_visual_corners_2d(att),
+                                    Some(parent_mat),
+                                    do_rot,
+                                    cos_a,
+                                    sin_a,
+                                );
                                 out_texts.push(TextItem {
                                     x: r2(rx),
                                     y: r2(ry),
@@ -6944,13 +8231,62 @@ pub fn inspect_doc_rs(
                                     aci,
                                     height: r2(att.height * sc),
                                     handle: h_hex,
+                                    visual_bbox: vb,
+                                });
+                            }
+                        }
+                    }
+                }
+                EntityType::AttributeDefinition(attdef) => {
+                    // AutoCAD protocol: constant ATTDEF inside a block definition (depth > 0) renders
+                    // once per INSERT (no companion ATTRIB entity is emitted by AutoCAD for constant attributes).
+                    if depth > 0 && attdef.flags.constant && !attdef.flags.invisible {
+                        referenced_styles.insert(attdef.text_style.to_ascii_lowercase());
+                        let txt = decode_ctx.extract_attdef_text(
+                            doc,
+                            attdef,
+                            style_font_name(text_style_fonts, &attdef.text_style),
+                            &attdef.default_value,
+                        );
+                        if !txt.is_empty() {
+                            let (ox, oy) = ocs_xy(
+                                attdef.normal.z,
+                                attdef.insertion_point.x,
+                                attdef.insertion_point.y,
+                            );
+                            let (wx, wy) = affine_apply(parent_mat, ox, oy);
+                            if in_clip(wx, wy) {
+                                let (rx, ry) =
+                                    if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                                let h_w = (attdef.height * sc).abs();
+                                let est_w = estimate_cad_text_width(
+                                    &txt,
+                                    h_w.max(1e-4),
+                                    attdef.width_factor.abs().max(0.1),
+                                );
+                                let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
+                                out_texts.push(TextItem {
+                                    x: r2(rx),
+                                    y: r2(ry),
+                                    cx: rx + 0.5 * est_w,
+                                    cy: ry + 0.5 * h_w,
+                                    text: txt,
+                                    etype: "ATTRIB".to_string(),
+                                    layer: ly,
+                                    aci,
+                                    height: r2(attdef.height * sc),
+                                    handle: h_hex,
+                                    visual_bbox: vb,
                                 });
                             }
                         }
                     }
                 }
                 EntityType::MultiLeader(ml) => {
-                    let txt = strip_mtext_formatting(&ml.context.text_string);
+                    if matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
+                        continue;
+                    }
+                    let txt = decode_ctx.strip_mtext(&ml.context.text_string, "");
                     if !txt.is_empty() {
                         let pt = ml.context.text_location;
                         let (wx, wy) = affine_apply(parent_mat, pt.x, pt.y);
@@ -6978,12 +8314,13 @@ pub fn inspect_doc_rs(
                                 aci,
                                 height: r2(ml.context.text_height * sc),
                                 handle: h_hex,
+                                visual_bbox: None,
                             });
                         }
                     }
                 }
                 EntityType::Tolerance(tol) => {
-                    let txt = strip_mtext_formatting(&tol.text);
+                    let txt = decode_ctx.strip_mtext(&tol.text, "");
                     if !txt.is_empty() {
                         let (wx, wy) = affine_apply(parent_mat, tol.insertion_point.x, tol.insertion_point.y);
                         if in_clip(wx, wy) {
@@ -6999,6 +8336,7 @@ pub fn inspect_doc_rs(
                                 aci,
                                 height: 0.0,
                                 handle: h_hex,
+                                visual_bbox: None,
                             });
                         }
                     }
@@ -7062,6 +8400,53 @@ pub fn inspect_doc_rs(
                     }
                 }
                 EntityType::Insert(sub) => {
+                    for att in &sub.attributes {
+                        if att.flags.invisible || att.common.invisible {
+                            continue;
+                        }
+                        let att_ly = eff_entity_layer(&att.common.layer, &ly, depth + 1);
+                        if !eff_entity_visible(be, att_ly, layer_states) {
+                            continue;
+                        }
+                        referenced_styles.insert(att.text_style.to_ascii_lowercase());
+                        let txt = decode_ctx.extract_attrib_text(
+                            doc,
+                            att,
+                            style_font_name(text_style_fonts, &att.text_style),
+                        );
+                        if !txt.is_empty() {
+                            let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                            let (wx, wy) = affine_apply(parent_mat, ox, oy);
+                            if in_clip(wx, wy) {
+                                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                                let att_h = if !att.common.handle.is_null() {
+                                    Some(format!("{:X}", att.common.handle.value()))
+                                } else {
+                                    h_hex.clone()
+                                };
+                                let vb = visual_corners_aabb_xf(
+                                    attrib_visual_corners_2d(att),
+                                    Some(parent_mat),
+                                    do_rot,
+                                    cos_a,
+                                    sin_a,
+                                );
+                                out_texts.push(TextItem {
+                                    x: r2(rx),
+                                    y: r2(ry),
+                                    cx: rx,
+                                    cy: ry,
+                                    text: txt,
+                                    etype: "ATTRIB".to_string(),
+                                    layer: att_ly.to_string(),
+                                    aci: eff_entity_aci(be, att_ly, layer_states, aci),
+                                    height: r2(att.height * sc),
+                                    handle: att_h,
+                                    visual_bbox: vb,
+                                });
+                            }
+                        }
+                    }
                     let sub_bp = doc
                         .block_records
                         .get(&sub.block_name)
@@ -7103,6 +8488,7 @@ pub fn inspect_doc_rs(
                             let next_mat = affine_mul(parent_mat, cell_mat);
                             collect_block_annotations(
                                 doc,
+                                decode_ctx,
                                 &sub.block_name,
                                 layer_states,
                                 text_styles,
@@ -7124,18 +8510,24 @@ pub fn inspect_doc_rs(
                                 out_dims,
                                 out_tables,
                                 out_anchors,
+                                proxy_banners,
+                                proxy_banners_filtered,
                             );
                         }
                     }
                 }
                 EntityType::Unknown(_) | EntityType::Extended(_) => {
                     if crate::protocol::decode_single_tarch_dxf_entity(be).is_none() {
-                        if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(be) {
+                        if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, decode_ctx) {
                             if !pf.is_placeholder {
                                 let p_etype = proxy_text_etype(&pf.class_name);
                                 for (tx, ty, th, raw_txt) in pf.texts {
-                                    let txt = strip_mtext_formatting(&raw_txt);
+                                    let txt = decode_ctx.strip_mtext(&raw_txt, "");
                                     if txt.is_empty() {
+                                        continue;
+                                    }
+                                    if proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
+                                        *proxy_banners_filtered += 1;
                                         continue;
                                     }
                                     let (wx, wy) = affine_apply(parent_mat, tx, ty);
@@ -7158,6 +8550,7 @@ pub fn inspect_doc_rs(
                                         aci,
                                         height: r2((th * sc).abs()),
                                         handle: h_hex.clone(),
+                                        visual_bbox: None,
                                     });
                                 }
                             }
@@ -7173,6 +8566,83 @@ pub fn inspect_doc_rs(
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
     for &e in &ents {
+        // AutoCAD protocol (`V6-06`): turning OFF/freezing a PaperSpace VIEWPORT's layer hides
+        // ONLY the viewport frame border — ModelSpace contents projected through the viewport
+        // MUST still be extracted, matching `scene_ir.rs` and `rich_ir/normalize.rs`!
+        if !raw_layout.eq_ignore_ascii_case("Model") {
+            if let EntityType::Viewport(vp) = e {
+                if crate::render::is_renderable_ps_viewport(vp) {
+                    let vp_frozen = crate::scene_ir::build_vp_frozen_set(doc, vp);
+                    let mut vp_layer_states = layer_states.clone();
+                    for fz in &vp_frozen {
+                        vp_layer_states
+                            .entry(fz.clone())
+                            .and_modify(|ls| ls.visible = false)
+                            .or_insert(LayerState {
+                                visible: false,
+                                aci: 7,
+                                linetype: String::new(),
+                                lineweight_mm: None,
+                            });
+                    }
+                    let m = crate::scene_ir::viewport_model_to_paper_mat(vp);
+                    let vp_mat = [m.a, m.b, m.c, m.d, m.tx, m.ty];
+                    let rect_box = (
+                        vp.center.x - 0.5 * vp.width,
+                        vp.center.y - 0.5 * vp.height,
+                        vp.center.x + 0.5 * vp.width,
+                        vp.center.y + 0.5 * vp.height,
+                    );
+                    let vp_clip = match crate::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
+                        Some(poly) if !poly.is_empty() => {
+                            let (mut px0, mut py0, mut px1, mut py1) =
+                                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                            for [px, py] in poly {
+                                px0 = px0.min(px);
+                                py0 = py0.min(py);
+                                px1 = px1.max(px);
+                                py1 = py1.max(py);
+                            }
+                            (
+                                rect_box.0.max(px0),
+                                rect_box.1.max(py0),
+                                rect_box.2.min(px1),
+                                rect_box.3.min(py1),
+                            )
+                        }
+                        _ => rect_box,
+                    };
+                    let vp_tag = format!("{raw_layout}:VP{}", vp.id);
+                    collect_block_annotations(
+                        doc,
+                        &decode_ctx,
+                        "*Model_Space",
+                        &vp_layer_states,
+                        &text_styles,
+                        &text_style_fonts,
+                        &blk_bboxes,
+                        &xclip_map,
+                        vp_mat,
+                        "",
+                        7,
+                        Some(vp_clip),
+                        do_rot,
+                        cos_a,
+                        sin_a,
+                        0,
+                        &mut blk_stack,
+                        Some(&vp_tag),
+                        &mut referenced_styles,
+                        &mut texts,
+                        &mut dims,
+                        &mut native_tables,
+                        &mut None,
+                        &proxy_banners,
+                        &mut proxy_banners_filtered,
+                    );
+                }
+            }
+        }
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
@@ -7193,7 +8663,10 @@ pub fn inspect_doc_rs(
         match e {
             EntityType::Text(t) => {
                 referenced_styles.insert(t.style.to_ascii_lowercase());
-                let txt = decode_cad_text_with_font_rs(&t.value, style_font_name(&text_style_fonts, &t.style))
+                let sfont = style_font_name(&text_style_fonts, &t.style);
+                let txt = decode_ctx
+                    .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
+                    .unwrap_or_else(|| decode_ctx.decode_text(&t.value, sfont))
                     .trim()
                     .to_string();
                 if !txt.is_empty() {
@@ -7201,6 +8674,13 @@ pub fn inspect_doc_rs(
                     let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
                     let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
+                    let vb = visual_corners_aabb_xf(
+                        text_visual_corners_2d(t),
+                        None,
+                        do_rot,
+                        cos_a,
+                        sin_a,
+                    );
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
@@ -7212,12 +8692,16 @@ pub fn inspect_doc_rs(
                         aci,
                         height: r2(t.height),
                         handle: Some(h_hex_str),
+                        visual_bbox: vb,
                     });
                 }
             }
             EntityType::MText(m) => {
                 referenced_styles.insert(m.style.to_ascii_lowercase());
-                let txt = strip_mtext_formatting_with_font(&m.value, style_font_name(&text_style_fonts, &m.style));
+                let sfont = style_font_name(&text_style_fonts, &m.style);
+                let txt = decode_ctx
+                    .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
+                    .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
                 if !txt.is_empty() {
                     let (rx, ry) = if do_rot {
                         rot_xy(m.insertion_point.x, m.insertion_point.y, cos_a, sin_a)
@@ -7226,6 +8710,13 @@ pub fn inspect_doc_rs(
                     };
                     let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
+                    let vb = visual_corners_aabb_xf(
+                        mtext_visual_corners_2d(m),
+                        None,
+                        do_rot,
+                        cos_a,
+                        sin_a,
+                    );
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
@@ -7237,35 +8728,39 @@ pub fn inspect_doc_rs(
                         aci,
                         height: r2(m.height),
                         handle: Some(h_hex_str),
+                        visual_bbox: vb,
                     });
                 }
             }
             EntityType::MultiLeader(ml) => {
-                let txt = strip_mtext_formatting(&ml.context.text_string);
-                if !txt.is_empty() {
-                    let pt = ml.context.text_location;
-                    let est_w = estimate_cad_text_width(&txt, ml.context.text_height.abs().max(1e-3), 0.78);
-                    let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
-                    let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
-                    let cx_ocs = if left_dir && !right_dir {
-                        pt.x - 0.5 * est_w
-                    } else {
-                        pt.x + 0.5 * est_w
-                    };
-                    let (rx, ry) = if do_rot { rot_xy(pt.x, pt.y, cos_a, sin_a) } else { (pt.x, pt.y) };
-                    let (rcx, rcy) = if do_rot { rot_xy(cx_ocs, pt.y, cos_a, sin_a) } else { (cx_ocs, pt.y) };
-                    texts.push(TextItem {
-                        x: r2(rx),
-                        y: r2(ry),
-                        cx: rcx,
-                        cy: rcy,
-                        text: txt,
-                        etype: "MULTILEADER".to_string(),
-                        layer: ly,
-                        aci,
-                        height: r2(ml.context.text_height),
-                        handle: Some(h_hex_str),
-                    });
+                if !matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
+                    let txt = decode_ctx.strip_mtext(&ml.context.text_string, "");
+                    if !txt.is_empty() {
+                        let pt = ml.context.text_location;
+                        let est_w = estimate_cad_text_width(&txt, ml.context.text_height.abs().max(1e-3), 0.78);
+                        let left_dir = ml.context.leader_roots.iter().any(|r| r.direction.x < -0.5);
+                        let right_dir = ml.context.leader_roots.iter().any(|r| r.direction.x > 0.5);
+                        let cx_ocs = if left_dir && !right_dir {
+                            pt.x - 0.5 * est_w
+                        } else {
+                            pt.x + 0.5 * est_w
+                        };
+                        let (rx, ry) = if do_rot { rot_xy(pt.x, pt.y, cos_a, sin_a) } else { (pt.x, pt.y) };
+                        let (rcx, rcy) = if do_rot { rot_xy(cx_ocs, pt.y, cos_a, sin_a) } else { (cx_ocs, pt.y) };
+                        texts.push(TextItem {
+                            x: r2(rx),
+                            y: r2(ry),
+                            cx: rcx,
+                            cy: rcy,
+                            text: txt,
+                            etype: "MULTILEADER".to_string(),
+                            layer: ly,
+                            aci,
+                            height: r2(ml.context.text_height),
+                            handle: Some(h_hex_str),
+                            visual_bbox: None,
+                        });
+                    }
                 }
             }
             EntityType::Line(_)
@@ -7319,7 +8814,7 @@ pub fn inspect_doc_rs(
                 );
             }
             EntityType::Tolerance(tol) => {
-                let txt = strip_mtext_formatting(&tol.text);
+                let txt = decode_ctx.strip_mtext(&tol.text, "");
                 if !txt.is_empty() {
                     let (rx, ry) = if do_rot {
                         rot_xy(tol.insertion_point.x, tol.insertion_point.y, cos_a, sin_a)
@@ -7337,6 +8832,7 @@ pub fn inspect_doc_rs(
                         aci,
                         height: 0.0,
                         handle: Some(h_hex_str),
+                        visual_bbox: None,
                     });
                 }
             }
@@ -7353,12 +8849,11 @@ pub fn inspect_doc_rs(
                         continue;
                     }
                     referenced_styles.insert(att.text_style.to_ascii_lowercase());
-                    let txt = decode_cad_text_with_font_rs(
-                        &att.value,
+                    let txt = decode_ctx.extract_attrib_text(
+                        doc,
+                        att,
                         style_font_name(&text_style_fonts, &att.text_style),
-                    )
-                    .trim()
-                    .to_string();
+                    );
                     if !txt.is_empty() {
                         let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
                         let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
@@ -7367,6 +8862,13 @@ pub fn inspect_doc_rs(
                         } else {
                             h_hex_str.clone()
                         };
+                        let vb = visual_corners_aabb_xf(
+                            attrib_visual_corners_2d(att),
+                            None,
+                            do_rot,
+                            cos_a,
+                            sin_a,
+                        );
                         texts.push(TextItem {
                             x: r2(rx),
                             y: r2(ry),
@@ -7378,6 +8880,7 @@ pub fn inspect_doc_rs(
                             aci,
                             height: r2(att.height),
                             handle: Some(att_h),
+                            visual_bbox: vb,
                         });
                     }
                 }
@@ -7397,6 +8900,7 @@ pub fn inspect_doc_rs(
                         let mat = insert_cell_affine(ins, bp, r, c);
                         collect_block_annotations(
                             doc,
+                            &decode_ctx,
                             &ins.block_name,
                             &layer_states,
                             &text_styles,
@@ -7418,10 +8922,13 @@ pub fn inspect_doc_rs(
                             &mut dims,
                             &mut native_tables,
                             &mut Some(&mut geom_anchors),
+                            &proxy_banners,
+                            &mut proxy_banners_filtered,
                         );
                     }
                 }
             }
+            EntityType::Viewport(_) => {}
             EntityType::RasterImage(img) => {
                 *warning_counts.entry(dt.to_string()).or_insert(0) += 1;
                 let samples = warning_samples.entry(dt.to_string()).or_default();
@@ -7454,9 +8961,16 @@ pub fn inspect_doc_rs(
                 }
             }
             EntityType::Solid3D(_)
-            | EntityType::Face3D(_)
-            | EntityType::Mesh(_)
             | EntityType::Surface(_)
+            | EntityType::Body(_)
+            | EntityType::Region(_) => {
+                *has_3d.entry(dt.to_string()).or_insert(0) += 1;
+                if crate::rich_ir::explode_bridge::explode_acis_or_mline(e).is_empty() {
+                    unexploded_acis_count += 1;
+                }
+            }
+            EntityType::Face3D(_)
+            | EntityType::Mesh(_)
             | EntityType::PolyfaceMesh(_)
             | EntityType::PolygonMesh(_) => {
                 *has_3d.entry(dt.to_string()).or_insert(0) += 1;
@@ -7471,15 +8985,19 @@ pub fn inspect_doc_rs(
                         }
                         _ => false,
                     };
-                    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback(e) {
+                    if let Some(pf) = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx) {
                         if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
                             if is_opaque_proxy {
                                 proxy_fallback_extracted_count += 1;
                             }
                             let p_etype = proxy_text_etype(&pf.class_name);
                             for (tx, ty, th, raw_txt) in pf.texts {
-                                let txt = strip_mtext_formatting(&raw_txt);
+                                let txt = decode_ctx.strip_mtext(&raw_txt, "");
                                 if txt.is_empty() || !tx.is_finite() || !ty.is_finite() {
+                                    continue;
+                                }
+                                if proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
+                                    proxy_banners_filtered += 1;
                                     continue;
                                 }
                                 let (rx, ry) = if do_rot {
@@ -7498,6 +9016,7 @@ pub fn inspect_doc_rs(
                                     aci,
                                     height: r2(th.abs()),
                                     handle: Some(h_hex_str.clone()),
+                                    visual_bbox: None,
                                 });
                             }
                         } else if is_opaque_proxy {
@@ -7568,9 +9087,20 @@ pub fn inspect_doc_rs(
     // so rotated drawings (e.g. 30° / 90°) yield identical layout semantics even with `--no-rotate`,
     // while NEVER tilting an upright (`0°`) outer border or title block when only an oblique main
     // view (e.g. a 37° route alignment) accounts for >= 55% of sheet text characters.
+    let layout_plot_info = crate::cad_protocol::extract_layout_plot_info(doc, &raw_layout);
     let (cand_rot_rad, angle_samples) =
         detect_dominant_text_angle_with_samples(doc, &ents, &layer_states, do_rot, ucs_deg);
-    let mut layout_rot_rad = cand_rot_rad;
+    // Authoritative PaperSpace PlotSettings orientation: if the PaperSpace layout explicitly
+    // specifies sheet dimensions and 0-deg plot rotation, inner oblique texts must not tilt the sheet.
+    let mut layout_rot_rad = if !raw_layout.eq_ignore_ascii_case("Model")
+        && layout_plot_info
+            .as_ref()
+            .is_some_and(|pi| pi.sheet_dimensions_in_paper_units().is_some() && pi.plot_rotation_deg.abs() < 1.0)
+    {
+        0.0
+    } else {
+        cand_rot_rad
+    };
     let mut precomputed_zero_layout: Option<(
         Vec<GridTableItem>,
         usize,
@@ -7604,7 +9134,20 @@ pub fn inspect_doc_rs(
                 cos_a,
                 sin_a,
             );
-            let z_tb = extract_title_block_rs(&dedup_texts, &z_gt, bbox.as_ref());
+            let z_tb = extract_title_block_layered_rs(
+                doc,
+                &ents,
+                &layer_states,
+                &text_style_fonts,
+                &blk_bboxes,
+                &dedup_texts,
+                &z_gt,
+                &native_tables,
+                bbox.as_ref(),
+                do_rot,
+                cos_a,
+                sin_a,
+            );
             let mut has_upright_tb = false;
             if let Some(ref tb) = z_tb {
                 let pad = ((tb.bbox[2] - tb.bbox[0]).max(tb.bbox[3] - tb.bbox[1]) * 0.05).max(1e-4);
@@ -7721,7 +9264,7 @@ pub fn inspect_doc_rs(
         }
         let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| bbox.clone());
 
-        let tr = build_text_rows_rs(&canon_texts);
+        let mut tr = build_text_rows_rs(&canon_texts);
         let mut vl = extract_vertical_labels_rs(&canon_texts);
         let (mut gt, gt_tot, gt_trunc, gt_skip) = extract_grid_tables_rs(
             doc,
@@ -7734,7 +9277,20 @@ pub fn inspect_doc_rs(
             comb_cos,
             comb_sin,
         );
-        let mut tb = extract_title_block_rs(&canon_texts, &gt, canon_bbox.as_ref());
+        let mut tb = extract_title_block_layered_rs(
+            doc,
+            &ents,
+            &layer_states,
+            &text_style_fonts,
+            &blk_bboxes,
+            &canon_texts,
+            &gt,
+            &canon_native_tables,
+            canon_bbox.as_ref(),
+            true,
+            comb_cos,
+            comb_sin,
+        );
         let mut dn = extract_design_notes_rs(
             &canon_texts,
             &gt,
@@ -7759,6 +9315,13 @@ pub fn inspect_doc_rs(
         let canon_dn_bbs: Vec<[f64; 4]> = dn.iter().map(|n| n.bbox).collect();
         let canon_tb_bb = tb.as_ref().map(|t| t.bbox);
 
+        for row in &mut tr {
+            let (wx, wy) = rot_xy(row.x_min, row.y, icos, isin);
+            let (wx2, _) = rot_xy(row.x_max, row.y, icos, isin);
+            row.y = r2(wy);
+            row.x_min = r2(wx.min(wx2));
+            row.x_max = r2(wx.max(wx2));
+        }
         for v in &mut vl {
             let (wx, wy) = rot_xy(v.x, v.y, icos, isin);
             v.x = r2(wx);
@@ -7813,7 +9376,20 @@ pub fn inspect_doc_rs(
                     cos_a,
                     sin_a,
                 );
-                let tb = extract_title_block_rs(&dedup_texts, &gt, bbox.as_ref());
+                let tb = extract_title_block_layered_rs(
+                    doc,
+                    &ents,
+                    &layer_states,
+                    &text_style_fonts,
+                    &blk_bboxes,
+                    &dedup_texts,
+                    &gt,
+                    &native_tables,
+                    bbox.as_ref(),
+                    do_rot,
+                    cos_a,
+                    sin_a,
+                );
                 (gt, gt_tot, gt_trunc, gt_skip, tb)
             };
         let dn = extract_design_notes_rs(
@@ -7887,15 +9463,22 @@ pub fn inspect_doc_rs(
                 match pe {
                     EntityType::Text(t) => {
                         referenced_styles.insert(t.style.to_ascii_lowercase());
-                        let txt = decode_cad_text_with_font_rs(
-                            &t.value,
-                            style_font_name(&text_style_fonts, &t.style),
-                        )
-                        .trim()
-                        .to_string();
+                        let sfont = style_font_name(&text_style_fonts, &t.style);
+                        let txt = decode_ctx
+                            .resolve_entity_field_text(doc, t.common.xdictionary_handle, sfont)
+                            .unwrap_or_else(|| decode_ctx.decode_text(&t.value, sfont))
+                            .trim()
+                            .to_string();
                         if !txt.is_empty() {
                             let (ox, oy) = text_anchor_ocs(t);
                             let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
+                            let vb = visual_corners_aabb_xf(
+                                text_visual_corners_2d(t),
+                                None,
+                                false,
+                                1.0,
+                                0.0,
+                            );
                             ps_texts.push(TextItem {
                                 x: r2(ox),
                                 y: r2(oy),
@@ -7907,17 +9490,25 @@ pub fn inspect_doc_rs(
                                 aci: paci,
                                 height: r2(t.height),
                                 handle: Some(ph_hex),
+                                visual_bbox: vb,
                             });
                         }
                     }
                     EntityType::MText(m) => {
                         referenced_styles.insert(m.style.to_ascii_lowercase());
-                        let txt = strip_mtext_formatting_with_font(
-                            &m.value,
-                            style_font_name(&text_style_fonts, &m.style),
-                        );
+                        let sfont = style_font_name(&text_style_fonts, &m.style);
+                        let txt = decode_ctx
+                            .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
+                            .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
                         if !txt.is_empty() {
                             let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
+                            let vb = visual_corners_aabb_xf(
+                                mtext_visual_corners_2d(m),
+                                None,
+                                false,
+                                1.0,
+                                0.0,
+                            );
                             ps_texts.push(TextItem {
                                 x: r2(m.insertion_point.x),
                                 y: r2(m.insertion_point.y),
@@ -7929,6 +9520,7 @@ pub fn inspect_doc_rs(
                                 aci: paci,
                                 height: r2(m.height),
                                 handle: Some(ph_hex),
+                                visual_bbox: vb,
                             });
                         }
                     }
@@ -7956,14 +9548,20 @@ pub fn inspect_doc_rs(
                                 continue;
                             }
                             referenced_styles.insert(att.text_style.to_ascii_lowercase());
-                            let txt = decode_cad_text_with_font_rs(
-                                &att.value,
+                            let txt = decode_ctx.extract_attrib_text(
+                                doc,
+                                att,
                                 style_font_name(&text_style_fonts, &att.text_style),
-                            )
-                            .trim()
-                            .to_string();
+                            );
                             if !txt.is_empty() {
                                 let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                                let vb = visual_corners_aabb_xf(
+                                    attrib_visual_corners_2d(att),
+                                    None,
+                                    false,
+                                    1.0,
+                                    0.0,
+                                );
                                 ps_texts.push(TextItem {
                                     x: r2(ox),
                                     y: r2(oy),
@@ -7975,6 +9573,7 @@ pub fn inspect_doc_rs(
                                     aci: paci,
                                     height: r2(att.height),
                                     handle: Some(ph_hex.clone()),
+                                    visual_bbox: vb,
                                 });
                             }
                         }
@@ -7994,6 +9593,7 @@ pub fn inspect_doc_rs(
                                 let mat = insert_cell_affine(ins, bp, r, c);
                                 collect_block_annotations(
                                     doc,
+                                    &decode_ctx,
                                     &ins.block_name,
                                     &layer_states,
                                     &text_styles,
@@ -8009,12 +9609,14 @@ pub fn inspect_doc_rs(
                                     0.0,
                                     1,
                                     &mut ps_stack,
-                                    Some(&ls_sum.name),
+                                    Some(ls_sum.name.as_str()),
                                     &mut referenced_styles,
                                     &mut ps_texts,
                                     &mut ps_dims,
                                     &mut ps_native_tables,
                                     &mut None,
+                                    &proxy_banners,
+                                    &mut proxy_banners_filtered,
                                 );
                             }
                         }
@@ -8041,7 +9643,20 @@ pub fn inspect_doc_rs(
             for gt in &mut ps_grid_tables {
                 gt.space = Some(ls_sum.name.clone());
             }
-            let ps_tb = extract_title_block_rs(&ps_texts, &ps_grid_tables, ps_bbox.as_ref());
+            let ps_tb = extract_title_block_layered_rs(
+                doc,
+                &ps_ents,
+                &layer_states,
+                &text_style_fonts,
+                &blk_bboxes,
+                &ps_texts,
+                &ps_grid_tables,
+                &ps_native_tables,
+                ps_bbox.as_ref(),
+                false,
+                1.0,
+                0.0,
+            );
             if title_block.is_none() && ps_tb.is_some() {
                 title_block = ps_tb.clone();
             }
@@ -8190,8 +9805,8 @@ pub fn inspect_doc_rs(
     };
     let xref_status = fidelity_ext::collect_xref_status_rs(doc, path);
 
-    // Missing SHX font telemetry (check referenced TextStyle .shx names against CADPEEK_SHX_DIR / standard dirs)
-    let shx_reg = render::cached_shx_registry(None);
+    // Missing SHX font telemetry (check referenced TextStyle .shx names against doc_dir + CADPEEK_SHX_DIR / standard dirs)
+    let shx_reg = &decode_ctx.shx_registry;
     let mut missing_shx_seen: HashSet<String> = HashSet::new();
     let mut missing_shx_fonts: Vec<String> = Vec::new();
     for ts in doc.text_styles.iter() {
@@ -8275,6 +9890,14 @@ pub fn inspect_doc_rs(
     if unextracted_proxy_count > 0 {
         degraded_reasons.push(format!("unextracted_proxy_entities({unextracted_proxy_count})"));
     }
+    if proxy_banners_filtered > 0 {
+        warning_counts.insert("proxy_class_banners_filtered".to_string(), proxy_banners_filtered);
+        degraded_reasons.push(format!("proxy_class_banners_filtered({proxy_banners_filtered})"));
+    }
+    if unexploded_acis_count > 0 {
+        warning_counts.insert("acis_sab_3dsolid_unexploded".to_string(), unexploded_acis_count);
+        degraded_reasons.push(format!("acis_sab_3dsolid_unexploded({unexploded_acis_count})"));
+    }
     if probe.invalid_entities > 0 {
         degraded_reasons.push(format!("invalid_coordinates({})", probe.invalid_entities));
     }
@@ -8289,11 +9912,19 @@ pub fn inspect_doc_rs(
     }
     let degraded = !degraded_reasons.is_empty();
     let dynamic_fields = collect_dynamic_fields_rs(doc);
+    let (undecodable_percent_codes, rebar_font_inferred_by_name) = decode_ctx.snapshot_telemetry();
+    if undecodable_percent_codes > 0 {
+        *warning_counts
+            .entry("undecodable_percent_code".to_string())
+            .or_insert(0) += undecodable_percent_codes;
+    }
 
     Ok(InspectOutput {
+        ok: true,
         probe,
         active_layout: decode_cad_text_rs(&raw_layout),
         raw_layout,
+        layout_selection_reason,
         ucs_deg,
         visible_entities,
         bbox,
@@ -8334,6 +9965,8 @@ pub fn inspect_doc_rs(
         ole_tables,
         xref_status,
         missing_shx_fonts,
+        rebar_font_inferred_by_name,
+        undecodable_percent_codes,
         unit_mismatch_warning,
         depth_truncated_count,
         cycle_refs_count,
@@ -8557,8 +10190,20 @@ pub fn apply_inspect_token_budget(
         }
     }
 
-    // Step 2: Progressively prune dims -> texts -> callout_clusters/vertical_labels -> tables -> design_notes
+    // Step 2: Progressively prune bulky arrays (including ole_tables & text_rows) -> design_notes
     let steps: &[(&str, &str, Option<&str>)] = &[
+        (
+            "ole_tables",
+            "",
+            Some("inspect \"{file}\" --fields ole_tables --full --json"),
+        ),
+        (
+            "text_rows",
+            "",
+            Some("inspect \"{file}\" --fields text_rows --full --json"),
+        ),
+        ("stitched_tables", "", None),
+        ("diagonal_headers", "", None),
         (
             "dims",
             "dims_truncated",
@@ -8609,6 +10254,32 @@ pub fn apply_inspect_token_budget(
                 if let Some(arr) = obj.get_mut(field).and_then(|v| v.as_array_mut()) {
                     arr.truncate(target);
                 }
+                if field == "design_notes" {
+                    // Synchronize frames[].design_note_indices so zero out-of-bounds indices survive!
+                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                            for f in farr.iter_mut() {
+                                if let Some(idxs) = f
+                                    .as_object_mut()
+                                    .and_then(|fm| fm.get_mut("design_note_indices"))
+                                    .and_then(|v| v.as_array_mut())
+                                {
+                                    idxs.retain(|v| {
+                                        v.as_u64().is_some_and(|idx| (idx as usize) < target)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if target == 0 {
+                        hints.insert(
+                            "frames[].design_notes".to_string(),
+                            format!(
+                                "maiyulao-cad inspect \"{file_hint}\" --fields design_notes --full --json"
+                            ),
+                        );
+                    }
+                }
                 if !trunc_flag.is_empty() {
                     obj.insert(trunc_flag.into(), serde_json::Value::Bool(true));
                 }
@@ -8625,11 +10296,174 @@ pub fn apply_inspect_token_budget(
         }
     }
 
+    // Step 3: If still over budget, prune secondary count maps and bulky raw title_block arrays
+    // while strictly preserving title_block structured fields, bboxes, degraded_reasons & calibrated_scale.
+    for map_field in ["layers_counts", "aci_counts", "entity_types"] {
+        if cur_len(obj) <= max_bytes {
+            break;
+        }
+        if obj
+            .get(map_field)
+            .and_then(|v| v.as_object())
+            .is_some_and(|m| !m.is_empty())
+        {
+            obj.insert(map_field.into(), serde_json::json!({}));
+            pruned.push(map_field.to_string());
+        }
+    }
+    for sub in ["raw_rows", "title_block_raw_cells", "grid"] {
+        if cur_len(obj) <= max_bytes {
+            break;
+        }
+        if let Some(tb_obj) = obj.get_mut("title_block").and_then(|v| v.as_object_mut()) {
+            if tb_obj
+                .get(sub)
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+            {
+                tb_obj.insert(sub.into(), serde_json::json!([]));
+                pruned.push(format!("title_block.{sub}"));
+            }
+        }
+    }
+    if cur_len(obj) > max_bytes {
+        if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
+            if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut()) {
+                let mut stripped_sv = false;
+                for f in farr.iter_mut() {
+                    if let Some(fm) = f.as_object_mut() {
+                        if fm
+                            .get("sub_views")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|a| !a.is_empty())
+                        {
+                            fm.insert("sub_views".into(), serde_json::json!([]));
+                            stripped_sv = true;
+                        }
+                    }
+                }
+                if stripped_sv {
+                    pruned.push("frames[].sub_views".to_string());
+                }
+            }
+        }
+    }
+
+    // Step 4: If still over max_bytes, compact zero-information boilerplate / empty secondary containers
+    // while strictly preserving core agent invariants:
+    // (`ok`, `active_layout`, `bbox`, `sheet_bbox`, `extents_bbox`, `title_block`, `degraded`,
+    //  `degraded_reasons`, `needs_oda_fallback`, `calibrated_scale`, `other_layouts`, `frames`,
+    //  `design_notes`, `budget_tokens`, `budget_pruned`, `retrieval_hints`).
+    const PROTECTED_KEYS: &[&str] = &[
+        "ok",
+        "active_layout",
+        "bbox",
+        "sheet_bbox",
+        "extents_bbox",
+        "title_block",
+        "degraded",
+        "degraded_reasons",
+        "needs_oda_fallback",
+        "calibrated_scale",
+        "other_layouts",
+        "frames",
+        "design_notes",
+        "budget_tokens",
+        "budget_pruned",
+        "retrieval_hints",
+    ];
+    if cur_len(obj) > max_bytes {
+        // 4a. Drop redundant boilerplate / duplicate diagnostics
+        for drop_k in ["hint", "warning_samples", "warning_counts", "layouts"] {
+            if cur_len(obj) <= max_bytes {
+                break;
+            }
+            if obj.remove(drop_k).is_some() {
+                pruned.push(drop_k.to_string());
+            }
+        }
+    }
+    if cur_len(obj) > max_bytes {
+        // 4b. Drop empty arrays/objects/nulls on non-protected secondary fields
+        let empty_keys: Vec<String> = obj
+            .iter()
+            .filter(|(k, v)| {
+                !PROTECTED_KEYS.contains(&k.as_str())
+                    && (v.is_null()
+                        || v.as_array().is_some_and(|a| a.is_empty())
+                        || v.as_object().is_some_and(|m| m.is_empty()))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in empty_keys {
+            if cur_len(obj) <= max_bytes {
+                break;
+            }
+            obj.remove(&k);
+        }
+    }
+    if cur_len(obj) > max_bytes {
+        // 4c. Drop redundant zero/false auxiliary flags on non-protected fields
+        let zero_keys: Vec<String> = obj
+            .iter()
+            .filter(|(k, v)| {
+                !PROTECTED_KEYS.contains(&k.as_str())
+                    && (v.as_bool() == Some(false) || v.as_u64() == Some(0))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in zero_keys {
+            if cur_len(obj) <= max_bytes {
+                break;
+            }
+            obj.remove(&k);
+        }
+    }
+    if cur_len(obj) > max_bytes {
+        // 4d. Compact verbose `probe` sub-object to non-zero diagnostics + version/size
+        if let Some(probe_obj) = obj.get_mut("probe").and_then(|v| v.as_object_mut()) {
+            probe_obj.retain(|k, v| {
+                matches!(k.as_str(), "version_code" | "file_size_bytes")
+                    || v.as_bool() == Some(true)
+                    || v.as_u64().is_some_and(|n| n > 0)
+                    || v.as_array().is_some_and(|a| !a.is_empty())
+            });
+        }
+    }
+
     if !pruned.is_empty() {
         obj.insert("budget_tokens".into(), serde_json::json!(budget_tokens));
         obj.insert("budget_pruned".into(), serde_json::json!(pruned));
         if !hints.is_empty() {
-            obj.insert("retrieval_hints".into(), serde_json::json!(hints));
+            // Keep lossless retrieval hints compact so metadata itself never blows the budget
+            let hints_val = serde_json::json!(hints);
+            let hints_bytes = serde_json::to_string(&hints_val).map(|s| s.len()).unwrap_or(0);
+            if cur_len(obj).saturating_add(hints_bytes) <= max_bytes {
+                obj.insert("retrieval_hints".into(), hints_val);
+            } else {
+                let short_file = Path::new(file_hint)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(file_hint);
+                let fields_csv: Vec<&str> = hints
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !k.contains('['))
+                    .collect();
+                let mut compact_hints = BTreeMap::new();
+                if !fields_csv.is_empty() {
+                    compact_hints.insert(
+                        "reload".to_string(),
+                        format!(
+                            "inspect \"{short_file}\" --fields {} --full --json",
+                            fields_csv.join(",")
+                        ),
+                    );
+                } else if let Some((k, v)) = hints.into_iter().next() {
+                    compact_hints.insert(k, v);
+                }
+                obj.insert("retrieval_hints".into(), serde_json::json!(compact_hints));
+            }
         }
     }
 }
@@ -8870,6 +10704,15 @@ pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>,
         for &k in &front {
             consumed[k] = true;
         }
+        let stitched_vb = match (first.visual_bbox, last.visual_bbox) {
+            (Some(a), Some(b)) => Some([
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]),
+            (a, b) => a.or(b),
+        };
         added.push(TextItem {
             x: first.x,
             y: first.y,
@@ -8881,6 +10724,7 @@ pub(crate) fn collect_stitched_numeric_tokens(texts: &[TextItem]) -> (Vec<bool>,
             aci: first.aci,
             height: r2(first.height),
             handle: first.handle.clone(),
+            visual_bbox: stitched_vb,
         });
     }
     (consumed, added)
@@ -9727,7 +11571,7 @@ fn extract_grid_tables_rs(
             &mut oblique_segs,
         );
     }
-    if ortho_segs.len() < 6 && oblique_segs.len() < 6 {
+    if ortho_segs.len() < 3 && oblique_segs.len() < 6 {
         return (Vec::new(), 0, false, None);
     }
 
@@ -10366,6 +12210,7 @@ fn extract_grid_tables_rs(
                 handle: None,
                 space: None,
                 angle_deg: None,
+                table_style: None,
             });
         }
     }
@@ -10523,6 +12368,204 @@ fn extract_grid_tables_rs(
         }
     }
 
+    // Open 3-line borderless table pass (`三线表`, `V6-18c`):
+    // Detect groups of >= 3 horizontal parallel rules sharing a matching X-span (without vertical
+    // borders) enclosing >= 2 visual text rows across >= 2 aligned text columns.
+    {
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        let iou_bb = |a: [f64; 4], b: [f64; 4]| -> f64 {
+            let ix0 = a[0].max(b[0]);
+            let iy0 = a[1].max(b[1]);
+            let ix1 = a[2].min(b[2]);
+            let iy1 = a[3].min(b[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return 0.0;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
+                + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
+                - inter;
+            inter / uni.max(1e-6)
+        };
+        let min_rule_len = (med_th * 6.0).max(1e-3);
+        let mut h_rules: Vec<(f64, f64, f64)> = Vec::new();
+        for &(p0, p1, is_h) in &ortho_segs {
+            if !is_h {
+                continue;
+            }
+            let x0 = p0.0.min(p1.0);
+            let x1 = p0.0.max(p1.0);
+            if x1 - x0 >= min_rule_len {
+                h_rules.push((x0, x1, 0.5 * (p0.1 + p1.1)));
+            }
+        }
+        // Group horizontal rules with matching [x0, x1] span
+        let mut span_groups: Vec<(f64, f64, Vec<f64>)> = Vec::new();
+        for (x0, x1, y) in h_rules {
+            let len = x1 - x0;
+            let x_tol = (len * 0.08).max(med_th * 2.0);
+            if let Some(g) = span_groups
+                .iter_mut()
+                .find(|(gx0, gx1, _)| (gx0 - x0).abs() <= x_tol && (gx1 - x1).abs() <= x_tol)
+            {
+                g.0 = g.0.min(x0);
+                g.1 = g.1.max(x1);
+                g.2.push(y);
+            } else {
+                span_groups.push((x0, x1, vec![y]));
+            }
+        }
+        for (gx0, gx1, mut ys) in span_groups {
+            if ys.len() < 3 {
+                continue;
+            }
+            ys.sort_by(|a, b| b.total_cmp(a));
+            // Deduplicate near-coincident horizontal rules
+            let mut uniq_ys: Vec<f64> = Vec::new();
+            for y in ys {
+                if uniq_ys.last().is_none_or(|&py| (py - y).abs() > med_th * 0.5) {
+                    uniq_ys.push(y);
+                }
+            }
+            if uniq_ys.len() < 3 {
+                continue;
+            }
+            let y_top = uniq_ys[0];
+            let y_bot = *uniq_ys.last().unwrap();
+            let tw = gx1 - gx0;
+            let th = y_top - y_bot;
+            if th < med_th * 3.5 || tw / th.max(1e-6) > 20.0 || th / tw.max(1e-6) > 20.0 {
+                continue;
+            }
+            let cand_bb = [r2(gx0), r2(y_bot), r2(gx1), r2(y_top)];
+            if native_tables.iter().any(|nt| iou_bb(cand_bb, nt.bbox) > 0.30)
+                || tables_out.iter().any(|ex| iou_bb(cand_bb, ex.bbox) > 0.30)
+            {
+                continue;
+            }
+            let pad = (med_th * 0.6).max(1e-4);
+            let mut inside: Vec<&TextItem> = texts
+                .iter()
+                .filter(|t| {
+                    !t.text.trim().is_empty()
+                        && t.cx >= gx0 - pad
+                        && t.cx <= gx1 + pad
+                        && t.cy >= y_bot - pad
+                        && t.cy <= y_top + pad
+                })
+                .collect();
+            if inside.len() < 4 {
+                continue;
+            }
+            inside.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+            // Group into horizontal text rows by baseline y
+            let mut row_groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
+            for t in inside {
+                let row_tol = (t.height.abs().max(med_th) * 0.75).max(1e-4);
+                if let Some(rg) = row_groups.iter_mut().find(|(ry, _)| (*ry - t.y).abs() <= row_tol)
+                {
+                    rg.1.push(t);
+                } else {
+                    row_groups.push((t.y, vec![t]));
+                }
+            }
+            row_groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, grp) in &mut row_groups {
+                grp.sort_by(|a, b| a.x.total_cmp(&b.x));
+            }
+            let multi_cell_rows = row_groups.iter().filter(|(_, g)| g.len() >= 2).count();
+            if row_groups.len() < 2 || multi_cell_rows * 2 < row_groups.len() {
+                continue;
+            }
+            // Estimate column x-anchor clusters from intra-row spacing
+            let mut min_intra_dx = f64::INFINITY;
+            for (_, grp) in &row_groups {
+                for w in grp.windows(2) {
+                    let dx = (w[1].x - w[0].x).abs();
+                    if dx > med_th * 0.5 {
+                        min_intra_dx = min_intra_dx.min(dx);
+                    }
+                }
+            }
+            let col_tol = if min_intra_dx.is_finite() {
+                (min_intra_dx * 0.35).clamp(med_th * 0.8, tw * 0.15)
+            } else {
+                (med_th * 2.0).min(tw * 0.12)
+            };
+            let mut col_xs: Vec<f64> = Vec::new();
+            for (_, grp) in &row_groups {
+                for t in grp {
+                    if let Some(cx) = col_xs.iter_mut().find(|cx| (**cx - t.x).abs() <= col_tol) {
+                        *cx = 0.5 * (*cx + t.x);
+                    } else {
+                        col_xs.push(t.x);
+                    }
+                }
+            }
+            col_xs.sort_by(f64::total_cmp);
+            if col_xs.len() < 2 || col_xs.len() > 64 {
+                continue;
+            }
+            let n_rows = row_groups.len();
+            let n_cols = col_xs.len();
+            let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
+            let mut cells_meta: Vec<GridCellItem> = Vec::new();
+            for (ri, (_, grp)) in row_groups.iter().enumerate() {
+                for t in grp {
+                    let mut best_c = 0usize;
+                    let mut best_d = f64::INFINITY;
+                    for (ci, &cx) in col_xs.iter().enumerate() {
+                        let d = (t.x - cx).abs();
+                        if d < best_d {
+                            best_d = d;
+                            best_c = ci;
+                        }
+                    }
+                    if !grid[ri][best_c].is_empty() {
+                        grid[ri][best_c].push(' ');
+                    }
+                    grid[ri][best_c].push_str(t.text.trim());
+                }
+                for (ci, cell_txt) in grid[ri].iter().enumerate() {
+                    if !cell_txt.is_empty() {
+                        cells_meta.push(GridCellItem {
+                            r0: ri,
+                            c0: ci,
+                            rowspan: 1,
+                            colspan: 1,
+                            text: cell_txt.clone(),
+                            area_ratio: 1.0 / ((n_rows * n_cols).max(1) as f64),
+                        });
+                    }
+                }
+            }
+            let rows_str: Vec<String> = grid
+                .iter()
+                .map(|r| r.join("  |  ").trim_end_matches(|c| c == ' ' || c == '|').to_string())
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if rows_str.len() >= 2 {
+                let avg_rh = th / (n_rows.max(1) as f64);
+                let table_title = find_table_title_rs(texts, cand_bb, avg_rh);
+                tables_out.push(GridTableItem {
+                    source: "three_line_open",
+                    table_title,
+                    bbox: cand_bb,
+                    row_count: n_rows,
+                    col_count: n_cols,
+                    cell_count: cells_meta.len(),
+                    rows: rows_str,
+                    grid,
+                    cells: cells_meta,
+                    handle: None,
+                    space: None,
+                    angle_deg: None,
+                    table_style: Some("three_line_open"),
+                });
+            }
+        }
+    }
+
     tables_out.sort_by(|a, b| b.bbox[3].total_cmp(&a.bbox[3]).then_with(|| a.bbox[0].total_cmp(&b.bbox[0])));
     let total_tables = tables_out.len();
     let truncated = total_tables > 64;
@@ -10597,6 +12640,57 @@ fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
     out_lines.join(" ")
 }
 
+/// 4-Level CAD Protocol Title Block Extraction Priority:
+/// 1. Native `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt)` + `Field` + `SummaryInfo`
+/// 2. Native `AcDbTable` (`EntityType::Table`) in the title-block region
+/// 3. PSLG Planar Arrangement 2-Cell Face Topology + Directed Adjacency Matching
+/// 4. Grid table / bottom-right text cluster fallback
+#[allow(clippy::too_many_arguments)]
+fn extract_title_block_layered_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    text_style_fonts: &HashMap<String, (String, String)>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    native_tables: &[NativeTableItem],
+    bbox: Option<&BBoxDict>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Option<TitleBlockInfo> {
+    if let Some(tb) = crate::cad_protocol::extract_protocol_title_block(
+        doc,
+        ents,
+        layer_states,
+        text_style_fonts,
+        blk_bboxes,
+        do_rot,
+        cos_a,
+        sin_a,
+        bbox,
+    ) {
+        return Some(tb);
+    }
+    if let Some(tb) = crate::cad_protocol::extract_native_table_title_block(native_tables, bbox) {
+        return Some(tb);
+    }
+    if let Some(tb) = crate::cad_protocol::extract_pslg_title_block(
+        doc,
+        ents,
+        layer_states,
+        texts,
+        do_rot,
+        cos_a,
+        sin_a,
+        bbox,
+    ) {
+        return Some(tb);
+    }
+    extract_title_block_rs(texts, grid_tables, bbox)
+}
+
 /// Extract structured `title_block` from the bottom-right corner grid table or text cluster.
 /// Supports multilingual Chinese GB/T and ISO/ASME/DIN engineering title-block labels.
 fn extract_title_block_rs(
@@ -10636,12 +12730,12 @@ fn extract_title_block_rs(
     };
     let clean_key = |s: &str| -> String {
         s.chars()
-            .filter(|c| !c.is_whitespace() && *c != ':' && *c != '：' && *c != '.')
+            .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.'))
             .collect()
     };
     let norm_en_key = |s: &str| -> String {
         s.trim()
-            .trim_end_matches([':', '：'])
+            .trim_end_matches([':', '：', ';', '；', '.'])
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
@@ -10674,37 +12768,54 @@ fn extract_title_block_rs(
     let mut source: &'static str = "grid_table";
 
     let key_labels_zh = [
-        "核定", "审查", "校核", "设计", "制图", "比例", "日期", "图号", "图名", "阶段", "专业",
-        "工程名称", "项目名称", "设计单位", "合同编号", "招标编号",
+        "工程名称", "项目名称", "设计单位", "合同编号", "招标编号", "核定", "审查", "校核",
+        "设计", "制图", "比例", "日期", "图号", "图名", "阶段", "专业",
     ];
     let key_labels_en = [
+        "DRAWING TITLE",
+        "DOCUMENT NO",
         "DRAWING NO",
+        "REVISION",
+        "DESIGNED",
+        "APPROVED",
+        "DRAWN BY",
+        "CHECKED",
+        "PROJECT",
         "DWG NO",
         "DOC NO",
-        "DOCUMENT NO",
-        "DRAWING TITLE",
         "TITLE",
-        "PROJECT",
         "SCALE",
-        "DATE",
-        "REVISION",
-        "REV",
-        "DRAWN BY",
         "DRAWN",
-        "DESIGNED",
-        "CHECKED",
-        "APPROVED",
         "SHEET",
+        "DATE",
         "SIZE",
+        "REV",
     ];
-    let is_any_key_label = |raw: &str| -> bool {
+    let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
         let ck = clean_key(raw);
-        let en = norm_en_key(raw);
-        let en_compact = en.replace('.', "");
-        key_labels_zh.iter().any(|&kl| ck == kl || ck.starts_with(kl))
-            || key_labels_en
-                .iter()
-                .any(|&kl| en_compact == kl || en_compact.starts_with(&format!("{kl} ")))
+        for &kl in &key_labels_zh {
+            if ck == kl {
+                return Some((kl, kl == "日期"));
+            }
+        }
+        let en = norm_en_key(raw).replace('.', "");
+        for &kl in &key_labels_en {
+            if en == kl {
+                return Some((kl, kl == "DATE"));
+            }
+        }
+        None
+    };
+    let is_any_key_label = |raw: &str| -> bool {
+        if exact_key_label(raw).is_some() {
+            return true;
+        }
+        if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
+            if exact_key_label(lhs).is_some() {
+                return true;
+            }
+        }
+        false
     };
 
     let mut tb_grid: Vec<Vec<String>> = Vec::new();
@@ -10721,8 +12832,8 @@ fn extract_title_block_rs(
                     c += 1;
                     continue;
                 }
-                // Check inline "KEY: VALUE" or "KEY：VALUE"
-                if let Some((k_part, v_part)) = cell_txt.split_once([':', '：']) {
+                // Check inline "KEY: VALUE" / "KEY：VALUE" / "KEY; VALUE"
+                if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
                     let kp = k_part.trim();
                     let vp = v_part.trim();
                     if !kp.is_empty() && !vp.is_empty() {
@@ -10733,36 +12844,67 @@ fn extract_title_block_rs(
                 let en = norm_en_key(cell_txt).replace('.', "");
                 let mut matched_key: Option<&str> = None;
                 let mut is_date_key = false;
-                for &kl in &key_labels_zh {
-                    if ck == kl {
-                        matched_key = Some(kl);
-                        is_date_key = kl == "日期";
-                        break;
-                    } else if let Some(rest) = ck.strip_prefix(kl) {
-                        if !rest.is_empty() && (kl != "日期" || is_valid_date_field(rest)) {
-                            fields.entry(kl.to_string()).or_insert_with(|| rest.to_string());
-                            raw_cells.push((kl.to_string(), rest.to_string()));
+                // Pass 1: EXACT label match across ALL ZH & EN labels first (prevents "设计单位" from
+                // matching prefix "设计" and fabricating fields["设计"] = "单位").
+                if let Some((kl, is_dt)) = exact_key_label(cell_txt) {
+                    matched_key = Some(kl);
+                    is_date_key = is_dt;
+                } else if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
+                    // Pass 2a: Explicit delimiter inline "KEY: VALUE" / "KEY; VALUE"
+                    let vp = v_part.trim();
+                    if !vp.is_empty() {
+                        if let Some((kl, is_dt)) = exact_key_label(k_part) {
+                            if !is_dt || is_valid_date_field(vp) {
+                                fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                                raw_cells.push((kl.to_string(), vp.to_string()));
+                            }
                         }
                     }
-                }
-                if matched_key.is_none() {
-                    for &kl in &key_labels_en {
-                        if en == kl {
-                            matched_key = Some(kl);
-                            is_date_key = kl == "DATE";
-                            break;
-                        } else if let Some(rest) = en.strip_prefix(kl) {
-                            let rest_trim = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ':' || ch == '.');
-                            if !rest_trim.is_empty()
-                                && rest.starts_with(|ch: char| ch.is_whitespace() || ch == ':')
-                                && (kl != "DATE" || is_valid_date_field(rest_trim))
-                            {
-                                let orig_val = cell_txt
-                                    .get(cell_txt.len().saturating_sub(rest_trim.len())..)
-                                    .unwrap_or(rest_trim)
-                                    .trim();
-                                fields.entry(kl.to_string()).or_insert_with(|| orig_val.to_string());
-                                raw_cells.push((kl.to_string(), orig_val.to_string()));
+                } else {
+                    // Pass 2b: Space-delimited EN prefix (longest label first) or unambiguous
+                    // code/number ZH inline prefix (e.g. "图号EL-101", "比例1:100", "日期2022.09")
+                    let mut inline_hit = false;
+                    for &kl in &key_labels_zh {
+                        if matches!(kl, "图号" | "比例" | "日期" | "合同编号" | "招标编号") {
+                            if let Some(rest) = ck.strip_prefix(kl) {
+                                let starts_code = rest
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|ch| ch.is_ascii_alphanumeric());
+                                if !rest.is_empty()
+                                    && starts_code
+                                    && (kl != "日期" || is_valid_date_field(rest))
+                                {
+                                    fields.entry(kl.to_string()).or_insert_with(|| rest.to_string());
+                                    raw_cells.push((kl.to_string(), rest.to_string()));
+                                    inline_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !inline_hit {
+                        for &kl in &key_labels_en {
+                            if let Some(rest) = en.strip_prefix(kl) {
+                                let rest_trim = rest.trim_start_matches(|ch: char| {
+                                    ch.is_whitespace() || matches!(ch, ':' | ';' | '.')
+                                });
+                                if !rest_trim.is_empty()
+                                    && rest.starts_with(|ch: char| {
+                                        ch.is_whitespace() || matches!(ch, ':' | ';')
+                                    })
+                                    && (kl != "DATE" || is_valid_date_field(rest_trim))
+                                {
+                                    let orig_val = cell_txt
+                                        .get(cell_txt.len().saturating_sub(rest_trim.len())..)
+                                        .unwrap_or(rest_trim)
+                                        .trim();
+                                    fields
+                                        .entry(kl.to_string())
+                                        .or_insert_with(|| orig_val.to_string());
+                                    raw_cells.push((kl.to_string(), orig_val.to_string()));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -10849,43 +12991,79 @@ fn extract_title_block_rs(
         for row_s in &raw_rows {
             let parts: Vec<&str> = row_s.split("  |  ").map(str::trim).filter(|s| !s.is_empty()).collect();
             for (idx, &cell_txt) in parts.iter().enumerate() {
-                if let Some((kp, vp)) = cell_txt.split_once([':', '：']) {
+                if let Some((kp, vp)) = cell_txt.split_once([':', '：', ';', '；']) {
                     let kp = kp.trim();
                     let vp = vp.trim();
                     if !kp.is_empty() && !vp.is_empty() {
                         raw_cells.push((kp.to_string(), vp.to_string()));
-                        let en = norm_en_key(kp).replace('.', "");
-                        let ck = clean_key(kp);
-                        for &kl in &key_labels_zh {
-                            if ck == kl {
+                        if let Some((kl, is_dt)) = exact_key_label(kp) {
+                            if !is_dt || is_valid_date_field(vp) {
                                 fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
                             }
                         }
-                        for &kl in &key_labels_en {
-                            if en == kl {
-                                fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                    } else if !kp.is_empty() && vp.is_empty() && idx + 1 < parts.len() {
+                        let nxt = parts[idx + 1];
+                        if !is_any_key_label(nxt) {
+                            if let Some((kl, is_dt)) = exact_key_label(kp) {
+                                if !is_dt || is_valid_date_field(nxt) {
+                                    fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
+                                    raw_cells.push((kl.to_string(), nxt.to_string()));
+                                }
                             }
                         }
                     }
                 } else if idx + 1 < parts.len() {
-                    let ck = clean_key(cell_txt);
-                    let en = norm_en_key(cell_txt).replace('.', "");
                     let nxt = parts[idx + 1];
                     if !is_any_key_label(nxt) {
-                        for &kl in &key_labels_zh {
-                            if ck == kl && (kl != "日期" || is_valid_date_field(nxt)) {
-                                fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
-                                raw_cells.push((kl.to_string(), nxt.to_string()));
-                            }
-                        }
-                        for &kl in &key_labels_en {
-                            if en == kl && (kl != "DATE" || is_valid_date_field(nxt)) {
+                        if let Some((kl, is_dt)) = exact_key_label(cell_txt) {
+                            if !is_dt || is_valid_date_field(nxt) {
                                 fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
                                 raw_cells.push((kl.to_string(), nxt.to_string()));
                             }
                         }
                     }
                 }
+            }
+        }
+        // Vertical top-down label->value pairing for ungridded North-American/ISO title blocks
+        // (e.g., small "drawing no." label positioned directly above larger "A-05" value in same column).
+        let cluster_w = (bx1 - bx0).abs().max(1e-4);
+        let cluster_h = (by1 - by0).abs().max(1e-4);
+        for (li, lbl) in br_owned.iter().enumerate() {
+            let Some((kl, is_dt)) = exact_key_label(&lbl.text) else {
+                continue;
+            };
+            if fields.contains_key(kl) {
+                continue;
+            }
+            let lh = lbl.height.abs().max(1e-4);
+            let mut best_below: Option<(f64, &TextItem)> = None;
+            for (vi, cand) in br_owned.iter().enumerate() {
+                if vi == li {
+                    continue;
+                }
+                let dy = lbl.y - cand.y;
+                let max_h = lh.max(cand.height.abs());
+                if dy <= max_h * 0.4 || dy > (max_h * 10.0).min(cluster_h * 0.38) {
+                    continue;
+                }
+                let dx = (cand.x - lbl.x).abs().min((cand.cx - lbl.cx).abs());
+                let x_tol = (max_h * 8.0).max(cluster_w * 0.28);
+                if dx > x_tol {
+                    continue;
+                }
+                let ct = cand.text.trim();
+                if ct.is_empty() || is_any_key_label(ct) || (is_dt && !is_valid_date_field(ct)) {
+                    continue;
+                }
+                if best_below.is_none_or(|(best_dy, _)| dy < best_dy) {
+                    best_below = Some((dy, cand));
+                }
+            }
+            if let Some((_, val_item)) = best_below {
+                let v = val_item.text.trim();
+                fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                raw_cells.push((kl.to_string(), v.to_string()));
             }
         }
     }
@@ -11075,9 +13253,13 @@ fn score_title_block_candidate(
     let mut best: Option<(TitleCandidate, f64, f64)> = None;
     for (r, c, rs, cs, area_ratio, txt) in cells {
         let trimmed = txt.trim();
-        // Trailing-colon cell (e.g. "Company (Logo):", "Drawing Title:", "设计单位：") is
+        // Trailing-colon/semicolon cell (e.g. "Company (Logo):", "date;", "设计单位：") is
         // structurally an unfilled field label, never a drawing title value.
-        if trimmed.ends_with(':') || trimmed.ends_with('：') {
+        if trimmed.ends_with(':')
+            || trimmed.ends_with('：')
+            || trimmed.ends_with(';')
+            || trimmed.ends_with('；')
+        {
             continue;
         }
         let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -11178,13 +13360,21 @@ fn score_title_block_candidate(
             }
         }
 
-        // Clean whitespace inside candidate text while preserving meaningful spaces
-        let normalized_text = trimmed
+        // Clean whitespace inside candidate text while preserving meaningful spaces,
+        // and strip explicit "TITLE " / "TITLE:" label prefix if attached to the same cell.
+        let mut normalized_text = trimmed
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+        let upper_norm = normalized_text.to_ascii_uppercase();
+        for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
+            if upper_norm.starts_with(prefix) && normalized_text.len() > prefix.len() + 2 {
+                normalized_text = normalized_text[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
 
         let r2_score = (score * 100.0).round() / 100.0;
         if r2_score >= 2.0 {
@@ -11403,9 +13593,25 @@ pub(crate) fn extract_design_notes_rs(
         }
         let text_joined = lines.join("\n");
         let hdr_title = lines.first().cloned().unwrap_or_default();
+        let (x0, y0, x1, y1) = if let Some(vb) = item.visual_bbox {
+            (vb[0], vb[1], vb[2], vb[3])
+        } else {
+            let th = if item.height.is_finite() && item.height.abs() > 1e-6 {
+                item.height.abs()
+            } else {
+                med_th
+            };
+            let max_line_w = lines
+                .iter()
+                .map(|l| estimate_cad_text_width(l, th, 0.85))
+                .fold(0.0_f64, f64::max)
+                .max(th * 2.0);
+            let total_h = (lines.len().max(1) as f64) * th * 1.35;
+            (item.x, item.y - total_h, item.x + max_line_w, item.y)
+        };
         out.push(DesignNoteBlock {
             header: hdr_title,
-            bbox: [r2(item.x), r2(item.y), r2(item.x), r2(item.y)],
+            bbox: [r2(x0), r2(y0), r2(x1), r2(y1)],
             line_count: lines.len(),
             lines,
             text: text_joined,
@@ -11420,6 +13626,7 @@ pub(crate) fn extract_design_notes_rs(
         y: f64,
         x_end: f64,
         h: f64,
+        bbox: [f64; 4],
         text: String,
     }
 
@@ -11445,7 +13652,10 @@ pub(crate) fn extract_design_notes_rs(
             med_th
         };
         let txt = t.text.trim();
-        let est_w = (txt.chars().count() as f64) * th * 0.7;
+        let est_w = estimate_cad_text_width(txt, th, 0.85).max(th);
+        let t_bb = t
+            .visual_bbox
+            .unwrap_or([t.x, t.y, t.x + est_w, t.y + th]);
         if let Some(last) = rows.iter_mut().rev().find(|r| {
             let ref_h = r.h.max(th).max(med_th);
             (r.y - t.y).abs() <= ref_h * 0.45
@@ -11456,13 +13666,20 @@ pub(crate) fn extract_design_notes_rs(
                 last.text.push(' ');
             }
             last.text.push_str(txt);
-            last.x_end = last.x_end.max(t.x + est_w);
+            last.x_end = last.x_end.max(t_bb[2]);
+            last.bbox = [
+                last.bbox[0].min(t_bb[0]),
+                last.bbox[1].min(t_bb[1]),
+                last.bbox[2].max(t_bb[2]),
+                last.bbox[3].max(t_bb[3]),
+            ];
         } else {
             rows.push(LineRow {
                 x: t.x,
                 y: t.y,
-                x_end: t.x + est_w,
+                x_end: t_bb[2],
                 h: th,
+                bbox: t_bb,
                 text: txt.to_string(),
             });
         }
@@ -11507,7 +13724,27 @@ pub(crate) fn extract_design_notes_rs(
             prev_y = rj.y;
         }
 
-        if cluster_indices.len() < 3 {
+        // Allow concise 2-line heading-led MCAD technical notes (e.g. "技术要求：" + "1. ...") (`V6-18c`)
+        let is_heading_led_note = cluster_indices.len() == 2 && {
+            let l0 = rows[cluster_indices[0]].text.trim();
+            let l1 = rows[cluster_indices[1]].text.trim();
+            let l0_heading = (l0.ends_with(':') || l0.ends_with('：'))
+                && l0.chars().filter(|c| !c.is_whitespace()).count() <= 16;
+            let l1_numbered = {
+                let mut cs = l1.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(c0), Some(c1))
+                        if c0.is_ascii_digit() && matches!(c1, '.' | '、' | ')' | '）') =>
+                    {
+                        true
+                    }
+                    (Some('(' | '（'), Some(c1)) if c1.is_ascii_digit() => true,
+                    _ => false,
+                }
+            };
+            l0_heading && l1_numbered
+        };
+        if cluster_indices.len() < 3 && !is_heading_led_note {
             continue;
         }
         let non_ws_total: usize = cluster_indices
@@ -11526,10 +13763,10 @@ pub(crate) fn extract_design_notes_rs(
         for &k in &cluster_indices {
             row_used[k] = true;
             let r = &rows[k];
-            bx0 = bx0.min(r.x);
-            by0 = by0.min(r.y);
-            bx1 = bx1.max(r.x);
-            by1 = by1.max(r.y);
+            bx0 = bx0.min(r.bbox[0]);
+            by0 = by0.min(r.bbox[1]);
+            bx1 = bx1.max(r.bbox[2]);
+            by1 = by1.max(r.bbox[3]);
             lines.push(r.text.clone());
         }
         let text_joined = lines.join("\n");
@@ -11584,6 +13821,59 @@ pub fn stats_impl_with_measure_opts(
     unit_arg: Option<&str>,
     scale_arg: Option<f64>,
 ) -> Result<StatsOutput, String> {
+    stats_impl_with_full_opts(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        layer_filter,
+        region_bbox,
+        unit_arg,
+        scale_arg,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stats_impl_with_full_opts(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    layer_filter: Option<&str>,
+    region_bbox: Option<(f64, f64, f64, f64)>,
+    unit_arg: Option<&str>,
+    scale_arg: Option<f64>,
+    include_nonplot_layers: bool,
+) -> Result<StatsOutput, String> {
+    stats_impl_with_gap_tol(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        layer_filter,
+        region_bbox,
+        unit_arg,
+        scale_arg,
+        include_nonplot_layers,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stats_impl_with_gap_tol(
+    path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    layer_filter: Option<&str>,
+    region_bbox: Option<(f64, f64, f64, f64)>,
+    unit_arg: Option<&str>,
+    scale_arg: Option<f64>,
+    include_nonplot_layers: bool,
+    gap_tol: Option<f64>,
+) -> Result<StatsOutput, String> {
+    if let Some(gt) = gap_tol {
+        if !gt.is_finite() || gt < 0.0 {
+            return Err(format!("InvalidGapTol: --gap-tol must be finite and >= 0 (got {gt})"));
+        }
+    }
     let explicit_to_m = parse_explicit_unit_to_meters(unit_arg)?;
     let s_mult = match scale_arg {
         Some(s) if s.is_finite() && s > 0.0 => s,
@@ -11592,15 +13882,27 @@ pub fn stats_impl_with_measure_opts(
     };
     let cached = load_cad_doc_cached(path_str)?;
     let probe = cached.probe.clone();
-    let unit_mismatch_warning = {
+    let (effective_layout, layout_selection_reason, active_layout_per_tilemode, unit_mismatch_warning) = {
         let doc = &cached.doc;
         let layer_states = build_layer_states(doc);
-        let (_raw_layout, _br_h, ents, _layouts) = resolve_active_layout(doc, layout_arg, &layer_states)?;
-        detect_unit_mismatch_for_doc(doc, &ents)
+        let (eff_lay, reason, tm_lay) =
+            resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?;
+        let (_raw_layout, _br_h, ents, _layouts) =
+            resolve_active_layout(doc, &eff_lay, &layer_states)?;
+        let umw = if eff_lay.eq_ignore_ascii_case("Model") {
+            detect_unit_mismatch_for_doc(doc, &ents)
+        } else {
+            None
+        };
+        (eff_lay, reason, tm_lay, umw)
     };
-    drop(cached);
+    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
 
-    let scene = crate::scene_ir::load_or_build_scene_with_rotate(path_str, layout_arg, auto_rotate)?;
+    let scene = crate::scene_ir::load_or_build_scene_with_rotate(
+        path_str,
+        &effective_layout,
+        auto_rotate,
+    )?;
     let layers_vec: Vec<String> = layer_filter
         .map(|lf| {
             lf.split(',')
@@ -11612,11 +13914,28 @@ pub fn stats_impl_with_measure_opts(
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
     let norm_region = region_bbox.map(|(x0, y0, x1, y1)| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
 
-    let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol(
+    let ps_breakdown = if is_paperspace {
+        Some(crate::scene_ir::compute_paperspace_measure_breakdown(
+            &cached.doc,
+            &effective_layout,
+            &scene,
+            &layers_vec,
+            norm_region,
+            include_nonplot_layers,
+            unit_arg,
+            scale_arg,
+        )?)
+    } else {
+        None
+    };
+    drop(cached);
+
+    let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol_opts(
         &scene,
         &layers_vec,
         norm_region,
-        None,
+        gap_tol,
+        include_nonplot_layers,
     );
 
     struct BlkAcc {
@@ -11648,6 +13967,9 @@ pub fn stats_impl_with_measure_opts(
     };
 
     for ent in &scene.entities {
+        if ent.occluded_by_wipeout {
+            continue;
+        }
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
         }
@@ -11732,36 +14054,82 @@ pub fn stats_impl_with_measure_opts(
         }
     }
 
-    let r3 = |v: f64| {
-        if v.is_finite() {
-            let scaled = v * 1000.0;
-            if scaled.is_finite() {
-                scaled.round() / 1000.0
-            } else {
-                v
-            }
-        } else {
-            0.0
-        }
-    };
     let area_scale = s_mult * s_mult;
-    let total_net_area = r3(loop_summary.total_net_area * area_scale);
-    let total_gross_area = r3(loop_summary.total_gross_area * area_scale);
-    let calibrated_scale = scene.calibrated_scale.clone();
-    let (resolved_to_m, scale_source, area_m2_unavailable_reason, emit_unit_warn) =
-        resolve_area_m2_calibration(
+    let total_net_area_raw = loop_summary.total_net_area.map(|a| a * area_scale);
+    let total_gross_area_raw = loop_summary.total_gross_area.map(|a| a * area_scale);
+    let total_net_area_lb = loop_summary
+        .total_net_area_lower_bound
+        .map(|a| round_sig12(a * area_scale));
+    let total_gross_area_lb = loop_summary
+        .total_gross_area_lower_bound
+        .map(|a| round_sig12(a * area_scale));
+    let hatch_area_raw = loop_summary.hatch_area * area_scale;
+    let total_net_area = total_net_area_raw.map(round_sig12);
+    let total_gross_area = total_gross_area_raw.map(round_sig12);
+    let hatch_area = round_sig12(hatch_area_raw);
+    let local_dim_samples = scene.dim_samples_for_bbox(norm_region);
+    let declared_note_to_m = detect_declared_unit_from_texts(
+        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+    )
+    .map(|x| x.2);
+    let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
+        resolve_m_per_cad(
             explicit_to_m,
             scale_arg,
             scene.units.insunits_code,
             scene.units.to_meters,
             unit_mismatch_warning.as_ref(),
-            calibrated_scale.as_ref(),
+            declared_note_to_m,
+            &local_dim_samples,
+            None,
         );
-    let total_net_area_m2 = resolved_to_m.map(|m| r3(total_net_area * m * m));
+    let total_net_area_m2 = match (total_net_area_raw, resolved_to_m) {
+        (Some(net), Some(m)) => Some(round_sig12(net * m * m)),
+        _ => None,
+    };
+    if total_net_area_raw.is_none() && area_m2_unavailable_reason.is_none() {
+        area_m2_unavailable_reason = Some("loop_noding_budget_exceeded".to_string());
+    }
+    let scale_zones: Vec<ScaleZoneRow> =
+        if !is_paperspace && area_m2_unavailable_reason.as_deref() == Some("multi_scale_modelspace")
+        {
+            compute_scale_zones_for_loops(
+                &local_dim_samples,
+                &loop_summary.rows,
+                scene.units.insunits_code,
+                scene.units.to_meters,
+                area_scale,
+            )
+        } else {
+            Vec::new()
+        };
+    let header_insunits_area_m2 = if !is_paperspace
+        && total_net_area_m2.is_none()
+        && explicit_to_m.is_none()
+        && scale_arg.is_none()
+        && scene.units.insunits_code != 0
+        && unit_mismatch_warning.is_none()
+        && area_m2_unavailable_reason.as_deref() == Some("no_calibrating_dimensions")
+    {
+        match (total_net_area_raw, scene.units.to_meters) {
+            (Some(net), Some(hm)) => Some(round_sig12(net * hm * hm)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let area_m2_confidence = if total_net_area_m2.is_some() {
+        "verified".to_string()
+    } else if header_insunits_area_m2.is_some() {
+        "header_declared_unverified".to_string()
+    } else {
+        "unavailable".to_string()
+    };
     let total_net_area_m2_declared = if emit_unit_warn {
-        unit_mismatch_warning
-            .as_ref()
-            .map(|w| r3(total_net_area * w.suggested_area_scale_to_m2))
+        match (total_net_area_raw, unit_mismatch_warning.as_ref()) {
+            (Some(net), Some(w)) => Some(round_sig12(net * w.suggested_area_scale_to_m2)),
+            _ => None,
+        }
     } else {
         None
     };
@@ -11797,8 +14165,8 @@ pub fn stats_impl_with_measure_opts(
         .map(|(layer, acc)| LayerStatRow {
             layer,
             entity_count: acc.entity_count,
-            total_length: r3(acc.total_length * s_mult),
-            closed_area: r3(acc.closed_area * area_scale),
+            total_length: round_sig12(acc.total_length * s_mult),
+            closed_area: round_sig12(acc.closed_area * area_scale),
             types: acc.types,
         })
         .collect();
@@ -11808,21 +14176,114 @@ pub fn stats_impl_with_measure_opts(
             .then_with(|| a.layer.cmp(&b.layer))
     });
 
+    let (
+        out_linear_length,
+        out_closed_area,
+        out_net_area,
+        out_gross_area,
+        out_net_area_lb,
+        out_gross_area_lb,
+        out_hatch_area,
+        out_loops_incomplete,
+        out_degraded,
+        out_degraded_reasons,
+        out_excluded_nonplot,
+        out_net_area_m2,
+        out_net_area_m2_declared,
+        out_calibrated_scale,
+        out_scale_source,
+        out_m2_reason,
+        out_paper,
+        out_viewports,
+        out_model_visible_union,
+    ) = if let Some(bd) = ps_breakdown {
+        (
+            bd.paper.total_linear_length,
+            bd.paper.total_net_area,
+            bd.paper.total_net_area,
+            bd.paper.total_gross_area,
+            None,
+            None,
+            bd.paper.hatch_area,
+            bd.paper_loops_incomplete,
+            bd.paper_degraded,
+            bd.paper_degraded_reasons,
+            bd.paper_excluded_nonplot_layers,
+            None,
+            None,
+            None,
+            "plot_settings".to_string(),
+            Some("paperspace_sheet_units_not_building_m2".to_string()),
+            Some(bd.paper),
+            Some(bd.viewports),
+            Some(bd.model_visible_union),
+        )
+    } else {
+        (
+            round_sig12(total_length * s_mult),
+            total_net_area,
+            total_net_area,
+            total_gross_area,
+            total_net_area_lb,
+            total_gross_area_lb,
+            hatch_area,
+            loop_summary.loops_incomplete,
+            loop_summary.degraded,
+            loop_summary.degraded_reasons,
+            loop_summary.excluded_nonplot_layers,
+            total_net_area_m2,
+            total_net_area_m2_declared,
+            calibrated_scale,
+            scale_source,
+            area_m2_unavailable_reason,
+            None,
+            None,
+            None,
+        )
+    };
+
     Ok(StatsOutput {
+        ok: true,
         probe,
         active_layout: scene.active_layout.clone(),
+        layout_selection_reason,
+        active_layout_per_tilemode,
+        units_source: scene.units.units_source.clone(),
+        units: scene.units.clone(),
         ucs_deg: scene.ucs_deg,
         total_visible_entities: vis_entities,
         total_inserts,
-        total_linear_length: r3(total_length * s_mult),
-        total_closed_area: total_net_area,
-        total_net_area,
-        total_gross_area,
-        total_net_area_m2,
-        total_net_area_m2_declared,
-        calibrated_scale,
-        scale_source,
-        area_m2_unavailable_reason,
+        total_linear_length: out_linear_length,
+        total_closed_area: out_closed_area,
+        total_net_area: out_net_area,
+        total_gross_area: out_gross_area,
+        total_net_area_lower_bound: out_net_area_lb,
+        total_gross_area_lower_bound: out_gross_area_lb,
+        hatch_area: out_hatch_area,
+        loops_incomplete: out_loops_incomplete,
+        degraded: out_degraded,
+        degraded_reasons: out_degraded_reasons,
+        excluded_nonplot_layers: out_excluded_nonplot,
+        total_net_area_m2: out_net_area_m2,
+        header_insunits_area_m2: if is_paperspace {
+            None
+        } else {
+            header_insunits_area_m2
+        },
+        area_m2_confidence: if is_paperspace {
+            "unavailable".to_string()
+        } else {
+            area_m2_confidence
+        },
+        scale_zones: if is_paperspace {
+            Vec::new()
+        } else {
+            scale_zones
+        },
+        total_net_area_m2_declared: out_net_area_m2_declared,
+        calibrated_scale: out_calibrated_scale,
+        scale_source: out_scale_source,
+        area_m2_unavailable_reason: out_m2_reason,
         by_block,
         by_layer,
         unit_mismatch_warning,
@@ -11831,6 +14292,11 @@ pub fn stats_impl_with_measure_opts(
         invalid_entities_skipped: scene.invalid_entities_skipped + skipped_nonfinite_len,
         measure_unit: unit_arg.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
         measure_scale: scale_arg,
+        paper: out_paper,
+        viewports: out_viewports,
+        model_visible_union: out_model_visible_union,
+        gap_tol_applied: loop_summary.gap_tol_applied,
+        gap_snapped_count: loop_summary.gap_snapped_count,
     })
 }
 
@@ -11847,6 +14313,20 @@ pub struct SearchHit {
 }
 
 #[derive(Serialize, Clone, Debug)]
+pub struct SearchEntityItem {
+    pub etype: &'static str,
+    pub source: &'static str,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub bbox: [f64; 4],
+    pub suggested_bbox: [f64; 4],
+}
+
+#[derive(Serialize, Clone, Debug)]
 pub struct SearchOutput {
     pub ok: bool,
     pub query: String,
@@ -11859,6 +14339,8 @@ pub struct SearchOutput {
     pub truncated: bool,
     pub next_offset: Option<usize>,
     pub hits: Vec<SearchHit>,
+    /// Canonical `entities` array invariant across all `query` filter combinations (`V6-19`).
+    pub entities: Vec<SearchEntityItem>,
 }
 
 #[inline]
@@ -11872,6 +14354,14 @@ pub(crate) fn canonical_entity_type(raw: &str) -> &str {
 }
 
 pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &HashSet<String>) -> bool {
+    entity_matches_type_filter_with_text(actual_etype, Some("_"), allowed_types)
+}
+
+pub(crate) fn entity_matches_type_filter_with_text(
+    actual_etype: &str,
+    text: Option<&str>,
+    allowed_types: &HashSet<String>,
+) -> bool {
     if allowed_types.is_empty() {
         return true;
     }
@@ -11893,6 +14383,11 @@ pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &Has
                 | "design_note"
         )
     {
+        if matches!(canonical, "multileader" | "tolerance" | "acad_proxy_text")
+            && !text.is_some_and(|s| !s.trim().is_empty())
+        {
+            return false;
+        }
         return true;
     }
     allowed_types.iter().any(|t| {
@@ -12187,6 +14682,20 @@ pub fn search_inspect_output_filtered_paged(
     } else {
         None
     };
+    let entities: Vec<SearchEntityItem> = paged_hits
+        .iter()
+        .map(|h| SearchEntityItem {
+            etype: h.source,
+            source: h.source,
+            layer: h.layer.clone(),
+            handle: h.handle.clone(),
+            text: h.text.clone(),
+            x: h.x,
+            y: h.y,
+            bbox: [h.x, h.y, h.x, h.y],
+            suggested_bbox: h.suggested_bbox,
+        })
+        .collect();
     Ok(SearchOutput {
         ok: true,
         query: pattern.to_string(),
@@ -12199,6 +14708,7 @@ pub fn search_inspect_output_filtered_paged(
         truncated,
         next_offset,
         hits: paged_hits,
+        entities,
     })
 }
 
@@ -12269,6 +14779,10 @@ fn map_err(e: String) -> PyErr {
         || e.starts_with("Layout '")
         || e.starts_with("Unsupported")
         || e.starts_with("InvalidBBox:")
+        || e.starts_with("InvalidArgs:")
+        || e.starts_with("InvalidUnit:")
+        || e.starts_with("InvalidScale:")
+        || e.starts_with("InvalidGapTol:")
     {
         PyValueError::new_err(e)
     } else {
@@ -12277,6 +14791,9 @@ fn map_err(e: String) -> PyErr {
 }
 
 pub const CORE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-pure-rust-acadrust-0.6.9");
+pub const BUILD_GIT_HEAD: &str = env!("CADPEEK_GIT_HEAD");
+pub const BUILD_SRC_HASH: &str = env!("CADPEEK_SRC_HASH");
+pub const BUILD_ID: &str = env!("CADPEEK_BUILD_ID");
 
 // ---------------------------------------------------------------------------
 // PyO3 Module Exports (enabled only with `--features python`)
@@ -12285,6 +14802,24 @@ pub const CORE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-pure-rust-ac
 #[pyfunction]
 fn version() -> &'static str {
     CORE_VERSION
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn build_id() -> &'static str {
+    BUILD_ID
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn build_src_hash() -> &'static str {
+    BUILD_SRC_HASH
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
+fn build_git_head() -> &'static str {
+    BUILD_GIT_HEAD
 }
 
 #[cfg(feature = "python")]
@@ -12315,7 +14850,8 @@ fn inspect_file(py: Python<'_>, path: String, layout: &str, auto_rotate: bool) -
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, layer_filter=None, region_bbox=None, unit=None, scale=None, include_nonplot_layers=false))]
+#[allow(clippy::too_many_arguments)]
 fn stats_file(
     py: Python<'_>,
     path: String,
@@ -12325,11 +14861,12 @@ fn stats_file(
     region_bbox: Option<(f64, f64, f64, f64)>,
     unit: Option<String>,
     scale: Option<f64>,
+    include_nonplot_layers: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
-        let res = stats_impl_with_measure_opts(
+        let res = stats_impl_with_full_opts(
             &path,
             &layout_owned,
             auto_rotate,
@@ -12337,6 +14874,7 @@ fn stats_file(
             region_bbox,
             unit_owned.as_deref(),
             scale,
+            include_nonplot_layers,
         )?;
         let vis = res.total_visible_entities;
         let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
@@ -13014,7 +15552,7 @@ fn compute_health_json(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None, layout="auto", auto_rotate=true))]
+#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None, layout="auto", auto_rotate=true, allow_lossy_dwg=false))]
 #[allow(clippy::too_many_arguments)]
 fn annotate_review_dxf_json(
     py: Python<'_>,
@@ -13025,6 +15563,7 @@ fn annotate_review_dxf_json(
     layer_name: Option<String>,
     layout: &str,
     auto_rotate: bool,
+    allow_lossy_dwg: bool,
 ) -> PyResult<String> {
     let trimmed = notes_json.trim();
     let notes: Vec<health_annotate::ReviewAnnotation> = if trimmed.is_empty() {
@@ -13036,7 +15575,7 @@ fn annotate_review_dxf_json(
     let layout_owned = layout.to_string();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            health_annotate::annotate_review_dxf_with_opts(
+            health_annotate::annotate_review_dxf_with_full_opts(
                 &input_path,
                 &out_dxf_path,
                 &notes,
@@ -13044,6 +15583,7 @@ fn annotate_review_dxf_json(
                 layer_name.as_deref(),
                 &layout_owned,
                 auto_rotate,
+                allow_lossy_dwg,
             )
         }));
         match res {
@@ -13157,7 +15697,7 @@ fn block_instances_file(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None))]
+#[pyo3(signature = (path, layout="auto", layers=None, bbox=None, min_area=0.0, include_vertices=true, limit=200, auto_rotate=true, unit=None, scale=None, include_nonplot_layers=false))]
 #[allow(clippy::too_many_arguments)]
 fn loops_file(
     py: Python<'_>,
@@ -13171,6 +15711,7 @@ fn loops_file(
     auto_rotate: bool,
     unit: Option<String>,
     scale: Option<f64>,
+    include_nonplot_layers: bool,
 ) -> PyResult<String> {
     if let Some(b) = bbox {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
@@ -13185,7 +15726,7 @@ fn loops_file(
     let unit_owned = unit.clone();
     let out = py.allow_threads(|| {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs_with_unit_scale(
+            scene_ir::extract_closed_loops_rs_full_opts(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -13196,6 +15737,7 @@ fn loops_file(
                 limit,
                 unit_owned.as_deref(),
                 scale,
+                include_nonplot_layers,
             )
         }));
         match res {
@@ -13211,6 +15753,9 @@ fn loops_file(
 #[pymodule]
 fn _rust_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(build_id, m)?)?;
+    m.add_function(wrap_pyfunction!(build_src_hash, m)?)?;
+    m.add_function(wrap_pyfunction!(build_git_head, m)?)?;
     m.add_function(wrap_pyfunction!(clear_cache, m)?)?;
     m.add_function(wrap_pyfunction!(probe_file, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_file, m)?)?;
@@ -13464,11 +16009,28 @@ mod tests {
     #[test]
     fn test_decode_cad_text_with_font_and_mtext_strip() {
         assert_eq!(decode_cad_text_with_font_rs("\u{0082}12", "tssdeng.shx"), "Φ(Ⅰ)12");
-        assert_eq!(decode_cad_text_with_font_rs("\u{0082}12", "arial.ttf"), "\u{0082}12");
-        assert_eq!(decode_cad_text_rs("%%13012"), "Φ(Ⅰ)12");
+        assert_eq!(decode_cad_text_with_font_rs("%%13012", "tssdeng.shx"), "Φ(Ⅰ)12");
+        assert_eq!(decode_cad_text_with_font_rs("%%13216", "tssdeng.shx"), "Φ(Ⅲ)16");
+        // General GB font without rebar SHX file on disk must NOT silently map to rebar
+        assert_eq!(decode_cad_text_with_font_rs("%%13216", "gbenor.shx"), "„16");
+        // Windows-1252 default code page decodes %%131 -> 'ƒ', %%132 -> '„', %%233 -> 'é' (zero C1 controls)
+        assert_eq!(decode_cad_text_with_font_rs("%%131", "Standard"), "ƒ");
+        assert_eq!(decode_cad_text_with_font_rs("E%%13216", "Standard"), "E„16");
+        assert_eq!(decode_cad_text_with_font_rs("%%233", "Standard"), "é");
+        // Raw C1 control chars on non-rebar fonts are stripped globally
+        assert_eq!(decode_cad_text_with_font_rs("\u{0082}12", "arial.ttf"), "12");
+        // Multi-byte ANSI_936 preserves literal %%132 and increments undecodable count
+        let (s_gbk, undec_gbk, _) = decode_cad_text_with_font_cp_rs("E%%13216", "Standard", "ANSI_936");
+        assert_eq!(s_gbk, "E%%13216");
+        assert_eq!(undec_gbk, 1);
+        assert_eq!(decode_cad_text_rs("%%c25%%p0.1%%d90"), "Ø25±0.1°90");
 
-        let stripped = strip_mtext_formatting(r"{\h0.7x;\w1.2;\t0.5;\q15;\a1;\n1;\x2;\s3^ ;LINE1\PLINE2}");
+        let stripped = strip_mtext_formatting(r"{\H0.7x;\W1.2;\T0.5;\Q15;\A1;\S3^ ;LINE1\PLINE2}");
         assert!(stripped.contains("³LINE1\nLINE2"), "got {stripped:?}");
+        let col = strip_mtext_formatting(r"COL1\NCOL2 TAIL");
+        assert_eq!(col, "COL1\nCOL2 TAIL");
+        let dim_x = strip_mtext_formatting(r"ABOVE\XBELOW");
+        assert_eq!(dim_x, "ABOVE\nBELOW");
     }
 
     #[test]
@@ -13517,6 +16079,7 @@ mod tests {
             handle: None,
             space: None,
             angle_deg: None,
+            table_style: None,
         };
         let sheet_bb = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
         let tb = extract_title_block_rs(&[], &[gt], Some(&sheet_bb)).expect("English title block");
@@ -13544,9 +16107,11 @@ mod tests {
             invalid_entity_samples: Vec::new(),
         };
         let out = InspectOutput {
+            ok: true,
             probe,
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),
+            layout_selection_reason: "tilemode_1_model".to_string(),
             ucs_deg: 0.0,
             visible_entities: 5,
             bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
@@ -13570,6 +16135,7 @@ mod tests {
                 aci: 7,
                 height: 3.0,
                 handle: Some("1A".to_string()),
+                visual_bbox: None,
             }],
             text_rows: Vec::new(),
             vertical_labels: Vec::new(),
@@ -13616,6 +16182,7 @@ mod tests {
                 handle: Some("4D".to_string()),
                 space: Some("Model".to_string()),
                 angle_deg: None,
+                table_style: None,
             }],
             grid_tables_total: 1,
             grid_tables_truncated: false,
@@ -13648,6 +16215,8 @@ mod tests {
             ole_tables: Vec::new(),
             xref_status: Vec::new(),
             missing_shx_fonts: Vec::new(),
+            rebar_font_inferred_by_name: false,
+            undecodable_percent_codes: 0,
             unit_mismatch_warning: None,
             depth_truncated_count: 0,
             cycle_refs_count: 0,
@@ -13702,91 +16271,27 @@ mod tests {
             doc.add_entity(EntityType::Line(Line::from_coords(x, 0.0, 0.0, x, 210.0, 0.0)))
                 .unwrap();
         }
+        let mk_t = |x: f64, y: f64, text: &str| TextItem {
+            x,
+            y,
+            cx: x,
+            cy: y,
+            text: text.to_string(),
+            etype: "TEXT".to_string(),
+            layer: "0".to_string(),
+            aci: 7,
+            height: 3.0,
+            handle: None,
+            visual_bbox: None,
+        };
         let texts = vec![
-            TextItem {
-                x: 740.0,
-                y: 180.0,
-                cx: 740.0,
-                cy: 180.0,
-                text: "NO.".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 780.0,
-                y: 180.0,
-                cx: 780.0,
-                cy: 180.0,
-                text: "TITLE".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 820.0,
-                y: 180.0,
-                cx: 820.0,
-                cy: 180.0,
-                text: "DATE".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 740.0,
-                y: 125.0,
-                cx: 740.0,
-                cy: 125.0,
-                text: "DWG NO".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 780.0,
-                y: 125.0,
-                cx: 780.0,
-                cy: 125.0,
-                text: "ISO-01".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 740.0,
-                y: 25.0,
-                cx: 740.0,
-                cy: 25.0,
-                text: "SCALE".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 780.0,
-                y: 25.0,
-                cx: 780.0,
-                cy: 25.0,
-                text: "1:100".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
+            mk_t(740.0, 180.0, "NO."),
+            mk_t(780.0, 180.0, "TITLE"),
+            mk_t(820.0, 180.0, "DATE"),
+            mk_t(740.0, 125.0, "DWG NO"),
+            mk_t(780.0, 125.0, "ISO-01"),
+            mk_t(740.0, 25.0, "SCALE"),
+            mk_t(780.0, 25.0, "1:100"),
         ];
 
         let layer_states = build_layer_states(&doc);
@@ -13826,66 +16331,11 @@ mod tests {
                 .unwrap();
         }
         let solo_texts = vec![
-            TextItem {
-                x: 50.0,
-                y: 88.0,
-                cx: 50.0,
-                cy: 88.0,
-                text: "ITEM".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 150.0,
-                y: 88.0,
-                cx: 150.0,
-                cy: 88.0,
-                text: "SPEC".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 50.0,
-                y: 62.0,
-                cx: 50.0,
-                cy: 62.0,
-                text: "P1".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 150.0,
-                y: 62.0,
-                cx: 150.0,
-                cy: 62.0,
-                text: "DN100".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
-            TextItem {
-                x: 50.0,
-                y: 37.0,
-                cx: 50.0,
-                cy: 37.0,
-                text: "P2".to_string(),
-                etype: "TEXT".to_string(),
-                layer: "0".to_string(),
-                aci: 7,
-                height: 3.0,
-                handle: None,
-            },
+            mk_t(50.0, 88.0, "ITEM"),
+            mk_t(150.0, 88.0, "SPEC"),
+            mk_t(50.0, 62.0, "P1"),
+            mk_t(150.0, 62.0, "DN100"),
+            mk_t(50.0, 37.0, "P2"),
         ];
         let solo_ls = build_layer_states(&solo_doc);
         let (_, _, solo_ents, _) = resolve_active_layout(&solo_doc, "Model", &solo_ls).unwrap();
@@ -13923,13 +16373,16 @@ mod tests {
             DocCacheEntry {
                 canon_path: name.to_string(),
                 raw_path: name.to_string(),
+                dev: 1,
+                ino: 42,
                 size: 100,
                 mtime_ns: 1,
-                fingerprint: 1,
+                content_hash: Some([0x1111, 0x2222]),
                 est_bytes,
                 cached: Arc::new(CachedCadDoc {
                     doc: Arc::new(CadDocument::new()),
                     probe,
+                    decode_ctx: decode_ctx::DocDecodeCtx::default_western(),
                 }),
             }
         };
@@ -13948,16 +16401,25 @@ mod tests {
         assert_eq!(cache.entries.len(), 2);
         assert_eq!(cache.total_bytes(), 80);
 
-        // Single mega entry exceeding budget (150 > 100) evicts all older entries but stays active
+        // Single mega entry exceeding budget (150 > 100) must NOT reside in the global cache
         let evicted_mega = cache.insert_with_budget(make_entry("mega", 150), budget);
-        assert_eq!(evicted_mega.len(), 2);
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.entries[0].canon_path, "mega");
+        assert_eq!(evicted_mega.len(), 1);
+        assert_eq!(evicted_mega[0].canon_path, "mega");
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.total_bytes() <= budget);
 
-        // Zero budget disables caching and drains existing entry
+        // L1 stat hit, L2 CAS utime immunity (matching full hash), and L2 content-change invalidation
+        assert!(cache.get_matching("b", "b", 1, 42, 100, 1, || None).is_some());
+        assert!(cache
+            .get_matching("b", "b", 1, 42, 100, 2, || Some([0x1111, 0x2222]))
+            .is_some());
+        assert!(cache
+            .get_matching("b", "b", 1, 43, 100, 3, || Some([0x9999, 0x2222]))
+            .is_none());
+
+        // Zero budget disables caching and drains existing entries
         let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
         assert_eq!(evicted_zero.len(), 1);
-        assert_eq!(evicted_zero[0].canon_path, "mega");
         assert!(cache.entries.is_empty());
     }
 
@@ -13974,6 +16436,7 @@ mod tests {
             aci: 7,
             height: h,
             handle: None,
+            visual_bbox: None,
         };
         let texts = vec![
             // 1. Direct tight stack (dy = 1.58 * h) across two layers
@@ -14049,6 +16512,7 @@ mod tests {
             handle: None,
             space: None,
             angle_deg: None,
+            table_style: None,
         };
         let bb = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.0);
         let tb = extract_title_block_rs(&[], &[gt], Some(&bb)).expect("title block");
@@ -14076,6 +16540,7 @@ mod tests {
             handle: None,
             space: None,
             angle_deg: None,
+            table_style: None,
         };
         let bb2 = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
         let tb2 = extract_title_block_rs(&[], &[en_unlabeled], Some(&bb2)).expect("english unlabeled");
@@ -14141,6 +16606,7 @@ mod tests {
             aci: 7,
             height: h,
             handle: None,
+            visual_bbox: None,
         };
         // Horizontal fragmented elevation '421.00' + 45-degree rotated '784.000'
         let mut texts = vec![
@@ -14266,13 +16732,13 @@ mod tests {
             .expect("extract_closed_loops_rs_opts");
         let aud = crate::topology::audit_doc_filtered(&cons_doc, "Model", false, None, None, &[])
             .expect("audit_doc_filtered");
-        assert!((st.total_closed_area - 8200.0).abs() < 1e-3, "stats area={}", st.total_closed_area);
-        assert!((st.total_net_area - 8200.0).abs() < 1e-3, "stats net_area={}", st.total_net_area);
-        assert!((st.total_gross_area - 8600.0).abs() < 1e-3, "stats gross_area={}", st.total_gross_area);
-        assert!((lp.total_net_area - 8200.0).abs() < 1e-3, "loops net_area={}", lp.total_net_area);
-        assert!((lp.total_gross_area - 8600.0).abs() < 1e-3, "loops gross_area={}", lp.total_gross_area);
-        assert!((aud.total_net_area_cad - 8200.0).abs() < 1e-3, "audit net_area={}", aud.total_net_area_cad);
-        assert!((aud.total_gross_area_cad - 8600.0).abs() < 1e-3, "audit gross_area={}", aud.total_gross_area_cad);
+        assert!((st.total_closed_area.unwrap() - 8200.0).abs() < 1e-3, "stats area={:?}", st.total_closed_area);
+        assert!((st.total_net_area.unwrap() - 8200.0).abs() < 1e-3, "stats net_area={:?}", st.total_net_area);
+        assert!((st.total_gross_area.unwrap() - 8600.0).abs() < 1e-3, "stats gross_area={:?}", st.total_gross_area);
+        assert!((lp.total_net_area.unwrap() - 8200.0).abs() < 1e-3, "loops net_area={:?}", lp.total_net_area);
+        assert!((lp.total_gross_area.unwrap() - 8600.0).abs() < 1e-3, "loops gross_area={:?}", lp.total_gross_area);
+        assert!((aud.total_net_area_cad.unwrap() - 8200.0).abs() < 1e-3, "audit net_area={:?}", aud.total_net_area_cad);
+        assert!((aud.total_gross_area_cad.unwrap() - 8600.0).abs() < 1e-3, "audit gross_area={:?}", aud.total_gross_area_cad);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -14495,7 +16961,7 @@ mod tests {
         let sc_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, Some("m"), Some(20.0)).unwrap();
         assert!((auto_st.total_net_area_m2.unwrap_or(0.0) - 0.0).abs() < 1e-6);
         assert!((m_st.total_net_area_m2.unwrap_or(0.0) - 4.0).abs() < 1e-3);
-        assert!((sc_st.total_net_area - 1600.0).abs() < 1e-3);
+        assert!((sc_st.total_net_area.unwrap() - 1600.0).abs() < 1e-3);
         assert!((sc_st.total_net_area_m2.unwrap_or(0.0) - 1600.0).abs() < 1e-3);
 
         let _ = fs::remove_dir_all(&dir);
@@ -14947,12 +17413,12 @@ mod tests {
             )
             .expect("loops p32");
             let au = topology::audit_impl(p.to_str().unwrap(), "Model", false).expect("audit p32");
-            assert!((st.total_net_area - 6800.0).abs() < 1e-2, "net={}", st.total_net_area);
-            assert!((st.total_gross_area - 10000.0).abs() < 1e-2, "gross={}", st.total_gross_area);
-            assert!((lp.total_net_area - 6800.0).abs() < 1e-2);
-            assert!((lp.total_gross_area - 10000.0).abs() < 1e-2);
-            assert!((au.total_net_area_cad - 6800.0).abs() < 1e-2);
-            assert!((au.total_gross_area_cad - 10000.0).abs() < 1e-2);
+            assert!((st.total_net_area.unwrap() - 6800.0).abs() < 1e-2, "net={:?}", st.total_net_area);
+            assert!((st.total_gross_area.unwrap() - 10000.0).abs() < 1e-2, "gross={:?}", st.total_gross_area);
+            assert!((lp.total_net_area.unwrap() - 6800.0).abs() < 1e-2);
+            assert!((lp.total_gross_area.unwrap() - 10000.0).abs() < 1e-2);
+            assert!((au.total_net_area_cad.unwrap() - 6800.0).abs() < 1e-2);
+            assert!((au.total_gross_area_cad.unwrap() - 10000.0).abs() < 1e-2);
         }
 
         // 3.3: Bilingual titleblock domain helpers + end-to-end structural title candidate
@@ -15039,9 +17505,47 @@ mod tests {
                 Some(&good_cal),
             );
             assert!((m1.unwrap() - 0.01).abs() < 1e-9);
-            assert_eq!(src1, "calibrated_dims_and_note");
+            assert_eq!(src1, "note");
             assert!(rsn1.is_none());
             assert!(!emit1);
+
+            // Ambiguous DIMLFAC=1000 on meter drawing without independent evidence -> MUST return None
+            let ambig_cal = CalibratedScale {
+                value: 1000.0,
+                n_dims: 3,
+                spread: 0.0,
+                confidence: "medium",
+            };
+            let (ma, srca, rsna, _) = resolve_area_m2_calibration(
+                None,
+                None,
+                6,
+                Some(1.0),
+                None,
+                Some(&ambig_cal),
+            );
+            assert!(ma.is_none(), "ambiguous DIMLFAC=1000 must not produce 1e8 m2");
+            assert_eq!(srca, "uncalibrated");
+            assert_eq!(rsna.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+
+            // Non-unit-conversion DIMLFAC=0.2 (5x enlarged detail) on mm drawing -> local scale 0.0002 m/cad
+            let detail_cal = CalibratedScale {
+                value: 0.2,
+                n_dims: 3,
+                spread: 0.0,
+                confidence: "medium",
+            };
+            let (md, srcd, rsnd, _) = resolve_area_m2_calibration(
+                None,
+                None,
+                4,
+                Some(0.001),
+                None,
+                Some(&detail_cal),
+            );
+            assert!((md.unwrap() - 0.0002).abs() < 1e-9);
+            assert_eq!(srcd, "insunits×dimlfac_local");
+            assert!(rsnd.is_none());
 
             // High-spread dims (>10%) + conflicting note/$INSUNITS -> m2 = None AND emit warning
             let bad_cal = CalibratedScale {
@@ -15086,7 +17590,7 @@ mod tests {
             let p = dir.join("p34_cal.dxf");
             DxfWriter::new(&doc).write_to_file(&p).unwrap();
             let st = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats p34");
-            assert_eq!(st.scale_source, "calibrated_dims_and_insunits");
+            assert_eq!(st.scale_source, "insunits");
             assert!((st.total_net_area_m2.unwrap() - 1.0).abs() < 1e-3);
         }
 
@@ -15510,5 +18014,100 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dimpost_recall_and_negative_guardrails_v5() {
+        // 1. parse_dimpost_unit_to_m: suffix-only protocol rules
+        assert_eq!(parse_dimpost_unit_to_m("<>mm"), Some(0.001));
+        assert_eq!(parse_dimpost_unit_to_m("L=<>mm"), Some(0.001));
+        assert_eq!(parse_dimpost_unit_to_m("<> m"), Some(1.0));
+        assert_eq!(parse_dimpost_unit_to_m("<>\""), Some(0.0254));
+        assert_eq!(parse_dimpost_unit_to_m("<>ft"), Some(0.3048));
+        assert_eq!(parse_dimpost_unit_to_m("mm"), Some(0.001));
+        // Prefix-only templates MUST return None (never mistake `M<>` for meters!)
+        assert_eq!(parse_dimpost_unit_to_m("M<>"), None);
+        assert_eq!(parse_dimpost_unit_to_m("L=<>"), None);
+        assert_eq!(parse_dimpost_unit_to_m("Ø<>"), None);
+        assert_eq!(parse_dimpost_unit_to_m("TYP. <>"), None);
+        assert_eq!(parse_dimpost_unit_to_m("<> TYP"), None);
+        assert_eq!(parse_dimpost_unit_to_m("."), None);
+
+        let mk_sample = |dimlfac: f64, dimpost: &str, explicit_em: Option<f64>| DimScaleSample {
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            dimlfac,
+            dimpost_unit_to_m: parse_dimpost_unit_to_m(dimpost),
+            explicit_m_per_cad: explicit_em,
+        };
+
+        // 2. cm drawing ($INSUNITS=5, 0.01 m/cad) with DIMLFAC=10:
+        //    (a) No DIMPOST -> None (dimlfac_scale_or_unit_ambiguous)
+        let s_none = vec![mk_sample(10.0, "", None); 3];
+        let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_none, None);
+        assert!(m.is_none());
+        assert_eq!(src, "uncalibrated");
+        assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+        assert_eq!(cal.unwrap().confidence, "low");
+
+        //    (b) Unit note ALONE (no DIMPOST) -> still None (note cannot decide alone!)
+        let warn_mm = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以mm计"]);
+        let (m, cal, _, rsn, _) =
+            resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_none, None);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+        assert_eq!(cal.unwrap().confidence, "low");
+
+        //    (c) DIMPOST="<>mm" alone -> resolved (0.01 m/cad), scale_source="dimpost", confidence="medium"
+        let s_mm = vec![mk_sample(10.0, "<>mm", None); 3];
+        let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_mm, None);
+        assert!((m.unwrap() - 0.01).abs() < 1e-12);
+        assert_eq!(src, "dimpost");
+        assert!(rsn.is_none());
+        assert_eq!(cal.unwrap().confidence, "medium");
+
+        //    (d) DIMPOST="<>mm" + corroborating unit note ("图中尺寸单位均以mm计") -> confidence="high"
+        let (m, cal, src, rsn, _) =
+            resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_mm, None);
+        assert!((m.unwrap() - 0.01).abs() < 1e-12);
+        assert_eq!(src, "dimpost");
+        assert!(rsn.is_none());
+        assert_eq!(cal.unwrap().confidence, "high");
+
+        // 3. inch drawing ($INSUNITS=1, 0.0254 m/cad) with DIMLFAC=1/12 + DIMPOST="<>ft"
+        let s_ft = vec![mk_sample(1.0 / 12.0, "<>ft", None); 3];
+        let (m, cal, src, rsn, _) =
+            resolve_m_per_cad(None, None, 1, Some(0.0254), None, None, &s_ft, None);
+        assert!((m.unwrap() - 0.0254).abs() < 1e-12);
+        assert_eq!(src, "dimpost");
+        assert!(rsn.is_none());
+        assert_eq!(cal.unwrap().confidence, "medium");
+
+        // 4. Negative Guardrail #1: DIMPOST contradicts $INSUNITS
+        //    (a) $INSUNITS=4 (mm), DIMLFAC=10, DIMPOST="<>mm" -> 10*0.001=0.01 != 0.001 -> None
+        let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 4, Some(0.001), None, None, &s_mm, None);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
+        assert_eq!(cal.unwrap().confidence, "low");
+        //    (b) $INSUNITS=6 (m), DIMLFAC=1, DIMPOST="<>mm" -> 0.001 != 1.0 -> None
+        let s_mm_unity = vec![mk_sample(1.0, "<>mm", None); 3];
+        let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 6, Some(1.0), None, None, &s_mm_unity, None);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
+        assert_eq!(cal.unwrap().confidence, "low");
+
+        // 5. Negative Guardrail #2: DIMPOST prefix-only (`M<>`, `L=<>`) with DIMLFAC=10 -> None
+        let s_pref = vec![mk_sample(10.0, "M<>", None); 3];
+        let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_pref, None);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+        assert_eq!(cal.unwrap().confidence, "low");
+
+        // 6. Negative Guardrail #3: Unit note contradicts DIMPOST ($INSUNITS=5 cm, DIMLFAC=10, DIMPOST="<>mm", note="单位：m")
+        let warn_m = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以m计"]);
+        let (m, cal, _, rsn, _) =
+            resolve_m_per_cad(None, None, 5, Some(0.01), warn_m.as_ref(), Some(1.0), &s_mm, None);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_unit_note"));
+        assert_eq!(cal.unwrap().confidence, "low");
     }
 }

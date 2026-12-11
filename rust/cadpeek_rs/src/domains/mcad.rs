@@ -567,7 +567,8 @@ pub fn extract_pmi_from_doc(
             }
             EntityType::AttributeEntity(att) => {
                 if !att.flags.invisible {
-                    let txt = decode_cad_text_rs(&att.value).trim().to_string();
+                    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+                    let txt = decode_ctx.extract_attrib_text(doc, att, "");
                     if !txt.is_empty() {
                         let xy = xform(att.insertion_point.x, att.insertion_point.y);
                         text_items.push((txt, xy, layer, false));

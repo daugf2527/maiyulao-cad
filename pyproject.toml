@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "maiyulao-cad"
-version = "10.0.1"
+version = "11.0.0"
 description = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust Scene-IR CAD (.dwg/.dxf) viewer, vector PDF/SVG exporter, closed-loop & engineering audit CLI/SDK/MCP."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -54,3 +54,6 @@ include = ["README.md", "README_ZH.md", "LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "needs_local_fixture: tests requiring optional non-committed local DWG cache (.cache_public_dwgs / .oracle_eval)",
+]

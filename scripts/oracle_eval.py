@@ -612,6 +612,21 @@ def run(args) -> None:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
     md = summarize(rows, args.name)
     (run_dir / "summary.md").write_text(md, encoding="utf-8")
+    ok_rows = [r for r in rows if "metrics" in r]
+    err_rows = [r for r in rows if "error" in r]
+    full_pass = sum(1 for r in ok_rows if not (r.get("metrics") or {}).get("fails"))
+    summary_obj = {
+        "name": args.name,
+        "total_files": len(rows),
+        "compared": len(ok_rows),
+        "errors": len(err_rows),
+        "full_pass": full_pass,
+        "rows": rows,
+    }
+    (run_dir / "summary.json").write_text(
+        json.dumps(summary_obj, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
     print(md)
     print(f"[eval] written {run_dir}", file=sys.stderr)
 

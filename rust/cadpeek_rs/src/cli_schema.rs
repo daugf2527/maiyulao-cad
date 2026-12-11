@@ -36,6 +36,7 @@ pub fn build_top_schema() -> Value {
         "tool": "maiyulao-cad",
         "version": CORE_VERSION,
         "runtime": "pure-rust-standalone",
+        "global_flags": ["--allow-external-xrefs"],
         "commands": [
             {
                 "name": "inspect",
@@ -46,13 +47,13 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "query",
                 "summary": "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox)",
-                "key_flags": ["--text", "--regex", "--instances", "--like-bbox", "--allow-scale", "--allow-mirror", "--with-axes", "--layout", "--no-rotate", "--bbox", "--norm", "--layer", "--type", "--block", "--include-points", "--limit", "--json"],
+                "key_flags": ["--text", "--regex", "--instances", "--like-bbox", "--allow-scale", "--allow-mirror", "--with-axes", "--layout", "--no-rotate", "--bbox", "--norm", "--layer", "--type", "--block", "--include-points", "--include-occluded", "--offset", "--limit", "--json"],
                 "output_kind": "json"
             },
             {
                 "name": "measure",
                 "summary": "Unified engineering takeoff: block BOM counts, per-layer lengths & areas (--csv-dir), block instances (--instances), or closed polygon loops (--loops)",
-                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--block", "--loops", "--min-area", "--no-vertices", "--instances", "--csv-dir", "--limit", "--json"],
+                "key_flags": ["--layout", "--bbox", "--norm", "--layer", "--no-rotate", "--block", "--loops", "--min-area", "--no-vertices", "--instances", "--unit", "--scale", "--include-nonplot-layers", "--gap-tol", "--csv-dir", "--offset", "--limit", "--json"],
                 "output_kind": "json+optional-csv"
             },
             {
@@ -76,7 +77,7 @@ pub fn build_top_schema() -> Value {
             {
                 "name": "annotate",
                 "summary": "Non-destructively draw AI review revision clouds & callouts on a dedicated layer to a new .dxf or .dwg file",
-                "key_flags": ["-o/--out", "--layout", "--no-rotate", "--note", "--notes-json", "--include-audit", "--layer", "--json"],
+                "key_flags": ["-o/--out", "--layout", "--no-rotate", "--note", "--notes-json", "--include-audit", "--layer", "--allow-lossy-dwg", "--json"],
                 "output_kind": "dxf|dwg+json"
             },
             {
@@ -216,6 +217,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--type", None, "csv", None, None, false, "Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT)"),
                 flag("--block", None, "string", None, None, false, "Filter entities or block instances by block name"),
                 flag("--include-points", None, "bool", Some(json!(false)), None, false, "Include full geometry vertex coordinates on each entity"),
+                flag("--include-occluded", None, "bool", Some(json!(false)), None, false, "Include entities occluded behind higher-draw-order WIPEOUT masks"),
                 flag("--text", None, "string", None, None, false, "Text or regex pattern to search texts, tables & notes (or catalog directory)"),
                 flag("--regex", None, "bool", Some(json!(false)), None, false, "Interpret --text pattern as a regular expression"),
                 flag("--instances", None, "bool", Some(json!(false)), None, false, "Expand INSERT/MINSERT block instances with coordinates, rotation & ATTRIBs"),
@@ -254,6 +256,8 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--instances", None, "bool", Some(json!(false)), None, false, "Emit full per-INSERT/MINSERT coordinates, rotation, scale, handle & attributes"),
                 flag("--unit", None, "string", Some(json!("auto")), None, false, "Explicit unit override (auto|mm|cm|m|in|ft)"),
                 flag("--scale", None, "number", None, None, false, "Linear scale multiplier (e.g. 20 for 1:20 detail views)"),
+                flag("--include-nonplot-layers", None, "bool", Some(json!(false)), None, false, "Include non-plotting layers (Defpoints / Layer.plot=false) in area/loop calculations"),
+                flag("--gap-tol", None, "number", None, None, false, "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
                 flag("--csv-dir", None, "path", None, None, false, "Optional directory to export blocks.csv & layers.csv"),
                 flag("--offset", None, "integer", Some(json!(0)), None, false, "Zero-based cursor offset for pagination (with --instances)"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Max loops or instances to return (0 = unlimited)"),
@@ -316,6 +320,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--bbox", None, "string", None, None, false, "Optional CAD world bbox: xmin,ymin,xmax,ymax"),
                 flag("--min-area", None, "number", Some(json!(0.0)), None, false, "Minimum polygon area in CAD squared units"),
                 flag("--no-vertices", None, "bool", Some(json!(false)), None, false, "Omit polygon vertex coordinates from output"),
+                flag("--gap-tol", None, "number", None, None, false, "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
                 flag("--limit", None, "integer", Some(json!(200)), None, false, "Maximum number of loops to return (0 = unlimited)"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON")
             ],
@@ -581,6 +586,7 @@ pub fn build_command_schema(cmd: &str) -> Result<Value, String> {
                 flag("--layer", None, "string", Some(json!("AI_REVIEW_NOTES")), None, false, "Target DXF/DWG layer for AI review annotations"),
                 flag("--layout", None, "string", Some(json!("auto")), None, false, "Layout name ('auto', 'Model', or PaperSpace name)"),
                 flag("--no-rotate", None, "bool", Some(json!(false)), None, false, "Disable automatic UCS rotation normalization (write notes directly in raw WCS)"),
+                flag("--allow-lossy-dwg", None, "bool", Some(json!(false)), None, false, "Explicitly allow lossy DWG version upgrade or stripping non-encodable custom records when writing .dwg"),
                 flag("--json", None, "bool", Some(json!(false)), None, false, "Output machine-readable JSON metadata")
             ],
             "json_output_keys": ["ok", "input_path", "out_dxf_path", "layer", "annotations_added", "audit_anomalies_added"],

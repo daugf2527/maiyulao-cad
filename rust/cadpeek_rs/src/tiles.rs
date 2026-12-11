@@ -1065,6 +1065,7 @@ impl CadGeoMapper {
         epsg_override: Option<u32>,
         raw_cad_bbox: (f64, f64, f64, f64),
         gcps: &[GcpPoint],
+        insunits: i16,
     ) -> Result<Option<Self>, String> {
         if !gcps.is_empty() {
             let (mode, fit) = fit_gcp_mercator(gcps)?;
@@ -1139,7 +1140,10 @@ impl CadGeoMapper {
             }
         }
 
-        if detect_geographic_deg_bbox(raw_cad_bbox) {
+        // Only guess geographic degrees (EPSG:4490) when `$INSUNITS` is unitless (0) or unknown;
+        // explicit physical length units (1..=20, e.g. meters/mm/inches/feet) MUST stay local_deepzoom.
+        let has_explicit_length_units = (1..=20).contains(&insunits);
+        if !has_explicit_length_units && detect_geographic_deg_bbox(raw_cad_bbox) {
             return Ok(Some(Self {
                 mode: GeoMappingMode::DirectCrs { epsg: 4490 },
                 epsg: Some(4490),
@@ -2988,8 +2992,14 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
     let raw_cad_bbox = raw_prepared.smart_bbox.unwrap_or((0.0, 0.0, 100.0, 100.0));
 
-    let mapper =
-        CadGeoMapper::from_inputs(geodata.as_ref(), georss_pt, epsg_override, raw_cad_bbox, gcps)?;
+    let mapper = CadGeoMapper::from_inputs(
+        geodata.as_ref(),
+        georss_pt,
+        epsg_override,
+        raw_cad_bbox,
+        gcps,
+        doc.header.insertion_units,
+    )?;
     let is_geo = mapper.is_some();
 
     let prepared = if !is_geo && auto_rotate {
@@ -3097,11 +3107,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         return Ok(outcome);
     }
 
-    let theme_mode = match theme {
-        "dark" => ThemeMode::Dark,
-        "bw" => ThemeMode::Bw,
-        _ => ThemeMode::Light,
-    };
+    let theme_mode = ThemeMode::parse(theme);
     let ctb_map: Option<CtbMap> = ctb_path
         .map(|cp| parse_ctb_file(Path::new(cp)))
         .filter(|m| !m.is_empty());
@@ -3710,7 +3716,7 @@ mod tests {
             gcps.push(parsed);
         }
 
-        let mapper = CadGeoMapper::from_inputs(None, None, None, (0.0, 0.0, 100.0, 60.0), &gcps)
+        let mapper = CadGeoMapper::from_inputs(None, None, None, (0.0, 0.0, 100.0, 60.0), &gcps, 0)
             .unwrap()
             .unwrap();
         let fit = mapper.gcp_fit.as_ref().unwrap();

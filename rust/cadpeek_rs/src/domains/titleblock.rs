@@ -17,9 +17,10 @@ const LABEL_EN: &[&str] = &[
     "DRAWN", "DRAWN BY", "DESIGNED", "DESIGNED BY", "CHECKED", "CHECKED BY", "APPROVED",
     "APPROVED BY", "REVIEWED", "REVIEWED BY", "VERIFIED", "SCALE", "DATE", "DWG NO",
     "DRAWING NO", "DOC NO", "DOCUMENT NO", "TITLE", "DRAWING TITLE", "PROJECT", "PROJECT NAME",
-    "PROJECT NO", "SHEET", "SHEET NO", "SIZE", "REV", "REVISION", "CLIENT", "OWNER",
+    "PROJECT NO", "SHEET", "SHEET NO", "SIZE", "DWG SIZE", "REV", "REVISION", "CLIENT", "OWNER",
     "CONTRACT", "CONTRACT NO", "FIRM", "COMPANY", "STATUS", "DISCIPLINE", "UNIT", "UNITS",
     "FILENAME", "FILE NAME", "CAD FILE", "PLOT DATE", "ISSUE", "ISSUED", "SIGN", "SIGNATURE",
+    "FSCM NO", "CAGE CODE", "CAGE",
 ];
 
 const PHASE_OR_STATUS_ZH: &[&str] = &[
@@ -97,28 +98,199 @@ const META_PREFIX_ZH: &[&str] = &[
 const META_PREFIX_EN: &[&str] = &[
     "CONTRACT NO", "TENDER NO", "DOC NO", "DOCUMENT NO", "DWG NO", "DRAWING NO",
     "PROJECT NO", "FILE NAME", "FILENAME", "SCALE", "DATE", "SHEET", "REV", "REVISION",
+    "SIZE", "DWG SIZE", "FSCM NO", "CAGE CODE",
 ];
 
 fn compact_zh(s: &str) -> String {
     s.chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | '.' | '·' | '-'))
+        .filter(|c| !c.is_whitespace() && !matches!(c, ':' | '：' | ';' | '；' | '.' | '·' | '-'))
         .collect()
 }
 
 fn norm_en(s: &str) -> String {
     s.trim()
-        .trim_end_matches([':', '：', '.'])
+        .trim_end_matches([':', '：', ';', '；', '.'])
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_uppercase()
 }
 
-/// True when `raw` is a pure title-block field/sign-off label cell (ZH or EN).
+/// True when the titleblock lexicon ablation switch is active
+/// (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` or legacy alias `MAIYULAO_NO_TITLEBLOCK_LEXICON=1`).
+pub fn lexicon_ablation_enabled() -> bool {
+    for var in [
+        "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
+        "MAIYULAO_NO_TITLEBLOCK_LEXICON",
+    ] {
+        if std::env::var(var)
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn norm_unicode_upper(s: &str) -> String {
+    s.trim()
+        .trim_end_matches([':', '：', ';', '；', '.'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase()
+}
+
+/// Canonical multilingual (GB ZH / ANSI-ISO EN / DIN DE / JIS JA / KS KO) title-block field label
+/// table (kept strictly in the domain layer, outside the zero-lexicon core kernel).
+/// Returns `Some((canonical_key, is_date_field))` on exact whole-label match (never matches
+/// `"设计"` inside `"设计单位"`). Respects `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` for ablation testing.
+pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
+    if lexicon_ablation_enabled() {
+        return None;
+    }
+    const CANON_ZH: &[&str] = &[
+        "工程名称", "项目名称", "设计单位", "建设单位", "施工单位", "监理单位", "业主单位",
+        "合同编号", "招标编号", "核定", "审定", "审定人", "审查", "校核", "设计", "制图",
+        "比例", "日期", "图号", "图名", "阶段", "专业",
+    ];
+    const CANON_EN: &[&str] = &[
+        "DRAWING TITLE",
+        "DOCUMENT NO",
+        "DRAWING NO",
+        "REVISION",
+        "DESIGNED BY",
+        "DESIGNED",
+        "APPROVED BY",
+        "APPROVED",
+        "CHECKED BY",
+        "CHECKED",
+        "DRAWN BY",
+        "DRAWN",
+        "PROJECT NAME",
+        "PROJECT",
+        "DWG NO",
+        "DOC NO",
+        "SHEET NO",
+        "TITLE",
+        "SCALE",
+        "SHEET",
+        "DATE",
+        "SIZE",
+        "REV",
+    ];
+    // DIN (German) -> canonical keys
+    const CANON_DE: &[(&str, &str, bool)] = &[
+        ("ZEICHNUNGS-NR", "DRAWING NO", false),
+        ("ZEICHNUNGSNR", "DRAWING NO", false),
+        ("ZEICHNUNGSNUMMER", "DRAWING NO", false),
+        ("ZEICHN-NR", "DRAWING NO", false),
+        ("ZEICHN NR", "DRAWING NO", false),
+        ("BLATT-NR", "DRAWING NO", false),
+        ("DOKUMENT-NR", "DRAWING NO", false),
+        ("MASSSTAB", "SCALE", false),
+        ("MASSTAB", "SCALE", false),
+        ("DATUM", "DATE", true),
+        ("ERSTELLT AM", "DATE", true),
+        ("AUSGABEDATUM", "DATE", true),
+        ("BENENNUNG", "DRAWING TITLE", false),
+        ("ZEICHNUNGSTITEL", "DRAWING TITLE", false),
+        ("BEZEICHNUNG", "DRAWING TITLE", false),
+        ("TITEL", "DRAWING TITLE", false),
+        ("GEZEICHNET", "DRAWN", false),
+        ("BEARBEITET", "DRAWN", false),
+        ("GEPRÜFT", "CHECKED", false),
+        ("GEPRUEFT", "CHECKED", false),
+        ("FREIGEGEBEN", "APPROVED", false),
+        ("GENEHMIGT", "APPROVED", false),
+        ("PROJEKT", "PROJECT", false),
+        ("BAUVORHABEN", "PROJECT", false),
+        ("FIRMA", "COMPANY", false),
+        ("ÄNDERUNG", "REVISION", false),
+        ("BLATT", "SHEET", false),
+    ];
+    // JIS (Japanese) & KS (Korean) -> canonical keys (matched after compacting whitespace/punctuation)
+    const CANON_CJK_I18N: &[(&str, &str, bool)] = &[
+        // JIS Japanese
+        ("図番", "DRAWING NO", false),
+        ("図面番号", "DRAWING NO", false),
+        ("整理番号", "DRAWING NO", false),
+        ("管理番号", "DRAWING NO", false),
+        ("縮尺", "SCALE", false),
+        ("尺度", "SCALE", false),
+        ("日付", "DATE", true),
+        ("年月日", "DATE", true),
+        ("作成日", "DATE", true),
+        ("作図日", "DATE", true),
+        ("図名", "DRAWING TITLE", false),
+        ("図面名称", "DRAWING TITLE", false),
+        ("図面名", "DRAWING TITLE", false),
+        ("名称", "DRAWING TITLE", false),
+        ("件名", "DRAWING TITLE", false),
+        ("設計", "DESIGNED", false),
+        ("製図", "DRAWN", false),
+        ("作図", "DRAWN", false),
+        ("照査", "CHECKED", false),
+        ("検図", "CHECKED", false),
+        ("承認", "APPROVED", false),
+        ("工事名", "PROJECT", false),
+        ("工事名称", "PROJECT", false),
+        // KS Korean
+        ("도면번호", "DRAWING NO", false),
+        ("도번", "DRAWING NO", false),
+        ("축척", "SCALE", false),
+        ("날짜", "DATE", true),
+        ("일자", "DATE", true),
+        ("작성일", "DATE", true),
+        ("도면명", "DRAWING TITLE", false),
+        ("도면제목", "DRAWING TITLE", false),
+        ("설계", "DESIGNED", false),
+        ("작도", "DRAWN", false),
+        ("제도", "DRAWN", false),
+        ("검토", "CHECKED", false),
+        ("승인", "APPROVED", false),
+        ("공사명", "PROJECT", false),
+        ("사업명", "PROJECT", false),
+    ];
+    let ck = compact_zh(raw);
+    for &kl in CANON_ZH {
+        if ck == kl {
+            return Some((kl, kl == "日期"));
+        }
+    }
+    for &(lbl, canon, is_dt) in CANON_CJK_I18N {
+        if ck == lbl {
+            return Some((canon, is_dt));
+        }
+    }
+    let en = norm_en(raw).replace('.', "");
+    for &kl in CANON_EN {
+        if en == kl {
+            return Some((kl, kl == "DATE"));
+        }
+    }
+    // Unicode uppercase converts German `ß` -> `SS` (e.g. `Maßstab` -> `MASSSTAB`)
+    let de = norm_unicode_upper(raw).replace('.', "");
+    for &(lbl, canon, is_dt) in CANON_DE {
+        if de == lbl {
+            return Some((canon, is_dt));
+        }
+    }
+    None
+}
+
+/// True when `raw` is a pure title-block field/sign-off label cell (GB / ANSI / DIN / JIS / KS).
 pub fn is_titleblock_label(raw: &str) -> bool {
+    if lexicon_ablation_enabled() {
+        return false;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
+    }
+    if match_canonical_tb_label(trimmed).is_some() {
+        return true;
     }
     let zh = compact_zh(trimmed);
     if LABEL_ZH.contains(&zh.as_str()) {
@@ -128,8 +300,13 @@ pub fn is_titleblock_label(raw: &str) -> bool {
     LABEL_EN.contains(&en.as_str())
 }
 
-/// True when `raw` is an explicit title label (`图名` / `TITLE` / `DRAWING TITLE`).
+/// True when `raw` is an explicit title label (`图名` / `TITLE` / `DRAWING TITLE` / `BENENNUNG` / `図面名称` / `도면명`).
 pub fn is_explicit_title_label(raw: &str) -> bool {
+    if match_canonical_tb_label(raw)
+        .is_some_and(|(canon, _)| matches!(canon, "图名" | "DRAWING TITLE" | "TITLE"))
+    {
+        return true;
+    }
     let zh = compact_zh(raw);
     if matches!(zh.as_str(), "图名" | "图纸名称") {
         return true;

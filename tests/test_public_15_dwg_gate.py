@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""CI-ready 15-DWG license-clean public truth gate (MIT / Autodesk Public Samples only)."""
+"""CI-ready 15-DWG license-clean public regression change-detection snapshot gate (MIT / Autodesk Public Samples only).
+
+NOTE: `public_snapshot.json` is strictly a regression change-detection snapshot (NOT a correctness oracle).
+Ground-truth correctness is verified independently by `scripts/eval/t5_oracle.py`,
+`scripts/eval/metamorphic_real.py`, and `tests/test_p0_p1_runtime_audit_gate.py`.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +29,7 @@ from cadpeek import (
 )
 
 PUBLIC_DIR = Path(__file__).resolve().parent / "fixtures" / "public_dwgs"
-TRUTH_JSON = PUBLIC_DIR / "public_truth.json"
+SNAPSHOT_JSON = PUBLIC_DIR / "public_snapshot.json"
 NOTICES_MD = PUBLIC_DIR / "THIRD_PARTY_NOTICES.md"
 RUST_BIN = Path(
     shutil.which("maiyulao-cad")
@@ -43,7 +48,7 @@ def _run_cli(*args: str, timeout: int = 30) -> dict:
 def test_public_dwgs_license_clean_and_manifest_complete():
     assert PUBLIC_DIR.is_dir(), f"Missing {PUBLIC_DIR}"
     assert NOTICES_MD.is_file(), f"Missing {NOTICES_MD}"
-    assert TRUTH_JSON.is_file(), f"Missing {TRUTH_JSON}"
+    assert SNAPSHOT_JSON.is_file(), f"Missing {SNAPSHOT_JSON}"
 
     dwgs = sorted(p.relative_to(PUBLIC_DIR).as_posix() for p in PUBLIC_DIR.rglob("*.dwg"))
     assert len(dwgs) == 15, f"Expected 15 public DWGs, got {len(dwgs)}: {dwgs}"
@@ -53,9 +58,10 @@ def test_public_dwgs_license_clean_and_manifest_complete():
     assert not bad_gpl, f"GPLv3 LibreDWG fixture forbidden in public repo: {bad_gpl}"
 
 
-def test_public_15_dwgs_match_frozen_truth(tmp_path: Path):
-    truth = json.loads(TRUTH_JSON.read_text(encoding="utf-8"))
-    entries = truth["files"]
+def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
+    """Change-detection regression snapshot (field updates require independent oracle/protocol evidence)."""
+    snapshot = json.loads(SNAPSHOT_JSON.read_text(encoding="utf-8"))
+    entries = snapshot["files"]
     assert len(entries) == 15
 
     by_name = {e["file"]: e for e in entries}

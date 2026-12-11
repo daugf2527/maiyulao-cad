@@ -1,0 +1,2407 @@
+//! Native CAD Protocol Schema Layer & Mathematical First-Principles Extractors (v3).
+//!
+//! Directly consumes `acadrust-0.6.9` official DWG/DXF protocol structures:
+//! 1. `doc.classes: DxfClassCollection` -> `ProxyBannerRegistry` (exact Zombie proxy banner filter)
+//! 2. `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt, default_value, flags.constant)`
+//!    + `ObjectType::Field` (`ACAD_FIELD`) + `doc.summary_info` (`DWGPROPS`)
+//! 3. `Layout` embedded `PlotSettings` (`paper_size`, `paper_width`, `paper_height`, `plot_rotation`)
+//! 4. PSLG Planar Arrangement 2-Cell Face Topology + Directed Cell Adjacency Matching
+//! 5. BNF Scale & Date Grammars (dimensionless ratios, imperial `A" = B'-C"`, exact tokens, ISO/EN/ZH dates)
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use acadrust::entities::AttributeDefinition;
+use acadrust::objects::ObjectType;
+use acadrust::{CadDocument, EntityType, Handle};
+
+use crate::transform::{walk_entity_dag_with_mat4, DagWalkOpts, Mat4};
+use crate::{
+    decode_cad_text_with_font_rs, resolve_field_object_text, rot_xy, BBoxDict, LayerState,
+    NativeTableItem, RejectedTitleField, TextItem, TitleBlockInfo, TitleCandidate,
+};
+
+// ===========================================================================
+// 1. `doc.classes` Registry: Exact Zombie Proxy Diagnostic Banner Filter
+// ===========================================================================
+
+/// Registry of class diagnostic banners derived strictly from `doc.classes: DxfClassCollection`.
+///
+/// When an Object Enabler is absent, AutoCAD AcGi writes fallback placeholder banners such as
+/// `"{cpp_class_name} ({application_name})"` (e.g. `"AecDbWall (AecArchBase70)"`). Matching
+/// strictly against `doc.classes` achieves zero false positives and zero regex heuristics.
+#[derive(Clone, Debug, Default)]
+pub struct ProxyBannerRegistry {
+    exact_banners_lower: HashSet<String>,
+    class_names_lower: HashSet<String>,
+    app_names_lower: HashSet<String>,
+}
+
+impl ProxyBannerRegistry {
+    pub fn from_doc(doc: &CadDocument) -> Self {
+        let mut reg = Self::default();
+        for cls in doc.classes.iter() {
+            let cpp = cls.cpp_class_name.trim();
+            let dxf = cls.dxf_name.trim();
+            let app_raw = cls.application_name.trim();
+            let app_mod = app_raw.split('|').next().unwrap_or("").trim();
+
+            if !cpp.is_empty() {
+                let cl = cpp.to_ascii_lowercase();
+                reg.class_names_lower.insert(cl.clone());
+                if !app_raw.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{cl} ({})", app_raw.to_ascii_lowercase()));
+                }
+                if !app_mod.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{cl} ({})", app_mod.to_ascii_lowercase()));
+                }
+            }
+            if !dxf.is_empty() {
+                let dl = dxf.to_ascii_lowercase();
+                reg.class_names_lower.insert(dl.clone());
+                if !app_raw.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{dl} ({})", app_raw.to_ascii_lowercase()));
+                }
+                if !app_mod.is_empty() {
+                    reg.exact_banners_lower
+                        .insert(format!("{dl} ({})", app_mod.to_ascii_lowercase()));
+                }
+            }
+            if !app_raw.is_empty() {
+                reg.app_names_lower.insert(app_raw.to_ascii_lowercase());
+            }
+            if !app_mod.is_empty() {
+                reg.app_names_lower.insert(app_mod.to_ascii_lowercase());
+            }
+        }
+        reg
+    }
+
+    /// True iff `text` emitted by an AcGi proxy fallback stream is a registered Object Enabler
+    /// class-name diagnostic banner rather than real drawing annotation text.
+    pub fn is_proxy_banner(&self, text: &str, entity_class_name: &str) -> bool {
+        let norm = text
+            .trim()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        if self.exact_banners_lower.contains(&norm) || norm == "acdbproxyentity" {
+            return true;
+        }
+        let ent_cls = entity_class_name.trim().to_ascii_lowercase();
+        if !ent_cls.is_empty() && norm == ent_cls {
+            return true;
+        }
+        // Check exact `"{class} ({app})"` structural pair where BOTH class and app belong to `doc.classes`
+        if let Some(open) = norm.find('(') {
+            if norm.ends_with(')') && open > 0 {
+                let lhs = norm[..open].trim();
+                let rhs = norm[open + 1..norm.len() - 1].trim();
+                let lhs_known = self.class_names_lower.contains(lhs)
+                    || (!ent_cls.is_empty() && lhs == ent_cls);
+                let rhs_known = !rhs.is_empty()
+                    && (self.app_names_lower.contains(rhs)
+                        || self
+                            .app_names_lower
+                            .iter()
+                            .any(|a| a.starts_with(rhs) || rhs.starts_with(a.as_str())));
+                if lhs_known && rhs_known {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+// ===========================================================================
+// 2. `Layout` Embedded `PlotSettings` Authority
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+pub struct LayoutPlotInfo {
+    pub paper_size: String,
+    pub paper_width: f64,
+    pub paper_height: f64,
+    pub plot_paper_units: i16,
+    pub plot_rotation_deg: f64,
+    pub scale_numerator: f64,
+    pub scale_denominator: f64,
+}
+
+impl LayoutPlotInfo {
+    /// Physical paper dimensions converted to active sheet units (inches if `plot_paper_units == 0`,
+    /// millimeters if `1`). Note: `Layout.paper_width`/`paper_height` are stored in mm per DXF spec.
+    pub fn sheet_dimensions_in_paper_units(&self) -> Option<(f64, f64)> {
+        if !self.paper_width.is_finite()
+            || !self.paper_height.is_finite()
+            || self.paper_width <= 1e-6
+            || self.paper_height <= 1e-6
+        {
+            return None;
+        }
+        let scale = if self.plot_paper_units == 0 {
+            1.0 / 25.4
+        } else {
+            1.0
+        };
+        Some((self.paper_width * scale, self.paper_height * scale))
+    }
+}
+
+/// Extract authoritative `PlotSettings` embedded inside the `Layout` object for `raw_layout_name`.
+pub fn extract_layout_plot_info(
+    doc: &CadDocument,
+    raw_layout_name: &str,
+) -> Option<LayoutPlotInfo> {
+    for obj in doc.objects.values() {
+        if let ObjectType::Layout(lay) = obj {
+            if lay.name.eq_ignore_ascii_case(raw_layout_name) {
+                let plot_rotation_deg = match lay.plot_rotation {
+                    1 => 90.0,
+                    2 => 180.0,
+                    3 => 270.0,
+                    _ => 0.0,
+                };
+                return Some(LayoutPlotInfo {
+                    paper_size: lay.paper_size.clone(),
+                    paper_width: lay.paper_width,
+                    paper_height: lay.paper_height,
+                    plot_paper_units: lay.plot_paper_units,
+                    plot_rotation_deg,
+                    scale_numerator: lay.plot_scale_numerator,
+                    scale_denominator: lay.plot_scale_denominator,
+                });
+            }
+        }
+    }
+    None
+}
+
+// ===========================================================================
+// 3. BNF Grammars for Scale, Imperial Feet-Inches, Pitch Equations, and Dates
+// ===========================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedScale {
+    /// Dimensionless ratio `drawing_unit / real_unit` (e.g., `1:100` -> `0.01`, `3" = 1'-0"` -> `0.25`),
+    /// or `None` for explicit non-numeric scale tokens (`NTS`, `AS SHOWN`, `VARIES`).
+    pub factor: Option<f64>,
+}
+
+/// Parse an unsigned decimal or mixed fraction (e.g. `"3"`, `"0.25"`, `"1/4"`, `"1 1/2"`, `"1-1/2"`).
+fn parse_fraction_or_decimal(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<f64>() {
+        return (v.is_finite() && v >= 0.0).then_some(v);
+    }
+    // Mixed fraction: "1 1/2" or "1-1/2"
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    if parts.len() == 2 {
+        let whole = parts[0].parse::<f64>().ok()?;
+        let frac = parse_simple_fraction(parts[1])?;
+        let val = whole + frac;
+        return (whole >= 0.0 && val.is_finite()).then_some(val);
+    }
+    if parts.len() == 1 {
+        if let Some((whole_s, frac_s)) = t.split_once('-') {
+            if frac_s.contains('/') {
+                let whole = whole_s.trim().parse::<f64>().ok()?;
+                let frac = parse_simple_fraction(frac_s.trim())?;
+                let val = whole + frac;
+                return (whole >= 0.0 && val.is_finite()).then_some(val);
+            }
+        }
+        return parse_simple_fraction(t);
+    }
+    None
+}
+
+fn parse_simple_fraction(s: &str) -> Option<f64> {
+    let (num_s, den_s) = s.split_once('/')?;
+    let num = num_s.trim().parse::<f64>().ok()?;
+    let den = den_s.trim().parse::<f64>().ok()?;
+    if num.is_finite() && den.is_finite() && num >= 0.0 && den > 1e-12 {
+        Some(num / den)
+    } else {
+        None
+    }
+}
+
+/// Parse an imperial architectural feet/inches expression into total inches:
+/// supports `50'-0"`, `12'-6 1/2"`, `1'-0"`, `20'`, `6"`, `3 1/4"`, `1/4"`, `0'-6"`.
+pub fn parse_imperial_feet_inches_to_inches(raw: &str) -> Option<f64> {
+    let s = raw
+        .trim()
+        .replace('′', "'")
+        .replace('″', "\"")
+        .replace("''", "\"");
+    if !s.contains('\'') && !s.contains('"') {
+        return None;
+    }
+    if let Some((ft_part, rest)) = s.split_once('\'') {
+        let feet = parse_fraction_or_decimal(ft_part.trim())?;
+        let rest_clean = rest.trim().trim_start_matches('-').trim();
+        if rest_clean.is_empty() {
+            return Some(feet * 12.0);
+        }
+        let in_part = rest_clean.strip_suffix('"').unwrap_or(rest_clean).trim();
+        let inches = if in_part.is_empty() {
+            0.0
+        } else {
+            parse_fraction_or_decimal(in_part)?
+        };
+        return Some(feet * 12.0 + inches);
+    }
+    if let Some(in_part) = s.strip_suffix('"') {
+        let inches = parse_fraction_or_decimal(in_part.trim())?;
+        return Some(inches);
+    }
+    None
+}
+
+/// Parse a metric length expression (`mm`, `cm`, `m`) into millimeters.
+pub(crate) fn parse_metric_length_to_mm(raw: &str) -> Option<f64> {
+    let up = raw.trim().to_ascii_uppercase();
+    let (num_s, mul) = if let Some(s) = up.strip_suffix("MM") {
+        (s, 1.0)
+    } else if let Some(s) = up.strip_suffix("CM") {
+        (s, 10.0)
+    } else if let Some(s) = up.strip_suffix("KM") {
+        (s, 1_000_000.0)
+    } else if let Some(s) = up.strip_suffix('M') {
+        (s, 1000.0)
+    } else {
+        return None;
+    };
+    let v = parse_fraction_or_decimal(num_s.trim())?;
+    (v > 0.0).then_some(v * mul)
+}
+
+/// Strict BNF scale parser supporting:
+/// - Dimensionless ratios (`1:100`, `1 : 500`, `2:1`, `1/50`)
+/// - Imperial architectural equalities (`3" = 1'-0"`, `1/4" = 1'-0"`, `1" = 20'`)
+/// - Metric equalities (`1CM = 1M`, `10MM = 1M`)
+/// - Exact whole-token scale keywords (`NTS`, `NOT TO SCALE`, `AS SHOWN`, `VARIES`, `NONE`, `N/A`, `不按比例`)
+///
+/// Rejects arbitrary words such as `"TINA"` (never uses substring `.contains("NA")`).
+pub fn parse_scale_bnf(raw: &str) -> Option<ParsedScale> {
+    let mut trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    // Strip symmetric enclosing parentheses: "(NTS)" -> "NTS", "（1:100）" -> "1:100"
+    loop {
+        if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            trimmed = inner.trim();
+        } else if let Some(inner) = trimmed.strip_prefix('（').and_then(|s| s.strip_suffix('）')) {
+            trimmed = inner.trim();
+        } else {
+            break;
+        }
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Support comma/semicolon-separated multi-scale lists such as "1:50, 1:100"
+    if trimmed.contains([',', '，', ';', '；']) {
+        let parts: Vec<&str> = trimmed
+            .split([',', '，', ';', '；'])
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() >= 2 && parts.len() <= 6 {
+            let mut first_factor: Option<f64> = None;
+            for p in &parts {
+                let parsed = parse_scale_bnf(p)?;
+                if first_factor.is_none() {
+                    first_factor = parsed.factor;
+                }
+            }
+            return Some(ParsedScale {
+                factor: first_factor,
+            });
+        }
+    }
+    // Strip optional leading "SCALE:" / "SCALE " / "比例:" / "比例 "
+    let mut body = trimmed
+        .trim_start_matches(|c: char| c.is_whitespace())
+        .trim_end_matches(|c: char| matches!(c, '.' | ';' | '；'));
+    for pre in ["比例：", "比例:", "比例 "] {
+        if let Some(rest) = body.strip_prefix(pre) {
+            let r = rest.trim();
+            if !r.is_empty() {
+                body = r;
+                break;
+            }
+        }
+    }
+    {
+        let up_check = body.to_ascii_uppercase();
+        if up_check.starts_with("SCALE") && body.len() > 5 {
+            let tail = &body[5..];
+            if tail.starts_with(|c: char| matches!(c, ':' | '：' | '=' | ' ' | '\t')) {
+                let r = tail.trim_start_matches(|c: char| matches!(c, ':' | '：' | '=' | ' ' | '\t')).trim();
+                if !r.is_empty() {
+                    body = r;
+                }
+            }
+        }
+    }
+    let up_spaced = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let up_nodot = up_spaced.replace('.', "");
+    let up_compact_nodot: String = up_nodot.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_cjk: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
+        .collect();
+
+    // 1. Exact whole-token non-numeric scale enumerations (typography-whitespace normalized, `V6-05`)
+    if matches!(
+        up_nodot.as_str(),
+        "NTS"
+            | "N T S"
+            | "NOT TO SCALE"
+            | "AS SHOWN"
+            | "AS NOTED"
+            | "VARIES"
+            | "NONE"
+            | "N/A"
+            | "NA"
+            | "FULL"
+            | "FULL SIZE"
+            | "FULL SCALE"
+    ) || matches!(
+        up_compact_nodot.as_str(),
+        "NTS" | "NOTTOSCALE" | "ASSHOWN" | "ASNOTED" | "N/A"
+    ) || matches!(
+        compact_cjk.as_str(),
+        "不按比例"
+            | "示意"
+            | "示意图"
+            | "无比例"
+            | "无"
+            | "见图"
+            | "见各图"
+            | "见标注"
+            | "按图示"
+            | "详图"
+            | "见详图"
+            | "见各详图"
+            | "如图所示"
+            | "见表"
+    ) {
+        return Some(ParsedScale { factor: None });
+    }
+
+    // 2. Dimensionless ratio: `<pos_num> (':' | '：' | '/') <pos_num>`
+    let ratio_norm = up_spaced.replace('：', ":");
+    let sep = if ratio_norm.contains(':') {
+        Some(':')
+    } else if ratio_norm.contains('/') && !ratio_norm.contains('=') {
+        Some('/')
+    } else {
+        None
+    };
+    if let Some(ch) = sep {
+        let mut parts = ratio_norm.split(ch);
+        if let (Some(ls), Some(rs), None) = (parts.next(), parts.next(), parts.next()) {
+            let lclean = ls.trim().replace(',', "");
+            let rclean = rs.trim().replace(',', "");
+            if let (Ok(lv), Ok(rv)) = (lclean.parse::<f64>(), rclean.parse::<f64>()) {
+                if lv.is_finite() && rv.is_finite() && lv > 0.0 && rv > 0.0 {
+                    return Some(ParsedScale {
+                        factor: Some(lv / rv),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Equality scale: `<lhs> = <rhs>` (imperial `3" = 1'-0"`, `1/4" = 1'-0"`, `1" = 20'`, or metric `1CM = 1M`)
+    if let Some((lhs, rhs)) = body.split_once('=') {
+        if let (Some(lin), Some(rin)) = (
+            parse_imperial_feet_inches_to_inches(lhs),
+            parse_imperial_feet_inches_to_inches(rhs),
+        ) {
+            if lin > 0.0 && rin > 0.0 {
+                return Some(ParsedScale {
+                    factor: Some(lin / rin),
+                });
+            }
+        }
+        if let (Some(lmm), Some(rmm)) = (
+            parse_metric_length_to_mm(lhs),
+            parse_metric_length_to_mm(rhs),
+        ) {
+            if lmm > 0.0 && rmm > 0.0 {
+                return Some(ParsedScale {
+                    factor: Some(lmm / rmm),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Validate a title-block scale value using the BNF scale grammar (`None` = valid, `Some(reason)` = invalid).
+pub fn validate_scale_bnf(raw: &str) -> Option<&'static str> {
+    if raw.trim().is_empty() {
+        return Some("empty");
+    }
+    if parse_scale_bnf(raw).is_some() {
+        None
+    } else {
+        Some("invalid_scale_format")
+    }
+}
+
+fn parse_en_month(tok: &str) -> Option<u32> {
+    let clean = tok
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
+        .to_ascii_uppercase();
+    match clean.as_str() {
+        "JAN" | "JANUARY" => Some(1),
+        "FEB" | "FEBRUARY" => Some(2),
+        "MAR" | "MARCH" => Some(3),
+        "APR" | "APRIL" => Some(4),
+        "MAY" => Some(5),
+        "JUN" | "JUNE" => Some(6),
+        "JUL" | "JULY" => Some(7),
+        "AUG" | "AUGUST" => Some(8),
+        "SEP" | "SEPT" | "SEPTEMBER" => Some(9),
+        "OCT" | "OCTOBER" => Some(10),
+        "NOV" | "NOVEMBER" => Some(11),
+        "DEC" | "DECEMBER" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_year_token(tok: &str) -> Option<u32> {
+    let clean = tok.trim().trim_matches(|c: char| matches!(c, '.' | ',' | ';'));
+    if clean.len() == 4 && clean.bytes().all(|b| b.is_ascii_digit()) {
+        let y: u32 = clean.parse().ok()?;
+        return (1900..=2100).contains(&y).then_some(y);
+    }
+    if clean.len() == 2 && clean.bytes().all(|b| b.is_ascii_digit()) {
+        let y: u32 = clean.parse().ok()?;
+        return Some(if y >= 50 { 1900 + y } else { 2000 + y });
+    }
+    None
+}
+
+fn parse_day_token(tok: &str) -> Option<u32> {
+    let clean = tok
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | ';'))
+        .trim_end_matches("ST")
+        .trim_end_matches("ND")
+        .trim_end_matches("RD")
+        .trim_end_matches("TH");
+    if (1..=2).contains(&clean.len()) && clean.bytes().all(|b| b.is_ascii_digit()) {
+        let d: u32 = clean.parse().ok()?;
+        return (1..=31).contains(&d).then_some(d);
+    }
+    None
+}
+
+/// Strict BNF date validator covering ISO/numeric dates, Chinese `YYYY年MM月DD日`,
+/// and English month formats (`12 Sep 2022`, `JAN. 2003`, `Sep 12, 2022`, `2003 JAN`).
+pub fn is_valid_date_bnf(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 36 {
+        return false;
+    }
+    // 1. Chinese date: YYYY年[MM月[DD日]]
+    if t.contains('年') {
+        let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 4 {
+            if let Ok(y) = digits[..4].parse::<u32>() {
+                if (1900..=2100).contains(&y) {
+                    return true;
+                }
+            }
+        }
+    }
+    // 2. Pure 8-digit YYYYMMDD
+    if t.len() == 8 && t.bytes().all(|b| b.is_ascii_digit()) {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            t[0..4].parse::<u32>(),
+            t[4..6].parse::<u32>(),
+            t[6..8].parse::<u32>(),
+        ) {
+            if (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return true;
+            }
+        }
+    }
+    // 3. Delimited numeric date: YYYY[-./]MM([-./]DD)? or DD[-./]MM[-./]YYYY or MM[-./]DD[-./]YYYY
+    let num_parts: Vec<&str> = t
+        .split(['-', '.', '/', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if (2..=3).contains(&num_parts.len())
+        && num_parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        if num_parts.len() == 3 {
+            let a: u32 = num_parts[0].parse().unwrap_or(0);
+            let b: u32 = num_parts[1].parse().unwrap_or(0);
+            let c: u32 = num_parts[2].parse().unwrap_or(0);
+            // YYYY-MM-DD
+            if num_parts[0].len() == 4
+                && (1900..=2100).contains(&a)
+                && (1..=12).contains(&b)
+                && (1..=31).contains(&c)
+            {
+                return true;
+            }
+            // DD/MM/YYYY or MM/DD/YYYY (or 2-digit year)
+            if (num_parts[2].len() == 4 && (1900..=2100).contains(&c) || num_parts[2].len() == 2)
+                && ((1..=12).contains(&a) && (1..=31).contains(&b)
+                    || (1..=31).contains(&a) && (1..=12).contains(&b))
+            {
+                return true;
+            }
+        } else {
+            let a: u32 = num_parts[0].parse().unwrap_or(0);
+            let b: u32 = num_parts[1].parse().unwrap_or(0);
+            // YYYY.MM
+            if num_parts[0].len() == 4 && (1900..=2100).contains(&a) && (1..=12).contains(&b) {
+                return true;
+            }
+            // MM/YYYY
+            if num_parts[1].len() == 4 && (1900..=2100).contains(&b) && (1..=12).contains(&a) {
+                return true;
+            }
+        }
+    }
+    // 4. English named-month date: "12 Sep 2022", "JAN. 2003", "Sep 12, 2022", "12-Sep-2022"
+    let toks: Vec<String> = t
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '/' | ','))
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if toks.len() == 2 {
+        // MON YYYY or YYYY MON
+        if (parse_en_month(&toks[0]).is_some() && parse_year_token(&toks[1]).is_some())
+            || (parse_year_token(&toks[0]).is_some() && parse_en_month(&toks[1]).is_some())
+        {
+            return true;
+        }
+    } else if toks.len() == 3 {
+        // DD MON YYYY | MON DD YYYY | YYYY MON DD
+        if (parse_day_token(&toks[0]).is_some()
+            && parse_en_month(&toks[1]).is_some()
+            && parse_year_token(&toks[2]).is_some())
+            || (parse_en_month(&toks[0]).is_some()
+                && parse_day_token(&toks[1]).is_some()
+                && parse_year_token(&toks[2]).is_some())
+            || (parse_year_token(&toks[0]).is_some()
+                && parse_en_month(&toks[1]).is_some()
+                && parse_day_token(&toks[2]).is_some())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse an engineering dimension string into its physical numeric value in drawing units:
+/// 1. Equal-pitch product equation: `N x P = L_total` (e.g. `4x500=2000`, `4×500=2000`, `4@500=2000`),
+///    verifying `|N * P - L_total| / L_total <= 0.02` and returning `L_total`.
+/// 2. Parametric constraint equation: `varName = expr` (e.g. `bldDEPTH=50'-0"`, `bldWALL=6"`),
+///    recursively evaluating the RHS.
+/// 3. Imperial architectural feet-inches (`50'-0"` -> `600.0`, `12'-6 1/2"` -> `150.5`, `6"` -> `6.0`).
+/// 4. Plain leading positive number (fallback).
+pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 1. Equation form `LHS = RHS`
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let lhs_t = lhs.trim();
+        let rhs_t = rhs.trim();
+        // 1a. Equal-pitch product: `4x500=2000` / `4*500=2000` / `4×500=2000` / `4@500=2000`
+        if let Some((n_val, p_val)) = parse_pitch_product(lhs_t) {
+            if let Some(total) = parse_imperial_feet_inches_to_inches(rhs_t)
+                .or_else(|| parse_first_pos_number_simple(rhs_t))
+            {
+                let expected = n_val * p_val;
+                if total > 0.0 && (expected - total).abs() <= total * 0.02 + 1e-6 {
+                    return Some(total);
+                }
+            }
+        }
+        // 1b. Parametric constraint label: `bldDEPTH=50'-0"`, `Room1=12'-0"`, `bldWALL=6"`
+        if !lhs_t.is_empty()
+            && lhs_t
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+        {
+            if let Some(v) = parse_imperial_feet_inches_to_inches(rhs_t)
+                .or_else(|| parse_first_pos_number_simple(rhs_t))
+            {
+                return Some(v);
+            }
+        }
+    }
+    // 2. Imperial feet-inches expression directly (e.g. `12'-6"`, `50'-0"`, `6"`)
+    if let Some(v) = parse_imperial_feet_inches_to_inches(trimmed) {
+        if v > 0.0 {
+            return Some(v);
+        }
+    }
+    // 3. Fallback: first positive decimal number
+    parse_first_pos_number_simple(trimmed)
+}
+
+fn parse_pitch_product(lhs: &str) -> Option<(f64, f64)> {
+    let norm = lhs
+        .replace(['×', '✕', '✖', '*', '@', 'X'], "x");
+    let (a_s, b_s) = norm.split_once('x')?;
+    let a = parse_first_pos_number_simple(a_s.trim())?;
+    let b = parse_imperial_feet_inches_to_inches(b_s.trim())
+        .or_else(|| parse_first_pos_number_simple(b_s.trim()))?;
+    if a > 0.0 && b > 0.0 {
+        Some((a, b))
+    } else {
+        None
+    }
+}
+
+fn parse_first_pos_number_simple(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(v) = s[start..i].parse::<f64>() {
+                if v.is_finite() && v > 0.0 {
+                    return Some(v);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+// ===========================================================================
+// 4. Level 1 Protocol Extractor: `INSERT.attributes` JOIN `BlockRecord.ATTDEF`
+//    + `ObjectType::Field` + `doc.summary_info`
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttribSlot {
+    DrawingTitle,
+    DrawingNo,
+    Scale,
+    Date,
+    Project,
+    Company,
+    AuthorRole,
+    Revision,
+    AddressOrContact,
+    RevisionLog,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct JoinedAttrib {
+    tag: String,
+    prompt: String,
+    value: String,
+    slot: AttribSlot,
+    xy: (f64, f64),
+}
+
+fn inspect_entity_field_code_and_val(
+    doc: &CadDocument,
+    xdic: Option<Handle>,
+) -> (Option<String>, Option<String>) {
+    let Some(xd_h) = xdic else {
+        return (None, None);
+    };
+    let Some(ObjectType::Dictionary(root)) = doc.objects.get(&xd_h) else {
+        return (None, None);
+    };
+    let Some((_, acad_field_h)) = root
+        .entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
+    else {
+        return (None, None);
+    };
+    let Some(ObjectType::Dictionary(fdict)) = doc.objects.get(acad_field_h) else {
+        return (None, None);
+    };
+    for (_, fh) in &fdict.entries {
+        if let Some(ObjectType::Field(f)) = doc.objects.get(fh) {
+            let code = if !f.code.trim().is_empty() {
+                Some(f.code.clone())
+            } else {
+                f.child_fields.iter().find_map(|ch| {
+                    if let Some(ObjectType::Field(cf)) = doc.objects.get(ch) {
+                        (!cf.code.trim().is_empty()).then(|| cf.code.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            let val = resolve_field_object_text(doc, *fh, 0);
+            let val_opt = (!val.trim().is_empty()).then_some(val);
+            if code.is_some() || val_opt.is_some() {
+                return (code, val_opt);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn tokenize_schema_key(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| tok.to_ascii_uppercase())
+        .collect()
+}
+
+fn classify_attrib_slot(tag: &str, prompt: &str, field_code: Option<&str>) -> AttribSlot {
+    // 1. Dynamic Field protocol code has highest authority (`%<\AcSm Sheet.Title>%`, etc.)
+    if let Some(fc) = field_code {
+        let fcu = fc.to_ascii_uppercase();
+        if fcu.contains("SHEET.TITLE") || fcu.contains("SUMMARYINFO.TITLE") {
+            return AttribSlot::DrawingTitle;
+        }
+        if fcu.contains("SHEET.NUMBER") || fcu.contains("SHEETNUMBER") {
+            return AttribSlot::DrawingNo;
+        }
+        if fcu.contains("PLOTDATE") || fcu.contains("SAVEDATE") || fcu.contains("CREATEDATE") {
+            return AttribSlot::Date;
+        }
+        if fcu.contains("PROJECTNAME") || fcu.contains("SHEETSET.NAME") {
+            return AttribSlot::Project;
+        }
+    }
+
+    let tag_toks = tokenize_schema_key(tag);
+    let prompt_toks = tokenize_schema_key(prompt);
+    let all_toks: Vec<&str> = tag_toks
+        .iter()
+        .chain(prompt_toks.iter())
+        .map(String::as_str)
+        .collect();
+    let tag_up = tag.trim().to_ascii_uppercase();
+    let prompt_up = prompt.trim().to_ascii_uppercase();
+    let has_tok = |want: &str| all_toks.contains(&want);
+    let has_tok_prefix = |pre: &str| all_toks.iter().any(|t| t.starts_with(pre));
+
+    // 2. Explicitly non-title address / location / contact metadata -> NEVER DrawingTitle
+    if has_tok("CITY")
+        || has_tok("STATE")
+        || has_tok("PROV")
+        || has_tok("PROVINCE")
+        || has_tok("ZIP")
+        || has_tok("POSTAL")
+        || has_tok("STREET")
+        || has_tok("ADDR")
+        || has_tok("ADDRESS")
+        || has_tok("PHONE")
+        || has_tok("TEL")
+        || has_tok("FAX")
+        || has_tok("EMAIL")
+        || has_tok("WEB")
+        || has_tok("URL")
+        || has_tok("COUNTRY")
+        || tag.contains("地址")
+        || prompt.contains("地址")
+    {
+        return AttribSlot::AddressOrContact;
+    }
+
+    // 3. Revision table log entries (e.g. REV1_DESC, REV_DATE_1)
+    let is_rev_log = (has_tok_prefix("REV") || has_tok("ISSUE"))
+        && (has_tok("DESC")
+            || has_tok("DESCRIPTION")
+            || has_tok("REMARK")
+            || has_tok("REMARKS")
+            || has_tok("BY")
+            || has_tok("DATE"));
+    if is_rev_log {
+        return AttribSlot::RevisionLog;
+    }
+
+    // 4. Project name (must precede generic TITLE/NAME)
+    if has_tok("PROJECT")
+        || has_tok("JOB")
+        || tag_up.contains("PROJ")
+        || tag.contains("工程名称")
+        || tag.contains("项目名称")
+        || prompt.contains("工程名称")
+        || prompt.contains("项目名称")
+    {
+        if has_tok("NO") || has_tok("NUM") || has_tok("NUMBER") || tag_up.ends_with("NO") {
+            return AttribSlot::Other;
+        }
+        return AttribSlot::Project;
+    }
+
+    // 5. Company / Client / Firm
+    if has_tok("COMPANY")
+        || has_tok("FIRM")
+        || has_tok("CLIENT")
+        || has_tok("OWNER")
+        || has_tok("ARCHITECT")
+        || has_tok("DESIGNER")
+        || tag.contains("设计单位")
+        || tag.contains("建设单位")
+        || prompt.contains("设计单位")
+    {
+        return AttribSlot::Company;
+    }
+
+    // 6. Drawing number / Sheet number
+    if ((has_tok("DWG") || has_tok("DRAWING") || has_tok("SHEET") || has_tok("DOC") || has_tok("DOCUMENT"))
+        && (has_tok("NO") || has_tok("NUM") || has_tok("NUMBER")))
+        || matches!(
+            tag_up.as_str(),
+            "DWGNO" | "DWG_NO" | "DRAWINGNO" | "DRAWING_NO" | "SHEETNO" | "SHEET_NO" | "SH_NO" | "DOCNO" | "DOC_NO"
+        )
+        || tag.contains("图号")
+        || prompt.contains("图号")
+    {
+        return AttribSlot::DrawingNo;
+    }
+
+    // 7. Drawing Title / Sheet Content (`SHEET_CONTENT1`, `DRAWING_TITLE`, `TITLE`, `VIEWNAME`)
+    if tag_up.starts_with("SHEET_CONTENT")
+        || tag_up.starts_with("SHEETCONTENT")
+        || tag_up.starts_with("DWG_TITLE")
+        || tag_up.starts_with("DRAWING_TITLE")
+        || tag_up.starts_with("SHEET_TITLE")
+        || tag_up.starts_with("TITLE")
+        || tag_up == "CONTENT"
+        || tag_up == "CONTENT1"
+        || tag_up == "CONTENT2"
+        || (has_tok("SHEET") && (has_tok("CONTENT") || has_tok("TITLE")))
+        || (has_tok("DRAWING") && (has_tok("TITLE") || has_tok("NAME")))
+        || (has_tok("DWG") && (has_tok("TITLE") || has_tok("NAME")))
+        || prompt_up.starts_with("SHEET CONTENT")
+        || prompt_up.starts_with("DRAWING TITLE")
+        || prompt_up.starts_with("SHEET TITLE")
+        || tag.contains("图名")
+        || tag.contains("图纸名称")
+        || prompt.contains("图名")
+    {
+        return AttribSlot::DrawingTitle;
+    }
+
+    // 8. Scale
+    if has_tok("SCALE")
+        || tag_up.contains("SCALE")
+        || tag.contains("比例")
+        || prompt.contains("比例")
+    {
+        return AttribSlot::Scale;
+    }
+
+    // 9. Date
+    if has_tok("DATE")
+        || tag_up.ends_with("DATE")
+        || tag.contains("日期")
+        || prompt.contains("日期")
+    {
+        return AttribSlot::Date;
+    }
+
+    // 10. Revision
+    if has_tok("REV")
+        || has_tok("REVISION")
+        || tag.contains("版本")
+        || tag.contains("版次")
+    {
+        return AttribSlot::Revision;
+    }
+
+    // 11. Sign-off / author roles
+    if has_tok("DRAWN")
+        || has_tok("CHECKED")
+        || has_tok("APPROVED")
+        || has_tok("DESIGNED")
+        || has_tok("REVIEWED")
+        || has_tok("AUTHOR")
+        || tag.contains("设计")
+        || tag.contains("制图")
+        || tag.contains("校核")
+        || tag.contains("审查")
+        || tag.contains("核定")
+    {
+        return AttribSlot::AuthorRole;
+    }
+
+    AttribSlot::Other
+}
+
+/// Extract an authoritative `TitleBlockInfo` directly from Level 1 (`INSERT.attributes` JOIN
+/// `BlockRecord.ATTDEF` + constant `ATTDEF` + `ObjectType::Field`) and `doc.summary_info`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_protocol_title_block(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    text_style_fonts: &HashMap<String, (String, String)>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    sheet_bbox: Option<&BBoxDict>,
+) -> Option<TitleBlockInfo> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    struct CandidateBlock {
+        score: f64,
+        bbox: [f64; 4],
+        attribs: Vec<JoinedAttrib>,
+    }
+
+    let mut best_cand: Option<CandidateBlock> = None;
+
+    for &e in ents {
+        let EntityType::Insert(ins) = e else {
+            continue;
+        };
+        if !crate::entity_is_visible(e, layer_states) {
+            continue;
+        }
+        let Some(br) = doc.block_records.get(&ins.block_name) else {
+            continue;
+        };
+
+        // Index ATTDEFs inside BlockRecord by Handle (primary) and uppercase tag (secondary)
+        let mut attdef_by_handle: HashMap<Handle, &AttributeDefinition> = HashMap::new();
+        let mut attdef_by_tag: HashMap<String, &AttributeDefinition> = HashMap::new();
+        let mut const_attdefs: Vec<&AttributeDefinition> = Vec::new();
+        for &bh in &br.entity_handles {
+            if let Some(EntityType::AttributeDefinition(ad)) = doc.get_entity(bh) {
+                if !ad.common.handle.is_null() {
+                    attdef_by_handle.insert(ad.common.handle, ad);
+                }
+                let tk = ad.tag.trim().to_ascii_uppercase();
+                if !tk.is_empty() {
+                    attdef_by_tag.entry(tk).or_insert(ad);
+                }
+                if ad.flags.constant && !ad.flags.invisible {
+                    const_attdefs.push(ad);
+                }
+            }
+        }
+        if ins.attributes.is_empty() && const_attdefs.is_empty() {
+            continue;
+        }
+
+        let mut joined: Vec<JoinedAttrib> = Vec::new();
+        let mut seen_tags_lower: HashSet<String> = HashSet::new();
+
+        // 1. Relational join: INSERT.attributes JOIN BlockRecord.ATTDEF
+        for att in &ins.attributes {
+            if att.flags.invisible {
+                continue;
+            }
+            let font = text_style_fonts
+                .get(&att.text_style.to_ascii_lowercase())
+                .map(|(p, b)| if !b.is_empty() { b.as_str() } else { p.as_str() })
+                .unwrap_or("");
+            let mut val = decode_cad_text_with_font_rs(&att.value, font)
+                .trim()
+                .to_string();
+            let (field_code, field_val) =
+                inspect_entity_field_code_and_val(doc, att.common.xdictionary_handle);
+            if val.is_empty() {
+                if let Some(fv) = field_val {
+                    val = fv.trim().to_string();
+                }
+            }
+            let attdef = (!att.attdef_handle.is_null())
+                .then(|| attdef_by_handle.get(&att.attdef_handle).copied())
+                .flatten()
+                .or_else(|| attdef_by_tag.get(&att.tag.trim().to_ascii_uppercase()).copied());
+            let tag = if !att.tag.trim().is_empty() {
+                att.tag.trim().to_string()
+            } else {
+                attdef.map(|a| a.tag.trim().to_string()).unwrap_or_default()
+            };
+            let prompt = attdef
+                .map(|a| decode_cad_text_with_font_rs(&a.prompt, font).trim().to_string())
+                .unwrap_or_default();
+            if val.is_empty() {
+                if let Some(ad) = attdef {
+                    let dv = decode_cad_text_with_font_rs(&ad.default_value, font)
+                        .trim()
+                        .to_string();
+                    if !dv.is_empty() {
+                        val = dv;
+                    }
+                }
+            }
+            if val.is_empty() {
+                continue;
+            }
+            let (ox, oy) = crate::transform::ocs_to_wcs_2d(
+                att.normal,
+                att.insertion_point.x,
+                att.insertion_point.y,
+                att.insertion_point.z,
+            );
+            let xy = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
+            let slot = classify_attrib_slot(&tag, &prompt, field_code.as_deref());
+            seen_tags_lower.insert(tag.to_ascii_uppercase());
+            joined.push(JoinedAttrib {
+                tag,
+                prompt,
+                value: val,
+                slot,
+                xy,
+            });
+        }
+
+        // 2. Include constant ATTDEFs defined in BlockRecord (transformed via Mat4::from_insert_cell)
+        if !const_attdefs.is_empty() {
+            let child_mat = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+            for ad in const_attdefs {
+                let tag = ad.tag.trim().to_string();
+                if seen_tags_lower.contains(&tag.to_ascii_uppercase()) {
+                    continue;
+                }
+                let font = text_style_fonts
+                    .get(&ad.text_style.to_ascii_lowercase())
+                    .map(|(p, b)| if !b.is_empty() { b.as_str() } else { p.as_str() })
+                    .unwrap_or("");
+                let val = decode_cad_text_with_font_rs(&ad.default_value, font)
+                    .trim()
+                    .to_string();
+                if val.is_empty() {
+                    continue;
+                }
+                let prompt = decode_cad_text_with_font_rs(&ad.prompt, font)
+                    .trim()
+                    .to_string();
+                let (wx, wy) = child_mat.apply_ocs_xy(
+                    ad.normal,
+                    ad.insertion_point.x,
+                    ad.insertion_point.y,
+                    ad.insertion_point.z,
+                );
+                let xy = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                let slot = classify_attrib_slot(&tag, &prompt, None);
+                joined.push(JoinedAttrib {
+                    tag,
+                    prompt,
+                    value: val,
+                    slot,
+                    xy,
+                });
+            }
+        }
+
+        // Count distinct canonical title-block slots populated in this INSERT
+        let mut distinct_slots: HashSet<u8> = HashSet::new();
+        let mut has_title_or_no = false;
+        for ja in &joined {
+            let code = match ja.slot {
+                AttribSlot::DrawingTitle => {
+                    has_title_or_no = true;
+                    1
+                }
+                AttribSlot::DrawingNo => {
+                    has_title_or_no = true;
+                    2
+                }
+                AttribSlot::Scale => 3,
+                AttribSlot::Date => 4,
+                AttribSlot::Project => 5,
+                AttribSlot::Company => 6,
+                AttribSlot::AuthorRole => 7,
+                AttribSlot::Revision => 8,
+                _ => 0,
+            };
+            if code != 0 {
+                distinct_slots.insert(code);
+            }
+        }
+        // Require >= 3 distinct title-block slots, or >= 2 when title/drawing_no is present
+        if distinct_slots.len() < 2 || (!has_title_or_no && distinct_slots.len() < 3) {
+            continue;
+        }
+
+        // Compute world bbox of this attributed block (from its attributes + block extents)
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for ja in &joined {
+            x0 = x0.min(ja.xy.0);
+            y0 = y0.min(ja.xy.1);
+            x1 = x1.max(ja.xy.0);
+            y1 = y1.max(ja.xy.1);
+        }
+        let ins_area_ratio = if let Some(&(bx0, by0, bx1, by1)) = blk_bboxes.get(&ins.block_name) {
+            let m = Mat4::from_insert_cell(ins, br.base_point, 0, 0, None);
+            let mut ix0 = f64::INFINITY;
+            let mut iy0 = f64::INFINITY;
+            let mut ix1 = f64::NEG_INFINITY;
+            let mut iy1 = f64::NEG_INFINITY;
+            for (lx, ly) in [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)] {
+                let (wx, wy) = m.apply_xy(lx, ly);
+                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                ix0 = ix0.min(rx);
+                iy0 = iy0.min(ry);
+                ix1 = ix1.max(rx);
+                iy1 = iy1.max(ry);
+            }
+            if let Some(sb) = sheet_bbox {
+                let sa = (sb.width * sb.height).max(1e-9);
+                ((ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0) / sa).min(2.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let score = (distinct_slots.len() as f64) * 2.0
+            + (joined.len().min(20) as f64) * 0.15
+            + ins_area_ratio * 3.0
+            + if has_title_or_no { 1.5 } else { 0.0 };
+
+        let bbox = [r2(x0), r2(y0), r2(x1), r2(y1)];
+        if best_cand.as_ref().is_none_or(|b| score > b.score) {
+            best_cand = Some(CandidateBlock {
+                score,
+                bbox,
+                attribs: joined,
+            });
+        }
+    }
+
+    let cand = best_cand?;
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_cells: Vec<(String, String)> = Vec::new();
+    let mut raw_rows: Vec<String> = Vec::new();
+    let mut grid: Vec<Vec<String>> = Vec::new();
+    let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
+
+    let mut title_parts: Vec<(String, String)> = Vec::new();
+    let mut drawing_no: Option<String> = None;
+    let mut scale: Option<String> = None;
+    let mut date: Option<String> = None;
+    let mut project: Option<String> = None;
+    let mut company: Option<String> = None;
+
+    for ja in &cand.attribs {
+        let key = if !ja.tag.is_empty() {
+            ja.tag.clone()
+        } else {
+            ja.prompt.clone()
+        };
+        if !key.is_empty() {
+            fields.entry(key.clone()).or_insert_with(|| ja.value.clone());
+            raw_cells.push((key.clone(), ja.value.clone()));
+            raw_rows.push(format!("{key}  |  {}", ja.value));
+            grid.push(vec![key.clone(), ja.value.clone()]);
+        }
+        match ja.slot {
+            AttribSlot::DrawingTitle => {
+                if !crate::domains::titleblock::is_titleblock_boilerplate(&ja.value) {
+                    title_parts.push((ja.tag.to_ascii_uppercase(), ja.value.clone()));
+                }
+            }
+            AttribSlot::DrawingNo => {
+                if drawing_no.is_none() {
+                    if let Some(reason) = crate::validate_title_drawing_no(
+                        &ja.value,
+                        is_valid_date_bnf,
+                        crate::domains::titleblock::is_titleblock_boilerplate,
+                    ) {
+                        fields_rejected.push(RejectedTitleField {
+                            field: "drawing_no".to_string(),
+                            value: ja.value.clone(),
+                            reason,
+                        });
+                    } else {
+                        drawing_no = Some(ja.value.clone());
+                    }
+                }
+            }
+            AttribSlot::Scale => {
+                if scale.is_none() {
+                    if let Some(reason) = validate_scale_bnf(&ja.value) {
+                        fields_rejected.push(RejectedTitleField {
+                            field: "scale".to_string(),
+                            value: ja.value.clone(),
+                            reason,
+                        });
+                    } else {
+                        scale = Some(ja.value.clone());
+                    }
+                }
+            }
+            AttribSlot::Date => {
+                if date.is_none() {
+                    if is_valid_date_bnf(&ja.value) {
+                        date = Some(ja.value.clone());
+                    } else {
+                        fields_rejected.push(RejectedTitleField {
+                            field: "date".to_string(),
+                            value: ja.value.clone(),
+                            reason: "invalid_date_format",
+                        });
+                    }
+                }
+            }
+            AttribSlot::Project => {
+                if project.is_none() {
+                    project = Some(ja.value.clone());
+                }
+            }
+            AttribSlot::Company => {
+                if company.is_none() {
+                    company = Some(ja.value.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Order multi-line title attributes (e.g. SHEET_CONTENT1, SHEET_CONTENT2) deterministically
+    title_parts.sort_by(|a, b| a.0.cmp(&b.0));
+    let drawing_title = if !title_parts.is_empty() {
+        let mut uniq: Vec<String> = Vec::new();
+        for (_, v) in title_parts {
+            let clean = v.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !clean.is_empty() && !uniq.iter().any(|u| u.eq_ignore_ascii_case(&clean)) {
+                uniq.push(clean);
+            }
+        }
+        (!uniq.is_empty()).then(|| uniq.join(" "))
+    } else {
+        None
+    };
+
+    // Document-level SummaryInfo (`DWGPROPS`) cross-check / fallback
+    let drawing_title = drawing_title.or_else(|| {
+        let st = doc.summary_info.title.trim();
+        (!st.is_empty() && !crate::domains::titleblock::is_titleblock_boilerplate(st))
+            .then(|| st.to_string())
+    });
+    let project = project.or_else(|| {
+        let sub = doc.summary_info.subject.trim();
+        (!sub.is_empty()).then(|| sub.to_string())
+    });
+    if !doc.summary_info.author.trim().is_empty() {
+        fields
+            .entry("SUMMARY_AUTHOR".to_string())
+            .or_insert_with(|| doc.summary_info.author.trim().to_string());
+    }
+    if !doc.summary_info.revision_number.trim().is_empty() {
+        fields
+            .entry("SUMMARY_REVISION".to_string())
+            .or_insert_with(|| doc.summary_info.revision_number.trim().to_string());
+    }
+    for (k, v) in &doc.summary_info.custom_properties {
+        if !k.trim().is_empty() && !v.trim().is_empty() {
+            fields
+                .entry(k.trim().to_string())
+                .or_insert_with(|| v.trim().to_string());
+        }
+    }
+
+    let drawing_title_candidate = drawing_title.as_ref().map(|t| TitleCandidate {
+        text: t.clone(),
+        cell: [0, 0],
+        score: 10.0,
+        reasons: vec!["native_attrib_attdef_schema".to_string()],
+    });
+
+    Some(TitleBlockInfo {
+        source: "attrib_attdef_schema",
+        bbox: cand.bbox,
+        company,
+        project,
+        drawing_title,
+        drawing_title_candidate,
+        drawing_no,
+        scale,
+        date,
+        fields,
+        fields_rejected,
+        raw_rows,
+        title_block_raw_cells: raw_cells,
+        grid,
+    })
+}
+
+/// Level 2: Extract a title block directly from a native `AcDbTable` (`EntityType::Table`)
+/// located in the sheet's title-block corner region.
+pub fn extract_native_table_title_block(
+    native_tables: &[NativeTableItem],
+    sheet_bbox: Option<&BBoxDict>,
+) -> Option<TitleBlockInfo> {
+    let bb = sheet_bbox?;
+    let mut best: Option<(&NativeTableItem, usize)> = None;
+    for nt in native_tables {
+        if nt.grid.is_empty() {
+            continue;
+        }
+        let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
+        let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
+        let covers_sheet = (nt.bbox[2] - nt.bbox[0]) >= bb.width * 0.70
+            && (nt.bbox[3] - nt.bbox[1]) >= bb.height * 0.70;
+        if !covers_sheet && (cx < bb.xmin + bb.width * 0.45 || cy > bb.ymin + bb.height * 0.45) {
+            continue;
+        }
+        let mut kw_hits = 0usize;
+        for row in &nt.grid {
+            for cell in row {
+                if exact_tb_label(cell).is_some() {
+                    kw_hits += 1;
+                }
+            }
+        }
+        if kw_hits >= 2 && best.is_none_or(|(_, s)| kw_hits > s) {
+            best = Some((nt, kw_hits));
+        }
+    }
+    let (nt, _) = best?;
+    let mut fields = BTreeMap::new();
+    let mut raw_cells = Vec::new();
+    for r in 0..nt.grid.len() {
+        let row = &nt.grid[r];
+        for c in 0..row.len() {
+            let cell = row[c].trim();
+            if cell.is_empty() {
+                continue;
+            }
+            if let Some((kl, is_dt)) = exact_tb_label(cell) {
+                // Right-adjacent cell in same row
+                let mut matched = false;
+                for nc in (c + 1)..row.len() {
+                    let v = row[nc].trim();
+                    if v.is_empty() {
+                        continue;
+                    }
+                    if exact_tb_label(v).is_some() {
+                        break;
+                    }
+                    if !is_dt || is_valid_date_bnf(v) {
+                        fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                        raw_cells.push((kl.to_string(), v.to_string()));
+                        matched = true;
+                    }
+                    break;
+                }
+                // Bottom-adjacent cell `(r + 1, c)`
+                if !matched && r + 1 < nt.grid.len() && c < nt.grid[r + 1].len() {
+                    let v = nt.grid[r + 1][c].trim();
+                    if !v.is_empty() && exact_tb_label(v).is_none() && (!is_dt || is_valid_date_bnf(v)) {
+                        fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                        raw_cells.push((kl.to_string(), v.to_string()));
+                    }
+                }
+            } else if let Some((k_part, v_part)) = cell.split_once([':', '：', ';', '；']) {
+                let vp = v_part.trim();
+                if !vp.is_empty() {
+                    if let Some((kl, is_dt)) = exact_tb_label(k_part) {
+                        if !is_dt || is_valid_date_bnf(vp) {
+                            fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                            raw_cells.push((kl.to_string(), vp.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    build_tb_from_fields(
+        "native_table",
+        nt.bbox,
+        fields,
+        raw_cells,
+        nt.rows.clone(),
+        nt.grid.clone(),
+        None,
+    )
+}
+
+// ===========================================================================
+// 5. Level 3: PSLG Planar Arrangement 2-Cell Face Topology + Directed Adjacency
+// ===========================================================================
+
+/// Delegate canonical title-block label classification strictly to the domain layer
+/// (`domains/titleblock.rs`), keeping the core kernel zero-lexicon.
+pub(crate) fn exact_tb_label(raw: &str) -> Option<(&'static str, bool)> {
+    crate::domains::titleblock::match_canonical_tb_label(raw)
+}
+
+/// Purely geometric/structural predicate for an unlisted short label cell (enables
+/// lexicon-free topological key->value pairing for any custom label such as `施工单位`,
+/// `监理单位`, `审定人`, or foreign-language fields).
+fn looks_like_topological_label_cell(
+    raw: &str,
+    label_bbox: [f64; 4],
+    val_bbox: [f64; 4],
+) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_end_matches([':', '：', ';', '；', '.'])
+        .trim();
+    let char_cnt = clean.chars().filter(|c| !c.is_whitespace()).count();
+    if !(2..=12).contains(&char_cnt) {
+        return None;
+    }
+    if parse_scale_bnf(clean).is_some()
+        || is_valid_date_bnf(clean)
+        || clean.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '/' | ':'))
+    {
+        return None;
+    }
+    let lw = (label_bbox[2] - label_bbox[0]).abs().max(1e-6);
+    let vw = (val_bbox[2] - val_bbox[0]).abs().max(1e-6);
+    // Label column is typically narrower than (or comparable to) its adjacent value column.
+    if lw <= vw * 1.15 {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_label_or_kv(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    // Structural form-prompt marker (language-agnostic): a cell ending in a trailing colon
+    // (e.g. "Client:", "Company (Logo):", "Drawing Title:", "施工单位：") is an empty field
+    // prompt/label, never a field value or a drawing title candidate.
+    if trimmed.ends_with(':') || trimmed.ends_with('：') {
+        return true;
+    }
+    if exact_tb_label(trimmed).is_some() {
+        return true;
+    }
+    if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
+        if exact_tb_label(lhs).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = poly[i][0];
+        let yi = poly[i][1];
+        let xj = poly[j][0];
+        let yj = poly[j][1];
+        let crosses = (yi > py) != (yj > py);
+        if crosses {
+            let x_int = (xj - xi) * (py - yi) / (yj - yi) + xi;
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Level 3 fallback: construct exact PSLG planar arrangement 2-cells from raw linework in the
+/// title-block zone, assign texts by Point-in-Polygon, and extract label-value pairs over
+/// directed right/bottom adjacent faces and stacked top-label -> bottom-value cells.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_pslg_title_block(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    texts: &[TextItem],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    sheet_bbox: Option<&BBoxDict>,
+) -> Option<TitleBlockInfo> {
+    let bb = sheet_bbox?;
+    if bb.width <= 1e-6 || bb.height <= 1e-6 || texts.len() < 3 {
+        return None;
+    }
+
+    // Collect straight segments in the active coordinate frame via the single Mat4 DAG walker.
+    // 4-corner + perimeter-strip PSLG search (`V6-18a`): keep segments touching ANY outer margin
+    // band (bottom/top/left/right 48% strips), never hardcoding bottom-right only!
+    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let xf = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+    };
+    let inner_x0 = bb.xmin + bb.width * 0.45;
+    let inner_x1 = bb.xmax - bb.width * 0.45;
+    let inner_y0 = bb.ymin + bb.height * 0.45;
+    let inner_y1 = bb.ymax - bb.height * 0.45;
+    let mut push_seg = |a: (f64, f64), b: (f64, f64)| {
+        let p0 = xf(a.0, a.1);
+        let p1 = xf(b.0, b.1);
+        if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+            return;
+        }
+        if (p1.0 - p0.0).hypot(p1.1 - p0.1) <= 1e-6 {
+            return;
+        }
+        let strictly_center = p0.0.min(p1.0) > inner_x0
+            && p0.0.max(p1.0) < inner_x1
+            && p0.1.min(p1.1) > inner_y0
+            && p0.1.max(p1.1) < inner_y1;
+        if segs.len() < 20_000 && !strictly_center {
+            segs.push((p0, p1));
+        }
+    };
+
+    walk_entity_dag_with_mat4(
+        doc,
+        ents,
+        layer_states,
+        Mat4::IDENTITY,
+        DagWalkOpts {
+            max_depth: 6,
+            max_entities: 40_000,
+            max_minsert_dim: 8,
+        },
+        &mut |_d, e, mat, _ly, _depth| {
+            match e {
+                EntityType::Line(ln) => {
+                    push_seg(
+                        mat.apply_xyz_xy(ln.start.x, ln.start.y, ln.start.z),
+                        mat.apply_xyz_xy(ln.end.x, ln.end.y, ln.end.z),
+                    );
+                }
+                EntityType::LwPolyline(lp) => {
+                    let n = lp.vertices.len();
+                    if n >= 2 {
+                        let cnt = if lp.is_closed { n } else { n - 1 };
+                        for i in 0..cnt {
+                            let va = lp.vertices[i];
+                            let vb = lp.vertices[(i + 1) % n];
+                            if va.bulge.abs() <= 1e-3 {
+                                push_seg(
+                                    mat.apply_ocs_xy(lp.normal, va.location.x, va.location.y, lp.elevation),
+                                    mat.apply_ocs_xy(lp.normal, vb.location.x, vb.location.y, lp.elevation),
+                                );
+                            }
+                        }
+                    }
+                }
+                EntityType::Polyline2D(p2) => {
+                    let n = p2.vertices.len();
+                    if n >= 2 {
+                        let cnt = if p2.flags.is_closed() { n } else { n - 1 };
+                        for i in 0..cnt {
+                            let va = &p2.vertices[i];
+                            let vb = &p2.vertices[(i + 1) % n];
+                            if va.bulge.abs() <= 1e-3 {
+                                push_seg(
+                                    mat.apply_ocs_xy(p2.normal, va.location.x, va.location.y, p2.elevation),
+                                    mat.apply_ocs_xy(p2.normal, vb.location.x, vb.location.y, p2.elevation),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        },
+    );
+
+    if segs.len() < 4 {
+        return None;
+    }
+
+    let snap_tol = (bb.width.max(bb.height) * 5e-4).clamp(1e-4, 1.0);
+    let raw_faces = crate::scene_ir::extract_cycles_from_point_segments(&segs, snap_tol);
+    if raw_faces.len() < 2 {
+        return None;
+    }
+
+    #[derive(Clone)]
+    struct PslgFace {
+        poly: Vec<[f64; 2]>,
+        bbox: [f64; 4],
+        area: f64,
+        texts: Vec<TextItem>,
+        lines: Vec<String>,
+        full_text: String,
+        max_h: f64,
+    }
+
+    let sheet_area = (bb.width * bb.height).max(1e-9);
+    let mut faces: Vec<PslgFace> = Vec::new();
+    for poly in raw_faces {
+        if poly.len() < 3 {
+            continue;
+        }
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for &[px, py] in &poly {
+            x0 = x0.min(px);
+            y0 = y0.min(py);
+            x1 = x1.max(px);
+            y1 = y1.max(py);
+        }
+        let area = crate::scene_ir::contour_signed_area(&poly).abs();
+        // Exclude full-sheet outer border face
+        if area <= 1e-9 || area >= sheet_area * 0.45 {
+            continue;
+        }
+        // Keep faces in ANY of the 4 sheet corner/perimeter bands (exclude only the central interior)
+        let cx = 0.5 * (x0 + x1);
+        let cy = 0.5 * (y0 + y1);
+        let in_center_only = cx > bb.xmin + bb.width * 0.28
+            && cx < bb.xmax - bb.width * 0.28
+            && cy > bb.ymin + bb.height * 0.28
+            && cy < bb.ymax - bb.height * 0.28;
+        if in_center_only {
+            continue;
+        }
+        faces.push(PslgFace {
+            poly,
+            bbox: [x0, y0, x1, y1],
+            area,
+            texts: Vec::new(),
+            lines: Vec::new(),
+            full_text: String::new(),
+            max_h: 0.0,
+        });
+    }
+    if faces.len() < 2 {
+        return None;
+    }
+
+    // Remove enclosing super-faces whose interior contains centroids of >= 2 smaller faces
+    let n_raw = faces.len();
+    let mut keep = vec![true; n_raw];
+    for i in 0..n_raw {
+        let mut inside_cnt = 0usize;
+        for j in 0..n_raw {
+            if i == j || faces[j].area >= faces[i].area * 0.95 {
+                continue;
+            }
+            let cx = 0.5 * (faces[j].bbox[0] + faces[j].bbox[2]);
+            let cy = 0.5 * (faces[j].bbox[1] + faces[j].bbox[3]);
+            if point_in_polygon(cx, cy, &faces[i].poly) {
+                inside_cnt += 1;
+                if inside_cnt >= 2 {
+                    keep[i] = false;
+                    break;
+                }
+            }
+        }
+    }
+    let mut faces: Vec<PslgFace> = faces
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keep[*i])
+        .map(|(_, f)| f)
+        .collect();
+    if faces.len() < 2 {
+        return None;
+    }
+
+    // Point-in-Polygon assignment of each TextItem to its smallest enclosing minimal 2-cell
+    for t in texts {
+        if t.text.trim().is_empty() || t.etype == "ACAD_TABLE_CELL" {
+            continue;
+        }
+        let mut best_face: Option<(usize, f64)> = None;
+        for (fi, f) in faces.iter().enumerate() {
+            let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(1e-5);
+            if t.cx < f.bbox[0] - eps
+                || t.cx > f.bbox[2] + eps
+                || t.cy < f.bbox[1] - eps
+                || t.cy > f.bbox[3] + eps
+            {
+                continue;
+            }
+            if point_in_polygon(t.cx, t.cy, &f.poly) || point_in_polygon(t.x, t.y, &f.poly) {
+                if best_face.is_none_or(|(_, a)| f.area < a) {
+                    best_face = Some((fi, f.area));
+                }
+            }
+        }
+        if let Some((fi, _)) = best_face {
+            faces[fi].texts.push(t.clone());
+        }
+    }
+
+    // Group each face's texts into top-to-bottom visual lines
+    for f in &mut faces {
+        if f.texts.is_empty() {
+            continue;
+        }
+        f.max_h = f
+            .texts
+            .iter()
+            .map(|t| t.height.abs())
+            .fold(0.0_f64, f64::max);
+        f.texts
+            .sort_by(|a, b| b.cy.total_cmp(&a.cy).then_with(|| a.cx.total_cmp(&b.cx)));
+        let mut line_groups: Vec<(f64, f64, Vec<&TextItem>)> = Vec::new();
+        for t in &f.texts {
+            let th = t.height.abs().max(f.max_h * 0.5).max(1e-4);
+            if let Some(last) = line_groups
+                .iter_mut()
+                .find(|(ly, lh, _)| (*ly - t.cy).abs() <= lh.max(th) * 0.55)
+            {
+                last.2.push(t);
+            } else {
+                line_groups.push((t.cy, th, vec![t]));
+            }
+        }
+        line_groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, _, mut grp) in line_groups {
+            grp.sort_by(|a, b| a.cx.total_cmp(&b.cx));
+            let s = grp
+                .into_iter()
+                .map(|t| t.text.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !s.is_empty() {
+                f.lines.push(s);
+            }
+        }
+        f.full_text = f.lines.join("\n");
+    }
+
+    // Build connected components of faces sharing an edge, and pick the title-block component
+    let nf = faces.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    for i in 0..nf {
+        for j in (i + 1)..nf {
+            let a = faces[i].bbox;
+            let b = faces[j].bbox;
+            let tol = ((a[2] - a[0]).max(a[3] - a[1]).max(b[2] - b[0]).max(b[3] - b[1]) * 0.04)
+                .max(snap_tol * 4.0);
+            let h_ov = a[2].min(b[2]) - a[0].max(b[0]);
+            let v_ov = a[3].min(b[3]) - a[1].max(b[1]);
+            let share_v = ((a[2] - b[0]).abs() <= tol || (b[2] - a[0]).abs() <= tol) && v_ov > tol;
+            let share_h = ((a[1] - b[3]).abs() <= tol || (b[1] - a[3]).abs() <= tol) && h_ov > tol;
+            if share_v || share_h {
+                adj[i].push(j);
+                adj[j].push(i);
+            }
+        }
+    }
+
+    let mut visited = vec![false; nf];
+    let mut best_comp: Option<(Vec<usize>, usize)> = None;
+    for i in 0..nf {
+        if visited[i] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = vec![i];
+        visited[i] = true;
+        while let Some(u) = q.pop() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    q.push(v);
+                }
+            }
+        }
+        let label_hits: usize = comp
+            .iter()
+            .filter(|&&idx| {
+                let f = &faces[idx];
+                if f.lines.iter().any(|l| is_label_or_kv(l)) {
+                    return true;
+                }
+                // Vertical single-character column cells (h/w >= 2.2) joined top-to-bottom
+                let fw = (f.bbox[2] - f.bbox[0]).abs().max(1e-6);
+                let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
+                if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
+                    let joined: String = f.lines.iter().map(|s| s.trim()).collect();
+                    return is_label_or_kv(&joined);
+                }
+                false
+            })
+            .count();
+        if label_hits >= 1 {
+            // Rank components by label evidence + outer-border corner/edge anchoring (`V6-18a`),
+            // with a small tiebreak favoring bottom-right when two corners have equal label hits.
+            // Compact corner-anchored title blocks (touching >= 2 outer border edges with >= 3 cells,
+            // e.g. a 2-row banner + scale box in `V6-05`) are accepted with `label_hits >= 1`;
+            // floating/non-corner components still require `label_hits >= 2`.
+            let mut bx0 = f64::INFINITY;
+            let mut by0 = f64::INFINITY;
+            let mut bx1 = f64::NEG_INFINITY;
+            let mut by1 = f64::NEG_INFINITY;
+            for &idx in &comp {
+                bx0 = bx0.min(faces[idx].bbox[0]);
+                by0 = by0.min(faces[idx].bbox[1]);
+                bx1 = bx1.max(faces[idx].bbox[2]);
+                by1 = by1.max(faces[idx].bbox[3]);
+            }
+            let edge_tol_x = (bb.width * 0.06).max(snap_tol * 4.0);
+            let edge_tol_y = (bb.height * 0.06).max(snap_tol * 4.0);
+            let touches_edges = usize::from((bx0 - bb.xmin).abs() <= edge_tol_x)
+                + usize::from((bb.xmax - bx1).abs() <= edge_tol_x)
+                + usize::from((by0 - bb.ymin).abs() <= edge_tol_y)
+                + usize::from((bb.ymax - by1).abs() <= edge_tol_y);
+            if label_hits < 2 && !(touches_edges >= 2 && comp.len() >= 3) {
+                continue;
+            }
+            let comp_cx = 0.5 * (bx0 + bx1);
+            let comp_cy = 0.5 * (by0 + by1);
+            let is_br = comp_cx >= bb.xmin + bb.width * 0.5 && comp_cy <= bb.ymin + bb.height * 0.5;
+            let comp_score = label_hits * 100
+                + touches_edges * 20
+                + if is_br { 5 } else { 0 };
+            if best_comp.as_ref().is_none_or(|(_, s)| comp_score > *s) {
+                best_comp = Some((comp, comp_score));
+            }
+        }
+    }
+
+    let (comp_idxs, _) = best_comp?;
+    let comp_set: HashSet<usize> = comp_idxs.iter().copied().collect();
+
+    // Compute complex bbox
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut cx0 = f64::INFINITY;
+    let mut cy0 = f64::INFINITY;
+    let mut cx1 = f64::NEG_INFINITY;
+    let mut cy1 = f64::NEG_INFINITY;
+    for &idx in &comp_idxs {
+        cx0 = cx0.min(faces[idx].bbox[0]);
+        cy0 = cy0.min(faces[idx].bbox[1]);
+        cx1 = cx1.max(faces[idx].bbox[2]);
+        cy1 = cy1.max(faces[idx].bbox[3]);
+    }
+    let tb_bbox = [r2(cx0), r2(cy0), r2(cx1), r2(cy1)];
+    let complex_area = ((cx1 - cx0) * (cy1 - cy0)).max(1e-9);
+
+    // Directed adjacency helpers: right-neighbor and bottom-neighbor inside the same complex
+    let find_right_neighbor = |src: usize| -> Option<usize> {
+        let a = faces[src].bbox;
+        let ah = (a[3] - a[1]).max(1e-6);
+        let tol = ((a[2] - a[0]).max(ah) * 0.08).max(snap_tol * 4.0);
+        let mut best: Option<(usize, f64)> = None;
+        for &j in &adj[src] {
+            if !comp_set.contains(&j) {
+                continue;
+            }
+            let b = faces[j].bbox;
+            if (b[0] - a[2]).abs() <= tol {
+                let bh = (b[3] - b[1]).max(1e-6);
+                let v_ov = a[3].min(b[3]) - a[1].max(b[1]);
+                if v_ov >= ah.min(bh) * 0.40 {
+                    if best.is_none_or(|(_, ov)| v_ov > ov) {
+                        best = Some((j, v_ov));
+                    }
+                }
+            }
+        }
+        best.map(|(j, _)| j)
+    };
+    let find_bottom_neighbor = |src: usize| -> Option<usize> {
+        let a = faces[src].bbox;
+        let aw = (a[2] - a[0]).max(1e-6);
+        let tol = ((a[3] - a[1]).max(aw) * 0.08).max(snap_tol * 4.0);
+        let mut best: Option<(usize, f64)> = None;
+        for &j in &adj[src] {
+            if !comp_set.contains(&j) {
+                continue;
+            }
+            let b = faces[j].bbox;
+            if (a[1] - b[3]).abs() <= tol {
+                let bw = (b[2] - b[0]).max(1e-6);
+                let h_ov = a[2].min(b[2]) - a[0].max(b[0]);
+                if h_ov >= aw.min(bw) * 0.40 {
+                    if best.is_none_or(|(_, ov)| h_ov > ov) {
+                        best = Some((j, h_ov));
+                    }
+                }
+            }
+        }
+        best.map(|(j, _)| j)
+    };
+
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_cells: Vec<(String, String)> = Vec::new();
+    let mut used_as_kv_face: HashSet<usize> = HashSet::new();
+
+    // Sort faces top-to-bottom, left-to-right for deterministic extraction
+    let mut ordered = comp_idxs.clone();
+    ordered.sort_by(|&a, &b| {
+        let ay = 0.5 * (faces[a].bbox[1] + faces[a].bbox[3]);
+        let by = 0.5 * (faces[b].bbox[1] + faces[b].bbox[3]);
+        let ax = faces[a].bbox[0];
+        let bx = faces[b].bbox[0];
+        by.total_cmp(&ay).then_with(|| ax.total_cmp(&bx))
+    });
+
+    for &fi in &ordered {
+        let f = &faces[fi];
+        if f.lines.is_empty() {
+            continue;
+        }
+        // Case A: Single-line label face -> match right-adjacent or bottom-adjacent face
+        if f.lines.len() == 1 {
+            let line = f.lines[0].trim();
+            if let Some((kl, is_dt)) = exact_tb_label(line) {
+                used_as_kv_face.insert(fi);
+                let mut paired = false;
+                if let Some(rj) = find_right_neighbor(fi) {
+                    let v = faces[rj].lines.join(" ").trim().to_string();
+                    if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                        fields.entry(kl.to_string()).or_insert_with(|| v.clone());
+                        raw_cells.push((kl.to_string(), v));
+                        used_as_kv_face.insert(rj);
+                        paired = true;
+                    }
+                }
+                if !paired {
+                    if let Some(bj) = find_bottom_neighbor(fi) {
+                        let v = faces[bj].lines.join(" ").trim().to_string();
+                        if !v.is_empty()
+                            && !is_label_or_kv(&v)
+                            && (!is_dt || is_valid_date_bnf(&v))
+                        {
+                            fields.entry(kl.to_string()).or_insert_with(|| v.clone());
+                            raw_cells.push((kl.to_string(), v));
+                            used_as_kv_face.insert(bj);
+                        }
+                    }
+                }
+                continue;
+            }
+            // Case B: Inline explicit delimiter `KEY: VALUE` / `KEY; VALUE`
+            if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
+                let vp = vp.trim();
+                if !vp.is_empty() {
+                    if let Some((kl, is_dt)) = exact_tb_label(kp) {
+                        if !is_dt || is_valid_date_bnf(vp) {
+                            fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                            raw_cells.push((kl.to_string(), vp.to_string()));
+                            used_as_kv_face.insert(fi);
+                            continue;
+                        }
+                    } else if kp.trim().chars().count() >= 2 && kp.trim().chars().count() <= 12 {
+                        let key_str = kp.trim().to_string();
+                        fields.entry(key_str.clone()).or_insert_with(|| vp.to_string());
+                        raw_cells.push((key_str, vp.to_string()));
+                        used_as_kv_face.insert(fi);
+                        continue;
+                    }
+                }
+            }
+            // Case B2 (Lexicon-free topological adjacency): unlisted short label face directly
+            // left of an unused value face (e.g. `施工单位`, `监理单位`, `审定人`, custom headers).
+            if !used_as_kv_face.contains(&fi) {
+                if let Some(rj) = find_right_neighbor(fi) {
+                    if !used_as_kv_face.contains(&rj) && !faces[rj].lines.is_empty() {
+                        if let Some(key_str) =
+                            looks_like_topological_label_cell(line, f.bbox, faces[rj].bbox)
+                        {
+                            let v = faces[rj].lines.join(" ").trim().to_string();
+                            if !v.is_empty() && !is_label_or_kv(&v) && exact_tb_label(&v).is_none() {
+                                fields.entry(key_str.clone()).or_insert_with(|| v.clone());
+                                raw_cells.push((key_str, v));
+                                used_as_kv_face.insert(fi);
+                                used_as_kv_face.insert(rj);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Vertical single-character label cell (h/w >= 2.2) -> join top-to-bottom and pair adjacent face
+            let fw = (f.bbox[2] - f.bbox[0]).abs().max(1e-6);
+            let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
+            let vert_joined: Option<String> =
+                if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
+                    let s: String = f.lines.iter().map(|l| l.trim()).collect();
+                    Some(s)
+                } else {
+                    None
+                };
+            if let Some((kl, is_dt)) = vert_joined.as_deref().and_then(exact_tb_label) {
+                used_as_kv_face.insert(fi);
+                let mut paired = false;
+                if let Some(rj) = find_right_neighbor(fi) {
+                    let v = faces[rj].lines.join(" ").trim().to_string();
+                    if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                        fields.entry(kl.to_string()).or_insert_with(|| v.clone());
+                        raw_cells.push((kl.to_string(), v));
+                        used_as_kv_face.insert(rj);
+                        paired = true;
+                    }
+                }
+                if !paired {
+                    if let Some(bj) = find_bottom_neighbor(fi) {
+                        let v = faces[bj].lines.join(" ").trim().to_string();
+                        if !v.is_empty()
+                            && !is_label_or_kv(&v)
+                            && (!is_dt || is_valid_date_bnf(&v))
+                        {
+                            fields.entry(kl.to_string()).or_insert_with(|| v.clone());
+                            raw_cells.push((kl.to_string(), v));
+                            used_as_kv_face.insert(bj);
+                        }
+                    }
+                }
+            } else if let Some((kl, is_dt)) = exact_tb_label(&f.lines[0]) {
+                // Case C: Multi-line cell whose top line is an exact label (e.g. "drawing no." above "A-05")
+                let v = f.lines[1..].join(" ").trim().to_string();
+                if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                    fields.entry(kl.to_string()).or_insert_with(|| v.clone());
+                    raw_cells.push((kl.to_string(), v));
+                    used_as_kv_face.insert(fi);
+                }
+            } else {
+                // Check individual lines for explicit inline delimiters
+                for line in &f.lines {
+                    if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
+                        let vp = vp.trim();
+                        if !vp.is_empty() {
+                            if let Some((kl, is_dt)) = exact_tb_label(kp) {
+                                if !is_dt || is_valid_date_bnf(vp) {
+                                    fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                                    raw_cells.push((kl.to_string(), vp.to_string()));
+                                    used_as_kv_face.insert(fi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if fields.is_empty() {
+        return None;
+    }
+
+    // Build rows/grid grouped by face y-bands
+    let mut row_bands: Vec<(f64, Vec<usize>)> = Vec::new();
+    for &fi in &ordered {
+        if faces[fi].lines.is_empty() {
+            continue;
+        }
+        let yc = 0.5 * (faces[fi].bbox[1] + faces[fi].bbox[3]);
+        let fh = (faces[fi].bbox[3] - faces[fi].bbox[1]).max(1e-4);
+        if let Some(band) = row_bands.iter_mut().find(|(by, _)| (*by - yc).abs() <= fh * 0.45) {
+            band.1.push(fi);
+        } else {
+            row_bands.push((yc, vec![fi]));
+        }
+    }
+    row_bands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut grid: Vec<Vec<String>> = Vec::new();
+    let mut raw_rows: Vec<String> = Vec::new();
+    for (_, mut idxs) in row_bands {
+        idxs.sort_by(|&a, &b| faces[a].bbox[0].total_cmp(&faces[b].bbox[0]));
+        let row: Vec<String> = idxs.iter().map(|&i| faces[i].lines.join(" ")).collect();
+        raw_rows.push(row.join("  |  "));
+        grid.push(row);
+    }
+
+    // Score remaining unassigned faces for drawing_title_candidate (pure geometry: height rank + face area + band)
+    let mut all_hs: Vec<f64> = ordered
+        .iter()
+        .map(|&i| faces[i].max_h)
+        .filter(|&h| h > 1e-6)
+        .collect();
+    all_hs.sort_by(|a, b| b.total_cmp(a));
+    all_hs.dedup_by(|a, b| (*a - *b).abs() <= 1e-3);
+    let top_h = all_hs.first().copied().unwrap_or(0.0);
+    let second_h = all_hs.get(1).copied().unwrap_or(top_h);
+
+    let mut best_title: Option<(TitleCandidate, f64)> = None;
+    for (rank_idx, &fi) in ordered.iter().enumerate() {
+        if used_as_kv_face.contains(&fi) {
+            continue;
+        }
+        let f = &faces[fi];
+        let txt = f.lines.join(" ").trim().to_string();
+        if txt.is_empty()
+            || is_label_or_kv(&txt)
+            || is_valid_date_bnf(&txt)
+            || parse_scale_bnf(&txt).is_some()
+            || crate::domains::titleblock::is_titleblock_boilerplate(&txt)
+        {
+            continue;
+        }
+        let mut score = 0.0_f64;
+        let mut reasons = Vec::new();
+        if f.max_h > 1e-6 && f.max_h >= top_h * 0.92 {
+            score += 2.8;
+            reasons.push("top1_text_height".to_string());
+        } else if f.max_h > 1e-6 && f.max_h >= second_h * 0.92 {
+            score += 1.6;
+            reasons.push("top2_text_height".to_string());
+        }
+        let ar = f.area / complex_area;
+        if ar >= 0.14 {
+            score += 2.2;
+            reasons.push("large_pslg_face".to_string());
+        }
+        let char_len = txt.chars().filter(|c| !c.is_whitespace()).count();
+        if (4..=60).contains(&char_len) {
+            score += 1.2;
+            reasons.push("title_length_range".to_string());
+        }
+        if score >= 2.0 && best_title.as_ref().is_none_or(|(_, s)| score > *s) {
+            best_title = Some((
+                TitleCandidate {
+                    text: txt,
+                    cell: [rank_idx, 0],
+                    score: (score * 100.0).round() / 100.0,
+                    reasons,
+                },
+                score,
+            ));
+        }
+    }
+
+    build_tb_from_fields(
+        "pslg_2cell",
+        tb_bbox,
+        fields,
+        raw_cells,
+        raw_rows,
+        grid,
+        best_title.map(|(c, _)| c),
+    )
+}
+
+fn build_tb_from_fields(
+    source: &'static str,
+    bbox: [f64; 4],
+    fields: BTreeMap<String, String>,
+    raw_cells: Vec<(String, String)>,
+    raw_rows: Vec<String>,
+    grid: Vec<Vec<String>>,
+    pslg_candidate: Option<TitleCandidate>,
+) -> Option<TitleBlockInfo> {
+    let first_field = |keys: &[&str]| -> Option<String> {
+        for &k in keys {
+            if let Some(v) = fields.get(k) {
+                if !v.trim().is_empty() {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
+    let company = first_field(&["设计单位", "建设单位", "COMPANY", "FIRM"]);
+    let project = first_field(&["工程名称", "项目名称", "PROJECT NAME", "PROJECT"]);
+    let drawing_title = match first_field(&["图名", "DRAWING TITLE", "TITLE"]) {
+        Some(v) if crate::domains::titleblock::is_titleblock_boilerplate(&v) => {
+            crate::rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
+            fields_rejected.push(RejectedTitleField {
+                field: "drawing_title".to_string(),
+                value: v,
+                reason: "sheet_count_boilerplate",
+            });
+            None
+        }
+        other => other,
+    };
+    let drawing_no = match first_field(&["图号", "DRAWING NO", "DWG NO", "DOC NO", "DOCUMENT NO", "SHEET NO"]) {
+        Some(v) => {
+            if let Some(reason) = crate::validate_title_drawing_no(
+                &v,
+                crate::is_strict_calendar_date,
+                crate::domains::titleblock::is_titleblock_boilerplate,
+            ) {
+                crate::rule_telemetry::record_hit("titleblock.reject_drawing_no");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_no".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    let scale = match first_field(&["比例", "SCALE"]) {
+        Some(v) => {
+            if let Some(reason) = validate_scale_bnf(&v) {
+                crate::rule_telemetry::record_hit("titleblock.reject_scale");
+                fields_rejected.push(RejectedTitleField {
+                    field: "scale".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    let date = match first_field(&["日期", "DATE"]) {
+        Some(v) => {
+            if !is_valid_date_bnf(&v) {
+                crate::rule_telemetry::record_hit("titleblock.reject_date");
+                fields_rejected.push(RejectedTitleField {
+                    field: "date".to_string(),
+                    value: v,
+                    reason: "invalid_date_format",
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+
+    let drawing_title_candidate = drawing_title
+        .as_ref()
+        .map(|t| TitleCandidate {
+            text: t.clone(),
+            cell: [0, 0],
+            score: 9.0,
+            reasons: vec!["explicit_title_field".to_string()],
+        })
+        .or(pslg_candidate);
+
+    Some(TitleBlockInfo {
+        source,
+        bbox,
+        company,
+        project,
+        drawing_title,
+        drawing_title_candidate,
+        drawing_no,
+        scale,
+        date,
+        fields,
+        fields_rejected,
+        raw_rows,
+        title_block_raw_cells: raw_cells,
+        grid,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bnf_scale_and_date_and_dim_grammars() {
+        // Scale BNF
+        assert_eq!(parse_scale_bnf("1:100").unwrap().factor, Some(0.01));
+        assert!((parse_scale_bnf(r#"3" = 1'-0""#).unwrap().factor.unwrap() - 0.25).abs() < 1e-9);
+        assert!(
+            (parse_scale_bnf(r#"1/4" = 1'-0""#).unwrap().factor.unwrap() - (1.0 / 48.0)).abs()
+                < 1e-9
+        );
+        assert!(parse_scale_bnf("NTS").is_some());
+        assert!(parse_scale_bnf("TINA").is_none());
+        assert!(validate_scale_bnf("TINA").is_some());
+        assert!(validate_scale_bnf(r#"3" = 1'-0""#).is_none());
+
+        // Date BNF
+        assert!(is_valid_date_bnf("12 Sep 2022"));
+        assert!(is_valid_date_bnf("JAN.  2003"));
+        assert!(is_valid_date_bnf("2026-12-10"));
+        assert!(is_valid_date_bnf("2022年09月12日"));
+        assert!(!is_valid_date_bnf("EL-PA-101"));
+
+        // Dim physical value parser (pitch equation & imperial feet-inches)
+        assert_eq!(parse_dim_physical_value("4x500=2000"), Some(2000.0));
+        assert_eq!(parse_dim_physical_value("4×500=2000"), Some(2000.0));
+        assert_eq!(parse_dim_physical_value(r#"bldDEPTH=50'-0""#), Some(600.0));
+        assert_eq!(parse_dim_physical_value(r#"Room1=12'-0""#), Some(144.0));
+        assert_eq!(parse_dim_physical_value(r#"bldWALL=6""#), Some(6.0));
+        assert_eq!(parse_dim_physical_value(r#"12'-6 1/2""#), Some(150.5));
+    }
+
+    #[test]
+    fn test_proxy_banner_registry_from_dxf_classes() {
+        let mut doc = CadDocument::new();
+        let mut cls = acadrust::classes::DxfClass::new_entity("AEC_WALL", "AecDbWall");
+        cls.application_name = "AecArchBase70".to_string();
+        cls.was_zombie = true;
+        doc.classes.add_or_update(cls);
+
+        let reg = ProxyBannerRegistry::from_doc(&doc);
+        assert!(reg.is_proxy_banner("AecDbWall (AecArchBase70)", "AecDbWall"));
+        assert!(reg.is_proxy_banner("AEC_WALL (AecArchBase70)", "AecDbWall"));
+        assert!(!reg.is_proxy_banner("ROOM 101 CONFERENCE", "AecDbWall"));
+        assert!(!reg.is_proxy_banner("W1 (200mm)", "AecDbWall"));
+    }
+
+    #[test]
+    fn test_attrib_slot_excludes_address_without_zip_regex() {
+        assert_eq!(
+            classify_attrib_slot("CLIENT_CITY", "Client City, State, ZIP", None),
+            AttribSlot::AddressOrContact
+        );
+        assert_eq!(
+            classify_attrib_slot("SHEET_CONTENT1", "Sheet Content 1:", None),
+            AttribSlot::DrawingTitle
+        );
+        assert_eq!(
+            classify_attrib_slot("DATE", "Date:", None),
+            AttribSlot::Date
+        );
+        assert_eq!(
+            classify_attrib_slot("PROJECT_NAME", "Project Name:", None),
+            AttribSlot::Project
+        );
+    }
+}

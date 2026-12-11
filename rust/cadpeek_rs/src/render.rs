@@ -454,6 +454,17 @@ pub(crate) enum ThemeMode {
     Bw,
 }
 
+impl ThemeMode {
+    /// Unified theme parser shared across raster JPG/PNG, PDF, SVG, and GIS tile backends.
+    pub(crate) fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" | "black" => Self::Dark,
+            "bw" | "mono" | "monochrome" | "grayscale" | "greyscale" => Self::Bw,
+            _ => Self::Light,
+        }
+    }
+}
+
 pub(crate) struct PaletteLut {
     pub(crate) theme: ThemeMode,
     aci_rgb: [(u8, u8, u8); 256],
@@ -680,6 +691,36 @@ impl Mat2D {
         }
     }
 
+    #[inline]
+    pub(crate) fn from_mat4(m: &crate::transform::Mat4) -> Self {
+        let a = m.to_affine2d();
+        Self {
+            a: a[0],
+            b: a[1],
+            c: a[2],
+            d: a[3],
+            tx: a[4],
+            ty: a[5],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_insert_cell(
+        ins: &acadrust::entities::Insert,
+        block_base_point: acadrust::types::Vector3,
+        row_idx: u16,
+        col_idx: u16,
+        xref_insbase: Option<acadrust::types::Vector3>,
+    ) -> Self {
+        Self::from_mat4(&crate::transform::Mat4::from_insert_cell(
+            ins,
+            block_base_point,
+            row_idx,
+            col_idx,
+            xref_insbase,
+        ))
+    }
+
     pub(crate) fn scale_est(&self) -> f64 {
         let sx = self.a.hypot(self.c);
         let sy = self.b.hypot(self.d);
@@ -714,7 +755,8 @@ pub(crate) fn viewport_model_to_paper_mat(vp: &acadrust::entities::Viewport) -> 
 
 pub(crate) fn is_renderable_ps_viewport(vp: &acadrust::entities::Viewport) -> bool {
     vp.id >= 2
-        && vp.status.is_on
+        && vp.is_on()
+        && vp.dxf_status != Some(0)
         && vp.width.is_finite()
         && vp.height.is_finite()
         && vp.view_height.is_finite()
@@ -1186,6 +1228,181 @@ pub(crate) fn elems_to_dash_vec(elems: &[f64], px_per_unit: f64) -> Option<Vec<f
     }
 }
 
+/// Vector-medium linetype dash resolver (PDF / SVG) obeying the AutoCAD 4-variable linetype
+/// protocol (`$LTSCALE`, `$CELTSCALE`, `$PSLTSCALE`, `$MEASUREMENT`) and physical stroke-gap
+/// resolvability (`max_gap_pt > max(0.03 pt, 0.35 * stroke_width_pt)` and `cycles <= 10_000`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_linetype_dash_vector(
+    linetypes: &HashMap<String, Vec<f64>>,
+    lt_lower: &str,
+    world_lt_scale: f64,
+    pt_per_world_unit: f64,
+    stroke_width_pt: f32,
+    path_len_pt: f64,
+    paper_space_linetype_scaling: bool,
+    measurement_metric: bool,
+    fallback_scale: f32,
+) -> Option<Vec<f32>> {
+    let trimmed = lt_lower.trim();
+    if trimmed.is_empty()
+        || trimmed == "continuous"
+        || trimmed == "continous"
+        || trimmed == "solid"
+        || trimmed == "bylayer"
+        || trimmed == "byblock"
+    {
+        return None;
+    }
+    let elems_opt = linetypes.get(trimmed).or_else(|| {
+        let base = strip_linetype_xref_prefix(trimmed);
+        if base != trimmed {
+            linetypes.get(base)
+        } else {
+            None
+        }
+    });
+    if let Some(elems) = elems_opt {
+        return elems_to_vector_dash_vec(
+            elems,
+            world_lt_scale,
+            pt_per_world_unit,
+            stroke_width_pt,
+            path_len_pt,
+            paper_space_linetype_scaling,
+            measurement_metric,
+        );
+    }
+    name_fallback_dash_px(trimmed).map(|v| {
+        if (fallback_scale - 1.0).abs() <= 1e-6 {
+            v
+        } else {
+            v.into_iter().map(|x| x * fallback_scale).collect()
+        }
+    })
+}
+
+fn elems_to_vector_dash_vec(
+    elems: &[f64],
+    world_lt_scale: f64,
+    pt_per_world_unit: f64,
+    stroke_width_pt: f32,
+    path_len_pt: f64,
+    paper_space_linetype_scaling: bool,
+    measurement_metric: bool,
+) -> Option<Vec<f32>> {
+    if elems.len() < 2
+        || !world_lt_scale.is_finite()
+        || world_lt_scale <= 0.0
+        || !pt_per_world_unit.is_finite()
+        || pt_per_world_unit <= 0.0
+    {
+        return None;
+    }
+    let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
+    for &v in elems {
+        if !v.is_finite() {
+            return None;
+        }
+        let is_dash = v >= 0.0;
+        let is_dot = v == 0.0;
+        let alen = v.abs();
+        if let Some(last) = norm.last_mut() {
+            if last.0 == is_dash {
+                last.2 += alen;
+                last.1 = last.1 && is_dot;
+                continue;
+            }
+        }
+        norm.push((is_dash, is_dot, alen));
+    }
+    // Authoritative solid check: no pen-down/pen-up alternation -> strictly solid.
+    if norm.len() < 2 {
+        return None;
+    }
+    if !norm[0].0 {
+        let first = norm.remove(0);
+        norm.push(first);
+    }
+    if norm.len() % 2 == 1 {
+        let tail = norm.last().map(|x| x.2).unwrap_or(1.0);
+        norm.push((false, false, tail.max(0.5)));
+    }
+    let min_nz_world = norm
+        .iter()
+        .filter(|x| !x.1 && x.2 > 1e-9)
+        .map(|x| x.2)
+        .fold(f64::INFINITY, f64::min);
+    let dot_world = if min_nz_world.is_finite() {
+        min_nz_world * 0.24
+    } else {
+        0.25
+    };
+    let min_gap_pt = (0.03_f64).max(0.35 * (stroke_width_pt.max(0.05) as f64));
+
+    let eval_at_scale = |scale_pt: f64| -> Option<Vec<f32>> {
+        let mut raw: Vec<(bool, f64)> = Vec::with_capacity(norm.len());
+        for &(is_dash, is_dot, alen) in &norm {
+            let w = if is_dot { dot_world } else { alen };
+            raw.push((is_dash && is_dot, w * scale_pt));
+        }
+        let period: f64 = raw.iter().map(|x| x.1).sum();
+        let max_gap: f64 = raw
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, &(_, v))| v)
+            .fold(0.0_f64, f64::max);
+        let cycles = if path_len_pt.is_finite() && path_len_pt > 0.0 && period > 1e-12 {
+            path_len_pt / period
+        } else {
+            0.0
+        };
+        if !period.is_finite()
+            || period <= 0.0
+            || period > 10_000.0
+            || max_gap <= min_gap_pt
+            || cycles > 10_000.0
+        {
+            return None;
+        }
+        let mut arr: Vec<f32> = Vec::with_capacity(raw.len());
+        for (idx, &(is_dot, v)) in raw.iter().enumerate() {
+            let is_gap = idx % 2 == 1;
+            let val = if is_dot {
+                (v as f32).clamp(0.25, 1.5)
+            } else if is_gap {
+                (v as f32).max(0.03)
+            } else {
+                (v as f32).max(0.05)
+            };
+            arr.push(val);
+        }
+        if arr.len() >= 2 && arr.len() % 2 == 0 && arr.iter().all(|v| v.is_finite() && *v > 0.0) {
+            Some(arr)
+        } else {
+            None
+        }
+    };
+
+    if let Some(arr) = eval_at_scale(world_lt_scale * pt_per_world_unit) {
+        return Some(arr);
+    }
+    // AutoCAD ModelSpace Fit-to-Page paper-space linetype scaling (`$PSLTSCALE == 1`):
+    // When a large real-world ModelSpace drawing (e.g. 60m building plan plotted shrunk onto
+    // an A3 sheet so `pt_per_world_unit < 0.5`) uses standard `.lin` definitions authored in
+    // paper units (mm for metric `$MEASUREMENT=1`, in for imperial `$MEASUREMENT=0`), evaluate
+    // the pattern in paper units (`beta_paper`) while still enforcing physical resolvability.
+    if paper_space_linetype_scaling && pt_per_world_unit < 0.5 {
+        let beta_paper = if measurement_metric {
+            72.0 / 25.4
+        } else {
+            72.0
+        };
+        return eval_at_scale(world_lt_scale * beta_paper);
+    }
+    None
+}
+
 /// Authoritative linetype dash resolver shared across PDF, raster PNG, SVG, and tile backends.
 /// When `lt_lower` is defined in the drawing's `LTYPE` table (`linetypes`), its definition is
 /// strictly authoritative (empty or all-positive definitions ALWAYS stay `None` = solid, never
@@ -1225,10 +1442,40 @@ pub(crate) fn resolve_linetype_dash(
 }
 
 /// Wrap MTEXT raw content into visual lines matching `render_file_ex` line-breaking.
+/// Uses `acadrust::entities::mtext_format::parse_mtext` to split strictly on true
+/// paragraph boundaries (`\P`) and newlines without mangling escaped `\\P`.
 pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for part in raw.split("\\P").flat_map(|p| p.split(['\r', '\n'])) {
-        let clean = crate::strip_mtext_formatting(part);
+    let pre = crate::decode_ctx::preprocess_mtext_for_acadrust(
+        raw,
+        acadrust::io::dxf::code_page::LegacyEncoding::from(encoding_rs::WINDOWS_1252),
+    );
+    let mdoc = acadrust::entities::mtext_format::parse_mtext(&pre, false);
+    let mut paragraphs: Vec<String> = Vec::new();
+    for para in &mdoc.paragraphs {
+        let mut buf = String::new();
+        for sp in &para.spans {
+            if let Some(ref st) = sp.stacking {
+                buf.push_str(&st.numerator);
+                if !st.denominator.is_empty() {
+                    if !matches!(
+                        st.stacking_type,
+                        acadrust::entities::mtext_format::StackingType::Limit
+                    ) {
+                        buf.push('/');
+                    }
+                    buf.push_str(&st.denominator);
+                }
+            } else {
+                buf.push_str(&sp.text);
+            }
+        }
+        for sub in buf.split(['\r', '\n']) {
+            paragraphs.push(sub.to_string());
+        }
+    }
+    for part in paragraphs {
+        let clean = crate::decode_cad_text_rs(&part).trim().to_string();
         if clean.is_empty() {
             continue;
         }
@@ -2732,11 +2979,7 @@ pub fn render_file_with_layers(
         fallback_reason = Some("unsupported_UNDERLAY".to_string());
     }
 
-    let theme_mode = match theme {
-        "dark" => ThemeMode::Dark,
-        "bw" => ThemeMode::Bw,
-        _ => ThemeMode::Light,
-    };
+    let theme_mode = ThemeMode::parse(theme);
     let ctb_map = ctb_path
         .map(|cp| parse_ctb_file(Path::new(cp)))
         .filter(|m| !m.is_empty());

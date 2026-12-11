@@ -1,0 +1,106 @@
+"""Build consistency gate (v5 §9).
+
+Verifies that the standalone CLI binary, the imported PyO3 `_rust_core` extension,
+and the current Rust source tree share the exact same deterministic `build_id`
+and `src_hash` — preventing stale `.so` / editable-install testing drift.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from cadpeek import _rust_core
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CRATE_ROOT = REPO_ROOT / "rust" / "cadpeek_rs"
+
+
+def _compute_source_hash(crate_root: Path) -> str:
+    files: list[tuple[str, Path]] = []
+    for top in ("Cargo.toml", "Cargo.lock", "build.rs"):
+        p = crate_root / top
+        if p.is_file():
+            files.append((top, p))
+    src_dir = crate_root / "src"
+    for p in src_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        if any(
+            part.startswith(".") or part.endswith("~") or part.endswith(".swp")
+            for part in p.relative_to(crate_root).parts
+        ):
+            continue
+        rel = p.relative_to(crate_root).as_posix()
+        files.append((rel, p))
+    files.sort(key=lambda item: item[0])
+
+    h = hashlib.sha256()
+    for rel, path in files:
+        h.update(rel.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(path.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _read_git_head(crate_root: Path) -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(crate_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except OSError:
+        pass
+    return "nogit"
+
+
+def _find_cli_binary() -> Path:
+    env_bin = os.environ.get("CADPEEK_CLI_BIN")
+    if env_bin:
+        return Path(env_bin)
+    return CRATE_ROOT / "target" / "release" / "maiyulao-cad"
+
+
+def test_cli_pyo3_and_source_tree_build_id_match():
+    expected_src_hash = _compute_source_hash(CRATE_ROOT)
+    expected_git_head = _read_git_head(CRATE_ROOT)
+    expected_build_id = f"{expected_git_head[:12]}-{expected_src_hash[:16]}"
+
+    pyo3_build_id = _rust_core.build_id()
+    pyo3_src_hash = _rust_core.build_src_hash()
+    assert pyo3_src_hash == expected_src_hash, (
+        f"PyO3 _rust_core is stale! imported={pyo3_build_id} ({pyo3_src_hash[:16]}) "
+        f"vs current source={expected_build_id} ({expected_src_hash[:16]}). "
+        "Rebuild with `maturin develop --release`."
+    )
+    assert pyo3_build_id == expected_build_id, (
+        f"PyO3 build_id mismatch: {pyo3_build_id} != {expected_build_id}"
+    )
+
+    cli_bin = _find_cli_binary()
+    assert cli_bin.is_file(), f"CLI binary missing: {cli_bin}"
+    proc = subprocess.run(
+        [str(cli_bin), "--version", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    cli_info = json.loads(proc.stdout)
+    assert cli_info["ok"] is True
+    assert cli_info["src_hash"] == expected_src_hash, (
+        f"CLI binary is stale! cli={cli_info['build_id']} vs current source={expected_build_id}. "
+        "Rebuild with `cargo build --release --no-default-features --features cli --bin maiyulao-cad`."
+    )
+    assert cli_info["build_id"] == pyo3_build_id == expected_build_id, (
+        f"CLI ({cli_info['build_id']}) != PyO3 ({pyo3_build_id}) != source ({expected_build_id})"
+    )
