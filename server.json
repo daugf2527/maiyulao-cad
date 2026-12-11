@@ -1,13 +1,13 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.daugf2527/maiyulao-cad",
-  "title": "Maiyulao CAD",
-  "description": "Pure-Rust DWG/DXF CAD viewer, BOM takeoff, vector PDF exporter, and engineering audit MCP server.",
+  "title": "CAD DWG/DXF Viewer, BOM & Audit (Maiyulao CAD)",
+  "description": "AutoCAD DWG/DXF reader, BOM takeoff, room area, fake-dim audit, vector PDF & GIS tiles MCP server.",
   "repository": {
     "url": "https://github.com/daugf2527/maiyulao-cad",
     "source": "github"
   },
-  "version": "11.0.0",
+  "version": "11.0.1",
   "packages": [
     {
       "registryType": "mcpb",

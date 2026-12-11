@@ -1,7 +1,7 @@
 {
   "name": "maiyulao-cad",
   "version": "11.0.0",
-  "description": "卖鱼佬看图王 (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust) .dwg/.dxf engine: deterministic BOM takeoff, exact closed-room area, fake-dimension audit, searchable CJK vector PDF, RANSAC diff & GIS tiles.",
+  "description": "CAD DWG/DXF Blueprint Reader, BOM Takeoff & Audit (Maiyulao CAD) — Zero AutoCAD/ODA (~21 MB Pure-Rust): exact closed-room area, fake-dimension audit, searchable vector PDF, RANSAC diff & GIS tiles.",
   "author": {
     "name": "Maiyulao CAD Contributors",
     "url": "https://github.com/daugf2527/maiyulao-cad"
@@ -29,8 +29,8 @@
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "Maiyulao CAD (卖鱼佬看图王)",
-    "shortDescription": "Pure-Rust DWG/DXF CAD viewer, BOM takeoff, fake-dimension audit & vector PDF MCP",
+    "displayName": "CAD DWG/DXF Viewer & Audit (Maiyulao CAD)",
+    "shortDescription": "AutoCAD DWG/DXF reader, BOM takeoff, fake-dim audit & searchable vector PDF MCP",
     "longDescription": "Zero-dependency ~21 MB pure-Rust engine for binary AutoCAD .dwg and .dxf drawings. Extracts title blocks, schedules, nested block BOMs, curved closed-room net areas, catches tampered DIMOVERRIDE dimensions, runs RANSAC-aligned revision diffs with wavy redline PDFs, and exports searchable CJK vector PDFs and GIS slippy tiles. Community QQ Group: 450053762",
     "developerName": "Maiyulao CAD Contributors",
     "category": "Engineering",

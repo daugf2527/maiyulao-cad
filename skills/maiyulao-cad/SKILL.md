@@ -1,6 +1,6 @@
 ---
 name: maiyulao-cad
-description: Read, inspect, query, measure, render (JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD domain profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg and .dxf drawings using pure-Rust maiyulao-cad v11.0.0 (zero AutoCAD/ODA/Python required).
+description: CAD / AutoCAD DWG & DXF blueprint reader, BOM quantity takeoff, closed-room net area, fake-dimension QA audit, searchable vector PDF/SVG, RANSAC diff, and GIS tiles using ~21 MB pure-Rust maiyulao-cad v11.0.0 (zero AutoCAD/ODA/Python). QQ Group 450053762.
 ---
 
 # `maiyulao-cad` v11.0.0 — Agent-Native CAD Blueprint Reading SOP
