@@ -524,9 +524,7 @@ fn collect_xref_insert_boxes(
     let Some(xref) = xref_map.get(&ins.block_name.to_ascii_lowercase()).copied() else {
         return;
     };
-    let br_opt = parent_doc.block_records.get(&ins.block_name);
-    let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-    let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
+    let base_pt = cad_kernel::block_base_point(parent_doc, &ins.block_name);
 
     let child_xref_map: HashMap<String, &ResolvedXref> = xref
         .children
@@ -552,103 +550,105 @@ fn collect_xref_insert_boxes(
         })
         .unwrap_or_default();
 
-    let row_idxs: Vec<usize> = if rows > 1 { vec![0, rows - 1] } else { vec![0] };
-    let col_idxs: Vec<usize> = if cols > 1 { vec![0, cols - 1] } else { vec![0] };
-
     stack.push(ins.block_name.clone());
-    let base_pt = br_opt.map(|br| br.base_point).unwrap_or(acadrust::types::Vector3::ZERO);
     let insbase = xref.doc.header.model_space_insertion_base;
-    for &r in &row_idxs {
-        for &c in &col_idxs {
-            let eff_mat = parent_mat.mul(&Mat2D::from_insert_cell(
-                ins,
-                base_pt,
-                r as u16,
-                c as u16,
-                Some(insbase),
-            ));
+    let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+        ins,
+        base_pt,
+        Some(insbase),
+        cad_kernel::MAX_MINSERT_DIM,
+    );
+    for cell in corner_cells {
+        let ca = cell.mat2d();
+        let eff_mat = parent_mat.mul(&Mat2D {
+            a: ca[0],
+            b: ca[1],
+            c: ca[2],
+            d: ca[3],
+            tx: ca[4],
+            ty: ca[5],
+        });
 
-            for &xe in &msp_ents {
-                if !entity_is_visible(xe, &xref.layer_states) {
-                    continue;
+        for &xe in &msp_ents {
+            if !entity_is_visible(xe, &xref.layer_states) {
+                continue;
+            }
+            if let Some(sub_ins) = cad_kernel::as_insert(xe) {
+                if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
+                    let mut sub_out = Vec::new();
+                    collect_xref_insert_boxes(
+                        &xref.doc,
+                        sub_ins,
+                        &child_xref_map,
+                        eff_mat,
+                        cos_a,
+                        sin_a,
+                        do_rot,
+                        depth + 1,
+                        stack,
+                        &mut sub_out,
+                    );
+                    if !sub_out.is_empty() {
+                        out.extend(sub_out);
+                        continue;
+                    }
                 }
-                if let Some(sub_ins) = cad_kernel::as_insert(xe) {
-                    if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
-                        let mut sub_out = Vec::new();
-                        collect_xref_insert_boxes(
-                            &xref.doc,
-                            sub_ins,
-                            &child_xref_map,
-                            eff_mat,
-                            cos_a,
-                            sin_a,
-                            do_rot,
-                            depth + 1,
-                            stack,
-                            &mut sub_out,
-                        );
-                        if !sub_out.is_empty() {
-                            out.extend(sub_out);
+            }
+            if let Some((bx0, by0, bx1, by1)) = entity_bbox_rotated_indexed(
+                &xref.doc,
+                xe,
+                &xref_blk_bboxes,
+                Some(&xref_xclip),
+                1.0,
+                0.0,
+                false,
+            ) {
+                let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
+                let mut xmin = f64::INFINITY;
+                let mut ymin = f64::INFINITY;
+                let mut xmax = f64::NEG_INFINITY;
+                let mut ymax = f64::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    let (wx, wy) = eff_mat.apply(cx, cy);
+                    let (rx, ry) = if do_rot {
+                        rot_xy(wx, wy, cos_a, sin_a)
+                    } else {
+                        (wx, wy)
+                    };
+                    xmin = xmin.min(rx);
+                    ymin = ymin.min(ry);
+                    xmax = xmax.max(rx);
+                    ymax = ymax.max(ry);
+                }
+                if is_finite_box((xmin, ymin, xmax, ymax)) {
+                    let mut wb = (xmin, ymin, xmax, ymax);
+                    if let Some((cx0, cy0, cx1, cy1)) = xclip_box {
+                        let cpts = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)];
+                        let mut cxmin = f64::INFINITY;
+                        let mut cymin = f64::INFINITY;
+                        let mut cxmax = f64::NEG_INFINITY;
+                        let mut cymax = f64::NEG_INFINITY;
+                        for (px, py) in cpts {
+                            let (rx, ry) = if do_rot {
+                                rot_xy(px, py, cos_a, sin_a)
+                            } else {
+                                (px, py)
+                            };
+                            cxmin = cxmin.min(rx);
+                            cymin = cymin.min(ry);
+                            cxmax = cxmax.max(rx);
+                            cymax = cymax.max(ry);
+                        }
+                        let ix0 = wb.0.max(cxmin);
+                        let iy0 = wb.1.max(cymin);
+                        let ix1 = wb.2.min(cxmax);
+                        let iy1 = wb.3.min(cymax);
+                        if ix1 < ix0 || iy1 < iy0 {
                             continue;
                         }
+                        wb = (ix0, iy0, ix1, iy1);
                     }
-                }
-                if let Some((bx0, by0, bx1, by1)) = entity_bbox_rotated_indexed(
-                    &xref.doc,
-                    xe,
-                    &xref_blk_bboxes,
-                    Some(&xref_xclip),
-                    1.0,
-                    0.0,
-                    false,
-                ) {
-                    let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-                    let mut xmin = f64::INFINITY;
-                    let mut ymin = f64::INFINITY;
-                    let mut xmax = f64::NEG_INFINITY;
-                    let mut ymax = f64::NEG_INFINITY;
-                    for (cx, cy) in corners {
-                        let (wx, wy) = eff_mat.apply(cx, cy);
-                        let (rx, ry) = if do_rot {
-                            rot_xy(wx, wy, cos_a, sin_a)
-                        } else {
-                            (wx, wy)
-                        };
-                        xmin = xmin.min(rx);
-                        ymin = ymin.min(ry);
-                        xmax = xmax.max(rx);
-                        ymax = ymax.max(ry);
-                    }
-                    if is_finite_box((xmin, ymin, xmax, ymax)) {
-                        let mut wb = (xmin, ymin, xmax, ymax);
-                        if let Some((cx0, cy0, cx1, cy1)) = xclip_box {
-                            let cpts = [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)];
-                            let mut cxmin = f64::INFINITY;
-                            let mut cymin = f64::INFINITY;
-                            let mut cxmax = f64::NEG_INFINITY;
-                            let mut cymax = f64::NEG_INFINITY;
-                            for (px, py) in cpts {
-                                let (rx, ry) = if do_rot {
-                                    rot_xy(px, py, cos_a, sin_a)
-                                } else {
-                                    (px, py)
-                                };
-                                cxmin = cxmin.min(rx);
-                                cymin = cymin.min(ry);
-                                cxmax = cxmax.max(rx);
-                                cymax = cymax.max(ry);
-                            }
-                            let ix0 = wb.0.max(cxmin);
-                            let iy0 = wb.1.max(cymin);
-                            let ix1 = wb.2.min(cxmax);
-                            let iy1 = wb.3.min(cymax);
-                            if ix1 < ix0 || iy1 < iy0 {
-                                continue;
-                            }
-                            wb = (ix0, iy0, ix1, iy1);
-                        }
-                        out.push(wb);
-                    }
+                    out.push(wb);
                 }
             }
         }
@@ -729,7 +729,8 @@ struct RichBuildCtx<'a> {
     text_styles: HashMap<String, (f64, f64)>,
     text_style_fonts: HashMap<String, (String, String)>,
     xref_map: HashMap<String, &'a ResolvedXref>,
-    xclip_map: XClipMap,
+    xclip_index: crate::scene_ir::XClipIndex,
+    anno_active_scale_name: String,
     lt_by_handle: HashMap<Handle, String>,
     complex_linetypes: HashMap<String, &'a LineType>,
     merged_linetypes: HashMap<String, Vec<f64>>,
@@ -1690,8 +1691,14 @@ impl<'a> RichBuildCtx<'a> {
                 let old_lt_h = std::mem::replace(&mut self.lt_by_handle, child_lt_h);
                 let old_complex_lt = std::mem::replace(&mut self.complex_linetypes, child_complex_lt);
                 let old_xref_map = std::mem::replace(&mut self.xref_map, child_xref_map);
-                let old_xclip_map =
-                    std::mem::replace(&mut self.xclip_map, XClipMap::from_doc(&xref.doc));
+                let old_xclip_index = std::mem::replace(
+                    &mut self.xclip_index,
+                    crate::scene_ir::build_xclip_index(&xref.doc),
+                );
+                let old_anno_scale = std::mem::replace(
+                    &mut self.anno_active_scale_name,
+                    cad_enablers::document_annotation_scale(&xref.doc).name,
+                );
                 let old_proxy_banners = std::mem::replace(
                     &mut self.proxy_banners,
                     crate::cad_protocol::ProxyBannerRegistry::from_doc(&xref.doc),
@@ -1732,7 +1739,8 @@ impl<'a> RichBuildCtx<'a> {
                 self.lt_by_handle = old_lt_h;
                 self.complex_linetypes = old_complex_lt;
                 self.xref_map = old_xref_map;
-                self.xclip_map = old_xclip_map;
+                self.xclip_index = old_xclip_index;
+                self.anno_active_scale_name = old_anno_scale;
                 self.proxy_banners = old_proxy_banners;
                 self.global_lt_scale = old_lt_scale;
                 return;
@@ -1795,11 +1803,7 @@ impl<'a> RichBuildCtx<'a> {
             return;
         }
         let eff_layer: String =
-            if depth > 0 && (c.layer.is_empty() || c.layer == "0") && !parent_layer.is_empty() {
-                parent_layer.to_string()
-            } else {
-                c.layer.clone()
-            };
+            cad_kernel::effective_child_layer(&c.layer, parent_layer, depth).to_string();
         let eff_layer_lower = eff_layer.to_ascii_lowercase();
         if !self
             .layer_states
@@ -1816,6 +1820,26 @@ impl<'a> RichBuildCtx<'a> {
             if !cad_kernel::is_insert(e) && !lf.contains(&eff_layer_lower) {
                 return;
             }
+        }
+
+        // Annotative scale visibility & per-scale placement override shared with `scene_ir` & `inspect`.
+        let mut mat = mat;
+        let Some((anno_dx, anno_dy)) = crate::scene_ir::evaluate_entity_annotative_shift(
+            self.doc,
+            e,
+            self.anno_active_scale_name.as_str(),
+        ) else {
+            return;
+        };
+        if anno_dx != 0.0 || anno_dy != 0.0 {
+            mat = mat.mul(&Mat2D {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: anno_dx,
+                ty: anno_dy,
+            });
         }
 
         // Fast skip for `labels-json` text-only mode
@@ -3566,17 +3590,19 @@ impl<'a> RichBuildCtx<'a> {
             }
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let child_clip = if let Some((cx0, cy0, cx1, cy1)) =
-                    resolve_insert_xclip_wcs_indexed(self.doc, &self.xclip_map, ins)
+                let ins_bp = cad_kernel::block_base_point(self.doc, &ins.block_name);
+                let child_clip = if let Some((poly_world, inverted)) = self
+                    .xclip_index
+                    .world_polygon_for_insert(
+                        ins,
+                        (ins_bp.x, ins_bp.y),
+                        [mat.a, mat.b, mat.c, mat.d, mat.tx, mat.ty],
+                    )
                 {
-                    let c0 = mat.apply(cx0, cy0);
-                    let c1 = mat.apply(cx1, cy0);
-                    let c2 = mat.apply(cx1, cy1);
-                    let c3 = mat.apply(cx0, cy1);
                     let id = self.clips.len() as u32;
                     self.clips.push(ClipRegion {
-                        polygon_world: vec![[c0.0, c0.1], [c1.0, c1.1], [c2.0, c2.1], [c3.0, c3.1]],
-                        inverted: false,
+                        polygon_world: poly_world,
+                        inverted,
                         parent_clip: clip_id,
                     });
                     Some(id)
@@ -3584,29 +3610,33 @@ impl<'a> RichBuildCtx<'a> {
                     clip_id
                 };
 
-                let cols = (ins.column_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                let rows = (ins.row_count.max(1) as usize).min(crate::MAX_MINSERT_GRID);
-                for r in 0..rows {
-                    for cc in 0..cols {
-                        let sub_mat = mat.mul(&Mat2D::from_insert_cell(
-                            ins,
-                            acadrust::types::Vector3::ZERO,
-                            r as u16,
-                            cc as u16,
-                            None,
-                        ));
-                        self.visit_block(
-                            &ins.block_name,
-                            sub_mat,
-                            eff_color,
-                            &lt_name,
-                            &eff_layer,
-                            child_clip,
-                            cam,
-                            depth,
-                            stack,
-                        );
-                    }
+                let (se3_cells, _) = cad_kernel::expand_insert_cells_se3(
+                    ins,
+                    acadrust::types::Vector3::ZERO,
+                    None,
+                    cad_kernel::MAX_MINSERT_DIM,
+                );
+                for cell in se3_cells {
+                    let ca = cell.mat2d();
+                    let sub_mat = mat.mul(&Mat2D {
+                        a: ca[0],
+                        b: ca[1],
+                        c: ca[2],
+                        d: ca[3],
+                        tx: ca[4],
+                        ty: ca[5],
+                    });
+                    self.visit_block(
+                        &ins.block_name,
+                        sub_mat,
+                        eff_color,
+                        &lt_name,
+                        &eff_layer,
+                        child_clip,
+                        cam,
+                        depth,
+                        stack,
+                    );
                 }
 
                 // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD & render.rs)
@@ -3960,7 +3990,8 @@ pub fn build_rich_scene_ir_prepared<'a>(
         text_styles: build_text_style_map(doc),
         text_style_fonts: build_text_style_font_map(doc),
         xref_map,
-        xclip_map: prepared.xclip_map.clone(),
+        xclip_index: crate::scene_ir::build_xclip_index(doc),
+        anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle,
         complex_linetypes,
         merged_linetypes: linetypes,

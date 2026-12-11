@@ -1,17 +1,27 @@
-//! Single authoritative `EntityType::Insert` / `MINSERT` expander & protocol accessor.
+//! Single authoritative `EntityType::Insert` / `MINSERT` SE(3) expander & block-DAG walker.
 //!
-//! Enforces the P2 architectural invariant: across the entire Rust workspace,
-//! `expander.rs` is the ONLY production module that matches `EntityType::Insert(`.
-//! All scene builders, renderers, auditors, diff engines, domain packs, enablers,
-//! and sidecars consume [`as_insert`], [`is_insert`], [`expand_insert_cells`], and
-//! [`walk_insert_entities`] from this single source of truth.
+//! Enforces the architectural invariant: across the entire Rust workspace,
+//! `expander.rs` is the ONLY production module that matches `EntityType::Insert(`,
+//! iterates `MINSERT` grids (`row_count` x `column_count`), or resolves block definitions
+//! for `INSERT` expansion.
+//!
+//! All scene builders (`scene_ir`, `rich_ir`), inspectors (`inspect_engine`, `geometry_core`,
+//! `titleblock_tables`), auditors, domain packs, enablers, and sidecars consume
+//! [`as_insert`], [`is_insert`], [`expand_insert_cells_se3`], [`resolve_insert_block`],
+//! [`effective_child_layer`], and [`walk_entity_dag_with_mat4`] from this single source of truth.
 
+use crate::transform::Mat4;
 use acadrust::entities::{EntityType, Insert};
+use acadrust::tables::BlockRecord;
+use acadrust::types::Vector3;
 use acadrust::CadDocument;
 use std::collections::{HashMap, HashSet};
 
 /// Unified maximum nested `INSERT` recursion depth across every pipeline.
 pub const MAX_BLOCK_DEPTH: usize = 64;
+
+/// Unified maximum `MINSERT` row or column dimension across every pipeline.
+pub const MAX_MINSERT_DIM: u16 = 200;
 
 /// Layer visibility and style state resolved from `doc.layers`.
 #[derive(Clone, Debug)]
@@ -85,6 +95,16 @@ pub fn check_block_expand(
     BlockExpandGuard::Allow
 }
 
+/// Unified AutoCAD Layer `"0"` inheritance rule for entities inside blocks (`depth > 0`).
+#[inline]
+pub fn effective_child_layer<'a>(raw_layer: &'a str, parent_layer: &'a str, depth: usize) -> &'a str {
+    if depth > 0 && (raw_layer.is_empty() || raw_layer == "0") && !parent_layer.is_empty() {
+        parent_layer
+    } else {
+        raw_layer
+    }
+}
+
 /// Single workspace accessor extracting `&Insert` from an `EntityType`.
 #[inline]
 pub fn as_insert(entity: &EntityType) -> Option<&Insert> {
@@ -100,7 +120,124 @@ pub fn is_insert(entity: &EntityType) -> bool {
     as_insert(entity).is_some()
 }
 
-/// Single expanded cell of an `INSERT` / `MINSERT` grid (`row_count x column_count`).
+/// Canonical block-record lookup by name.
+#[inline]
+pub fn resolve_block_record<'a>(doc: &'a CadDocument, block_name: &str) -> Option<&'a BlockRecord> {
+    if block_name.is_empty() {
+        return None;
+    }
+    doc.block_records.get(block_name)
+}
+
+/// Canonical block-record lookup for an `INSERT` entity.
+#[inline]
+pub fn resolve_insert_block<'a>(doc: &'a CadDocument, ins: &Insert) -> Option<&'a BlockRecord> {
+    resolve_block_record(doc, &ins.block_name)
+}
+
+/// Canonical block `base_point` lookup (`Vector3::ZERO` when block is missing).
+#[inline]
+pub fn block_base_point(doc: &CadDocument, block_name: &str) -> Vector3 {
+    resolve_block_record(doc, block_name)
+        .map(|br| br.base_point)
+        .unwrap_or(Vector3::ZERO)
+}
+
+/// Clamped `(rows, cols, truncated)` dimensions for an `INSERT` / `MINSERT` grid.
+#[inline]
+pub fn minsert_grid_dims(ins: &Insert, max_dim: u16) -> (u16, u16, bool) {
+    let cap = max_dim.max(1);
+    let raw_rows = ins.row_count.max(1);
+    let raw_cols = ins.column_count.max(1);
+    let truncated = raw_rows > cap || raw_cols > cap;
+    (raw_rows.min(cap), raw_cols.min(cap), truncated)
+}
+
+/// Unclamped saturating cell count `row_count * column_count` for OOM preflight estimation.
+#[inline]
+pub fn minsert_raw_cell_count(ins: &Insert) -> u64 {
+    (ins.column_count.max(1) as u64).saturating_mul(ins.row_count.max(1) as u64)
+}
+
+/// O(1) corner cells (`{0, rows-1} x {0, cols-1}`) of an `INSERT` / `MINSERT` grid for exact
+/// convex bounding-box projection without enumerating interior grid cells.
+pub fn expand_insert_corner_cells_se3(
+    ins: &Insert,
+    base_pt: Vector3,
+    xref_insbase: Option<Vector3>,
+    max_dim: u16,
+) -> (Vec<InsertCellSe3>, bool) {
+    let (rows, cols, truncated) = minsert_grid_dims(ins, max_dim);
+    let row_idxs: &[u16] = if rows > 1 { &[0, rows - 1] } else { &[0] };
+    let col_idxs: &[u16] = if cols > 1 { &[0, cols - 1] } else { &[0] };
+    let mut out = Vec::with_capacity(row_idxs.len() * col_idxs.len());
+    for &r in row_idxs {
+        for &c in col_idxs {
+            let mat4 = Mat4::from_insert_cell(ins, base_pt, r, c, xref_insbase);
+            let (ox, oy) = mat4.apply_xy(base_pt.x, base_pt.y);
+            out.push(InsertCellSe3 {
+                row: r,
+                col: c,
+                mat4,
+                cell_origin: [ox, oy],
+            });
+        }
+    }
+    (out, truncated)
+}
+
+/// Single expanded SE(3) cell of an `INSERT` / `MINSERT` grid (`row_count x column_count`).
+#[derive(Debug, Clone, Copy)]
+pub struct InsertCellSe3 {
+    pub row: u16,
+    pub col: u16,
+    /// Full SE(3) homogeneous matrix mapping block-definition local `(x, y, z)` to parent space,
+    /// honoring 3D OCS `normal` (Arbitrary Axis Algorithm), elevation, negative mirror scales,
+    /// rotation, `BlockRecord.base_point`, XREF `$INSBASE`, and MINSERT row/column spacing.
+    pub mat4: Mat4,
+    /// Transformed cell origin `(base_point)` in parent 2D space.
+    pub cell_origin: [f64; 2],
+}
+
+impl InsertCellSe3 {
+    /// Extract the projected 2D affine `[a, b, c, d, tx, ty]` from `mat4`.
+    #[inline]
+    pub fn mat2d(&self) -> [f64; 6] {
+        self.mat4.to_affine2d()
+    }
+}
+
+/// Single authoritative SE(3) `INSERT` / `MINSERT` grid expansion.
+///
+/// Returns `(cells, truncated)` where `truncated == true` iff `row_count > max_dim` or
+/// `column_count > max_dim`. Every pipeline (`scene_ir`, `rich_ir`, `inspect_engine`,
+/// `geometry_core`, `titleblock_tables`, domain analyzers) MUST call this function rather than
+/// hand-rolling `row_count`/`column_count` loops or 2D `sin/cos` formulas.
+pub fn expand_insert_cells_se3(
+    ins: &Insert,
+    base_pt: Vector3,
+    xref_insbase: Option<Vector3>,
+    max_dim: u16,
+) -> (Vec<InsertCellSe3>, bool) {
+    let (rows, cols, truncated) = minsert_grid_dims(ins, max_dim);
+    let cap = (rows as usize).saturating_mul(cols as usize);
+    let mut out = Vec::with_capacity(cap);
+    for r in 0..rows {
+        for c in 0..cols {
+            let mat4 = Mat4::from_insert_cell(ins, base_pt, r, c, xref_insbase);
+            let (ox, oy) = mat4.apply_xy(base_pt.x, base_pt.y);
+            out.push(InsertCellSe3 {
+                row: r,
+                col: c,
+                mat4,
+                cell_origin: [ox, oy],
+            });
+        }
+    }
+    (out, truncated)
+}
+
+/// Single expanded 2D cell of an `INSERT` / `MINSERT` grid (projected from [`InsertCellSe3`]).
 #[derive(Debug, Clone, Copy)]
 pub struct InsertCellTransform {
     pub row: usize,
@@ -111,51 +248,25 @@ pub struct InsertCellTransform {
     pub cell_origin: [f64; 2],
 }
 
-/// Compute all deterministic `MINSERT` / `INSERT` local-to-parent 2D affine transforms,
-/// honoring `BlockRecord.base_point`, `x_scale`/`y_scale`, `rotation`, and `row/column` spacing.
+/// Convenience 2D projection of [`expand_insert_cells_se3`] capped to `max_cells` total cells.
 pub fn expand_insert_cells(
     doc: &CadDocument,
     ins: &Insert,
     max_cells: usize,
 ) -> Vec<InsertCellTransform> {
-    let base_pt = doc
-        .block_records
-        .get(&ins.block_name)
-        .map(|br| (br.base_point.x, br.base_point.y))
-        .unwrap_or((0.0, 0.0));
-    let rows = (ins.row_count.max(1) as usize).min(max_cells.max(1));
-    let cols = (ins.column_count.max(1) as usize).min(max_cells.max(1));
-    let cap = rows.saturating_mul(cols).min(max_cells.max(1));
-    let mut out = Vec::with_capacity(cap);
-
-    let (sr, cr) = ins.rotation.sin_cos();
-    let sx = ins.x_scale();
-    let sy = ins.y_scale();
-    let a = cr * sx;
-    let b = -sr * sy;
-    let c = sr * sx;
-    let d = cr * sy;
-
-    'outer: for r in 0..rows {
-        for col in 0..cols {
-            if out.len() >= cap {
-                break 'outer;
-            }
-            let ox_local = (col as f64) * ins.column_spacing;
-            let oy_local = (r as f64) * ins.row_spacing;
-            let cell_x = ins.insert_point.x + cr * ox_local - sr * oy_local;
-            let cell_y = ins.insert_point.y + sr * ox_local + cr * oy_local;
-            let tx = cell_x - (a * base_pt.0 + b * base_pt.1);
-            let ty = cell_y - (c * base_pt.0 + d * base_pt.1);
-            out.push(InsertCellTransform {
-                row: r,
-                col,
-                mat2d: [a, b, c, d, tx, ty],
-                cell_origin: [cell_x, cell_y],
-            });
-        }
-    }
-    out
+    let base_pt = block_base_point(doc, &ins.block_name);
+    let dim_cap = (max_cells.max(1).min(MAX_MINSERT_DIM as usize)) as u16;
+    let (se3_cells, _) = expand_insert_cells_se3(ins, base_pt, None, dim_cap);
+    se3_cells
+        .into_iter()
+        .take(max_cells.max(1))
+        .map(|cell| InsertCellTransform {
+            row: cell.row as usize,
+            col: cell.col as usize,
+            mat2d: cell.mat2d(),
+            cell_origin: cell.cell_origin,
+        })
+        .collect()
 }
 
 /// Compose two 2D affine matrices `[a, b, c, d, tx, ty]`: `parent * child`.
@@ -171,8 +282,130 @@ pub fn compose_mat2d(parent: [f64; 6], child: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-/// Deterministically walk child entities of an `Insert` (expanding MINSERT grids, applying
-/// block `base_point`, enforcing `max_depth` and case-insensitive cycle detection).
+/// Options controlling the single canonical DAG block traversal.
+#[derive(Clone, Copy, Debug)]
+pub struct DagWalkOpts {
+    pub max_depth: usize,
+    pub max_entities: usize,
+    pub max_minsert_dim: u16,
+}
+
+impl Default for DagWalkOpts {
+    fn default() -> Self {
+        Self {
+            max_depth: MAX_BLOCK_DEPTH,
+            max_entities: 200_000,
+            max_minsert_dim: MAX_MINSERT_DIM,
+        }
+    }
+}
+
+/// Single authoritative SE(3) DAG walker over entities and nested `INSERT` / `MINSERT` blocks.
+///
+/// Handles layer `"0"` inheritance, visibility filtering, block cycle & depth guards,
+/// `BlockRecord.base_point`, 3D OCS normals via Arbitrary Axis Algorithm, and `MINSERT` grids
+/// in one single place.
+pub fn walk_entity_dag_with_mat4<'a, F>(
+    doc: &'a CadDocument,
+    ents: &[&'a EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    root_mat: Mat4,
+    opts: DagWalkOpts,
+    visitor: &mut F,
+) where
+    F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
+{
+    fn rec<'a, F>(
+        doc: &'a CadDocument,
+        e: &'a EntityType,
+        layer_states: &HashMap<String, LayerState>,
+        mat: Mat4,
+        parent_layer: &str,
+        depth: usize,
+        opts: DagWalkOpts,
+        stack: &mut Vec<String>,
+        seen: &mut usize,
+        visitor: &mut F,
+    ) where
+        F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
+    {
+        if depth > opts.max_depth || *seen >= opts.max_entities {
+            return;
+        }
+        let eff_ly = effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        *seen += 1;
+        visitor(doc, e, &mat, eff_ly, depth);
+
+        if let Some(ins) = as_insert(e) {
+            if depth < opts.max_depth
+                && check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow
+            {
+                if let Some(br) = resolve_insert_block(doc, ins) {
+                    let (cells, _) =
+                        expand_insert_cells_se3(ins, br.base_point, None, opts.max_minsert_dim);
+                    stack.push(ins.block_name.clone());
+                    for cell in cells {
+                        if *seen >= opts.max_entities {
+                            break;
+                        }
+                        let child_mat = mat.mul(&cell.mat4);
+                        for &bh in &br.entity_handles {
+                            if *seen >= opts.max_entities {
+                                break;
+                            }
+                            if let Some(be) = doc.get_entity(bh) {
+                                rec(
+                                    doc,
+                                    be,
+                                    layer_states,
+                                    child_mat,
+                                    eff_ly,
+                                    depth + 1,
+                                    opts,
+                                    stack,
+                                    seen,
+                                    visitor,
+                                );
+                            }
+                        }
+                    }
+                    stack.pop();
+                }
+            }
+        }
+    }
+
+    let mut stack: Vec<String> = Vec::with_capacity(opts.max_depth + 2);
+    let mut seen = 0usize;
+    for &e in ents {
+        if seen >= opts.max_entities {
+            break;
+        }
+        rec(
+            doc,
+            e,
+            layer_states,
+            root_mat,
+            "",
+            0,
+            opts,
+            &mut stack,
+            &mut seen,
+            visitor,
+        );
+    }
+}
+
+/// Deterministically walk direct child entities of one `Insert` (expanding MINSERT grids via
+/// [`expand_insert_cells_se3`], applying `base_point`, enforcing `max_depth` and cycle detection).
 #[allow(clippy::too_many_arguments)]
 pub fn walk_insert_entities<'a, F>(
     doc: &'a CadDocument,
@@ -194,13 +427,9 @@ pub fn walk_insert_entities<'a, F>(
     if !visited_blocks.insert(key_up.clone()) {
         return;
     }
-    if let Some(blk) = doc.block_records.get(&ins.block_name) {
+    if let Some(blk) = resolve_insert_block(doc, ins) {
         let cells = expand_insert_cells(doc, ins, max_cells);
-        let eff_parent_layer = if ins.common.layer.is_empty() || ins.common.layer == "0" {
-            parent_layer
-        } else {
-            ins.common.layer.as_str()
-        };
+        let eff_parent_layer = effective_child_layer(ins.common.layer.as_str(), parent_layer, depth + 1);
         for cell in cells {
             let child_mat = compose_mat2d(parent_mat, cell.mat2d);
             for &eh in &blk.entity_handles {
@@ -234,11 +463,29 @@ mod tests {
         let ent = EntityType::Insert(ins);
         assert!(is_insert(&ent));
         let ins_ref = as_insert(&ent).unwrap();
+        let (se3, trunc) = expand_insert_cells_se3(ins_ref, Vector3::ZERO, None, MAX_MINSERT_DIM);
+        assert!(!trunc);
+        assert_eq!(se3.len(), 6);
+        assert!((se3[5].cell_origin[0] - 180.0).abs() < 1e-6);
+        assert!((se3[5].cell_origin[1] - 250.0).abs() < 1e-6);
+
         let cells = expand_insert_cells(&doc, ins_ref, 64);
         assert_eq!(cells.len(), 6);
         assert!((cells[5].cell_origin[0] - 180.0).abs() < 1e-6);
         assert!((cells[5].cell_origin[1] - 250.0).abs() < 1e-6);
         let _ = doc.add_entity(ent);
+    }
+
+    #[test]
+    fn test_se3_flipped_ocs_normal_minsert_cell() {
+        let mut ins = Insert::new("MIRROR_BLK", Vector3::new(10.0, 20.0, 0.0));
+        ins.normal = Vector3::new(0.0, 0.0, -1.0);
+        let (cells, _) = expand_insert_cells_se3(&ins, Vector3::ZERO, None, MAX_MINSERT_DIM);
+        assert_eq!(cells.len(), 1);
+        // Under OCS normal (0,0,-1), local (+5, +3) maps to (-15, +23) in WCS
+        let p = cells[0].mat4.apply_xy(5.0, 3.0);
+        assert!((p.0 - (-15.0)).abs() < 1e-9);
+        assert!((p.1 - 23.0).abs() < 1e-9);
     }
 
     #[test]

@@ -195,63 +195,35 @@ pub(crate) fn extract_grid_tables_rs(
                 if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
                     return;
                 }
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
+                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                     if br.entity_handles.len() <= 4000 {
-                        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                        let gcr = ins.rotation.cos();
-                        let gsr = ins.rotation.sin();
-                        let sx = mir * ins.x_scale();
-                        let sy = ins.y_scale();
-                        let eff_rot = mir * ins.rotation;
-                        let cr = eff_rot.cos();
-                        let sr = eff_rot.sin();
-                        let bp = br.base_point;
-                        let la = cr * sx;
-                        let lb = -sr * sy;
-                        let lc = sr * sx;
-                        let ld = cr * sy;
-                        let [pa, pb, pc, pd, ptx, pty] = parent_mat;
-                        let rows = (ins.row_count.max(1) as usize).min(200);
-                        let cols = (ins.column_count.max(1) as usize).min(200);
+                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                            ins,
+                            br.base_point,
+                            None,
+                            cad_kernel::MAX_MINSERT_DIM,
+                        );
                         stack.push(ins.block_name.clone());
-                        for r in 0..rows {
-                            for c in 0..cols {
-                                if r * cols + c >= 2500 {
-                                    break;
-                                }
-                                let gx = (c as f64) * ins.column_spacing;
-                                let gy = (r as f64) * ins.row_spacing;
-                                let ix = mir * (ins.insert_point.x + gx * gcr - gy * gsr);
-                                let iy = ins.insert_point.y + gx * gsr + gy * gcr;
-                                let ltx = ix - (la * bp.x + lb * bp.y);
-                                let lty = iy - (lc * bp.x + ld * bp.y);
-                                let next_mat = [
-                                    pa * la + pb * lc,
-                                    pa * lb + pb * ld,
-                                    pc * la + pd * lc,
-                                    pc * lb + pd * ld,
-                                    pa * ltx + pb * lty + ptx,
-                                    pc * ltx + pd * lty + pty,
-                                ];
-                                for &bh in &br.entity_handles {
-                                    if let Some(be) = doc.get_entity(bh) {
-                                        collect_ortho_recursive(
-                                            doc,
-                                            be,
-                                            layer_states,
-                                            next_mat,
-                                            eff_ly,
-                                            default_min_len,
-                                            do_rot,
-                                            cos_a,
-                                            sin_a,
-                                            depth + 1,
-                                            stack,
-                                            text_filter,
-                                            out,
-                                            out_oblique,
-                                        );
-                                    }
+                        for cell in cells.into_iter().take(2500) {
+                            let next_mat = cad_kernel::compose_mat2d(parent_mat, cell.mat2d());
+                            for &bh in &br.entity_handles {
+                                if let Some(be) = doc.get_entity(bh) {
+                                    collect_ortho_recursive(
+                                        doc,
+                                        be,
+                                        layer_states,
+                                        next_mat,
+                                        eff_ly,
+                                        default_min_len,
+                                        do_rot,
+                                        cos_a,
+                                        sin_a,
+                                        depth + 1,
+                                        stack,
+                                        text_filter,
+                                        out,
+                                        out_oblique,
+                                    );
                                 }
                             }
                         }

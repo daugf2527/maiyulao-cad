@@ -16,8 +16,12 @@ pub use canonical_scene::{
     CanonicalVisualStyle,
 };
 pub use expander::{
-    as_insert, build_layer_states, check_block_expand, expand_insert_cells, is_insert,
-    walk_insert_entities, BlockExpandGuard, InsertCellTransform, LayerState, MAX_BLOCK_DEPTH,
+    as_insert, block_base_point, build_layer_states, check_block_expand, compose_mat2d,
+    effective_child_layer, expand_insert_cells, expand_insert_cells_se3,
+    expand_insert_corner_cells_se3, is_insert, minsert_grid_dims, minsert_raw_cell_count,
+    resolve_block_record, resolve_insert_block, walk_entity_dag_with_mat4, walk_insert_entities,
+    BlockExpandGuard, DagWalkOpts, InsertCellSe3, InsertCellTransform, LayerState, MAX_BLOCK_DEPTH,
+    MAX_MINSERT_DIM,
 };
 pub use format_units::{
     detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, DeclaredUnitVote,

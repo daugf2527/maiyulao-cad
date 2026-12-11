@@ -912,7 +912,7 @@ pub fn extract_protocol_title_block(
         if !crate::entity_is_visible(e, layer_states) {
             continue;
         }
-        let Some(br) = doc.block_records.get(&ins.block_name) else {
+        let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
             continue;
         };
 

@@ -309,6 +309,47 @@ def check_p2() -> list[str]:
             insert_files.append(str(p.relative_to(REPO)))
     if len(insert_files) > 1:
         errors.append(f"[P2-INSERT] EntityType::Insert( found in {len(insert_files)} prod files (>1): {insert_files}")
+
+    # Anti-bypass P2 parity guards: forbid hand-rolled MINSERT expansion loops, direct
+    # `block_records.get(&ins.block_name)`, and hand-rolled 2D INSERT affine matrices outside cad-kernel.
+    minsert_loop_re = re.compile(r"\b(?:ins|sub|sub_ins)\.(?:row_count|column_count)\b.*\.min\(")
+    raw_blk_lookup_re = re.compile(r"block_records\.get\(&?(?:ins|sub|insert)\.block_name\)")
+    handrolled_mat_re = re.compile(r"let\s+eff_rot\s*=\s*mir\s*\*\s*(?:ins|sub)\.rotation\s*;")
+    canonical_callers: set[str] = set()
+
+    for p in sorted((REPO / "rust").rglob("*.rs")):
+        sp = str(p)
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs"):
+            continue
+        rel = str(p.relative_to(REPO))
+        prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
+        is_expander = rel == "rust/crates/cad-kernel/src/expander.rs"
+        for ln, code in prod_lines:
+            if not is_expander:
+                if minsert_loop_re.search(code):
+                    errors.append(f"[P2-MINSERT-LOOP] {rel}:{ln} hand-rolls clamped MINSERT loop outside expander.rs")
+                if raw_blk_lookup_re.search(code):
+                    errors.append(f"[P2-INSERT-BLOCK-LOOKUP] {rel}:{ln} bypasses cad_kernel::resolve_insert_block")
+                if handrolled_mat_re.search(code):
+                    errors.append(f"[P2-HANDROLLED-INSERT-MAT] {rel}:{ln} hand-rolls 2D INSERT affine matrix outside cad-kernel")
+            if not rel.startswith("rust/crates/cad-kernel/") and "CanonicalScene" in code:
+                canonical_callers.add(rel)
+
+    if len(canonical_callers) < 2:
+        errors.append(
+            f"[P2-CANONICAL-LIVE] CanonicalScene must be wired in >= 2 prod modules (scene_ir + rich_ir), found {sorted(canonical_callers)}"
+        )
+
+    # Verify rich_ir and inspect_engine consume shared polygonal XClipIndex & annotative evaluator
+    for rel in ("rich_ir/normalize.rs", "inspect_engine.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "evaluate_entity_annotative_shift" not in prod_text:
+                errors.append(f"[P2-PARITY-ANNO] {rel} must consume scene_ir::evaluate_entity_annotative_shift")
+            if "world_polygon_for_insert" not in prod_text:
+                errors.append(f"[P2-PARITY-XCLIP] {rel} must consume scene_ir::XClipIndex::world_polygon_for_insert")
+
     return errors
 
 

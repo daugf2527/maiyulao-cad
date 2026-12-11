@@ -582,7 +582,7 @@ pub fn detect_ucs_deg(
                     }
                 }
                 if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
-                    if let Some(br) = doc.block_records.get(&ins.block_name) {
+                    if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                         stack.push(ins.block_name.clone());
                         for &h in &br.entity_handles {
                             if vis_rots.len() >= 2048 {
@@ -1375,10 +1375,6 @@ pub(crate) fn transform_insert_local_box_rotated(
     if !do_rot {
         return transform_insert_local_box(doc, ins, blk_box, xclip_map);
     }
-    let cols = ins.column_count.max(1).min(200) as usize;
-    let rows = ins.row_count.max(1).min(200) as usize;
-    let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
-    let row_idxs: &[usize] = if rows > 1 { &[0, rows - 1] } else { &[0] };
 
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
@@ -1387,25 +1383,20 @@ pub(crate) fn transform_insert_local_box_rotated(
     let mut any = false;
 
     if let Some((bx0, by0, bx1, by1)) = blk_box {
-        let base_pt = doc
-            .block_records
-            .get(&ins.block_name)
-            .map(|br| br.base_point)
-            .unwrap_or(acadrust::types::Vector3::ZERO);
+        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+        let (corner_cells, _) =
+            cad_kernel::expand_insert_corner_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-        for &r in row_idxs {
-            for &c in col_idxs {
-                let m = crate::transform::Mat4::from_insert_cell(ins, base_pt, r as u16, c as u16, None);
-                for &(lx, ly) in &corners {
-                    let (wx, wy) = m.apply_xy(lx, ly);
-                    let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
-                    if rx.is_finite() && ry.is_finite() {
-                        xmin = xmin.min(rx);
-                        ymin = ymin.min(ry);
-                        xmax = xmax.max(rx);
-                        ymax = ymax.max(ry);
-                        any = true;
-                    }
+        for cell in corner_cells {
+            for &(lx, ly) in &corners {
+                let (wx, wy) = cell.mat4.apply_xy(lx, ly);
+                let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
+                if rx.is_finite() && ry.is_finite() {
+                    xmin = xmin.min(rx);
+                    ymin = ymin.min(ry);
+                    xmax = xmax.max(rx);
+                    ymax = ymax.max(ry);
+                    any = true;
                 }
             }
         }
@@ -1478,11 +1469,6 @@ pub(crate) fn transform_insert_local_box(
     blk_box: Option<(f64, f64, f64, f64)>,
     xclip_map: Option<&XClipMap>,
 ) -> Option<(f64, f64, f64, f64)> {
-    let cols = ins.column_count.max(1).min(200) as usize;
-    let rows = ins.row_count.max(1).min(200) as usize;
-    let col_idxs: &[usize] = if cols > 1 { &[0, cols - 1] } else { &[0] };
-    let row_idxs: &[usize] = if rows > 1 { &[0, rows - 1] } else { &[0] };
-
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -1490,24 +1476,19 @@ pub(crate) fn transform_insert_local_box(
     let mut any = false;
 
     if let Some((bx0, by0, bx1, by1)) = blk_box {
-        let base_pt = doc
-            .block_records
-            .get(&ins.block_name)
-            .map(|br| br.base_point)
-            .unwrap_or(acadrust::types::Vector3::ZERO);
+        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+        let (corner_cells, _) =
+            cad_kernel::expand_insert_corner_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-        for &r in row_idxs {
-            for &c in col_idxs {
-                let m = crate::transform::Mat4::from_insert_cell(ins, base_pt, r as u16, c as u16, None);
-                for &(lx, ly) in &corners {
-                    let (wx, wy) = m.apply_xy(lx, ly);
-                    if wx.is_finite() && wy.is_finite() {
-                        xmin = xmin.min(wx);
-                        ymin = ymin.min(wy);
-                        xmax = xmax.max(wx);
-                        ymax = ymax.max(wy);
-                        any = true;
-                    }
+        for cell in corner_cells {
+            for &(lx, ly) in &corners {
+                let (wx, wy) = cell.mat4.apply_xy(lx, ly);
+                if wx.is_finite() && wy.is_finite() {
+                    xmin = xmin.min(wx);
+                    ymin = ymin.min(wy);
+                    xmax = xmax.max(wx);
+                    ymax = ymax.max(wy);
+                    any = true;
                 }
             }
         }
@@ -1744,13 +1725,13 @@ pub(crate) fn transform_spatial_filter_wcs(
     sf: &acadrust::objects::SpatialFilter,
     ins: &acadrust::entities::Insert,
 ) -> Option<(f64, f64, f64, f64)> {
-    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let sx = mir * ins.x_scale();
-    let sy = ins.y_scale();
-    let eff_rot = mir * ins.rotation;
-    let cr = eff_rot.cos();
-    let sr = eff_rot.sin();
-    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
+    let cell_m = crate::transform::Mat4::from_insert_cell(
+        ins,
+        acadrust::types::Vector3::ZERO,
+        0,
+        0,
+        None,
+    );
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -1769,10 +1750,7 @@ pub(crate) fn transform_spatial_filter_wcs(
             .clip_bound_transform
             .transform_point(acadrust::types::Vector3::new(px, py, 0.0));
         let p_blk = sf.inverse_block_transform.transform_point(p_ref);
-        let tx = p_blk.x * sx;
-        let ty = p_blk.y * sy;
-        let wx = ix + tx * cr - ty * sr;
-        let wy = iy + tx * sr + ty * cr;
+        let (wx, wy) = cell_m.apply_xy(p_blk.x, p_blk.y);
         xmin = xmin.min(wx);
         ymin = ymin.min(wy);
         xmax = xmax.max(wx);
@@ -1805,9 +1783,10 @@ pub(crate) fn resolve_insert_xclip_wcs(
     let is_inverted = iter_objects_deterministic(doc).into_iter().any(|obj| {
         if let ObjectType::Dictionary(d) = obj {
             d.owner == sf.handle
-                && d.entries
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP"))
+                && d.entries.iter().any(|(k, xh)| {
+                    k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP")
+                        && crate::scene_ir::is_xrec_roundtrip_inverted(doc, *xh)
+                })
         } else {
             false
         }
@@ -1834,34 +1813,13 @@ pub(crate) fn expand_insert_boxes_rec(
     if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
         return;
     }
-    let Some(br) = doc.block_records.get(&ins.block_name) else {
+    let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
         return;
     };
-    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-    let sx = mir * ins.x_scale();
-    let sy = ins.y_scale();
-    let eff_rot = mir * ins.rotation;
-    let cr = eff_rot.cos();
-    let sr = eff_rot.sin();
-    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-    let bp = br.base_point;
-    // Local block transform: p' = R(rot) * S(sx, sy) * (p - base_point) + (ix, iy)
-    let la = cr * sx;
-    let lb = -sr * sy;
-    let lc = sr * sx;
-    let ld = cr * sy;
-    let ltx = ix - (la * bp.x + lb * bp.y);
-    let lty = iy - (lc * bp.x + ld * bp.y);
-    // Compose parent_mat * local_mat
+    let local_mat =
+        crate::transform::Mat4::from_insert_cell(ins, br.base_point, 0, 0, None).to_affine2d();
     let [pa, pb, pc, pd, ptx, pty] = parent_mat;
-    let cur = [
-        pa * la + pb * lc,
-        pa * lb + pb * ld,
-        pc * la + pd * lc,
-        pc * lb + pd * ld,
-        pa * ltx + pb * lty + ptx,
-        pc * ltx + pd * lty + pty,
-    ];
+    let cur = cad_kernel::compose_mat2d(parent_mat, local_mat);
     let xform = |lx: f64, ly: f64| -> (f64, f64) {
         let wx = cur[0] * lx + cur[1] * ly + cur[4];
         let wy = cur[2] * lx + cur[3] * ly + cur[5];
@@ -2560,7 +2518,7 @@ pub(crate) fn exact_insert_bbox_mat4(
     if depth >= MAX_BLOCK_DEPTH || *leaf_budget == 0 {
         return None;
     }
-    let br = doc.block_records.get(&ins.block_name)?;
+    let br = cad_kernel::resolve_insert_block(doc, ins)?;
     if br.flags.is_xref {
         return None;
     }
@@ -2569,9 +2527,8 @@ pub(crate) fn exact_insert_bbox_mat4(
         return None;
     }
 
-    let cols = ins.column_count.max(1).min(200) as usize;
-    let rows = ins.row_count.max(1).min(200) as usize;
-    if cols.saturating_mul(rows) > 16 || br.entity_handles.len() > *leaf_budget {
+    let (rows, cols, _) = cad_kernel::minsert_grid_dims(ins, cad_kernel::MAX_MINSERT_DIM);
+    if (cols as usize).saturating_mul(rows as usize) > 16 || br.entity_handles.len() > *leaf_budget {
         visiting.remove(&key);
         return None;
     }
@@ -2608,16 +2565,11 @@ pub(crate) fn exact_insert_bbox_mat4(
         }};
     }
 
-    for r in 0..rows {
-        for c in 0..cols {
-            let cell_m = parent_mat.child_insert_matrix(
-                ins,
-                br.base_point,
-                r as u16,
-                c as u16,
-                None,
-            );
-            for h in &br.entity_handles {
+    let (cells, _) =
+        cad_kernel::expand_insert_cells_se3(ins, br.base_point, None, cad_kernel::MAX_MINSERT_DIM);
+    for cell in cells {
+        let cell_m = parent_mat.mul(&cell.mat4);
+        for h in &br.entity_handles {
                 if *leaf_budget == 0 {
                     overflowed = true;
                     break;
@@ -2759,10 +2711,6 @@ pub(crate) fn exact_insert_bbox_mat4(
                 break;
             }
         }
-        if overflowed {
-            break;
-        }
-    }
     visiting.remove(&key);
     if overflowed || !any {
         return None;

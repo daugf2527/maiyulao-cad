@@ -90,7 +90,7 @@ pub fn estimate_expanded_entities(doc: &CadDocument) -> u64 {
         match e {
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
-                let reps = (ins.column_count.max(1) as u64).saturating_mul(ins.row_count.max(1) as u64);
+                let reps = cad_kernel::minsert_raw_cell_count(ins);
                 let (per, hit_limit) = block_cost(doc, &ins.block_name, depth, memo, stack);
                 let cost = 1u64
                     .saturating_add(reps.saturating_mul(per))

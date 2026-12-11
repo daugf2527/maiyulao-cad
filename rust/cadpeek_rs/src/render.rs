@@ -691,36 +691,6 @@ impl Mat2D {
         }
     }
 
-    #[inline]
-    pub(crate) fn from_mat4(m: &crate::transform::Mat4) -> Self {
-        let a = m.to_affine2d();
-        Self {
-            a: a[0],
-            b: a[1],
-            c: a[2],
-            d: a[3],
-            tx: a[4],
-            ty: a[5],
-        }
-    }
-
-    #[inline]
-    pub(crate) fn from_insert_cell(
-        ins: &acadrust::entities::Insert,
-        block_base_point: acadrust::types::Vector3,
-        row_idx: u16,
-        col_idx: u16,
-        xref_insbase: Option<acadrust::types::Vector3>,
-    ) -> Self {
-        Self::from_mat4(&crate::transform::Mat4::from_insert_cell(
-            ins,
-            block_base_point,
-            row_idx,
-            col_idx,
-            xref_insbase,
-        ))
-    }
-
     pub(crate) fn scale_est(&self) -> f64 {
         let sx = self.a.hypot(self.c);
         let sy = self.b.hypot(self.d);

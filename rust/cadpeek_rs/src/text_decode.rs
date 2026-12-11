@@ -136,7 +136,7 @@ impl DrawingScaleContext {
                         }
                     }
                     if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
-                        if let Some(br) = doc.block_records.get(&ins.block_name) {
+                        if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                             let child_s = scale_est
                                 * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
                             stack.push(ins.block_name.clone());
@@ -319,7 +319,7 @@ pub(crate) fn resolve_effective_block_name_rs(
             return (name, true);
         }
     }
-    if let Some(br) = doc.block_records.get(&ins.block_name) {
+    if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
         if let Some(def_h) = doc.dynamic_block_definition(br.handle) {
             if let Some(name) = find_name_by_handle(def_h) {
                 return (name, true);

@@ -7,13 +7,10 @@
 //! - Attribute entity parent-OCS transform: `M_att = M_parent * M_OCS(N_att)` (while constant `ATTDEF`
 //!   definitions live in block-local space and receive `M_child * M_OCS(N_attdef)`).
 
-use std::collections::HashMap;
-
 use acadrust::entities::Insert;
 use acadrust::types::Vector3;
-use acadrust::{CadDocument, EntityType};
 
-use crate::expander::{as_insert, check_block_expand, BlockExpandGuard, LayerState};
+pub use crate::expander::{walk_entity_dag_with_mat4, DagWalkOpts};
 
 /// Row-major 4x4 homogeneous affine matrix (`m[row * 4 + col]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -456,136 +453,6 @@ impl Mat4 {
 pub fn ocs_to_wcs_2d(normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
     let p = Mat4::from_ocs_arbitrary_axis(normal).transform_point(Vector3::new(x, y, elevation));
     (p.x, p.y)
-}
-
-/// Options controlling the single canonical DAG block/XREF traversal.
-#[derive(Clone, Copy, Debug)]
-pub struct DagWalkOpts {
-    pub max_depth: usize,
-    pub max_entities: usize,
-    pub max_minsert_dim: u16,
-}
-
-impl Default for DagWalkOpts {
-    fn default() -> Self {
-        Self {
-            max_depth: 12,
-            max_entities: 200_000,
-            max_minsert_dim: 64,
-        }
-    }
-}
-
-/// Single authoritative DAG walker over entities and nested `INSERT` / `MINSERT` blocks using `Mat4`.
-///
-/// Handles layer `"0"` inheritance, visibility filtering, block cycle guards, `BlockRecord.base_point`,
-/// 3D OCS normals via Arbitrary Axis Algorithm, and `MINSERT` grids in one place.
-pub fn walk_entity_dag_with_mat4<'a, F>(
-    doc: &'a CadDocument,
-    ents: &[&'a EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    root_mat: Mat4,
-    opts: DagWalkOpts,
-    visitor: &mut F,
-) where
-    F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
-{
-    fn rec<'a, F>(
-        doc: &'a CadDocument,
-        e: &'a EntityType,
-        layer_states: &HashMap<String, LayerState>,
-        mat: Mat4,
-        parent_layer: &str,
-        depth: usize,
-        opts: DagWalkOpts,
-        stack: &mut Vec<String>,
-        seen: &mut usize,
-        visitor: &mut F,
-    ) where
-        F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
-    {
-        if depth > opts.max_depth || *seen >= opts.max_entities {
-            return;
-        }
-        let raw_ly = e.common().layer.as_str();
-        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty()
-        {
-            parent_layer
-        } else {
-            raw_ly
-        };
-        if e.common().invisible
-            || !layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        *seen += 1;
-        visitor(doc, e, &mat, eff_ly, depth);
-
-        if let Some(ins) = as_insert(e) {
-            if depth < opts.max_depth
-                && check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow
-            {
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
-                    let rows = ins.row_count.max(1).min(opts.max_minsert_dim);
-                    let cols = ins.column_count.max(1).min(opts.max_minsert_dim);
-                    stack.push(ins.block_name.clone());
-                    for r in 0..rows {
-                        for c in 0..cols {
-                            if *seen >= opts.max_entities {
-                                break;
-                            }
-                            let child_mat =
-                                mat.child_insert_matrix(ins, br.base_point, r, c, None);
-                            for &bh in &br.entity_handles {
-                                if *seen >= opts.max_entities {
-                                    break;
-                                }
-                                if let Some(be) = doc.get_entity(bh) {
-                                    rec(
-                                        doc,
-                                        be,
-                                        layer_states,
-                                        child_mat,
-                                        eff_ly,
-                                        depth + 1,
-                                        opts,
-                                        stack,
-                                        seen,
-                                        visitor,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    stack.pop();
-                }
-            }
-        }
-    }
-
-    let mut stack: Vec<String> = Vec::with_capacity(opts.max_depth + 2);
-    let mut seen = 0usize;
-    for &e in ents {
-        if seen >= opts.max_entities {
-            break;
-        }
-        rec(
-            doc,
-            e,
-            layer_states,
-            root_mat,
-            "",
-            0,
-            opts,
-            &mut stack,
-            &mut seen,
-            visitor,
-        );
-    }
 }
 
 #[cfg(test)]

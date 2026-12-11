@@ -454,47 +454,33 @@ fn collect_segments_in_bbox(
             {
                 return;
             }
-            if let Some(br) = doc.block_records.get(&ins.block_name) {
+            if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
                 if br.entity_handles.len() <= 4000 {
-                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                    let sx = mir * ins.x_scale();
-                    let sy = ins.y_scale();
-                    let eff_rot = mir * ins.rotation;
-                    let cr = eff_rot.cos();
-                    let sr = eff_rot.sin();
-                    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-                    let bp = br.base_point;
-                    let la = cr * sx;
-                    let lb = -sr * sy;
-                    let lc = sr * sx;
-                    let ld = cr * sy;
-                    let ltx = ix - (la * bp.x + lb * bp.y);
-                    let lty = iy - (lc * bp.x + ld * bp.y);
-                    let [pa, pb, pc, pd, ptx, pty] = mat;
-                    let cur = [
-                        pa * la + pb * lc,
-                        pa * lb + pb * ld,
-                        pc * la + pd * lc,
-                        pc * lb + pd * ld,
-                        pa * ltx + pb * lty + ptx,
-                        pc * ltx + pd * lty + pty,
-                    ];
+                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                        ins,
+                        br.base_point,
+                        None,
+                        cad_kernel::MAX_MINSERT_DIM,
+                    );
                     stack.push(ins.block_name.clone());
-                    for &bh in &br.entity_handles {
-                        if let Some(be) = doc.get_entity(bh) {
-                            collect_segments_in_bbox(
-                                doc,
-                                be,
-                                layer_states,
-                                cur,
-                                do_rot,
-                                cos_a,
-                                sin_a,
-                                depth + 1,
-                                stack,
-                                clip,
-                                out,
-                            );
+                    for cell in cells.into_iter().take(256) {
+                        let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
+                        for &bh in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                collect_segments_in_bbox(
+                                    doc,
+                                    be,
+                                    layer_states,
+                                    cur,
+                                    do_rot,
+                                    cos_a,
+                                    sin_a,
+                                    depth + 1,
+                                    stack,
+                                    clip,
+                                    out,
+                                );
+                            }
                         }
                     }
                     stack.pop();
@@ -970,43 +956,29 @@ fn collect_ole_tables_rec(
             {
                 return;
             }
-            if let Some(br) = doc.block_records.get(&ins.block_name) {
-                let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let sx = mir * ins.x_scale();
-                let sy = ins.y_scale();
-                let eff_rot = mir * ins.rotation;
-                let cr = eff_rot.cos();
-                let sr = eff_rot.sin();
-                let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-                let bp = br.base_point;
-                let la = cr * sx;
-                let lb = -sr * sy;
-                let lc = sr * sx;
-                let ld = cr * sy;
-                let ltx = ix - (la * bp.x + lb * bp.y);
-                let lty = iy - (lc * bp.x + ld * bp.y);
-                let [pa, pb, pc, pd, ptx, pty] = mat;
-                let cur = [
-                    pa * la + pb * lc,
-                    pa * lb + pb * ld,
-                    pc * la + pd * lc,
-                    pc * lb + pd * ld,
-                    pa * ltx + pb * lty + ptx,
-                    pc * ltx + pd * lty + pty,
-                ];
+            if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
+                let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                    ins,
+                    br.base_point,
+                    None,
+                    cad_kernel::MAX_MINSERT_DIM,
+                );
                 stack.push(ins.block_name.clone());
-                for &bh in &br.entity_handles {
-                    if let Some(be) = doc.get_entity(bh) {
-                        collect_ole_tables_rec(
-                            doc,
-                            decode_ctx,
-                            be,
-                            layer_states,
-                            cur,
-                            depth + 1,
-                            stack,
-                            out,
-                        );
+                for cell in cells.into_iter().take(256) {
+                    let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
+                    for &bh in &br.entity_handles {
+                        if let Some(be) = doc.get_entity(bh) {
+                            collect_ole_tables_rec(
+                                doc,
+                                decode_ctx,
+                                be,
+                                layer_states,
+                                cur,
+                                depth + 1,
+                                stack,
+                                out,
+                            );
+                        }
                     }
                 }
                 stack.pop();

@@ -138,7 +138,10 @@ pub fn inspect_doc_rs_with_opts(
     let text_styles = build_text_style_map(doc);
     let text_style_fonts = render::build_text_style_font_map(doc);
     let xclip_map = XClipMap::from_doc(doc);
-    let (raw_layout, _br_h, ents, layouts, layout_selection_reason) =
+    let xclip_index = crate::scene_ir::build_xclip_index(doc);
+    let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
+    let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
+    let (raw_layout, br_h, ents, layouts, layout_selection_reason) =
         resolve_active_layout_with_reason(doc, layout_arg, &layer_states)?;
     let ucs_deg = if auto_rotate {
         detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
@@ -193,22 +196,6 @@ pub fn inspect_doc_rs_with_opts(
         0.5 * (m[0].hypot(m[2]) + m[1].hypot(m[3]))
     }
 
-    fn insert_cell_affine(
-        ins: &acadrust::entities::Insert,
-        bp: (f64, f64),
-        row: usize,
-        col: usize,
-    ) -> [f64; 6] {
-        crate::transform::Mat4::from_insert_cell(
-            ins,
-            acadrust::types::Vector3::new(bp.0, bp.1, 0.0),
-            row as u16,
-            col as u16,
-            None,
-        )
-        .to_affine2d()
-    }
-
     fn style_font_name<'a>(
         text_style_fonts: &'a HashMap<String, (String, String)>,
         style: &str,
@@ -219,16 +206,13 @@ pub fn inspect_doc_rs_with_opts(
             .unwrap_or("")
     }
 
+    #[inline]
     fn eff_entity_layer<'a>(
         c_layer: &'a str,
         parent_layer: &'a str,
         depth: usize,
     ) -> &'a str {
-        if depth > 0 && (c_layer.is_empty() || c_layer == "0") && !parent_layer.is_empty() {
-            parent_layer
-        } else {
-            c_layer
-        }
+        cad_kernel::effective_child_layer(c_layer, parent_layer, depth)
     }
 
     fn eff_entity_visible(
@@ -548,10 +532,13 @@ pub fn inspect_doc_rs_with_opts(
         text_style_fonts: &HashMap<String, (String, String)>,
         blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
         xclip_map: &XClipMap,
+        xclip_index: &crate::scene_ir::XClipIndex,
+        sort_index: &crate::rich_ir::SortOrderIndex<'_>,
+        anno_active_scale_name: &str,
         parent_mat: [f64; 6],
         parent_layer: &str,
         parent_aci: u16,
-        clip_wcs: Option<(f64, f64, f64, f64)>,
+        clips: &[(Vec<[f64; 2]>, bool)],
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
@@ -572,26 +559,36 @@ pub fn inspect_doc_rs_with_opts(
         {
             return;
         }
-        let Some(br) = doc.block_records.get(bname) else {
+        let Some(br) = cad_kernel::resolve_block_record(doc, bname) else {
             return;
         };
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let sc = affine_scale_est(parent_mat);
         let in_clip = |wx: f64, wy: f64| -> bool {
-            match clip_wcs {
-                Some((cx0, cy0, cx1, cy1)) => wx >= cx0 && wx <= cx1 && wy >= cy0 && wy <= cy1,
-                None => true,
-            }
+            clips
+                .iter()
+                .all(|(poly, inv)| crate::scene_ir::XClipIndex::point_passes_poly(poly, *inv, wx, wy))
         };
         stack.push(bname.to_string());
-        for h in &br.entity_handles {
-            let Some(be) = doc.get_entity(*h) else {
+        let ordered_handles = sort_index.ordered_handles(br.handle, &br.entity_handles);
+        for h in ordered_handles {
+            let Some(be) = doc.get_entity(h) else {
                 continue;
             };
             let eff_ly = eff_entity_layer(&be.common().layer, parent_layer, depth);
             if !eff_entity_visible(be, eff_ly, layer_states) {
                 continue;
             }
+            let Some((anno_dx, anno_dy)) =
+                crate::scene_ir::evaluate_entity_annotative_shift(doc, be, anno_active_scale_name)
+            else {
+                continue;
+            };
+            let parent_mat = if anno_dx != 0.0 || anno_dy != 0.0 {
+                affine_mul(parent_mat, [1.0, 0.0, 0.0, 1.0, anno_dx, anno_dy])
+            } else {
+                parent_mat
+            };
             let ly = eff_ly.to_string();
             let aci = eff_entity_aci(be, eff_ly, layer_states, parent_aci);
             let h_hex = Some(format!("{:X}", be.common().handle.value()));
@@ -921,73 +918,53 @@ pub fn inspect_doc_rs_with_opts(
                             }
                         }
                     }
-                    let sub_bp = doc
-                        .block_records
-                        .get(&sub.block_name)
-                        .map(|sbr| (sbr.base_point.x, sbr.base_point.y))
-                        .unwrap_or((0.0, 0.0));
-                    let sub_clip = resolve_insert_xclip_wcs_indexed(doc, xclip_map, sub).map(|(cx0, cy0, cx1, cy1)| {
-                        let corners = [
-                            affine_apply(parent_mat, cx0, cy0),
-                            affine_apply(parent_mat, cx1, cy0),
-                            affine_apply(parent_mat, cx1, cy1),
-                            affine_apply(parent_mat, cx0, cy1),
-                        ];
-                        let mut x0 = f64::INFINITY;
-                        let mut y0 = f64::INFINITY;
-                        let mut x1 = f64::NEG_INFINITY;
-                        let mut y1 = f64::NEG_INFINITY;
-                        for (wx, wy) in corners {
-                            x0 = x0.min(wx);
-                            y0 = y0.min(wy);
-                            x1 = x1.max(wx);
-                            y1 = y1.max(wy);
-                        }
-                        (x0, y0, x1, y1)
-                    });
-                    let next_clip = match (clip_wcs, sub_clip) {
-                        (Some(a), Some(b)) => Some((a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3))),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    let rows = (sub.row_count.max(1) as usize).min(200);
-                    let cols = (sub.column_count.max(1) as usize).min(200);
-                    for r in 0..rows {
-                        for c in 0..cols {
-                            if r * cols + c >= 2500 {
-                                break;
-                            }
-                            let cell_mat = insert_cell_affine(sub, sub_bp, r, c);
-                            let next_mat = affine_mul(parent_mat, cell_mat);
-                            collect_block_annotations(
-                                doc,
-                                decode_ctx,
-                                &sub.block_name,
-                                layer_states,
-                                text_styles,
-                                text_style_fonts,
-                                blk_bboxes,
-                                xclip_map,
-                                next_mat,
-                                &ly,
-                                aci,
-                                next_clip,
-                                do_rot,
-                                cos_a,
-                                sin_a,
-                                depth + 1,
-                                stack,
-                                space_tag,
-                                referenced_styles,
-                                out_texts,
-                                out_dims,
-                                out_tables,
-                                out_anchors,
-                                proxy_banners,
-                                proxy_banners_filtered,
-                            );
-                        }
+                    let sub_bp = cad_kernel::block_base_point(doc, &sub.block_name);
+                    let mut next_clips: Vec<(Vec<[f64; 2]>, bool)> = clips.to_vec();
+                    if let Some(sub_poly) = xclip_index.world_polygon_for_insert(
+                        sub,
+                        (sub_bp.x, sub_bp.y),
+                        parent_mat,
+                    ) {
+                        next_clips.push(sub_poly);
+                    }
+                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                        sub,
+                        sub_bp,
+                        None,
+                        cad_kernel::MAX_MINSERT_DIM,
+                    );
+                    for cell in cells.into_iter().take(2500) {
+                        let next_mat = affine_mul(parent_mat, cell.mat2d());
+                        collect_block_annotations(
+                            doc,
+                            decode_ctx,
+                            &sub.block_name,
+                            layer_states,
+                            text_styles,
+                            text_style_fonts,
+                            blk_bboxes,
+                            xclip_map,
+                            xclip_index,
+                            sort_index,
+                            anno_active_scale_name,
+                            next_mat,
+                            &ly,
+                            aci,
+                            &next_clips,
+                            do_rot,
+                            cos_a,
+                            sin_a,
+                            depth + 1,
+                            stack,
+                            space_tag,
+                            referenced_styles,
+                            out_texts,
+                            out_dims,
+                            out_tables,
+                            out_anchors,
+                            proxy_banners,
+                            proxy_banners_filtered,
+                        );
                     }
                 }
                 EntityType::Unknown(_) | EntityType::Extended(_) => {
@@ -1039,7 +1016,8 @@ pub fn inspect_doc_rs_with_opts(
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut blk_stack: Vec<String> = Vec::new();
-    for &e in &ents {
+    let ordered_ents = sort_index.ordered_entities(br_h, &ents);
+    for &e in &ordered_ents {
         // AutoCAD protocol (`V6-06`): turning OFF/freezing a PaperSpace VIEWPORT's layer hides
         // ONLY the viewport frame border — ModelSpace contents projected through the viewport
         // MUST still be extracted, matching `scene_ir.rs` and `rich_ir/normalize.rs`!
@@ -1061,31 +1039,18 @@ pub fn inspect_doc_rs_with_opts(
                     }
                     let m = crate::scene_ir::viewport_model_to_paper_mat(vp);
                     let vp_mat = [m.a, m.b, m.c, m.d, m.tx, m.ty];
-                    let rect_box = (
-                        vp.center.x - 0.5 * vp.width,
-                        vp.center.y - 0.5 * vp.height,
-                        vp.center.x + 0.5 * vp.width,
-                        vp.center.y + 0.5 * vp.height,
-                    );
-                    let vp_clip = match crate::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
-                        Some(poly) if !poly.is_empty() => {
-                            let (mut px0, mut py0, mut px1, mut py1) =
-                                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                            for [px, py] in poly {
-                                px0 = px0.min(px);
-                                py0 = py0.min(py);
-                                px1 = px1.max(px);
-                                py1 = py1.max(py);
-                            }
-                            (
-                                rect_box.0.max(px0),
-                                rect_box.1.max(py0),
-                                rect_box.2.min(px1),
-                                rect_box.3.min(py1),
-                            )
+                    let rect_poly = vec![
+                        [vp.center.x - 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
+                        [vp.center.x + 0.5 * vp.width, vp.center.y - 0.5 * vp.height],
+                        [vp.center.x + 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
+                        [vp.center.x - 0.5 * vp.width, vp.center.y + 0.5 * vp.height],
+                    ];
+                    let mut vp_clips: Vec<(Vec<[f64; 2]>, bool)> = vec![(rect_poly, false)];
+                    if let Some(poly) = crate::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
+                        if poly.len() >= 3 {
+                            vp_clips.push((poly, false));
                         }
-                        _ => rect_box,
-                    };
+                    }
                     let vp_tag = format!("{raw_layout}:VP{}", vp.id);
                     collect_block_annotations(
                         doc,
@@ -1096,10 +1061,13 @@ pub fn inspect_doc_rs_with_opts(
                         &text_style_fonts,
                         &blk_bboxes,
                         &xclip_map,
+                        &xclip_index,
+                        &sort_index,
+                        anno_active_scale_name.as_str(),
                         vp_mat,
                         "",
                         7,
-                        Some(vp_clip),
+                        &vp_clips,
                         do_rot,
                         cos_a,
                         sin_a,
@@ -1118,6 +1086,15 @@ pub fn inspect_doc_rs_with_opts(
             }
         }
         if !entity_is_visible(e, &layer_states) {
+            continue;
+        }
+        if crate::scene_ir::evaluate_entity_annotative_shift(
+            doc,
+            e,
+            anno_active_scale_name.as_str(),
+        )
+        .is_none()
+        {
             continue;
         }
         visible_entities += 1;
@@ -1359,48 +1336,49 @@ pub fn inspect_doc_rs_with_opts(
                         });
                     }
                 }
-                let bp = doc
-                    .block_records
-                    .get(&ins.block_name)
-                    .map(|br| (br.base_point.x, br.base_point.y))
-                    .unwrap_or((0.0, 0.0));
-                let clip = resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins);
-                let rows = (ins.row_count.max(1) as usize).min(200);
-                let cols = (ins.column_count.max(1) as usize).min(200);
-                for r in 0..rows {
-                    for c in 0..cols {
-                        if r * cols + c >= 2500 {
-                            break;
-                        }
-                        let mat = insert_cell_affine(ins, bp, r, c);
-                        collect_block_annotations(
-                            doc,
-                            &decode_ctx,
-                            &ins.block_name,
-                            &layer_states,
-                            &text_styles,
-                            &text_style_fonts,
-                            &blk_bboxes,
-                            &xclip_map,
-                            mat,
-                            &ly,
-                            aci,
-                            clip,
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                            1,
-                            &mut blk_stack,
-                            None,
-                            &mut referenced_styles,
-                            &mut texts,
-                            &mut dims,
-                            &mut native_tables,
-                            &mut Some(&mut geom_anchors),
-                            &proxy_banners,
-                            &mut proxy_banners_filtered,
-                        );
-                    }
+                let bp = cad_kernel::block_base_point(doc, &ins.block_name);
+                let top_clips: Vec<(Vec<[f64; 2]>, bool)> = xclip_index
+                    .world_polygon_for_insert(ins, (bp.x, bp.y), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                    .into_iter()
+                    .collect();
+                let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                    ins,
+                    bp,
+                    None,
+                    cad_kernel::MAX_MINSERT_DIM,
+                );
+                for cell in cells.into_iter().take(2500) {
+                    let mat = cell.mat2d();
+                    collect_block_annotations(
+                        doc,
+                        &decode_ctx,
+                        &ins.block_name,
+                        &layer_states,
+                        &text_styles,
+                        &text_style_fonts,
+                        &blk_bboxes,
+                        &xclip_map,
+                        &xclip_index,
+                        &sort_index,
+                        anno_active_scale_name.as_str(),
+                        mat,
+                        &ly,
+                        aci,
+                        &top_clips,
+                        do_rot,
+                        cos_a,
+                        sin_a,
+                        1,
+                        &mut blk_stack,
+                        None,
+                        &mut referenced_styles,
+                        &mut texts,
+                        &mut dims,
+                        &mut native_tables,
+                        &mut Some(&mut geom_anchors),
+                        &proxy_banners,
+                        &mut proxy_banners_filtered,
+                    );
                 }
             }
             EntityType::Viewport(_) => {}
@@ -2110,48 +2088,53 @@ pub fn inspect_doc_rs_with_opts(
                                 });
                             }
                         }
-                        let bp = doc
-                            .block_records
-                            .get(&ins.block_name)
-                            .map(|br| (br.base_point.x, br.base_point.y))
-                            .unwrap_or((0.0, 0.0));
-                        let clip = resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins);
-                        let rows = (ins.row_count.max(1) as usize).min(200);
-                        let cols = (ins.column_count.max(1) as usize).min(200);
-                        for r in 0..rows {
-                            for c in 0..cols {
-                                if r * cols + c >= 2500 {
-                                    break;
-                                }
-                                let mat = insert_cell_affine(ins, bp, r, c);
-                                collect_block_annotations(
-                                    doc,
-                                    &decode_ctx,
-                                    &ins.block_name,
-                                    &layer_states,
-                                    &text_styles,
-                                    &text_style_fonts,
-                                    &blk_bboxes,
-                                    &xclip_map,
-                                    mat,
-                                    &ply,
-                                    paci,
-                                    clip,
-                                    false,
-                                    1.0,
-                                    0.0,
-                                    1,
-                                    &mut ps_stack,
-                                    Some(ls_sum.name.as_str()),
-                                    &mut referenced_styles,
-                                    &mut ps_texts,
-                                    &mut ps_dims,
-                                    &mut ps_native_tables,
-                                    &mut None,
-                                    &proxy_banners,
-                                    &mut proxy_banners_filtered,
-                                );
-                            }
+                        let bp = cad_kernel::block_base_point(doc, &ins.block_name);
+                        let ps_clips: Vec<(Vec<[f64; 2]>, bool)> = xclip_index
+                            .world_polygon_for_insert(
+                                ins,
+                                (bp.x, bp.y),
+                                [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                            )
+                            .into_iter()
+                            .collect();
+                        let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                            ins,
+                            bp,
+                            None,
+                            cad_kernel::MAX_MINSERT_DIM,
+                        );
+                        for cell in cells.into_iter().take(2500) {
+                            let mat = cell.mat2d();
+                            collect_block_annotations(
+                                doc,
+                                &decode_ctx,
+                                &ins.block_name,
+                                &layer_states,
+                                &text_styles,
+                                &text_style_fonts,
+                                &blk_bboxes,
+                                &xclip_map,
+                                &xclip_index,
+                                &sort_index,
+                                anno_active_scale_name.as_str(),
+                                mat,
+                                &ply,
+                                paci,
+                                &ps_clips,
+                                false,
+                                1.0,
+                                0.0,
+                                1,
+                                &mut ps_stack,
+                                Some(ls_sum.name.as_str()),
+                                &mut referenced_styles,
+                                &mut ps_texts,
+                                &mut ps_dims,
+                                &mut ps_native_tables,
+                                &mut None,
+                                &proxy_banners,
+                                &mut proxy_banners_filtered,
+                            );
                         }
                     }
                     _ => {}

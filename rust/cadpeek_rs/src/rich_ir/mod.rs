@@ -560,6 +560,130 @@ pub struct RichSceneIR {
     pub depth_truncated_count: usize,
 }
 
+impl RichSceneIR {
+    /// Project this [`RichSceneIR`] into the shared [`cad_kernel::CanonicalScene`] contract
+    /// (deduplicated visual styles, exact polygonal/inverted clip regions, and R*-Tree).
+    pub fn to_canonical_scene(&self) -> cad_kernel::CanonicalScene {
+        let styles: Vec<cad_kernel::CanonicalVisualStyle> = self
+            .styles
+            .iter()
+            .map(|se| {
+                let (aci, rgb) = match se.color {
+                    ResolvedColor::Aci(i) => (Some(i), [255, 255, 255]),
+                    ResolvedColor::Rgb(c) | ResolvedColor::FixedRgb(c) => (None, c),
+                };
+                cad_kernel::CanonicalVisualStyle {
+                    layer_name: se.layer_name.clone(),
+                    aci,
+                    rgb,
+                    lineweight_mm: se.lineweight_mm_x100.map(|v| (v as f64) / 100.0),
+                    linetype_name: se.linetype_name.clone(),
+                    world_lt_scale: se.world_lt_scale(),
+                }
+            })
+            .collect();
+        let clips: Vec<cad_kernel::CanonicalClipRegion> = self
+            .clips
+            .iter()
+            .map(|cl| cad_kernel::CanonicalClipRegion {
+                polygon: cl.polygon_world.clone(),
+                inverted: cl.inverted,
+            })
+            .collect();
+        let mut entities: Vec<cad_kernel::CanonicalEntity> =
+            Vec::with_capacity(self.primitives.len());
+        for prim in &self.primitives {
+            let Some(bbox) = prim.world_bbox() else {
+                continue;
+            };
+            let style_id = prim.style_id().0;
+            let layer = self
+                .styles
+                .get(prim.style_id())
+                .map(|s| s.layer_name.clone())
+                .unwrap_or_default();
+            let clip_id = prim
+                .clip_id()
+                .map(|c| (c + 1).min(u16::MAX as u32) as u16)
+                .unwrap_or(0);
+            let (etype, text, handle_hex, flags) = match prim {
+                RichPrimitive::StrokePolyline { closed, .. } => (
+                    "POLYLINE",
+                    None,
+                    String::new(),
+                    if *closed {
+                        cad_kernel::canonical_scene::FLAG_CLOSED
+                    } else {
+                        0
+                    },
+                ),
+                RichPrimitive::StrokeSegments { .. } => ("SEGMENTS", None, String::new(), 0),
+                RichPrimitive::FilledContours { .. } => (
+                    "HATCH",
+                    None,
+                    String::new(),
+                    cad_kernel::canonical_scene::FLAG_CLOSED,
+                ),
+                RichPrimitive::WipeoutMask { .. } => (
+                    "WIPEOUT",
+                    None,
+                    String::new(),
+                    cad_kernel::canonical_scene::FLAG_CLOSED,
+                ),
+                RichPrimitive::RasterQuad { .. } => ("IMAGE", None, String::new(), 0),
+                RichPrimitive::Circle { .. } => (
+                    "CIRCLE",
+                    None,
+                    String::new(),
+                    cad_kernel::canonical_scene::FLAG_CLOSED,
+                ),
+                RichPrimitive::PointMarker { .. } => ("POINT", None, String::new(), 0),
+                RichPrimitive::PositionedText {
+                    text,
+                    etype,
+                    handle,
+                    ..
+                } => (
+                    *etype,
+                    Some(text.clone()),
+                    handle.clone().unwrap_or_default(),
+                    cad_kernel::canonical_scene::FLAG_IS_TEXT,
+                ),
+            };
+            let handle = u64::from_str_radix(&handle_hex, 16).unwrap_or(0);
+            entities.push(cad_kernel::CanonicalEntity {
+                handle,
+                etype: etype.to_string(),
+                layer,
+                bbox,
+                length: 0.0,
+                area: 0.0,
+                text,
+                block_path: Vec::new(),
+                style_id,
+                clip_id,
+                flags,
+            });
+        }
+        cad_kernel::CanonicalScene::from_entities(
+            String::new(),
+            self.active_layout.clone(),
+            self.ucs_deg,
+            styles,
+            clips,
+            entities,
+            cad_kernel::CanonicalDiagnostics {
+                depth_truncated_count: self.depth_truncated_count,
+                cycle_refs_count: 0,
+                invalid_entities_skipped: 0,
+                occluded_entities_count: 0,
+                bbox_outliers_excluded: 0,
+                degraded_reasons: Vec::new(),
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

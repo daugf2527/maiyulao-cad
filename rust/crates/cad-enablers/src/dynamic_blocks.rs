@@ -777,7 +777,7 @@ fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Op
             return Some(def_h);
         }
         // Check if insert's own block record differs from def_h (anonymous *U -> parent)
-        let raw_h = doc.block_records.get(&insert.block_name).map(|r| r.handle);
+        let raw_h = cad_kernel::resolve_insert_block(doc, insert).map(|r| r.handle);
         if raw_h != Some(def_h) {
             return Some(def_h);
         }
@@ -800,7 +800,7 @@ fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Op
             return Some(h);
         }
     }
-    if let Some(rec) = doc.block_records.get(&insert.block_name) {
+    if let Some(rec) = cad_kernel::resolve_insert_block(doc, insert) {
         if let Some(resolved) = doc.dynamic_block_definition(rec.handle) {
             return Some(resolved);
         }

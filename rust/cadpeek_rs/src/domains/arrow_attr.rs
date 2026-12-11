@@ -335,32 +335,12 @@ pub fn extract_arrow_attributions_from_doc(
         {
             return;
         }
-        let Some(br) = doc.block_records.get(&ins.block_name) else {
+        let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
             return;
         };
-        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-        let sx = mir * ins.x_scale();
-        let sy = ins.y_scale();
-        let eff_rot = mir * ins.rotation;
-        let cr = eff_rot.cos();
-        let sr = eff_rot.sin();
-        let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-        let bp = br.base_point;
-        let la = cr * sx;
-        let lb = -sr * sy;
-        let lc = sr * sx;
-        let ld = cr * sy;
-        let ltx = ix - (la * bp.x + lb * bp.y);
-        let lty = iy - (lc * bp.x + ld * bp.y);
-        let [pa, pb, pc, pd, ptx, pty] = parent_mat;
-        let cur = [
-            pa * la + pb * lc,
-            pa * lb + pb * ld,
-            pc * la + pd * lc,
-            pc * lb + pd * ld,
-            pa * ltx + pb * lty + ptx,
-            pc * ltx + pd * lty + pty,
-        ];
+        let local_mat =
+            crate::transform::Mat4::from_insert_cell(ins, br.base_point, 0, 0, None).to_affine2d();
+        let cur = cad_kernel::compose_mat2d(parent_mat, local_mat);
 
         let xf_pt = |x: f64, y: f64| -> [f64; 2] {
             let wx = cur[0] * x + cur[1] * y + cur[4];

@@ -674,42 +674,29 @@ pub(crate) fn audit_doc_filtered_with_source(
                 {
                     continue;
                 }
-                if let Some(br) = doc.block_records.get(&ins.block_name) {
-                    let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
-                    let sx = mir * ins.x_scale();
-                    let sy = ins.y_scale();
-                    let eff_rot = mir * ins.rotation;
-                    let cr = eff_rot.cos();
-                    let sr = eff_rot.sin();
-                    let (ix, iy) = (mir * ins.insert_point.x, ins.insert_point.y);
-                    let bp = br.base_point;
-                    let a = cr * sx;
-                    let b = -sr * sy;
-                    let c = sr * sx;
-                    let d = cr * sy;
-                    let tx = ix - (a * bp.x + b * bp.y);
-                    let ty = iy - (c * bp.x + d * bp.y);
-                    let nmat = [
-                        mat[0] * a + mat[1] * c,
-                        mat[0] * b + mat[1] * d,
-                        mat[2] * a + mat[3] * c,
-                        mat[2] * b + mat[3] * d,
-                        mat[0] * tx + mat[1] * ty + mat[4],
-                        mat[2] * tx + mat[3] * ty + mat[5],
-                    ];
-                    let nsc = sc_avg * (0.5 * (sx.abs() + sy.abs()));
+                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
+                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+                        ins,
+                        br.base_point,
+                        None,
+                        cad_kernel::MAX_MINSERT_DIM,
+                    );
+                    let nsc = sc_avg * (0.5 * (ins.x_scale().abs() + ins.y_scale().abs()));
                     let mut next_ancestors = ancestors;
                     next_ancestors.push(ins.block_name.clone());
-                    for &bh in &br.entity_handles {
-                        if let Some(be) = doc.get_entity(bh) {
-                            stack_mats.push((
-                                be,
-                                nmat,
-                                nsc,
-                                depth + 1,
-                                Some(e.common().layer.as_str()),
-                                next_ancestors.clone(),
-                            ));
+                    for cell in cells.into_iter().take(256) {
+                        let nmat = cad_kernel::compose_mat2d(mat, cell.mat2d());
+                        for &bh in &br.entity_handles {
+                            if let Some(be) = doc.get_entity(bh) {
+                                stack_mats.push((
+                                    be,
+                                    nmat,
+                                    nsc,
+                                    depth + 1,
+                                    Some(e.common().layer.as_str()),
+                                    next_ancestors.clone(),
+                                ));
+                            }
                         }
                     }
                 }
