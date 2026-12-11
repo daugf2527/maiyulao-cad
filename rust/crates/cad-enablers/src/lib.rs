@@ -43,6 +43,7 @@ pub use native_engines::{
     DbAuditFinding, DbIntegrityAuditReport, DuplicateBlockAnomaly, EnablerFieldContext,
     EntityObjectDataSummary, EvaluatedFieldEntry, GeoDataSummary, ObjectDataFieldSummary,
     ObjectDataTableSummary, SmartBlockCountReport, UnderlaySummary, UnderlaysAndGisReport,
+    VbaProjectAuditSummary,
 };
 pub use vertical_classes::{
     inspect_vertical_classes, ArchEntitySummary, CivilEntitySummary, MemberSizeSummary,

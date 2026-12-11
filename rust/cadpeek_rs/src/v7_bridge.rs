@@ -1724,6 +1724,8 @@ pub fn attach_audit_native_enrichments(
             "scanned_records": db_rep.scanned_records,
             "error_count": db_rep.error_count,
             "warning_count": db_rep.warning_count,
+            "unused_app_id_count": db_rep.unused_app_id_count,
+            "vba_projects": db_rep.vba_projects,
             "findings_count": findings_count,
             "findings": top_findings,
         }),

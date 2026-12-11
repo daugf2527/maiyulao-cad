@@ -589,7 +589,16 @@ pub struct DbAuditFinding {
     pub repairable: bool,
 }
 
-/// Serializable database integrity audit report wrapping `acadrust::audit::AuditReport`.
+/// Embedded VBA macro project security summary extracted via `acadrust::compound_file` + `acadrust::vba`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VbaProjectAuditSummary {
+    pub handle: String,
+    pub payload_bytes: usize,
+    pub module_names: Vec<String>,
+}
+
+/// Serializable database integrity audit report wrapping `acadrust::audit::AuditReport`
+/// plus `acadrust::vba` security inspection and `CadDocument::unused_app_ids`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DbIntegrityAuditReport {
     pub is_clean: bool,
@@ -599,26 +608,96 @@ pub struct DbIntegrityAuditReport {
     pub scanned_table_entries: usize,
     pub error_count: usize,
     pub warning_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unused_app_id_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vba_projects: Vec<VbaProjectAuditSummary>,
     pub findings: Vec<DbAuditFinding>,
 }
 
-/// Run `acadrust::audit` (`CadDocument::audit`) to inspect handle, owner, geometry,
-/// and symbol-table integrity across the document.
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn collect_vba_module_names(
+    storage: &acadrust::compound_file::CompoundStorage,
+    out: &mut Vec<String>,
+) {
+    for entry in &storage.entries {
+        match entry {
+            acadrust::compound_file::CompoundEntry::Storage(sub) => {
+                collect_vba_module_names(sub, out);
+            }
+            acadrust::compound_file::CompoundEntry::Stream(stream) => {
+                if let acadrust::compound_file::CompoundStreamContent::VbaDirectory(dir) =
+                    &stream.content
+                {
+                    for desc in dir.module_descriptors() {
+                        if !desc.name.is_empty() && !out.contains(&desc.name) {
+                            out.push(desc.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Run `acadrust::audit` (`CadDocument::audit`), `CadDocument::unused_app_ids`, and
+/// `acadrust::vba` macro security inspection across the document.
 pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
     let report: AuditReport = doc.audit();
     let mut findings: Vec<DbAuditFinding> = report.issues.iter().map(convert_audit_issue).collect();
+
+    // Inspect embedded VBA macro projects (security audit via `acadrust::compound_file` + `acadrust::vba`)
+    let mut vba_projects: Vec<VbaProjectAuditSummary> = Vec::new();
+    let mut obj_handles: Vec<Handle> = doc.objects.keys().copied().collect();
+    obj_handles.sort_by_key(|h| h.value());
+    for h in obj_handles {
+        if let Some(ObjectType::ClassObject(co)) = doc.objects.get(&h) {
+            if let acadrust::objects::ClassObjectData::VbaProject(vba) = &co.data {
+                let payload_bytes = vba.storage.encoded_len();
+                let mut module_names = Vec::new();
+                if let Some(ref cf) = vba.storage.compound_file {
+                    collect_vba_module_names(&cf.root, &mut module_names);
+                }
+                let h_hex = format!("{:X}", h.value());
+                findings.push(DbAuditFinding {
+                    code: "EmbeddedVbaMacroProject".to_string(),
+                    severity: "warning".to_string(),
+                    location: format!("object:{h_hex}"),
+                    handle: Some(h_hex.clone()),
+                    message: format!(
+                        "Drawing embeds a VBA macro project ({payload_bytes} bytes, modules={module_names:?})"
+                    ),
+                    repairable: false,
+                });
+                vba_projects.push(VbaProjectAuditSummary {
+                    handle: h_hex,
+                    payload_bytes,
+                    module_names,
+                });
+            }
+        }
+    }
+
+    let unused_app_id_count = doc.unused_app_ids().len();
+
     findings.sort_by(|a, b| {
         (&a.severity, &a.code, &a.location, &a.handle, &a.message)
             .cmp(&(&b.severity, &b.code, &b.location, &b.handle, &b.message))
     });
+    let warning_count = report.warning_count() + vba_projects.len();
     DbIntegrityAuditReport {
-        is_clean: report.is_clean(),
+        is_clean: report.is_clean() && vba_projects.is_empty(),
         scanned_records: report.scanned_records,
         scanned_entities: report.scanned_entities,
         scanned_objects: report.scanned_objects,
         scanned_table_entries: report.scanned_table_entries,
         error_count: report.error_count(),
-        warning_count: report.warning_count(),
+        warning_count,
+        unused_app_id_count,
+        vba_projects,
         findings,
     }
 }

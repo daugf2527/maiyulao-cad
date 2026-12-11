@@ -324,23 +324,40 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 .with_max_decompressed_bytes(max_dwg_bytes);
             let mut r = DwgReader::from_file_with_options(path, opts).map_err(|e| format!("{e}"))?;
             let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
-            if (out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0)
-                && !out.stats.has_usable_drawing_data()
-            {
-                return Err(format!(
-                    "DwgRecoveryFailed: no usable drawing data ({} skipped, {} errors)",
-                    out.stats.skipped_source_records, out.stats.recovered_errors
-                ));
+            if out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0 {
+                // Route damaged DWGs through `acadrust::io::recover::RecoverOutcome` so native
+                // conservative database repair fixes broken handles, owners, and tables.
+                let rec = acadrust::RecoverOutcome::from_read_outcome(out).map_err(|e| {
+                    format!("DwgRecoveryFailed: {e}")
+                })?;
+                Ok((
+                    rec.document,
+                    rec.stats.skipped_source_records,
+                    rec.stats.recovered_errors.saturating_add(rec.repair.actions.len()),
+                    rec.stats.diagnostics.len(),
+                ))
+            } else {
+                Ok((
+                    out.document,
+                    out.stats.skipped_source_records,
+                    out.stats.recovered_errors,
+                    out.stats.diagnostics.len(),
+                ))
             }
-            Ok((
-                out.document,
-                out.stats.skipped_source_records,
-                out.stats.recovered_errors,
-                out.stats.diagnostics.len(),
-            ))
         } else if ext == "dxf" {
             let r = DxfReader::from_file(path).map_err(|e| format!("{e}"))?;
             let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
+            if out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0 {
+                if let Ok(rec) = acadrust::RecoverOutcome::from_read_outcome(out) {
+                    return Ok((
+                        rec.document,
+                        rec.stats.skipped_source_records,
+                        rec.stats.recovered_errors.saturating_add(rec.repair.actions.len()),
+                        rec.stats.diagnostics.len(),
+                    ));
+                }
+                return Err("DxfRecoveryFailed: no usable drawing data after recovery".to_string());
+            }
             Ok((
                 out.document,
                 out.stats.skipped_source_records,

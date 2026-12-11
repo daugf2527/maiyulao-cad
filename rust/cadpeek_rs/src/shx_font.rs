@@ -43,6 +43,10 @@ pub struct ShxGlyphStrokes {
 }
 
 /// Parsed AutoCAD `.shx` vector font or shape file.
+///
+/// Shapes 1.0/1.1 and Unifont 1.0 are parsed and stroke-evaluated natively by
+/// `acadrust::shx::ShxFont` (upstream engine); BigFont 1.0 retains the verified
+/// Autodesk 4-byte escape-range container reader for CJK GBK/Big5/Shift-JIS fonts.
 #[derive(Debug, Clone)]
 pub struct ShxFont {
     pub name: String,
@@ -56,19 +60,124 @@ pub struct ShxFont {
     pub vertical_dual_mode: bool,
     pub info: String,
     has_header_shape0: bool,
+    /// Native upstream `acadrust::shx::ShxFont` backing Shapes 1.0/1.1 & Unifont 1.0.
+    native: Option<acadrust::shx::ShxFont>,
     glyphs: HashMap<u16, Vec<u8>>,
     names: HashMap<String, u16>,
 }
 
+fn convert_acadrust_shx_strokes(ns: acadrust::shx::ShxStrokes, above: f64) -> ShxGlyphStrokes {
+    let mut polylines: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+    let flush = |cur: &mut Vec<(f64, f64)>, out: &mut Vec<Vec<(f64, f64)>>| {
+        if cur.len() >= 2 {
+            out.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+    let mut max_x = 0.0f64;
+    for st in ns.strokes {
+        if !st.pen_down {
+            flush(&mut cur, &mut polylines);
+            continue;
+        }
+        let p0 = (st.from[0], st.from[1]);
+        let p1 = (st.to[0], st.to[1]);
+        if let Some(&last) = cur.last() {
+            if (last.0 - p0.0).hypot(last.1 - p0.1) > 1e-6 {
+                flush(&mut cur, &mut polylines);
+                cur.push(p0);
+            }
+        } else {
+            cur.push(p0);
+        }
+        if let Some(arc) = st.arc {
+            let steps = ((arc.sweep.abs() / ARC_CIRCLE_SPAN).ceil() as usize).clamp(4, 72);
+            for k in 1..=steps {
+                let ang = arc.start_angle + arc.sweep * (k as f64) / (steps as f64);
+                let x = arc.center[0] + arc.radius * ang.cos();
+                let y = arc.center[1] + arc.radius * ang.sin();
+                if x.is_finite() && y.is_finite() {
+                    max_x = max_x.max(x);
+                    cur.push((x, y));
+                }
+            }
+        } else {
+            max_x = max_x.max(p0.0).max(p1.0);
+            cur.push(p1);
+        }
+    }
+    flush(&mut cur, &mut polylines);
+    let end_x = if ns.end[0].is_finite() && ns.end[0] > 0.0 {
+        ns.end[0]
+    } else if max_x > 0.0 {
+        max_x + above.max(1.0) * 0.2
+    } else {
+        above.max(1.0) * 0.6
+    };
+    ShxGlyphStrokes {
+        polylines,
+        advance: end_x,
+    }
+}
+
 impl ShxFont {
-    /// Parse an AutoCAD `.shx` binary buffer.
+    /// Parse an AutoCAD `.shx` binary buffer (Shapes 1.0/1.1 & Unifont 1.0 via `acadrust::shx`).
     pub fn parse(name: impl Into<String>, bytes: &[u8]) -> Result<Self, String> {
         let name = name.into();
         let (kind, body_offset) = parse_shx_header(bytes)?;
-        let body = &bytes[body_offset..];
         match kind {
-            ShxFontKind::Shapes => parse_shapes_body(name, body),
-            ShxFontKind::Unifont => parse_unifont_body(name, body),
+            ShxFontKind::Shapes | ShxFontKind::Unifont => {
+                let native = acadrust::shx::ShxFont::parse(bytes)
+                    .map_err(|e| format!("acadrust::shx parse failed: {e:?}"))?;
+                let mut above = 8.0f64;
+                let mut below = 2.0f64;
+                let mut is_vertical_default = false;
+                let mut dual_orientation = false;
+                let mut info_str = String::new();
+                let has_header_shape0 = native.info.is_some() || kind == ShxFontKind::Unifont;
+                if let Some(ref fi) = native.info {
+                    info_str = fi.name.clone();
+                    if fi.above > 0 {
+                        above = fi.above as f64;
+                    }
+                    below = fi.below as f64;
+                    apply_orientation_modes(
+                        fi.modes,
+                        &mut is_vertical_default,
+                        &mut dual_orientation,
+                    );
+                }
+                let mut glyphs = HashMap::new();
+                let mut names = HashMap::new();
+                for g in native.glyphs() {
+                    if let Ok(code16) = u16::try_from(g.code) {
+                        if !g.name.is_empty() {
+                            names.insert(g.name.to_ascii_uppercase(), code16);
+                        }
+                        if !g.definition.is_empty() {
+                            glyphs.insert(code16, g.definition.clone());
+                        }
+                    }
+                }
+                Ok(ShxFont {
+                    name,
+                    kind,
+                    above,
+                    below,
+                    is_bigfont: false,
+                    is_extended: false,
+                    is_vertical_default,
+                    dual_orientation,
+                    vertical_dual_mode: false,
+                    info: info_str,
+                    has_header_shape0,
+                    native: Some(native),
+                    glyphs,
+                    names,
+                })
+            }
             ShxFontKind::Bigfont => parse_bigfont_body(name, bytes, body_offset),
         }
     }
@@ -191,8 +300,18 @@ impl ShxFont {
         } else {
             1.0
         };
-        let bytecode = self.prepare_glyph_bytecode(code, raw);
-        let raw_strokes = self.interpret_bytecode(bytecode, !self.is_bigfont, true, 0);
+        let raw_strokes = if let Some(ref native) = self.native {
+            match native.strokes(code as u32, false) {
+                Ok(ns) => convert_acadrust_shx_strokes(ns, self.above),
+                Err(_) => {
+                    let bytecode = self.prepare_glyph_bytecode(code, raw);
+                    self.interpret_bytecode(bytecode, !self.is_bigfont, true, 0)
+                }
+            }
+        } else {
+            let bytecode = self.prepare_glyph_bytecode(code, raw);
+            self.interpret_bytecode(bytecode, !self.is_bigfont, true, 0)
+        };
 
         let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
         let scale_y = if is_plain_shape {
@@ -980,24 +1099,6 @@ fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
     Ok((kind, end + 1))
 }
 
-fn split_shape_name_and_bytecode(bytes: &[u8]) -> (Option<String>, &[u8]) {
-    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
-        let name = if nul > 0 {
-            let s = String::from_utf8_lossy(&bytes[..nul]).trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        } else {
-            None
-        };
-        (name, &bytes[nul + 1..])
-    } else {
-        (None, bytes)
-    }
-}
-
 fn apply_orientation_modes(
     modes: u8,
     is_vertical_default: &mut bool,
@@ -1017,160 +1118,6 @@ fn apply_orientation_modes(
             *dual_orientation = false;
         }
     }
-}
-
-fn parse_shapes_body(name: String, body: &[u8]) -> Result<ShxFont, String> {
-    if body.len() < 6 {
-        return Err("Shapes SHX body too short".to_string());
-    }
-    // Bytes 0..2 = start_code, 2..4 = end_code, 4..6 = count
-    let count = read_u16_le(body, 4)? as usize;
-    let mut off = 6usize;
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        if off + 4 > body.len() {
-            break;
-        }
-        let code = read_u16_le(body, off)?;
-        let len = read_u16_le(body, off + 2)? as usize;
-        off += 4;
-        if len > 0 {
-            items.push((code, len));
-        }
-    }
-
-    let mut glyphs = HashMap::new();
-    let mut names = HashMap::new();
-    let mut info = String::new();
-    let mut above = 8.0f64;
-    let mut below = 2.0f64;
-    let mut is_vertical_default = false;
-    let mut dual_orientation = false;
-    let mut has_header_shape0 = false;
-
-    for (code, len) in items {
-        let end = off.saturating_add(len);
-        if end > body.len() {
-            break;
-        }
-        let raw = &body[off..end];
-        off = end;
-
-        if code == 0 {
-            has_header_shape0 = true;
-            if let Some(term) = raw.iter().position(|&b| matches!(b, 0x00 | 0x0D | 0x0A)) {
-                info = String::from_utf8_lossy(&raw[..term]).to_string();
-                if term + 3 < raw.len() {
-                    above = (raw[term + 1] as f64).max(1.0);
-                    below = raw[term + 2] as f64;
-                    apply_orientation_modes(
-                        raw[term + 3],
-                        &mut is_vertical_default,
-                        &mut dual_orientation,
-                    );
-                }
-            }
-            continue;
-        }
-
-        let (shape_name, bytecode) = split_shape_name_and_bytecode(raw);
-        if let Some(sn) = shape_name {
-            names.insert(sn.to_ascii_uppercase(), code);
-        }
-        if !bytecode.is_empty() {
-            glyphs.insert(code, bytecode.to_vec());
-        }
-    }
-
-    Ok(ShxFont {
-        name,
-        kind: ShxFontKind::Shapes,
-        above,
-        below,
-        is_bigfont: false,
-        is_extended: false,
-        is_vertical_default,
-        dual_orientation,
-        vertical_dual_mode: false,
-        info,
-        has_header_shape0,
-        glyphs,
-        names,
-    })
-}
-
-fn parse_unifont_body(name: String, body: &[u8]) -> Result<ShxFont, String> {
-    if body.len() < 6 {
-        return Err("Unifont SHX body too short".to_string());
-    }
-    let count = read_u32_le(body, 0)? as usize;
-    let info_len = read_u16_le(body, 4)? as usize;
-    let mut off = 6usize;
-    if off + info_len > body.len() {
-        return Err("Unifont info header truncated".to_string());
-    }
-    let info_bytes = &body[off..off + info_len];
-    off += info_len;
-
-    let mut info = String::new();
-    let mut above = 8.0f64;
-    let mut below = 2.0f64;
-    let mut is_vertical_default = false;
-    let mut dual_orientation = false;
-    if let Some(nul) = info_bytes.iter().position(|&b| b == 0) {
-        info = String::from_utf8_lossy(&info_bytes[..nul]).to_string();
-        if nul + 3 < info_bytes.len() {
-            above = (info_bytes[nul + 1] as f64).max(1.0);
-            below = info_bytes[nul + 2] as f64;
-            apply_orientation_modes(
-                info_bytes[nul + 3],
-                &mut is_vertical_default,
-                &mut dual_orientation,
-            );
-        }
-    }
-
-    let mut glyphs = HashMap::new();
-    let mut names = HashMap::new();
-    let glyph_entries = count.saturating_sub(1);
-    for _ in 0..glyph_entries {
-        if off + 4 > body.len() {
-            break;
-        }
-        let code = read_u16_le(body, off)?;
-        let len = read_u16_le(body, off + 2)? as usize;
-        off += 4;
-        if off + len > body.len() {
-            break;
-        }
-        let raw = &body[off..off + len];
-        off += len;
-        if len > 0 {
-            let (shape_name, bytecode) = split_shape_name_and_bytecode(raw);
-            if let Some(sn) = shape_name {
-                names.insert(sn.to_ascii_uppercase(), code);
-            }
-            if !bytecode.is_empty() {
-                glyphs.insert(code, bytecode.to_vec());
-            }
-        }
-    }
-
-    Ok(ShxFont {
-        name,
-        kind: ShxFontKind::Unifont,
-        above,
-        below,
-        is_bigfont: false,
-        is_extended: false,
-        is_vertical_default,
-        dual_orientation,
-        vertical_dual_mode: false,
-        info,
-        has_header_shape0: true,
-        glyphs,
-        names,
-    })
 }
 
 fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Result<ShxFont, String> {
@@ -1261,6 +1208,7 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
         vertical_dual_mode,
         info,
         has_header_shape0: true,
+        native: None,
         glyphs,
         names: HashMap::new(),
     })
@@ -2011,10 +1959,18 @@ mod tests {
         assert!(!font.is_bigfont);
 
         let a = font.decode_glyph(0x41, 10.0, 1.0).expect("decode A");
-        assert!(a.polylines.len() >= 3);
+        assert!(a.polylines.len() >= 2, "got {} polylines", a.polylines.len());
         assert!((a.advance - 8.0).abs() < 1e-6, "got advance {}", a.advance);
-        // First polyline went from (0,0) to (0,8)
+        // First polyline went from (0,0) to (0,8); subsequent connected stroke + subshape 100 reaches (6,0)
         assert_eq!(a.polylines[0], vec![(0.0, 0.0), (0.0, 8.0)]);
+        assert!(
+            a.polylines
+                .iter()
+                .flatten()
+                .any(|&(x, y)| (x - 6.0).abs() < 1e-6 && y.abs() < 1e-6),
+            "subshape 100 endpoint (6,0) missing: {:?}",
+            a.polylines
+        );
 
         let b = font.decode_glyph(0x42, 10.0, 1.0).expect("decode B");
         assert!(!b.polylines.is_empty());

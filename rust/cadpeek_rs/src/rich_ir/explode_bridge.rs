@@ -167,13 +167,18 @@ fn push_capped(items: Vec<EntityType>, out: &mut Vec<EntityType>) {
 /// primitives exploded from ACIS SAT/SAB body-local coordinates land in true WCS.
 /// Note: `acadrust`'s `explode_region()` already applies `body_placement(&doc)`, whereas
 /// `explode_solid3d`/`explode_body`/`explode_surface` (`modeler_regions`) do not — so skip `Region`.
-fn acis_placement_transform(ent: &EntityType) -> Option<Transform> {
-    let sat = match ent {
-        EntityType::Solid3D(s) => s.parse_sat(),
-        EntityType::Surface(s) => s.parse_sat(),
-        EntityType::Body(b) => b.parse_sat(),
+fn parse_entity_acis(ent: &EntityType) -> Option<acadrust::SatDocument> {
+    match ent {
+        EntityType::Solid3D(s) => s.acis_data.parse(),
+        EntityType::Surface(s) => s.acis_data.parse(),
+        EntityType::Body(b) => b.acis_data.parse(),
+        EntityType::Region(r) => r.acis_data.parse(),
         _ => None,
-    }?;
+    }
+}
+
+fn acis_placement_transform(ent: &EntityType) -> Option<Transform> {
+    let sat = parse_entity_acis(ent)?;
     let (m, t, s) = sat.placement();
     let is_identity = (s - 1.0).abs() < 1e-12
         && t[0].abs() < 1e-12
@@ -224,7 +229,43 @@ pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut out: Vec<EntityType> = Vec::new();
         let acis_xf = acis_placement_transform(ent);
-        let top = ent.explode();
+        // Native `acadrust::EntityType::explode()` only reads ASCII `sat_data`; for modern
+        // binary SAB ACIS payloads (R2013/AC1027/R2018/AC1032 DWGs), bridge through
+        // `AcisData::parse()` (SabReader) + `SatWriter::write()` so the native exploder runs!
+        let mut top = ent.explode();
+        if top.is_empty() {
+            if let Some(sat_doc) = parse_entity_acis(ent) {
+                let sat_text = acadrust::SatWriter::write(&sat_doc);
+                if !sat_text.is_empty() {
+                    let bridged: Option<EntityType> = match ent {
+                        EntityType::Solid3D(s) if s.acis_data.is_binary => {
+                            let mut c = s.clone();
+                            c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
+                            Some(EntityType::Solid3D(c))
+                        }
+                        EntityType::Region(r) if r.acis_data.is_binary => {
+                            let mut c = r.clone();
+                            c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
+                            Some(EntityType::Region(c))
+                        }
+                        EntityType::Surface(s) if s.acis_data.is_binary => {
+                            let mut c = s.as_ref().clone();
+                            c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
+                            Some(EntityType::Surface(Box::new(c)))
+                        }
+                        EntityType::Body(b) if b.acis_data.is_binary => {
+                            let mut c = b.clone();
+                            c.acis_data = acadrust::entities::AcisData::from_sat(&sat_text);
+                            Some(EntityType::Body(c))
+                        }
+                        _ => None,
+                    };
+                    if let Some(b_ent) = bridged {
+                        top = b_ent.explode();
+                    }
+                }
+            }
+        }
 
         for sub in top {
             if out.len() >= MAX_EXPLODE_PRIMITIVES {
@@ -704,6 +745,17 @@ mod tests {
         let exploded = explode_acis_or_mline(&solid);
         assert!(!exploded.is_empty());
         assert!(exploded.len() <= MAX_EXPLODE_PRIMITIVES);
+
+        // Battle 2: Modern binary SAB ACIS Solid3D (R2013+/AC1027+/AC1032) ALSO explodes via SabReader -> SatWriter bridge!
+        let sab_bytes = acadrust::SabWriter::write(&sat);
+        let sab_solid = EntityType::Solid3D(Solid3D::from_sab(sab_bytes));
+        assert!(sab_solid.explode().is_empty(), "upstream explode() alone misses binary SAB");
+        let sab_exploded = explode_acis_or_mline(&sab_solid);
+        assert_eq!(
+            sab_exploded.len(),
+            exploded.len(),
+            "binary SAB Solid3D must explode identically to ASCII SAT"
+        );
 
         let mut vp = Viewport::new();
         vp.view_direction = Vector3::new(1.0, 1.0, 1.0);
