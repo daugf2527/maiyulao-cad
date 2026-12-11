@@ -795,7 +795,7 @@ pub fn extract_underlays_and_gis(doc: &CadDocument) -> UnderlaysAndGisReport {
         .objects
         .iter()
         .filter_map(|(h, obj)| match obj {
-            ObjectType::GeoData(g) => Some((*h, g)),
+            ObjectType::GeoData(g) => Some((*h, g.as_ref())),
             _ => None,
         })
         .collect();

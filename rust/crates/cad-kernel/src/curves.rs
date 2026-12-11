@@ -438,6 +438,85 @@ fn thomas_solve(a: &[f64], b: &[f64], c: &[f64], d: &[f64]) -> Vec<f64> {
     x
 }
 
+/// Append tessellated 2D arc vertices from `p0` to `p1` with DXF `bulge = tan(theta / 4)`.
+pub fn append_bulge_arc_pts(pts: &mut Vec<[f64; 2]>, p0: [f64; 2], p1: [f64; 2], bulge: f64) {
+    if bulge.abs() < 1e-6 || !bulge.is_finite() {
+        pts.push(p1);
+        return;
+    }
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let chord = dx.hypot(dy);
+    if chord < 1e-9 {
+        pts.push(p1);
+        return;
+    }
+    let theta = 4.0 * bulge.atan();
+    let half = 0.5 * theta;
+    let sin_h = half.sin();
+    if sin_h.abs() < 1e-9 {
+        pts.push(p1);
+        return;
+    }
+    let r = (chord / (2.0 * sin_h)).abs();
+    let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
+    let mx = 0.5 * (p0[0] + p1[0]);
+    let my = 0.5 * (p0[1] + p1[1]);
+    let nx = -dy / chord;
+    let ny = dx / chord;
+    let cx = mx + nx * d_perp;
+    let cy = my + ny * d_perp;
+    let a0 = (p0[1] - cy).atan2(p0[0] - cx);
+    let steps = ((theta.abs() / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 36);
+    for s in 1..=steps {
+        let a = a0 + theta * (s as f64) / (steps as f64);
+        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+    }
+}
+
+/// Tessellate an OCS polyline with DXF `bulge` arcs and map to 2D WCS via AutoCAD Arbitrary Axis Algorithm.
+pub fn tessellate_ocs_bulge_poly(
+    verts: &[([f64; 2], f64)],
+    closed: bool,
+    elevation: f64,
+    normal: Vector3,
+) -> Vec<[f64; 2]> {
+    let n = verts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let to_wcs = if normal.length_squared() > 1e-20 {
+        acadrust::types::Matrix3::arbitrary_axis(normal)
+    } else {
+        acadrust::types::Matrix3::identity()
+    };
+
+    let mut ocs_pts = Vec::with_capacity(n + 16);
+    ocs_pts.push(verts[0].0);
+    let segs = if closed { n } else { n - 1 };
+    for i in 0..segs {
+        let (p0, b0) = verts[i];
+        let (p1, _) = verts[(i + 1) % n];
+        append_bulge_arc_pts(&mut ocs_pts, p0, p1, b0);
+    }
+
+    if closed && ocs_pts.len() > 2 {
+        if let (Some(first), Some(last)) = (ocs_pts.first().copied(), ocs_pts.last().copied()) {
+            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+                ocs_pts.pop();
+            }
+        }
+    }
+
+    ocs_pts
+        .into_iter()
+        .filter_map(|[x, y]| {
+            let p = to_wcs * Vector3::new(x, y, elevation);
+            (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

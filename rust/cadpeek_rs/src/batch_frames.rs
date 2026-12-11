@@ -1292,7 +1292,7 @@ pub fn detect_frames_from_loaded(
         let lcos = (-inspect.layout_rot_rad).cos();
         let lsin = (-inspect.layout_rot_rad).sin();
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
-        let xclip_map = crate::XClipMap::from_doc(doc);
+        let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let mut ci = inspect.clone();
         ci.bbox = inspect.layout_canon_bbox.clone().or_else(|| inspect.bbox.clone());
         ci.texts = inspect
@@ -1341,7 +1341,7 @@ pub fn detect_frames_from_loaded(
                 doc,
                 e,
                 &blk_bboxes,
-                Some(&xclip_map),
+                Some(&xclip_index),
                 cos_a,
                 sin_a,
                 true,

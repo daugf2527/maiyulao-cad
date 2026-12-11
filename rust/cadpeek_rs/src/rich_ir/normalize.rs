@@ -35,10 +35,9 @@ use crate::{
     compute_block_bboxes_with_xclip, compute_smart_bbox_unrounded_rs,
     compute_smart_bbox_with_stats,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, is_finite_box, ocs_xy,
-    parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
-    resolve_insert_xclip_wcs_indexed, resolve_style_wf_h, resolve_table_cell_text, rot_xy,
-    text_anchor_ocs, LayerState, SmartBBoxResult, XClipMap,
+    expand_insert_boxes_for_smart_bbox, insert_xclip_box_wcs, is_finite_box, ocs_xy,
+    parse_mtext_leading_hw, resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
+    rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -66,7 +65,7 @@ pub struct PreparedLayout<'a> {
     pub ucs_deg: f64,
     pub layer_states: HashMap<String, LayerState>,
     pub blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
-    pub xclip_map: XClipMap,
+    pub xclip_index: crate::scene_ir::XClipIndex,
     pub resolved_xrefs: Vec<ResolvedXref>,
     pub sort_index: SortOrderIndex<'a>,
     pub ordered_ents: Vec<&'a EntityType>,
@@ -125,8 +124,8 @@ impl<'a> PreparedLayout<'a> {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
-        let xclip_map = XClipMap::from_doc(doc);
-        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_map));
+        let xclip_index = crate::scene_ir::build_xclip_index(doc);
+        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
         let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
         let xref_map: HashMap<String, &ResolvedXref> = resolved_xrefs
             .iter()
@@ -164,7 +163,7 @@ impl<'a> PreparedLayout<'a> {
                     doc,
                     e,
                     &blk_bboxes,
-                    Some(&xclip_map),
+                    Some(&xclip_index),
                     cos_a,
                     sin_a,
                     do_rot,
@@ -223,7 +222,7 @@ impl<'a> PreparedLayout<'a> {
                     continue;
                 }
                 if let Some(ins) = cad_kernel::as_insert(e) {
-                    if resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins).is_none() {
+                    if insert_xclip_box_wcs(doc, Some(&xclip_index), ins).is_none() {
                         expand_insert_boxes_for_smart_bbox(
                             doc,
                             ins,
@@ -279,7 +278,7 @@ impl<'a> PreparedLayout<'a> {
             ucs_deg,
             layer_states,
             blk_bboxes,
-            xclip_map,
+            xclip_index,
             resolved_xrefs,
             sort_index,
             ordered_ents,
@@ -320,7 +319,7 @@ pub(crate) fn compute_smart_bbox_for_inspect<'a>(
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_map: &XClipMap,
+    xclip_index: &crate::scene_ir::XClipIndex,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -334,7 +333,7 @@ pub(crate) fn compute_smart_bbox_for_inspect<'a>(
         ents,
         layer_states,
         blk_bboxes,
-        xclip_map,
+        xclip_index,
         cos_a,
         sin_a,
         do_rot,
@@ -352,7 +351,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_map: &XClipMap,
+    xclip_index: &crate::scene_ir::XClipIndex,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -386,7 +385,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                         doc,
                         e,
                         blk_bboxes,
-                        Some(xclip_map),
+                        Some(xclip_index),
                         cos_a,
                         sin_a,
                         do_rot,
@@ -447,7 +446,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 continue;
             }
             if let Some(ins) = cad_kernel::as_insert(e) {
-                if resolve_insert_xclip_wcs_indexed(doc, xclip_map, ins).is_none() {
+                if insert_xclip_box_wcs(doc, Some(xclip_index), ins).is_none() {
                     expand_insert_boxes_for_smart_bbox(
                         doc,
                         ins,
@@ -532,9 +531,9 @@ fn collect_xref_insert_boxes(
         .map(|c| (c.block_name.to_ascii_lowercase(), c))
         .collect();
     let xref_blk_bboxes = compute_block_bboxes(&xref.doc, &xref.layer_states);
-    let xref_xclip = XClipMap::from_doc(&xref.doc);
+    let xref_xclip = crate::scene_ir::build_xclip_index(&xref.doc);
     let xclip_box = if depth == 0 {
-        resolve_insert_xclip_wcs(parent_doc, ins)
+        insert_xclip_box_wcs(parent_doc, None, ins)
     } else {
         None
     };
@@ -4150,7 +4149,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
                 doc,
                 e,
                 &prepared.blk_bboxes,
-                Some(&prepared.xclip_map),
+                Some(&prepared.xclip_index),
                 cos_a,
                 sin_a,
                 do_rot,

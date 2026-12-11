@@ -698,41 +698,22 @@ impl Mat2D {
     }
 }
 
+#[inline]
 pub(crate) fn viewport_model_to_paper_mat(vp: &acadrust::entities::Viewport) -> Mat2D {
-    let scale = if vp.view_height.abs() > 1e-9 {
-        vp.height / vp.view_height
-    } else {
-        1.0
-    };
-    let mcx = vp.view_target.x + vp.view_center.x;
-    let mcy = vp.view_target.y + vp.view_center.y;
-    let twist = -vp.twist_angle;
-    let cr = twist.cos();
-    let sr = twist.sin();
-    let a = scale * cr;
-    let b = -scale * sr;
-    let c = scale * sr;
-    let d = scale * cr;
+    let m = crate::scene_ir::viewport_model_to_paper_mat(vp);
     Mat2D {
-        a,
-        b,
-        c,
-        d,
-        tx: vp.center.x - (a * mcx + b * mcy),
-        ty: vp.center.y - (c * mcx + d * mcy),
+        a: m.a,
+        b: m.b,
+        c: m.c,
+        d: m.d,
+        tx: m.tx,
+        ty: m.ty,
     }
 }
 
+#[inline]
 pub(crate) fn is_renderable_ps_viewport(vp: &acadrust::entities::Viewport) -> bool {
-    vp.id >= 2
-        && vp.is_on()
-        && vp.dxf_status != Some(0)
-        && vp.width.is_finite()
-        && vp.height.is_finite()
-        && vp.view_height.is_finite()
-        && vp.width > 1e-6
-        && vp.height > 1e-6
-        && vp.view_height > 1e-6
+    crate::scene_ir::is_renderable_ps_viewport(vp)
 }
 
 struct Viewport {

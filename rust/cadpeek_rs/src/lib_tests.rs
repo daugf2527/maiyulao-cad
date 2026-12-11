@@ -1086,7 +1086,8 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     fld.format = "%lu2%pr2".to_string();
     fld.value_string = "36.50".to_string();
     fld.referenced_objects.push(dyn_def_h);
-    doc.objects.insert(fld.handle, ObjectType::Field(fld));
+    doc.objects
+        .insert(fld.handle, ObjectType::Field(Box::new(fld)));
 
     // Verify direct dynamic-block name recovery + field extraction on in-memory CadDocument
     let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -2330,4 +2331,138 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_unit_note"));
     assert_eq!(cal.unwrap().confidence, "low");
+}
+
+#[test]
+fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
+    use acadrust::entities::{EntityType, Insert, Line, MText, Text};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cadpeek_cut2_xref_parity_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let child_dxf = dir.join("child_arch.dxf");
+    let parent_dxf = dir.join("parent_plan.dxf");
+
+    // Child XREF drawing containing TEXT + MTEXT
+    let mut cdoc = CadDocument::new();
+    let mut ctxt = Text::default();
+    ctxt.value = "XREF_ROOM_A101".to_string();
+    ctxt.insertion_point = Vector3::new(15.0, 25.0, 0.0);
+    ctxt.height = 3.5;
+    cdoc.add_entity(EntityType::Text(ctxt)).unwrap();
+
+    let mut cmtxt = MText::default();
+    cmtxt.value = "XREF_NOTE_ELEVATION_12M".to_string();
+    cmtxt.insertion_point = Vector3::new(40.0, 60.0, 0.0);
+    cmtxt.height = 3.0;
+    cmtxt.rectangle_width = 200.0;
+    cdoc.add_entity(EntityType::MText(Box::new(cmtxt))).unwrap();
+    DxfWriter::new(&cdoc).write_to_file(&child_dxf).unwrap();
+
+    // Parent drawing referencing child_arch.dxf via XREF INSERT at (100, 200)
+    let mut pdoc = CadDocument::new();
+    let mut br = BlockRecord::new("CHILD_ARCH");
+    br.flags.is_xref = true;
+    br.xref_path = "child_arch.dxf".to_string();
+    pdoc.block_records.add(br).unwrap();
+
+    let mut line = Line::default();
+    line.start = Vector3::new(0.0, 0.0, 0.0);
+    line.end = Vector3::new(200.0, 0.0, 0.0);
+    pdoc.add_entity(EntityType::Line(line)).unwrap();
+
+    let mut ptxt = Text::default();
+    ptxt.value = "PARENT_SHEET_TITLE".to_string();
+    ptxt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
+    ptxt.height = 5.0;
+    pdoc.add_entity(EntityType::Text(ptxt)).unwrap();
+
+    let ins = Insert::new("CHILD_ARCH", Vector3::new(100.0, 200.0, 0.0));
+    pdoc.add_entity(EntityType::Insert(ins)).unwrap();
+    DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
+
+    let pstr = parent_dxf.to_str().unwrap();
+
+    // 1. inspect_impl must see BOTH parent text AND all XREF child texts at transformed WCS coords
+    let ins_out = inspect_impl(pstr, "Model", false).expect("inspect parent with xref");
+    let mut ins_texts: Vec<String> = ins_out.texts.iter().map(|t| t.text.clone()).collect();
+    ins_texts.sort();
+    assert!(
+        ins_texts.contains(&"PARENT_SHEET_TITLE".to_string()),
+        "inspect missing parent text: {ins_texts:?}"
+    );
+    assert!(
+        ins_texts.contains(&"XREF_ROOM_A101".to_string()),
+        "inspect missing XREF TEXT (Cut 2): {ins_texts:?}"
+    );
+    assert!(
+        ins_texts.contains(&"XREF_NOTE_ELEVATION_12M".to_string()),
+        "inspect missing XREF MTEXT (Cut 2): {ins_texts:?}"
+    );
+    let xref_t = ins_out
+        .texts
+        .iter()
+        .find(|t| t.text == "XREF_ROOM_A101")
+        .unwrap();
+    assert!(
+        (xref_t.x - 115.0).abs() < 1.0 && (xref_t.y - 225.0).abs() < 1.0,
+        "XREF text WCS coords wrong: ({}, {})",
+        xref_t.x,
+        xref_t.y
+    );
+
+    // 2. query --type ANY_TEXT (NormalizedScene) must have 100% parity with inspect.texts
+    let q_out = scene_ir::query_scene_entities_rs(
+        pstr,
+        "Model",
+        None,
+        &[],
+        &["ANY_TEXT".to_string()],
+        None,
+        false,
+        100,
+    )
+    .expect("query ANY_TEXT");
+    let mut q_texts: Vec<String> = q_out
+        .entities
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect();
+    q_texts.sort();
+    assert_eq!(
+        ins_texts, q_texts,
+        "inspect.texts vs query ANY_TEXT parity broken on XREF drawing"
+    );
+
+    // 3. RichSceneIR (and its CanonicalScene projection) must also see the exact same 3 text labels
+    let (loaded_doc, _) = load_cad_doc(&parent_dxf).expect("load parent");
+    let rich = rich_ir::normalize::build_rich_scene_ir(
+        &loaded_doc,
+        &parent_dxf,
+        "Model",
+        false,
+        None,
+    )
+    .expect("build rich_ir");
+    let rich_canon = rich.to_canonical_scene();
+    let rich_text_vals: Vec<String> = rich_canon
+        .entities
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect();
+    for expected in ["PARENT_SHEET_TITLE", "XREF_ROOM_A101", "XREF_NOTE_ELEVATION_12M"] {
+        assert!(
+            rich_text_vals.iter().any(|s| s.contains(expected)),
+            "RichSceneIR missing `{expected}`: {rich_text_vals:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

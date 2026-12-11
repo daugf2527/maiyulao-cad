@@ -14,21 +14,26 @@
 
 use acadrust::{CadDocument, EntityType};
 use cad_enablers::{
-    document_anno_all_visible, document_annotation_scale, evaluate_document_fields,
-    extract_all_dynamic_blocks, group_dynamic_bom_variants, inspect_vertical_classes,
-    list_document_scales, run_db_integrity_audit, run_smart_block_count,
+    default_enabler_registry, document_anno_all_visible, document_annotation_scale,
+    evaluate_document_fields, extract_all_dynamic_blocks, extract_underlays_and_gis,
+    group_dynamic_bom_variants, inspect_vertical_classes, list_document_scales,
+    run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
 };
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, discover_context_for_drawing,
-    save_or_merge_context_toml, AnonymousBlockStat, CalibratedDimStats, ElicitationEnvelope,
-    FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView, VerbKind,
-    ZeroLayerStyleCluster,
+    save_or_merge_context_toml, AnonymousBlockStat, CalibratedDimStats, CustomEntityRawView,
+    ElicitationEnvelope, FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView,
+    VerbKind, ZeroLayerStyleCluster,
 };
-use cad_sidecar::{detect_exploded_stroke_text, eval_autolisp, ProjectGraph, StrokeOcrConfig};
+use cad_sidecar::{
+    build_accore_invocation, detect_exploded_stroke_text, eval_autolisp,
+    execute_accore_invocation, validate_plugin_path, AccoreBridgeConfig, ProjectGraph,
+    StrokeOcrConfig,
+};
 use cad_standards::{
-    check_document_against_standards_with_metrics, load_standards_from_file,
-    load_standards_from_toml_file, read_dst_file, read_las_file,
-    validate_document_against_layer_state,
+    check_document_against_standards_with_metrics, extract_document_layer_states,
+    import_las_into_document, load_standards_from_file, load_standards_from_toml_file,
+    read_dst_file, read_las_file, validate_document_against_layer_state,
 };
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
@@ -1378,6 +1383,186 @@ pub fn attach_inspect_native_enrichments(
             }
         }
     }
+
+    // 1. ObjectDBX CustomObjectEnabler registry decoding (TArch / AcadArch / Civil3D / Map3D)
+    if wants("custom_object_enablers") {
+        let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
+        for ent in doc.entities() {
+            match ent {
+                EntityType::Unknown(u) => {
+                    let xdata: BTreeMap<String, Vec<Value>> = u
+                        .common
+                        .extended_data
+                        .records()
+                        .iter()
+                        .map(|rec| (rec.application_name.clone(), Vec::new()))
+                        .collect();
+                    raw_views.push(CustomEntityRawView {
+                        handle: u.common.handle.value(),
+                        dxf_name: u.dxf_name.clone(),
+                        cpp_class_name: u.dxf_name.clone(),
+                        layer: u.common.layer.clone(),
+                        xdata,
+                        ..Default::default()
+                    });
+                }
+                EntityType::Extended(ex) => {
+                    let dxf_name = match &ex.data {
+                        acadrust::entities::ExtendedEntityData::Proxy(p) => p.dxf_subclass.clone(),
+                        _ => String::new(),
+                    };
+                    if !dxf_name.is_empty() {
+                        let xdata: BTreeMap<String, Vec<Value>> = ex
+                            .common
+                            .extended_data
+                            .records()
+                            .iter()
+                            .map(|rec| (rec.application_name.clone(), Vec::new()))
+                            .collect();
+                        raw_views.push(CustomEntityRawView {
+                            handle: ex.common.handle.value(),
+                            dxf_name: dxf_name.clone(),
+                            cpp_class_name: dxf_name,
+                            layer: ex.common.layer.clone(),
+                            xdata,
+                            ..Default::default()
+                        });
+                    }
+                }
+                _ => {}
+            }
+            if raw_views.len() >= 2000 {
+                break;
+            }
+        }
+        if !raw_views.is_empty() {
+            let reg = default_enabler_registry();
+            let decoded = reg.decode_batch(&raw_views);
+            let mut by_enabler: BTreeMap<String, usize> = BTreeMap::new();
+            let mut samples: Vec<Value> = Vec::new();
+            for item in decoded {
+                if let Some(eid) = item.enabler_id {
+                    *by_enabler.entry(eid.clone()).or_insert(0) += 1;
+                    if samples.len() < 16 {
+                        samples.push(json!({
+                            "handle": format!("{:X}", item.handle),
+                            "enabler_id": eid,
+                            "semantic_props": item.output.semantic_props,
+                        }));
+                    }
+                }
+            }
+            if !by_enabler.is_empty() {
+                ins_obj.insert(
+                    "custom_object_enablers".into(),
+                    json!({
+                        "matched_total": by_enabler.values().sum::<usize>(),
+                        "by_enabler": by_enabler,
+                        "samples": samples,
+                    }),
+                );
+            }
+        }
+    }
+
+    // 2. PDF/DGN/DWF Underlays, GeoData, and Map 3D ObjectData extraction
+    if wants("underlays_and_gis") {
+        let ug = extract_underlays_and_gis(doc);
+        if !ug.underlays.is_empty()
+            || !ug.geodata.is_empty()
+            || !ug.object_data_tables.is_empty()
+            || !ug.object_data_records.is_empty()
+        {
+            if let Ok(v) = serde_json::to_value(&ug) {
+                ins_obj.insert("underlays_and_gis".into(), v);
+            }
+        }
+    }
+
+    // 3. Embedded AutoCAD `.las` Layer States summary
+    if wants("layer_states") {
+        let states = extract_document_layer_states(doc);
+        if !states.is_empty() {
+            if let Ok(v) = serde_json::to_value(&states) {
+                ins_obj.insert("layer_states".into(), v);
+            }
+        }
+    }
+}
+
+/// Apply an external AutoCAD `.las` layer-state file into a mutable `CadDocument` (restoring
+/// visibility/color/linetype/lineweight overrides onto matching layers).
+pub fn apply_las_layer_state_to_doc(
+    doc: &mut CadDocument,
+    las_path: &Path,
+) -> Result<(acadrust::Handle, usize), String> {
+    let state = read_las_file(las_path)
+        .map_err(|e| format!("Failed reading .las layer state '{}': {e}", las_path.display()))?;
+    let (h, restored) = import_las_into_document(doc, state, true);
+    Ok((h, restored.unwrap_or(0)))
+}
+
+/// Validate and stage (or execute when `MAIYULAO_ACCORE_BIN` is configured and `execute == true`)
+/// an AutoCAD/ZWCAD headless plugin bridge invocation (`.arx`/`.dbx`/`.dll`/`.vlx`/`.fas`/`.lsp`).
+pub fn stage_or_run_accore_plugin(
+    dwg_path: &Path,
+    plugin_paths: &[PathBuf],
+    commands: &[String],
+    execute_if_available: bool,
+) -> Result<Value, String> {
+    let mut kinds = Vec::with_capacity(plugin_paths.len());
+    for p in plugin_paths {
+        let k = validate_plugin_path(p)
+            .map_err(|e| format!("Invalid plugin '{}': {e}", p.display()))?;
+        kinds.push(format!("{k:?}"));
+    }
+    let host_bin = std::env::var("MAIYULAO_ACCORE_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut cfg = AccoreBridgeConfig::default();
+    if let Some(ref bin) = host_bin {
+        cfg.host_binary = bin.clone();
+    }
+    let sandbox_dir = std::env::temp_dir().join(format!(
+        "maiyulao_accore_{}_{}",
+        std::process::id(),
+        dwg_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dwg")
+    ));
+    let inv = build_accore_invocation(&cfg, dwg_path, plugin_paths, commands, &sandbox_dir)
+        .map_err(|e| format!("Failed staging accore invocation: {e}"))?;
+    if execute_if_available && cfg.host_binary.is_file() {
+        let exec = execute_accore_invocation(
+            &inv,
+            std::time::Duration::from_secs(cfg.timeout_secs),
+        )
+        .map_err(|e| format!("accore execution failed: {e}"))?;
+        let out = json!({
+            "mode": "executed",
+            "plugin_kinds": kinds,
+            "exit_code": exec.exit_code,
+            "timed_out": exec.timed_out,
+            "stdout": exec.stdout,
+            "stderr": exec.stderr,
+            "dump_json": exec.dump_json,
+        });
+        let _ = std::fs::remove_dir_all(&sandbox_dir);
+        return Ok(out);
+    }
+    let staged = json!({
+        "mode": "staged_dry_run",
+        "plugin_kinds": kinds,
+        "script_path": inv.script_path.display().to_string(),
+        "sandbox_dwg": inv.sandbox_dwg.display().to_string(),
+        "host_binary_configured": host_bin.is_some(),
+        "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe to execute Windows .arx/.dll plugins headlessly",
+    });
+    let _ = std::fs::remove_dir_all(&sandbox_dir);
+    Ok(staged)
 }
 
 /// Inspect an AutoCAD `.dst` Sheet Set directly, returning its sheet tree & `ProjectGraph`.
@@ -1425,7 +1610,8 @@ pub fn attach_query_instances_dynamic_blocks(obj: &mut Map<String, Value>, doc: 
 }
 
 /// Attach `dynamic_bom_variants` (when non-empty) and `overlapping_block_duplicates_count`
-/// onto a `measure` JSON payload.
+/// onto a `measure` JSON payload (automatically scoping smart block count to `region_bbox`
+/// via `cad_enablers::run_smart_block_count_in_area` when `--bbox` was supplied).
 pub fn attach_measure_native_enrichments(obj: &mut Map<String, Value>, doc: &CadDocument) {
     let variants = group_dynamic_bom_variants(doc);
     if !variants.is_empty() {
@@ -1433,8 +1619,29 @@ pub fn attach_measure_native_enrichments(obj: &mut Map<String, Value>, doc: &Cad
             obj.insert("dynamic_bom_variants".into(), v);
         }
     }
-    let dup_count = run_smart_block_count(doc).overlapping_duplicates.len();
-    obj.insert("overlapping_block_duplicates_count".into(), json!(dup_count));
+    let region_poly: Option<[[f64; 2]; 4]> = obj
+        .get("region_bbox")
+        .or_else(|| obj.get("bbox_filter"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if arr.len() >= 4 {
+                let x0 = arr[0].as_f64()?;
+                let y0 = arr[1].as_f64()?;
+                let x1 = arr[2].as_f64()?;
+                let y1 = arr[3].as_f64()?;
+                Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+            } else {
+                None
+            }
+        });
+    let report = match region_poly.as_ref() {
+        Some(poly) => run_smart_block_count_in_area(doc, Some(poly.as_slice())),
+        None => run_smart_block_count(doc),
+    };
+    obj.insert(
+        "overlapping_block_duplicates_count".into(),
+        json!(report.overlapping_duplicates.len()),
+    );
 }
 
 /// Check whether a path has the `.dst` extension (case-insensitive).
@@ -1813,7 +2020,8 @@ mod tests {
         field.evaluator_id = "AcDiesel".into();
         field.code = r#"%<\AcDiesel $(upper,"pump room")>%"#.into();
         field.value_string = "####".into();
-        doc.objects.insert(field_h, ObjectType::Field(field));
+        doc.objects
+            .insert(field_h, ObjectType::Field(Box::new(field)));
 
         let mut xdict = Dictionary::new();
         xdict.handle = xdict_h;
@@ -1832,5 +2040,100 @@ mod tests {
             Some("PUMP ROOM"),
             "DIESEL field must evaluate live and override stale #### cache"
         );
+    }
+
+    #[test]
+    fn test_p2_all_six_newly_wired_plugin_capabilities() {
+        use acadrust::entities::{
+            AttributeEntity, Insert, Underlay, UnderlayType, UnknownEntity,
+        };
+        use acadrust::types::Vector3;
+
+        let mut doc = CadDocument::new();
+
+        // 1. CustomObjectEnabler (Civil3D AECC_TIN_SURFACE + TArch TCH_WALL)
+        let mut u_civil = UnknownEntity::new("AECC_TIN_SURFACE");
+        u_civil.common.layer = "C-TOPO".into();
+        doc.add_entity(EntityType::Unknown(u_civil)).unwrap();
+        let mut u_tarch = UnknownEntity::new("TCH_WALL");
+        u_tarch.common.layer = "WALL".into();
+        doc.add_entity(EntityType::Unknown(u_tarch)).unwrap();
+
+        // 2. Underlay (PDFUNDERLAY)
+        let mut pdf_u = Underlay::new(UnderlayType::Pdf);
+        pdf_u.common.layer = "PDF-BG".into();
+        doc.add_entity(EntityType::Underlay(pdf_u)).unwrap();
+
+        // 3. Embedded .las LayerState via apply_las_layer_state_to_doc
+        let las_path = std::env::temp_dir().join(format!(
+            "maiyulao_p2_plugin_test_{}.las",
+            std::process::id()
+        ));
+        let las_content = "AcDbLayerState\n1\nMY_STATE\n301\nTest\n91\n1\n90\n1\n8\n0\n90\n0\n62\n7\n6\nContinuous\n370\n-3\n";
+        std::fs::write(&las_path, las_content).unwrap();
+        let (_lh, _restored) = apply_las_layer_state_to_doc(&mut doc, &las_path).unwrap();
+        let _ = std::fs::remove_file(&las_path);
+
+        // Verify attach_inspect_native_enrichments wires enablers + underlays_and_gis + layer_states
+        let mut obj = Map::new();
+        attach_inspect_native_enrichments(&mut obj, &doc, 10, None);
+        assert_eq!(
+            obj["custom_object_enablers"]["matched_total"].as_u64(),
+            Some(2),
+            "default_enabler_registry must decode both Civil3D and TArch entities"
+        );
+        assert_eq!(
+            obj["custom_object_enablers"]["by_enabler"]["enabler-civil3d"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            obj["custom_object_enablers"]["by_enabler"]["enabler-tarch"].as_u64(),
+            Some(1)
+        );
+        assert_eq!(
+            obj["underlays_and_gis"]["underlays"].as_array().map(|a| a.len()),
+            Some(1),
+            "extract_underlays_and_gis must surface PDFUNDERLAY"
+        );
+        assert!(
+            obj.get("layer_states")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()),
+            "extract_document_layer_states must surface imported .las state"
+        );
+
+        // 4. Region-scoped smart block count via attach_measure_native_enrichments
+        let mut m_obj = Map::new();
+        m_obj.insert("region_bbox".into(), json!([0.0, 0.0, 100.0, 100.0]));
+        attach_measure_native_enrichments(&mut m_obj, &doc);
+        assert!(m_obj.contains_key("overlapping_block_duplicates_count"));
+
+        // 5. Legacy multiline ATTRIB stitching in scene_ir::visit_insert
+        let mut ins = Insert::new("ML_BLK", Vector3::ZERO);
+        let mut a1 = AttributeEntity::new("NOTE_001".to_string(), "LINE_ONE".to_string());
+        a1.common.handle = doc.allocate_handle();
+        let mut a2 = AttributeEntity::new("NOTE_002".to_string(), "LINE_TWO".to_string());
+        a2.common.handle = doc.allocate_handle();
+        ins.attributes.push(a1);
+        ins.attributes.push(a2);
+        let merged = cad_enablers::merge_legacy_multiline_attribs(&ins.attributes, &doc);
+        assert_eq!(merged.get("NOTE").map(String::as_str), Some("LINE_ONE\nLINE_TWO"));
+
+        // 6. Headless accoreconsole plugin bridge dry-run staging
+        let dwg_tmp = std::env::temp_dir().join(format!(
+            "maiyulao_p2_accore_{}.dxf",
+            std::process::id()
+        ));
+        std::fs::write(&dwg_tmp, "0\nEOF\n").unwrap();
+        let staged = stage_or_run_accore_plugin(
+            &dwg_tmp,
+            &[PathBuf::from("MyAudit.arx")],
+            &["MYAUDIT".to_string()],
+            false,
+        )
+        .expect("accore dry-run stage");
+        let _ = std::fs::remove_file(&dwg_tmp);
+        assert_eq!(staged["mode"], "staged_dry_run");
+        assert_eq!(staged["plugin_kinds"], json!(["ObjectArx"]));
     }
 }

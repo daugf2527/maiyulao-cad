@@ -350,6 +350,35 @@ def check_p2() -> list[str]:
             if "world_polygon_for_insert" not in prod_text:
                 errors.append(f"[P2-PARITY-XCLIP] {rel} must consume scene_ir::XClipIndex::world_polygon_for_insert")
 
+    # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
+    for p in sorted((REPO / "rust").rglob("*.rs")):
+        sp = str(p)
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs"):
+            continue
+        rel = str(p.relative_to(REPO))
+        for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+            if re.search(r"\bstruct\s+XClipMap\b", code):
+                errors.append(f"[P2-NO-XCLIPMAP] {rel}:{ln} resurrects legacy XClipMap (must use scene_ir::XClipIndex)")
+            if rel != "rust/cadpeek_rs/src/scene_ir.rs" and "vp.view_target.x + vp.view_center.x" in code:
+                errors.append(f"[P2-SINGLE-VIEWPORT] {rel}:{ln} duplicates PaperSpace viewport matrix math outside scene_ir.rs")
+
+    # Anti-bypass plugin-wiring guard: all 6 core plugin capabilities must be invoked in production cadpeek_rs
+    prod_cadpeek_blob = "\n".join(
+        "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+        for p in sorted(SRC_ROOT.rglob("*.rs"))
+        if p.name != "lib_tests.rs"
+    )
+    for sym in (
+        "default_enabler_registry",
+        "extract_underlays_and_gis",
+        "merge_legacy_multiline_attribs",
+        "run_smart_block_count_in_area",
+        "extract_document_layer_states",
+        "build_accore_invocation",
+    ):
+        if sym not in prod_cadpeek_blob:
+            errors.append(f"[P2-PLUGINS-WIRED] production rust/cadpeek_rs/src/ does not call `{sym}`")
+
     return errors
 
 

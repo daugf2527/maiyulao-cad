@@ -137,7 +137,6 @@ pub fn inspect_doc_rs_with_opts(
     let layer_states = build_layer_states(doc);
     let text_styles = build_text_style_map(doc);
     let text_style_fonts = render::build_text_style_font_map(doc);
-    let xclip_map = XClipMap::from_doc(doc);
     let xclip_index = crate::scene_ir::build_xclip_index(doc);
     let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
     let anno_active_scale_name = cad_enablers::document_annotation_scale(doc).name;
@@ -151,7 +150,7 @@ pub fn inspect_doc_rs_with_opts(
     let do_rot = ucs_deg.abs() > 1.0;
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
-    let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_map));
+    let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
 
     let mut visible_entities = 0usize;
     let mut proxy_fallback_extracted_count = 0usize;
@@ -254,7 +253,7 @@ pub fn inspect_doc_rs_with_opts(
         aci: u16,
         mat: [f64; 6],
         blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-        xclip_map: &XClipMap,
+        xclip_index: &crate::scene_ir::XClipIndex,
         do_rot: bool,
         cos_a: f64,
         sin_a: f64,
@@ -264,7 +263,7 @@ pub fn inspect_doc_rs_with_opts(
     ) {
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let handle_str = Some(format!("{:X}", tb.common.handle.value()));
-        let raw_bb = entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_map), 1.0, 0.0, false)
+        let raw_bb = entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false)
             .unwrap_or((tb.insertion_point.x, tb.insertion_point.y, tb.insertion_point.x, tb.insertion_point.y));
         let bb = {
             let corners = [
@@ -531,7 +530,6 @@ pub fn inspect_doc_rs_with_opts(
         text_styles: &HashMap<String, (f64, f64)>,
         text_style_fonts: &HashMap<String, (String, String)>,
         blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-        xclip_map: &XClipMap,
         xclip_index: &crate::scene_ir::XClipIndex,
         sort_index: &crate::rich_ir::SortOrderIndex<'_>,
         anno_active_scale_name: &str,
@@ -820,7 +818,7 @@ pub fn inspect_doc_rs_with_opts(
                         aci,
                         parent_mat,
                         blk_bboxes,
-                        xclip_map,
+                        xclip_index,
                         do_rot,
                         cos_a,
                         sin_a,
@@ -943,7 +941,6 @@ pub fn inspect_doc_rs_with_opts(
                             text_styles,
                             text_style_fonts,
                             blk_bboxes,
-                            xclip_map,
                             xclip_index,
                             sort_index,
                             anno_active_scale_name,
@@ -1032,9 +1029,14 @@ pub fn inspect_doc_rs_with_opts(
                             .and_modify(|ls| ls.visible = false)
                             .or_insert(LayerState {
                                 visible: false,
+                                frozen: true,
+                                off: false,
+                                plottable: true,
                                 aci: 7,
+                                true_color: None,
                                 linetype: String::new(),
                                 lineweight_mm: None,
+                                canonical_name: fz.clone(),
                             });
                     }
                     let m = crate::scene_ir::viewport_model_to_paper_mat(vp);
@@ -1060,7 +1062,6 @@ pub fn inspect_doc_rs_with_opts(
                         &text_styles,
                         &text_style_fonts,
                         &blk_bboxes,
-                        &xclip_map,
                         &xclip_index,
                         &sort_index,
                         anno_active_scale_name.as_str(),
@@ -1106,7 +1107,7 @@ pub fn inspect_doc_rs_with_opts(
         *layers_counts.entry(ly.clone()).or_insert(0) += 1;
         *aci_counts.entry(aci).or_insert(0) += 1;
 
-        if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_map), cos_a, sin_a, do_rot) {
+        if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_index), cos_a, sin_a, do_rot) {
             boxes.push(eb);
             entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
         }
@@ -1255,7 +1256,7 @@ pub fn inspect_doc_rs_with_opts(
                     aci,
                     [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     &blk_bboxes,
-                    &xclip_map,
+                    &xclip_index,
                     do_rot,
                     cos_a,
                     sin_a,
@@ -1357,7 +1358,6 @@ pub fn inspect_doc_rs_with_opts(
                         &text_styles,
                         &text_style_fonts,
                         &blk_bboxes,
-                        &xclip_map,
                         &xclip_index,
                         &sort_index,
                         anno_active_scale_name.as_str(),
@@ -1406,7 +1406,7 @@ pub fn inspect_doc_rs_with_opts(
                 *warning_counts.entry(dt.to_string()).or_insert(0) += 1;
                 let samples = warning_samples.entry(dt.to_string()).or_default();
                 if samples.len() < 5 {
-                    if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_map), cos_a, sin_a, do_rot) {
+                    if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_index), cos_a, sin_a, do_rot) {
                         samples.push(format!("layer={}, at=({:.1},{:.1})", ly, 0.5 * (eb.0 + eb.2), 0.5 * (eb.1 + eb.3)));
                     } else {
                         samples.push(format!("layer={ly}"));
@@ -1496,10 +1496,17 @@ pub fn inspect_doc_rs_with_opts(
         }
     }
 
-    // Single-source-of-truth WIPEOUT occlusion filter shared with `NormalizedScene` (`P1-7`, `BOMB-4`, `P1-D`):
-    // Invokes scene build whenever the drawing has >= 1 `WIPEOUT` OR external XREF (whose child drawing may
-    // contain `WIPEOUT` masks) so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent.
+    // Single-source-of-truth WIPEOUT occlusion & XREF text projection shared with `NormalizedScene`
+    // (`P1-7`, `BOMB-4`, `P1-D`, Cut 2): invokes scene build whenever the drawing has >= 1 `WIPEOUT`
+    // OR external XREF so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent across
+    // both WIPEOUT occlusion and external-reference (XREF) texts without duplicating XREF loading.
     let mut occluded_entities_count = 0usize;
+    let xref_names_lower: HashSet<String> = doc
+        .block_records
+        .iter()
+        .filter(|b| b.flags.is_xref || b.flags.is_xref_overlay || !b.xref_path.trim().is_empty())
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
     if scene_ir::doc_has_any_wipeout_or_xref(doc) {
         if let Ok(scene) = scene_ir::build_normalized_scene_with_opts(
             doc,
@@ -1542,6 +1549,95 @@ pub fn inspect_doc_rs_with_opts(
                     });
                 }
             }
+            if !xref_names_lower.is_empty() {
+                let any_text_filter: HashSet<String> =
+                    std::iter::once("any_text".to_string()).collect();
+                let mut existing_keys: HashSet<(String, String, i64, i64)> = texts
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.handle.clone().unwrap_or_default().to_ascii_uppercase(),
+                            t.text.clone(),
+                            (t.x * 100.0).round() as i64,
+                            (t.y * 100.0).round() as i64,
+                        )
+                    })
+                    .collect();
+                for se in &scene.entities {
+                    if !include_occluded && se.occluded_by_wipeout {
+                        continue;
+                    }
+                    let from_xref = se
+                        .block_path
+                        .iter()
+                        .any(|bn| xref_names_lower.contains(&bn.to_ascii_lowercase()));
+                    if !from_xref {
+                        continue;
+                    }
+                    let Some(ref raw_txt) = se.text else {
+                        continue;
+                    };
+                    let txt = raw_txt.trim();
+                    if txt.is_empty() {
+                        continue;
+                    }
+                    if !crate::measure_search::entity_matches_type_filter_with_text(
+                        &se.etype,
+                        Some(txt),
+                        &any_text_filter,
+                    ) {
+                        continue;
+                    }
+                    let (ax, ay) = se
+                        .points
+                        .first()
+                        .map(|p| (p[0], p[1]))
+                        .unwrap_or_else(|| {
+                            (
+                                0.5 * (se.bbox[0] + se.bbox[2]),
+                                0.5 * (se.bbox[1] + se.bbox[3]),
+                            )
+                        });
+                    let cx = 0.5 * (se.bbox[0] + se.bbox[2]);
+                    let cy = 0.5 * (se.bbox[1] + se.bbox[3]);
+                    let rx = r2(ax);
+                    let ry = r2(ay);
+                    let h_upper = se.handle_hex.to_ascii_uppercase();
+                    let dedup_key = (
+                        h_upper.clone(),
+                        txt.to_string(),
+                        (rx * 100.0).round() as i64,
+                        (ry * 100.0).round() as i64,
+                    );
+                    if !existing_keys.insert(dedup_key) {
+                        continue;
+                    }
+                    let visual_bbox = if is_finite_box((
+                        se.bbox[0], se.bbox[1], se.bbox[2], se.bbox[3],
+                    )) {
+                        Some(se.bbox)
+                    } else {
+                        None
+                    };
+                    texts.push(TextItem {
+                        x: rx,
+                        y: ry,
+                        cx,
+                        cy,
+                        text: txt.to_string(),
+                        etype: se.etype.clone(),
+                        layer: se.layer.clone(),
+                        aci: 7,
+                        height: r2(se.height),
+                        handle: if h_upper.is_empty() {
+                            None
+                        } else {
+                            Some(h_upper)
+                        },
+                        visual_bbox,
+                    });
+                }
+            }
         }
     }
 
@@ -1569,7 +1665,7 @@ pub fn inspect_doc_rs_with_opts(
         &ents,
         &layer_states,
         &blk_bboxes,
-        &xclip_map,
+        &xclip_index,
         cos_a,
         sin_a,
         do_rot,
@@ -1759,7 +1855,7 @@ pub fn inspect_doc_rs_with_opts(
                 doc,
                 e,
                 &blk_bboxes,
-                Some(&xclip_map),
+                Some(&xclip_index),
                 comb_cos,
                 comb_sin,
                 true,
@@ -1963,7 +2059,7 @@ pub fn inspect_doc_rs_with_opts(
                     continue;
                 }
                 if let Some(eb) =
-                    entity_bbox_rotated_indexed(doc, pe, &blk_bboxes, Some(&xclip_map), 1.0, 0.0, false)
+                    entity_bbox_rotated_indexed(doc, pe, &blk_bboxes, Some(&xclip_index), 1.0, 0.0, false)
                 {
                     ps_boxes.push(eb);
                 }
@@ -2043,7 +2139,7 @@ pub fn inspect_doc_rs_with_opts(
                             paci,
                             [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                             &blk_bboxes,
-                            &xclip_map,
+                            &xclip_index,
                             false,
                             1.0,
                             0.0,
@@ -2113,7 +2209,6 @@ pub fn inspect_doc_rs_with_opts(
                                 &text_styles,
                                 &text_style_fonts,
                                 &blk_bboxes,
-                                &xclip_map,
                                 &xclip_index,
                                 &sort_index,
                                 anno_active_scale_name.as_str(),

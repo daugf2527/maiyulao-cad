@@ -10,6 +10,7 @@ vendor/
 .venv/
 .cache_public_dwgs/
 rust/cadpeek_rs/target/
+rust/crates/*/target/
 src/cadpeek/_rust_core*.so
 src/cadpeek/_rust_core*.pyd
 src/cadpeek/_rust_core*.dylib

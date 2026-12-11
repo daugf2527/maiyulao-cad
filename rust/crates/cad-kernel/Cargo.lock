@@ -5,8 +5,7 @@ version = 4
 [[package]]
 name = "acadrust"
 version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0dcab7f550953dff02252a0b941a47918142097d50071311135253f0c5fd84f"
+source = "git+https://github.com/hakanaktt/acadrust.git?rev=2c0286c12fb49348fd181f01fdde50896a088b2a#2c0286c12fb49348fd181f01fdde50896a088b2a"
 dependencies = [
  "anyhow",
  "bitflags",

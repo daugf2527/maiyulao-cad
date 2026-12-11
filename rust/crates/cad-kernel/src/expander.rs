@@ -23,21 +23,33 @@ pub const MAX_BLOCK_DEPTH: usize = 64;
 /// Unified maximum `MINSERT` row or column dimension across every pipeline.
 pub const MAX_MINSERT_DIM: u16 = 200;
 
-/// Layer visibility and style state resolved from `doc.layers`.
+/// Unified layer visibility, plotability, and style state resolved from `doc.layers`.
 #[derive(Clone, Debug)]
 pub struct LayerState {
     pub visible: bool,
+    pub frozen: bool,
+    pub off: bool,
+    pub plottable: bool,
     pub aci: u16,
+    pub true_color: Option<(u8, u8, u8)>,
     pub linetype: String,
     pub lineweight_mm: Option<f64>,
+    pub canonical_name: String,
 }
 
-/// Build a case-insensitive layer-state lookup map from `doc.layers`.
+/// Build a single authoritative case-insensitive layer-state lookup map from `doc.layers`.
 pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
     let mut map = HashMap::with_capacity(doc.layers.len() + 2);
     for ly in doc.layers.iter() {
-        let aci = ly.color.index().unwrap_or(7);
-        let vis = ly.is_visible() && !ly.is_frozen() && !ly.is_off();
+        let key = ly.name.to_ascii_lowercase();
+        let frozen = ly.is_frozen();
+        let off = ly.is_off();
+        let vis = ly.is_visible() && !frozen && !off;
+        let plottable = ly.is_plottable && !key.eq_ignore_ascii_case("defpoints");
+        let (aci, true_color) = match ly.color {
+            acadrust::Color::Rgb { r, g, b } => (7u16, Some((r, g, b))),
+            _ => (ly.color.index().unwrap_or(7), None),
+        };
         let lt = if ly.line_type.is_empty() {
             "Continuous".to_string()
         } else {
@@ -45,20 +57,30 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
         };
         let lw = ly.line_weight.millimeters().filter(|&v| v > 0.0);
         map.insert(
-            ly.name.to_ascii_lowercase(),
+            key,
             LayerState {
                 visible: vis,
+                frozen,
+                off,
+                plottable,
                 aci,
+                true_color,
                 linetype: lt,
                 lineweight_mm: lw,
+                canonical_name: ly.name.clone(),
             },
         );
     }
     map.entry("0".to_string()).or_insert(LayerState {
         visible: true,
+        frozen: false,
+        off: false,
+        plottable: true,
         aci: 7,
+        true_color: None,
         linetype: "Continuous".to_string(),
         lineweight_mm: None,
+        canonical_name: "0".to_string(),
     });
     map
 }

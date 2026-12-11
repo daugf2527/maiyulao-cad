@@ -1367,13 +1367,13 @@ pub(crate) fn transform_insert_local_box_rotated(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     blk_box: Option<(f64, f64, f64, f64)>,
-    xclip_map: Option<&XClipMap>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
 ) -> Option<(f64, f64, f64, f64)> {
     if !do_rot {
-        return transform_insert_local_box(doc, ins, blk_box, xclip_map);
+        return transform_insert_local_box(doc, ins, blk_box, xclip_index);
     }
 
     let mut xmin = f64::INFINITY;
@@ -1403,10 +1403,7 @@ pub(crate) fn transform_insert_local_box_rotated(
     }
 
     if any {
-        let xclip = match xclip_map {
-            Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
-            None => resolve_insert_xclip_wcs(doc, ins),
-        };
+        let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
         if let Some((cx0, cy0, cx1, cy1)) = xclip {
             let mut rcx0 = f64::INFINITY;
             let mut rcy0 = f64::INFINITY;
@@ -1467,7 +1464,7 @@ pub(crate) fn transform_insert_local_box(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     blk_box: Option<(f64, f64, f64, f64)>,
-    xclip_map: Option<&XClipMap>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> Option<(f64, f64, f64, f64)> {
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
@@ -1495,10 +1492,7 @@ pub(crate) fn transform_insert_local_box(
     }
 
     if any {
-        let xclip = match xclip_map {
-            Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
-            None => resolve_insert_xclip_wcs(doc, ins),
-        };
+        let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
         if let Some((cx0, cy0, cx1, cy1)) = xclip {
             let ix0 = xmin.max(cx0);
             let iy0 = ymin.max(cy0);
@@ -1546,7 +1540,7 @@ pub(crate) fn compute_block_bbox_rec(
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     block_name: &str,
     layer_states: &HashMap<String, LayerState>,
-    xclip_map: Option<&XClipMap>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
     depth: usize,
     visiting: &mut HashSet<String>,
     memo: &mut HashMap<String, Option<(f64, f64, f64, f64)>>,
@@ -1580,12 +1574,12 @@ pub(crate) fn compute_block_bbox_rec(
                         decode_ctx,
                         &sub.block_name,
                         layer_states,
-                        xclip_map,
+                        xclip_index,
                         depth + 1,
                         visiting,
                         memo,
                     );
-                    transform_insert_local_box(doc, sub, sub_blk_box, xclip_map)
+                    transform_insert_local_box(doc, sub, sub_blk_box, xclip_index)
                 }
                 EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => {
@@ -1634,7 +1628,7 @@ pub(crate) fn compute_block_bbox_rec(
 pub(crate) fn compute_block_bboxes_with_xclip(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
-    xclip_map: Option<&XClipMap>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut memo: HashMap<String, Option<(f64, f64, f64, f64)>> = HashMap::new();
@@ -1649,7 +1643,7 @@ pub(crate) fn compute_block_bboxes_with_xclip(
             &decode_ctx,
             &br.name,
             layer_states,
-            xclip_map,
+            xclip_index,
             0,
             &mut visiting,
             &mut memo,
@@ -1664,137 +1658,28 @@ pub(crate) fn compute_block_bboxes(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
-    let xclip_map = XClipMap::from_doc(doc);
-    compute_block_bboxes_with_xclip(doc, layer_states, Some(&xclip_map))
+    let xclip_index = crate::scene_ir::build_xclip_index(doc);
+    compute_block_bboxes_with_xclip(doc, layer_states, Some(&xclip_index))
 }
 
-#[derive(Clone, Default)]
-pub struct XClipMap(pub HashMap<u64, bool>);
-
-impl XClipMap {
-    /// Build inverted-XClip lookup map in a single deterministic pass over `doc.objects`,
-    /// inspecting `ACAD_XREC_ROUNDTRIP`'s group `70` integer flag (`!= 0` => inverted).
-    pub fn from_doc(doc: &CadDocument) -> Self {
-        let mut inverted = HashMap::new();
-        for obj in iter_objects_deterministic(doc) {
-            if let ObjectType::Dictionary(d) = obj {
-                for (k, xh) in &d.entries {
-                    if k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP") {
-                        if crate::scene_ir::is_xrec_roundtrip_inverted(doc, *xh) {
-                            inverted.insert(d.owner.value(), true);
-                        }
-                    }
-                }
+/// Single-source XCLIP WCS AABB adapter backed exclusively by `scene_ir::XClipIndex`.
+#[inline]
+pub(crate) fn insert_xclip_box_wcs(
+    doc: &CadDocument,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    ins: &acadrust::entities::Insert,
+) -> Option<(f64, f64, f64, f64)> {
+    let bp = cad_kernel::block_base_point(doc, &ins.block_name);
+    let arr = match xclip_index {
+        Some(idx) => idx.clip_box_wcs(ins, (bp.x, bp.y)),
+        None => {
+            if ins.common.xdictionary_handle.is_none() {
+                return None;
             }
+            crate::scene_ir::build_xclip_index(doc).clip_box_wcs(ins, (bp.x, bp.y))
         }
-        Self(inverted)
-    }
-}
-
-pub(crate) fn find_insert_spatial_filter<'a>(
-    doc: &'a CadDocument,
-    ins: &acadrust::entities::Insert,
-) -> Option<&'a acadrust::objects::SpatialFilter> {
-    let xdic_h = ins.common.xdictionary_handle?;
-    let ObjectType::Dictionary(root_dic) = doc.objects.get(&xdic_h)? else {
-        return None;
-    };
-    let filter_h = root_dic
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FILTER"))
-        .map(|(_, h)| *h)?;
-    let ObjectType::Dictionary(filter_dic) = doc.objects.get(&filter_h)? else {
-        return None;
-    };
-    let spatial_h = filter_dic
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("SPATIAL"))
-        .map(|(_, h)| *h)?;
-    let ObjectType::SpatialFilter(sf) = doc.objects.get(&spatial_h)? else {
-        return None;
-    };
-    if !sf.display_enabled || sf.boundary_points.len() < 2 {
-        return None;
-    }
-    Some(sf)
-}
-
-pub(crate) fn transform_spatial_filter_wcs(
-    sf: &acadrust::objects::SpatialFilter,
-    ins: &acadrust::entities::Insert,
-) -> Option<(f64, f64, f64, f64)> {
-    let cell_m = crate::transform::Mat4::from_insert_cell(
-        ins,
-        acadrust::types::Vector3::ZERO,
-        0,
-        0,
-        None,
-    );
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    let raw_pts: Vec<[f64; 2]> = if sf.boundary_points.len() == 2 {
-        let p0 = sf.boundary_points[0];
-        let p1 = sf.boundary_points[1];
-        let (x0, x1) = (p0.x.min(p1.x), p0.x.max(p1.x));
-        let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
-        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-    } else {
-        sf.boundary_points.iter().map(|p| [p.x, p.y]).collect()
-    };
-    for [px, py] in raw_pts {
-        let p_ref = sf
-            .clip_bound_transform
-            .transform_point(acadrust::types::Vector3::new(px, py, 0.0));
-        let p_blk = sf.inverse_block_transform.transform_point(p_ref);
-        let (wx, wy) = cell_m.apply_xy(p_blk.x, p_blk.y);
-        xmin = xmin.min(wx);
-        ymin = ymin.min(wy);
-        xmax = xmax.max(wx);
-        ymax = ymax.max(wy);
-    }
-    if is_finite_box((xmin, ymin, xmax, ymax)) {
-        Some((xmin, ymin, xmax, ymax))
-    } else {
-        None
-    }
-}
-
-pub(crate) fn resolve_insert_xclip_wcs_indexed(
-    doc: &CadDocument,
-    xclip_map: &XClipMap,
-    ins: &acadrust::entities::Insert,
-) -> Option<(f64, f64, f64, f64)> {
-    let sf = find_insert_spatial_filter(doc, ins)?;
-    if xclip_map.0.get(&sf.handle.value()).copied().unwrap_or(false) {
-        return None;
-    }
-    transform_spatial_filter_wcs(sf, ins)
-}
-
-pub(crate) fn resolve_insert_xclip_wcs(
-    doc: &CadDocument,
-    ins: &acadrust::entities::Insert,
-) -> Option<(f64, f64, f64, f64)> {
-    let sf = find_insert_spatial_filter(doc, ins)?;
-    let is_inverted = iter_objects_deterministic(doc).into_iter().any(|obj| {
-        if let ObjectType::Dictionary(d) = obj {
-            d.owner == sf.handle
-                && d.entries.iter().any(|(k, xh)| {
-                    k.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP")
-                        && crate::scene_ir::is_xrec_roundtrip_inverted(doc, *xh)
-                })
-        } else {
-            false
-        }
-    });
-    if is_inverted {
-        return None;
-    }
-    transform_spatial_filter_wcs(sf, ins)
+    }?;
+    Some((arr[0], arr[1], arr[2], arr[3]))
 }
 
 pub(crate) fn expand_insert_boxes_rec(
@@ -1980,7 +1865,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
     doc: &CadDocument,
     e: &EntityType,
     blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
-    xclip_map: Option<&XClipMap>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
@@ -2039,7 +1924,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
                 doc,
                 ins,
                 &base_rot,
-                xclip_map,
+                xclip_index,
                 &mut visiting_exact,
                 &mut visited_leaf_budget,
                 0,
@@ -2051,7 +1936,7 @@ pub(crate) fn entity_bbox_rotated_indexed(
                 doc,
                 ins,
                 blk_box_opt,
-                xclip_map,
+                xclip_index,
                 cos_a,
                 sin_a,
                 do_rot,
@@ -2510,7 +2395,7 @@ pub(crate) fn exact_insert_bbox_mat4(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     parent_mat: &crate::transform::Mat4,
-    xclip_map: Option<&XClipMap>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
     visiting: &mut HashSet<String>,
     leaf_budget: &mut usize,
     depth: usize,
@@ -2588,7 +2473,7 @@ pub(crate) fn exact_insert_bbox_mat4(
                             doc,
                             sub,
                             &cell_m,
-                            xclip_map,
+                            xclip_index,
                             visiting,
                             leaf_budget,
                             depth + 1,
@@ -2717,10 +2602,7 @@ pub(crate) fn exact_insert_bbox_mat4(
     }
 
     // Apply XCLIP if present
-    let xclip = match xclip_map {
-        Some(xm) => resolve_insert_xclip_wcs_indexed(doc, xm, ins),
-        None => resolve_insert_xclip_wcs(doc, ins),
-    };
+    let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
     if let Some((cx0, cy0, cx1, cy1)) = xclip {
         // Transform xclip corners by parent_mat
         let mut tcx0 = f64::INFINITY;

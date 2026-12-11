@@ -1078,30 +1078,6 @@ fn extract_from_dxf_codes(
 // Binary AcGi Proxy Graphics Metafile Stream Parser
 // ----------------------------------------------------------------------------
 
-fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {
-    let slice = data.get(offset..offset + 4)?;
-    Some(u32::from_le_bytes(slice.try_into().ok()?))
-}
-
-fn read_i32_le(data: &[u8], offset: usize) -> Option<i32> {
-    let slice = data.get(offset..offset + 4)?;
-    Some(i32::from_le_bytes(slice.try_into().ok()?))
-}
-
-fn read_f64_le(data: &[u8], offset: usize) -> Option<f64> {
-    let slice = data.get(offset..offset + 8)?;
-    let v = f64::from_le_bytes(slice.try_into().ok()?);
-    v.is_finite().then_some(v)
-}
-
-fn read_vec3_le(data: &[u8], offset: usize) -> Option<Vector3> {
-    Some(Vector3::new(
-        read_f64_le(data, offset)?,
-        read_f64_le(data, offset + 8)?,
-        read_f64_le(data, offset + 16)?,
-    ))
-}
-
 fn arbitrary_axis_basis(normal: Vector3) -> (Vector3, Vector3) {
     let n = if normal.length_squared() > 1e-18 {
         normal.normalize()
@@ -1378,108 +1354,89 @@ pub fn parse_acgi_proxy_stream_with_ctx(
                 ProxyGraphicCommand::PopTransform => {
                     let _ = xform_stack.pop();
                 }
-                _ => {}
-            },
-            // AcGi record 8 (Mesh) and 9 (Shell) are preserved in `Unknown` by acadrust 0.6.9
-            CheckedProxyGraphicRecord::Unknown {
-                record_type: 8,
-                data: payload,
-            } => {
-                if let (Some(rows_u32), Some(cols_u32)) =
-                    (read_u32_le(&payload, 0), read_u32_le(&payload, 4))
-                {
-                    let rows = rows_u32 as usize;
-                    let cols = cols_u32 as usize;
-                    if let Some(total_verts) = rows.checked_mul(cols) {
-                        let max_verts = payload.len().saturating_sub(8) / 24;
-                        if rows > 0 && cols > 0 && total_verts <= max_verts && total_verts <= 100_000
-                        {
-                            let mut grid = Vec::with_capacity(total_verts);
-                            let mut ok = true;
-                            for i in 0..total_verts {
-                                if let Some(v) = read_vec3_le(&payload, 8 + i * 24) {
-                                    grid.push(apply_xform_stack(&xform_stack, v));
-                                } else {
-                                    ok = false;
-                                    break;
-                                }
+                ProxyGraphicCommand::Mesh {
+                    rows,
+                    columns,
+                    vertices,
+                    ..
+                } => {
+                    let r = rows as usize;
+                    let c = columns as usize;
+                    if r > 0
+                        && c > 0
+                        && r.checked_mul(c).is_some_and(|tot| tot <= vertices.len() && tot <= 100_000)
+                    {
+                        let grid: Vec<(f64, f64)> = vertices
+                            .into_iter()
+                            .take(r * c)
+                            .map(|v| apply_xform_stack(&xform_stack, v))
+                            .collect();
+                        if c >= 2 {
+                            for ri in 0..r {
+                                polylines.push(grid[ri * c..(ri + 1) * c].to_vec());
                             }
-                            if ok {
-                                if cols >= 2 {
-                                    for r in 0..rows {
-                                        polylines.push(grid[r * cols..(r + 1) * cols].to_vec());
-                                    }
-                                }
-                                if rows >= 2 {
-                                    for c in 0..cols {
-                                        polylines
-                                            .push((0..rows).map(|r| grid[r * cols + c]).collect());
-                                    }
-                                }
+                        }
+                        if r >= 2 {
+                            for ci in 0..c {
+                                polylines.push((0..r).map(|ri| grid[ri * c + ci]).collect());
                             }
                         }
                     }
                 }
-            }
-            CheckedProxyGraphicRecord::Unknown {
-                record_type: 9,
-                data: payload,
-            } => {
-                if let Some(vcount_u32) = read_u32_le(&payload, 0) {
-                    let vcount = vcount_u32 as usize;
-                    let max_verts = payload.len().saturating_sub(8) / 24;
-                    if vcount > 0 && vcount <= max_verts && vcount <= 200_000 {
-                        let verts_end = 4 + vcount * 24;
-                        let mut verts = Vec::with_capacity(vcount);
-                        let mut ok = true;
-                        for i in 0..vcount {
-                            if let Some(v) = read_vec3_le(&payload, 4 + i * 24) {
-                                verts.push(apply_xform_stack(&xform_stack, v));
-                            } else {
-                                ok = false;
+                ProxyGraphicCommand::Shell {
+                    vertices,
+                    face_list,
+                    ..
+                } => {
+                    if !vertices.is_empty() && vertices.len() <= 200_000 && face_list.len() <= 500_000
+                    {
+                        let verts: Vec<(f64, f64)> = vertices
+                            .into_iter()
+                            .map(|v| apply_xform_stack(&xform_stack, v))
+                            .collect();
+                        let mut idx = 0usize;
+                        while idx < face_list.len() {
+                            let cnt = face_list[idx].unsigned_abs() as usize;
+                            idx += 1;
+                            if cnt < 2 || idx + cnt > face_list.len() {
                                 break;
                             }
-                        }
-                        if ok {
-                            if let Some(fl_size_u32) = read_u32_le(&payload, verts_end) {
-                                let fl_size = fl_size_u32 as usize;
-                                let fl_start = verts_end + 4;
-                                let max_fl = payload.len().saturating_sub(fl_start) / 4;
-                                if fl_size > 0 && fl_size <= max_fl && fl_size <= 500_000 {
-                                    let mut idx = 0usize;
-                                    while idx < fl_size {
-                                        let Some(raw_cnt) =
-                                            read_i32_le(&payload, fl_start + idx * 4)
-                                        else {
-                                            break;
-                                        };
-                                        idx += 1;
-                                        let cnt = raw_cnt.unsigned_abs() as usize;
-                                        if cnt < 2 || idx + cnt > fl_size {
-                                            break;
-                                        }
-                                        let mut loop_pts = Vec::with_capacity(cnt + 1);
-                                        for j in 0..cnt {
-                                            if let Some(vi) =
-                                                read_i32_le(&payload, fl_start + (idx + j) * 4)
-                                            {
-                                                if vi >= 0 && (vi as usize) < verts.len() {
-                                                    loop_pts.push(verts[vi as usize]);
-                                                }
-                                            }
-                                        }
-                                        idx += cnt;
-                                        if loop_pts.len() >= 2 {
-                                            loop_pts.push(loop_pts[0]);
-                                            polylines.push(loop_pts);
-                                        }
-                                    }
+                            let mut loop_pts = Vec::with_capacity(cnt + 1);
+                            for &vi in &face_list[idx..idx + cnt] {
+                                if vi >= 0 && (vi as usize) < verts.len() {
+                                    loop_pts.push(verts[vi as usize]);
                                 }
+                            }
+                            idx += cnt;
+                            if loop_pts.len() >= 2 {
+                                loop_pts.push(loop_pts[0]);
+                                polylines.push(loop_pts);
                             }
                         }
                     }
                 }
-            }
+                ProxyGraphicCommand::LwPolyline(lp) => {
+                    if lp.points.len() >= 2 {
+                        let elev = lp.elevation.unwrap_or(0.0);
+                        let normal = lp.extrusion.unwrap_or(Vector3::UNIT_Z);
+                        let mut pts: Vec<(f64, f64)> = lp
+                            .points
+                            .iter()
+                            .map(|&[x, y]| {
+                                let (wx, wy) = crate::transform::ocs_to_wcs_2d(normal, x, y, elev);
+                                apply_xform_stack(&xform_stack, Vector3::new(wx, wy, 0.0))
+                            })
+                            .collect();
+                        if (lp.flags & 512) != 0 && pts.first() != pts.last() {
+                            pts.push(pts[0]);
+                        }
+                        if pts.len() >= 2 {
+                            polylines.push(pts);
+                        }
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
     }

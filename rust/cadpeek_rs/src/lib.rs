@@ -83,7 +83,7 @@ pub(crate) use doc_loader::*;
 pub use doc_loader::{ProbeInfo, DEFAULT_MAX_EXPANDED_ENTITIES, estimate_expanded_entities, check_expansion_budget, check_ole_budget, load_cad_doc, CachedCadDoc, clear_cad_doc_cache, load_cad_doc_cached_with_hit, load_cad_doc_cached, entity_is_visible, entity_aci_rs, rot_xy};
 pub(crate) mod geometry_core;
 pub(crate) use geometry_core::*;
-pub use geometry_core::{ocs_xy, ocs_to_wcs_xy, dxftype_name, collect_layouts, layout_entities, list_target_layouts_for_all, list_target_layouts_for_all_file, resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason, detect_ucs_deg, XClipMap, eval_spline_2d, BBoxDict, LayoutSummary, TextItem};
+pub use geometry_core::{ocs_xy, ocs_to_wcs_xy, dxftype_name, collect_layouts, layout_entities, list_target_layouts_for_all, list_target_layouts_for_all_file, resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason, detect_ucs_deg, eval_spline_2d, BBoxDict, LayoutSummary, TextItem};
 pub(crate) mod dimensions_scale;
 pub(crate) use dimensions_scale::*;
 pub use dimensions_scale::{DimBoundTarget, DimItem, DimScaleSample, NativeTableItem, DesignNoteBlock, TitleCandidate, CalibratedScale, OtherLayoutHint, RejectedTitleField, TitleBlockInfo, VerticalLabelItem, CalloutClusterItem, TextRowItem, GridCellItem, GridTableItem, UnitMismatchWarning, detect_unit_mismatch_from_texts, ScaleZoneRow, detect_unit_mismatch_for_doc, DynamicFieldItem, PaperLayoutSummary, InspectOutput, BlockStatRow, LayerStatRow, StatsOutput, rule_telemetry};

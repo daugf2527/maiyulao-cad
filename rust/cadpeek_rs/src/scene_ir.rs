@@ -19,7 +19,7 @@ use acadrust::entities::{
     Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
-use acadrust::{CadDocument, Color, EntityType, Handle};
+use acadrust::{CadDocument, EntityType, Handle};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::FloatOverlay;
@@ -405,49 +405,33 @@ pub struct LayerTable {
 }
 
 impl LayerTable {
-    pub fn from_doc(doc: &CadDocument) -> Self {
-        let mut states = HashMap::with_capacity(doc.layers.len() + 2);
-        let mut canonical_names = HashMap::with_capacity(doc.layers.len() + 2);
-        for ly in doc.layers.iter() {
-            let key = ly.name.to_ascii_lowercase();
-            let frozen = ly.is_frozen();
-            let off = ly.is_off();
-            let visible = ly.is_visible() && !frozen && !off;
-            let plottable = ly.is_plottable && !key.eq_ignore_ascii_case("defpoints");
-            let (aci, true_color) = match ly.color {
-                Color::Rgb { r, g, b } => (7, Some((r, g, b))),
-                _ => (ly.color.index().unwrap_or(7) as i16, None),
-            };
+    /// Derive [`LayerTable`] directly from the single canonical [`cad_kernel::build_layer_states`] map
+    /// without re-scanning `doc.layers`.
+    pub fn from_layer_states(layer_states: &HashMap<String, crate::LayerState>) -> Self {
+        let mut states = HashMap::with_capacity(layer_states.len() + 2);
+        let mut canonical_names = HashMap::with_capacity(layer_states.len() + 2);
+        for (key, ls) in layer_states {
             states.insert(
                 key.clone(),
                 NormalizedLayerState {
-                    visible,
-                    frozen,
-                    off,
-                    plottable,
-                    aci,
-                    true_color,
+                    visible: ls.visible,
+                    frozen: ls.frozen,
+                    off: ls.off,
+                    plottable: ls.plottable,
+                    aci: ls.aci as i16,
+                    true_color: ls.true_color,
                 },
             );
-            canonical_names.insert(key, ly.name.clone());
+            canonical_names.insert(key.clone(), ls.canonical_name.clone());
         }
-        states
-            .entry("0".to_string())
-            .or_insert(NormalizedLayerState {
-                visible: true,
-                frozen: false,
-                off: false,
-                plottable: true,
-                aci: 7,
-                true_color: None,
-            });
-        canonical_names
-            .entry("0".to_string())
-            .or_insert_with(|| "0".to_string());
         Self {
             states,
             canonical_names,
         }
+    }
+
+    pub fn from_doc(doc: &CadDocument) -> Self {
+        Self::from_layer_states(&cad_kernel::build_layer_states(doc))
     }
 
     pub fn get(&self, name: &str) -> Option<&NormalizedLayerState> {
@@ -2437,7 +2421,7 @@ pub(crate) fn viewport_model_to_paper_mat(vp: &Viewport) -> SceneMat2D {
     }
 }
 
-fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
+pub(crate) fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
     vp.id >= 2
         && vp.is_on()
         && !vp.status.is_off
@@ -2469,44 +2453,12 @@ fn vp_point_in_poly(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
     inside
 }
 
+/// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor (delegating to
+/// `rich_ir::raster_vpclip::extract_viewport_clip_polygon` so `render`, `pdf`, `inspect`,
+/// `query`, `measure`, `loops`, `audit`, and `diff` share 100% identical `LwPolyline`/`Polyline2D`/`Circle`/`Ellipse`/`Spline` clipping).
+#[inline]
 pub(crate) fn extract_vp_clip_polygon_paper(doc: &CadDocument, vp: &Viewport) -> Option<Vec<[f64; 2]>> {
-    if vp.clip_boundary_handle.is_null() {
-        return None;
-    }
-    let ent = doc.get_entity(vp.clip_boundary_handle)?;
-    let ident = SceneMat2D::identity();
-    match ent {
-        EntityType::LwPolyline(lp) if lp.vertices.len() >= 3 => {
-            let raw: Vec<((f64, f64), f64)> = lp
-                .vertices
-                .iter()
-                .map(|v| ((v.location.x, v.location.y), v.bulge))
-                .collect();
-            let (pts, _, _) = tessellate_poly_world(&raw, true, lp.normal.z, &ident);
-            (pts.len() >= 3).then_some(pts)
-        }
-        EntityType::Polyline2D(p2) if p2.vertices.len() >= 3 => {
-            let raw: Vec<((f64, f64), f64)> = p2
-                .vertices
-                .iter()
-                .map(|v| ((v.location.x, v.location.y), v.bulge))
-                .collect();
-            let (pts, _, _) = tessellate_poly_world(&raw, true, p2.normal.z, &ident);
-            (pts.len() >= 3).then_some(pts)
-        }
-        EntityType::Circle(ci) if ci.radius.abs() > 1e-6 => {
-            let (cx, cy) = crate::transform::ocs_to_wcs_2d(ci.normal, ci.center.x, ci.center.y, ci.center.z);
-            let steps = 256usize;
-            let pts: Vec<[f64; 2]> = (0..steps)
-                .map(|s| {
-                    let a = TAU * (s as f64) / (steps as f64);
-                    [cx + ci.radius.abs() * a.cos(), cy + ci.radius.abs() * a.sin()]
-                })
-                .collect();
-            Some(pts)
-        }
-        _ => None,
-    }
+    crate::rich_ir::raster_vpclip::extract_viewport_clip_polygon(doc, vp)
 }
 
 fn bbox_passes_vp_clip(bb: [f64; 4], vp_box: [f64; 4], clip_poly: Option<&[[f64; 2]]>) -> bool {
@@ -4564,6 +4516,17 @@ impl<'a> BuildCtx<'a> {
                 attribs_map.insert(tag, val);
             }
         }
+        // Merge legacy pre-R2018 split multiline ATTRIBs (`ACAD_MLATT` / `_001,_002`) via `cad-enablers`.
+        if ins.attributes.len() >= 2 {
+            for (merged_tag, merged_val) in
+                cad_enablers::merge_legacy_multiline_attribs(&ins.attributes, self.doc)
+            {
+                if !merged_tag.is_empty() && !attribs_map.contains_key(&merged_tag) {
+                    let decoded = self.decode_ctx.decode_text(&merged_val, "");
+                    attribs_map.insert(merged_tag, decoded);
+                }
+            }
+        }
 
         let mut next_path = block_path.to_vec();
         next_path.push(ins.block_name.clone());
@@ -5040,7 +5003,8 @@ pub fn build_normalized_scene_with_opts(
     shx_dirs: &[PathBuf],
 ) -> Result<NormalizedScene, String> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
-    let layers = build_normalized_layer_table(doc);
+    let canonical_layer_states = crate::build_layer_states(doc);
+    let layers = LayerTable::from_layer_states(&canonical_layer_states);
     let xclip = build_xclip_index(doc);
     let missing_shx_fonts = if shx_dirs.is_empty() {
         crate::shx_font::find_missing_shx_fonts_with_registry(doc, &decode_ctx.shx_registry)
@@ -5054,7 +5018,6 @@ pub fn build_normalized_scene_with_opts(
     let style_fonts = build_style_font_map(doc);
     // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
-    let canonical_layer_states = crate::build_layer_states(doc);
     let (raw_layout, br_h, ents, _summaries) =
         crate::resolve_active_layout(doc, layout_arg, &canonical_layer_states)?;
     let sort_index = crate::rich_ir::SortOrderIndex::build(doc);
@@ -10627,7 +10590,8 @@ mod tests {
             doc.objects.insert(inv_h, ObjectType::Dictionary(inv_dic));
         }
 
-        doc.objects.insert(sf_h, ObjectType::SpatialFilter(sf));
+        doc.objects
+            .insert(sf_h, ObjectType::SpatialFilter(Box::new(sf)));
         doc.objects
             .insert(filter_h, ObjectType::Dictionary(filter_dic));
         doc.objects

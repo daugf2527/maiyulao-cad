@@ -6,7 +6,7 @@ license = "MIT"
 description = "L3 sidecar orchestration for maiyulao-cad: multi-sheet ProjectIR join, exploded stroke-OCR client, headless accoreconsole bridge, and pure-Rust read-only AutoLISP probe"
 
 [dependencies]
-acadrust = "0.6.9"
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a" }
 cad-kernel = { path = "../cad-kernel" }
 regex = "1"
 rstar = "0.14"

@@ -34,7 +34,7 @@ embedded-cjk-font = []
 sha2 = "0.10"
 
 [dependencies]
-acadrust = "0.6.9"
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a" }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
@@ -46,10 +46,10 @@ clap = { version = "4", features = ["derive"], optional = true }
 encoding_rs = "0.8"
 flate2 = "1"
 fontdue = "0.9"
-i_overlay = "9.2"
+i_overlay = "9.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 jpeg-encoder = "0.6"
-krilla = "0.8"
+krilla = "0.8.2"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"], optional = true }
 quick-xml = { version = "0.42", features = ["encoding"] }
 rayon = "1.10"

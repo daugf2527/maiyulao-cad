@@ -181,13 +181,13 @@ fn build_dynamic_door_doc() -> (CadDocument, Handle, Handle, Handle) {
         );
     };
 
-    insert_dyn(&mut doc, lin_h, graph_h, "BLOCKLINEARPARAMETER", DynamicBlockData::LinearParameter(lin));
-    insert_dyn(&mut doc, flip_h, graph_h, "BLOCKFLIPPARAMETER", DynamicBlockData::FlipParameter(flip));
+    insert_dyn(&mut doc, lin_h, graph_h, "BLOCKLINEARPARAMETER", DynamicBlockData::LinearParameter(Box::new(lin)));
+    insert_dyn(&mut doc, flip_h, graph_h, "BLOCKFLIPPARAMETER", DynamicBlockData::FlipParameter(Box::new(flip)));
     doc.objects
-        .insert(vis_h, ObjectType::BlockVisibilityParameter(vis.clone()));
+        .insert(vis_h, ObjectType::BlockVisibilityParameter(Box::new(vis.clone())));
     doc.block_visibility_params.insert(vis_h, vis);
-    insert_dyn(&mut doc, lkp_param_h, graph_h, "BLOCKLOOKUPPARAMETER", DynamicBlockData::LookupParameter(lkp_param));
-    insert_dyn(&mut doc, lkp_action_h, graph_h, "BLOCKLOOKUPACTION", DynamicBlockData::LookupAction(lkp_action));
+    insert_dyn(&mut doc, lkp_param_h, graph_h, "BLOCKLOOKUPPARAMETER", DynamicBlockData::LookupParameter(Box::new(lkp_param)));
+    insert_dyn(&mut doc, lkp_action_h, graph_h, "BLOCKLOOKUPACTION", DynamicBlockData::LookupAction(Box::new(lkp_action)));
     insert_dyn(&mut doc, graph_h, def_xdict_h, "ACAD_EVALUATION_GRAPH", DynamicBlockData::EvaluationGraph(graph));
 
     let mut def_xdict = Dictionary::new();
@@ -493,7 +493,7 @@ fn dynamic_block_properties_table_matches_row_values() {
         ObjectType::DynamicBlock(DynamicBlockObject {
             handle: lin_h,
             owner: graph_h,
-            data: DynamicBlockData::LinearParameter(lin),
+            data: DynamicBlockData::LinearParameter(Box::new(lin)),
             ..Default::default()
         }),
     );
@@ -502,7 +502,7 @@ fn dynamic_block_properties_table_matches_row_values() {
         ObjectType::DynamicBlock(DynamicBlockObject {
             handle: table_h,
             owner: graph_h,
-            data: DynamicBlockData::PropertiesTable(table),
+            data: DynamicBlockData::PropertiesTable(Box::new(table)),
             ..Default::default()
         }),
     );
@@ -651,9 +651,9 @@ fn annotative_multi_scale_visibility_and_annoallvisible_fallback() {
     };
 
     doc.objects
-        .insert(leaf50_h, ObjectType::ObjectContextData(ctx50));
+        .insert(leaf50_h, ObjectType::ObjectContextData(Box::new(ctx50)));
     doc.objects
-        .insert(leaf100_h, ObjectType::ObjectContextData(ctx100));
+        .insert(leaf100_h, ObjectType::ObjectContextData(Box::new(ctx100)));
 
     let mut scales_dict = Dictionary::new();
     scales_dict.handle = scales_dict_h;
@@ -877,7 +877,7 @@ fn underlays_geodata_and_map3d_object_data_extraction() {
     geo.north_direction = Vector2::new(0.0, 1.0);
     geo.coordinate_system_definition =
         r#"PROJCS["WGS 84 / Pseudo-Mercator",AUTHORITY["EPSG","3857"]]"#.to_string();
-    doc.objects.insert(geo_h, ObjectType::GeoData(geo));
+    doc.objects.insert(geo_h, ObjectType::GeoData(Box::new(geo)));
 
     // 3. Add Map 3D ObjectData table + attach to a Line entity
     let pipe_line_h = doc
@@ -1192,12 +1192,12 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
             handle: lin_h,
             owner: graph_h,
             dxf_name: "BLOCKLINEARPARAMETER".to_string(),
-            data: DynamicBlockData::LinearParameter(lin),
+            data: DynamicBlockData::LinearParameter(Box::new(lin)),
             ..Default::default()
         }),
     );
     doc.objects
-        .insert(vis_h, ObjectType::BlockVisibilityParameter(vis.clone()));
+        .insert(vis_h, ObjectType::BlockVisibilityParameter(Box::new(vis.clone())));
     doc.block_visibility_params.insert(vis_h, vis);
     doc.objects.insert(
         lkp_param_h,
@@ -1205,7 +1205,7 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
             handle: lkp_param_h,
             owner: graph_h,
             dxf_name: "BLOCKLOOKUPPARAMETER".to_string(),
-            data: DynamicBlockData::LookupParameter(lkp_param),
+            data: DynamicBlockData::LookupParameter(Box::new(lkp_param)),
             ..Default::default()
         }),
     );
@@ -1215,7 +1215,7 @@ fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
             handle: lkp_action_h,
             owner: graph_h,
             dxf_name: "BLOCKLOOKUPACTION".to_string(),
-            data: DynamicBlockData::LookupAction(lkp_action),
+            data: DynamicBlockData::LookupAction(Box::new(lkp_action)),
             ..Default::default()
         }),
     );
