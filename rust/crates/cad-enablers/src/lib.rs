@@ -1,0 +1,43 @@
+//! Native AutoCAD engine enablers backed directly by `acadrust` 0.6.9.
+//!
+//! Exposes seven native AutoCAD capabilities without external runtimes:
+//! 1. [`dynamic_blocks`]: Dynamic block parameters, visibility states, lookup &
+//!    properties table evaluation, BOM variant grouping, and pre-R2018 `ACAD_MLATT`
+//!    multiline attribute merging.
+//! 2. [`annotative`]: Annotative multi-scale visibility and transform evaluation
+//!    over `object_context_data` (`ACDB_ANNOTATIONSCALES`) and `ANNOALLVISIBLE`.
+//! 3. [`native_engines`]: `acadrust::fields` (DIESEL / AcVar / AcSm / AcExpr),
+//!    `acadrust::count` (smart block counts + overlapping duplicate anomalies),
+//!    `acadrust::audit` (database handle/owner/table integrity), and
+//!    `Underlay` / `GeoData` / Map 3D `ObjectData` extraction.
+//! 4. [`vertical_classes`]: AutoCAD Architecture (`AEC_*`), Civil 3D (`AECC_*`),
+//!    and Map 3D (`acadrust::classes::{arch, civil, map3d}`) ObjectDBX summaries.
+
+pub mod annotative;
+pub mod dynamic_blocks;
+pub mod native_engines;
+pub mod vertical_classes;
+
+pub use annotative::{
+    document_anno_all_visible, document_annotation_scale,
+    evaluate_annotative_visibility_and_transform, list_document_scales, AnnotativeEval,
+    AnnotativeScaleInfo, AnnotativeScaleTarget,
+};
+pub use dynamic_blocks::{
+    extract_all_dynamic_blocks, extract_dynamic_block_instance,
+    extract_dynamic_blocks_from_entities, group_dynamic_bom_variants,
+    group_dynamic_bom_variants_from_entities, merge_legacy_multiline_attribs,
+    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
+};
+pub use native_engines::{
+    evaluate_diesel_expression, evaluate_document_fields,
+    evaluate_document_fields_with_context, extract_underlays_and_gis, run_db_integrity_audit,
+    run_smart_block_count, run_smart_block_count_in_area, BlockCountBucket, BlockCountSummary,
+    DbAuditFinding, DbIntegrityAuditReport, DuplicateBlockAnomaly, EnablerFieldContext,
+    EntityObjectDataSummary, EvaluatedFieldEntry, GeoDataSummary, ObjectDataFieldSummary,
+    ObjectDataTableSummary, SmartBlockCountReport, UnderlaySummary, UnderlaysAndGisReport,
+};
+pub use vertical_classes::{
+    inspect_vertical_classes, ArchEntitySummary, CivilEntitySummary, OpeningSizeSummary,
+    RegisteredVerticalClass, VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
+};
