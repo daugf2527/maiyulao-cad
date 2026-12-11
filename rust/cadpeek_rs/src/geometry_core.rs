@@ -1373,10 +1373,9 @@ pub(crate) fn transform_insert_local_box_rotated(
     sin_a: f64,
     do_rot: bool,
 ) -> Option<(f64, f64, f64, f64)> {
-    if !do_rot {
-        return transform_insert_local_box(doc, ins, blk_box, xclip_index);
-    }
-
+    let apply_rot = |x: f64, y: f64| -> (f64, f64) {
+        if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+    };
     let mut xmin = f64::INFINITY;
     let mut ymin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
@@ -1391,7 +1390,7 @@ pub(crate) fn transform_insert_local_box_rotated(
         for cell in corner_cells {
             for &(lx, ly) in &corners {
                 let (wx, wy) = cell.mat4.apply_xy(lx, ly);
-                let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
+                let (rx, ry) = apply_rot(wx, wy);
                 if rx.is_finite() && ry.is_finite() {
                     xmin = xmin.min(rx);
                     ymin = ymin.min(ry);
@@ -1406,17 +1405,20 @@ pub(crate) fn transform_insert_local_box_rotated(
     if any {
         let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
         if let Some((cx0, cy0, cx1, cy1)) = xclip {
-            let mut rcx0 = f64::INFINITY;
-            let mut rcy0 = f64::INFINITY;
-            let mut rcx1 = f64::NEG_INFINITY;
-            let mut rcy1 = f64::NEG_INFINITY;
-            for (x, y) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
-                let (rx, ry) = rot_xy(x, y, cos_a, sin_a);
-                rcx0 = rcx0.min(rx);
-                rcy0 = rcy0.min(ry);
-                rcx1 = rcx1.max(rx);
-                rcy1 = rcy1.max(ry);
-            }
+            let (rcx0, rcy0, rcx1, rcy1) = if do_rot {
+                let (mut x0, mut y0, mut x1, mut y1) =
+                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for (x, y) in [(cx0, cy0), (cx1, cy0), (cx1, cy1), (cx0, cy1)] {
+                    let (rx, ry) = rot_xy(x, y, cos_a, sin_a);
+                    x0 = x0.min(rx);
+                    y0 = y0.min(ry);
+                    x1 = x1.max(rx);
+                    y1 = y1.max(ry);
+                }
+                (x0, y0, x1, y1)
+            } else {
+                (cx0, cy0, cx1, cy1)
+            };
             let ix0 = xmin.max(rcx0);
             let iy0 = ymin.max(rcy0);
             let ix1 = xmax.min(rcx1);
@@ -1441,7 +1443,7 @@ pub(crate) fn transform_insert_local_box_rotated(
         for att in &ins.attributes {
             if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
                 for (ax, ay) in pts {
-                    let (rx, ry) = rot_xy(ax, ay, cos_a, sin_a);
+                    let (rx, ry) = apply_rot(ax, ay);
                     if rx.is_finite() && ry.is_finite() {
                         xmin = xmin.min(rx);
                         ymin = ymin.min(ry);
@@ -1467,73 +1469,7 @@ pub(crate) fn transform_insert_local_box(
     blk_box: Option<(f64, f64, f64, f64)>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> Option<(f64, f64, f64, f64)> {
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    let mut any = false;
-
-    if let Some((bx0, by0, bx1, by1)) = blk_box {
-        let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-        let (corner_cells, _) =
-            cad_kernel::expand_insert_corner_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
-        let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
-        for cell in corner_cells {
-            for &(lx, ly) in &corners {
-                let (wx, wy) = cell.mat4.apply_xy(lx, ly);
-                if wx.is_finite() && wy.is_finite() {
-                    xmin = xmin.min(wx);
-                    ymin = ymin.min(wy);
-                    xmax = xmax.max(wx);
-                    ymax = ymax.max(wy);
-                    any = true;
-                }
-            }
-        }
-    }
-
-    if any {
-        let xclip = insert_xclip_box_wcs(doc, xclip_index, ins);
-        if let Some((cx0, cy0, cx1, cy1)) = xclip {
-            let ix0 = xmin.max(cx0);
-            let iy0 = ymin.max(cy0);
-            let ix1 = xmax.min(cx1);
-            let iy1 = ymax.min(cy1);
-            if ix1 >= ix0 && iy1 >= iy0 {
-                xmin = ix0;
-                ymin = iy0;
-                xmax = ix1;
-                ymax = iy1;
-            } else {
-                any = false;
-                xmin = f64::INFINITY;
-                ymin = f64::INFINITY;
-                xmax = f64::NEG_INFINITY;
-                ymax = f64::NEG_INFINITY;
-            }
-        }
-    }
-
-    if !ins.attributes.is_empty() {
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        for att in &ins.attributes {
-            if let Some(pts) = attrib_visual_corners_2d(att, &decode_ctx) {
-                if let Some((ax0, ay0, ax1, ay1)) = aabb_of_4(&pts) {
-                    xmin = xmin.min(ax0);
-                    ymin = ymin.min(ay0);
-                    xmax = xmax.max(ax1);
-                    ymax = ymax.max(ay1);
-                    any = true;
-                }
-            }
-        }
-    }
-
-    if any && is_finite_box((xmin, ymin, xmax, ymax)) {
-        Some((xmin, ymin, xmax, ymax))
-    } else {
-        None
-    }
+    transform_insert_local_box_rotated(doc, ins, blk_box, xclip_index, 1.0, 0.0, false)
 }
 
 pub(crate) fn compute_block_bbox_rec(

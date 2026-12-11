@@ -502,61 +502,24 @@ fn project_ocs_bulge_poly(
     } else {
         Matrix3::identity()
     };
-
-    let mut ocs_pts = Vec::with_capacity(n + 8);
-    ocs_pts.push(verts[0].0);
+    let mut ocs_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+    ocs_pts.push((verts[0].0[0], verts[0].0[1]));
     let segs = if closed { n } else { n - 1 };
     for i in 0..segs {
         let (p0, bulge) = verts[i];
         let (p1, _) = verts[(i + 1) % n];
-        if bulge.abs() < 1e-6 || !bulge.is_finite() {
-            ocs_pts.push(p1);
-            continue;
-        }
-        let dx = p1[0] - p0[0];
-        let dy = p1[1] - p0[1];
-        let chord = dx.hypot(dy);
-        if chord < 1e-9 {
-            ocs_pts.push(p1);
-            continue;
-        }
-        let theta = 4.0 * bulge.atan();
-        let half = 0.5 * theta;
-        let sin_h = half.sin();
-        if sin_h.abs() < 1e-9 {
-            ocs_pts.push(p1);
-            continue;
-        }
-        let r = (chord / (2.0 * sin_h)).abs();
-        let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
-        let mx = 0.5 * (p0[0] + p1[0]);
-        let my = 0.5 * (p0[1] + p1[1]);
-        let nx = -dy / chord;
-        let ny = dx / chord;
-        let cx = mx + nx * d_perp;
-        let cy = my + ny * d_perp;
-        let a0 = (p0[1] - cy).atan2(p0[0] - cx);
-        let steps = ((theta.abs() / (PI / 18.0)).ceil() as usize).clamp(4, 36);
-        for s in 1..=steps {
-            let a = a0 + theta * (s as f64) / (steps as f64);
-            ocs_pts.push([cx + r * a.cos(), cy + r * a.sin()]);
-        }
+        crate::push_ocs_bulge_segment(&mut ocs_pts, (p0[0], p0[1]), (p1[0], p1[1]), bulge);
     }
-
     if closed && ocs_pts.len() > 2 {
-        if let (Some(first), Some(last)) = (ocs_pts.first().copied(), ocs_pts.last().copied()) {
-            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+        if let (Some(&first), Some(&last)) = (ocs_pts.first(), ocs_pts.last()) {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-9 {
                 ocs_pts.pop();
             }
         }
     }
-
     let pts2d: Vec<[f64; 2]> = ocs_pts
         .into_iter()
-        .filter_map(|[x, y]| {
-            let w = to_wcs * Vector3::new(x, y, elevation);
-            project_vec3(cam, w)
-        })
+        .filter_map(|(x, y)| project_vec3(cam, to_wcs * Vector3::new(x, y, elevation)))
         .collect();
     if pts2d.len() >= 2 {
         vec![(pts2d, closed)]

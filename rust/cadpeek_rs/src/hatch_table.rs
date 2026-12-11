@@ -460,15 +460,19 @@ fn builtin_pat_lines(name_upper: &str, scale: f64, extra_angle_rad: f64) -> Vec<
     out
 }
 
-/// Generate vector line segments in OCS for a non-solid `Hatch` covering `ocs_bbox`.
+/// Generate analytically boundary-clipped WCS pattern line segments for a non-solid `Hatch`
+/// by delegating to upstream `acadrust::EntityType::explode()` (exact analytic edge intersections,
+/// dash stepping, and `Normal`/`Outer`/`Ignore` island fill rules), with a screen-space density
+/// stride guard so dense hatches stay crisp and bounded without DoS risk.
+///
 /// Returns `None` if pattern spacing is sub-pixel dense (callers should fall back to soft wash).
 pub(crate) fn generate_hatch_pattern_segments(
     h: &Hatch,
-    ocs_bbox: (f64, f64, f64, f64),
+    wcs_bbox: (f64, f64, f64, f64),
     px_per_unit: f64,
     max_segs: usize,
 ) -> Option<Vec<((f64, f64), (f64, f64))>> {
-    let (xmin, ymin, xmax, ymax) = ocs_bbox;
+    let (xmin, ymin, xmax, ymax) = wcs_bbox;
     if !xmin.is_finite() || !ymin.is_finite() || !xmax.is_finite() || !ymax.is_finite() {
         return None;
     }
@@ -498,159 +502,89 @@ pub(crate) fn generate_hatch_pattern_segments(
     if h.is_double && lines.len() == 1 {
         let mut l2 = lines[0].clone();
         l2.angle += PI * 0.5;
-        let ox = l2.offset.x;
-        let oy = l2.offset.y;
-        l2.offset = Vector2::new(-oy, ox);
+        l2.offset = Vector2::new(-l2.offset.y, l2.offset.x);
         lines.push(l2);
     }
 
-    let corners = [(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax)];
-    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
-    let dot_len_world = (1.15 / px_per_unit).max(1e-6);
-    let mut any_resolvable = false;
-
-    for pl in &lines {
-        if segs.len() >= max_segs {
-            break;
-        }
+    // Screen-space spacing & density preflight: stride overly dense families before calling
+    // upstream `explode()`, and drop sub-pixel families (< 0.45 px) cleanly.
+    let diag = bw.hypot(bh);
+    let mut kept_lines = Vec::with_capacity(lines.len());
+    for mut pl in lines {
         let dir_x = pl.angle.cos();
         let dir_y = pl.angle.sin();
-        let perp_x = -dir_y;
-        let perp_y = dir_x;
-
-        let step_perp = pl.offset.x * perp_x + pl.offset.y * perp_y;
-        if !step_perp.is_finite() || step_perp.abs() < 1e-9 {
+        let step_perp = (pl.offset.x * -dir_y + pl.offset.y * dir_x).abs();
+        if !step_perp.is_finite() || step_perp < 1e-9 {
             continue;
         }
-        // Check screen-space spacing; if too tight (<1.25 px) step by integer stride or skip
-        let spacing_px = step_perp.abs() * px_per_unit;
+        let spacing_px = step_perp * px_per_unit;
         if spacing_px < 0.45 {
             continue;
         }
-        any_resolvable = true;
-        let stride: i64 = if spacing_px < 1.8 {
-            (2.2 / spacing_px).ceil().clamp(1.0, 12.0) as i64
+        let mut stride = if spacing_px < 1.8 {
+            (2.2 / spacing_px).ceil().clamp(1.0, 12.0)
         } else {
-            1
+            1.0
         };
-
-        let bx = pl.base_point.x;
-        let by = pl.base_point.y;
-        let mut d_min = f64::INFINITY;
-        let mut d_max = f64::NEG_INFINITY;
-        for &(cx, cy) in &corners {
-            let d = (cx - bx) * perp_x + (cy - by) * perp_y;
-            d_min = d_min.min(d);
-            d_max = d_max.max(d);
+        let est_lines = (diag / (step_perp * stride)).ceil();
+        if est_lines > 600.0 {
+            stride *= (est_lines / 220.0).ceil().max(1.0);
         }
-        let (k0, k1) = if step_perp > 0.0 {
-            ((d_min / step_perp).floor() as i64, (d_max / step_perp).ceil() as i64)
-        } else {
-            ((d_max / step_perp).floor() as i64, (d_min / step_perp).ceil() as i64)
-        };
-        let n_lines = (k1 - k0).max(0) / stride + 1;
-        if n_lines > 600 {
-            // Very dense hatch relative to bbox: increase stride to cap line count cleanly
-            let extra = ((n_lines as f64) / 220.0).ceil() as i64;
-            let eff_stride = (stride * extra).max(1);
-            emit_hatch_family(
-                pl, bx, by, dir_x, dir_y, &corners, k0, k1, eff_stride, dot_len_world, max_segs, &mut segs,
-            );
-        } else {
-            emit_hatch_family(
-                pl, bx, by, dir_x, dir_y, &corners, k0, k1, stride, dot_len_world, max_segs, &mut segs,
-            );
+        if stride > 1.0 {
+            pl.offset = Vector2::new(pl.offset.x * stride, pl.offset.y * stride);
+        }
+        // Collapse sub-pixel dash cycles into continuous lines so upstream explode never emits DoS dots
+        let period: f64 = pl.dash_lengths.iter().map(|d| d.abs()).sum();
+        if !pl.dash_lengths.is_empty() && (period <= 1e-9 || diag / period > 400.0) {
+            pl.dash_lengths.clear();
+        }
+        kept_lines.push(pl);
+    }
+    if kept_lines.is_empty() {
+        return None;
+    }
+
+    let mut exploded_hatch = h.clone();
+    exploded_hatch.is_solid = false;
+    exploded_hatch.gradient_color.enabled = false;
+    exploded_hatch.pattern.lines = kept_lines;
+    let parts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        acadrust::EntityType::Hatch(Box::new(exploded_hatch)).explode()
+    }))
+    .ok()?;
+
+    let dot_half = (0.575 / px_per_unit).max(5e-7);
+    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(parts.len().min(max_segs));
+    for part in parts {
+        if segs.len() >= max_segs {
+            break;
+        }
+        match part {
+            acadrust::EntityType::Line(ln) => {
+                if ln.start.x.is_finite()
+                    && ln.start.y.is_finite()
+                    && ln.end.x.is_finite()
+                    && ln.end.y.is_finite()
+                {
+                    segs.push(((ln.start.x, ln.start.y), (ln.end.x, ln.end.y)));
+                }
+            }
+            acadrust::EntityType::Point(pt) => {
+                if pt.location.x.is_finite() && pt.location.y.is_finite() {
+                    segs.push((
+                        (pt.location.x - dot_half, pt.location.y),
+                        (pt.location.x + dot_half, pt.location.y),
+                    ));
+                }
+            }
+            _ => {}
         }
     }
 
-    if !any_resolvable || segs.is_empty() {
+    if segs.is_empty() {
         None
     } else {
         Some(segs)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_hatch_family(
-    pl: &HatchPatternLine,
-    bx: f64,
-    by: f64,
-    dir_x: f64,
-    dir_y: f64,
-    corners: &[(f64, f64); 4],
-    k0: i64,
-    k1: i64,
-    stride: i64,
-    dot_len_world: f64,
-    max_segs: usize,
-    segs: &mut Vec<((f64, f64), (f64, f64))>,
-) {
-    let period: f64 = pl.dash_lengths.iter().map(|d| d.abs()).sum();
-    let has_dashes = !pl.dash_lengths.is_empty() && period > 1e-9;
-
-    let mut k = k0;
-    while k <= k1 && segs.len() < max_segs {
-        let kf = k as f64;
-        let ox = bx + kf * pl.offset.x;
-        let oy = by + kf * pl.offset.y;
-
-        let mut t_min = f64::INFINITY;
-        let mut t_max = f64::NEG_INFINITY;
-        for &(cx, cy) in corners {
-            let t = (cx - ox) * dir_x + (cy - oy) * dir_y;
-            t_min = t_min.min(t);
-            t_max = t_max.max(t);
-        }
-
-        if !has_dashes {
-            segs.push((
-                (ox + t_min * dir_x, oy + t_min * dir_y),
-                (ox + t_max * dir_x, oy + t_max * dir_y),
-            ));
-        } else {
-            let max_cycles = ((t_max - t_min) / period).ceil();
-            if !max_cycles.is_finite() || max_cycles > 400.0 {
-                // Sub-pixel dash cycle: emit as continuous line rather than blowing budget
-                segs.push((
-                    (ox + t_min * dir_x, oy + t_min * dir_y),
-                    (ox + t_max * dir_x, oy + t_max * dir_y),
-                ));
-            } else {
-                let mut t = (t_min / period).floor() * period;
-                let mut guard = 0usize;
-                while t < t_max && segs.len() < max_segs && guard < 1200 {
-                    guard += 1;
-                    for &d in &pl.dash_lengths {
-                        if t >= t_max || segs.len() >= max_segs {
-                            break;
-                        }
-                        if d > 0.0 {
-                            let s0 = t.max(t_min);
-                            let s1 = (t + d).min(t_max);
-                            if s1 > s0 {
-                                segs.push((
-                                    (ox + s0 * dir_x, oy + s0 * dir_y),
-                                    (ox + s1 * dir_x, oy + s1 * dir_y),
-                                ));
-                            }
-                            t += d;
-                        } else if d == 0.0 {
-                            if t >= t_min && t <= t_max {
-                                let s0 = t - dot_len_world * 0.5;
-                                let s1 = t + dot_len_world * 0.5;
-                                segs.push((
-                                    (ox + s0 * dir_x, oy + s0 * dir_y),
-                                    (ox + s1 * dir_x, oy + s1 * dir_y),
-                                ));
-                            }
-                        } else {
-                            t += -d;
-                        }
-                    }
-                }
-            }
-        }
-        k += stride;
     }
 }
 

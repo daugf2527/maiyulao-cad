@@ -43,7 +43,7 @@ use crate::{
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
 };
-use acadrust::entities::hatch::{BoundaryEdge, HatchStyleType};
+use acadrust::entities::hatch::HatchStyleType;
 use acadrust::entities::mtext::AttachmentPoint;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
@@ -204,42 +204,21 @@ impl<'a> PreparedLayout<'a> {
             }
         }
 
-        if need_bbox && !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
-            for vpe in &ps_viewports {
-                let hw = vpe.width * 0.5;
-                let hh = vpe.height * 0.5;
-                boxes.push((
-                    vpe.center.x - hw,
-                    vpe.center.y - hh,
-                    vpe.center.x + hw,
-                    vpe.center.y + hh,
-                ));
-            }
-        }
-        if need_bbox && visible_entities <= 4 {
-            let mut expanded = Vec::new();
-            for &e in &ordered_ents {
-                if !entity_is_visible(e, &layer_states) {
-                    continue;
-                }
-                if let Some(ins) = cad_kernel::as_insert(e) {
-                    if insert_xclip_box_wcs(doc, Some(&xclip_index), ins).is_none() {
-                        expand_insert_boxes_for_smart_bbox(
-                            doc,
-                            ins,
-                            &layer_states,
-                            cos_a,
-                            sin_a,
-                            do_rot,
-                            0,
-                            &mut expanded,
-                        );
-                    }
-                }
-            }
-            if expanded.len() >= 12 {
-                boxes = expanded;
-                boxes.extend(xref_boxes_all);
+        let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
+        if need_bbox {
+            append_ps_viewport_boxes(is_ps, &ps_viewports, &mut boxes);
+            if visible_entities <= 4 {
+                expand_sparse_inserts_into_boxes(
+                    doc,
+                    &ordered_ents,
+                    &layer_states,
+                    &xclip_index,
+                    cos_a,
+                    sin_a,
+                    do_rot,
+                    &xref_boxes_all,
+                    &mut boxes,
+                );
             }
         }
 
@@ -247,22 +226,9 @@ impl<'a> PreparedLayout<'a> {
             let mut sb_opt = compute_smart_bbox_unrounded_rs(&boxes);
             // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
             // discard a renderable VIEWPORT just because a dense title block has more small boxes.
-            if !raw_layout.eq_ignore_ascii_case("Model") && !ps_viewports.is_empty() {
+            if is_ps {
                 for vpe in &ps_viewports {
-                    let hw = vpe.width * 0.5;
-                    let hh = vpe.height * 0.5;
-                    let (vx0, vy0, vx1, vy1) = (
-                        vpe.center.x - hw,
-                        vpe.center.y - hh,
-                        vpe.center.x + hw,
-                        vpe.center.y + hh,
-                    );
-                    sb_opt = Some(match sb_opt {
-                        Some((x0, y0, x1, y1)) => {
-                            (x0.min(vx0), y0.min(vy0), x1.max(vx1), y1.max(vy1))
-                        }
-                        None => (vx0, vy0, vx1, vy1),
-                    });
+                    sb_opt = Some(union_box_opt(sb_opt, viewport_box_2d(vpe)));
                 }
             }
             sb_opt
@@ -309,41 +275,124 @@ impl<'a> PreparedLayout<'a> {
     }
 }
 
-/// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
-/// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
+#[inline]
+fn viewport_box_2d(vpe: &acadrust::entities::Viewport) -> (f64, f64, f64, f64) {
+    let hw = vpe.width * 0.5;
+    let hh = vpe.height * 0.5;
+    (
+        vpe.center.x - hw,
+        vpe.center.y - hh,
+        vpe.center.x + hw,
+        vpe.center.y + hh,
+    )
+}
+
+#[inline]
+fn union_box_opt(
+    acc: Option<(f64, f64, f64, f64)>,
+    b: (f64, f64, f64, f64),
+) -> (f64, f64, f64, f64) {
+    match acc {
+        Some((x0, y0, x1, y1)) => (x0.min(b.0), y0.min(b.1), x1.max(b.2), y1.max(b.3)),
+        None => b,
+    }
+}
+
+fn append_ps_viewport_boxes(
+    is_ps: bool,
+    ps_viewports: &[&acadrust::entities::Viewport],
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+) {
+    if is_ps {
+        for vpe in ps_viewports {
+            boxes.push(viewport_box_2d(vpe));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn compute_smart_bbox_for_inspect<'a>(
-    doc: &'a CadDocument,
-    path: &Path,
-    raw_layout: &str,
-    ents: &[&'a EntityType],
+fn expand_sparse_inserts_into_boxes(
+    doc: &CadDocument,
+    ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
     xclip_index: &crate::scene_ir::XClipIndex,
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    visible_entities: usize,
+    xref_boxes_all: &[(f64, f64, f64, f64)],
     boxes: &mut Vec<(f64, f64, f64, f64)>,
-) -> Option<(f64, f64, f64, f64)> {
-    compute_smart_bbox_details_for_inspect(
-        doc,
-        path,
-        raw_layout,
-        ents,
-        layer_states,
-        blk_bboxes,
-        xclip_index,
-        cos_a,
-        sin_a,
-        do_rot,
-        visible_entities,
-        boxes,
-    )
-    .map(|r| r.sheet)
+) {
+    let mut expanded = Vec::new();
+    for &e in ents {
+        if !entity_is_visible(e, layer_states) {
+            continue;
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            if insert_xclip_box_wcs(doc, Some(xclip_index), ins).is_none() {
+                expand_insert_boxes_for_smart_bbox(
+                    doc,
+                    ins,
+                    layer_states,
+                    cos_a,
+                    sin_a,
+                    do_rot,
+                    0,
+                    &mut expanded,
+                );
+            }
+        }
+    }
+    if expanded.len() >= 12 {
+        *boxes = expanded;
+        boxes.extend_from_slice(xref_boxes_all);
+    }
 }
 
+/// Sample OCS bulge polyline vertices `(x, y, bulge)` into transformed 2D world coordinates.
+fn sample_ocs_bulge_world(
+    verts: &[(f64, f64, f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    elevation: f64,
+    px_scale: f64,
+    mat: &Mat2D,
+) -> Vec<[f64; 2]> {
+    let n = verts.len();
+    let segs = if closed { n } else { n - 1 };
+    let tilted = normal.x.abs() >= 1e-6 || normal.y.abs() >= 1e-6;
+    let mir_bulge = if normal.z < -0.999 { -1.0 } else { 1.0 };
+    let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+    if tilted {
+        local_pts.push((verts[0].0, verts[0].1));
+        for i in 0..segs {
+            let v0 = verts[i];
+            let v1 = verts[(i + 1) % n];
+            append_bulge_arc(&mut local_pts, (v0.0, v0.1), (v1.0, v1.1), v0.2, px_scale);
+        }
+        for pt in &mut local_pts {
+            *pt = crate::ocs_to_wcs_xy(normal, pt.0, pt.1, elevation);
+        }
+    } else {
+        local_pts.push(ocs_xy(normal.z, verts[0].0, verts[0].1));
+        for i in 0..segs {
+            let v0 = verts[i];
+            let v1 = verts[(i + 1) % n];
+            let p0 = ocs_xy(normal.z, v0.0, v0.1);
+            let p1 = ocs_xy(normal.z, v1.0, v1.1);
+            append_bulge_arc(&mut local_pts, p0, p1, v0.2 * mir_bulge, px_scale);
+        }
+    }
+    local_pts
+        .into_iter()
+        .map(|(x, y)| {
+            let (wx, wy) = mat.apply(x, y);
+            [wx, wy]
+        })
+        .collect()
+}
+
+/// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
+/// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     doc: &'a CadDocument,
@@ -428,75 +477,34 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             }
         }
     }
-    if is_ps && !ps_viewports.is_empty() {
-        for vpe in &ps_viewports {
-            let hw = vpe.width * 0.5;
-            let hh = vpe.height * 0.5;
-            boxes.push((
-                vpe.center.x - hw,
-                vpe.center.y - hh,
-                vpe.center.x + hw,
-                vpe.center.y + hh,
-            ));
-        }
-    }
+    append_ps_viewport_boxes(is_ps, &ps_viewports, boxes);
     if visible_entities <= 4 {
-        let mut expanded = Vec::new();
-        for &e in ents {
-            if !entity_is_visible(e, layer_states) {
-                continue;
-            }
-            if let Some(ins) = cad_kernel::as_insert(e) {
-                if insert_xclip_box_wcs(doc, Some(xclip_index), ins).is_none() {
-                    expand_insert_boxes_for_smart_bbox(
-                        doc,
-                        ins,
-                        layer_states,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                        0,
-                        &mut expanded,
-                    );
-                }
-            }
-        }
-        if expanded.len() >= 12 {
-            *boxes = expanded;
-            boxes.extend(xref_boxes_all);
-        }
+        expand_sparse_inserts_into_boxes(
+            doc,
+            ents,
+            layer_states,
+            xclip_index,
+            cos_a,
+            sin_a,
+            do_rot,
+            &xref_boxes_all,
+            boxes,
+        );
     }
 
     let mut res_opt = compute_smart_bbox_with_stats(boxes);
-    if is_ps && !ps_viewports.is_empty() {
+    if is_ps {
         for vpe in &ps_viewports {
-            let hw = vpe.width * 0.5;
-            let hh = vpe.height * 0.5;
-            let (vx0, vy0, vx1, vy1) = (
-                vpe.center.x - hw,
-                vpe.center.y - hh,
-                vpe.center.x + hw,
-                vpe.center.y + hh,
-            );
+            let vb = viewport_box_2d(vpe);
             res_opt = Some(match res_opt {
                 Some(r) => SmartBBoxResult {
-                    sheet: (
-                        r.sheet.0.min(vx0),
-                        r.sheet.1.min(vy0),
-                        r.sheet.2.max(vx1),
-                        r.sheet.3.max(vy1),
-                    ),
-                    extents: (
-                        r.extents.0.min(vx0),
-                        r.extents.1.min(vy0),
-                        r.extents.2.max(vx1),
-                        r.extents.3.max(vy1),
-                    ),
+                    sheet: union_box_opt(Some(r.sheet), vb),
+                    extents: union_box_opt(Some(r.extents), vb),
                     outliers_excluded: r.outliers_excluded,
                 },
                 None => SmartBBoxResult {
-                    sheet: (vx0, vy0, vx1, vy1),
-                    extents: (vx0, vy0, vx1, vy1),
+                    sheet: vb,
+                    extents: vb,
                     outliers_excluded: 0,
                 },
             });
@@ -1916,8 +1924,6 @@ impl<'a> RichBuildCtx<'a> {
                 if lp.vertices.len() < 2 {
                     return;
                 }
-                let n = lp.vertices.len();
-                let segs = if lp.is_closed { n } else { n - 1 };
                 let has_var_w = lp
                     .vertices
                     .iter()
@@ -1967,46 +1973,19 @@ impl<'a> RichBuildCtx<'a> {
                     });
                     return;
                 }
-                let tilted = lp.normal.x.abs() >= 1e-6 || lp.normal.y.abs() >= 1e-6;
-                let mir_bulge = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let mut local_pts: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-                if tilted {
-                    local_pts.push((lp.vertices[0].location.x, lp.vertices[0].location.y));
-                    for i in 0..segs {
-                        let v0 = &lp.vertices[i];
-                        let v1 = &lp.vertices[(i + 1) % n];
-                        append_bulge_arc(
-                            &mut local_pts,
-                            (v0.location.x, v0.location.y),
-                            (v1.location.x, v1.location.y),
-                            v0.bulge,
-                            px_scale,
-                        );
-                    }
-                    for pt in &mut local_pts {
-                        *pt = crate::ocs_to_wcs_xy(lp.normal, pt.0, pt.1, lp.elevation);
-                    }
-                } else {
-                    local_pts.push(ocs_xy(
-                        lp.normal.z,
-                        lp.vertices[0].location.x,
-                        lp.vertices[0].location.y,
-                    ));
-                    for i in 0..segs {
-                        let v0 = &lp.vertices[i];
-                        let v1 = &lp.vertices[(i + 1) % n];
-                        let p0 = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
-                        let p1 = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
-                        append_bulge_arc(&mut local_pts, p0, p1, v0.bulge * mir_bulge, px_scale);
-                    }
-                }
-                let world_pts: Vec<[f64; 2]> = local_pts
-                    .into_iter()
-                    .map(|(x, y)| {
-                        let (wx, wy) = mat.apply(x, y);
-                        [wx, wy]
-                    })
+                let raw_verts: Vec<(f64, f64, f64)> = lp
+                    .vertices
+                    .iter()
+                    .map(|v| (v.location.x, v.location.y, v.bulge))
                     .collect();
+                let world_pts = sample_ocs_bulge_world(
+                    &raw_verts,
+                    lp.is_closed,
+                    lp.normal,
+                    lp.elevation,
+                    px_scale,
+                    &mat,
+                );
                 let cw_world = if lp.constant_width > 1e-6 {
                     lp.constant_width * mat_scale
                 } else {
@@ -2027,49 +2006,20 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return;
                 }
-                let n = p.vertices.len();
                 let closed = p.flags.is_closed();
-                let segs = if closed { n } else { n - 1 };
-                let tilted = p.normal.x.abs() >= 1e-6 || p.normal.y.abs() >= 1e-6;
-                let mir_bulge = if p.normal.z < -0.999 { -1.0 } else { 1.0 };
-                let mut pts = Vec::with_capacity(n + 8);
-                if tilted {
-                    pts.push((p.vertices[0].location.x, p.vertices[0].location.y));
-                    for i in 0..segs {
-                        let v0 = &p.vertices[i];
-                        let v1 = &p.vertices[(i + 1) % n];
-                        append_bulge_arc(
-                            &mut pts,
-                            (v0.location.x, v0.location.y),
-                            (v1.location.x, v1.location.y),
-                            v0.bulge,
-                            px_scale,
-                        );
-                    }
-                    for pt in &mut pts {
-                        *pt = crate::ocs_to_wcs_xy(p.normal, pt.0, pt.1, p.elevation);
-                    }
-                } else {
-                    pts.push(ocs_xy(
-                        p.normal.z,
-                        p.vertices[0].location.x,
-                        p.vertices[0].location.y,
-                    ));
-                    for i in 0..segs {
-                        let v0 = &p.vertices[i];
-                        let v1 = &p.vertices[(i + 1) % n];
-                        let p0 = ocs_xy(p.normal.z, v0.location.x, v0.location.y);
-                        let p1 = ocs_xy(p.normal.z, v1.location.x, v1.location.y);
-                        append_bulge_arc(&mut pts, p0, p1, v0.bulge * mir_bulge, px_scale);
-                    }
-                }
-                let wpts: Vec<[f64; 2]> = pts
-                    .into_iter()
-                    .map(|(x, y)| {
-                        let (wx, wy) = mat.apply(x, y);
-                        [wx, wy]
-                    })
+                let raw_verts: Vec<(f64, f64, f64)> = p
+                    .vertices
+                    .iter()
+                    .map(|v| (v.location.x, v.location.y, v.bulge))
                     .collect();
+                let wpts = sample_ocs_bulge_world(
+                    &raw_verts,
+                    closed,
+                    p.normal,
+                    p.elevation,
+                    px_scale,
+                    &mat,
+                );
                 self.emit_polyline_with_linetype(
                     wpts,
                     closed,
@@ -2286,7 +2236,22 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MLine(ml) => {
-                if ml.vertices.len() >= 2 {
+                let exploded = explode_bridge::explode_acis_or_mline(e);
+                if !exploded.is_empty() {
+                    for sub in &exploded {
+                        self.visit_entity(
+                            sub,
+                            mat,
+                            eff_color,
+                            &lt_name,
+                            &eff_layer,
+                            clip_id,
+                            cam,
+                            depth + 1,
+                            stack,
+                        );
+                    }
+                } else if ml.vertices.len() >= 2 {
                     let wpts: Vec<[f64; 2]> = ml
                         .vertices
                         .iter()
@@ -2356,111 +2321,28 @@ impl<'a> RichBuildCtx<'a> {
                 if self.subpixel_cull && h.paths.len() > 2048 {
                     return;
                 }
-                let mut loops: Vec<Vec<[f64; 2]>> = Vec::new();
-                let mut ocs_xmin = f64::INFINITY;
-                let mut ocs_ymin = f64::INFINITY;
-                let mut ocs_xmax = f64::NEG_INFINITY;
-                let mut ocs_ymax = f64::NEG_INFINITY;
-                let mut push_ocs = |lx: f64, ly: f64, pts: &mut Vec<[f64; 2]>| {
-                    ocs_xmin = ocs_xmin.min(lx);
-                    ocs_ymin = ocs_ymin.min(ly);
-                    ocs_xmax = ocs_xmax.max(lx);
-                    ocs_ymax = ocs_ymax.max(ly);
-                    let (ox, oy) = crate::ocs_to_wcs_xy(h.normal, lx, ly, h.elevation);
-                    let (wx, wy) = mat.apply(ox, oy);
-                    pts.push([wx, wy]);
-                };
-                for path in h.paths.iter().take(2048) {
-                    let mut pts: Vec<[f64; 2]> = Vec::new();
-                    for edge in &path.edges {
-                        match edge {
-                            BoundaryEdge::Line(le) => {
-                                if pts.is_empty() {
-                                    push_ocs(le.start.x, le.start.y, &mut pts);
-                                }
-                                push_ocs(le.end.x, le.end.y, &mut pts);
-                            }
-                            BoundaryEdge::Polyline(pe) => {
-                                let n = pe.vertices.len();
-                                if n >= 2 {
-                                    let segs = if pe.is_closed { n } else { n - 1 };
-                                    let mut local = Vec::with_capacity(n + 4);
-                                    local.push((pe.vertices[0].x, pe.vertices[0].y));
-                                    for i in 0..segs {
-                                        let v0 = &pe.vertices[i];
-                                        let v1 = &pe.vertices[(i + 1) % n];
-                                        append_bulge_arc(
-                                            &mut local,
-                                            (v0.x, v0.y),
-                                            (v1.x, v1.y),
-                                            v0.z,
-                                            px_scale,
-                                        );
-                                    }
-                                    for (lx, ly) in local {
-                                        push_ocs(lx, ly, &mut pts);
-                                    }
-                                }
-                            }
-                            BoundaryEdge::CircularArc(ca) => {
-                                let mut sweep = (ca.end_angle - ca.start_angle).rem_euclid(TAU);
-                                if sweep < 1e-6 {
-                                    sweep = TAU;
-                                }
-                                let steps = ((sweep * 8.0).ceil() as usize).clamp(3, 24);
-                                for s in 0..=steps {
-                                    let a = if ca.counter_clockwise {
-                                        ca.start_angle + sweep * (s as f64) / (steps as f64)
-                                    } else {
-                                        -ca.start_angle - sweep * (s as f64) / (steps as f64)
-                                    };
-                                    push_ocs(
-                                        ca.center.x + ca.radius * a.cos(),
-                                        ca.center.y + ca.radius * a.sin(),
-                                        &mut pts,
-                                    );
-                                }
-                            }
-                            BoundaryEdge::EllipticArc(ea) => {
-                                let a_len =
-                                    ea.major_axis_endpoint.x.hypot(ea.major_axis_endpoint.y);
-                                if a_len > 1e-9 {
-                                    let b_len = a_len * ea.minor_axis_ratio.abs();
-                                    let rot =
-                                        ea.major_axis_endpoint.y.atan2(ea.major_axis_endpoint.x);
-                                    let (cr, sr) = (rot.cos(), rot.sin());
-                                    let mut sweep = (ea.end_angle - ea.start_angle).rem_euclid(TAU);
-                                    if sweep < 1e-6 {
-                                        sweep = TAU;
-                                    }
-                                    let steps = ((sweep * 8.0).ceil() as usize).clamp(4, 24);
-                                    for s in 0..=steps {
-                                        let t = if ea.counter_clockwise {
-                                            ea.start_angle + sweep * (s as f64) / (steps as f64)
-                                        } else {
-                                            -ea.start_angle - sweep * (s as f64) / (steps as f64)
-                                        };
-                                        let ex = a_len * t.cos();
-                                        let ey = b_len * t.sin();
-                                        push_ocs(
-                                            ea.center.x + ex * cr - ey * sr,
-                                            ea.center.y + ex * sr + ey * cr,
-                                            &mut pts,
-                                        );
-                                    }
-                                }
-                            }
-                            BoundaryEdge::Spline(se) => {
-                                for (sx, sy) in crate::curves::eval_hatch_spline_edge_2d(se) {
-                                    push_ocs(sx, sy, &mut pts);
-                                }
-                            }
-                        }
-                    }
-                    if pts.len() >= 3 {
-                        loops.push(pts);
-                    }
-                }
+                let mut wcs_xmin = f64::INFINITY;
+                let mut wcs_ymin = f64::INFINITY;
+                let mut wcs_xmax = f64::NEG_INFINITY;
+                let mut wcs_ymax = f64::NEG_INFINITY;
+                let loops: Vec<Vec<[f64; 2]>> = crate::hatch_boundary_loops_2d(h)
+                    .into_iter()
+                    .take(2048)
+                    .filter_map(|ring| {
+                        let pts: Vec<[f64; 2]> = ring
+                            .into_iter()
+                            .map(|(ox, oy)| {
+                                wcs_xmin = wcs_xmin.min(ox);
+                                wcs_ymin = wcs_ymin.min(oy);
+                                wcs_xmax = wcs_xmax.max(ox);
+                                wcs_ymax = wcs_ymax.max(oy);
+                                let (wx, wy) = mat.apply(ox, oy);
+                                [wx, wy]
+                            })
+                            .collect();
+                        (pts.len() >= 3).then_some(pts)
+                    })
+                    .collect();
                 if !loops.is_empty() {
                     let fill_rule = match h.style {
                         HatchStyleType::Ignore => RichFillRule::Winding,
@@ -2584,17 +2466,15 @@ impl<'a> RichBuildCtx<'a> {
                             };
                         if let Some(pat_segs) = generate_hatch_pattern_segments(
                             h,
-                            (ocs_xmin, ocs_ymin, ocs_xmax, ocs_ymax),
+                            (wcs_xmin, wcs_ymin, wcs_xmax, wcs_ymax),
                             px_scale,
                             3500,
                         ) {
                             let segments: Vec<([f64; 2], [f64; 2])> = pat_segs
                                 .into_iter()
                                 .map(|((x0, y0), (x1, y1))| {
-                                    let (ox0, oy0) = crate::ocs_to_wcs_xy(h.normal, x0, y0, h.elevation);
-                                    let (ox1, oy1) = crate::ocs_to_wcs_xy(h.normal, x1, y1, h.elevation);
-                                    let w0 = mat.apply(ox0, oy0);
-                                    let w1 = mat.apply(ox1, oy1);
+                                    let w0 = mat.apply(x0, y0);
+                                    let w1 = mat.apply(x1, y1);
                                     ([w0.0, w0.1], [w1.0, w1.1])
                                 })
                                 .collect();
@@ -3953,29 +3833,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Helix(hx) => {
-                let mut eval_pts = crate::eval_spline_2d(&hx.spline);
-                if eval_pts.len() < 2 && hx.radius.abs() > 1e-6 {
-                    let turns = hx.turns.abs().clamp(0.25, 64.0);
-                    let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
-                    let r0 = (hx.start_point.x - hx.axis_base_point.x)
-                        .hypot(hx.start_point.y - hx.axis_base_point.y)
-                        .max(1e-6);
-                    let r1 = hx.radius.abs();
-                    let a0 = (hx.start_point.y - hx.axis_base_point.y)
-                        .atan2(hx.start_point.x - hx.axis_base_point.x);
-                    let dir = if hx.handedness { 1.0 } else { -1.0 };
-                    eval_pts = (0..=steps)
-                        .map(|i| {
-                            let t = i as f64 / steps as f64;
-                            let r = r0 + (r1 - r0) * t;
-                            let ang = a0 + dir * t * turns * std::f64::consts::TAU;
-                            (
-                                hx.axis_base_point.x + r * ang.cos(),
-                                hx.axis_base_point.y + r * ang.sin(),
-                            )
-                        })
-                        .collect();
-                }
+                let eval_pts = crate::eval_spline_2d(&hx.spline);
                 if eval_pts.len() >= 2 {
                     let wpts: Vec<[f64; 2]> = eval_pts
                         .into_iter()
@@ -3994,6 +3852,20 @@ impl<'a> RichBuildCtx<'a> {
                         0.0,
                         clip_id,
                     );
+                } else {
+                    for sub in e.explode() {
+                        self.visit_entity(
+                            &sub,
+                            mat,
+                            eff_color,
+                            &lt_name,
+                            &eff_layer,
+                            clip_id,
+                            cam,
+                            depth + 1,
+                            stack,
+                        );
+                    }
                 }
             }
             EntityType::Shape(shp) => {
