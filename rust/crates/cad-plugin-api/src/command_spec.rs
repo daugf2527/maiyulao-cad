@@ -633,6 +633,28 @@ const ARG_LISP: ArgSpec = flg(
     "Read-only step-budgeted AutoLISP probe expression (e.g. '(sslength (ssget \"X\"))')",
 );
 
+const ARG_SHEET_SET: ArgSpec = flg(
+    "sheet_set",
+    "--sheet-set",
+    None,
+    ArgType::Path,
+    false,
+    None,
+    &[],
+    "Optional AutoCAD .dst Sheet Set file for resolving AcSm dynamic fields (auto-discovers unambiguous sibling .dst when omitted)",
+);
+
+const ARG_ACCORE_PLUGIN: ArgSpec = flg(
+    "accore_plugin",
+    "--accore-plugin",
+    None,
+    ArgType::Path,
+    false,
+    None,
+    &[],
+    "Optional AutoCAD/ZWCAD plugin (.arx/.dbx/.dll/.vlx/.fas/.lsp) to stage or execute headlessly via MAIYULAO_ACCORE_BIN",
+);
+
 const ARG_THEME: ArgSpec = flg(
     "theme",
     "--theme",
@@ -702,6 +724,7 @@ const INSPECT_ARGS: &[ArgSpec] = &[
     flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory"),
     flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning in directory mode"),
     flg("max_files", "--max-files", None, ArgType::Integer, false, None, &[], "Optional max files to process when file is a directory"),
+    ARG_SHEET_SET,
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -826,6 +849,7 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     ARG_STANDARDS,
     ARG_LAYER_STATE,
     ARG_LISP,
+    ARG_ACCORE_PLUGIN,
     ARG_WITH_AXES,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),

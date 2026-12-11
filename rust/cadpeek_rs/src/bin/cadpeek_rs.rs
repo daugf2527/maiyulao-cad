@@ -214,6 +214,9 @@ struct InspectArgs {
     /// Optional max number of files to process in directory mode
     #[arg(long)]
     max_files: Option<usize>,
+    /// Optional AutoCAD .dst Sheet Set file for resolving AcSm dynamic fields (auto-discovers sibling .dst when omitted)
+    #[arg(long)]
+    sheet_set: Option<String>,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
     #[arg(long)]
     context: Option<String>,
@@ -916,6 +919,9 @@ AI AGENT NOTES:
         /// Read-only step-budgeted AutoLISP probe expression (e.g. '(sslength (ssget "X"))')
         #[arg(long)]
         lisp: Option<String>,
+        /// Optional AutoCAD/ZWCAD plugin (.arx/.dbx/.dll/.vlx/.fas/.lsp) to stage or execute headlessly via MAIYULAO_ACCORE_BIN
+        #[arg(long)]
+        accore_plugin: Option<String>,
         /// Automatically attach structural axis grid coordinates to every anomaly & area check
         #[arg(long)]
         with_axes: bool,
@@ -2610,6 +2616,7 @@ fn run() -> Result<(), String> {
                 recursive,
                 no_recursive,
                 max_files,
+                sheet_set,
                 context,
                 save_context,
                 json,
@@ -2707,11 +2714,13 @@ fn run() -> Result<(), String> {
                     if let Ok(cached) = load_cad_doc_cached(&file) {
                         let snap = val.clone();
                         if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
-                            v7_bridge::attach_inspect_native_enrichments(
+                            v7_bridge::attach_inspect_native_enrichments_with_opts(
                                 ins_obj,
                                 &cached.doc,
                                 res.texts.len(),
                                 fields_set.as_ref(),
+                                Some(Path::new(&file)),
+                                sheet_set.as_deref().map(Path::new),
                             );
                             v7_bridge::attach_elicitation_and_context(
                                 ins_obj,
@@ -2826,11 +2835,13 @@ fn run() -> Result<(), String> {
                         summary_hint.insert("xref_status".into(), xs);
                     }
                     let summary_val = Value::Object(summary_hint);
-                    v7_bridge::attach_inspect_native_enrichments(
+                    v7_bridge::attach_inspect_native_enrichments_with_opts(
                         &mut v7_extra,
                         &cached.doc,
                         res.texts.len(),
                         fields_set.as_ref(),
+                        Some(Path::new(&file)),
+                        sheet_set.as_deref().map(Path::new),
                     );
                     v7_bridge::attach_elicitation_and_context(
                         &mut v7_extra,
@@ -4202,6 +4213,7 @@ fn run() -> Result<(), String> {
             standards,
             layer_state,
             lisp,
+            accore_plugin,
             with_axes,
             gap_tol,
             context,
@@ -4285,12 +4297,14 @@ fn run() -> Result<(), String> {
                         let cached = load_cad_doc_cached(&file)?;
                         let snap = out_val.clone();
                         if let Some(obj) = out_val.as_object_mut() {
-                            v7_bridge::attach_audit_native_enrichments(
+                            v7_bridge::attach_audit_native_enrichments_with_plugin(
                                 obj,
                                 &cached.doc,
+                                Some(Path::new(&file)),
                                 standards.as_deref(),
                                 layer_state.as_deref(),
                                 lisp.as_deref(),
+                                accore_plugin.as_deref(),
                             )?;
                             v7_bridge::attach_elicitation_and_context(
                                 obj,
@@ -4352,12 +4366,14 @@ fn run() -> Result<(), String> {
                                 &layers,
                             )?;
                             let cached = load_cad_doc_cached(&file)?;
-                            v7_bridge::attach_audit_native_enrichments(
+                            v7_bridge::attach_audit_native_enrichments_with_plugin(
                                 obj,
                                 &cached.doc,
+                                Some(Path::new(&file)),
                                 standards.as_deref(),
                                 layer_state.as_deref(),
                                 lisp.as_deref(),
+                                accore_plugin.as_deref(),
                             )?;
                             let snap = Value::Object(obj.clone());
                             v7_bridge::attach_elicitation_and_context(

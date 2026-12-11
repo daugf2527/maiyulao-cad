@@ -29,12 +29,12 @@ use cad_plugin_api::{
 use cad_sidecar::{
     build_accore_invocation, detect_exploded_stroke_text, eval_autolisp,
     execute_accore_invocation, validate_plugin_path, AccoreBridgeConfig, ProjectGraph,
-    StrokeOcrConfig,
+    StrokeOcrConfig, StrokeOcrSidecarClient,
 };
 use cad_standards::{
     check_document_against_standards_with_metrics, extract_document_layer_states,
     import_las_into_document, load_standards_from_file, load_standards_from_toml_file,
-    read_dst_file, read_las_file, validate_document_against_layer_state,
+    read_dst_database, read_dst_file, read_las_file, validate_document_against_layer_state,
 };
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
@@ -1308,6 +1308,36 @@ pub fn attach_elicitation_and_context(
     }
 }
 
+fn resolve_sheet_set_db(
+    dwg_path: Option<&Path>,
+    explicit_dst: Option<&Path>,
+) -> Option<(PathBuf, acadrust::sheet_set::SheetSetDatabase)> {
+    if let Some(p) = explicit_dst {
+        if let Ok(db) = read_dst_database(p) {
+            return Some((p.to_path_buf(), db));
+        }
+        return None;
+    }
+    let dir = dwg_path.and_then(|p| p.parent())?;
+    let mut dsts: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dst"))
+        })
+        .collect();
+    if dsts.len() == 1 {
+        let p = dsts.pop()?;
+        if let Ok(db) = read_dst_database(&p) {
+            return Some((p, db));
+        }
+    }
+    None
+}
+
 /// Attach compact native AutoCAD enabler & stroke-OCR enrichments onto an `inspect`
 /// JSON object, respecting optional `--fields` projection.
 pub fn attach_inspect_native_enrichments(
@@ -1315,6 +1345,20 @@ pub fn attach_inspect_native_enrichments(
     doc: &CadDocument,
     texts_total: usize,
     fields_filter: Option<&HashSet<String>>,
+) {
+    attach_inspect_native_enrichments_with_opts(ins_obj, doc, texts_total, fields_filter, None, None);
+}
+
+/// Extended variant of [`attach_inspect_native_enrichments`] supporting explicit/auto-discovered
+/// `.dst` Sheet Set databases for live `AcSm` dynamic field evaluation and optional external
+/// `CADPEEK_OCR_SIDECAR` execution on exploded stroke-text ROIs.
+pub fn attach_inspect_native_enrichments_with_opts(
+    ins_obj: &mut Map<String, Value>,
+    doc: &CadDocument,
+    texts_total: usize,
+    fields_filter: Option<&HashSet<String>>,
+    dwg_path: Option<&Path>,
+    sheet_set_path: Option<&Path>,
 ) {
     let wants = |k: &str| fields_filter.map_or(true, |set| set.contains(k));
 
@@ -1333,10 +1377,17 @@ pub fn attach_inspect_native_enrichments(
     }
 
     if wants("evaluated_fields") {
-        let eval_fields = evaluate_document_fields(doc, None);
+        let resolved_dst = resolve_sheet_set_db(dwg_path, sheet_set_path);
+        let eval_fields = evaluate_document_fields(doc, resolved_dst.as_ref().map(|(_, db)| db));
         if !eval_fields.is_empty() {
             if let Ok(v) = serde_json::to_value(&eval_fields) {
                 ins_obj.insert("evaluated_fields".into(), v);
+            }
+            if let Some((dst_p, _)) = resolved_dst {
+                ins_obj.insert(
+                    "evaluated_fields_sheet_set".into(),
+                    json!(dst_p.to_string_lossy()),
+                );
             }
         }
     }
@@ -1379,7 +1430,28 @@ pub fn attach_inspect_native_enrichments(
     if wants("exploded_stroke_text") && texts_total <= 3 {
         let diag = detect_exploded_stroke_text(doc, &StrokeOcrConfig::default());
         if diag.exploded_stroke_text_detected {
-            if let Ok(v) = serde_json::to_value(&diag) {
+            if let Ok(mut v) = serde_json::to_value(&diag) {
+                if let Some(obj) = v.as_object_mut() {
+                    match StrokeOcrSidecarClient::from_env(std::time::Duration::from_secs(15)) {
+                        Ok(client) => match client.recognize_rois(&diag.candidate_text_rois) {
+                            Ok(rec) => {
+                                obj.insert("ocr_status".into(), json!("recognized"));
+                                obj.insert("recognized_texts".into(), json!(rec));
+                            }
+                            Err(e) => {
+                                obj.insert("ocr_status".into(), json!("sidecar_error"));
+                                obj.insert("ocr_error".into(), json!(e.to_string()));
+                            }
+                        },
+                        Err(_) => {
+                            obj.insert("ocr_status".into(), json!("sidecar_not_configured"));
+                            obj.insert(
+                                "ocr_hint".into(),
+                                json!("Set CADPEEK_OCR_SIDECAR=/path/to/ocr_worker to run offline OCR on detected stroke ROIs"),
+                            );
+                        }
+                    }
+                }
                 ins_obj.insert("exploded_stroke_text".into(), v);
             }
         }
@@ -1660,14 +1732,35 @@ fn extract_audit_compliance_metrics(obj: &Map<String, Value>) -> BTreeMap<String
     metrics
 }
 
-/// Attach `standards_audit`, `layer_state_audit`, `lisp_probe`, `db_integrity`,
-/// and `overlapping_block_duplicates` onto an `audit` JSON object.
+/// Attach `standards_audit`, `layer_state_audit`, `lisp_probe`, `accore_plugin`,
+/// `db_integrity`, and `overlapping_block_duplicates` onto an `audit` JSON object.
 pub fn attach_audit_native_enrichments(
     obj: &mut Map<String, Value>,
     doc: &CadDocument,
     standards_path: Option<&str>,
     layer_state_path: Option<&str>,
     lisp_expr: Option<&str>,
+) -> Result<(), String> {
+    attach_audit_native_enrichments_with_plugin(
+        obj,
+        doc,
+        None,
+        standards_path,
+        layer_state_path,
+        lisp_expr,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attach_audit_native_enrichments_with_plugin(
+    obj: &mut Map<String, Value>,
+    doc: &CadDocument,
+    dwg_path: Option<&Path>,
+    standards_path: Option<&str>,
+    layer_state_path: Option<&str>,
+    lisp_expr: Option<&str>,
+    accore_plugin_path: Option<&str>,
 ) -> Result<(), String> {
     if let Some(sp) = standards_path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = Path::new(sp);
@@ -1712,6 +1805,21 @@ pub fn attach_audit_native_enrichments(
             }),
         };
         obj.insert("lisp_probe".into(), probe_val);
+    }
+
+    if let Some(plugin) = accore_plugin_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(dp) = dwg_path {
+            let execute = std::env::var("MAIYULAO_ACCORE_BIN")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+            let plugin_res = stage_or_run_accore_plugin(
+                dp,
+                &[PathBuf::from(plugin)],
+                &[],
+                execute,
+            )?;
+            obj.insert("accore_plugin".into(), plugin_res);
+        }
     }
 
     let db_rep = run_db_integrity_audit(doc);

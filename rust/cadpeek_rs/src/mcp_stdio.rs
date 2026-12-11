@@ -791,6 +791,7 @@ fn inspect_single_layout_mcp_value(
     include_entities: bool,
     include_occluded: bool,
     budget_tokens: Option<usize>,
+    sheet_set: Option<&str>,
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
 ) -> Result<Value, String> {
@@ -811,11 +812,13 @@ fn inspect_single_layout_mcp_value(
     if let Ok(cached) = load_cad_doc_cached(file) {
         let snap = val.clone();
         if let Some(obj) = val.as_object_mut() {
-            v7_bridge::attach_inspect_native_enrichments(
+            v7_bridge::attach_inspect_native_enrichments_with_opts(
                 obj,
                 &cached.doc,
                 res.texts.len(),
                 fields_set.as_ref(),
+                Some(Path::new(file)),
+                sheet_set.map(Path::new),
             );
             v7_bridge::attach_elicitation_and_context(
                 obj,
@@ -902,6 +905,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .filter(|&n| n > 0);
+    let sheet_set = opt_str(args, "sheet_set");
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
@@ -958,6 +962,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
                 include_entities,
                 include_occluded,
                 budget_tokens,
+                sheet_set,
                 source_file.as_deref(),
                 &pack,
             )?;
@@ -982,6 +987,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         include_entities,
         include_occluded,
         budget_tokens,
+        sheet_set,
         source_file.as_deref(),
         &pack,
     )
@@ -2045,6 +2051,7 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let standards = opt_str(args, "standards");
     let layer_state = opt_str(args, "layer_state");
     let lisp_expr = opt_str(args, "lisp");
+    let accore_plugin = opt_str(args, "accore_plugin");
     let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
     let save_context = opt_bool(args, "save_context", false);
     let (source_file, pack) =
@@ -2116,12 +2123,14 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         if let Ok(cached) = load_cad_doc_cached(file) {
             let snap = out_val.clone();
             if let Some(obj) = out_val.as_object_mut() {
-                v7_bridge::attach_audit_native_enrichments(
+                v7_bridge::attach_audit_native_enrichments_with_plugin(
                     obj,
                     &cached.doc,
+                    Some(Path::new(file)),
                     standards,
                     layer_state,
                     lisp_expr,
+                    accore_plugin,
                 )?;
                 v7_bridge::attach_elicitation_and_context(
                     obj,
@@ -2178,12 +2187,14 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             &layers,
         )?;
         let cached = load_cad_doc_cached(file)?;
-        v7_bridge::attach_audit_native_enrichments(
+        v7_bridge::attach_audit_native_enrichments_with_plugin(
             obj,
             &cached.doc,
+            Some(Path::new(file)),
             standards,
             layer_state,
             lisp_expr,
+            accore_plugin,
         )?;
         let snap = Value::Object(obj.clone());
         v7_bridge::attach_elicitation_and_context(
