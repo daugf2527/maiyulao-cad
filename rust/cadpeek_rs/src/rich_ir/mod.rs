@@ -269,6 +269,25 @@ impl ClipRegion {
     }
 }
 
+/// Analytical tiling line family for vector HATCH patterns (consumed by `krilla::paint::Pattern`
+/// in `pdf_export.rs` so solid/parallel/crosshatch fills emit compact PDF `/PatternType 1` tiles
+/// instead of expanding into thousands of individual line segments).
+#[derive(Debug, Clone, Copy)]
+pub struct HatchTilingLine {
+    pub angle_rad: f64,
+    pub spacing_world: f64,
+    pub origin_world: [f64; 2],
+}
+
+/// Analytical 2-stop linear gradient metadata for CAD Gradient HATCH entities (consumed by
+/// `krilla::paint::LinearGradient` in `pdf_export.rs` to emit native PDF `/ShadingType 2`).
+#[derive(Debug, Clone, Copy)]
+pub struct GradientFillMeta {
+    pub color0: ResolvedColor,
+    pub color1: ResolvedColor,
+    pub angle_rad: f64,
+}
+
 /// Unified, draw-order-sorted rendering primitive consumed by all downstream backends.
 /// Coordinates are stored in unrotated CAD WCS; backends apply `ir.ucs_deg` in their viewport projection.
 #[derive(Debug, Clone)]
@@ -295,6 +314,8 @@ pub enum RichPrimitive {
         force_solid: bool,
         /// Optional HATCH boundary loops used to clip pattern strokes.
         hatch_clip_loops: Option<(Vec<Vec<[f64; 2]>>, RichFillRule)>,
+        /// Optional analytical parallel line families for native PDF Tiling Pattern fills.
+        hatch_tiling: Option<Vec<HatchTilingLine>>,
         clip_id: Option<u32>,
     },
     FilledContours {
@@ -304,6 +325,8 @@ pub enum RichPrimitive {
         use_fill_palette: bool,
         /// Optional explicit alpha (e.g. `Some(36)` for sub-pixel hatch wash). `None` uses `style.alpha`.
         alpha_override: Option<u8>,
+        /// Optional 2-stop gradient metadata for CAD Gradient HATCH (`krilla::paint::LinearGradient`).
+        gradient: Option<GradientFillMeta>,
         style: StyleId,
         clip_id: Option<u32>,
     },

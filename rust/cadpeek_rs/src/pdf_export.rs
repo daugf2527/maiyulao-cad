@@ -34,7 +34,10 @@ use krilla::image::Image as KrillaImage;
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
+use krilla::paint::{
+    Fill, FillRule, LineCap, LineJoin, LinearGradient, Pattern, SpreadMethod, Stop, Stroke,
+    StrokeDash,
+};
 use krilla::surface::Surface;
 use krilla::text::{Font as KrillaFont, TextDirection};
 use krilla::graphic::Graphic;
@@ -998,17 +1001,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     width_mul,
                     force_solid,
                     hatch_clip_loops,
+                    hatch_tiling,
                     ..
                 } => {
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
-                    let max_seg_pt = segments
-                        .iter()
-                        .map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) * self.vp.scale)
-                        .fold(0.0_f64, f64::max);
-                    let dash = self.resolve_dash(style, *force_solid, None, w, max_seg_pt);
                     let clip_rect = self.vp.clip_rect();
-                    let mut pushed_hatch_clip = false;
+                    // Stage 2: Native `krilla::paint::Pattern` (/PatternType 1) for continuous
+                    // parallel/crosshatch CAD HATCH patterns (matches `krilla/examples/stream_builder.rs`).
+                    let mut boundary_path: Option<(krilla::geom::Path, FillRule)> = None;
                     if let Some((loops, rule)) = hatch_clip_loops {
                         let mut bpb = PathBuilder::new();
                         let mut any_b = false;
@@ -1038,31 +1039,114 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                     RichFillRule::EvenOdd => FillRule::EvenOdd,
                                     RichFillRule::Winding => FillRule::NonZero,
                                 };
-                                self.surface.push_clip_path(&bpath, &kr);
-                                pushed_hatch_clip = true;
+                                boundary_path = Some((bpath, kr));
                             }
                         }
                     }
-                    for chunk in segments.chunks(4096) {
-                        let mut pb = PathBuilder::new();
-                        let mut any = false;
-                        for &(a, b) in chunk {
-                            let p0 = self.vp.world_to_pt_f64(a[0], a[1]);
-                            let p1 = self.vp.world_to_pt_f64(b[0], b[1]);
-                            if let Some((c0, c1)) = crate::render::clip_segment_f64(p0, p1, clip_rect) {
-                                pb.move_to(c0.0 as f32, c0.1 as f32);
-                                pb.line_to(c1.0 as f32, c1.1 as f32);
-                                any = true;
+
+                    let mut rendered_via_pattern = false;
+                    if let (Some((ref bpath, kr)), Some(ref families)) = (&boundary_path, hatch_tiling) {
+                        let all_tileable = !families.is_empty()
+                            && families.len() <= 4
+                            && families.iter().all(|f| {
+                                let sp = f.spacing_world * self.vp.scale;
+                                sp.is_finite() && (1.2..=240.0).contains(&sp)
+                            });
+                        if all_tileable {
+                            let rot_extra = if self.vp.do_rot {
+                                self.vp.sin_a.atan2(self.vp.cos_a)
+                            } else {
+                                0.0
+                            };
+                            for fam in families {
+                                let sp = (fam.spacing_world * self.vp.scale) as f32;
+                                let (ox_pt, oy_pt) =
+                                    self.vp.world_to_pt_f64(fam.origin_world[0], fam.origin_world[1]);
+                                let ang_pdf = -(fam.angle_rad + rot_extra);
+                                let ca = ang_pdf.cos() as f32;
+                                let sa = ang_pdf.sin() as f32;
+
+                                let mut sb = self.surface.stream_builder();
+                                {
+                                    let mut pat_surf = sb.surface();
+                                    let mut lpb = PathBuilder::new();
+                                    let y_mid = sp * 0.5;
+                                    lpb.move_to(0.0, y_mid);
+                                    lpb.line_to(sp, y_mid);
+                                    if let Some(lp) = lpb.finish() {
+                                        pat_surf.set_fill(None);
+                                        pat_surf.set_stroke(Some(Stroke {
+                                            paint: rgb::Color::new(rgb_col.0, rgb_col.1, rgb_col.2)
+                                                .into(),
+                                            width: w.max(0.15),
+                                            miter_limit: 4.0,
+                                            line_cap: LineCap::Butt,
+                                            line_join: LineJoin::Miter,
+                                            opacity: NormalizedF32::new(alpha_f.clamp(0.02, 1.0))
+                                                .unwrap_or(NormalizedF32::ONE),
+                                            dash: None,
+                                        }));
+                                        pat_surf.draw_path(&lp);
+                                    }
+                                    pat_surf.finish();
+                                }
+                                let pat_stream = sb.finish();
+                                // Offset origin by -0.5*sp along rotated Y normal so line passes through origin
+                                let tx = (ox_pt as f32) + sa * (sp * 0.5);
+                                let ty = (oy_pt as f32) - ca * (sp * 0.5);
+                                let pattern = Pattern {
+                                    stream: pat_stream,
+                                    transform: Transform::from_row(ca, sa, -sa, ca, tx, ty),
+                                    width: sp,
+                                    height: sp,
+                                };
+                                self.surface.set_stroke(None);
+                                self.surface.set_fill(Some(Fill {
+                                    paint: pattern.into(),
+                                    opacity: NormalizedF32::ONE,
+                                    rule: *kr,
+                                }));
+                                self.surface.draw_path(bpath);
+                                self.drawn += 1;
                             }
-                        }
-                        if any {
-                            if let Some(path) = pb.finish() {
-                                self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
-                            }
+                            rendered_via_pattern = true;
                         }
                     }
-                    if pushed_hatch_clip {
-                        self.surface.pop();
+
+                    if !rendered_via_pattern {
+                        let max_seg_pt = segments
+                            .iter()
+                            .map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]) * self.vp.scale)
+                            .fold(0.0_f64, f64::max);
+                        let dash = self.resolve_dash(style, *force_solid, None, w, max_seg_pt);
+                        let mut pushed_hatch_clip = false;
+                        if let Some((ref bpath, kr)) = boundary_path {
+                            self.surface.push_clip_path(bpath, &kr);
+                            pushed_hatch_clip = true;
+                        }
+                        for chunk in segments.chunks(4096) {
+                            let mut pb = PathBuilder::new();
+                            let mut any = false;
+                            for &(a, b) in chunk {
+                                let p0 = self.vp.world_to_pt_f64(a[0], a[1]);
+                                let p1 = self.vp.world_to_pt_f64(b[0], b[1]);
+                                if let Some((c0, c1)) =
+                                    crate::render::clip_segment_f64(p0, p1, clip_rect)
+                                {
+                                    pb.move_to(c0.0 as f32, c0.1 as f32);
+                                    pb.line_to(c1.0 as f32, c1.1 as f32);
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                if let Some(path) = pb.finish() {
+                                    self.stroke_path(&path, rgb_col, w, alpha_f, dash.clone());
+                                }
+                            }
+                        }
+                        if pushed_hatch_clip {
+                            self.surface.pop();
+                        }
                     }
                 }
                 RichPrimitive::FilledContours {
@@ -1070,6 +1154,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     fill_rule,
                     use_fill_palette,
                     alpha_override,
+                    gradient,
                     ..
                 } => {
                     let rgb_col = if *use_fill_palette {
@@ -1087,6 +1172,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     let clip_rect = self.vp.clip_rect();
                     let mut pb = PathBuilder::new();
                     let mut any = false;
+                    let (mut gx0, mut gy0, mut gx1, mut gy1) =
+                        (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
                     for ring in contours {
                         if ring.len() < 3 {
                             continue;
@@ -1100,16 +1187,78 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         if clipped.len() < 3 {
                             continue;
                         }
-                        pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+                        let x0 = clipped[0].0 as f32;
+                        let y0 = clipped[0].1 as f32;
+                        gx0 = gx0.min(x0);
+                        gy0 = gy0.min(y0);
+                        gx1 = gx1.max(x0);
+                        gy1 = gy1.max(y0);
+                        pb.move_to(x0, y0);
                         for &(px, py) in &clipped[1..] {
-                            pb.line_to(px as f32, py as f32);
+                            let fx = px as f32;
+                            let fy = py as f32;
+                            gx0 = gx0.min(fx);
+                            gy0 = gy0.min(fy);
+                            gx1 = gx1.max(fx);
+                            gy1 = gy1.max(fy);
+                            pb.line_to(fx, fy);
                         }
                         pb.close();
                         any = true;
                     }
                     if any {
                         if let Some(path) = pb.finish() {
-                            self.fill_path(&path, rgb_col, eff_alpha, kr);
+                            if let Some(g) = gradient {
+                                if gx0 < gx1 && gy0 < gy1 {
+                                    let c0 = self.lut.resolve_fill_resolved(g.color0);
+                                    let c1 = self.lut.resolve_fill_resolved(g.color1);
+                                    let rot_extra = if self.vp.do_rot {
+                                        self.vp.sin_a.atan2(self.vp.cos_a)
+                                    } else {
+                                        0.0
+                                    };
+                                    let ang_pdf = -(g.angle_rad + rot_extra);
+                                    let cx = (gx0 + gx1) * 0.5;
+                                    let cy = (gy0 + gy1) * 0.5;
+                                    let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
+                                    let dx = (ang_pdf.cos() as f32) * half;
+                                    let dy = (ang_pdf.sin() as f32) * half;
+                                    let grad = LinearGradient {
+                                        x1: cx - dx,
+                                        y1: cy - dy,
+                                        x2: cx + dx,
+                                        y2: cy + dy,
+                                        transform: Transform::identity(),
+                                        spread_method: SpreadMethod::Pad,
+                                        stops: vec![
+                                            Stop {
+                                                offset: NormalizedF32::ZERO,
+                                                color: rgb::Color::new(c0.0, c0.1, c0.2).into(),
+                                                opacity: NormalizedF32::ONE,
+                                            },
+                                            Stop {
+                                                offset: NormalizedF32::ONE,
+                                                color: rgb::Color::new(c1.0, c1.1, c1.2).into(),
+                                                opacity: NormalizedF32::ONE,
+                                            },
+                                        ],
+                                        anti_alias: true,
+                                    };
+                                    self.surface.set_stroke(None);
+                                    self.surface.set_fill(Some(Fill {
+                                        paint: grad.into(),
+                                        opacity: NormalizedF32::new(eff_alpha.clamp(0.02, 1.0))
+                                            .unwrap_or(NormalizedF32::ONE),
+                                        rule: kr,
+                                    }));
+                                    self.surface.draw_path(&path);
+                                    self.drawn += 1;
+                                } else {
+                                    self.fill_path(&path, rgb_col, eff_alpha, kr);
+                                }
+                            } else {
+                                self.fill_path(&path, rgb_col, eff_alpha, kr);
+                            }
                         }
                     }
                 }
@@ -2401,6 +2550,128 @@ mod tests {
         assert!(
             !has_form_xobj,
             "Unique circles (freq < 3) must NOT emit Form XObject (mitigates krilla #496 300KB ZlibEncoder overhead)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stage2_krilla_tiling_pattern_and_linear_gradient_hatch() {
+        use acadrust::entities::hatch::{
+            BoundaryEdge, BoundaryPath, GradientColorEntry, Hatch, HatchPattern, HatchPatternLine,
+            LineEdge,
+        };
+        use acadrust::entities::EntityType;
+        use acadrust::types::{Color, Vector2};
+        use acadrust::{CadDocument, DxfWriter};
+
+        let dir = std::env::temp_dir().join(format!("cadpeek_pdf_pat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Continuous 45-deg parallel hatch -> native PDF /PatternType 1 tiling pattern
+        let dxf_pat = dir.join("hatch_pat.dxf");
+        let pdf_pat = dir.join("hatch_pat.pdf");
+        let mut doc = CadDocument::new();
+        let mut h = Hatch::default();
+        h.is_solid = false;
+        h.pattern = HatchPattern {
+            name: "ANSI31".to_string(),
+            description: "45 deg lines".to_string(),
+            lines: vec![HatchPatternLine {
+                angle: std::f64::consts::FRAC_PI_4,
+                base_point: Vector2::new(0.0, 0.0),
+                offset: Vector2::new(-10.0, 10.0),
+                dash_lengths: Vec::new(),
+            }],
+        };
+        let mut bp = BoundaryPath::default();
+        bp.edges = vec![
+            BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(0.0, 0.0),
+                end: Vector2::new(500.0, 0.0),
+            }),
+            BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(500.0, 0.0),
+                end: Vector2::new(500.0, 500.0),
+            }),
+            BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(500.0, 500.0),
+                end: Vector2::new(0.0, 500.0),
+            }),
+            BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(0.0, 500.0),
+                end: Vector2::new(0.0, 0.0),
+            }),
+        ];
+        h.paths.push(bp.clone());
+        doc.add_entity(EntityType::Hatch(Box::new(h))).unwrap();
+        DxfWriter::new(&doc).write_to_file(&dxf_pat).unwrap();
+
+        let res_pat = export_pdf_impl(
+            dxf_pat.to_str().unwrap(),
+            pdf_pat.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("export hatch pattern pdf");
+        assert!(res_pat.ok && res_pat.total_pages == 1);
+        let bytes_pat = fs::read(&pdf_pat).unwrap();
+        assert!(
+            find_subslice(&bytes_pat, b"/PatternType 1").is_some(),
+            "Vector HATCH must emit native krilla Tiling Pattern (/PatternType 1), size={} bytes",
+            bytes_pat.len()
+        );
+
+        // 2. Gradient HATCH -> native PDF /ShadingType 2 linear gradient
+        let dxf_grad = dir.join("hatch_grad.dxf");
+        let pdf_grad = dir.join("hatch_grad.pdf");
+        let mut doc2 = CadDocument::new();
+        let mut hg = Hatch::default();
+        hg.is_solid = true;
+        hg.gradient_color.enabled = true;
+        hg.gradient_color.angle = 0.0;
+        hg.gradient_color.colors = vec![
+            GradientColorEntry {
+                value: 0.0,
+                color: Color::from_rgb(255, 0, 0),
+                book_name: None,
+                color_name: None,
+            },
+            GradientColorEntry {
+                value: 1.0,
+                color: Color::from_rgb(0, 0, 255),
+                book_name: None,
+                color_name: None,
+            },
+        ];
+        hg.paths.push(bp);
+        doc2.add_entity(EntityType::Hatch(Box::new(hg))).unwrap();
+        DxfWriter::new(&doc2).write_to_file(&dxf_grad).unwrap();
+
+        let res_grad = export_pdf_impl(
+            dxf_grad.to_str().unwrap(),
+            pdf_grad.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("export gradient hatch pdf");
+        assert!(res_grad.ok && res_grad.total_pages == 1);
+        let bytes_grad = fs::read(&pdf_grad).unwrap();
+        assert!(
+            find_subslice(&bytes_grad, b"/ShadingType 2").is_some(),
+            "Gradient HATCH must emit native krilla LinearGradient (/ShadingType 2), size={} bytes",
+            bytes_grad.len()
         );
 
         let _ = fs::remove_dir_all(&dir);

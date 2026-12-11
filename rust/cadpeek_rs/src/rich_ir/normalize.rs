@@ -17,7 +17,8 @@
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
 use super::{
-    explode_bridge, linetype, raster_vpclip, ClipRegion, ResolvedColor, RichBuildOptions,
+    explode_bridge, linetype, raster_vpclip, ClipRegion, GradientFillMeta, HatchTilingLine,
+    ResolvedColor, RichBuildOptions,
     RichFillRule, RichPrimitive, RichSceneIR, SortOrderIndex, StyleEntry, StyleId, StyleTable,
 };
 use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
@@ -871,6 +872,7 @@ impl<'a> RichBuildCtx<'a> {
                             width_mul,
                             force_solid: true,
                             hatch_clip_loops: None,
+                            hatch_tiling: None,
                             clip_id,
                         });
                     }
@@ -1306,6 +1308,7 @@ impl<'a> RichBuildCtx<'a> {
                     width_mul: 0.65,
                     force_solid: true,
                     hatch_clip_loops: None,
+                    hatch_tiling: None,
                     clip_id,
                 });
             }
@@ -1943,6 +1946,7 @@ impl<'a> RichBuildCtx<'a> {
                             fill_rule: RichFillRule::EvenOdd,
                             use_fill_palette: false,
                             alpha_override: None,
+                            gradient: None,
                             style: style_id,
                             clip_id,
                         });
@@ -2315,6 +2319,7 @@ impl<'a> RichBuildCtx<'a> {
                     fill_rule: RichFillRule::EvenOdd,
                     use_fill_palette: true,
                     alpha_override: None,
+                    gradient: None,
                     style: style_id,
                     clip_id,
                 });
@@ -2339,6 +2344,7 @@ impl<'a> RichBuildCtx<'a> {
                         width_mul: 1.0,
                         force_solid: false,
                         hatch_clip_loops: None,
+                        hatch_tiling: None,
                         clip_id,
                     });
                 }
@@ -2458,17 +2464,43 @@ impl<'a> RichBuildCtx<'a> {
                         _ => RichFillRule::EvenOdd,
                     };
                     if h.is_solid || h.gradient_color.enabled {
+                        let mut gradient_meta: Option<GradientFillMeta> = None;
                         let fill_style =
                             if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
-                                let gc = resolve_entity_color(
+                                let gc0 = resolve_entity_color(
                                     h.gradient_color.colors[0].color,
                                     &eff_layer_lower,
                                     self.layer_states,
                                     parent_color,
                                 );
+                                if h.gradient_color.colors.len() >= 2 {
+                                    let gc1 = resolve_entity_color(
+                                        h.gradient_color.colors[h.gradient_color.colors.len() - 1]
+                                            .color,
+                                        &eff_layer_lower,
+                                        self.layer_states,
+                                        parent_color,
+                                    );
+                                    let (ox0, oy0) =
+                                        crate::ocs_to_wcs_xy(h.normal, 0.0, 0.0, h.elevation);
+                                    let (ox1, oy1) = crate::ocs_to_wcs_xy(
+                                        h.normal,
+                                        h.gradient_color.angle.cos(),
+                                        h.gradient_color.angle.sin(),
+                                        h.elevation,
+                                    );
+                                    let w0 = mat.apply(ox0, oy0);
+                                    let w1 = mat.apply(ox1, oy1);
+                                    let world_ang = (w1.1 - w0.1).atan2(w1.0 - w0.0);
+                                    gradient_meta = Some(GradientFillMeta {
+                                        color0: gc0,
+                                        color1: gc1,
+                                        angle_rad: world_ang,
+                                    });
+                                }
                                 self.styles.intern(StyleEntry {
                                     layer_name: eff_layer.clone(),
-                                    color: gc,
+                                    color: gc0,
                                     alpha: alpha_u8,
                                     lineweight_mm_x100: lw_mm_x100,
                                     linetype_name: "continuous".to_string(),
@@ -2482,10 +2514,71 @@ impl<'a> RichBuildCtx<'a> {
                             fill_rule,
                             use_fill_palette: true,
                             alpha_override: None,
+                            gradient: gradient_meta,
                             style: fill_style,
                             clip_id,
                         });
                     } else if self.generate_hatch_patterns && !self.mega_guard {
+                        // Extract analytical continuous parallel line families for native PDF Tiling Patterns.
+                        let hatch_tiling: Option<Vec<HatchTilingLine>> =
+                            if !h.pattern.lines.is_empty() && h.pattern.lines.len() <= 4 {
+                                let mut families = Vec::with_capacity(h.pattern.lines.len());
+                                let mut all_continuous = true;
+                                for pl in &h.pattern.lines {
+                                    if pl.dash_lengths.iter().any(|&d| d < -1e-9) {
+                                        all_continuous = false;
+                                        break;
+                                    }
+                                    let bx = pl.base_point.x;
+                                    let by = pl.base_point.y;
+                                    let dx = pl.angle.cos();
+                                    let dy = pl.angle.sin();
+                                    let (obx, oby) =
+                                        crate::ocs_to_wcs_xy(h.normal, bx, by, h.elevation);
+                                    let (odx, ody) = crate::ocs_to_wcs_xy(
+                                        h.normal,
+                                        bx + dx,
+                                        by + dy,
+                                        h.elevation,
+                                    );
+                                    let (oox, ooy) = crate::ocs_to_wcs_xy(
+                                        h.normal,
+                                        bx + pl.offset.x,
+                                        by + pl.offset.y,
+                                        h.elevation,
+                                    );
+                                    let wb = mat.apply(obx, oby);
+                                    let wd = mat.apply(odx, ody);
+                                    let wo = mat.apply(oox, ooy);
+                                    let ux = wd.0 - wb.0;
+                                    let uy = wd.1 - wb.1;
+                                    let ulen = ux.hypot(uy);
+                                    if ulen <= 1e-9 {
+                                        all_continuous = false;
+                                        break;
+                                    }
+                                    let (unx, uny) = (ux / ulen, uy / ulen);
+                                    let ox = wo.0 - wb.0;
+                                    let oy = wo.1 - wb.1;
+                                    let spacing = (unx * oy - uny * ox).abs();
+                                    if !spacing.is_finite() || spacing <= 1e-6 {
+                                        all_continuous = false;
+                                        break;
+                                    }
+                                    families.push(HatchTilingLine {
+                                        angle_rad: uny.atan2(unx),
+                                        spacing_world: spacing,
+                                        origin_world: [wb.0, wb.1],
+                                    });
+                                }
+                                if all_continuous && !families.is_empty() {
+                                    Some(families)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                         if let Some(pat_segs) = generate_hatch_pattern_segments(
                             h,
                             (ocs_xmin, ocs_ymin, ocs_xmax, ocs_ymax),
@@ -2509,6 +2602,7 @@ impl<'a> RichBuildCtx<'a> {
                                     width_mul: 0.62,
                                     force_solid: true,
                                     hatch_clip_loops: Some((loops, fill_rule)),
+                                    hatch_tiling,
                                     clip_id,
                                 });
                             }
@@ -2518,6 +2612,7 @@ impl<'a> RichBuildCtx<'a> {
                                 fill_rule: RichFillRule::EvenOdd,
                                 use_fill_palette: false,
                                 alpha_override: Some(36),
+                                gradient: None,
                                 style: style_id,
                                 clip_id,
                             });
@@ -2528,6 +2623,7 @@ impl<'a> RichBuildCtx<'a> {
                             fill_rule: RichFillRule::EvenOdd,
                             use_fill_palette: false,
                             alpha_override: Some(36),
+                            gradient: None,
                             style: style_id,
                             clip_id,
                         });
@@ -2609,6 +2705,7 @@ impl<'a> RichBuildCtx<'a> {
                                             fill_rule: RichFillRule::EvenOdd,
                                             use_fill_palette: false,
                                             alpha_override: Some(255),
+                                            gradient: None,
                                             style: style_id,
                                             clip_id,
                                         });
@@ -3294,6 +3391,7 @@ impl<'a> RichBuildCtx<'a> {
                                     width_mul: 0.85,
                                     force_solid: true,
                                     hatch_clip_loops: None,
+                                    hatch_tiling: None,
                                     clip_id,
                                 });
                             }
