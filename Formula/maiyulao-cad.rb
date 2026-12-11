@@ -1,26 +1,26 @@
 class MaiyulaoCad < Formula
   desc "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) viewer, renderer, vector PDF, Scene-IR & MCP CLI"
   homepage "https://github.com/daugf2527/maiyulao-cad"
-  version "10.0.0"
+  version "11.0.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v10.0.0/maiyulao-cad-v10.0.0-darwin-arm64.tar.gz"
-      sha256 "27818a793faabd08303aea69d6b9092287f630af20284d5664ec4a92b9edf458"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.0.0/maiyulao-cad-v11.0.0-darwin-arm64.tar.gz"
+      sha256 "1bd8521f1d3a6844c96eb697a351ca37c7408346ae094e696c5ec720c129a6d0"
     else
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v10.0.0/maiyulao-cad-v10.0.0-darwin-x86_64.tar.gz"
-      sha256 "507dbca89badb061a1f56db407adb4e780cb5ca8605464416bee91e088bafb4f"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.0.0/maiyulao-cad-v11.0.0-darwin-x86_64.tar.gz"
+      sha256 "a8f135588f23b61328eb45a911b2f9580f1dcd2b21c3182871c653e49c093ee6"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v10.0.0/maiyulao-cad-v10.0.0-linux-aarch64.tar.gz"
-      sha256 "5432a27931f2875d140984ad0ca9e0df26f1fa143ae68ac57e368f8b4db578b9"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.0.0/maiyulao-cad-v11.0.0-linux-aarch64.tar.gz"
+      sha256 "0f6331a0dc49430799b7b12baa0d51da6d50bdacae9cbcf43cf6704146707e1a"
     else
-      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v10.0.0/maiyulao-cad-v10.0.0-linux-x86_64.tar.gz"
-      sha256 "e74c7681962760e3b4344418d71ee81bade0e4f3211d122bbb4606f65253e474"
+      url "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.0.0/maiyulao-cad-v11.0.0-linux-x86_64.tar.gz"
+      sha256 "fd072a947acfe0b67a0ae2b59d2e7451dad71d99b9b119dda88d17e5594f84ed"
     end
   end
 
