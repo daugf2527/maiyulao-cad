@@ -7,7 +7,8 @@
 //! `BlockAlignmentParameter`, `BlockLookupParameter`, `BlockLookupAction`,
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
@@ -411,9 +412,14 @@ pub fn extract_dynamic_block_instance(
     }
 }
 
-/// Extract dynamic block info for every `INSERT` entity in model space.
-pub fn extract_all_dynamic_blocks(doc: &CadDocument) -> Vec<DynamicBlockInstanceInfo> {
-    doc.model_space_entities()
+/// Extract dynamic block info for every `INSERT` entity in the provided entity iterator
+/// (supports both ModelSpace and PaperSpace layout entities).
+pub fn extract_dynamic_blocks_from_entities<'a>(
+    doc: &CadDocument,
+    entities: impl IntoIterator<Item = &'a EntityType>,
+) -> Vec<DynamicBlockInstanceInfo> {
+    entities
+        .into_iter()
         .filter_map(|e| match e {
             EntityType::Insert(ins) => Some(extract_dynamic_block_instance(doc, ins)),
             _ => None,
@@ -421,13 +427,20 @@ pub fn extract_all_dynamic_blocks(doc: &CadDocument) -> Vec<DynamicBlockInstance
         .collect()
 }
 
-/// Group model-space `INSERT`s into distinct BOM variants keyed by
-/// `(canonical_block_name, visibility_state, key_dimensional_params)` so e.g.
-/// a `900mm` door and `1500mm` door of the same dynamic block are counted separately.
-pub fn group_dynamic_bom_variants(doc: &CadDocument) -> Vec<DynamicBomVariant> {
+/// Extract dynamic block info for every `INSERT` entity in model space.
+pub fn extract_all_dynamic_blocks(doc: &CadDocument) -> Vec<DynamicBlockInstanceInfo> {
+    extract_dynamic_blocks_from_entities(doc, doc.model_space_entities())
+}
+
+/// Group `INSERT` entities from an arbitrary entity iterator (ModelSpace or PaperSpace layout)
+/// into distinct BOM variants keyed by `(canonical_block_name, visibility_state, key_dimensional_params)`.
+pub fn group_dynamic_bom_variants_from_entities<'a>(
+    doc: &CadDocument,
+    entities: impl IntoIterator<Item = &'a EntityType>,
+) -> Vec<DynamicBomVariant> {
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
-    for info in extract_all_dynamic_blocks(doc) {
+    for info in extract_dynamic_blocks_from_entities(doc, entities) {
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
             // Skip visibility parameter itself (represented in visibility_state) and None.
@@ -478,44 +491,117 @@ pub fn group_dynamic_bom_variants(doc: &CadDocument) -> Vec<DynamicBomVariant> {
     grouped.into_values().collect()
 }
 
+/// Group model-space `INSERT`s into distinct BOM variants keyed by
+/// `(canonical_block_name, visibility_state, key_dimensional_params)` so e.g.
+/// a `900mm` door and `1500mm` door of the same dynamic block are counted separately.
+pub fn group_dynamic_bom_variants(doc: &CadDocument) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_entities(doc, doc.model_space_entities())
+}
+
 /// Merge pre-R2018 multiline attributes (`ACAD_MLATT` in extension dictionary or
 /// XData, or sequential `<TAG>`, `<TAG>_001`, `<TAG>_002` attributes) as well as
 /// R2018+ `embedded_mtext` attributes into a clean `TAG -> value` map stitched with `\n`.
+///
+/// To avoid falsely merging independent suffixed attributes (such as `SENSOR_01`/`SENSOR_02`,
+/// `PIN_01`/`PIN_02`, or `REV_2026`), `<BASE>_<SEQ>` is merged into `<BASE>` ONLY when:
+/// (a) an exact unsuffixed `<BASE>` tag exists in `attribs`, OR
+/// (b) an `ACAD_MLATT` extension-dictionary / XRecord / XData marker is present, OR
+/// (c) `<BASE>` has a 3-digit zero-padded sequence starting at `_001` (`<BASE>_001` and `<BASE>_002`...).
 pub fn merge_legacy_multiline_attribs(
     attribs: &[AttributeEntity],
     doc: &CadDocument,
 ) -> BTreeMap<String, String> {
-    let seq_re = Regex::new(r"^(?P<base>.+?)_(?P<seq>\d{2,4})$").expect("valid regex");
+    static SEQ_RE: OnceLock<Regex> = OnceLock::new();
+    let seq_re = SEQ_RE.get_or_init(|| {
+        Regex::new(r"^(?P<base>.+?)_(?P<seq>\d{2,4})$").expect("valid multiline sequence regex")
+    });
 
-    // Collect base tag -> ordered (sequence_number, text_lines)
-    let mut buckets: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
-    // Track canonical case of the base tag name (preserving first occurrence).
+    // Pass 1: record unsuffixed tags, ACAD_MLATT markers, and 3-digit `_001` chains.
+    let mut unsuffixed_tags: HashSet<String> = HashSet::new();
     let mut canonical_tag: HashMap<String, String> = HashMap::new();
+    let mut attrib_mlatt: Vec<bool> = Vec::with_capacity(attribs.len());
+    let mut mlatt_bases: HashSet<String> = HashSet::new();
+    let mut three_digit_seqs: HashMap<String, HashSet<u32>> = HashMap::new();
 
     for attrib in attribs {
+        let tag_trimmed = attrib.tag.trim();
+        let has_mlatt = attrib_has_acad_mlatt(attrib, doc);
+        attrib_mlatt.push(has_mlatt);
+
+        if let Some(caps) = seq_re.captures(tag_trimmed) {
+            let base = caps
+                .name("base")
+                .map(|m| m.as_str())
+                .unwrap_or(tag_trimmed);
+            let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+            let base_upper = base.to_ascii_uppercase();
+            if has_mlatt {
+                mlatt_bases.insert(base_upper.clone());
+            }
+            if seq_str.len() == 3 {
+                if let Ok(seq) = seq_str.parse::<u32>() {
+                    if seq >= 1 {
+                        three_digit_seqs.entry(base_upper).or_default().insert(seq);
+                    }
+                }
+            }
+        } else {
+            let upper = tag_trimmed.to_ascii_uppercase();
+            unsuffixed_tags.insert(upper.clone());
+            canonical_tag
+                .entry(upper.clone())
+                .or_insert_with(|| tag_trimmed.to_string());
+            if has_mlatt {
+                mlatt_bases.insert(upper);
+            }
+        }
+    }
+
+    let three_digit_chain_bases: HashSet<String> = three_digit_seqs
+        .into_iter()
+        .filter_map(|(base_upper, seqs)| {
+            if seqs.contains(&1) && seqs.contains(&2) {
+                Some(base_upper)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Pass 2: collect tag -> ordered (sequence_number, text_lines)
+    let mut buckets: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+
+    for (idx, attrib) in attribs.iter().enumerate() {
         let raw_text = extract_single_attrib_text(attrib, doc);
         let tag_trimmed = attrib.tag.trim();
 
         if let Some(caps) = seq_re.captures(tag_trimmed) {
             let base = caps.name("base").map(|m| m.as_str()).unwrap_or(tag_trimmed);
-            let seq: u32 = caps
-                .name("seq")
-                .and_then(|m| m.as_str().parse::<u32>().ok())
-                .unwrap_or(1);
-            let upper = base.to_ascii_uppercase();
-            let key = canonical_tag
-                .entry(upper)
-                .or_insert_with(|| base.to_string())
-                .clone();
-            buckets.entry(key).or_default().push((seq, raw_text));
-        } else {
-            let upper = tag_trimmed.to_ascii_uppercase();
-            let key = canonical_tag
-                .entry(upper)
-                .or_insert_with(|| tag_trimmed.to_string())
-                .clone();
-            buckets.entry(key).or_default().push((0, raw_text));
+            let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+            let seq: u32 = seq_str.parse::<u32>().unwrap_or(0);
+            let base_upper = base.to_ascii_uppercase();
+
+            let has_unsuffixed_base = unsuffixed_tags.contains(&base_upper);
+            let has_mlatt_marker = attrib_mlatt[idx] || mlatt_bases.contains(&base_upper);
+            let in_three_digit_chain =
+                seq_str.len() == 3 && seq >= 1 && three_digit_chain_bases.contains(&base_upper);
+
+            if seq >= 1 && (has_unsuffixed_base || has_mlatt_marker || in_three_digit_chain) {
+                let key = canonical_tag
+                    .entry(base_upper)
+                    .or_insert_with(|| base.to_string())
+                    .clone();
+                buckets.entry(key).or_default().push((seq, raw_text));
+                continue;
+            }
         }
+
+        let upper = tag_trimmed.to_ascii_uppercase();
+        let key = canonical_tag
+            .entry(upper)
+            .or_insert_with(|| tag_trimmed.to_string())
+            .clone();
+        buckets.entry(key).or_default().push((0, raw_text));
     }
 
     let mut out = BTreeMap::new();
@@ -530,6 +616,26 @@ pub fn merge_legacy_multiline_attribs(
         out.insert(tag, merged);
     }
     out
+}
+
+fn attrib_has_acad_mlatt(attrib: &AttributeEntity, doc: &CadDocument) -> bool {
+    if attrib.common.extended_data.get_record("ACAD_MLATT").is_some() {
+        return true;
+    }
+    let Some(xdict_handle) = attrib
+        .common
+        .xdictionary_handle
+        .or_else(|| doc.extension_dictionary_handle(attrib.common.handle))
+    else {
+        return false;
+    };
+    let Some(ObjectType::Dictionary(xdict)) = doc.objects.get(&xdict_handle) else {
+        return false;
+    };
+    xdict
+        .entries
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_MLATT"))
 }
 
 fn extract_single_attrib_text(attrib: &AttributeEntity, doc: &CadDocument) -> String {
@@ -1164,7 +1270,8 @@ fn evaluate_lookup_action_for_param(
 
 /// Match an AutoCAD dynamic block lookup cell expression against a live parameter value.
 /// Supports exact numbers, AutoCAD interval notation (`[a,b]`, `(a,b]`, `[,b]`, `[a,]`),
-/// comma-separated choice lists, flip state labels, and case-insensitive text.
+/// unbracketed comma-separated discrete choice lists (`"900,1000"`, `"DN50, DN80, DN100"`),
+/// flip state labels, and case-insensitive text.
 fn lookup_cell_matches(
     expr: &str,
     value: &DynamicParamValue,
@@ -1175,39 +1282,96 @@ fn lookup_cell_matches(
         return true;
     }
 
+    if lookup_cell_matches_single(trimmed, value, flip_labels) {
+        return true;
+    }
+
+    let is_range_bracket = (trimmed.starts_with('[') || trimmed.starts_with('('))
+        && (trimmed.ends_with(']') || trimmed.ends_with(')'))
+        && trimmed.contains(',');
+
+    // Support unbracketed comma-separated discrete choice lists (e.g. "900,1000" or
+    // "DN50, DN80, DN100") as well as top-level comma lists of sub-expressions.
+    if !matches!(value, DynamicParamValue::Point(_)) && trimmed.contains(',') {
+        let parts = split_top_level_commas(trimmed);
+        if parts.len() > 1 {
+            return parts
+                .into_iter()
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .any(|item| lookup_cell_matches_single(item, value, flip_labels));
+        } else if !is_range_bracket {
+            return trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .any(|item| lookup_cell_matches_single(item, value, flip_labels));
+        }
+    }
+
+    false
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn lookup_cell_matches_single(
+    trimmed: &str,
+    value: &DynamicParamValue,
+    flip_labels: Option<&(String, String)>,
+) -> bool {
     // Check AutoCAD interval syntax: [a,b], (a,b), [a,b), (a,b], [,b], [a,]
     if (trimmed.starts_with('[') || trimmed.starts_with('('))
         && (trimmed.ends_with(']') || trimmed.ends_with(')'))
         && trimmed.contains(',')
     {
-        if let Some(num) = value.as_f64() {
-            let inc_lo = trimmed.starts_with('[');
-            let inc_hi = trimmed.ends_with(']');
-            let inner = &trimmed[1..trimmed.len() - 1];
-            if let Some((lo_s, hi_s)) = inner.split_once(',') {
-                let lo_ok = if lo_s.trim().is_empty() {
-                    true
-                } else if let Ok(lo) = lo_s.trim().parse::<f64>() {
-                    if inc_lo {
-                        num >= lo - 1e-6
-                    } else {
-                        num > lo + 1e-6
-                    }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if let Some((lo_s, hi_s)) = inner.split_once(',') {
+            if !lo_s.contains(',') && !hi_s.contains(',') {
+                let lo_parsed = if lo_s.trim().is_empty() {
+                    Ok(None)
                 } else {
-                    false
+                    lo_s.trim().parse::<f64>().map(Some)
                 };
-                let hi_ok = if hi_s.trim().is_empty() {
-                    true
-                } else if let Ok(hi) = hi_s.trim().parse::<f64>() {
-                    if inc_hi {
-                        num <= hi + 1e-6
-                    } else {
-                        num < hi - 1e-6
-                    }
+                let hi_parsed = if hi_s.trim().is_empty() {
+                    Ok(None)
                 } else {
-                    false
+                    hi_s.trim().parse::<f64>().map(Some)
                 };
-                return lo_ok && hi_ok;
+                if let (Ok(lo_bound), Ok(hi_bound)) = (lo_parsed, hi_parsed) {
+                    let Some(num) = value.as_f64() else {
+                        return false;
+                    };
+                    let inc_lo = trimmed.starts_with('[');
+                    let inc_hi = trimmed.ends_with(']');
+                    let lo_ok = match lo_bound {
+                        None => true,
+                        Some(lo) if inc_lo => num >= lo - 1e-6,
+                        Some(lo) => num > lo + 1e-6,
+                    };
+                    let hi_ok = match hi_bound {
+                        None => true,
+                        Some(hi) if inc_hi => num <= hi + 1e-6,
+                        Some(hi) => num < hi - 1e-6,
+                    };
+                    return lo_ok && hi_ok;
+                }
             }
         }
     }

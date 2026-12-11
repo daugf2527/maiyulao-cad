@@ -20,9 +20,11 @@ use acadrust::CadDocument;
 
 use cad_enablers::{
     evaluate_annotative_visibility_and_transform, evaluate_diesel_expression,
-    evaluate_document_fields, extract_dynamic_block_instance, extract_underlays_and_gis,
-    group_dynamic_bom_variants, inspect_vertical_classes, merge_legacy_multiline_attribs,
-    run_db_integrity_audit, run_smart_block_count, DynamicParamValue, EnablerFieldContext,
+    evaluate_document_fields, extract_dynamic_block_instance,
+    extract_dynamic_blocks_from_entities, extract_underlays_and_gis, group_dynamic_bom_variants,
+    group_dynamic_bom_variants_from_entities, inspect_vertical_classes,
+    merge_legacy_multiline_attribs, run_db_integrity_audit, run_smart_block_count,
+    DynamicParamValue, EnablerFieldContext,
 };
 
 /// Build a dynamic block definition (`DOOR_DYN`) with:
@@ -1018,4 +1020,320 @@ fn fields_acsm_evaluates_sheet_set_properties_and_acvar_author() {
     let nav_code = format!("%<\\AcSm Database(\"substation.dst\").SheetSet(\"{set_id}\").Name>%");
     let ss_name = evaluate_diesel_expression(&doc, &nav_code, &ctx);
     assert_eq!(ss_name.as_deref(), Some("Substation-220kV"));
+}
+
+#[test]
+fn merge_legacy_multiline_attribs_preserves_independent_numeric_suffix_tags() {
+    let mut doc = CadDocument::new();
+
+    // 1. Independent suffixed tags without base tag, without ACAD_MLATT, and without _001+_002 chain
+    let sensor_01 = AttributeEntity::simple("SENSOR_01", "25C");
+    let sensor_02 = AttributeEntity::simple("SENSOR_02", "80C");
+    let pin_01 = AttributeEntity::simple("PIN_01", "VCC");
+    let pin_02 = AttributeEntity::simple("PIN_02", "GND");
+    let rev_2026 = AttributeEntity::simple("REV_2026", "2026-12-11");
+    let standalone_001 = AttributeEntity::simple("ROOM_001", "Lobby");
+
+    let preserved = merge_legacy_multiline_attribs(
+        &[sensor_01, sensor_02, pin_01, pin_02, rev_2026, standalone_001],
+        &doc,
+    );
+    assert!(!preserved.contains_key("SENSOR"));
+    assert_eq!(preserved.get("SENSOR_01").map(String::as_str), Some("25C"));
+    assert_eq!(preserved.get("SENSOR_02").map(String::as_str), Some("80C"));
+    assert_eq!(preserved.get("PIN_01").map(String::as_str), Some("VCC"));
+    assert_eq!(preserved.get("PIN_02").map(String::as_str), Some("GND"));
+    assert_eq!(
+        preserved.get("REV_2026").map(String::as_str),
+        Some("2026-12-11")
+    );
+    assert_eq!(
+        preserved.get("ROOM_001").map(String::as_str),
+        Some("Lobby")
+    );
+
+    // 2. 3-digit zero-padded _001, _002 chain starting at 001 merges even without unsuffixed base tag
+    let n1 = AttributeEntity::simple("NOTE_001", "First line");
+    let n2 = AttributeEntity::simple("NOTE_002", "Second line");
+    let merged_chain = merge_legacy_multiline_attribs(&[n2, n1], &doc);
+    assert_eq!(
+        merged_chain.get("NOTE").map(String::as_str),
+        Some("First line\nSecond line")
+    );
+
+    // 3. 2-digit _01, _02 WITH an ACAD_MLATT marker in xdictionary merges into base tag
+    let mut d1 = AttributeEntity::simple("DESC_01", "Line A");
+    d1.common.handle = doc.allocate_handle();
+    let xdict_h = doc.allocate_handle();
+    let xr_h = doc.allocate_handle();
+    let mut xr = XRecord::named("ACAD_MLATT");
+    xr.handle = xr_h;
+    xr.owner = xdict_h;
+    xr.entries = vec![XRecordEntry::int16(70, 1)];
+    doc.objects.insert(xr_h, ObjectType::XRecord(xr));
+    let mut xdict = Dictionary::new();
+    xdict.handle = xdict_h;
+    xdict.owner = d1.common.handle;
+    xdict.add_entry("ACAD_MLATT", xr_h);
+    doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+    d1.common.xdictionary_handle = Some(xdict_h);
+
+    let d2 = AttributeEntity::simple("DESC_02", "Line B");
+    let merged_mlatt = merge_legacy_multiline_attribs(&[d1, d2], &doc);
+    assert_eq!(
+        merged_mlatt.get("DESC").map(String::as_str),
+        Some("Line A\nLine B")
+    );
+}
+
+#[test]
+fn dynamic_block_lookup_comma_choice_lists_and_paperspace_entity_iterators() {
+    let mut doc = CadDocument::new();
+
+    let def_handle = doc.allocate_handle();
+    let mut def_rec = BlockRecord::new("VALVE_DYN");
+    def_rec.handle = def_handle;
+    doc.block_records.add(def_rec).unwrap();
+
+    let def_xdict_h = doc.allocate_handle();
+    let graph_h = doc.allocate_handle();
+    let lin_h = doc.allocate_handle();
+    let vis_h = doc.allocate_handle();
+    let lkp_param_h = doc.allocate_handle();
+    let lkp_action_h = doc.allocate_handle();
+
+    let mut lin = BlockLinearParameter::default();
+    lin.parameter.parameter.element.eval.node_id = 30;
+    lin.parameter.parameter.show_properties = true;
+    lin.parameter.definition_base_point = Vector3::ZERO;
+    lin.parameter.definition_end_point = Vector3::new(1000.0, 0.0, 0.0);
+    lin.distance_name = "Width".to_string();
+    lin.distance = 1000.0;
+
+    let mut vis = BlockVisibilityParameter::default();
+    vis.handle = vis_h;
+    vis.owner = graph_h;
+    vis.eval_node_id = 31;
+    vis.show_properties = true;
+    vis.name = "NominalSize".to_string();
+    vis.states = vec![
+        BlockVisibilityState {
+            name: "DN80".to_string(),
+            visible_blocks: Vec::new(),
+            visible_params: vec![lin_h, lkp_param_h],
+        },
+        BlockVisibilityState {
+            name: "DN125".to_string(),
+            visible_blocks: Vec::new(),
+            visible_params: vec![lin_h, lkp_param_h],
+        },
+    ];
+
+    let mut lkp_param = BlockLookupParameter::default();
+    lkp_param.parameter.parameter.element.eval.node_id = 32;
+    lkp_param.parameter.parameter.show_properties = true;
+    lkp_param.index = 33;
+    lkp_param.lookup_name = "CatalogCode".to_string();
+
+    // Row 0 uses unbracketed discrete comma choice lists: Width="900,1000", NominalSize="DN50, DN80, DN100"
+    // Row 1 uses exact Width="950" -> verifies "900,1000" does NOT match 950 like an interval [900,1000]!
+    let mut lkp_action = BlockLookupAction::default();
+    lkp_action.action.element.eval.node_id = 33;
+    lkp_action.row_count = 2;
+    lkp_action.column_count = 3;
+    lkp_action.columns = vec![
+        BlockLookupColumn {
+            node_id: 30,
+            lookup_property: false,
+            writable: true,
+            connection_name: "Width".to_string(),
+            ..Default::default()
+        },
+        BlockLookupColumn {
+            node_id: 31,
+            lookup_property: false,
+            writable: true,
+            connection_name: "NominalSize".to_string(),
+            ..Default::default()
+        },
+        BlockLookupColumn {
+            node_id: 32,
+            lookup_property: true,
+            unmatched_name: "Custom".to_string(),
+            writable: true,
+            connection_name: "CatalogCode".to_string(),
+            ..Default::default()
+        },
+    ];
+    lkp_action.expressions = vec![
+        "900,1000".to_string(),
+        "DN50, DN80, DN100".to_string(),
+        "VLV-STD-PAIR".to_string(),
+        "950".to_string(),
+        "DN50, DN80, DN100".to_string(),
+        "VLV-MID-950".to_string(),
+    ];
+
+    let graph = BlockEvaluationGraph {
+        first_node_id: 30,
+        first_node_id_copy: 30,
+        nodes: vec![
+            BlockEvaluationNode { id: 30, expression: lin_h, ..Default::default() },
+            BlockEvaluationNode { id: 31, expression: vis_h, ..Default::default() },
+            BlockEvaluationNode { id: 32, expression: lkp_param_h, ..Default::default() },
+            BlockEvaluationNode { id: 33, expression: lkp_action_h, ..Default::default() },
+        ],
+        edges: Vec::new(),
+    };
+
+    doc.objects.insert(
+        lin_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: lin_h,
+            owner: graph_h,
+            dxf_name: "BLOCKLINEARPARAMETER".to_string(),
+            data: DynamicBlockData::LinearParameter(lin),
+            ..Default::default()
+        }),
+    );
+    doc.objects
+        .insert(vis_h, ObjectType::BlockVisibilityParameter(vis.clone()));
+    doc.block_visibility_params.insert(vis_h, vis);
+    doc.objects.insert(
+        lkp_param_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: lkp_param_h,
+            owner: graph_h,
+            dxf_name: "BLOCKLOOKUPPARAMETER".to_string(),
+            data: DynamicBlockData::LookupParameter(lkp_param),
+            ..Default::default()
+        }),
+    );
+    doc.objects.insert(
+        lkp_action_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: lkp_action_h,
+            owner: graph_h,
+            dxf_name: "BLOCKLOOKUPACTION".to_string(),
+            data: DynamicBlockData::LookupAction(lkp_action),
+            ..Default::default()
+        }),
+    );
+    doc.objects.insert(
+        graph_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: graph_h,
+            owner: def_xdict_h,
+            dxf_name: "ACAD_EVALUATION_GRAPH".to_string(),
+            data: DynamicBlockData::EvaluationGraph(graph),
+            ..Default::default()
+        }),
+    );
+
+    let mut def_xdict = Dictionary::new();
+    def_xdict.handle = def_xdict_h;
+    def_xdict.owner = def_handle;
+    def_xdict.add_entry("ACAD_ENHANCEDBLOCK", graph_h);
+    doc.objects
+        .insert(def_xdict_h, ObjectType::Dictionary(def_xdict));
+
+    // Place INSERT inside *Paper_Space rather than *Model_Space!
+    let ps_handle = doc
+        .block_records
+        .get("*Paper_Space")
+        .map(|b| b.handle)
+        .expect("Paper_Space block record exists");
+    let mut ps_ins = Insert::new("VALVE_DYN", Vector3::new(50.0, 50.0, 0.0));
+    ps_ins.common.owner_handle = ps_handle;
+    let ps_ins_h = doc.add_entity(EntityType::Insert(ps_ins)).unwrap();
+
+    // Also add a second instance with Width=950 in PaperSpace to test non-interval comma semantics
+    let mut ps_ins_mid = Insert::new("VALVE_DYN", Vector3::new(150.0, 50.0, 0.0));
+    ps_ins_mid.common.owner_handle = ps_handle;
+    let ps_ins_mid_h = doc.add_entity(EntityType::Insert(ps_ins_mid)).unwrap();
+
+    // Attach Width=950 override to ps_ins_mid_h
+    let xdict_h = doc.allocate_handle();
+    let rep_dict_h = doc.allocate_handle();
+    let rep_obj_h = doc.allocate_handle();
+    let app_cache_h = doc.allocate_handle();
+    let enhanced_data_h = doc.allocate_handle();
+    let lin_xr_h = doc.allocate_handle();
+    let mut lin_xr = XRecord::named("30");
+    lin_xr.handle = lin_xr_h;
+    lin_xr.owner = enhanced_data_h;
+    lin_xr.entries = vec![
+        XRecordEntry::point3d(10, 0.0, 0.0, 0.0),
+        XRecordEntry::point3d(11, 950.0, 0.0, 0.0),
+    ];
+    doc.objects.insert(lin_xr_h, ObjectType::XRecord(lin_xr));
+    let mut enhanced_dict = Dictionary::new();
+    enhanced_dict.handle = enhanced_data_h;
+    enhanced_dict.owner = app_cache_h;
+    enhanced_dict.add_entry("30", lin_xr_h);
+    doc.objects
+        .insert(enhanced_data_h, ObjectType::Dictionary(enhanced_dict));
+    let mut app_cache = Dictionary::new();
+    app_cache.handle = app_cache_h;
+    app_cache.owner = rep_dict_h;
+    app_cache.add_entry("ACAD_ENHANCEDBLOCKDATA", enhanced_data_h);
+    doc.objects
+        .insert(app_cache_h, ObjectType::Dictionary(app_cache));
+    doc.objects.insert(
+        rep_obj_h,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: rep_obj_h,
+            owner: rep_dict_h,
+            dxf_name: "ACDB_BLOCKREPRESENTATION_DATA".to_string(),
+            data: DynamicBlockData::Representation(BlockRepresentationData {
+                flags: 0,
+                block: def_handle,
+            }),
+            ..Default::default()
+        }),
+    );
+    doc.block_representations.insert(rep_obj_h, def_handle);
+    let mut rep_dict = Dictionary::new();
+    rep_dict.handle = rep_dict_h;
+    rep_dict.owner = xdict_h;
+    rep_dict.add_entry("AppDataCache", app_cache_h);
+    rep_dict.add_entry("AcDbBlockRepresentationData", rep_obj_h);
+    doc.objects
+        .insert(rep_dict_h, ObjectType::Dictionary(rep_dict));
+    let mut xdict = Dictionary::new();
+    xdict.handle = xdict_h;
+    xdict.owner = ps_ins_mid_h;
+    xdict.add_entry("AcDbBlockRepresentation", rep_dict_h);
+    doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+    doc.get_entity_mut(ps_ins_mid_h)
+        .unwrap()
+        .common_mut()
+        .xdictionary_handle = Some(xdict_h);
+
+    // ModelSpace has 0 inserts; PaperSpace has 2 inserts!
+    assert_eq!(cad_enablers::extract_all_dynamic_blocks(&doc).len(), 0);
+    let ps_infos = extract_dynamic_blocks_from_entities(&doc, doc.entities_in_block("*Paper_Space"));
+    assert_eq!(ps_infos.len(), 2);
+
+    let first = ps_infos
+        .iter()
+        .find(|i| i.insert_handle == format!("{:X}", ps_ins_h.value()))
+        .unwrap();
+    assert_eq!(
+        first.parameters.get("CatalogCode"),
+        Some(&DynamicParamValue::Text("VLV-STD-PAIR".to_string()))
+    );
+
+    let second = ps_infos
+        .iter()
+        .find(|i| i.insert_handle == format!("{:X}", ps_ins_mid_h.value()))
+        .unwrap();
+    assert_eq!(
+        second.parameters.get("CatalogCode"),
+        Some(&DynamicParamValue::Text("VLV-MID-950".to_string()))
+    );
+
+    let ps_bom =
+        group_dynamic_bom_variants_from_entities(&doc, doc.entities_in_block("*Paper_Space"));
+    assert_eq!(ps_bom.len(), 2);
 }

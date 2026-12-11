@@ -81,6 +81,14 @@ pub struct ComplianceRule {
     pub id: String,
     pub target: String,
     #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_scalar")]
+    pub equals: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub where_prop: BTreeMap<String, Vec<String>>,
@@ -89,7 +97,56 @@ pub struct ComplianceRule {
     #[serde(default)]
     pub assert_max_width_mm: Option<f64>,
     #[serde(default)]
+    pub assert_min_area_m2: Option<f64>,
+    #[serde(default)]
+    pub assert_max_area_m2: Option<f64>,
+    #[serde(default)]
     pub required_layer_regex: Option<String>,
+}
+
+impl ComplianceRule {
+    fn effective_min(&self) -> Option<f64> {
+        self.min
+            .or(self.assert_min_width_mm)
+            .or(self.assert_min_area_m2)
+    }
+
+    fn effective_max(&self) -> Option<f64> {
+        self.max
+            .or(self.assert_max_width_mm)
+            .or(self.assert_max_area_m2)
+    }
+
+    fn effective_severity(&self) -> String {
+        self.severity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("error")
+            .to_string()
+    }
+}
+
+fn deserialize_opt_string_or_scalar<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ScalarOrString {
+        Str(String),
+        Int(i64),
+        Float(f64),
+        Bool(bool),
+    }
+
+    let opt = Option::<ScalarOrString>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        ScalarOrString::Str(s) => s,
+        ScalarOrString::Int(i) => i.to_string(),
+        ScalarOrString::Float(f) => format_metric_number(f),
+        ScalarOrString::Bool(b) => b.to_string(),
+    }))
 }
 
 /// Complete CAD standards profile extracted from `.dws` / `.dwt` and/or `.toml`.
@@ -114,6 +171,8 @@ struct TomlMetaSection {
     #[serde(default)]
     pack_name: Option<String>,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     inherits_dws: Option<String>,
 }
 
@@ -125,6 +184,8 @@ struct TomlStandardsPack {
     inherits_dws: Option<String>,
     #[serde(default)]
     pack_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     semantic_layers: BTreeMap<String, Vec<SemanticLayerMatcher>>,
     #[serde(default)]
@@ -177,6 +238,21 @@ pub struct SemanticLayerMatchResult {
     pub resolved_lineweight_mm: Option<f64>,
 }
 
+/// Evaluation outcome for one declarative `[[compliance_rules]]` entry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComplianceRuleResult {
+    pub id: String,
+    pub target: String,
+    pub severity: String,
+    pub status: String,
+    pub observed_number: Option<f64>,
+    pub observed_text: Option<String>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub equals: Option<String>,
+    pub detail: String,
+}
+
 /// Full `CHECKSTANDARDS` compliance audit report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StandardsAuditReport {
@@ -186,6 +262,8 @@ pub struct StandardsAuditReport {
     pub text_style_violations: Vec<TextStyleViolation>,
     pub dim_style_violations: Vec<DimStyleViolation>,
     pub semantic_layer_assignments: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub compliance_rule_results: Vec<ComplianceRuleResult>,
     pub total_checked_items: usize,
     pub total_violations: usize,
     pub compliance_score: f64,
@@ -374,7 +452,13 @@ pub fn load_standards_from_toml_str(
         }
     };
 
-    if let Some(name) = pack.meta.pack_name.or(pack.pack_name) {
+    if let Some(name) = pack
+        .meta
+        .pack_name
+        .or(pack.meta.name)
+        .or(pack.pack_name)
+        .or(pack.name)
+    {
         if !name.trim().is_empty() {
             profile.profile_name = name;
         }
@@ -428,10 +512,26 @@ pub fn load_standards_from_toml_str(
 
 /// Check `target_doc` against `profile` (equivalent to AutoCAD `CHECKSTANDARDS`),
 /// reporting non-standard layers, layer/text-style/dim-style property violations,
-/// virtual semantic-layer assignments, and a deterministic `0.0..=100.0` compliance score.
+/// virtual semantic-layer assignments, evaluated `[[compliance_rules]]`,
+/// and a deterministic `0.0..=100.0` compliance score.
 pub fn check_document_against_standards(
     target_doc: &CadDocument,
     profile: &CadStandardsProfile,
+) -> StandardsAuditReport {
+    check_document_against_standards_with_metrics(target_doc, profile, &BTreeMap::new())
+}
+
+/// Check `target_doc` against `profile` while supplying optional domain-computed metrics
+/// (such as `"door_min_clear_width_mm"`) for `[[compliance_rules]]` evaluation.
+///
+/// Built-in document metrics (`non_standard_layers_count`, `layer_property_violations_count`,
+/// `non_standard_dimstyles_count`, `non_standard_textstyles_count`, `zero_layer_entity_count`,
+/// `total_entities_checked`) are populated automatically; rules targeting domain metrics not
+/// present in `extra_metrics` deterministically emit `status = "pending_domain_metrics"`.
+pub fn check_document_against_standards_with_metrics(
+    target_doc: &CadDocument,
+    profile: &CadStandardsProfile,
+    extra_metrics: &BTreeMap<String, f64>,
 ) -> StandardsAuditReport {
     let std_layers: HashMap<String, &CanonicalLayer> = profile
         .layers
@@ -453,6 +553,8 @@ pub fn check_document_against_standards(
     let mut layer_property_violations = Vec::new();
     let mut text_style_violations = Vec::new();
     let mut dim_style_violations = Vec::new();
+    let mut non_standard_textstyles_count = 0usize;
+    let mut non_standard_dimstyles_count = 0usize;
 
     let mut total_checks = 0usize;
     let mut failed_checks = 0usize;
@@ -538,6 +640,7 @@ pub fn check_document_against_standards(
             }
             let key = style.name.to_ascii_lowercase();
             let Some(expected) = std_text_styles.get(&key) else {
+                non_standard_textstyles_count += 1;
                 continue;
             };
 
@@ -597,6 +700,7 @@ pub fn check_document_against_standards(
             }
             let key = dim.name.to_ascii_lowercase();
             let Some(expected) = std_dim_styles.get(&key) else {
+                non_standard_dimstyles_count += 1;
                 continue;
             };
 
@@ -655,10 +759,80 @@ pub fn check_document_against_standards(
     }
 
     non_standard_layers.sort();
+
+    // 5. Evaluate declarative `[[compliance_rules]]` against built-in + extra metrics
+    let mut total_entities_checked = 0usize;
+    let mut zero_layer_entity_count = 0usize;
+    for entity in target_doc.model_space_entities() {
+        total_entities_checked += 1;
+        if entity.common().layer.trim().eq_ignore_ascii_case("0") {
+            zero_layer_entity_count += 1;
+        }
+    }
+
+    let mut builtin_metrics: BTreeMap<String, f64> = BTreeMap::new();
+    builtin_metrics.insert(
+        "non_standard_layers_count".to_string(),
+        non_standard_layers.len() as f64,
+    );
+    builtin_metrics.insert(
+        "layer_property_violations_count".to_string(),
+        layer_property_violations.len() as f64,
+    );
+    builtin_metrics.insert(
+        "non_standard_dimstyles_count".to_string(),
+        non_standard_dimstyles_count as f64,
+    );
+    builtin_metrics.insert(
+        "non_standard_textstyles_count".to_string(),
+        non_standard_textstyles_count as f64,
+    );
+    builtin_metrics.insert(
+        "text_style_violations_count".to_string(),
+        text_style_violations.len() as f64,
+    );
+    builtin_metrics.insert(
+        "dim_style_violations_count".to_string(),
+        dim_style_violations.len() as f64,
+    );
+    builtin_metrics.insert(
+        "zero_layer_entity_count".to_string(),
+        zero_layer_entity_count as f64,
+    );
+    builtin_metrics.insert(
+        "total_entities_checked".to_string(),
+        total_entities_checked as f64,
+    );
+
+    let mut compliance_rule_results = Vec::with_capacity(profile.compliance_rules.len());
+    let mut rule_violations_count = 0usize;
+
+    for rule in &profile.compliance_rules {
+        let res = evaluate_single_compliance_rule(
+            target_doc,
+            rule,
+            &builtin_metrics,
+            extra_metrics,
+        );
+        match res.status.as_str() {
+            "passed" => {
+                total_checks += 1;
+            }
+            "violated" => {
+                total_checks += 1;
+                failed_checks += 1;
+                rule_violations_count += 1;
+            }
+            _ => {}
+        }
+        compliance_rule_results.push(res);
+    }
+
     let total_violations = non_standard_layers.len()
         + layer_property_violations.len()
         + text_style_violations.len()
-        + dim_style_violations.len();
+        + dim_style_violations.len()
+        + rule_violations_count;
 
     let compliance_score = if total_checks == 0 {
         100.0
@@ -674,10 +848,209 @@ pub fn check_document_against_standards(
         text_style_violations,
         dim_style_violations,
         semantic_layer_assignments,
+        compliance_rule_results,
         total_checked_items: total_checks,
         total_violations,
         compliance_score,
     }
+}
+
+fn lookup_metric_value(map: &BTreeMap<String, f64>, target: &str) -> Option<f64> {
+    if let Some(&v) = map.get(target) {
+        return Some(v);
+    }
+    let trimmed = target.trim();
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+        .map(|(_, &v)| v)
+}
+
+fn evaluate_single_compliance_rule(
+    target_doc: &CadDocument,
+    rule: &ComplianceRule,
+    builtin_metrics: &BTreeMap<String, f64>,
+    extra_metrics: &BTreeMap<String, f64>,
+) -> ComplianceRuleResult {
+    let effective_min = rule.effective_min();
+    let effective_max = rule.effective_max();
+    let effective_equals = rule.equals.clone();
+    let severity = rule.effective_severity();
+
+    let metric_opt = lookup_metric_value(extra_metrics, &rule.target)
+        .or_else(|| lookup_metric_value(builtin_metrics, &rule.target));
+
+    if let Some(obs_num) = metric_opt {
+        let obs_str = format_metric_number(obs_num);
+        let mut violations = Vec::new();
+
+        if let Some(min_v) = effective_min {
+            if !obs_num.is_finite() || obs_num + 1e-9 < min_v {
+                violations.push(format!(
+                    "observed {} < min {}",
+                    obs_str,
+                    format_metric_number(min_v)
+                ));
+            }
+        }
+        if let Some(max_v) = effective_max {
+            if !obs_num.is_finite() || obs_num - 1e-9 > max_v {
+                violations.push(format!(
+                    "observed {} > max {}",
+                    obs_str,
+                    format_metric_number(max_v)
+                ));
+            }
+        }
+        if let Some(eq_s) = &effective_equals {
+            let eq_trimmed = eq_s.trim();
+            if let Ok(eq_num) = eq_trimmed.parse::<f64>() {
+                if !obs_num.is_finite() || (obs_num - eq_num).abs() > 1e-6 {
+                    violations.push(format!("observed {obs_str} != equals {eq_trimmed}"));
+                }
+            } else if !obs_str.eq_ignore_ascii_case(eq_trimmed) {
+                violations.push(format!("observed '{obs_str}' != equals '{eq_trimmed}'"));
+            }
+        }
+        if let Some(pat) = &rule.required_layer_regex {
+            let matched = Regex::new(pat).is_ok_and(|re| {
+                target_doc
+                    .layers
+                    .iter()
+                    .any(|l| !l.name.contains('|') && re.is_match(&l.name))
+            });
+            if !matched {
+                violations.push(format!(
+                    "no document layer matched required_layer_regex '{pat}'"
+                ));
+            }
+        }
+
+        let (status, detail) = if violations.is_empty() {
+            (
+                "passed".to_string(),
+                format!("{} = {} satisfies rule {}", rule.target, obs_str, rule.id),
+            )
+        } else {
+            (
+                "violated".to_string(),
+                format!(
+                    "Rule {} ({}) violated: {}",
+                    rule.id,
+                    rule.target,
+                    violations.join("; ")
+                ),
+            )
+        };
+
+        return ComplianceRuleResult {
+            id: rule.id.clone(),
+            target: rule.target.clone(),
+            severity,
+            status,
+            observed_number: Some(obs_num),
+            observed_text: effective_equals.as_ref().map(|_| obs_str),
+            min: effective_min,
+            max: effective_max,
+            equals: effective_equals,
+            detail,
+        };
+    }
+
+    // Pure required_layer_regex rule without numeric/string metric threshold
+    if let Some(pat) = &rule.required_layer_regex {
+        if effective_min.is_none() && effective_max.is_none() && effective_equals.is_none() {
+            match Regex::new(pat) {
+                Ok(re) => {
+                    let matched_layer = target_doc
+                        .layers
+                        .iter()
+                        .find(|l| !l.name.contains('|') && re.is_match(&l.name))
+                        .map(|l| l.name.clone());
+                    return if let Some(layer_name) = matched_layer {
+                        ComplianceRuleResult {
+                            id: rule.id.clone(),
+                            target: rule.target.clone(),
+                            severity,
+                            status: "passed".to_string(),
+                            observed_number: Some(1.0),
+                            observed_text: Some(layer_name.clone()),
+                            min: None,
+                            max: None,
+                            equals: None,
+                            detail: format!(
+                                "Layer '{layer_name}' matched required_layer_regex '{pat}'"
+                            ),
+                        }
+                    } else {
+                        ComplianceRuleResult {
+                            id: rule.id.clone(),
+                            target: rule.target.clone(),
+                            severity,
+                            status: "violated".to_string(),
+                            observed_number: Some(0.0),
+                            observed_text: None,
+                            min: None,
+                            max: None,
+                            equals: None,
+                            detail: format!(
+                                "No document layer matched required_layer_regex '{pat}'"
+                            ),
+                        }
+                    };
+                }
+                Err(err) => {
+                    return ComplianceRuleResult {
+                        id: rule.id.clone(),
+                        target: rule.target.clone(),
+                        severity,
+                        status: "violated".to_string(),
+                        observed_number: None,
+                        observed_text: None,
+                        min: None,
+                        max: None,
+                        equals: None,
+                        detail: format!("Invalid required_layer_regex '{pat}': {err}"),
+                    };
+                }
+            }
+        }
+    }
+
+    ComplianceRuleResult {
+        id: rule.id.clone(),
+        target: rule.target.clone(),
+        severity,
+        status: "pending_domain_metrics".to_string(),
+        observed_number: None,
+        observed_text: None,
+        min: effective_min,
+        max: effective_max,
+        equals: effective_equals,
+        detail: format!(
+            "Domain metric '{}' not yet supplied; pass domain measurements via check_document_against_standards_with_metrics",
+            rule.target
+        ),
+    }
+}
+
+fn format_metric_number(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let s = format!("{rounded:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+struct CompiledSemanticMatcher<'a> {
+    raw: &'a SemanticLayerMatcher,
+    layer_re: Option<Option<Regex>>,
+    linetype_re: Option<Option<Regex>>,
+    block_re: Option<Option<Regex>>,
 }
 
 /// Classify model-space entities against `[semantic_layers]` matchers (including
@@ -689,6 +1062,24 @@ pub fn classify_entity_semantic_layers(
     if profile.semantic_layers.is_empty() {
         return Vec::new();
     }
+
+    // Precompile all regex patterns once before scanning entities.
+    let compiled_classes: Vec<(&str, Vec<CompiledSemanticMatcher<'_>>)> = profile
+        .semantic_layers
+        .iter()
+        .map(|(semantic_class, matchers)| {
+            let compiled = matchers
+                .iter()
+                .map(|m| CompiledSemanticMatcher {
+                    raw: m,
+                    layer_re: m.layer_regex.as_deref().map(|pat| Regex::new(pat).ok()),
+                    linetype_re: m.linetype_regex.as_deref().map(|pat| Regex::new(pat).ok()),
+                    block_re: m.block_regex.as_deref().map(|pat| Regex::new(pat).ok()),
+                })
+                .collect();
+            (semantic_class.as_str(), compiled)
+        })
+        .collect();
 
     let mut results = Vec::new();
     for entity in doc.model_space_entities() {
@@ -722,10 +1113,10 @@ pub fn classify_entity_semantic_layers(
             _ => None,
         };
 
-        for (semantic_class, matchers) in &profile.semantic_layers {
-            if matchers.iter().any(|m| {
-                matcher_matches_entity(
-                    m,
+        for (semantic_class, matchers) in &compiled_classes {
+            if matchers.iter().any(|cm| {
+                compiled_matcher_matches_entity(
+                    cm,
                     &common.layer,
                     resolved_aci,
                     resolved_lw_mm,
@@ -734,7 +1125,7 @@ pub fn classify_entity_semantic_layers(
                 )
             }) {
                 results.push(SemanticLayerMatchResult {
-                    semantic_class: semantic_class.clone(),
+                    semantic_class: (*semantic_class).to_string(),
                     entity_handle: format!("{:X}", common.handle.value()),
                     entity_type: entity.entity_type().to_string(),
                     layer: common.layer.clone(),
@@ -748,14 +1139,15 @@ pub fn classify_entity_semantic_layers(
     results
 }
 
-fn matcher_matches_entity(
-    m: &SemanticLayerMatcher,
+fn compiled_matcher_matches_entity(
+    cm: &CompiledSemanticMatcher<'_>,
     layer: &str,
     aci_color: i16,
     lineweight_mm: Option<f64>,
     linetype: &str,
     block_name: Option<&str>,
 ) -> bool {
+    let m = cm.raw;
     let mut has_criterion = false;
 
     if let Some(exact_layer) = &m.layer {
@@ -764,10 +1156,10 @@ fn matcher_matches_entity(
             return false;
         }
     }
-    if let Some(pat) = &m.layer_regex {
+    if let Some(re_opt) = &cm.layer_re {
         has_criterion = true;
-        match Regex::new(pat) {
-            Ok(re) if re.is_match(layer) => {}
+        match re_opt {
+            Some(re) if re.is_match(layer) => {}
             _ => return false,
         }
     }
@@ -791,17 +1183,17 @@ fn matcher_matches_entity(
             _ => return false,
         }
     }
-    if let Some(lt_pat) = &m.linetype_regex {
+    if let Some(re_opt) = &cm.linetype_re {
         has_criterion = true;
-        match Regex::new(lt_pat) {
-            Ok(re) if re.is_match(linetype) => {}
+        match re_opt {
+            Some(re) if re.is_match(linetype) => {}
             _ => return false,
         }
     }
-    if let Some(blk_pat) = &m.block_regex {
+    if let Some(re_opt) = &cm.block_re {
         has_criterion = true;
-        match (block_name, Regex::new(blk_pat)) {
-            (Some(name), Ok(re)) if re.is_match(name) => {}
+        match (block_name, re_opt) {
+            (Some(name), Some(re)) if re.is_match(name) => {}
             _ => return false,
         }
     }

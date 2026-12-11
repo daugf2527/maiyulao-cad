@@ -66,12 +66,12 @@ pub use dst_sheet_set::{
     SheetSetTree, SubsetNode,
 };
 pub use dws_importer::{
-    check_document_against_standards, classify_entity_semantic_layers,
-    load_standards_from_document, load_standards_from_file, load_standards_from_toml_file,
-    load_standards_from_toml_str, CadStandardsProfile, CanonicalDimStyle, CanonicalLayer,
-    CanonicalTextStyle, ComplianceRule, DimStyleViolation, LayerPropertyViolation,
-    SemanticLayerMatchResult, SemanticLayerMatcher, StandardsAuditReport, TextStyleViolation,
-    TitleBlockAttDef,
+    check_document_against_standards, check_document_against_standards_with_metrics,
+    classify_entity_semantic_layers, load_standards_from_document, load_standards_from_file,
+    load_standards_from_toml_file, load_standards_from_toml_str, CadStandardsProfile,
+    CanonicalDimStyle, CanonicalLayer, CanonicalTextStyle, ComplianceRule, ComplianceRuleResult,
+    DimStyleViolation, LayerPropertyViolation, SemanticLayerMatchResult, SemanticLayerMatcher,
+    StandardsAuditReport, TextStyleViolation, TitleBlockAttDef,
 };
 pub use las_layer_state::{
     extract_document_layer_states, import_las_into_document, parse_las_str, read_las_file,

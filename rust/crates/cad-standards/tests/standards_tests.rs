@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,10 +12,11 @@ use acadrust::types::{Color, Handle, LineWeight};
 use acadrust::{CadDocument, DwgWriter, DxfWriter};
 
 use cad_standards::{
-    check_document_against_standards, classify_entity_semantic_layers,
-    extract_document_layer_states, import_las_into_document, load_standards_from_file,
-    load_standards_from_toml_file, parse_las_str, read_dst_bytes, read_dst_file, read_las_file,
-    serialize_las, validate_document_against_layer_state,
+    check_document_against_standards, check_document_against_standards_with_metrics,
+    classify_entity_semantic_layers, extract_document_layer_states, import_las_into_document,
+    load_standards_from_file, load_standards_from_toml_file, load_standards_from_toml_str,
+    parse_las_str, read_dst_bytes, read_dst_file, read_las_file, serialize_las,
+    validate_document_against_layer_state,
 };
 
 fn temp_file(name: &str) -> PathBuf {
@@ -386,4 +388,89 @@ fn las_layer_state_parse_serialize_import_restore_and_validate() {
     assert_eq!(parsed_u16.layers.len(), 2);
 
     let _ = std::fs::remove_dir_all(las_path.parent().unwrap());
+}
+
+#[test]
+fn compliance_rules_evaluate_builtin_domain_and_pending_metrics_in_audit_report() {
+    let toml_src = r#"
+[meta]
+name = "fire-code-pack"
+
+[[compliance_rules]]
+id = "GB50016-DOOR-MIN"
+target = "door_min_clear_width_mm"
+min = 900.0
+severity = "error"
+
+[[compliance_rules]]
+id = "ZERO-LAYER-BAN"
+target = "zero_layer_entity_count"
+max = 0.0
+severity = "warning"
+
+[[compliance_rules]]
+id = "ROGUE-LAYERS-EQ-0"
+target = "non_standard_layers_count"
+equals = 0
+severity = "error"
+"#;
+
+    let profile = load_standards_from_toml_str(toml_src, None).expect("parse compliance pack");
+    assert_eq!(profile.profile_name, "fire-code-pack");
+    assert_eq!(profile.compliance_rules.len(), 3);
+
+    // 1. Empty document with no extra_metrics:
+    //    - GB50016-DOOR-MIN -> pending_domain_metrics (accounted for in JSON, no score penalty)
+    //    - ZERO-LAYER-BAN -> passed (0 <= 0)
+    //    - ROGUE-LAYERS-EQ-0 -> passed (0 == 0)
+    let clean_doc = CadDocument::new();
+    let rep_pending = check_document_against_standards(&clean_doc, &profile);
+    let rep_json = serde_json::to_string(&rep_pending).unwrap();
+    assert!(rep_json.contains("GB50016-DOOR-MIN"));
+    assert_eq!(rep_pending.compliance_rule_results.len(), 3);
+    assert_eq!(
+        rep_pending.compliance_rule_results[0].status,
+        "pending_domain_metrics"
+    );
+    assert_eq!(rep_pending.compliance_rule_results[0].min, Some(900.0));
+    assert_eq!(rep_pending.compliance_rule_results[1].status, "passed");
+    assert_eq!(rep_pending.compliance_rule_results[2].status, "passed");
+    assert_eq!(rep_pending.total_violations, 0);
+    assert_eq!(rep_pending.compliance_score, 100.0);
+
+    // 2. Supply violating domain metric (800mm < 900mm) + draw 1 line on layer "0" -> both violated!
+    let mut dirty_doc = CadDocument::new();
+    let mut line_on_zero = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    line_on_zero.common.layer = "0".to_string();
+    dirty_doc.add_entity(EntityType::Line(line_on_zero)).unwrap();
+
+    let mut bad_metrics = BTreeMap::new();
+    bad_metrics.insert("door_min_clear_width_mm".to_string(), 800.0);
+    let rep_violated =
+        check_document_against_standards_with_metrics(&dirty_doc, &profile, &bad_metrics);
+    assert_eq!(rep_violated.compliance_rule_results[0].status, "violated");
+    assert_eq!(
+        rep_violated.compliance_rule_results[0].observed_number,
+        Some(800.0)
+    );
+    assert_eq!(rep_violated.compliance_rule_results[1].status, "violated");
+    assert_eq!(
+        rep_violated.compliance_rule_results[1].observed_number,
+        Some(1.0)
+    );
+    assert_eq!(rep_violated.compliance_rule_results[2].status, "passed");
+    assert_eq!(rep_violated.total_violations, 2);
+    assert!(rep_violated.compliance_score < 100.0);
+
+    // 3. Supply passing domain metric (950mm >= 900mm) on clean_doc -> all 3 passed, score 100.0!
+    let mut ok_metrics = BTreeMap::new();
+    ok_metrics.insert("door_min_clear_width_mm".to_string(), 950.0);
+    let rep_passed =
+        check_document_against_standards_with_metrics(&clean_doc, &profile, &ok_metrics);
+    assert!(rep_passed
+        .compliance_rule_results
+        .iter()
+        .all(|r| r.status == "passed"));
+    assert_eq!(rep_passed.total_violations, 0);
+    assert_eq!(rep_passed.compliance_score, 100.0);
 }

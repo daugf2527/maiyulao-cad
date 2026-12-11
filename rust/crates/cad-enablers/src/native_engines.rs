@@ -6,6 +6,7 @@
 //! - `GeoData` CRS/EPSG/north-direction/design-point & Map 3D `ObjectData` extraction
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use acadrust::audit::{AuditIssue, AuditLocation, AuditReport, AuditSeverity};
 use acadrust::count::{self, BlockInstance};
@@ -845,17 +846,27 @@ fn extract_epsg_code(definition: &str) -> Option<u32> {
     if definition.trim().is_empty() {
         return None;
     }
-    let patterns = [
-        r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#,
-        r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#,
-        r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#,
+    static RE_EPSG_KV: OnceLock<Regex> = OnceLock::new();
+    static RE_EPSG_XML: OnceLock<Regex> = OnceLock::new();
+    static RE_EPSG_WKT: OnceLock<Regex> = OnceLock::new();
+
+    let regexes = [
+        RE_EPSG_KV.get_or_init(|| {
+            Regex::new(r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#).expect("valid EPSG KV regex")
+        }),
+        RE_EPSG_XML.get_or_init(|| {
+            Regex::new(r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#)
+                .expect("valid EPSG XML regex")
+        }),
+        RE_EPSG_WKT.get_or_init(|| {
+            Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#)
+                .expect("valid EPSG WKT regex")
+        }),
     ];
-    for pat in patterns {
-        if let Ok(re) = Regex::new(pat) {
-            if let Some(caps) = re.captures(definition) {
-                if let Some(code) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    return Some(code);
-                }
+    for re in regexes {
+        if let Some(caps) = re.captures(definition) {
+            if let Some(code) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                return Some(code);
             }
         }
     }

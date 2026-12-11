@@ -1,6 +1,6 @@
 [package]
 name = "cad-enablers"
-version = "0.1.0"
+version = "11.1.0"
 edition = "2021"
 license = "MIT"
 description = "AutoCAD native engine enablers on top of acadrust (dynamic blocks, annotative scales, DIESEL fields, smart count, DB audit, underlays/GIS, vertical AEC/Civil3D/Map3D classes)"

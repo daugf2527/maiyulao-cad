@@ -24,9 +24,10 @@ pub use annotative::{
     AnnotativeScaleInfo, AnnotativeScaleTarget,
 };
 pub use dynamic_blocks::{
-    extract_all_dynamic_blocks, extract_dynamic_block_instance, group_dynamic_bom_variants,
-    merge_legacy_multiline_attribs, DynamicBlockInstanceInfo, DynamicBomVariant,
-    DynamicLookupMatch, DynamicParamValue,
+    extract_all_dynamic_blocks, extract_dynamic_block_instance,
+    extract_dynamic_blocks_from_entities, group_dynamic_bom_variants,
+    group_dynamic_bom_variants_from_entities, merge_legacy_multiline_attribs,
+    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
 };
 pub use native_engines::{
     evaluate_diesel_expression, evaluate_document_fields,
