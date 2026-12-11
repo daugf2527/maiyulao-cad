@@ -44,8 +44,15 @@ impl MergedTableLayout {
             .filter(|r| r.height.is_finite() && r.height > 1e-6)
             .map(|r| r.height)
             .next()
-            .unwrap_or(5.0);
-        let fallback_cw = (avg_rh * 4.0).max(10.0);
+            .unwrap_or_else(|| {
+                tb.columns
+                    .iter()
+                    .filter(|c| c.width.is_finite() && c.width > 1e-6)
+                    .map(|c| c.width * 0.25)
+                    .next()
+                    .unwrap_or(5.0)
+            });
+        let fallback_cw = avg_rh * 4.0;
         let mut xs = Vec::with_capacity(n_cols + 1);
         xs.push(ox);
         for ci in 0..n_cols {
@@ -63,7 +70,7 @@ impl MergedTableLayout {
             let rh = if row.height.is_finite() && row.height > 1e-6 {
                 row.height
             } else {
-                5.0
+                avg_rh
             };
             ys.push(ys[ys.len() - 1] - rh);
         }
@@ -262,8 +269,15 @@ pub(crate) fn fit_table_cell_lines(
     base_ch: f64,
     wf: f64,
 ) -> (f64, Vec<String>) {
-    let mut eff_ch = base_ch.min(rh * 0.44).max(0.4);
-    let min_ch = (base_ch * 0.28).max(0.35);
+    let rh_safe = rh.abs().max(1e-6);
+    let base_safe = if base_ch.is_finite() && base_ch > 1e-6 {
+        base_ch
+    } else {
+        rh_safe * 0.35
+    };
+    let floor_ch = (rh_safe * 0.04).max(1e-6);
+    let mut eff_ch = base_safe.min(rh_safe * 0.44).max(floor_ch);
+    let min_ch = (base_safe * 0.28).min(eff_ch).max(floor_ch);
     let wrap_at = |ch_h: f64| -> Vec<String> {
         let char_unit = ch_h * wf * 1.10;
         let mut lines: Vec<String> = Vec::new();

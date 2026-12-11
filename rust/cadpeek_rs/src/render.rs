@@ -470,6 +470,7 @@ pub(crate) struct PaletteLut {
     aci_rgb: [(u8, u8, u8); 256],
     aci_fill_rgb: [(u8, u8, u8); 256],
     aci_lw_mul: [f32; 256],
+    aci_lw_explicit: [bool; 256],
 }
 
 impl PaletteLut {
@@ -482,6 +483,7 @@ impl PaletteLut {
         let mut lut = [(22, 27, 34); 256];
         let mut fill_lut = [(22, 27, 34); 256];
         let mut lw_mul = [1.0f32; 256];
+        let mut lw_explicit = [false; 256];
         for i in 1u8..=255 {
             let mut raw = Color::Index(i).rgb().unwrap_or((255, 255, 255));
             let mut forced_rgb = false;
@@ -509,6 +511,7 @@ impl PaletteLut {
                     }
                     if let Some(mm) = st.lineweight_mm {
                         lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 3.2);
+                        lw_explicit[i as usize] = true;
                     }
                 }
             }
@@ -567,6 +570,7 @@ impl PaletteLut {
             aci_rgb: lut,
             aci_fill_rgb: fill_lut,
             aci_lw_mul: lw_mul,
+            aci_lw_explicit: lw_explicit,
         }
     }
 
@@ -604,7 +608,7 @@ impl PaletteLut {
             ResolvedColor::Rgb(_) | ResolvedColor::FixedRgb(_) => 7,
         };
         let mut lw_mul = self.aci_lw_mul[aci];
-        if (lw_mul - 1.0).abs() <= 0.02 {
+        if !self.aci_lw_explicit[aci] {
             if let Some(mm_x100) = style.lineweight_mm_x100 {
                 let mm = (mm_x100 as f64) / 100.0;
                 if mm > 0.0 {
@@ -1466,7 +1470,7 @@ pub(crate) fn wrap_mtext_lines_with_ctx(
         }
         lines.push(clean);
     }
-    lines.truncate(48);
+    lines.truncate(512);
     lines
 }
 
@@ -1573,8 +1577,29 @@ impl<'a> RasterEmitter<'a> {
                     }
                     pb.close();
                     if bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph {
-                        // Completely outside viewport -> empty mask
-                        Mask::new(vp.width, vp.height).map(|m| (m, (0.0, 0.0, 0.0, 0.0)))
+                        if reg.inverted {
+                            // Inverted hole lies completely outside viewport -> keep entire viewport
+                            Mask::new(vp.width, vp.height).map(|mut m| {
+                                m.invert();
+                                let mut rect = (0.0, 0.0, pw, ph);
+                                if let Some(pid) = reg.parent_clip {
+                                    if let Some(Some((ref outer, orect))) =
+                                        clip_masks.get(pid as usize)
+                                    {
+                                        for (dst, &o) in
+                                            m.data_mut().iter_mut().zip(outer.data().iter())
+                                        {
+                                            *dst = ((*dst as u16 * o as u16) / 255) as u8;
+                                        }
+                                        rect = *orect;
+                                    }
+                                }
+                                (m, rect)
+                            })
+                        } else {
+                            // Non-inverted clip lies completely outside viewport -> empty mask
+                            Mask::new(vp.width, vp.height).map(|m| (m, (0.0, 0.0, 0.0, 0.0)))
+                        }
                     } else if let (Some(cpath), Some(mut mask)) =
                         (pb.finish(), Mask::new(vp.width, vp.height))
                     {
@@ -1583,12 +1608,17 @@ impl<'a> RasterEmitter<'a> {
                         if reg.inverted {
                             mask.invert();
                         }
-                        let mut rect = (
-                            bx0.clamp(0.0, pw),
-                            by0.clamp(0.0, ph),
-                            bx1.clamp(0.0, pw),
-                            by1.clamp(0.0, ph),
-                        );
+                        // For inverted XCLIP, visible region is the whole viewport minus the inner hole.
+                        let mut rect = if reg.inverted {
+                            (0.0, 0.0, pw, ph)
+                        } else {
+                            (
+                                bx0.clamp(0.0, pw),
+                                by0.clamp(0.0, ph),
+                                bx1.clamp(0.0, pw),
+                                by1.clamp(0.0, ph),
+                            )
+                        };
                         if let Some(pid) = reg.parent_clip {
                             if let Some(Some((ref outer, orect))) = clip_masks.get(pid as usize) {
                                 for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {

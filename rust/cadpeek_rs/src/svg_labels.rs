@@ -946,7 +946,7 @@ impl<'a> SvgEmitter<'a> {
         let mut defs_buf = String::new();
         let mut clip_ids = Vec::with_capacity(ir.clips.len());
         for (idx, reg) in ir.clips.iter().enumerate() {
-            if reg.inverted || reg.polygon_world.len() < 3 {
+            if reg.polygon_world.len() < 3 {
                 clip_ids.push(None);
                 continue;
             }
@@ -970,10 +970,22 @@ impl<'a> SvgEmitter<'a> {
             }
             if !d.is_empty() {
                 d.push('Z');
-                let _ = writeln!(
-                    defs_buf,
-                    "  <clipPath id=\"{cid}\"{parent_attr}><path d=\"{d}\"/></clipPath>"
-                );
+                if reg.inverted {
+                    let outer = format!(
+                        "M0 0 H{} V{} H0 Z ",
+                        fmt_coord(vp.width as f64),
+                        fmt_coord(vp.height as f64)
+                    );
+                    let _ = writeln!(
+                        defs_buf,
+                        "  <clipPath id=\"{cid}\"{parent_attr} clip-rule=\"evenodd\"><path clip-rule=\"evenodd\" fill-rule=\"evenodd\" d=\"{outer}{d}\"/></clipPath>"
+                    );
+                } else {
+                    let _ = writeln!(
+                        defs_buf,
+                        "  <clipPath id=\"{cid}\"{parent_attr}><path d=\"{d}\"/></clipPath>"
+                    );
+                }
                 clip_ids.push(Some(cid));
             } else {
                 clip_ids.push(None);

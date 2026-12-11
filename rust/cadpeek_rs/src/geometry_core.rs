@@ -775,7 +775,8 @@ pub(crate) fn mtext_visual_corners_2d(
     let ly1 = (1.0 - align_y) * total_h;
     let cr = m.rotation.cos();
     let sr = m.rotation.sin();
-    let (ox, oy) = ocs_to_wcs_xy(m.normal, m.insertion_point.x, m.insertion_point.y, m.insertion_point.z);
+    // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
+    let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
     Some([
         (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
         (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),

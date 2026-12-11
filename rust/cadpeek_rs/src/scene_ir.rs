@@ -2407,22 +2407,63 @@ pub(crate) fn viewport_model_to_paper_mat(vp: &Viewport) -> SceneMat2D {
     } else {
         1.0
     };
-    let mcx = vp.view_target.x + vp.view_center.x;
-    let mcy = vp.view_target.y + vp.view_center.y;
+    // AutoCAD DXF VIEWPORT transform chain:
+    // 1. Project WCS point relative to `view_target` (group 17/27/37) into 3D DCS basis defined by `view_direction` (group 16/26/36).
+    // 2. Rotate in DCS by `-twist_angle` (group 51).
+    // 3. Subtract DCS `view_center` (group 12/22) — which is ALREADY in twisted DCS, NOT WCS!
+    // 4. Scale by `vp.height / vp.view_height` and translate to PaperSpace `vp.center`.
+    let vd = vp.view_direction;
+    let vd_len = (vd.x * vd.x + vd.y * vd.y + vd.z * vd.z).sqrt();
+    let (u_x, u_y, v_x, v_y) = if vd_len > 1e-9 {
+        let nx = vd.x / vd_len;
+        let ny = vd.y / vd_len;
+        let nz = vd.z / vd_len;
+        if (nx.abs() < 1e-6 && ny.abs() < 1e-6) && nz > 0.0 {
+            (1.0, 0.0, 0.0, 1.0)
+        } else {
+            // Standard AutoCAD arbitrary-axis DCS horizontal X = normalize(Z_world × N)
+            let (ax, ay, az) = if nx.abs() < 1.0 / 64.0 && ny.abs() < 1.0 / 64.0 {
+                // World Y × N
+                (nz, 0.0, -nx)
+            } else {
+                // World Z × N = (-ny, nx, 0)
+                (-ny, nx, 0.0)
+            };
+            let al = (ax * ax + ay * ay + az * az).sqrt().max(1e-12);
+            let ux = ax / al;
+            let uy = ay / al;
+            let uz = az / al;
+            // DCS Y = N × U
+            let vx = ny * uz - nz * uy;
+            let vy = nz * ux - nx * uz;
+            (ux, uy, vx, vy)
+        }
+    } else {
+        (1.0, 0.0, 0.0, 1.0)
+    };
     let twist = -vp.twist_angle;
     let cr = twist.cos();
     let sr = twist.sin();
-    let a = scale * cr;
-    let b = -scale * sr;
-    let c = scale * sr;
-    let d = scale * cr;
+    // Linear 2x2 part mapping WCS (x, y) -> twisted scaled DCS:
+    // dcs_x = u_x*(x - tx_w) + u_y*(y - ty_w)
+    // dcs_y = v_x*(x - tx_w) + v_y*(y - ty_w)
+    let r00 = cr * u_x - sr * v_x;
+    let r01 = cr * u_y - sr * v_y;
+    let r10 = sr * u_x + cr * v_x;
+    let r11 = sr * u_y + cr * v_y;
+    let a = scale * r00;
+    let b = scale * r01;
+    let c = scale * r10;
+    let d = scale * r11;
+    let t_wx = vp.view_target.x;
+    let t_wy = vp.view_target.y;
     SceneMat2D {
         a,
         b,
         c,
         d,
-        tx: vp.center.x - (a * mcx + b * mcy),
-        ty: vp.center.y - (c * mcx + d * mcy),
+        tx: vp.center.x - (a * t_wx + b * t_wy) - scale * vp.view_center.x,
+        ty: vp.center.y - (c * t_wx + d * t_wy) - scale * vp.view_center.y,
     }
 }
 
@@ -2440,27 +2481,35 @@ pub(crate) fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
         && vp.view_height > 1e-6
 }
 
-fn vp_point_in_poly(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
+#[inline]
+fn segs_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let on_seg = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> bool {
+        r[0] >= p[0].min(q[0]) - 1e-9
+            && r[0] <= p[0].max(q[0]) + 1e-9
+            && r[1] >= p[1].min(q[1]) - 1e-9
+            && r[1] <= p[1].max(q[1]) + 1e-9
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0))
+        && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))
+    {
+        return true;
     }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let (xi, yi) = (poly[i][0], poly[i][1]);
-        let (xj, yj) = (poly[j][0], poly[j][1]);
-        if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
+    (o1.abs() <= 1e-12 && on_seg(a, b, c))
+        || (o2.abs() <= 1e-12 && on_seg(a, b, d))
+        || (o3.abs() <= 1e-12 && on_seg(c, d, a))
+        || (o4.abs() <= 1e-12 && on_seg(c, d, b))
 }
 
 /// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor (delegating to
 /// `rich_ir::raster_vpclip::extract_viewport_clip_polygon` so `render`, `pdf`, `inspect`,
-/// `query`, `measure`, `loops`, `audit`, and `diff` share 100% identical `LwPolyline`/`Polyline2D`/`Circle`/`Ellipse`/`Spline` clipping).
+/// `query`, `measure`, `loops`, `audit`, and `diff` share 100% identical clipping).
 #[inline]
 pub(crate) fn extract_vp_clip_polygon_paper(doc: &CadDocument, vp: &Viewport) -> Option<Vec<[f64; 2]>> {
     crate::rich_ir::raster_vpclip::extract_viewport_clip_polygon(doc, vp)
@@ -2482,12 +2531,35 @@ fn bbox_passes_vp_clip(bb: [f64; 4], vp_box: [f64; 4], clip_poly: Option<&[[f64;
         (bb[2], bb[3]),
         (bb[0], bb[3]),
     ] {
-        if vp_point_in_poly(px, py, poly) {
+        if point_in_polygon(px, py, poly) {
             return true;
         }
     }
-    poly.iter()
+    if poly
+        .iter()
         .any(|p| p[0] >= bb[0] && p[0] <= bb[2] && p[1] >= bb[1] && p[1] <= bb[3])
+    {
+        return true;
+    }
+    // Check edge-edge intersection between `poly` and the 4 bbox edges so long lines / axes
+    // crossing non-rectangular concave/diamond VPCLIP boundaries are never silently dropped.
+    let rect_edges = [
+        ([bb[0], bb[1]], [bb[2], bb[1]]),
+        ([bb[2], bb[1]], [bb[2], bb[3]]),
+        ([bb[2], bb[3]], [bb[0], bb[3]]),
+        ([bb[0], bb[3]], [bb[0], bb[1]]),
+    ];
+    let n = poly.len();
+    for i in 0..n {
+        let p0 = poly[i];
+        let p1 = poly[(i + 1) % n];
+        for &(r0, r1) in &rect_edges {
+            if segs_intersect_2d(p0, p1, r0, r1) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 struct ActiveClip<'a> {
@@ -4304,7 +4376,8 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let (ox, oy) = crate::ocs_to_wcs_xy(m.normal, m.insertion_point.x, m.insertion_point.y, m.insertion_point.z);
+        // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
+        let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
         let (wx, wy) = mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
@@ -4765,8 +4838,32 @@ impl<'a> BuildCtx<'a> {
     }
 }
 
+/// Clip a closed polygon against one or more 2D clipping contours using `i_overlay 9.3`'s robust `i64`
+/// snap-rounded boolean engine, preserving ALL outer contours AND interior holes (`shape[1..]`).
+pub(crate) fn clip_polygon_shapes_by_contours(
+    poly: &[[f64; 2]],
+    clip_contours: &[Vec<[f64; 2]>],
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    if poly.len() < 3 || clip_contours.is_empty() {
+        return Vec::new();
+    }
+    let subj = vec![poly.to_vec()];
+    let clips: Vec<Vec<[f64; 2]>> = clip_contours
+        .iter()
+        .filter(|c| c.len() >= 3)
+        .cloned()
+        .collect();
+    if clips.is_empty() {
+        return Vec::new();
+    }
+    subj.overlay_as::<i64>(&clips, OverlayRule::Intersect, FillRule::EvenOdd)
+        .into_iter()
+        .filter(|shape| shape.first().is_some_and(|outer| outer.len() >= 3))
+        .collect()
+}
+
 /// Clip a closed polygon against an arbitrary 2D clipping contour (rectangular OR concave /
-/// circular non-rectangular `VPCLIP`) using `i_overlay 9.3`'s robust `i64` snap-rounded boolean engine.
+/// circular non-rectangular `VPCLIP`), returning all outer + hole contours.
 pub(crate) fn clip_polygon_by_contour(
     poly: &[[f64; 2]],
     clip_contour: &[[f64; 2]],
@@ -4774,18 +4871,44 @@ pub(crate) fn clip_polygon_by_contour(
     if poly.len() < 3 || clip_contour.len() < 3 {
         return Vec::new();
     }
-    let subj = poly.to_vec();
-    let clip = clip_contour.to_vec();
-    let shapes = subj.overlay_as::<i64>(&clip, OverlayRule::Intersect, FillRule::EvenOdd);
+    let shapes = clip_polygon_shapes_by_contours(poly, &[clip_contour.to_vec()]);
     let mut out = Vec::new();
     for shape in shapes {
-        if let Some(outer) = shape.into_iter().next() {
-            if outer.len() >= 3 {
-                out.push(outer);
+        for contour in shape {
+            if contour.len() >= 3 {
+                out.push(contour);
             }
         }
     }
     out
+}
+
+/// Clip an open polyline against one or more 2D clipping contours using `i_overlay 9.3`'s native
+/// `FloatClip::clip_by_as::<i64>`.
+pub(crate) fn clip_open_polyline_by_contours(
+    pts: &[[f64; 2]],
+    clip_contours: &[Vec<[f64; 2]>],
+) -> Vec<Vec<[f64; 2]>> {
+    if pts.len() < 2 || clip_contours.is_empty() {
+        return Vec::new();
+    }
+    let subj = pts.to_vec();
+    let clips: Vec<Vec<[f64; 2]>> = clip_contours
+        .iter()
+        .filter(|c| c.len() >= 3)
+        .cloned()
+        .collect();
+    if clips.is_empty() {
+        return Vec::new();
+    }
+    let rule = ClipRule {
+        invert: false,
+        boundary_included: true,
+    };
+    subj.clip_by_as::<i64>(&clips, FillRule::EvenOdd, rule)
+        .into_iter()
+        .filter(|chain| chain.len() >= 2)
+        .collect()
 }
 
 /// Clip an open polyline against an arbitrary 2D clipping contour (rectangular OR concave /
@@ -4797,16 +4920,7 @@ pub(crate) fn clip_open_polyline_by_contour(
     if pts.len() < 2 || clip_contour.len() < 3 {
         return Vec::new();
     }
-    let subj = pts.to_vec();
-    let clip = clip_contour.to_vec();
-    let rule = ClipRule {
-        invert: false,
-        boundary_included: true,
-    };
-    subj.clip_by_as::<i64>(&clip, FillRule::EvenOdd, rule)
-        .into_iter()
-        .filter(|chain| chain.len() >= 2)
-        .collect()
+    clip_open_polyline_by_contours(pts, &[clip_contour.to_vec()])
 }
 
 /// Fast early-exit `i64` spatial predicate: returns true iff polygon `outer` completely covers `inner`
@@ -5106,19 +5220,17 @@ pub fn build_normalized_scene_with_opts(
                             [vp_box[2], vp_box[3]],
                             [vp_box[0], vp_box[3]],
                         ];
-                        let effective_vp_clip: Vec<[f64; 2]> = match vp_clip_poly.as_deref() {
+                        // Preserve ALL connected fragments of concave VPCLIP ∩ vp_rect (never drop fragments via max_by)
+                        let effective_vp_clips: Vec<Vec<[f64; 2]>> = match vp_clip_poly.as_deref() {
                             Some(poly) if poly.len() >= 3 => {
                                 let intersected = clip_polygon_by_contour(poly, &vp_rect_contour);
-                                intersected
-                                    .into_iter()
-                                    .max_by(|a, b| {
-                                        contour_signed_area(a)
-                                            .abs()
-                                            .total_cmp(&contour_signed_area(b).abs())
-                                    })
-                                    .unwrap_or_else(|| poly.to_vec())
+                                if intersected.is_empty() {
+                                    vec![poly.to_vec()]
+                                } else {
+                                    intersected
+                                }
                             }
-                            _ => vp_rect_contour.to_vec(),
+                            _ => vec![vp_rect_contour.to_vec()],
                         };
                         let raw_vp_ents: Vec<SceneEntity> = ctx.entities.drain(before_len..).collect();
                         for mut ent in raw_vp_ents {
@@ -5148,25 +5260,37 @@ pub fn build_normalized_scene_with_opts(
                                     ctx.entities.push(ent);
                                 }
                             } else if ent.closed && ent.points.len() >= 3 {
-                                let clipped_rings =
-                                    clip_polygon_by_contour(&ent.points, &effective_vp_clip);
-                                for clipped in clipped_rings {
-                                    if clipped.len() >= 3 {
-                                        if let Some(bb) = bbox_from_points(&clipped) {
-                                            let mut sub = ent.clone();
-                                            sub.length =
-                                                polyline_perimeter(&clipped, true) * inv_vp_scale;
-                                            sub.area =
-                                                contour_signed_area(&clipped).abs() * inv_vp_scale2;
-                                            sub.bbox = bb;
-                                            sub.points = clipped;
-                                            ctx.entities.push(sub);
-                                        }
+                                let clipped_shapes = clip_polygon_shapes_by_contours(
+                                    &ent.points,
+                                    &effective_vp_clips,
+                                );
+                                for shape in clipped_shapes {
+                                    let outer = &shape[0];
+                                    let holes_area: f64 = shape[1..]
+                                        .iter()
+                                        .map(|h| contour_signed_area(h).abs())
+                                        .sum();
+                                    let net_area =
+                                        (contour_signed_area(outer).abs() - holes_area).max(0.0);
+                                    let total_perim: f64 = shape
+                                        .iter()
+                                        .map(|c| polyline_perimeter(c, true))
+                                        .sum();
+                                    if let Some(bb) = bbox_from_points(outer) {
+                                        let mut sub = ent.clone();
+                                        sub.length = total_perim * inv_vp_scale;
+                                        sub.area = net_area * inv_vp_scale2;
+                                        sub.bbox = bb;
+                                        sub.points = outer.clone();
+                                        sub.seg_curvatures.clear();
+                                        ctx.entities.push(sub);
                                     }
                                 }
                             } else if ent.points.len() >= 2 {
-                                let chains =
-                                    clip_open_polyline_by_contour(&ent.points, &effective_vp_clip);
+                                let chains = clip_open_polyline_by_contours(
+                                    &ent.points,
+                                    &effective_vp_clips,
+                                );
                                 for chain in chains {
                                     if let Some(bb) = bbox_from_points(&chain) {
                                         let mut sub = ent.clone();
@@ -5175,6 +5299,7 @@ pub fn build_normalized_scene_with_opts(
                                         sub.area = 0.0;
                                         sub.bbox = bb;
                                         sub.points = chain;
+                                        sub.seg_curvatures.clear();
                                         ctx.entities.push(sub);
                                     }
                                 }
@@ -5632,6 +5757,48 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
         inside >= 22 // >= 88%
     };
 
+    let eval_entity_coverage_exact = |ent: &SceneEntity, mask_polys: &[&[[f64; 2]]]| -> Option<bool> {
+        if ent.text.is_some() || mask_polys.is_empty() {
+            return None;
+        }
+        let clips: Vec<Vec<[f64; 2]>> = mask_polys
+            .iter()
+            .filter(|m| m.len() >= 3)
+            .map(|m| m.to_vec())
+            .collect();
+        if clips.is_empty() {
+            return None;
+        }
+        if ent.closed && ent.points.len() >= 3 {
+            let total_area = contour_signed_area(&ent.points).abs();
+            if total_area <= 1e-12 {
+                return None;
+            }
+            // Exact i64 boolean intersection of entity polygon with union of higher-rank WIPEOUT masks
+            let inter_shapes = clip_polygon_shapes_by_contours(&ent.points, &clips);
+            let mut covered_area = 0.0_f64;
+            for shape in &inter_shapes {
+                let outer = contour_signed_area(&shape[0]).abs();
+                let holes: f64 = shape[1..].iter().map(|h| contour_signed_area(h).abs()).sum();
+                covered_area += (outer - holes).max(0.0);
+            }
+            return Some(covered_area >= total_area * 0.85);
+        }
+        if ent.points.len() >= 2 {
+            let total_len = polyline_perimeter(&ent.points, false);
+            if total_len <= 1e-12 {
+                return None;
+            }
+            let covered_chains = clip_open_polyline_by_contours(&ent.points, &clips);
+            let covered_len: f64 = covered_chains
+                .iter()
+                .map(|c| polyline_perimeter(c, false))
+                .sum();
+            return Some(covered_len >= total_len * 0.85);
+        }
+        None
+    };
+
     let mut occluded_cnt = 0usize;
     let mut higher_cands: Vec<usize> = Vec::new();
     for (rank, ent) in entities.iter_mut().enumerate() {
@@ -5663,13 +5830,20 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
             if ent_area > 0.0 && m.area < ent_area * 0.85 {
                 continue;
             }
-            let pt_in_single = |p: [f64; 2]| -> bool { point_in_or_on_polygon(p, &m.pts, eps) };
-            if eval_entity_coverage(ent, &pt_in_single) {
-                is_occluded = true;
-                break;
+            if let Some(exact) = eval_entity_coverage_exact(ent, &[m.pts.as_slice()]) {
+                if exact {
+                    is_occluded = true;
+                    break;
+                }
+            } else {
+                let pt_in_single = |p: [f64; 2]| -> bool { point_in_or_on_polygon(p, &m.pts, eps) };
+                if eval_entity_coverage(ent, &pt_in_single) {
+                    is_occluded = true;
+                    break;
+                }
             }
         }
-        // Multi-tile union check (`P1-7`, `P1-D`): area lower-bound guard + dense interior union coverage
+        // Multi-tile union check (`P1-7`, `P1-D`): exact i64 union clip for geometry, dense 5x5 grid for text
         if !is_occluded && higher_cands.len() >= 2 {
             let overlap_area_ub: f64 = higher_cands
                 .iter()
@@ -5686,20 +5860,28 @@ fn apply_wipeout_occlusion(entities: &mut [SceneEntity]) -> usize {
                 true
             };
             if area_guard_ok {
-                let pt_in_union = |p: [f64; 2]| -> bool {
-                    higher_cands.iter().any(|&mi| {
-                        let m = &masks[mi];
-                        let eps =
-                            ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5).max(1e-6);
-                        p[0] >= m.bbox[0] - eps
-                            && p[0] <= m.bbox[2] + eps
-                            && p[1] >= m.bbox[1] - eps
-                            && p[1] <= m.bbox[3] + eps
-                            && point_in_or_on_polygon(p, &m.pts, eps)
-                    })
-                };
-                if eval_entity_coverage(ent, &pt_in_union) {
-                    is_occluded = true;
+                let mask_slices: Vec<&[[f64; 2]]> = higher_cands
+                    .iter()
+                    .map(|&mi| masks[mi].pts.as_slice())
+                    .collect();
+                if let Some(exact) = eval_entity_coverage_exact(ent, &mask_slices) {
+                    is_occluded = exact;
+                } else {
+                    let pt_in_union = |p: [f64; 2]| -> bool {
+                        higher_cands.iter().any(|&mi| {
+                            let m = &masks[mi];
+                            let eps = ((m.bbox[2] - m.bbox[0]).max(m.bbox[3] - m.bbox[1]) * 1e-5)
+                                .max(1e-6);
+                            p[0] >= m.bbox[0] - eps
+                                && p[0] <= m.bbox[2] + eps
+                                && p[1] >= m.bbox[1] - eps
+                                && p[1] <= m.bbox[3] + eps
+                                && point_in_or_on_polygon(p, &m.pts, eps)
+                        })
+                    };
+                    if eval_entity_coverage(ent, &pt_in_union) {
+                        is_occluded = true;
+                    }
                 }
             }
         }
@@ -6496,26 +6678,94 @@ fn node_open_segments_local_with_limits(
             }
         }
         ts.push(1.0);
+        // Exact circular-segment area conservation when splitting curved segments (`delta_area != 0`):
+        // Splitting on the straight chord and scaling `delta_area * dt^3` loses 75% of the circular
+        // segment area at midpoint! Instead, recover the exact unique circular arc `(center, R, theta)`
+        // from `(a, b, delta_area)`, place intermediate split points on the true circle, and assign
+        // exact circular segment area `0.5 * R^2 * (dtheta - sin(dtheta))` to each sub-arc.
+        let chord_len = (seg.b.0 - seg.a.0).hypot(seg.b.1 - seg.a.1);
+        let recovered_arc = if ts.len() > 2 && seg.delta_area.abs() > 1e-12 && chord_len > min_seg {
+            let k = 2.0 * seg.delta_area.abs() / (chord_len * chord_len);
+            // Solve f(theta) = (theta - sin(theta)) / (4 * sin^2(theta/2)) = k for theta in (0, 2*pi)
+            let mut lo = 1e-7_f64;
+            let mut hi = std::f64::consts::TAU - 1e-7;
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                let s = (0.5 * mid).sin();
+                let val = (mid - mid.sin()) / (4.0 * s * s).max(1e-30);
+                if val < k {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let theta = 0.5 * (lo + hi);
+            let sin_half = (0.5 * theta).sin();
+            if sin_half > 1e-9 {
+                let r = 0.5 * chord_len / sin_half;
+                let h_center = r * (0.5 * theta).cos();
+                let sign = seg.delta_area.signum(); // +1 = CCW (center to left of a->b), -1 = CW
+                let mx = 0.5 * (seg.a.0 + seg.b.0);
+                let my = 0.5 * (seg.a.1 + seg.b.1);
+                let nx = -(seg.b.1 - seg.a.1) / chord_len;
+                let ny = (seg.b.0 - seg.a.0) / chord_len;
+                let cx = mx + sign * h_center * nx;
+                let cy = my + sign * h_center * ny;
+                let ang0 = (seg.a.1 - cy).atan2(seg.a.0 - cx);
+                Some((cx, cy, r, ang0, sign * theta))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         for tw in ts.windows(2) {
             let t0 = tw[0];
             let t1 = tw[1];
             let dt = t1 - t0;
-            let pa = (
-                seg.a.0 + (seg.b.0 - seg.a.0) * t0,
-                seg.a.1 + (seg.b.1 - seg.a.1) * t0,
-            );
-            let pb = (
-                seg.a.0 + (seg.b.0 - seg.a.0) * t1,
-                seg.a.1 + (seg.b.1 - seg.a.1) * t1,
-            );
-            if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
-                out.push(OpenSeg {
-                    a: pa,
-                    b: pb,
-                    layer: seg.layer.clone(),
-                    delta_area: seg.delta_area * dt * dt * dt,
-                    exact_len: seg.exact_len * dt,
-                });
+            if let Some((cx, cy, r, ang0, signed_theta)) = recovered_arc {
+                let a0 = ang0 + signed_theta * t0;
+                let a1 = ang0 + signed_theta * t1;
+                let pa = if t0 <= 0.0 {
+                    seg.a
+                } else {
+                    (cx + r * a0.cos(), cy + r * a0.sin())
+                };
+                let pb = if t1 >= 1.0 {
+                    seg.b
+                } else {
+                    (cx + r * a1.cos(), cy + r * a1.sin())
+                };
+                let dtheta = (signed_theta * dt).abs();
+                let sub_delta = signed_theta.signum() * 0.5 * r * r * (dtheta - dtheta.sin());
+                if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
+                    out.push(OpenSeg {
+                        a: pa,
+                        b: pb,
+                        layer: seg.layer.clone(),
+                        delta_area: sub_delta,
+                        exact_len: r * dtheta,
+                    });
+                }
+            } else {
+                let pa = (
+                    seg.a.0 + (seg.b.0 - seg.a.0) * t0,
+                    seg.a.1 + (seg.b.1 - seg.a.1) * t0,
+                );
+                let pb = (
+                    seg.a.0 + (seg.b.0 - seg.a.0) * t1,
+                    seg.a.1 + (seg.b.1 - seg.a.1) * t1,
+                );
+                if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
+                    out.push(OpenSeg {
+                        a: pa,
+                        b: pb,
+                        layer: seg.layer.clone(),
+                        delta_area: if ts.len() == 2 { seg.delta_area } else { 0.0 },
+                        exact_len: seg.exact_len * dt,
+                    });
+                }
             }
         }
     }
@@ -6815,7 +7065,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
         max_total_splits,
         max_pair_checks,
     );
-    if budget_reason.is_some() && (max_total_splits < 20_000_000 || max_pair_checks.is_some()) {
+    if budget_reason.is_some() {
         crate::cad_trace!(
             "topo.planar_stitch",
             "input_segments" => segments.len(),

@@ -271,7 +271,39 @@ pub fn stats_impl_with_all_opts(
                 | "POINT"
                 | "STITCHED_TOKEN"
         ) {
-            ent.length
+            if let Some(nb) = norm_region {
+                let fully_inside = ent.bbox[0] >= nb[0]
+                    && ent.bbox[1] >= nb[1]
+                    && ent.bbox[2] <= nb[2]
+                    && ent.bbox[3] <= nb[3];
+                if fully_inside || ent.points.len() < 2 {
+                    ent.length
+                } else {
+                    // Geometrically clip the polyline/boundary to the query `--bbox` so a long pipe
+                    // grazing a small room never adds its entire out-of-box length to the room total.
+                    let box_contour: [[f64; 2]; 4] = [
+                        [nb[0], nb[1]],
+                        [nb[2], nb[1]],
+                        [nb[2], nb[3]],
+                        [nb[0], nb[3]],
+                    ];
+                    let mut pts = ent.points.clone();
+                    if ent.closed && pts.len() >= 3 && pts.first() != pts.last() {
+                        pts.push(pts[0]);
+                    }
+                    let chains = crate::scene_ir::clip_open_polyline_by_contour(&pts, &box_contour);
+                    chains
+                        .iter()
+                        .map(|c| {
+                            c.windows(2)
+                                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                                .sum::<f64>()
+                        })
+                        .sum()
+                }
+            } else {
+                ent.length
+            }
         } else {
             0.0
         };

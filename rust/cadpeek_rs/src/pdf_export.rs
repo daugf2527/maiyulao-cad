@@ -187,8 +187,8 @@ impl PdfViewport {
         (px.clamp(-5000.0, 15000.0) as f32, py.clamp(-5000.0, 15000.0) as f32)
     }
 
-    fn build_clip_path(&self, reg: &ClipRegion) -> Option<krilla::geom::Path> {
-        if reg.inverted || reg.polygon_world.len() < 3 {
+    fn build_clip_path(&self, reg: &ClipRegion) -> Option<(krilla::geom::Path, FillRule)> {
+        if reg.polygon_world.len() < 3 {
             return None;
         }
         let raw: Vec<(f64, f64)> = reg
@@ -198,15 +198,38 @@ impl PdfViewport {
             .collect();
         let clipped = crate::render::clip_polygon_f64(&raw, self.clip_rect());
         if clipped.len() < 3 {
-            return None;
+            if reg.inverted {
+                // Hole outside page -> no clipping needed.
+                return None;
+            }
+            // Positive clip completely outside page -> emit degenerate empty clip rect off-canvas.
+            let mut pb = PathBuilder::new();
+            pb.move_to(-10.0, -10.0);
+            pb.line_to(-9.0, -10.0);
+            pb.line_to(-9.0, -9.0);
+            pb.close();
+            return pb.finish().map(|p| (p, FillRule::NonZero));
         }
         let mut pb = PathBuilder::new();
+        if reg.inverted {
+            let [x0, y0, x1, y1] = self.clip_rect();
+            pb.move_to(x0 as f32, y0 as f32);
+            pb.line_to(x1 as f32, y0 as f32);
+            pb.line_to(x1 as f32, y1 as f32);
+            pb.line_to(x0 as f32, y1 as f32);
+            pb.close();
+        }
         pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
         for &(px, py) in &clipped[1..] {
             pb.line_to(px as f32, py as f32);
         }
         pb.close();
-        pb.finish()
+        let rule = if reg.inverted {
+            FillRule::EvenOdd
+        } else {
+            FillRule::NonZero
+        };
+        pb.finish().map(|p| (p, rule))
     }
 }
 
@@ -227,7 +250,7 @@ struct PdfEmitter<'a, 'b> {
     surface: &'b mut Surface<'a>,
     font: Option<KrillaFont>,
     base_lw: f32,
-    clip_paths: Vec<Option<krilla::geom::Path>>,
+    clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
     /// `ZlibEncoder::new` allocates 300KB per Form XObject stream, so we ONLY
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
@@ -526,8 +549,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         chain.reverse();
         let mut pushed = 0usize;
         for id in chain {
-            if let Some(Some(ref path)) = self.clip_paths.get(id as usize) {
-                self.surface.push_clip_path(path, &FillRule::NonZero);
+            if let Some(Some((ref path, rule))) = self.clip_paths.get(id as usize) {
+                self.surface.push_clip_path(path, rule);
                 pushed += 1;
             }
         }

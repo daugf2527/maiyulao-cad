@@ -698,7 +698,51 @@ pub(crate) fn audit_doc_filtered_with_source(
                 }
                 total_dims += 1;
                 let h_hex = format!("{:X}", e.common().handle.value());
-                let eff = crate::effective_dim(doc, d, sc_avg);
+                // Compute true directional scale factor `||M * d||_2` along the dimension's measurement
+                // axis so non-uniformly scaled blocks (e.g., sx=2.0, sy=1.0) scale horizontal and vertical
+                // dimensions accurately instead of averaging `0.5*(|sx|+|sy|)`.
+                let dir_vec: Option<(f64, f64)> = match d.as_ref() {
+                    acadrust::entities::Dimension::Linear(dl) => {
+                        Some((dl.rotation.cos(), dl.rotation.sin()))
+                    }
+                    acadrust::entities::Dimension::Aligned(da) => {
+                        let dx = da.second_point.x - da.first_point.x;
+                        let dy = da.second_point.y - da.first_point.y;
+                        let len = dx.hypot(dy);
+                        (len > 1e-9).then_some((dx / len, dy / len))
+                    }
+                    acadrust::entities::Dimension::Radius(dr) => {
+                        let dx = dr.definition_point.x - dr.angle_vertex.x;
+                        let dy = dr.definition_point.y - dr.angle_vertex.y;
+                        let len = dx.hypot(dy);
+                        (len > 1e-9).then_some((dx / len, dy / len))
+                    }
+                    acadrust::entities::Dimension::Diameter(dd) => {
+                        let dx = dd.definition_point.x - dd.angle_vertex.x;
+                        let dy = dd.definition_point.y - dd.angle_vertex.y;
+                        let len = dx.hypot(dy);
+                        (len > 1e-9).then_some((dx / len, dy / len))
+                    }
+                    _ => None,
+                };
+                let eff_scale = if let Some((ux, uy)) = dir_vec {
+                    let vx = mat[0] * ux + mat[1] * uy;
+                    let vy = mat[2] * ux + mat[3] * uy;
+                    let norm = vx.hypot(vy);
+                    if norm.is_finite() && norm > 1e-9 {
+                        norm
+                    } else {
+                        sc_avg
+                    }
+                } else {
+                    let det = (mat[0] * mat[3] - mat[1] * mat[2]).abs();
+                    if det.is_finite() && det > 1e-12 {
+                        det.sqrt()
+                    } else {
+                        sc_avg
+                    }
+                };
+                let eff = crate::effective_dim(doc, d, eff_scale);
                 let ov = eff.override_raw.clone();
                 let meas = eff.shown_numeric;
                 let is_explicit = eff.is_explicit_override;
@@ -1308,7 +1352,16 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 return false;
             }
             let n = pa.len();
-            let b_tol = 1e-2;
+            // Scale-adaptive sagitta tolerance: `delta_sagitta = 0.5 * chord_len * |b1 - b2| <= tol`
+            // (replaces hardcoded `1e-2` which ignored 500 mm arc bulge errors on 100 m chords).
+            let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
+                let db = (b1 - b2).abs();
+                if db <= 1e-5 {
+                    return true;
+                }
+                let chord = pt_d(p0, p1);
+                0.5 * chord * db <= tol.max(1e-6)
+            };
             let check_open = |rev: bool| -> bool {
                 for i in 0..n {
                     let j = if rev { n - 1 - i } else { i };
@@ -1318,7 +1371,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                     if i + 1 < n {
                         let bi_val = ba[i];
                         let bj_val = if rev { -bb[n - 2 - i] } else { bb[i] };
-                        if (bi_val - bj_val).abs() > b_tol {
+                        if !bulge_within_tol(pa[i], pa[i + 1], bi_val, bj_val) {
                             return false;
                         }
                     }
@@ -1337,7 +1390,8 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 let mut ok_fwd = true;
                 for i in 0..n {
                     let j = (shift + i) % n;
-                    if pt_d(pa[i], pb[j]) > tol || (ba[i] - bb[j]).abs() > b_tol {
+                    let next_i = (i + 1) % n;
+                    if pt_d(pa[i], pb[j]) > tol || !bulge_within_tol(pa[i], pa[next_i], ba[i], bb[j]) {
                         ok_fwd = false;
                         break;
                     }
@@ -1349,7 +1403,10 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 for i in 0..n {
                     let j = (shift + n - i) % n;
                     let j_prev = (j + n - 1) % n;
-                    if pt_d(pa[i], pb[j]) > tol || (ba[i] + bb[j_prev]).abs() > b_tol {
+                    let next_i = (i + 1) % n;
+                    if pt_d(pa[i], pb[j]) > tol
+                        || !bulge_within_tol(pa[i], pa[next_i], ba[i], -bb[j_prev])
+                    {
                         ok_rev = false;
                         break;
                     }
@@ -3170,22 +3227,15 @@ pub fn diff_impl_opts_with_theme(
         let ea = &ents_a[ai];
         let eb = &ents_b[bi];
         // Continuous translation-invariant R*-tree metric check (`V6-13`):
-        // entities within `eff_unchanged_tol` in Euclidean / D_n vertex space are identical
-        // regardless of grid-quantization rounding boundaries (e.g. 0.0049 vs 0.0051).
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
+        // entities within effective Euclidean / D_n vertex tolerance are identical
+        // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
+        // true geometric tolerance to `align_match_eps`, NEVER override geometry mismatches via AABB corners alone!
+        let geom_tol = align_match_eps
+            .map(|eps| eff_unchanged_tol.max(eps))
+            .unwrap_or(eff_unchanged_tol);
+        if diff_geom_within_tol(ea, eb, geom_tol) {
             unchanged += 1;
             continue;
-        }
-        if let Some(eps) = align_match_eps {
-            let corner_diff = (ea.bbox.0 - eb.bbox.0)
-                .abs()
-                .max((ea.bbox.1 - eb.bbox.1).abs())
-                .max((ea.bbox.2 - eb.bbox.2).abs())
-                .max((ea.bbox.3 - eb.bbox.3).abs());
-            if ea.layer == eb.layer && ea.text_val == eb.text_val && corner_diff <= eps {
-                unchanged += 1;
-                continue;
-            }
         }
         modified += 1;
         let detail = if ea.text_val != eb.text_val {

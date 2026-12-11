@@ -1459,8 +1459,12 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
                 } else {
                     parent_mask
                 }
-            } else {
+            } else if reg.inverted {
+                // Inverted hole completely misses this tile -> entire tile remains visible (subject to parent).
                 parent_mask
+            } else {
+                // Positive clip polygon completely misses this tile -> empty (all-zero) mask prevents leakage.
+                Mask::new(tw, th)
             }
         } else {
             parent_mask
@@ -3145,13 +3149,20 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             continue;
         };
         if let Some(cid) = prim.clip_id() {
-            if let Some(Some(cb)) = clip_bboxes.get(cid as usize) {
-                wb[0] = wb[0].max(cb[0]);
-                wb[1] = wb[1].max(cb[1]);
-                wb[2] = wb[2].min(cb[2]);
-                wb[3] = wb[3].min(cb[3]);
-                if wb[2] < wb[0] || wb[3] < wb[1] {
-                    continue;
+            let is_inverted = ir
+                .clips
+                .get(cid as usize)
+                .map(|c| c.inverted)
+                .unwrap_or(false);
+            if !is_inverted {
+                if let Some(Some(cb)) = clip_bboxes.get(cid as usize) {
+                    wb[0] = wb[0].max(cb[0]);
+                    wb[1] = wb[1].max(cb[1]);
+                    wb[2] = wb[2].min(cb[2]);
+                    wb[3] = wb[3].min(cb[3]);
+                    if wb[2] < wb[0] || wb[3] < wb[1] {
+                        continue;
+                    }
                 }
             }
         }
