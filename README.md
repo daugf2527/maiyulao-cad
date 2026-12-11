@@ -301,5 +301,6 @@ If **Maiyulao CAD** saved you from installing a 5 GB CAD suite or helped your AI
 
 - **License**: [MIT License](./LICENSE) (free for commercial & private on-prem use)
 - **Release History**: [CHANGELOG.md](./CHANGELOG.md)
+- **Community / QQ Group (中文交流群)**: `450053762`
 
 <!-- mcp-name: io.github.daugf2527/maiyulao-cad -->
