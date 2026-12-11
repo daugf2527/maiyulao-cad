@@ -482,7 +482,8 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
             if !ci.radius.is_finite() || ci.radius <= 1e-9 {
                 return None;
             }
-            let steps = 64usize;
+            // 128 segments keeps inscribed-polygon area error <= 0.04% (< 1e-3 relative tolerance).
+            let steps = 128usize;
             (0..steps)
                 .filter_map(|i| {
                     let ang = TAU * (i as f64) / (steps as f64);
@@ -514,9 +515,9 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
                 sweep += TAU;
             }
             let steps = if is_full {
-                64usize
+                128usize
             } else {
-                ((sweep / (PI / 24.0)).ceil() as usize).clamp(16, 64)
+                ((sweep / (PI / 48.0)).ceil() as usize).clamp(16, 128)
             };
             let limit = if is_full { steps } else { steps + 1 };
             (0..limit)
@@ -714,7 +715,7 @@ mod tests {
         let mut vp_ci = Viewport::new();
         vp_ci.clip_boundary_handle = ci_h;
         let ci_pts = extract_viewport_clip_polygon(&doc, &vp_ci).expect("circle clip");
-        assert_eq!(ci_pts.len(), 64);
+        assert_eq!(ci_pts.len(), 128);
         assert!(((ci_pts[0][0] - 50.0).hypot(ci_pts[0][1] - 60.0) - 25.0).abs() < 1e-6);
 
         // Ellipse VPCLIP
@@ -723,7 +724,7 @@ mod tests {
         let mut vp_el = Viewport::new();
         vp_el.clip_boundary_handle = el_h;
         let el_pts = extract_viewport_clip_polygon(&doc, &vp_el).expect("ellipse clip");
-        assert_eq!(el_pts.len(), 64);
+        assert_eq!(el_pts.len(), 128);
 
         // Spline VPCLIP
         let sp = Spline::from_fit_points(vec![
