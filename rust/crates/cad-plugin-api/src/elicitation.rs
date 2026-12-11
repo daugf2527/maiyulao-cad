@@ -1088,7 +1088,12 @@ pub fn collect_scene_ambiguities_into(
     // Triggered on Measure when A$C* or unresolved *U* blocks appear >= 5 times
     // without legend match and without context.anonymous_block_map entry.
     // -----------------------------------------------------------------------
-    if verb == VerbKind::Measure {
+    let anon_answered_via_extra = context
+        .extra
+        .get("anonymous_block_meaning")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if verb == VerbKind::Measure && !anon_answered_via_extra {
         let mut unresolved: Vec<(&String, &crate::analyzer::AnonymousBlockStat)> = scene
             .anonymous_block_frequency
             .iter()
@@ -1346,17 +1351,51 @@ pub fn collect_scene_ambiguities_into(
     // Triggered across verbs when critical .shx / XREF / Underlay is missing
     // OR R14 ANSI_1252 high-byte suspicion occurs.
     // -----------------------------------------------------------------------
-    let has_missing_shx = !scene.missing_shx_fonts.is_empty() && context.shx_dirs.is_empty();
-    let unresolved_xrefs: Vec<&String> = scene
-        .blocked_xrefs
-        .iter()
-        .filter(|x| !context.xref_map.contains_key(*x))
-        .collect();
-    let unresolved_underlays: Vec<&String> = scene
-        .missing_underlays
-        .iter()
-        .filter(|x| !context.xref_map.contains_key(*x))
-        .collect();
+    let extra_is_truthy = |key: &str| -> bool {
+        match context.extra.get(key) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+            Some(Value::String(s)) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "y" | "ok" | "skip" | "ack"
+            ),
+            _ => false,
+        }
+    };
+    let missing_assets_choice = context
+        .extra
+        .get("missing_assets_or_encoding")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let assets_acknowledged = extra_is_truthy("skip_missing_assets")
+        || extra_is_truthy("ack")
+        || matches!(
+            missing_assets_choice.as_deref(),
+            Some("skip_missing_assets" | "ack" | "continue_with_fallback" | "allow_external_xrefs")
+        )
+        || (missing_assets_choice.as_deref() == Some("provide_asset_paths")
+            && (!context.shx_dirs.is_empty() || !context.xref_map.is_empty()));
+
+    let has_missing_shx =
+        !assets_acknowledged && !scene.missing_shx_fonts.is_empty() && context.shx_dirs.is_empty();
+    let unresolved_xrefs: Vec<&String> = if assets_acknowledged {
+        Vec::new()
+    } else {
+        scene
+            .blocked_xrefs
+            .iter()
+            .filter(|x| !context.xref_map.contains_key(*x))
+            .collect()
+    };
+    let unresolved_underlays: Vec<&String> = if assets_acknowledged {
+        Vec::new()
+    } else {
+        scene
+            .missing_underlays
+            .iter()
+            .filter(|x| !context.xref_map.contains_key(*x))
+            .collect()
+    };
     let has_encoding_suspicion = scene.r14_high_byte_suspicion && context.encoding.is_none();
 
     if has_missing_shx

@@ -3,10 +3,10 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Canonical per-directory context persistence filename ("ask once, reuse across 100 drawings").
@@ -130,7 +130,187 @@ pub struct ProjectContext {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Returns `true` when `raw` matches a known legacy/CJK text encoding choice.
+fn is_known_encoding_choice(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "gbk"
+            | "gb18030"
+            | "gb2312"
+            | "big5"
+            | "shift_jis"
+            | "shift-jis"
+            | "sjis"
+            | "euc-kr"
+            | "euc_kr"
+            | "euckr"
+            | "utf-8"
+            | "utf8"
+            | "windows-1252"
+            | "cp1252"
+            | "iso-8859-1"
+            | "cp936"
+            | "cp950"
+            | "cp932"
+            | "cp949"
+            | "ansi_936"
+            | "ansi_1252"
+    )
+}
+
 impl ProjectContext {
+    /// Fold flat MCP elicitation reply keys (`multi_frame_target`, `shx_dir`,
+    /// `cluster_<idx>`, `cell_<idx>`, `anon_block_<name>`, `anonymous_block_meaning`,
+    /// `custom_label`, `missing_assets_or_encoding`, `encoding`, `skip_missing_assets`,
+    /// `ack`) into canonical [`ProjectContext`] fields.
+    pub fn apply_flat_json_map(&mut self, obj: &Map<String, Value>) {
+        fn non_empty_str(v: &Value) -> Option<&str> {
+            v.as_str().map(str::trim).filter(|s| !s.is_empty())
+        }
+
+        for (key, val) in obj {
+            match key.as_str() {
+                "meta"
+                | "context"
+                | "semantic_layers"
+                | "titleblock_aliases"
+                | "compliance_rules"
+                | "extra" => {}
+                "multi_frame_target" => {
+                    if let Some(s) = non_empty_str(val) {
+                        if self.target_frame.is_none() {
+                            self.target_frame = Some(s.to_string());
+                        }
+                    }
+                }
+                "shx_dir" => {
+                    if let Some(s) = non_empty_str(val) {
+                        if !self.shx_dirs.iter().any(|d| d == s) {
+                            self.shx_dirs.push(s.to_string());
+                        }
+                    }
+                }
+                "encoding" => {
+                    if let Some(s) = non_empty_str(val) {
+                        if self.encoding.is_none() {
+                            self.encoding = Some(s.to_string());
+                        }
+                    }
+                }
+                "anonymous_block_meaning" => {
+                    if let Some(s) = non_empty_str(val) {
+                        self.extra
+                            .insert("anonymous_block_meaning".to_string(), Value::String(s.to_string()));
+                    }
+                }
+                "custom_label" => {
+                    if let Some(s) = non_empty_str(val) {
+                        self.extra
+                            .insert("custom_label".to_string(), Value::String(s.to_string()));
+                    }
+                }
+                "missing_assets_or_encoding" => {
+                    if let Some(s) = non_empty_str(val) {
+                        if is_known_encoding_choice(s) && self.encoding.is_none() {
+                            self.encoding = Some(s.to_string());
+                        }
+                        if matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "skip_missing_assets"
+                                | "ack"
+                                | "continue_with_fallback"
+                                | "allow_external_xrefs"
+                        ) {
+                            self.extra
+                                .insert("skip_missing_assets".to_string(), Value::Bool(true));
+                        }
+                        self.extra.insert(
+                            "missing_assets_or_encoding".to_string(),
+                            Value::String(s.to_string()),
+                        );
+                    }
+                }
+                "skip_missing_assets" | "ack" => {
+                    if !val.is_null() {
+                        self.extra.insert(key.clone(), val.clone());
+                    }
+                }
+                _ => {
+                    if let Some(suffix) = key.strip_prefix("cluster_") {
+                        if !suffix.is_empty() {
+                            if let Some(s) = non_empty_str(val) {
+                                self.layer_style_mapping
+                                    .insert(key.clone(), s.to_string());
+                            }
+                        }
+                    } else if let Some(suffix) = key.strip_prefix("cell_") {
+                        if !suffix.is_empty() {
+                            if let Some(s) = non_empty_str(val) {
+                                self.titleblock_slot_map
+                                    .insert(key.clone(), s.to_string());
+                            }
+                        }
+                    } else if let Some(block_name) = key.strip_prefix("anon_block_") {
+                        if !block_name.is_empty() {
+                            if let Some(s) = non_empty_str(val) {
+                                self.anonymous_block_map
+                                    .insert(block_name.to_string(), s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Normalize canonical fields (such as `base_unit`, `encoding`, `shx_dirs`)
+    /// and promote any flat elicitation keys stored inside `self.extra`.
+    pub fn normalize_flat_keys(&mut self) {
+        if let Some(raw_unit) = self.base_unit.take() {
+            if let Some(norm) = normalize_unit_name(&raw_unit) {
+                self.base_unit = Some(norm.to_string());
+            } else if !raw_unit.trim().is_empty() {
+                self.base_unit = Some(raw_unit.trim().to_string());
+            }
+        }
+        if let Some(raw_enc) = self.encoding.take() {
+            let trimmed = raw_enc.trim();
+            if !trimmed.is_empty() {
+                self.encoding = Some(trimmed.to_string());
+            }
+        }
+        if let Some(raw_tf) = self.target_frame.take() {
+            let trimmed = raw_tf.trim();
+            if !trimmed.is_empty() {
+                self.target_frame = Some(trimmed.to_string());
+            }
+        }
+        let mut deduped_shx = Vec::with_capacity(self.shx_dirs.len());
+        for dir in self.shx_dirs.drain(..) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() && !deduped_shx.iter().any(|d| d == trimmed) {
+                deduped_shx.push(trimmed.to_string());
+            }
+        }
+        self.shx_dirs = deduped_shx;
+
+        if !self.extra.is_empty() {
+            let extra_map: Map<String, Value> = self
+                .extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.apply_flat_json_map(&extra_map);
+            self.extra.retain(|k, _| {
+                k != "multi_frame_target"
+                    && k != "shx_dir"
+                    && !k.starts_with("cluster_")
+                    && !k.starts_with("cell_")
+                    && !k.starts_with("anon_block_")
+            });
+        }
+    }
+
     /// Merge non-empty fields from `patch` into `self` without erasing unrelated keys.
     pub fn merge_from(&mut self, patch: &ProjectContext) {
         if let Some(ref v) = patch.domain {
@@ -201,6 +381,7 @@ impl ProjectContext {
         for (k, v) in &patch.extra {
             self.extra.insert(k.clone(), v.clone());
         }
+        self.normalize_flat_keys();
     }
 
     /// Resolve exact SI unit conversion factors with `confidence = "context_verified"`
@@ -407,13 +588,22 @@ impl RulePack {
         // Also accept top-level flat context keys if `[context]` was omitted.
         if let Some(table) = raw_val.as_table() {
             if !table.contains_key("context") {
-                if let Ok(flat_ctx) = raw_val.try_into::<ProjectContext>() {
+                if let Ok(flat_ctx) = raw_val.clone().try_into::<ProjectContext>() {
                     if !flat_ctx.is_empty() {
                         pack.context.merge_from(&flat_ctx);
                     }
                 }
             }
+            if let Ok(Value::Object(top_obj)) = serde_json::to_value(&raw_val) {
+                if let Some(ctx_obj) = top_obj.get("context").and_then(Value::as_object) {
+                    pack.context.apply_flat_json_map(ctx_obj);
+                }
+                if !top_obj.contains_key("context") {
+                    pack.context.apply_flat_json_map(&top_obj);
+                }
+            }
         }
+        pack.context.normalize_flat_keys();
         Ok(pack)
     }
 
@@ -426,7 +616,7 @@ impl RulePack {
     /// Parse a `RulePack` from a JSON string.
     ///
     /// Accepts EITHER a full `RulePack` JSON object (with `context`, `semantic_layers`, etc.)
-    /// OR a flat [`ProjectContext`] JSON object such as
+    /// OR a flat [`ProjectContext`] / MCP elicitation reply JSON object such as
     /// `{"domain":"aec_arch","base_unit":"mm","closure_policy":"aec_virtual_rooms"}`.
     pub fn from_json_str(json_str: &str) -> Result<Self, String> {
         let val: Value =
@@ -442,16 +632,23 @@ impl RulePack {
         if has_pack_envelope {
             let mut pack: RulePack = serde_json::from_value(val.clone())
                 .map_err(|e| format!("Failed decoding RulePack JSON: {e}"))?;
+            if let Some(ctx_obj) = obj.get("context").and_then(Value::as_object) {
+                pack.context.apply_flat_json_map(ctx_obj);
+            }
             // If someone mixed flat keys alongside `semantic_layers` without `context`, merge them too.
             if !obj.contains_key("context") {
-                if let Ok(flat_ctx) = serde_json::from_value::<ProjectContext>(val) {
+                if let Ok(flat_ctx) = serde_json::from_value::<ProjectContext>(val.clone()) {
                     pack.context.merge_from(&flat_ctx);
                 }
+                pack.context.apply_flat_json_map(obj);
             }
+            pack.context.normalize_flat_keys();
             Ok(pack)
         } else {
-            let ctx: ProjectContext = serde_json::from_value(val)
+            let mut ctx: ProjectContext = serde_json::from_value(val.clone())
                 .map_err(|e| format!("Failed decoding ProjectContext JSON: {e}"))?;
+            ctx.apply_flat_json_map(obj);
+            ctx.normalize_flat_keys();
             Ok(RulePack {
                 context: ctx,
                 ..RulePack::default()
@@ -560,6 +757,62 @@ impl RulePack {
     }
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn resolve_abs_and_canonicalize_prefix(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Failed resolving current directory: {e}"))?
+            .join(path)
+    };
+    let clean = lexical_normalize_path(&abs);
+    if let Ok(canon) = fs::canonicalize(&clean) {
+        return Ok(canon);
+    }
+
+    // Walk upward until an existing directory prefix can be canonicalized,
+    // then re-append any non-existent trailing path components.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = clean.as_path();
+    while let Some(name) = probe.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for part in tail.iter().rev() {
+                canon.push(part);
+            }
+            return Ok(canon);
+        }
+        probe = parent;
+    }
+
+    Ok(clean)
+}
+
 /// Walk upward from `drawing_path`'s directory to discover the nearest `.maiyulao-context.toml`.
 ///
 /// Stops at the nearest workspace boundary (a directory containing `.git` or `Cargo.toml`,
@@ -573,17 +826,21 @@ pub fn discover_context_for_drawing_bounded(
     drawing_path: &Path,
     workspace_root: Option<&Path>,
 ) -> Result<Option<(PathBuf, RulePack)>, String> {
-    let start_dir = if drawing_path.is_dir() {
-        drawing_path.to_path_buf()
+    let abs_drawing = resolve_abs_and_canonicalize_prefix(drawing_path)?;
+    let start_dir = if abs_drawing.is_dir() {
+        abs_drawing
     } else {
-        drawing_path
+        abs_drawing
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or(abs_drawing)
     };
 
-    let stop_boundary = workspace_root.map(Path::to_path_buf);
+    let stop_boundary = match workspace_root {
+        Some(stop) => Some(resolve_abs_and_canonicalize_prefix(stop)?),
+        None => None,
+    };
     let mut current: Option<&Path> = Some(start_dir.as_path());
 
     while let Some(dir) = current {
