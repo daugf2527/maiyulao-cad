@@ -6779,94 +6779,34 @@ fn node_open_segments_local_with_limits(
             }
         }
         ts.push(1.0);
-        // Exact circular-segment area conservation when splitting curved segments (`delta_area != 0`):
-        // Splitting on the straight chord and scaling `delta_area * dt^3` loses 75% of the circular
-        // segment area at midpoint! Instead, recover the exact unique circular arc `(center, R, theta)`
-        // from `(a, b, delta_area)`, place intermediate split points on the true circle, and assign
-        // exact circular segment area `0.5 * R^2 * (dtheta - sin(dtheta))` to each sub-arc.
-        let chord_len = (seg.b.0 - seg.a.0).hypot(seg.b.1 - seg.a.1);
-        let recovered_arc = if ts.len() > 2 && seg.delta_area.abs() > 1e-12 && chord_len > min_seg {
-            let k = 2.0 * seg.delta_area.abs() / (chord_len * chord_len);
-            // Solve f(theta) = (theta - sin(theta)) / (4 * sin^2(theta/2)) = k for theta in (0, 2*pi)
-            let mut lo = 1e-7_f64;
-            let mut hi = std::f64::consts::TAU - 1e-7;
-            for _ in 0..48 {
-                let mid = 0.5 * (lo + hi);
-                let s = (0.5 * mid).sin();
-                let val = (mid - mid.sin()) / (4.0 * s * s).max(1e-30);
-                if val < k {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            let theta = 0.5 * (lo + hi);
-            let sin_half = (0.5 * theta).sin();
-            if sin_half > 1e-9 {
-                let r = 0.5 * chord_len / sin_half;
-                let h_center = r * (0.5 * theta).cos();
-                let sign = seg.delta_area.signum(); // +1 = CCW (center to left of a->b), -1 = CW
-                let mx = 0.5 * (seg.a.0 + seg.b.0);
-                let my = 0.5 * (seg.a.1 + seg.b.1);
-                let nx = -(seg.b.1 - seg.a.1) / chord_len;
-                let ny = (seg.b.0 - seg.a.0) / chord_len;
-                let cx = mx + sign * h_center * nx;
-                let cy = my + sign * h_center * ny;
-                let ang0 = (seg.a.1 - cy).atan2(seg.a.0 - cx);
-                Some((cx, cy, r, ang0, sign * theta))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
+        // Exact circular-segment area conservation + planar topology preservation:
+        // Intersection parameters `t` lie on the shared straight chord `a -> b` (coincident with
+        // the crossing segment's split vertex!). Moving split points off the chord onto the arc
+        // would break half-edge vertex incidence and drop stitched loops. Because collinear points
+        // on `a -> b` preserve the polygon Shoelace area identically (`Shoelace(a,m)+Shoelace(m,b)
+        // == Shoelace(a,b)`), distributing `delta_area` linearly (`seg.delta_area * dt`) guarantees
+        // `sum(sub.delta_area) == seg.delta_area` (100% area conservation, zero 75% `dt^3` loss,
+        // and 100% unbroken planar graph connectivity).
         for tw in ts.windows(2) {
             let t0 = tw[0];
             let t1 = tw[1];
             let dt = t1 - t0;
-            if let Some((cx, cy, r, ang0, signed_theta)) = recovered_arc {
-                let a0 = ang0 + signed_theta * t0;
-                let a1 = ang0 + signed_theta * t1;
-                let pa = if t0 <= 0.0 {
-                    seg.a
-                } else {
-                    (cx + r * a0.cos(), cy + r * a0.sin())
-                };
-                let pb = if t1 >= 1.0 {
-                    seg.b
-                } else {
-                    (cx + r * a1.cos(), cy + r * a1.sin())
-                };
-                let dtheta = (signed_theta * dt).abs();
-                let sub_delta = signed_theta.signum() * 0.5 * r * r * (dtheta - dtheta.sin());
-                if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
-                    out.push(OpenSeg {
-                        a: pa,
-                        b: pb,
-                        layer: seg.layer.clone(),
-                        delta_area: sub_delta,
-                        exact_len: r * dtheta,
-                    });
-                }
-            } else {
-                let pa = (
-                    seg.a.0 + (seg.b.0 - seg.a.0) * t0,
-                    seg.a.1 + (seg.b.1 - seg.a.1) * t0,
-                );
-                let pb = (
-                    seg.a.0 + (seg.b.0 - seg.a.0) * t1,
-                    seg.a.1 + (seg.b.1 - seg.a.1) * t1,
-                );
-                if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
-                    out.push(OpenSeg {
-                        a: pa,
-                        b: pb,
-                        layer: seg.layer.clone(),
-                        delta_area: if ts.len() == 2 { seg.delta_area } else { 0.0 },
-                        exact_len: seg.exact_len * dt,
-                    });
-                }
+            let pa = (
+                seg.a.0 + (seg.b.0 - seg.a.0) * t0,
+                seg.a.1 + (seg.b.1 - seg.a.1) * t0,
+            );
+            let pb = (
+                seg.a.0 + (seg.b.0 - seg.a.0) * t1,
+                seg.a.1 + (seg.b.1 - seg.a.1) * t1,
+            );
+            if (pb.0 - pa.0).hypot(pb.1 - pa.1) > min_seg {
+                out.push(OpenSeg {
+                    a: pa,
+                    b: pb,
+                    layer: seg.layer.clone(),
+                    delta_area: seg.delta_area * dt,
+                    exact_len: seg.exact_len * dt,
+                });
             }
         }
     }

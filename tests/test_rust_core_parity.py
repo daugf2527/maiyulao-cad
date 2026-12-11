@@ -178,7 +178,8 @@ def test_rust_renderer_dashed_center_phantom_bylayer_linetypes(tmp_path: Path):
             py = int(round((130.0 - y) / 130.0 * (H - 40) + 20))
             trans, prev = 0, False
             for px in range(int(W * 0.15), int(W * 0.85)):
-                ink = any(max(rgb.getpixel((px, max(0, min(H - 1, py + dy))))) < 210 for dy in (-2, -1, 0, 1, 2))
+                # White background is (255,255,255); any colored/dark ink drops at least one RGB channel < 210
+                ink = any(min(rgb.getpixel((px, max(0, min(H - 1, py + dy))))) < 210 for dy in (-2, -1, 0, 1, 2))
                 if ink != prev:
                     trans += 1
                     prev = ink

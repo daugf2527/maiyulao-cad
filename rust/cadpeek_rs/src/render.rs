@@ -2653,12 +2653,12 @@ pub struct RenderOutcome {
     pub degraded_reasons: Vec<String>,
 }
 
-fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<f64, String> {
+fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
-    let w = pixmap.width() as u16;
-    let h = pixmap.height() as u16;
+    let w = pixmap.width();
+    let h = pixmap.height();
     let src = pixmap.data();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in src.chunks_exact(4) {
@@ -2668,14 +2668,16 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
     }
     let max_bytes = max_kb * 1024;
     let mut best = Vec::new();
-    for &q in &[84u8, 76, 68, 60, 52, 44, 36, 28] {
-        best = encode_rgb_jpeg(&rgb, w as u32, h as u32, q)?;
+    let mut out_w = w;
+    let mut out_h = h;
+    for &q in &[84u8, 76, 68, 60, 52, 44, 36, 28, 22] {
+        best = encode_rgb_jpeg(&rgb, w, h, q)?;
         if max_bytes == 0 || best.len() <= max_bytes {
             break;
         }
     }
     if max_bytes > 0 && best.len() > max_bytes && w >= 64 && h >= 64 {
-        // Gentle 0.75x bilinear/nearest downsample fallback if dense vector CAD exceeds max_kb at q=28
+        // Gentle 0.75x bilinear/nearest downsample fallback if dense vector CAD exceeds max_kb at q=22
         let nw = (((w as f64) * 0.75).round() as usize).max(32);
         let nh = (((h as f64) * 0.75).round() as usize).max(32);
         let mut ds = Vec::with_capacity(nw * nh * 3);
@@ -2689,15 +2691,21 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
                 ds.extend_from_slice(&rgb[idx..idx + 3]);
             }
         }
-        for &q in &[56u8, 44, 32] {
-            best = encode_rgb_jpeg(&ds, nw as u32, nh as u32, q)?;
+        out_w = nw as u32;
+        out_h = nh as u32;
+        for &q in &[56u8, 44, 32, 24] {
+            best = encode_rgb_jpeg(&ds, out_w, out_h, q)?;
             if best.len() <= max_bytes {
                 break;
             }
         }
     }
     fs::write(out_path, &best).map_err(|e| format!("write jpg failed: {e}"))?;
-    Ok(((best.len() as f64) / 1024.0 * 10.0).round() / 10.0)
+    Ok((
+        ((best.len() as f64) / 1024.0 * 10.0).round() / 10.0,
+        out_w,
+        out_h,
+    ))
 }
 
 /// Build a scalloped (wavy-arc) CAD revision cloud polyline around a screen-space rectangle.
@@ -3031,7 +3039,8 @@ pub fn render_file_with_layers(
         fallback_reason = Some("zero_drawn_primitives".to_string());
     }
 
-    let size_kb = encode_pixmap_jpeg(&emitter.pixmap, Path::new(out_path_str), max_kb)?;
+    let (size_kb, final_w, final_h) =
+        encode_pixmap_jpeg(&emitter.pixmap, Path::new(out_path_str), max_kb)?;
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -3046,8 +3055,8 @@ pub fn render_file_with_layers(
         ok: true,
         out_path: out_path_str.to_string(),
         layout: ir.active_layout.clone(),
-        width: vp.width,
-        height: vp.height,
+        width: final_w,
+        height: final_h,
         size_kb,
         bbox: out_bb,
         doc_cache_hit: doc_hit,
