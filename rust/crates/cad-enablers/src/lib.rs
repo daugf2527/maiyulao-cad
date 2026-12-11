@@ -20,7 +20,8 @@ pub mod native_engines;
 pub mod vertical_classes;
 
 pub use enablers_impl::{
-    default_enabler_registry, AcadArchEnabler, Civil3dEnabler, Map3dEnabler, TarchEnabler,
+    decode_document_custom_entities, default_enabler_registry, AcadArchEnabler, Civil3dEnabler,
+    DecodedCustomEntitySample, DocumentEnablersReport, Map3dEnabler, TarchEnabler,
 };
 
 pub use annotative::{
@@ -44,6 +45,7 @@ pub use native_engines::{
     ObjectDataTableSummary, SmartBlockCountReport, UnderlaySummary, UnderlaysAndGisReport,
 };
 pub use vertical_classes::{
-    inspect_vertical_classes, ArchEntitySummary, CivilEntitySummary, OpeningSizeSummary,
-    RegisteredVerticalClass, VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
+    inspect_vertical_classes, ArchEntitySummary, CivilEntitySummary, MemberSizeSummary,
+    MvBlockRefSummary, OpeningSizeSummary, RegisteredVerticalClass, StairSizeSummary,
+    VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
 };

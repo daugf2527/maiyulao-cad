@@ -693,6 +693,16 @@ pub struct GeoDataSummary {
     pub vertical_unit_scale: f64,
     pub coordinate_system_definition: String,
     pub epsg_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crs_units: Option<String>,
 }
 
 /// Field schema inside a Map 3D `ObjectDataTable`.
@@ -824,6 +834,7 @@ pub fn extract_underlays_and_gis(doc: &CadDocument) -> UnderlaysAndGisReport {
             g.coordinate_system_wkt.clone()
         };
         let epsg_code = extract_epsg_code(&cs_def);
+        let parsed_crs = parse_crs_metadata(&cs_def);
         geodata.push(GeoDataSummary {
             handle: format!("{:X}", h.value()),
             version: g.version,
@@ -841,6 +852,11 @@ pub fn extract_underlays_and_gis(doc: &CadDocument) -> UnderlaysAndGisReport {
             vertical_unit_scale: g.vertical_unit_scale,
             coordinate_system_definition: cs_def,
             epsg_code,
+            crs_id: parsed_crs.crs_id,
+            crs_name: parsed_crs.crs_name,
+            datum_id: parsed_crs.datum_id,
+            projection: parsed_crs.projection,
+            crs_units: parsed_crs.crs_units,
         });
     }
 
@@ -937,4 +953,63 @@ fn extract_epsg_code(definition: &str) -> Option<u32> {
         }
     }
     None
+}
+
+#[derive(Default)]
+struct ParsedCrsMeta {
+    crs_id: Option<String>,
+    crs_name: Option<String>,
+    datum_id: Option<String>,
+    projection: Option<String>,
+    crs_units: Option<String>,
+}
+
+fn parse_crs_metadata(def: &str) -> ParsedCrsMeta {
+    if def.trim().is_empty() {
+        return ParsedCrsMeta::default();
+    }
+    static RE_CS_ID: OnceLock<Regex> = OnceLock::new();
+    static RE_NAME: OnceLock<Regex> = OnceLock::new();
+    static RE_DATUM: OnceLock<Regex> = OnceLock::new();
+    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
+    static RE_UNIT: OnceLock<Regex> = OnceLock::new();
+    static RE_WKT_NAME: OnceLock<Regex> = OnceLock::new();
+
+    let cap1 = |re: &Regex| -> Option<String> {
+        re.captures(def)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let crs_id = cap1(RE_CS_ID.get_or_init(|| {
+        Regex::new(r#"(?i)<(?:Projected|Geographic)CoordinateSystem\s+[^>]*id="([^"]+)""#)
+            .expect("valid CRS id regex")
+    }));
+    let crs_name = cap1(RE_NAME.get_or_init(|| {
+        Regex::new(r#"(?i)<Name>\s*([^<]+?)\s*</Name>"#).expect("valid XML Name regex")
+    }))
+    .or_else(|| {
+        cap1(RE_WKT_NAME.get_or_init(|| {
+            Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).expect("valid WKT CS regex")
+        }))
+    });
+    let datum_id = cap1(RE_DATUM.get_or_init(|| {
+        Regex::new(r#"(?i)<DatumId>\s*([^<]+?)\s*</DatumId>"#).expect("valid DatumId regex")
+    }));
+    let projection = cap1(RE_PROJ.get_or_init(|| {
+        Regex::new(r#"(?i)<(?:Projection|OperationMethodId)>\s*([^<]+?)\s*</(?:Projection|OperationMethodId)>"#)
+            .expect("valid Projection regex")
+    }));
+    let crs_units = cap1(RE_UNIT.get_or_init(|| {
+        Regex::new(r#"(?i)<(?:Unit|LinearUnit)>\s*([^<]+?)\s*</(?:Unit|LinearUnit)>"#)
+            .expect("valid Unit regex")
+    }));
+
+    ParsedCrsMeta {
+        crs_id,
+        crs_name,
+        datum_id,
+        projection,
+        crs_units,
+    }
 }

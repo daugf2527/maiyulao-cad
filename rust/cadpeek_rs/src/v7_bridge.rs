@@ -14,14 +14,15 @@
 
 use acadrust::{CadDocument, EntityType};
 use cad_enablers::{
-    default_enabler_registry, document_anno_all_visible, document_annotation_scale,
-    evaluate_document_fields, extract_all_dynamic_blocks, extract_underlays_and_gis,
-    group_dynamic_bom_variants, inspect_vertical_classes, list_document_scales,
-    run_db_integrity_audit, run_smart_block_count, run_smart_block_count_in_area,
+    decode_document_custom_entities, default_enabler_registry, document_anno_all_visible,
+    document_annotation_scale, evaluate_document_fields, extract_all_dynamic_blocks,
+    extract_underlays_and_gis, group_dynamic_bom_variants, inspect_vertical_classes,
+    list_document_scales, run_db_integrity_audit, run_smart_block_count,
+    run_smart_block_count_in_area,
 };
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, discover_context_for_drawing,
-    save_or_merge_context_toml, AnonymousBlockStat, CalibratedDimStats, CustomEntityRawView,
+    save_or_merge_context_toml, AnonymousBlockStat, CalibratedDimStats,
     ElicitationEnvelope, FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView,
     VerbKind, ZeroLayerStyleCluster,
 };
@@ -1384,83 +1385,26 @@ pub fn attach_inspect_native_enrichments(
         }
     }
 
-    // 1. ObjectDBX CustomObjectEnabler registry decoding (TArch / AcadArch / Civil3D / Map3D)
+    // 1. ObjectDBX CustomObjectEnabler registry decoding backed by real
+    //    `acadrust::classes::{arch, civil, map3d}`, `CadDocument::object_data`, and
+    //    `protocol::decode_single_tarch_dxf_entity` (TArch / AcadArch / Civil3D / Map3D).
     if wants("custom_object_enablers") {
-        let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
+        let mut extra_tarch: std::collections::HashMap<u64, Value> =
+            std::collections::HashMap::new();
         for ent in doc.entities() {
-            match ent {
-                EntityType::Unknown(u) => {
-                    let xdata: BTreeMap<String, Vec<Value>> = u
-                        .common
-                        .extended_data
-                        .records()
-                        .iter()
-                        .map(|rec| (rec.application_name.clone(), Vec::new()))
-                        .collect();
-                    raw_views.push(CustomEntityRawView {
-                        handle: u.common.handle.value(),
-                        dxf_name: u.dxf_name.clone(),
-                        cpp_class_name: u.dxf_name.clone(),
-                        layer: u.common.layer.clone(),
-                        xdata,
-                        ..Default::default()
-                    });
-                }
-                EntityType::Extended(ex) => {
-                    let dxf_name = match &ex.data {
-                        acadrust::entities::ExtendedEntityData::Proxy(p) => p.dxf_subclass.clone(),
-                        _ => String::new(),
-                    };
-                    if !dxf_name.is_empty() {
-                        let xdata: BTreeMap<String, Vec<Value>> = ex
-                            .common
-                            .extended_data
-                            .records()
-                            .iter()
-                            .map(|rec| (rec.application_name.clone(), Vec::new()))
-                            .collect();
-                        raw_views.push(CustomEntityRawView {
-                            handle: ex.common.handle.value(),
-                            dxf_name: dxf_name.clone(),
-                            cpp_class_name: dxf_name,
-                            layer: ex.common.layer.clone(),
-                            xdata,
-                            ..Default::default()
-                        });
+            if matches!(ent, EntityType::Unknown(_) | EntityType::Extended(_)) {
+                if let Some(td) = crate::protocol::decode_single_tarch_dxf_entity(ent) {
+                    if let Ok(tv) = serde_json::to_value(&td) {
+                        extra_tarch.insert(ent.common().handle.value(), tv);
                     }
                 }
-                _ => {}
-            }
-            if raw_views.len() >= 2000 {
-                break;
             }
         }
-        if !raw_views.is_empty() {
-            let reg = default_enabler_registry();
-            let decoded = reg.decode_batch(&raw_views);
-            let mut by_enabler: BTreeMap<String, usize> = BTreeMap::new();
-            let mut samples: Vec<Value> = Vec::new();
-            for item in decoded {
-                if let Some(eid) = item.enabler_id {
-                    *by_enabler.entry(eid.clone()).or_insert(0) += 1;
-                    if samples.len() < 16 {
-                        samples.push(json!({
-                            "handle": format!("{:X}", item.handle),
-                            "enabler_id": eid,
-                            "semantic_props": item.output.semantic_props,
-                        }));
-                    }
-                }
-            }
-            if !by_enabler.is_empty() {
-                ins_obj.insert(
-                    "custom_object_enablers".into(),
-                    json!({
-                        "matched_total": by_enabler.values().sum::<usize>(),
-                        "by_enabler": by_enabler,
-                        "samples": samples,
-                    }),
-                );
+        let report = decode_document_custom_entities(doc, &extra_tarch, 2000, 16);
+        let _ = default_enabler_registry;
+        if report.matched_total > 0 {
+            if let Ok(v) = serde_json::to_value(&report) {
+                ins_obj.insert("custom_object_enablers".into(), v);
             }
         }
     }

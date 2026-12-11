@@ -937,10 +937,38 @@ fn vertical_classes_inspects_arch_wall_door_civil_tin_and_map3d() {
     )
     .unwrap();
 
-    // Register a Map 3D class as well
+    // Register an active Map 3D class (instance_count > 0) as well
     let mut map_cls = DxfClass::new("DMMAPMANAGER", "AcMapDMMapManager");
     map_cls.application_name = "AcMapDisplayManagement".to_string();
+    map_cls.instance_count = 1;
     wall_doc.classes.add_or_update(map_cls);
+
+    // Also verify decode_document_custom_entities surfaces real native wall geometry
+    let enabler_rep = cad_enablers::decode_document_custom_entities(
+        &wall_doc,
+        &std::collections::HashMap::new(),
+        100,
+        16,
+    );
+    assert_eq!(enabler_rep.matched_total, 1);
+    assert_eq!(enabler_rep.samples[0].enabler_id, "enabler-acad-arch");
+    assert_eq!(
+        enabler_rep.samples[0].semantic_props["native_decoded"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        enabler_rep.samples[0].semantic_props["wall_geometry"]["length"],
+        serde_json::json!(4000.0)
+    );
+
+    // Stale 0-instance class registration must NOT falsely set has_arch/has_civil3d/has_map3d
+    let mut stale_doc = CadDocument::new();
+    let mut stale_arch = DxfClass::new("AEC_WALL", "AecDbWall");
+    stale_arch.instance_count = 0;
+    stale_doc.classes.add_or_update(stale_arch);
+    let stale_rep = inspect_vertical_classes(&stale_doc);
+    assert!(!stale_rep.has_arch, "0-instance stale AEC class must not set has_arch");
+    assert!(!stale_rep.registered_arch_classes.is_empty());
 
     let arch_report = inspect_vertical_classes(&wall_doc);
     assert!(arch_report.has_arch);

@@ -412,8 +412,9 @@ pub fn extract_dynamic_block_instance(
     }
 }
 
-/// Extract dynamic block info for every `INSERT` entity in the provided entity iterator
-/// (supports both ModelSpace and PaperSpace layout entities).
+/// Extract dynamic block info for genuinely dynamic `INSERT` entities in the provided
+/// entity iterator (supports both ModelSpace and PaperSpace layout entities; excludes
+/// ordinary static blocks so `dynamic_blocks` never false-positives on static drawings).
 pub fn extract_dynamic_blocks_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
@@ -421,6 +422,7 @@ pub fn extract_dynamic_blocks_from_entities<'a>(
     entities
         .into_iter()
         .filter_map(|e| cad_kernel::as_insert(e).map(|ins| extract_dynamic_block_instance(doc, ins)))
+        .filter(|info| info.is_dynamic)
         .collect()
 }
 
