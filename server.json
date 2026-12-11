@@ -10,20 +10,12 @@
   "version": "11.0.0",
   "packages": [
     {
-      "registryType": "npm",
-      "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "maiyulao-cad",
-      "version": "11.0.0",
+      "registryType": "mcpb",
+      "identifier": "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.0.0/maiyulao-cad-11.0.0.mcpb",
+      "fileSha256": "08cfc228fea85ec71400d197906d10b40e7a2bd2c0597d8c05f6ea5953ad6e49",
       "transport": {
         "type": "stdio"
-      },
-      "packageArguments": [
-        {
-          "type": "positional",
-          "value": "mcp",
-          "description": "Start the native pure-Rust JSON-RPC 2.0 stdio MCP server"
-        }
-      ]
+      }
     }
   ]
 }

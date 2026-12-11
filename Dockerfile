@@ -18,6 +18,8 @@ RUN cargo build --release --no-default-features --features cli --bin maiyulao-ca
 
 FROM debian:bookworm-slim AS runtime
 
+LABEL io.modelcontextprotocol.server.name="io.github.daugf2527/maiyulao-cad"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       fonts-noto-cjk \
