@@ -9,6 +9,7 @@
 use acadrust::classes::{arch, civil, map3d};
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectType;
+use acadrust::types::Vector2;
 use acadrust::CadDocument;
 use serde::{Deserialize, Serialize};
 
@@ -154,6 +155,35 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+/// Continuous connected wall chain extracted via `acadrust::classes::arch::continuous_walls`
+/// and `continuous_wall_outline` (matching `acadrust/examples/architecture.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContinuousWallChainSummary {
+    pub segment_handles: Vec<String>,
+    pub width: f64,
+    pub height: f64,
+    pub centerline_points: Vec<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_points: Vec<[f64; 3]>,
+}
+
+/// Exact TIN surface section sample point returned by `acadrust::classes::civil::TinSurface::cut`
+/// (`acadrust` Issue #1106: exact triangle-edge intersections, zero sampling drift).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TinSectionPointSummary {
+    pub chainage: f64,
+    pub position: [f64; 3],
+}
+
+/// Exact profile cut across one Civil 3D TIN surface along a 2D plan polyline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TinSectionProfile {
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_name: Option<String>,
+    pub runs: Vec<Vec<TinSectionPointSummary>>,
+}
+
 /// Complete vertical ObjectDBX summary across AutoCAD Architecture, Civil 3D, and Map 3D.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerticalClassesReport {
@@ -164,6 +194,8 @@ pub struct VerticalClassesReport {
     pub registered_civil_classes: Vec<RegisteredVerticalClass>,
     pub registered_map3d_classes: Vec<RegisteredVerticalClass>,
     pub arch_entities: Vec<ArchEntitySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continuous_wall_chains: Vec<ContinuousWallChainSummary>,
     pub civil_entities: Vec<CivilEntitySummary>,
     pub vertical_objects: Vec<VerticalObjectSummary>,
 }
@@ -521,6 +553,29 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
         || registered_map3d_classes.iter().any(|c| c.instance_count > 0)
         || !doc.object_data_tables().is_empty();
 
+    // Extract connected wall chains & exact wall outlines via `acadrust::classes::arch::continuous_walls`
+    let continuous_wall_chains: Vec<ContinuousWallChainSummary> = arch::continuous_walls(doc)
+        .into_iter()
+        .map(|chain| {
+            let outline_points = arch::continuous_wall_outline(&chain.points, chain.width)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| [p.x, p.y, p.z])
+                .collect();
+            ContinuousWallChainSummary {
+                segment_handles: chain
+                    .handles
+                    .into_iter()
+                    .map(|h| format!("{:X}", h.value()))
+                    .collect(),
+                width: chain.width,
+                height: chain.height,
+                centerline_points: chain.points.into_iter().map(|p| [p.x, p.y, p.z]).collect(),
+                outline_points,
+            }
+        })
+        .collect();
+
     VerticalClassesReport {
         has_arch,
         has_civil3d,
@@ -529,7 +584,119 @@ pub fn inspect_vertical_classes(doc: &CadDocument) -> VerticalClassesReport {
         registered_civil_classes,
         registered_map3d_classes,
         arch_entities,
+        continuous_wall_chains,
         civil_entities,
         vertical_objects,
+    }
+}
+
+/// Cut all Civil 3D TIN surfaces in `doc` along a 2D plan polyline using upstream
+/// `acadrust::classes::civil::TinSurface::cut` (`acadrust` Issue #1106).
+pub fn cut_tin_surface_profiles(doc: &CadDocument, line: &[[f64; 2]]) -> Vec<TinSectionProfile> {
+    if line.len() < 2 {
+        return Vec::new();
+    }
+    let pts: Vec<Vector2> = line.iter().map(|&[x, y]| Vector2::new(x, y)).collect();
+    let mut out = Vec::new();
+    for entity in doc.entities() {
+        let EntityType::Extended(ext) = entity else {
+            continue;
+        };
+        let ExtendedEntityData::Arch(data) = &ext.data else {
+            continue;
+        };
+        let Some(tin) = data.tin_surface().or_else(|| data.tin_snapshot()) else {
+            continue;
+        };
+        if let Ok(runs) = tin.cut(&pts) {
+            if !runs.is_empty() {
+                out.push(TinSectionProfile {
+                    handle: format!("{:X}", entity.common().handle.value()),
+                    surface_name: data.surface_name(),
+                    runs: runs
+                        .into_iter()
+                        .map(|run| {
+                            run.into_iter()
+                                .map(|sp| TinSectionPointSummary {
+                                    chainage: sp.chainage,
+                                    position: [sp.position.x, sp.position.y, sp.position.z],
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Direct exact triangle-mesh section cut delegating to `acadrust::classes::civil::cut_triangles`.
+pub fn cut_tin_triangles_exact(
+    vertices: &[[f64; 3]],
+    triangles: &[[usize; 3]],
+    drawn: &[bool],
+    line: &[[f64; 2]],
+) -> Result<Vec<Vec<TinSectionPointSummary>>, String> {
+    let v3: Vec<acadrust::types::Vector3> = vertices
+        .iter()
+        .map(|&[x, y, z]| acadrust::types::Vector3::new(x, y, z))
+        .collect();
+    let pts: Vec<Vector2> = line.iter().map(|&[x, y]| Vector2::new(x, y)).collect();
+    civil::cut_triangles(&v3, triangles, drawn, &pts)
+        .map(|runs| {
+            runs.into_iter()
+                .map(|run| {
+                    run.into_iter()
+                        .map(|sp| TinSectionPointSummary {
+                            chainage: sp.chainage,
+                            position: [sp.position.x, sp.position.y, sp.position.z],
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stage3_tin_cut_exact_and_arch_continuous_wall() {
+        // 1. Exact TIN slope cut via `acadrust::classes::civil::cut_triangles` (#1106)
+        // Sloped plane z = 0.1 * x over [0, 100] x [0, 100]
+        let verts = vec![
+            [0.0, 0.0, 0.0],
+            [100.0, 0.0, 10.0],
+            [100.0, 100.0, 10.0],
+            [0.0, 100.0, 0.0],
+        ];
+        let tris = vec![[0, 1, 2], [0, 2, 3]];
+        let drawn = vec![true, true];
+        let runs = cut_tin_triangles_exact(&verts, &tris, &drawn, &[[0.0, 50.0], [100.0, 50.0]])
+            .expect("TIN cut must succeed");
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].len() >= 2);
+        let first = runs[0].first().unwrap();
+        let last = runs[0].last().unwrap();
+        assert!((first.chainage - 0.0).abs() < 1e-6 && (first.position[2] - 0.0).abs() < 1e-6);
+        assert!((last.chainage - 100.0).abs() < 1e-6 && (last.position[2] - 10.0).abs() < 1e-6);
+
+        // 2. Native Arch wall creation + `continuous_walls` + `continuous_wall_outline`
+        let doc = acadrust::classes::arch::wall(
+            acadrust::types::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::types::Vector3::new(5000.0, 0.0, 0.0),
+            240.0,
+            3000.0,
+            None,
+        )
+        .expect("create arch wall doc");
+        let rep = inspect_vertical_classes(&doc);
+        assert!(rep.has_arch);
+        assert_eq!(rep.continuous_wall_chains.len(), 1);
+        assert!((rep.continuous_wall_chains[0].width - 240.0).abs() < 1e-6);
+        assert!(rep.continuous_wall_chains[0].outline_points.len() >= 4);
     }
 }

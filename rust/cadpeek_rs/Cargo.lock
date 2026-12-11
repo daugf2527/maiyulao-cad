@@ -10,9 +10,12 @@ dependencies = [
  "anyhow",
  "bitflags 2.13.2",
  "byteorder",
+ "earcut",
  "encoding_rs",
  "flate2",
  "foldhash 0.2.0",
+ "fontdue",
+ "image",
  "indexmap",
  "itoa",
  "memchr",
@@ -22,6 +25,7 @@ dependencies = [
  "once_cell",
  "rayon",
  "ryu",
+ "serde_json",
  "thiserror",
  "web-time",
  "whichever",
@@ -477,6 +481,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "earcut"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beecb4bee051769371e9fd229b2168782e484bd50fc5f48e9ccce4172a0037d7"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -759,6 +772,8 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
  "image-webp",
  "moxcms",
  "num-traits",
@@ -1412,6 +1427,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

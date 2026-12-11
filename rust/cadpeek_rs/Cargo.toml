@@ -34,7 +34,7 @@ embedded-cjk-font = []
 sha2 = "0.10"
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a" }
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a", features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }

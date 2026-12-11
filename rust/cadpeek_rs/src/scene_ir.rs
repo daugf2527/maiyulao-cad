@@ -4811,7 +4811,7 @@ pub(crate) fn clip_open_polyline_by_contour(
 
 /// Fast early-exit `i64` spatial predicate: returns true iff polygon `outer` completely covers `inner`
 /// (powered by `i_overlay 9.3::FloatRelate::covers_as::<i64>`).
-pub(crate) fn polygon_covers_i64(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool {
+pub fn polygon_covers_i64(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool {
     if outer.len() < 3 || inner.len() < 3 {
         return false;
     }
@@ -4820,7 +4820,7 @@ pub(crate) fn polygon_covers_i64(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool
 
 /// Fast early-exit `i64` spatial predicate: returns true iff two polygons share any point
 /// (powered by `i_overlay 9.3::FloatRelate::intersects_as::<i64>`).
-pub(crate) fn polygons_intersect_i64(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+pub fn polygons_intersect_i64(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
     if a.len() < 3 || b.len() < 3 {
         return false;
     }

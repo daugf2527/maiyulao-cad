@@ -796,7 +796,8 @@ fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Op
         }
     }
 
-    // 3. Check `AcDbBlockRepBTag` XData on INSERT or its anonymous BlockRecord
+    // 3. Native `doc.dynamic_block_definition` (since acadrust #1153, reads BOTH DWG
+    //    `eed_by_handle` and in-memory `object_xdata` `AcDbBlockRepBTag`) + INSERT XData fallback.
     if let Some(h) = extract_block_rep_btag_handle(&insert.common.extended_data) {
         if doc.block_records.iter().any(|r| r.handle == h) {
             return Some(h);
@@ -805,13 +806,6 @@ fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Op
     if let Some(rec) = cad_kernel::resolve_insert_block(doc, insert) {
         if let Some(resolved) = doc.dynamic_block_definition(rec.handle) {
             return Some(resolved);
-        }
-        if let Some(xdata) = doc.object_xdata.get(&rec.handle) {
-            if let Some(h) = extract_block_rep_btag_handle(xdata) {
-                if doc.block_records.iter().any(|r| r.handle == h) {
-                    return Some(h);
-                }
-            }
         }
         return Some(rec.handle);
     }

@@ -298,6 +298,52 @@ pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
             }
         }
 
+        // Stage 3: Fallback to upstream `acadrust::render::compile` (6,400-line curved B-rep
+        // tessellator supporting NURBS/spheres/cylinders/cones/tori) when `explode()` yields no
+        // wireframe edges on an ACIS 3D entity.
+        if out.is_empty()
+            && matches!(
+                ent,
+                EntityType::Solid3D(_)
+                    | EntityType::Region(_)
+                    | EntityType::Surface(_)
+                    | EntityType::Body(_)
+            )
+        {
+            let mut single = CadDocument::new();
+            let mut cloned = ent.clone();
+            cloned.common_mut().handle = Handle::NULL;
+            if single.add_entity(cloned).is_ok() {
+                let mut opts = acadrust::render::CompileOptions::default();
+                opts.solid_style = acadrust::render::SolidStyle::Wireframe;
+                opts.linetypes = Some(false);
+                opts.max_vertices = Some(MAX_EXPLODE_PRIMITIVES * 4);
+                let scene = acadrust::render::compile(&single, &opts);
+                let common = ent.common();
+                for stroke in scene.strokes {
+                    if out.len() >= MAX_EXPLODE_PRIMITIVES {
+                        break;
+                    }
+                    // Only accept genuine ACIS B-rep tessellation strokes, never extents fallback boxes.
+                    if stroke.path != acadrust::render::DrawPath::Dedicated {
+                        continue;
+                    }
+                    if stroke.points.len() >= 2 {
+                        let mut pts = stroke.points;
+                        if stroke.closed && pts.len() >= 3 {
+                            if let Some(&first) = pts.first() {
+                                pts.push(first);
+                            }
+                        }
+                        let mut pl = Polyline3D::from_points(pts);
+                        pl.common = common.clone();
+                        pl.common.handle = Handle::NULL;
+                        out.push(EntityType::Polyline3D(pl));
+                    }
+                }
+            }
+        }
+
         // Fallback to cached DWG/DXF display wires or silhouette wires when ACIS SAT/SAB
         // data is absent or yields no primitives.
         if out.is_empty() {
@@ -654,6 +700,19 @@ pub fn project_exploded_entity_2d(
     }
 }
 
+/// Export all 3D solids, meshes, and compiled geometry in `doc` to a binary glTF 2.0 (`.glb`)
+/// buffer using upstream `acadrust::io::export::gltf::export_document` (`features = ["export"]`).
+#[allow(dead_code)]
+pub fn export_document_glb(doc: &CadDocument) -> Option<Vec<u8>> {
+    let opts = acadrust::io::export::gltf::GlbOptions::default();
+    let exported = acadrust::io::export::gltf::export_document(doc, &opts);
+    if exported.glb.is_empty() {
+        None
+    } else {
+        Some(exported.glb)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +828,16 @@ mod tests {
         // MLine also safely explodes
         let mline = EntityType::MLine(MLine::new());
         assert!(explode_acis_or_mline(&mline).is_empty());
+    }
+
+    #[test]
+    fn test_stage3_acadrust_native_glb_3d_export() {
+        let mut doc = CadDocument::new();
+        let sat = build_box([0.0, 0.0, 0.0], 10.0, 20.0, 30.0);
+        let solid = EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string()));
+        doc.add_entity(solid).unwrap();
+        let glb = export_document_glb(&doc).expect("native acadrust GLB export must succeed");
+        assert!(glb.len() > 64, "GLB buffer should be non-trivial");
+        assert_eq!(&glb[0..4], b"glTF", "GLB magic header must be 'glTF'");
     }
 }
