@@ -765,6 +765,7 @@ pub struct ProxyFallback {
 /// AcGi proxy graphics streams and structured extended variants) and `EntityType::Unknown`.
 ///
 /// Returns `None` for standard non-proxy/non-extended entities.
+#[cfg(test)]
 pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
     extract_proxy_fallback_with_ctx(e, &DocDecodeCtx::default_western())
 }
@@ -1486,7 +1487,8 @@ pub fn parse_acgi_proxy_stream_with_ctx(
     parsed_any
 }
 
-/// Backward-compatible wrapper using default Western context.
+/// Backward-compatible wrapper using default Western context (tests only).
+#[cfg(test)]
 pub fn parse_acgi_proxy_stream(
     data: &[u8],
     polylines: &mut Vec<Vec<(f64, f64)>>,

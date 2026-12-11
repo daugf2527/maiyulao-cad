@@ -287,13 +287,59 @@ fn fmt_coord(v: f64) -> String {
     if !v.is_finite() {
         return "0".to_string();
     }
-    let r = (v * 100.0).round() / 100.0;
+    let mut r = (v * 100.0).round() / 100.0;
+    if r == 0.0 {
+        r = 0.0; // avoid "-0"
+    }
     if (r - r.round()).abs() < 1e-6 {
         format!("{}", r.round() as i64)
     } else {
         let s = format!("{:.2}", r);
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
+}
+
+/// Append a compact SVG path subpath (`M`, `H`, `V`, `L`, `Z`) with consecutive
+/// duplicate quantized coordinates removed. Returns `true` if a non-degenerate
+/// subpath (>= 2 distinct quantized vertices) was emitted.
+fn push_compact_svg_subpath(d: &mut String, pts: &[(f64, f64)], closed: bool) -> bool {
+    let mut prev_q: Option<(i64, i64)> = None;
+    let mut distinct: Vec<(i64, i64, f64, f64)> = Vec::with_capacity(pts.len());
+    for &(px, py) in pts {
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
+        let qx = (px * 100.0).round() as i64;
+        let qy = (py * 100.0).round() as i64;
+        if prev_q == Some((qx, qy)) {
+            continue;
+        }
+        prev_q = Some((qx, qy));
+        distinct.push((qx, qy, qx as f64 / 100.0, qy as f64 / 100.0));
+    }
+    if closed && distinct.len() >= 2 && distinct.first().map(|p| (p.0, p.1)) == distinct.last().map(|p| (p.0, p.1)) {
+        distinct.pop();
+    }
+    if distinct.len() < 2 {
+        return false;
+    }
+    let (mut lx, mut ly, x0, y0) = distinct[0];
+    let _ = write!(d, "M{} {}", fmt_coord(x0), fmt_coord(y0));
+    for &(qx, qy, px, py) in &distinct[1..] {
+        if qy == ly {
+            let _ = write!(d, "H{}", fmt_coord(px));
+        } else if qx == lx {
+            let _ = write!(d, "V{}", fmt_coord(py));
+        } else {
+            let _ = write!(d, "L{} {}", fmt_coord(px), fmt_coord(py));
+        }
+        lx = qx;
+        ly = qy;
+    }
+    if closed {
+        d.push('Z');
+    }
+    true
 }
 
 #[inline]
@@ -884,6 +930,8 @@ struct SvgEmitter<'a> {
     clip_ids: Vec<Option<String>>,
     layer_order: Vec<String>,
     layer_bufs: HashMap<String, String>,
+    /// Painter's-order-preserving open stroke batch per layer: `(style_attrs, path_d)`.
+    open_strokes: HashMap<String, (String, String)>,
     elements_written: usize,
     text_elements: usize,
 }
@@ -945,18 +993,62 @@ impl<'a> SvgEmitter<'a> {
             clip_ids,
             layer_order: Vec::new(),
             layer_bufs: HashMap::new(),
+            open_strokes: HashMap::new(),
             elements_written: 0,
             text_elements: 0,
         }
     }
 
-    fn layer_buf_mut(&mut self, layer: &str) -> &mut String {
+    fn ensure_layer_key(&mut self, layer: &str) -> String {
         let key = if layer.is_empty() { "0" } else { layer };
         if !self.layer_bufs.contains_key(key) {
             self.layer_order.push(key.to_string());
             self.layer_bufs.insert(key.to_string(), String::with_capacity(256));
         }
-        self.layer_bufs.entry(key.to_string()).or_default()
+        key.to_string()
+    }
+
+    fn flush_open_stroke(&mut self, key: &str) {
+        if let Some((attrs, d)) = self.open_strokes.remove(key) {
+            if !d.is_empty() {
+                if let Some(buf) = self.layer_bufs.get_mut(key) {
+                    let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
+                }
+            }
+        }
+    }
+
+    fn flush_all_open_strokes(&mut self) {
+        let keys: Vec<String> = self.open_strokes.keys().cloned().collect();
+        for k in keys {
+            self.flush_open_stroke(&k);
+        }
+    }
+
+    fn push_stroked_subpath(&mut self, layer: &str, style_attrs: String, subpath_d: &str) {
+        if subpath_d.is_empty() {
+            return;
+        }
+        let key = self.ensure_layer_key(layer);
+        let can_append = self
+            .open_strokes
+            .get(&key)
+            .is_some_and(|(cur_attrs, cur_d)| cur_attrs == &style_attrs && cur_d.len() < 32_768);
+        if can_append {
+            if let Some((_, cur_d)) = self.open_strokes.get_mut(&key) {
+                cur_d.push_str(subpath_d);
+            }
+        } else {
+            self.flush_open_stroke(&key);
+            self.open_strokes
+                .insert(key, (style_attrs, subpath_d.to_string()));
+        }
+    }
+
+    fn layer_buf_mut(&mut self, layer: &str) -> &mut String {
+        let key = self.ensure_layer_key(layer);
+        self.flush_open_stroke(&key);
+        self.layer_bufs.entry(key).or_default()
     }
 
     fn fmt_dash_attr(dash: Option<&[f32]>) -> String {
@@ -1042,22 +1134,27 @@ impl<'a> SvgEmitter<'a> {
             String::new()
         };
         let clip_attr = self.clip_attr(clip_id, None);
+        let style_attrs = format!(
+            " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{clip_attr}",
+            fmt_coord(sw as f64)
+        );
+        let mut any_emitted = false;
+        let mut run_d = String::new();
         for run in runs {
             let mut px_pts: Vec<(f64, f64)> = Vec::with_capacity(run.len());
             let mut min_x = f64::INFINITY;
             let mut min_y = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
             let mut max_y = f64::NEG_INFINITY;
+            let dedup_dist = if self.mega_guard { 0.25 } else { 0.05 };
             for (px, py) in run {
                 min_x = min_x.min(px);
                 min_y = min_y.min(py);
                 max_x = max_x.max(px);
                 max_y = max_y.max(py);
-                if self.mega_guard {
-                    if let Some(&(lx, ly)) = px_pts.last() {
-                        if (px - lx).hypot(py - ly) < 0.25 {
-                            continue;
-                        }
+                if let Some(&(lx, ly)) = px_pts.last() {
+                    if (px - lx).hypot(py - ly) < dedup_dist {
+                        continue;
                     }
                 }
                 px_pts.push((px, py));
@@ -1074,31 +1171,14 @@ impl<'a> SvgEmitter<'a> {
             if max_x < -32.0 || min_x > wf + 32.0 || max_y < -32.0 || min_y > hf + 32.0 {
                 continue;
             }
-            if px_pts.len() == 2 && !keep_closed {
-                let line = format!(
-                    "  <line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n",
-                    fmt_coord(px_pts[0].0),
-                    fmt_coord(px_pts[0].1),
-                    fmt_coord(px_pts[1].0),
-                    fmt_coord(px_pts[1].1),
-                );
-                self.layer_buf_mut(layer).push_str(&line);
-            } else {
-                let mut d = String::with_capacity(px_pts.len() * 14);
-                let _ = write!(d, "M{} {}", fmt_coord(px_pts[0].0), fmt_coord(px_pts[0].1));
-                for &(px, py) in &px_pts[1..] {
-                    let _ = write!(d, " L{} {}", fmt_coord(px), fmt_coord(py));
-                }
-                if keep_closed {
-                    d.push('Z');
-                }
-                let elem = format!(
-                    "  <path d=\"{d}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n"
-                );
-                self.layer_buf_mut(layer).push_str(&elem);
+            if push_compact_svg_subpath(&mut run_d, &px_pts, keep_closed) {
+                any_emitted = true;
             }
         }
-        self.elements_written += 1;
+        if any_emitted {
+            self.push_stroked_subpath(layer, style_attrs, &run_d);
+            self.elements_written += 1;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1157,26 +1237,21 @@ impl<'a> SvgEmitter<'a> {
             }
         }
 
-        let mut d = String::with_capacity(segments.len().min(4096) * 24);
+        let mut d = String::with_capacity(segments.len().min(4096) * 18);
         let mut count = 0usize;
+        let min_seg_len = if self.mega_guard { 0.25 } else { 0.05 };
         for &(a, b) in segments {
             let p0 = self.vp.to_px_f64(a[0], a[1]);
             let p1 = self.vp.to_px_f64(b[0], b[1]);
             let Some(((s0x, s0y), (s1x, s1y))) = crate::render::clip_segment_f64(p0, p1, clip_rect) else {
                 continue;
             };
-            if self.mega_guard && (s1x - s0x).hypot(s1y - s0y) < 0.25 {
+            if (s1x - s0x).hypot(s1y - s0y) < min_seg_len {
                 continue;
             }
-            let _ = write!(
-                d,
-                "M{} {} L{} {} ",
-                fmt_coord(s0x),
-                fmt_coord(s0y),
-                fmt_coord(s1x),
-                fmt_coord(s1y)
-            );
-            count += 1;
+            if push_compact_svg_subpath(&mut d, &[(s0x, s0y), (s1x, s1y)], false) {
+                count += 1;
+            }
         }
         if count == 0 {
             return;
@@ -1190,11 +1265,11 @@ impl<'a> SvgEmitter<'a> {
             String::new()
         };
         let clip_attr = self.clip_attr(clip_id, override_clip_id.as_deref());
-        let elem = format!(
-            "  <path d=\"{}\" stroke=\"{hex}\" stroke-width=\"{sw:.2}\"{dash_attr}{op_attr}{clip_attr}/>\n",
-            d.trim_end()
+        let style_attrs = format!(
+            " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{clip_attr}",
+            fmt_coord(sw as f64)
         );
-        self.layer_buf_mut(layer).push_str(&elem);
+        self.push_stroked_subpath(layer, style_attrs, &d);
         self.elements_written += 1;
     }
 
@@ -1232,26 +1307,20 @@ impl<'a> SvgEmitter<'a> {
                 continue;
             }
             let mut kept: Vec<(f64, f64)> = Vec::with_capacity(clipped.len());
+            let dedup_dist = if self.mega_guard { 0.25 } else { 0.05 };
             for (px, py) in clipped {
                 g_min_x = g_min_x.min(px);
                 g_min_y = g_min_y.min(py);
                 g_max_x = g_max_x.max(px);
                 g_max_y = g_max_y.max(py);
-                if self.mega_guard {
-                    if let Some(&(lx, ly)) = kept.last() {
-                        if (px - lx).hypot(py - ly) < 0.25 {
-                            continue;
-                        }
+                if let Some(&(lx, ly)) = kept.last() {
+                    if (px - lx).hypot(py - ly) < dedup_dist {
+                        continue;
                     }
                 }
                 kept.push((px, py));
             }
-            if kept.len() >= 3 {
-                let _ = write!(d, "M{} {}", fmt_coord(kept[0].0), fmt_coord(kept[0].1));
-                for &(px, py) in &kept[1..] {
-                    let _ = write!(d, " L{} {}", fmt_coord(px), fmt_coord(py));
-                }
-                d.push_str("Z ");
+            if kept.len() >= 3 && push_compact_svg_subpath(&mut d, &kept, true) {
                 any = true;
             }
         }
@@ -1638,6 +1707,7 @@ pub fn export_svg_with_layers(
         prepared.visible_entities > 250_000,
     );
     emitter.emit_all();
+    emitter.flush_all_open_strokes();
 
     let bg_hex = if theme_mode == ThemeMode::Dark {
         "#000000"

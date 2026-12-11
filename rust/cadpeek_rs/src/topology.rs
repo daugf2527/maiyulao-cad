@@ -11,7 +11,6 @@ use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds}
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
     entity_bbox_rotated, entity_is_visible, ocs_xy, resolve_active_layout, rot_xy,
-    strip_mtext_formatting,
 };
 use acadrust::{CadDocument, EntityType};
 use regex::Regex;
@@ -1929,12 +1928,15 @@ fn format_diff_dim_text(doc: &CadDocument, d: &acadrust::entities::Dimension) ->
     crate::effective_dim(doc, d, 1.0).shown_text
 }
 
-fn table_content_summary_and_hash(tb: &acadrust::entities::Table) -> (String, u64) {
+fn table_content_summary_and_hash(
+    tb: &acadrust::entities::Table,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> (String, u64) {
     let mut h = FNV_OFFSET;
     let mut parts: Vec<String> = Vec::new();
     for row in &tb.rows {
         for cell in &row.cells {
-            let txt = strip_mtext_formatting(cell.text_value());
+            let txt = decode_ctx.strip_mtext(cell.text_value(), "");
             let trimmed = txt.trim();
             fnv_str(&mut h, trimmed);
             if !trimmed.is_empty() && parts.len() < 16 {
@@ -2271,7 +2273,7 @@ fn hash_entity_local_content(
         EntityType::Table(tb) => {
             fnv_i64(&mut h, q(tb.insertion_point.x));
             fnv_i64(&mut h, q(tb.insertion_point.y));
-            let (_s, th) = table_content_summary_and_hash(tb);
+            let (_s, th) = table_content_summary_and_hash(tb, decode_ctx);
             fnv_bytes(&mut h, &th.to_le_bytes());
         }
         EntityType::Insert(ins) => {
@@ -2304,7 +2306,7 @@ fn hash_entity_local_content(
             fnv_i64(&mut h, (ins.column_spacing * 100.0).round() as i64);
         }
         EntityType::MultiLeader(ml) => {
-            fnv_str(&mut h, &strip_mtext_formatting(&ml.context.text_string));
+            fnv_str(&mut h, &decode_ctx.strip_mtext(&ml.context.text_string, ""));
             fnv_i64(&mut h, q(ml.context.text_location.x));
             fnv_i64(&mut h, q(ml.context.text_location.y));
             for root in &ml.context.leader_roots {
@@ -2317,14 +2319,15 @@ fn hash_entity_local_content(
             }
         }
         EntityType::Tolerance(tol) => {
-            fnv_str(&mut h, &strip_mtext_formatting(&tol.text));
+            fnv_str(&mut h, &decode_ctx.strip_mtext(&tol.text, ""));
             fnv_i64(&mut h, q(tol.insertion_point.x));
             fnv_i64(&mut h, q(tol.insertion_point.y));
             fnv_i64(&mut h, (tol.direction.x * 1000.0).round() as i64);
             fnv_i64(&mut h, (tol.direction.y * 1000.0).round() as i64);
         }
         EntityType::Ole2Frame(ole) => {
-            let (_s, oh) = crate::advanced_tables::ole_content_summary_and_hash(ole);
+            let (_s, oh) =
+                crate::advanced_tables::ole_content_summary_and_hash_with_ctx(ole, decode_ctx);
             fnv_bytes(&mut h, &oh.to_le_bytes());
         }
         EntityType::Hatch(hat) => {
@@ -2558,12 +2561,13 @@ fn extract_diff_entities_aligned(
             EntityType::MultiLeader(ml) => decode_ctx.strip_mtext(&ml.context.text_string, ""),
             EntityType::Tolerance(tol) => decode_ctx.strip_mtext(&tol.text, ""),
             EntityType::Ole2Frame(ole) => {
-                let (summary, oh) = crate::advanced_tables::ole_content_summary_and_hash(ole);
+                let (summary, oh) =
+                    crate::advanced_tables::ole_content_summary_and_hash_with_ctx(ole, &decode_ctx);
                 table_hash_opt = Some(oh);
                 summary
             }
             EntityType::Table(tb) => {
-                let (summary, th) = table_content_summary_and_hash(tb);
+                let (summary, th) = table_content_summary_and_hash(tb, &decode_ctx);
                 table_hash_opt = Some(th);
                 summary
             }
@@ -2794,7 +2798,7 @@ fn extract_diff_entities_aligned(
             }
             EntityType::MultiLeader(ml) => {
                 let mut mh = FNV_OFFSET;
-                fnv_str(&mut mh, &strip_mtext_formatting(&ml.context.text_string));
+                fnv_str(&mut mh, &decode_ctx.strip_mtext(&ml.context.text_string, ""));
                 let tp = apply_r(ml.context.text_location.x, ml.context.text_location.y);
                 fnv_i64(&mut mh, q(tp.0));
                 fnv_i64(&mut mh, q(tp.1));
@@ -2811,7 +2815,7 @@ fn extract_diff_entities_aligned(
             }
             EntityType::Tolerance(tol) => {
                 let mut th = FNV_OFFSET;
-                fnv_str(&mut th, &strip_mtext_formatting(&tol.text));
+                fnv_str(&mut th, &decode_ctx.strip_mtext(&tol.text, ""));
                 let ip = apply_r(tol.insertion_point.x, tol.insertion_point.y);
                 fnv_i64(&mut th, q(ip.0));
                 fnv_i64(&mut th, q(ip.1));

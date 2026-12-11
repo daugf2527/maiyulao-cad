@@ -295,7 +295,7 @@ fn scan_dxf_geodata_file(path: &Path) -> Option<RawGeoFields> {
 /// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
 pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
     let mut best_obj: Option<(&acadrust::objects::GeoData, usize)> = None;
-    for obj in doc.objects.values() {
+    for obj in crate::iter_objects_deterministic(doc) {
         if let ObjectType::GeoData(g) = obj {
             let score = (!g.coordinate_system_definition.is_empty()) as usize * 4
                 + (!g.coordinate_system_wkt.is_empty()) as usize * 2
@@ -2981,7 +2981,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let georss_pt = geodata
         .as_ref()
         .and_then(|_| {
-            doc.objects.values().find_map(|o| match o {
+            crate::iter_objects_deterministic(&doc).into_iter().find_map(|o| match o {
                 ObjectType::GeoData(g) => parse_georss_point(&g.geo_rss_tag),
                 _ => None,
             })

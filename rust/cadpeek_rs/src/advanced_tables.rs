@@ -26,6 +26,9 @@ const MAX_ZIP_UNCOMPRESSED: usize = 64 * 1024 * 1024;
 const MAX_CFB_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XLSX_ROWS: usize = 5000;
 const MAX_XLSX_COLS: usize = 200;
+/// Hard ceiling on total cells scanned from any single worksheet stream so a sheet
+/// formatted to row 1,048,576 cannot OOM or stall parsing.
+const MAX_CALAMINE_CELLS_SCANNED: usize = 500_000;
 
 // ---------------------------------------------------------------------------
 // 1. Diagonal Split Header Detector (斜线表头)
@@ -794,6 +797,7 @@ pub(crate) fn fix_mojibake_cjk_latin1_with_ctx(
     decode_ctx.decode_latin1_mojibake(s)
 }
 
+#[cfg(test)]
 pub(crate) fn fix_mojibake_cjk_latin1(s: &str) -> String {
     fix_mojibake_cjk_latin1_with_ctx(s, &crate::decode_ctx::DocDecodeCtx::default_western())
 }
@@ -895,7 +899,7 @@ fn collect_ole_tables_rec(
 
             let raw_payload = ole.encoded_payload();
             let payload = unwrap_ole_frame_payload(&raw_payload);
-            let sheets = extract_spreadsheets_with_merges_from_bytes(payload);
+            let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, decode_ctx);
             if sheets.is_empty() {
                 match extract_ole_visual_fallback(ole) {
                     Some(OleVisualPayload::Raster(_)) => {
@@ -1061,7 +1065,10 @@ pub fn extract_spreadsheet_from_bytes(
 
 /// Extract compact content summary + 64-bit FNV-1a fingerprint from an `Ole2Frame`
 /// so revision `diff` detects internal Excel/bitmap payload changes even when bbox stays unchanged.
-pub(crate) fn ole_content_summary_and_hash(ole: &acadrust::entities::Ole2Frame) -> (String, u64) {
+pub(crate) fn ole_content_summary_and_hash_with_ctx(
+    ole: &acadrust::entities::Ole2Frame,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> (String, u64) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let fnv_bytes_fn = |acc: &mut u64, bytes: &[u8]| {
         for &b in bytes {
@@ -1069,12 +1076,12 @@ pub(crate) fn ole_content_summary_and_hash(ole: &acadrust::entities::Ole2Frame) 
             *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    let src_app = fix_mojibake_cjk_latin1(&ole.source_application);
+    let src_app = fix_mojibake_cjk_latin1_with_ctx(&ole.source_application, decode_ctx);
     fnv_bytes_fn(&mut h, src_app.as_bytes());
     fnv_bytes_fn(&mut h, &[ole.ole_object_type as u8]);
     let raw_payload = ole.encoded_payload();
     fnv_bytes_fn(&mut h, &raw_payload);
-    if let Some((grid, _merges)) = extract_primary_ole_grid_with_merges(ole) {
+    if let Some((grid, _merges)) = extract_primary_ole_grid_with_merges_with_ctx(ole, decode_ctx) {
         let mut cells: Vec<String> = Vec::new();
         for row in &grid {
             for c in row {
@@ -1100,28 +1107,25 @@ pub(crate) fn ole_content_summary_and_hash(ole: &acadrust::entities::Ole2Frame) 
 
 /// Extract the primary (active/visible) compacted & number-formatted grid from a single `Ole2Frame`
 /// for deterministic visual rendering fallback inside `RichSceneIR`.
-pub(crate) fn extract_primary_ole_grid_with_merges(
+pub(crate) fn extract_primary_ole_grid_with_merges_with_ctx(
     ole: &acadrust::entities::Ole2Frame,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<(Vec<Vec<String>>, Vec<[usize; 4]>)> {
     if ole.ole_object_type == OleObjectType::Link {
         return None;
     }
     let raw_payload = ole.encoded_payload();
     let payload = unwrap_ole_frame_payload(&raw_payload);
-    extract_spreadsheets_with_merges_from_bytes(payload)
+    extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, decode_ctx)
         .into_iter()
         .find(|s| !s.grid.is_empty() && s.grid.iter().any(|r| r.iter().any(|c| !c.trim().is_empty())))
         .map(|s| (s.grid, s.merges))
 }
 
-#[allow(dead_code)]
-pub(crate) fn extract_primary_ole_grid(
-    ole: &acadrust::entities::Ole2Frame,
-) -> Option<Vec<Vec<String>>> {
-    extract_primary_ole_grid_with_merges(ole).map(|(g, _)| g)
-}
-
-fn extract_spreadsheets_with_merges_from_bytes(data: &[u8]) -> Vec<ExtractedSheet> {
+fn extract_spreadsheets_with_merges_from_bytes_with_ctx(
+    data: &[u8],
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Vec<ExtractedSheet> {
     if data.starts_with(&ZIP_LOCAL_SIG) {
         let mut sheets: Vec<ExtractedSheet> = parse_xlsx_sheets_with_merges(data)
             .into_iter()
@@ -1147,7 +1151,7 @@ fn extract_spreadsheets_with_merges_from_bytes(data: &[u8]) -> Vec<ExtractedShee
         return sheets;
     }
     if data.starts_with(&CFB_MAGIC) {
-        return parse_cfb_excel_sheets_with_merges(data);
+        return parse_cfb_excel_sheets_with_merges_with_ctx(data, decode_ctx);
     }
     Vec::new()
 }
@@ -1156,7 +1160,8 @@ fn extract_spreadsheets_with_merges_from_bytes(data: &[u8]) -> Vec<ExtractedShee
 pub fn extract_spreadsheets_from_bytes(
     data: &[u8],
 ) -> Vec<(String, Option<String>, Vec<Vec<String>>, bool)> {
-    extract_spreadsheets_with_merges_from_bytes(data)
+    let default_ctx = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_936");
+    extract_spreadsheets_with_merges_from_bytes_with_ctx(data, &default_ctx)
         .into_iter()
         .map(|s| (s.kind, s.sheet_name, s.grid, s.truncated))
         .collect()
@@ -1203,12 +1208,15 @@ fn format_calamine_dataref(val: &DataRef<'_>) -> String {
     }
 }
 
-fn format_calamine_data(val: &Data) -> String {
+fn format_calamine_data(
+    val: &Data,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> String {
     match val {
         Data::Empty => String::new(),
         Data::Int(i) => i.to_string(),
         Data::Float(f) => format_excel_num(*f),
-        Data::String(s) => fix_mojibake_cjk_latin1(s.trim()),
+        Data::String(s) => fix_mojibake_cjk_latin1_with_ctx(s.trim(), decode_ctx),
         Data::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Data::DateTime(dt) => format_excel_datetime(dt),
         Data::DateTimeIso(s) | Data::DurationIso(s) => s.trim().to_string(),
@@ -1417,11 +1425,21 @@ fn parse_xlsx_workbook_with_calamine(
             let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
                 continue;
             };
+            let mut scanned = 0usize;
             while let Ok(Some(cell)) = reader.next_cell() {
+                scanned += 1;
+                if scanned > MAX_CALAMINE_CELLS_SCANNED {
+                    truncated = true;
+                    break;
+                }
                 let (r, c) = cell.get_position();
                 let ru = r as usize;
                 let cu = c as usize;
-                if ru >= MAX_XLSX_ROWS || cu >= MAX_XLSX_COLS {
+                if ru >= MAX_XLSX_ROWS {
+                    truncated = true;
+                    break;
+                }
+                if cu >= MAX_XLSX_COLS {
                     truncated = true;
                     continue;
                 }
@@ -1480,11 +1498,21 @@ fn parse_xlsb_workbook_with_calamine(
             let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
                 continue;
             };
+            let mut scanned = 0usize;
             while let Ok(Some(cell)) = reader.next_cell() {
+                scanned += 1;
+                if scanned > MAX_CALAMINE_CELLS_SCANNED {
+                    truncated = true;
+                    break;
+                }
                 let (r, c) = cell.get_position();
                 let ru = r as usize;
                 let cu = c as usize;
-                if ru >= MAX_XLSX_ROWS || cu >= MAX_XLSX_COLS {
+                if ru >= MAX_XLSX_ROWS {
+                    truncated = true;
+                    break;
+                }
+                if cu >= MAX_XLSX_COLS {
                     truncated = true;
                     continue;
                 }
@@ -1675,7 +1703,10 @@ fn parse_cfb_streams(data: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
     Some(out)
 }
 
-fn parse_xls_cfb_with_calamine(data: &[u8]) -> Vec<ExtractedSheet> {
+fn parse_xls_cfb_with_calamine(
+    data: &[u8],
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Vec<ExtractedSheet> {
     let Ok(mut wb): Result<Xls<_>, _> = Xls::new(Cursor::new(data)) else {
         return Vec::new();
     };
@@ -1692,14 +1723,24 @@ fn parse_xls_cfb_with_calamine(data: &[u8]) -> Vec<ExtractedSheet> {
         let (start_r, start_c) = range.start().unwrap_or((0, 0));
         let mut cells: Vec<(usize, usize, String)> = Vec::new();
         let mut truncated = false;
+        let mut scanned = 0usize;
         for (rel_r, rel_c, val) in range.used_cells() {
+            scanned += 1;
+            if scanned > MAX_CALAMINE_CELLS_SCANNED {
+                truncated = true;
+                break;
+            }
             let abs_r = start_r as usize + rel_r;
             let abs_c = start_c as usize + rel_c;
-            if abs_r >= MAX_XLSX_ROWS || abs_c >= MAX_XLSX_COLS {
+            if abs_r >= MAX_XLSX_ROWS {
+                truncated = true;
+                break;
+            }
+            if abs_c >= MAX_XLSX_COLS {
                 truncated = true;
                 continue;
             }
-            let txt = format_calamine_data(val);
+            let txt = format_calamine_data(val, decode_ctx);
             if !txt.is_empty() {
                 cells.push((abs_r, abs_c, txt));
             }
@@ -1718,7 +1759,7 @@ fn parse_xls_cfb_with_calamine(data: &[u8]) -> Vec<ExtractedSheet> {
                 is_hidden,
                 ExtractedSheet {
                     kind: "biff8".to_string(),
-                    sheet_name: Some(fix_mojibake_cjk_latin1(&sheet_name)),
+                    sheet_name: Some(fix_mojibake_cjk_latin1_with_ctx(&sheet_name, decode_ctx)),
                     grid,
                     merges,
                     truncated: truncated || grid_trunc,
@@ -1730,7 +1771,10 @@ fn parse_xls_cfb_with_calamine(data: &[u8]) -> Vec<ExtractedSheet> {
     parsed.into_iter().map(|(_, _, s)| s).collect()
 }
 
-fn parse_cfb_excel_sheets_with_merges(data: &[u8]) -> Vec<ExtractedSheet> {
+fn parse_cfb_excel_sheets_with_merges_with_ctx(
+    data: &[u8],
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> Vec<ExtractedSheet> {
     let Some(streams) = parse_cfb_streams(data) else {
         return Vec::new();
     };
@@ -1773,7 +1817,7 @@ fn parse_cfb_excel_sheets_with_merges(data: &[u8]) -> Vec<ExtractedSheet> {
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case("workbook") || n.eq_ignore_ascii_case("book"))
     {
-        return parse_xls_cfb_with_calamine(data);
+        return parse_xls_cfb_with_calamine(data, decode_ctx);
     }
     Vec::new()
 }
@@ -3006,7 +3050,10 @@ mod tests {
         push_rec(&mut wb, 0x000A, &[]);
 
         let cfb_bytes = wrap_biff8_in_cfb(&wb);
-        let sheets = extract_spreadsheets_with_merges_from_bytes(&cfb_bytes);
+        let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(
+            &cfb_bytes,
+            &crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_936"),
+        );
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].kind, "biff8");
         assert_eq!(sheets[0].sheet_name.as_deref(), Some("Main"));

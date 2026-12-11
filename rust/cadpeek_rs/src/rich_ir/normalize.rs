@@ -33,7 +33,7 @@ use crate::render::{
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
     compute_block_bboxes_with_xclip, compute_smart_bbox_unrounded_rs,
-    compute_smart_bbox_with_stats, decode_cad_text_rs,
+    compute_smart_bbox_with_stats,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     expand_insert_boxes_for_smart_bbox, is_finite_box, ocs_xy,
     parse_mtext_leading_hw, resolve_active_layout, resolve_insert_xclip_wcs,
@@ -269,7 +269,8 @@ impl<'a> PreparedLayout<'a> {
         } else {
             None
         };
-        let decoded_layout = decode_cad_text_rs(&raw_layout);
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
+        let decoded_layout = decode_ctx.decode_text(&raw_layout, "");
 
         Self {
             raw_layout,
@@ -1191,7 +1192,10 @@ impl<'a> RichBuildCtx<'a> {
 
         // 2. Fallback to structured spreadsheet / Word table grid (with merged-cell span layout)
         let Some((grid, merges)) =
-            crate::advanced_tables::extract_primary_ole_grid_with_merges(ole)
+            crate::advanced_tables::extract_primary_ole_grid_with_merges_with_ctx(
+                ole,
+                &self.decode_ctx,
+            )
         else {
             return false;
         };

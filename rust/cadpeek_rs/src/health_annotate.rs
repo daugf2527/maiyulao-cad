@@ -3,11 +3,11 @@
 //! Pure-Rust, zero-new-dependency objective hygiene reporter and non-destructive
 //! DWG/DXF revision-cloud annotator powered by `acadrust`.
 
-use crate::fidelity_ext::{extract_proxy_fallback, resolve_external_image_path};
+use crate::fidelity_ext::resolve_external_image_path;
 use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
 use crate::topology::{audit_doc, AuditOutcome};
 use crate::{
-    build_layer_states, decode_cad_text_rs, detect_ucs_deg, entity_is_visible, inspect_impl,
+    build_layer_states, detect_ucs_deg, entity_is_visible, inspect_impl,
     resolve_active_layout, InspectOutput,
 };
 use acadrust::entities::ExtendedEntityData;
@@ -346,6 +346,7 @@ fn collect_doc_hygiene_counts(
         Err(_) => doc.entities().collect(),
     };
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(host_path));
     let mut missing_image_count = 0usize;
     let mut zero_length_count = 0usize;
     let mut unexploded_proxy_count = 0usize;
@@ -411,7 +412,7 @@ fn collect_doc_hygiene_counts(
                 }
             }
             EntityType::Unknown(_) => {
-                let has_gfx = extract_proxy_fallback(e)
+                let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
                     .map(|pf| !pf.polylines.is_empty() || !pf.texts.is_empty())
                     .unwrap_or(false);
                 if !has_gfx {
@@ -420,7 +421,7 @@ fn collect_doc_hygiene_counts(
             }
             EntityType::Extended(ext) => {
                 if matches!(ext.data, ExtendedEntityData::Proxy(_)) {
-                    let has_gfx = extract_proxy_fallback(e)
+                    let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
                         .map(|pf| !pf.polylines.is_empty() || !pf.texts.is_empty())
                         .unwrap_or(false);
                     if !has_gfx {
@@ -1369,6 +1370,7 @@ pub fn annotate_review_dxf_with_full_opts(
         (omitted_count, warnings)
     };
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(Path::new(input_path)));
     Ok(AnnotateReviewOutcome {
         ok: true,
         input_path: input_path.to_string(),
@@ -1376,7 +1378,7 @@ pub fn annotate_review_dxf_with_full_opts(
         layer: target_layer,
         annotations_added: placements.len(),
         audit_anomalies_added,
-        target_layout: decode_cad_text_rs(&raw_layout),
+        target_layout: decode_ctx.decode_text(&raw_layout, ""),
         omitted_arch_records,
         write_warnings,
         degraded,

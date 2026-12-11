@@ -1538,6 +1538,35 @@ struct RasterEmitter<'a> {
     text_drawn: usize,
 }
 
+/// Expand `\t` to 4-column tab stops and strip `\r` on a single line before passing
+/// characters to `fontdue` (prevents `fontdue #167` missing-glyph `[□]` tofu boxes).
+fn expand_single_line_tabs(text: &str, max_chars: usize) -> Vec<char> {
+    let mut out = Vec::with_capacity(text.len().min(max_chars));
+    for ch in text.chars() {
+        if out.len() >= max_chars {
+            break;
+        }
+        match ch {
+            '\n' => break,
+            '\r' => continue,
+            '\t' => {
+                let spaces = 4 - (out.len() % 4);
+                for _ in 0..spaces {
+                    if out.len() >= max_chars {
+                        break;
+                    }
+                    out.push(' ');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+
+/// Compute the visual pixel bounds & render single-line styled text with `fontdue`.
 impl<'a> RasterEmitter<'a> {
     fn new(
         ir: &'a RichSceneIR,
@@ -2063,13 +2092,12 @@ impl<'a> RasterEmitter<'a> {
         let Some(font) = self.font.as_ref().map(Arc::clone) else {
             return;
         };
-        let chars: Vec<char> = text
-            .chars()
-            .take(512)
-            .take_while(|&c| c != '\r' && c != '\n')
-            .collect();
+        let chars = expand_single_line_tabs(text, 512);
         if chars.is_empty() {
             return;
+        }
+        if self.glyph_cache.len() > MAX_GLYPH_CACHE_ENTRIES {
+            self.glyph_cache.clear();
         }
         let mut is_multi_sp = vec![false; chars.len()];
         let mut idx = 0usize;
@@ -2348,8 +2376,11 @@ impl<'a> RasterEmitter<'a> {
         }
         let h_abs = height_world.abs();
         if !primary_font.is_empty() || !big_font.is_empty() {
+            let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
+                .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
+            let shx_text = expanded_owned.as_deref().unwrap_or(text);
             if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
-                text,
+                shx_text,
                 primary_font,
                 big_font,
                 h_abs,

@@ -12,7 +12,7 @@
 use crate::pdf_export::{export_pdf_frames, export_pdf_impl};
 use crate::render::{load_cached_doc, render_file_with_options};
 use crate::{
-    build_layer_states, compute_block_bboxes, decode_cad_text_rs, detect_ucs_deg, entity_is_visible,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
     extract_design_notes_rs, extract_title_block_rs, inspect_doc_rs, inspect_impl, load_cad_doc,
     maybe_trim_heap, ocs_xy, resolve_active_layout, rot_xy, search_file_rs, BBoxDict,
     DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem, TextItem,
@@ -977,6 +977,7 @@ fn collect_raw_frame_candidates(
         }
     };
 
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut raw_cands: Vec<FrameCandidate> = Vec::new();
     let mut h_lines: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut v_lines: Vec<(f64, f64, f64, String)> = Vec::new();
@@ -1147,7 +1148,7 @@ fn collect_raw_frame_candidates(
                 if let Some(bb) = is_rect_vertices(&corners_world) {
                     raw_cands.push(FrameCandidate {
                         bbox: bb,
-                        source: format!("insert:{}", decode_cad_text_rs(&ins.block_name)),
+                        source: format!("insert:{}", decode_ctx.decode_text(&ins.block_name, "")),
                         layer: ly,
                     });
                 }
@@ -1531,7 +1532,60 @@ pub fn detect_frames_from_loaded(
         });
     }
 
-    if frames.is_empty() {
+    // Guard against isolated schedule tables on frameless drawings (e.g. a small right-side
+    // room-area table occupying < 35% of the drawing extent while > 50% of visible entities
+    // lie outside or the box coincides with a detected table). Multi-frame sheets (>= 2) and
+    // genuine outer borders are preserved untouched.
+    let mut single_table_frame_rejected = false;
+    if frames.len() == 1 && !frames_truncated && smart_area > 0.0 {
+        let f = &frames[0];
+        let [fx0, fy0, fx1, fy1] = f.bbox;
+        let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
+        let area_ratio = f_area / smart_area;
+        if area_ratio < 0.35 && f.matched_title_block.is_none() {
+            let bbox_iou = |a: [f64; 4], b: [f64; 4]| -> f64 {
+                let ix0 = a[0].max(b[0]);
+                let iy0 = a[1].max(b[1]);
+                let ix1 = a[2].min(b[2]);
+                let iy1 = a[3].min(b[3]);
+                let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+                let aa = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
+                let ba = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+                let union = (aa + ba - inter).max(1e-9);
+                inter / union
+            };
+            let coincides_with_table = inspect
+                .grid_tables
+                .iter()
+                .any(|gt| bbox_iou(f.bbox, gt.bbox) >= 0.80)
+                || inspect
+                    .native_tables
+                    .iter()
+                    .any(|nt| bbox_iou(f.bbox, nt.bbox) >= 0.80);
+            let fpad = (fx1 - fx0).max(fy1 - fy0) * 0.02;
+            let total_ents = inspect.entity_rows.len();
+            let outside_ents = inspect
+                .entity_rows
+                .iter()
+                .filter(|(_, _, _, _, ex0, ey0, ex1, ey1)| {
+                    let cx = 0.5 * (ex0 + ex1);
+                    let cy = 0.5 * (ey0 + ey1);
+                    cx < fx0 - fpad || cx > fx1 + fpad || cy < fy0 - fpad || cy > fy1 + fpad
+                })
+                .count();
+            let outside_ratio = if total_ents > 0 {
+                (outside_ents as f64) / (total_ents as f64)
+            } else {
+                0.0
+            };
+            if outside_ratio > 0.50 || coincides_with_table {
+                frames.clear();
+                single_table_frame_rejected = true;
+            }
+        }
+    }
+
+    if frames.is_empty() && !single_table_frame_rejected {
         if let Some(sb) = &inspect.bbox {
             let span = sb.width.max(sb.height);
             let tb = inspect.title_block.clone();
