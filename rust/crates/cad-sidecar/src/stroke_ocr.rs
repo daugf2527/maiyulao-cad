@@ -62,6 +62,10 @@ pub struct TextRoiBox {
     pub glyph_cluster_count: usize,
     pub orientation: String,
     pub estimated_text_height: f64,
+    /// Actual vector stroke segments `[[x0, y0], [x1, y1]]` inside this ROI so external OCR
+    /// sidecars can rasterize or directly classify strokes (capped at 256 segments per ROI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strokes: Vec<[[f64; 2]; 2]>,
 }
 
 /// Diagnosis returned by [`detect_exploded_stroke_text`].
@@ -117,6 +121,8 @@ impl From<std::io::Error> for StrokeOcrError {
 #[derive(Debug, Clone)]
 struct StrokeSegment {
     idx: usize,
+    a: [f64; 2],
+    b: [f64; 2],
     xmin: f64,
     ymin: f64,
     xmax: f64,
@@ -140,6 +146,7 @@ struct GlyphCluster {
     xmax: f64,
     ymax: f64,
     stroke_count: usize,
+    seg_indices: Vec<usize>,
 }
 
 impl RTreeObject for GlyphCluster {
@@ -249,6 +256,8 @@ pub fn detect_exploded_stroke_text(
         .enumerate()
         .map(|(idx, (a, b, len))| StrokeSegment {
             idx,
+            a,
+            b,
             xmin: a[0].min(b[0]),
             ymin: a[1].min(b[1]),
             xmax: a[0].max(b[0]),
@@ -297,10 +306,12 @@ pub fn detect_exploded_stroke_text(
         let mut xmax = short_segments[i].xmax;
         let mut ymax = short_segments[i].ymax;
         let mut count = 0usize;
+        let mut seg_indices = Vec::new();
 
         while let Some(cur) = queue.pop_front() {
             let seg = &short_segments[cur];
             count += 1;
+            seg_indices.push(cur);
             xmin = xmin.min(seg.xmin);
             ymin = ymin.min(seg.ymin);
             xmax = xmax.max(seg.xmax);
@@ -332,6 +343,7 @@ pub fn detect_exploded_stroke_text(
                 xmax,
                 ymax,
                 stroke_count: count,
+                seg_indices,
             });
         }
     }
@@ -386,6 +398,7 @@ pub fn detect_exploded_stroke_text(
         let mut ymax = f64::NEG_INFINITY;
         let mut stroke_sum = 0usize;
         let mut heights = Vec::with_capacity(members.len());
+        let mut roi_strokes: Vec<[[f64; 2]; 2]> = Vec::new();
         for &m in &members {
             let g = &glyph_clusters[m];
             xmin = xmin.min(g.xmin);
@@ -394,6 +407,13 @@ pub fn detect_exploded_stroke_text(
             ymax = ymax.max(g.ymax);
             stroke_sum += g.stroke_count;
             heights.push((g.ymax - g.ymin).max(short_median));
+            for &si in &g.seg_indices {
+                if roi_strokes.len() >= 256 {
+                    break;
+                }
+                let s = &short_segments[si];
+                roi_strokes.push([s.a, s.b]);
+            }
         }
         heights.sort_by(|a, b| a.total_cmp(b));
         let est_h = heights[heights.len() / 2];
@@ -412,6 +432,7 @@ pub fn detect_exploded_stroke_text(
             glyph_cluster_count: members.len(),
             orientation,
             estimated_text_height: est_h,
+            strokes: roi_strokes,
         });
     }
 

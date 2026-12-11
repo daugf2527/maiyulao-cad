@@ -345,8 +345,8 @@ def check_p2() -> list[str]:
         p = SRC_ROOT / rel
         if p.exists():
             prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
-            if "evaluate_entity_annotative_shift" not in prod_text:
-                errors.append(f"[P2-PARITY-ANNO] {rel} must consume scene_ir::evaluate_entity_annotative_shift")
+            if "evaluate_entity_annotative_mat2d" not in prod_text and "evaluate_entity_annotative_shift" not in prod_text:
+                errors.append(f"[P2-PARITY-ANNO] {rel} must consume scene_ir::evaluate_entity_annotative_mat2d")
             if "world_polygon_for_insert" not in prod_text:
                 errors.append(f"[P2-PARITY-XCLIP] {rel} must consume scene_ir::XClipIndex::world_polygon_for_insert")
 

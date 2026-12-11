@@ -1826,23 +1826,24 @@ impl<'a> RichBuildCtx<'a> {
             }
         }
 
-        // Annotative scale visibility & per-scale placement override shared with `scene_ir` & `inspect`.
+        // Annotative scale visibility & full 2D affine placement override (shift + rotation + scale)
+        // shared with `scene_ir` & `inspect`.
         let mut mat = mat;
-        let Some((anno_dx, anno_dy)) = crate::scene_ir::evaluate_entity_annotative_shift(
+        let Some(anno_mat) = crate::scene_ir::evaluate_entity_annotative_mat2d(
             self.doc,
             e,
             self.anno_active_scale_name.as_str(),
         ) else {
             return;
         };
-        if anno_dx != 0.0 || anno_dy != 0.0 {
+        if !anno_mat.is_identity() {
             mat = mat.mul(&Mat2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: anno_dx,
-                ty: anno_dy,
+                a: anno_mat.a,
+                b: anno_mat.b,
+                c: anno_mat.c,
+                d: anno_mat.d,
+                tx: anno_mat.tx,
+                ty: anno_mat.ty,
             });
         }
 
@@ -3899,7 +3900,58 @@ impl<'a> RichBuildCtx<'a> {
                     self.note_unsupported("OLE2FRAME");
                 }
             }
-            EntityType::Underlay(_) => self.note_unsupported("UNDERLAY"),
+            EntityType::Underlay(ul) => {
+                let (u_strokes, u_fills) = super::explode_bridge::compile_underlay_primitives(
+                    self.doc,
+                    ul,
+                    self.parent_path.parent(),
+                );
+                if u_strokes.is_empty() && u_fills.is_empty() {
+                    self.note_unsupported("UNDERLAY");
+                } else {
+                    for contours in u_fills {
+                        let wcontours: Vec<Vec<[f64; 2]>> = contours
+                            .into_iter()
+                            .map(|ring| {
+                                ring.into_iter()
+                                    .map(|p| {
+                                        let (wx, wy) = mat.apply(p[0], p[1]);
+                                        [wx, wy]
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        self.primitives.push(RichPrimitive::FilledContours {
+                            contours: wcontours,
+                            fill_rule: RichFillRule::EvenOdd,
+                            use_fill_palette: true,
+                            alpha_override: None,
+                            gradient: None,
+                            style: style_id,
+                            clip_id,
+                        });
+                    }
+                    for (pts, closed) in u_strokes {
+                        let wpts: Vec<[f64; 2]> = pts
+                            .into_iter()
+                            .map(|p| {
+                                let (wx, wy) = mat.apply(p[0], p[1]);
+                                [wx, wy]
+                            })
+                            .collect();
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts: wpts,
+                            closed,
+                            style: style_id,
+                            width_mul: 1.0,
+                            constant_width_world: 0.0,
+                            force_solid: true,
+                            explicit_dash_px: None,
+                            clip_id,
+                        });
+                    }
+                }
+            }
             EntityType::Helix(hx) => {
                 let mut eval_pts = crate::eval_spline_2d(&hx.spline);
                 if eval_pts.len() < 2 && hx.radius.abs() > 1e-6 {

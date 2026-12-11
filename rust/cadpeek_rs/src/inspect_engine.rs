@@ -1089,15 +1089,16 @@ pub fn inspect_doc_rs_with_opts(
         if !entity_is_visible(e, &layer_states) {
             continue;
         }
-        if crate::scene_ir::evaluate_entity_annotative_shift(
+        let Some(anno_mat) = crate::scene_ir::evaluate_entity_annotative_mat2d(
             doc,
             e,
             anno_active_scale_name.as_str(),
-        )
-        .is_none()
-        {
+        ) else {
             continue;
-        }
+        };
+        let has_anno_xf = !anno_mat.is_identity();
+        let anno_m6: Option<[f64; 6]> = has_anno_xf
+            .then_some([anno_mat.a, anno_mat.b, anno_mat.c, anno_mat.d, anno_mat.tx, anno_mat.ty]);
         visible_entities += 1;
         let dt = dxftype_name(e);
         let ly = e.common().layer.clone();
@@ -1122,17 +1123,20 @@ pub fn inspect_doc_rs_with_opts(
                     .trim()
                     .to_string();
                 if !txt.is_empty() {
-                    let (ox, oy) = text_anchor_ocs(t);
+                    let (raw_ox, raw_oy) = text_anchor_ocs(t);
+                    let (ox, oy) = if has_anno_xf { anno_mat.apply(raw_ox, raw_oy) } else { (raw_ox, raw_oy) };
                     let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
-                    let (cox, coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
+                    let (raw_cox, raw_coy) = text_entity_visual_center_ocs(t, &txt, &text_styles);
+                    let (cox, coy) = if has_anno_xf { anno_mat.apply(raw_cox, raw_coy) } else { (raw_cox, raw_coy) };
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     let vb = visual_corners_aabb_xf(
                         text_visual_corners_2d(t, &decode_ctx),
-                        None,
+                        anno_m6,
                         do_rot,
                         cos_a,
                         sin_a,
                     );
+                    let eff_h = if has_anno_xf { t.height * anno_mat.scale_est() } else { t.height };
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
@@ -1142,7 +1146,7 @@ pub fn inspect_doc_rs_with_opts(
                         etype: "TEXT".to_string(),
                         layer: ly,
                         aci,
-                        height: r2(t.height),
+                        height: r2(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
                     });
@@ -1155,20 +1159,23 @@ pub fn inspect_doc_rs_with_opts(
                     .resolve_entity_field_text(doc, m.common.xdictionary_handle, sfont)
                     .unwrap_or_else(|| decode_ctx.strip_mtext(&m.value, sfont));
                 if !txt.is_empty() {
-                    let (rx, ry) = if do_rot {
-                        rot_xy(m.insertion_point.x, m.insertion_point.y, cos_a, sin_a)
+                    let (ox, oy) = if has_anno_xf {
+                        anno_mat.apply(m.insertion_point.x, m.insertion_point.y)
                     } else {
                         (m.insertion_point.x, m.insertion_point.y)
                     };
-                    let (cox, coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
+                    let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
+                    let (raw_cox, raw_coy) = mtext_entity_visual_center_wcs(m, &txt, &text_styles);
+                    let (cox, coy) = if has_anno_xf { anno_mat.apply(raw_cox, raw_coy) } else { (raw_cox, raw_coy) };
                     let (rcx, rcy) = if do_rot { rot_xy(cox, coy, cos_a, sin_a) } else { (cox, coy) };
                     let vb = visual_corners_aabb_xf(
                         mtext_visual_corners_2d(m, &decode_ctx),
-                        None,
+                        anno_m6,
                         do_rot,
                         cos_a,
                         sin_a,
                     );
+                    let eff_h = if has_anno_xf { m.height * anno_mat.scale_est() } else { m.height };
                     texts.push(TextItem {
                         x: r2(rx),
                         y: r2(ry),
@@ -1178,7 +1185,7 @@ pub fn inspect_doc_rs_with_opts(
                         etype: "MTEXT".to_string(),
                         layer: ly,
                         aci,
-                        height: r2(m.height),
+                        height: r2(eff_h),
                         handle: Some(h_hex_str),
                         visual_bbox: vb,
                     });
@@ -2932,12 +2939,47 @@ pub fn apply_inspect_token_budget(
         "vertical_classes",
         "annotative_scale",
         "exploded_stroke_text",
+        "context_applied",
     ] {
         if cur_len(obj) <= max_bytes {
             break;
         }
         if obj.remove(opt_field).is_some() {
             pruned.push(opt_field.to_string());
+        }
+    }
+    // Never silently drop `"elicitation"` under tight token budgets; instead compact it to
+    // `{compact, question_ids, recommended}` (~120 bytes) so the agent still knows which
+    // ambiguities need confirmation while honoring `--budget-tokens`.
+    if cur_len(obj) > max_bytes {
+        if let Some(questions) = obj
+            .get("elicitation")
+            .and_then(|e| e.get("questions"))
+            .and_then(|q| q.as_array())
+        {
+            let mut ids = Vec::with_capacity(questions.len());
+            let mut rec = serde_json::Map::new();
+            for q in questions {
+                if let Some(id) = q.get("id").and_then(|v| v.as_str()) {
+                    ids.push(serde_json::Value::String(id.to_string()));
+                    if let Some(val) = q
+                        .get("recommended_option")
+                        .and_then(|r| r.get("value"))
+                        .cloned()
+                    {
+                        rec.insert(id.to_string(), val);
+                    }
+                }
+            }
+            obj.insert(
+                "elicitation".into(),
+                serde_json::json!({
+                    "compact": true,
+                    "question_ids": ids,
+                    "recommended": rec,
+                }),
+            );
+            pruned.push("elicitation_details".to_string());
         }
     }
     for map_field in ["layers_counts", "aci_counts", "entity_types"] {

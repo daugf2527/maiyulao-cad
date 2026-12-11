@@ -386,6 +386,93 @@ pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
     res.unwrap_or_default()
 }
 
+/// Compile a `PDF`/`DWF`/`DGN` `Underlay` entity through `acadrust::render::compile` (with
+/// host/underlay resource directory discovery) into 2D world strokes `(points, closed)` and
+/// filled contours. Falls back to the underlay's `world_clip_boundary()` if external PDF bytes
+/// are unavailable on disk so valid underlays are never silently dropped as unsupported.
+pub fn compile_underlay_primitives(
+    doc: &CadDocument,
+    underlay: &acadrust::entities::Underlay,
+    host_dir: Option<&std::path::Path>,
+) -> (Vec<(Vec<[f64; 2]>, bool)>, Vec<Vec<Vec<[f64; 2]>>>) {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut strokes_out: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+        let mut fills_out: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+
+        let mut single = CadDocument::new();
+        if let Some(def_obj) = doc.objects.get(&underlay.definition_handle) {
+            single
+                .objects
+                .insert(underlay.definition_handle, def_obj.clone());
+        }
+        let mut cloned = underlay.clone();
+        cloned.common.handle = Handle::NULL;
+        if single.add_entity(EntityType::Underlay(cloned)).is_ok() {
+            let mut opts = acadrust::render::CompileOptions::default();
+            opts.max_vertices = Some(MAX_EXPLODE_PRIMITIVES * 4);
+            if let Some(dir) = host_dir {
+                opts.resource_dirs.push(dir.to_path_buf());
+                for sub in ["underlays", "pdf", "assets", "xrefs"] {
+                    let candidate = dir.join(sub);
+                    if candidate.is_dir() {
+                        opts.resource_dirs.push(candidate);
+                    }
+                }
+            }
+            let scene = acadrust::render::compile(&single, &opts);
+            for stroke in scene.strokes {
+                if strokes_out.len() >= MAX_EXPLODE_PRIMITIVES {
+                    break;
+                }
+                if stroke.points.len() >= 2 {
+                    let pts: Vec<[f64; 2]> = stroke
+                        .points
+                        .into_iter()
+                        .filter(|p| p.x.is_finite() && p.y.is_finite())
+                        .map(|p| [p.x, p.y])
+                        .collect();
+                    if pts.len() >= 2 {
+                        strokes_out.push((pts, stroke.closed));
+                    }
+                }
+            }
+            for fill in scene.fills {
+                if fills_out.len() >= MAX_EXPLODE_PRIMITIVES {
+                    break;
+                }
+                let mut contours = Vec::new();
+                for tri in fill.triangles.chunks_exact(3) {
+                    let ring = vec![
+                        [tri[0].x, tri[0].y],
+                        [tri[1].x, tri[1].y],
+                        [tri[2].x, tri[2].y],
+                    ];
+                    if ring.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+                        contours.push(ring);
+                    }
+                }
+                if !contours.is_empty() {
+                    fills_out.push(contours);
+                }
+            }
+        }
+
+        if strokes_out.is_empty() && fills_out.is_empty() {
+            let boundary: Vec<[f64; 2]> = underlay
+                .world_clip_boundary()
+                .into_iter()
+                .filter(|p| p.x.is_finite() && p.y.is_finite())
+                .map(|p| [p.x, p.y])
+                .collect();
+            if boundary.len() >= 3 {
+                strokes_out.push((boundary, true));
+            }
+        }
+        (strokes_out, fills_out)
+    }));
+    res.unwrap_or_default()
+}
+
 #[inline]
 fn project_vec3(cam: &OrthoCamera3D, v: Vector3) -> Option<[f64; 2]> {
     if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {

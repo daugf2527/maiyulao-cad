@@ -2466,3 +2466,115 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wave1_to_wave4_surgical_truth_regressions() {
+    use acadrust::entities::{Dimension, DimensionAligned, Line, Viewport};
+    use acadrust::tables::Layer;
+    use acadrust::types::{Color, Vector3};
+
+    // 1. Wave 1: DXF $INSUNITS Decimeters MUST be code 14 (13 is Microns)
+    let (code, name, _, _, _) =
+        crate::detect_declared_unit_from_texts(["图中尺寸均以分米为单位"])
+            .expect("decimeters unit detected");
+    assert_eq!(code, 14, "Decimeters must map to DXF INSUNITS=14, not 13 (Microns)");
+    assert_eq!(name, "decimeters");
+
+    // 2. Wave 1: ByLayer 24-bit TrueColor MUST be preserved in RichSceneIR
+    let mut doc_rgb = CadDocument::new();
+    let mut tc_layer = Layer::new("TC_LAYER");
+    tc_layer.color = Color::Rgb { r: 12, g: 180, b: 240 };
+    doc_rgb.layers.add(tc_layer).unwrap();
+    let mut ln = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    ln.common.layer = "TC_LAYER".to_string();
+    ln.common.color = Color::ByLayer;
+    doc_rgb.add_entity(EntityType::Line(ln)).unwrap();
+    let rich_rgb = rich_ir::normalize::build_rich_scene_ir(
+        &doc_rgb,
+        std::path::Path::new("in_memory.dxf"),
+        "Model",
+        false,
+        None,
+    )
+    .expect("build rich_ir for truecolor layer");
+    assert!(
+        rich_rgb
+            .styles
+            .iter()
+            .any(|s| s.color == rich_ir::ResolvedColor::Rgb([12, 180, 240])),
+        "ByLayer 24-bit TrueColor was degraded to ACI!"
+    );
+
+    // 3. Wave 1: AEC structural drawing with untoleranced dims MUST ask seismic grade, NOT ISO 2768
+    let mut aec_scores = std::collections::BTreeMap::new();
+    aec_scores.insert("aec".to_string(), 0.85);
+    let aec_scene = cad_plugin_api::SceneSummaryView {
+        insunits: 4,
+        domain_scores: aec_scores,
+        calibrating_dim_stats: cad_plugin_api::CalibratedDimStats {
+            total_dims: 24,
+            has_untoleranced_dims: true,
+            has_general_tolerance_note: false,
+            has_concrete_grade_note: true,
+            has_seismic_grade_note: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let env = cad_plugin_api::diagnose_scene_ambiguities(
+        cad_plugin_api::VerbKind::Audit,
+        &aec_scene,
+        &cad_plugin_api::ProjectContext::default(),
+    )
+    .expect("structural drawing should trigger seismic elicitation");
+    assert_eq!(env.questions.len(), 1);
+    assert_eq!(env.questions[0].recommended_option.value, "二级");
+
+    // 4. Wave 1: ISO 286 j/J transition fits & composite GD&T 2nd row preservation
+    let j6 = crate::domains::mcad::solve_iso286_zone(25.0, "j6").expect("25j6");
+    assert!((j6.lower_dev_mm - (-0.004)).abs() < 1e-6);
+    assert!((j6.upper_dev_mm - 0.009).abs() < 1e-6);
+    let big_j7 = crate::domains::mcad::solve_iso286_zone(25.0, "J7").expect("25J7");
+    assert!((big_j7.upper_dev_mm - 0.012).abs() < 1e-6);
+    assert!((big_j7.lower_dev_mm - (-0.009)).abs() < 1e-6);
+    let gdt_rows =
+        crate::protocol::parse_gdt_tolerance_text(r"{\Fgdt;j}%%v%%c0.2%%vA%%vB\P%%v%%c0.05%%vA");
+    assert_eq!(gdt_rows.len(), 2, "composite GD&T second row must be preserved");
+    assert_eq!(gdt_rows[0].characteristic, gdt_rows[1].characteristic);
+    assert_eq!(gdt_rows[1].tolerance_value, Some(0.05));
+
+    // 5. Wave 2: Rotated PaperSpace viewport separates WCS view_target from DCS view_center
+    let mut vp = Viewport::default();
+    vp.center = Vector3::new(100.0, 200.0, 0.0);
+    vp.height = 50.0;
+    vp.view_height = 50.0;
+    vp.view_target = Vector3::new(10.0, 0.0, 0.0);
+    vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+    vp.twist_angle = std::f64::consts::FRAC_PI_2;
+    let m = crate::scene_ir::viewport_model_to_paper_mat(&vp);
+    let (px, py) = m.apply(10.0, 0.0);
+    assert!((px - 95.0).abs() < 1e-6 && (py - 200.0).abs() < 1e-6, "got ({px}, {py})");
+
+    // 6. Wave 1: AutoLISP Dimension type, 3-arg (equal a b fuzz), and dynamic scoping
+    let mut lisp_doc = CadDocument::new();
+    let da = DimensionAligned::default();
+    lisp_doc
+        .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(da))))
+        .unwrap();
+    let rep_dim = cad_sidecar::eval_autolisp(&lisp_doc, r#"(sslength (ssget "X" '((0 . "DIMENSION"))))"#)
+        .expect("ssget DIMENSION");
+    assert_eq!(rep_dim.value, cad_sidecar::LispValue::Int(1));
+    let rep_eq = cad_sidecar::eval_autolisp(&lisp_doc, "(equal 1.0 1.05 0.1)").expect("equal fuzz");
+    assert_eq!(rep_eq.value, cad_sidecar::LispValue::Bool(true));
+    let rep_dyn = cad_sidecar::eval_autolisp(
+        &lisp_doc,
+        "(defun inner () (+ x 5)) (defun outer (x) (inner)) (outer 37)",
+    )
+    .expect("dynamic scope");
+    assert_eq!(rep_dyn.value, cad_sidecar::LispValue::Int(42));
+
+    // 7. Wave 3: Shared image::codecs::jpeg encoder (no jpeg-encoder crate)
+    let rgb = vec![128u8; 16 * 16 * 3];
+    let jpg = crate::render::encode_rgb_jpeg(&rgb, 16, 16, 80).expect("jpeg encode");
+    assert!(jpg.starts_with(&[0xFF, 0xD8]) && jpg.ends_with(&[0xFF, 0xD9]));
+}

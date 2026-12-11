@@ -541,6 +541,16 @@ impl SceneMat2D {
     }
 
     #[inline]
+    pub fn is_identity(&self) -> bool {
+        (self.a - 1.0).abs() <= 1e-12
+            && self.b.abs() <= 1e-12
+            && self.c.abs() <= 1e-12
+            && (self.d - 1.0).abs() <= 1e-12
+            && self.tx.abs() <= 1e-12
+            && self.ty.abs() <= 1e-12
+    }
+
+    #[inline]
     pub fn det(&self) -> f64 {
         self.a * self.d - self.b * self.c
     }
@@ -2568,47 +2578,95 @@ struct ActiveClip<'a> {
     parent_mat: SceneMat2D,
 }
 
-/// Single shared annotative-scale visibility & placement-override evaluator consumed by
-/// `scene_ir`, `rich_ir`, and `inspect_engine`.
+/// Single shared annotative-scale visibility & full 2D affine placement-override evaluator
+/// consumed by `scene_ir`, `rich_ir`, and `inspect_engine`.
 ///
 /// Returns `None` when the entity is annotative and hidden at `active_scale_name`; otherwise
-/// returns `Some((dx, dy))` placement shift in entity space (`(0.0, 0.0)` for standard entities).
+/// returns `Some(SceneMat2D)` encoding the full per-scale override transform (`override_location`,
+/// `override_rotation`, and `override_scale_factor`) around the entity's base anchor point.
+#[inline]
+pub fn evaluate_entity_annotative_mat2d(
+    doc: &CadDocument,
+    e: &EntityType,
+    active_scale_name: &str,
+) -> Option<SceneMat2D> {
+    let c: &EntityCommon = e.common();
+    if c.xdictionary_handle.is_none() {
+        return Some(SceneMat2D::identity());
+    }
+    let anno = cad_enablers::evaluate_annotative_visibility_and_transform(doc, c, active_scale_name);
+    if !anno.is_annotative {
+        return Some(SceneMat2D::identity());
+    }
+    if !anno.visible {
+        return None;
+    }
+    let base_info: Option<((f64, f64), f64, (f64, f64))> = match e {
+        EntityType::Text(t) => Some(((t.insertion_point.x, t.insertion_point.y), t.rotation, (1.0, 1.0))),
+        EntityType::MText(m) => Some(((m.insertion_point.x, m.insertion_point.y), m.rotation, (1.0, 1.0))),
+        other if cad_kernel::is_insert(other) => {
+            let ins = cad_kernel::as_insert(other).unwrap();
+            Some((
+                (ins.insert_point.x, ins.insert_point.y),
+                ins.rotation,
+                (ins.x_scale(), ins.y_scale()),
+            ))
+        }
+        _ => None,
+    };
+    let Some(((bx, by), base_rot, (base_sx, base_sy))) = base_info else {
+        return Some(SceneMat2D::identity());
+    };
+    let (tx_target, ty_target) = anno
+        .override_location
+        .filter(|loc| loc[0].is_finite() && loc[1].is_finite())
+        .map(|loc| (loc[0], loc[1]))
+        .unwrap_or((bx, by));
+    let d_rot = anno
+        .override_rotation
+        .filter(|r| r.is_finite())
+        .map(|r| r - base_rot)
+        .unwrap_or(0.0);
+    let (rsx, rsy) = anno
+        .override_scale_factor
+        .filter(|sf| sf[0].is_finite() && sf[1].is_finite() && sf[0].abs() > 1e-9 && sf[1].abs() > 1e-9)
+        .map(|sf| {
+            let sx = if base_sx.abs() > 1e-9 { sf[0] / base_sx } else { sf[0] };
+            let sy = if base_sy.abs() > 1e-9 { sf[1] / base_sy } else { sf[1] };
+            (sx, sy)
+        })
+        .unwrap_or((1.0, 1.0));
+    let has_shift = (tx_target - bx).abs() > 1e-9 || (ty_target - by).abs() > 1e-9;
+    let has_rot = d_rot.abs() > 1e-9;
+    let has_scale = (rsx - 1.0).abs() > 1e-9 || (rsy - 1.0).abs() > 1e-9;
+    if !has_shift && !has_rot && !has_scale {
+        return Some(SceneMat2D::identity());
+    }
+    let cr = d_rot.cos();
+    let sr = d_rot.sin();
+    // M = T(target) * R(d_rot) * S(rsx, rsy) * T(-base)
+    let a = cr * rsx;
+    let b = -sr * rsy;
+    let c_m = sr * rsx;
+    let d = cr * rsy;
+    Some(SceneMat2D {
+        a,
+        b,
+        c: c_m,
+        d,
+        tx: tx_target - (a * bx + b * by),
+        ty: ty_target - (c_m * bx + d * by),
+    })
+}
+
+/// Backward-compatible wrapper returning only the `(dx, dy)` translation component.
 #[inline]
 pub fn evaluate_entity_annotative_shift(
     doc: &CadDocument,
     e: &EntityType,
     active_scale_name: &str,
 ) -> Option<(f64, f64)> {
-    let c: &EntityCommon = e.common();
-    if c.xdictionary_handle.is_none() {
-        return Some((0.0, 0.0));
-    }
-    let anno = cad_enablers::evaluate_annotative_visibility_and_transform(doc, c, active_scale_name);
-    if !anno.is_annotative {
-        return Some((0.0, 0.0));
-    }
-    if !anno.visible {
-        return None;
-    }
-    if let Some(ov_loc) = anno.override_location {
-        let base_loc = match e {
-            EntityType::Text(t) => Some((t.insertion_point.x, t.insertion_point.y)),
-            EntityType::MText(m) => Some((m.insertion_point.x, m.insertion_point.y)),
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                Some((ins.insert_point.x, ins.insert_point.y))
-            }
-            _ => None,
-        };
-        if let Some((bx, by)) = base_loc {
-            let dx = ov_loc[0] - bx;
-            let dy = ov_loc[1] - by;
-            if dx.is_finite() && dy.is_finite() && (dx.abs() > 1e-9 || dy.abs() > 1e-9) {
-                return Some((dx, dy));
-            }
-        }
-    }
-    Some((0.0, 0.0))
+    evaluate_entity_annotative_mat2d(doc, e, active_scale_name).map(|m| (m.tx, m.ty))
 }
 
 struct BuildCtx<'a> {
@@ -2713,22 +2771,15 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
 
-        // Annotative scale visibility & per-scale placement override via shared single helper.
+        // Annotative scale visibility & full 2D affine override via shared single helper.
         let mut eff_mat = mat;
-        let Some((anno_dx, anno_dy)) =
-            evaluate_entity_annotative_shift(self.doc, e, self.anno_active_scale_name.as_str())
+        let Some(anno_mat) =
+            evaluate_entity_annotative_mat2d(self.doc, e, self.anno_active_scale_name.as_str())
         else {
             return None;
         };
-        if anno_dx != 0.0 || anno_dy != 0.0 {
-            eff_mat = eff_mat.mul(&SceneMat2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                tx: anno_dx,
-                ty: anno_dy,
-            });
+        if !anno_mat.is_identity() {
+            eff_mat = eff_mat.mul(&anno_mat);
         }
 
         let handle = c.handle.value();

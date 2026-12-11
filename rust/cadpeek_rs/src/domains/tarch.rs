@@ -300,9 +300,51 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                // Same discipline for Proxy entities without DXF data: avoid 8-byte aligned blind
-                // scanning of DWG bit-streams so downstream AEC audit never receives hallucinated coords.
-                let _ = (&p.payload, &p.text_payload);
+                // Extract deterministic readable text payloads embedded in binary DWG proxy streams
+                // (without blind unaligned float scanning) so TianZheng axis bubbles, door/window
+                // tags, and elevation labels are preserved for downstream AEC semantics.
+                let mut text_bytes: Vec<u8> = Vec::new();
+                for rec in &p.text_payload.records {
+                    text_bytes.extend_from_slice(&rec.data);
+                }
+                let clean_label: Option<String> = if text_bytes.is_empty() {
+                    None
+                } else {
+                    let decoded = match std::str::from_utf8(&text_bytes) {
+                        Ok(s) => s.to_string(),
+                        Err(_) => encoding_rs::GB18030.decode(&text_bytes).0.into_owned(),
+                    };
+                    decoded
+                        .split(|c: char| c == '\0' || c == '\r' || c == '\n')
+                        .map(str::trim)
+                        .find(|s| {
+                            s.len() >= 2
+                                && s.len() <= 64
+                                && !s.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+                                && s.chars().any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                        })
+                        .map(str::to_string)
+                };
+                if clean_label.is_some() {
+                    entities.push(TarchDecodedEntity {
+                        handle,
+                        dxf_class: class_name.to_string(),
+                        kind,
+                        layer,
+                        has_proxy_graphics: has_gfx,
+                        decoded_from: "dwg_proxy_text_payload",
+                        experimental_heuristic: false,
+                        start: None,
+                        end: None,
+                        center: None,
+                        width: None,
+                        height: None,
+                        thickness: None,
+                        rotation_deg: None,
+                        label: clean_label,
+                    });
+                }
+                let _ = &p.payload;
             }
             _ => {}
         }
