@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "maiyulao-cad": {
+      "command": "maiyulao-cad",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

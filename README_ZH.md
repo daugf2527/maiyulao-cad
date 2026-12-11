@@ -210,6 +210,12 @@ claude plugin install maiyulao-cad@maiyulao-cad
 ```
 > 默认加载最精简高效的 7 大核心工具（`--profile core`）；如需开启垂直专业扩展工具，将参数改为 `["mcp", "--profile", "aec"]`、`"mcad"` 或 `"full"`。
 
+### Trae 一键导入（国内版 `Trae CN` / 国际版 `Trae`）
+- **Trae CN（国内版）**：点击或复制链接到浏览器地址栏回车即可拉起客户端导入：
+  `trae-cn://trae.ai-ide/mcp-import?type=stdio&name=maiyulao-cad&config=eyJjb21tYW5kIjoibWFpeXVsYW8tY2FkIiwiYXJncyI6WyJtY3AiXX0%3D`
+- **Trae（国际版）**：
+  `trae://trae.ai-ide/mcp-import?type=stdio&name=maiyulao-cad&config=eyJjb21tYW5kIjoibWFpeXVsYW8tY2FkIiwiYXJncyI6WyJtY3AiXX0%3D`
+
 ---
 
 ## 🛠️ 命令行与 SDK 实战速查
