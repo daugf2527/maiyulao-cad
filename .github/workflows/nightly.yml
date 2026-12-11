@@ -66,15 +66,10 @@ jobs:
           from pathlib import Path
           p = Path("Cargo.toml")
           txt = p.read_text(encoding="utf-8")
-          import re
-          new_txt, n = re.subn(
-              r'^acadrust\s*=\s*"[^"]+"',
-              'acadrust = { git = "https://github.com/hakanaktt/acadrust", branch = "main" }',
-              txt,
-              flags=re.MULTILINE,
-          )
-          assert n == 1, f"Expected 1 acadrust pin, replaced {n}"
-          p.write_text(new_txt, encoding="utf-8")
+          patch = '\n[patch.crates-io]\nacadrust = { git = "https://github.com/hakanaktt/acadrust", branch = "main" }\n'
+          if "[patch.crates-io]" not in txt:
+              txt = txt.rstrip() + "\n" + patch
+          p.write_text(txt, encoding="utf-8")
           PY
           cargo update -p acadrust
           cargo test --no-default-features --features cli

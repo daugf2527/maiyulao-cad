@@ -24,6 +24,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -159,24 +160,39 @@ def _run_json_verb(binary: str, args: list[str], timeout: int) -> tuple[bool, di
 
 
 def _rel_close(a: float | None, b: float | None, rel_tol: float = 1e-2, abs_tol: float = 1e-3) -> bool:
-    if a is None or b is None:
+    if a is None and b is None:
         return True
+    if a is None:
+        return math.isfinite(b) and abs(b) <= 1e-9
+    if b is None:
+        return math.isfinite(a) and abs(a) <= 1e-9
     if not (math.isfinite(a) and math.isfinite(b)):
         return False
     return abs(a - b) <= max(abs_tol, rel_tol * max(abs(a), abs(b)))
 
 
 def _extract_audit_net_area(audit_obj: dict[str, Any]) -> float | None:
-    for key in ("total_net_area", "net_area"):
+    for key in ("total_net_area_cad", "total_net_area", "net_area"):
         v = audit_obj.get(key)
-        if isinstance(v, (int, float)):
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
             return float(v)
     area_check = audit_obj.get("area_check") or audit_obj.get("area_summary")
     if isinstance(area_check, dict):
-        for key in ("total_net_area", "net_area"):
+        for key in ("total_net_area_cad", "total_net_area", "net_area"):
             v = area_check.get(key)
-            if isinstance(v, (int, float)):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return float(v)
+    return None
+
+
+def _extract_bbox_tuple(raw: Any) -> tuple[float, float, float, float] | None:
+    if isinstance(raw, dict):
+        vals = [raw.get(k) for k in ("xmin", "ymin", "xmax", "ymax")]
+        if all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in vals):
+            return (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))
+    elif isinstance(raw, (list, tuple)) and len(raw) == 4:
+        if all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in raw):
+            return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
     return None
 
 
@@ -191,11 +207,18 @@ def _eval_single_file(binary: str, path: Path, timeout: int) -> dict[str, Any]:
     ok_a, aud, err_a = _run_json_verb(
         binary, ["audit", fstr, "--layout", "Model", "--no-rotate", "--json"], timeout
     )
+    with tempfile.TemporaryDirectory(prefix="cad_eval_") as tmpdir:
+        render_jpg = Path(tmpdir) / "render.jpg"
+        ok_r, rend, err_r = _run_json_verb(
+            binary,
+            ["render", fstr, "-o", str(render_jpg), "--layout", "Model", "--no-rotate", "--max-px", "512", "--json"],
+            timeout,
+        )
 
-    crashed = not (ok_i and ok_m and ok_a)
+    crashed = not (ok_i and ok_m and ok_a and ok_r)
     errors = {
         k: v
-        for k, v in (("inspect", err_i), ("measure", err_m), ("audit", err_a))
+        for k, v in (("inspect", err_i), ("measure", err_m), ("audit", err_a), ("render", err_r))
         if v is not None
     }
 
@@ -204,6 +227,7 @@ def _eval_single_file(binary: str, path: Path, timeout: int) -> dict[str, Any]:
         ins = ins_root if isinstance(ins_root, dict) else {}
     meas = meas if isinstance(meas, dict) else {}
     aud = aud if isinstance(aud, dict) else {}
+    rend = rend if isinstance(rend, dict) else {}
 
     # Title block recall: explicit drawing_title / drawing_no OR non-empty drawing_title_candidate
     tb = ins.get("title_block") if isinstance(ins, dict) else None
@@ -222,25 +246,23 @@ def _eval_single_file(binary: str, path: Path, timeout: int) -> dict[str, Any]:
     has_verified_m2 = isinstance(verified_m2, (int, float)) and math.isfinite(verified_m2)
     has_header_m2 = isinstance(header_m2, (int, float)) and math.isfinite(header_m2)
 
-    # Cross-verb consistency between inspect, measure, and audit
+    # Cross-verb consistency between inspect, measure, audit, and render
     consistent = False
     if not crashed:
         m_net = meas.get("total_net_area")
         a_net = _extract_audit_net_area(aud)
-        m_net_f = float(m_net) if isinstance(m_net, (int, float)) else None
+        m_net_f = float(m_net) if isinstance(m_net, (int, float)) and not isinstance(m_net, bool) else None
         area_agree = _rel_close(m_net_f, a_net)
 
-        ins_bbox = ins.get("bbox") or ins.get("extents_bbox")
-        aud_bbox = aud.get("bbox")
-        bbox_agree = True
-        if isinstance(ins_bbox, dict) and isinstance(aud_bbox, dict):
-            for coord in ("xmin", "ymin", "xmax", "ymax"):
-                iv = ins_bbox.get(coord)
-                av = aud_bbox.get(coord)
-                if isinstance(iv, (int, float)) and isinstance(av, (int, float)):
-                    if not _rel_close(float(iv), float(av), rel_tol=1e-2, abs_tol=1e-2):
-                        bbox_agree = False
-                        break
+        ins_bb = _extract_bbox_tuple(ins.get("bbox") or ins.get("extents_bbox"))
+        rend_bb = _extract_bbox_tuple(rend.get("bbox"))
+        if ins_bb is not None and rend_bb is not None:
+            bbox_agree = all(
+                _rel_close(iv, rv, rel_tol=1e-2, abs_tol=1e-2)
+                for iv, rv in zip(ins_bb, rend_bb)
+            )
+        else:
+            bbox_agree = False
         consistent = area_agree and bbox_agree
 
     return {

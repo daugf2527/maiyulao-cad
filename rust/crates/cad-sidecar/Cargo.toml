@@ -1,6 +1,6 @@
 [package]
 name = "cad-sidecar"
-version = "0.1.0"
+version = "11.1.0"
 edition = "2021"
 license = "MIT"
 description = "L3 sidecar orchestration for maiyulao-cad: multi-sheet ProjectIR join, exploded stroke-OCR client, headless accoreconsole bridge, and pure-Rust read-only AutoLISP probe"

@@ -11,12 +11,15 @@ FROM rust:1.93-slim-bookworm AS builder
 
 WORKDIR /src
 COPY rust/cadpeek_rs /src/rust/cadpeek_rs
+COPY rust/crates /src/rust/crates
 
 WORKDIR /src/rust/cadpeek_rs
 RUN cargo build --release --no-default-features --features cli --bin maiyulao-cad \
     && strip target/release/maiyulao-cad
 
 FROM debian:bookworm-slim AS runtime
+
+LABEL io.modelcontextprotocol.server.name="io.github.daugf2527/maiyulao-cad"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \

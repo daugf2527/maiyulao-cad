@@ -26,9 +26,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrokeOcrConfig {
     /// Maximum real text entity count that still qualifies for the low-text heuristic.
-    /// Defaults to `2` (`text_entity_count == 0` or `< 3` when short strokes >= `min_short_strokes`).
+    /// Defaults to `2` (`text_entity_count <= 2` AND `total_short_strokes >= min_short_strokes`).
     pub max_text_entities: usize,
-    /// Minimum short strokes required when `0 < text_entity_count < 3`.
+    /// Minimum short strokes required (default `50`), including when `text_entity_count == 0`.
     pub min_short_strokes: usize,
     /// Optional explicit upper bound on stroke length; `None` computes an adaptive cutoff.
     pub max_stroke_length: Option<f64>,
@@ -158,7 +158,7 @@ pub fn detect_exploded_stroke_text(
     let mut text_entity_count = 0usize;
     let mut raw_segments: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
 
-    for entity in doc.entities() {
+    for entity in doc.model_space_entities() {
         match entity {
             EntityType::Text(t) => {
                 if !t.value.trim().is_empty() {
@@ -258,11 +258,11 @@ pub fn detect_exploded_stroke_text(
 
     let total_short_strokes = short_segments.len();
 
-    // Gate: only trigger when text_entity_count == 0, or text_entity_count <= max_text_entities (< 3)
-    // while total_short_strokes >= min_short_strokes (50).
-    let gate_open = (text_entity_count == 0 && total_short_strokes >= config.min_strokes_per_cluster)
-        || (text_entity_count <= config.max_text_entities
-            && total_short_strokes >= config.min_short_strokes);
+    // Gate: require text_entity_count <= max_text_entities (default 2) AND
+    // total_short_strokes >= min_short_strokes (default 50), even when text_entity_count == 0,
+    // so simple non-text shapes (e.g. a 4-line rectangle) never trigger false positives.
+    let gate_open = text_entity_count <= config.max_text_entities
+        && total_short_strokes >= config.min_short_strokes;
 
     if !gate_open {
         return ExplodedStrokeDiagnosis {
@@ -496,6 +496,42 @@ enum OcrRpcResultField {
     Wrapped { texts: Vec<RecoveredVirtualText> },
 }
 
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn inner_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("child guard already consumed")
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.inner_mut().try_wait()
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn disarm_on_exit(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// JSON-RPC stdio client for an external offline stroke-OCR sidecar process.
 #[derive(Debug, Clone)]
 pub struct StrokeOcrSidecarClient {
@@ -540,12 +576,14 @@ impl StrokeOcrSidecarClient {
             return Ok(Vec::new());
         }
 
-        let mut child = Command::new(&self.command)
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = ChildGuard::new(
+            Command::new(&self.command)
+                .args(&self.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
 
         let req = OcrRpcRequest {
             jsonrpc: "2.0",
@@ -556,17 +594,19 @@ impl StrokeOcrSidecarClient {
         let payload = serde_json::to_string(&req)
             .map_err(|e| StrokeOcrError::Protocol(format!("serialize request failed: {e}")))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = child.inner_mut().stdin.take() {
             stdin.write_all(payload.as_bytes())?;
             stdin.write_all(b"\n")?;
             stdin.flush()?;
         }
 
         let stdout = child
+            .inner_mut()
             .stdout
             .take()
             .ok_or_else(|| StrokeOcrError::Protocol("missing child stdout".to_string()))?;
         let stderr = child
+            .inner_mut()
             .stderr
             .take()
             .ok_or_else(|| StrokeOcrError::Protocol("missing child stderr".to_string()))?;
@@ -591,8 +631,7 @@ impl StrokeOcrSidecarClient {
         let line_result = match rx_out.recv_timeout(self.timeout) {
             Ok(res) => res,
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill_and_wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 return Err(StrokeOcrError::Timeout(self.timeout));
@@ -602,11 +641,11 @@ impl StrokeOcrSidecarClient {
         // Wait for child process exit within remaining timeout budget.
         let status = loop {
             if let Some(st) = child.try_wait()? {
+                child.disarm_on_exit();
                 break st;
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill_and_wait();
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 return Err(StrokeOcrError::Timeout(self.timeout));

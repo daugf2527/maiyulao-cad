@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use acadrust::sheet_set::SheetSetDatabase;
-use acadrust::{CadDocument, DwgReader, DxfReader, DxfReaderConfiguration, EntityType};
+use acadrust::{
+    CadDocument, DwgReadOptions, DwgReader, DxfReader, DxfReaderConfiguration, EntityType,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -345,8 +347,8 @@ fn load_cad_document(path: &Path) -> Result<CadDocument, ProjectGraphError> {
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "dwg" {
-        let mut reader =
-            DwgReader::from_file(path).map_err(|e| ProjectGraphError::CadParse {
+        let mut reader = DwgReader::from_file_with_options(path, DwgReadOptions::failsafe())
+            .map_err(|e| ProjectGraphError::CadParse {
                 path: path.to_path_buf(),
                 message: e.to_string(),
             })?;
@@ -410,7 +412,23 @@ fn extract_sheet(
     let mut native_tables = Vec::new();
     let mut insert_block_names = Vec::new();
 
-    for entity in doc.entities() {
+    let model_entities: Vec<&EntityType> = doc.model_space_entities().collect();
+    let paper_entities: Vec<&EntityType> = if model_entities.is_empty() {
+        doc.block_records
+            .iter()
+            .filter(|br| br.name.to_ascii_uppercase().starts_with("*PAPER_SPACE"))
+            .flat_map(|br| doc.entities_in_block(&br.name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sheet_entities: &[&EntityType] = if !model_entities.is_empty() {
+        &model_entities
+    } else {
+        &paper_entities
+    };
+
+    for &entity in sheet_entities {
         match entity {
             EntityType::Text(t) => {
                 let clean = t.value.trim().to_string();
@@ -697,27 +715,34 @@ fn infer_discipline(drawing_no: &str, title: &str) -> String {
 }
 
 fn classify_sheet_role(title: &str, texts: &[TextItem], has_native_table: bool) -> String {
-    let mut joined = title.to_ascii_uppercase();
+    let title_up = title.to_ascii_uppercase();
+    let mut joined = title_up.clone();
     for t in texts.iter().take(40) {
         joined.push(' ');
         joined.push_str(&t.text.to_ascii_uppercase());
     }
+    let has_schedule_kw = |s: &str| {
+        s.contains("门窗表")
+            || s.contains("DOOR SCHEDULE")
+            || s.contains("WINDOW SCHEDULE")
+            || s.contains("设备表")
+            || s.contains("EQUIPMENT SCHEDULE")
+            || s.contains("材料表")
+            || s.contains("SCHEDULE")
+            || s.contains("系统图")
+            || s.contains("SYSTEM DIAGRAM")
+    };
     if joined.contains("设计总说明") || joined.contains("GENERAL NOTES") || joined.contains("总说明")
     {
         "general_notes".to_string()
-    } else if has_native_table
-        || joined.contains("门窗表")
-        || joined.contains("DOOR SCHEDULE")
-        || joined.contains("WINDOW SCHEDULE")
-        || joined.contains("设备表")
-        || joined.contains("EQUIPMENT SCHEDULE")
-        || joined.contains("材料表")
-        || joined.contains("系统图")
-        || joined.contains("SYSTEM DIAGRAM")
-    {
+    } else if has_schedule_kw(&title_up) {
         "schedule".to_string()
+    } else if joined.contains("平面") || joined.contains("PLAN") || joined.contains("LAYOUT") {
+        "plan".to_string()
     } else if joined.contains("详图") || joined.contains("大样") || joined.contains("DETAIL") {
         "detail".to_string()
+    } else if has_native_table || has_schedule_kw(&joined) {
+        "schedule".to_string()
     } else {
         "plan".to_string()
     }
@@ -963,6 +988,19 @@ fn extract_global_params(sh: &ExtractedSheet, out: &mut Vec<GlobalDesignParam>) 
 }
 
 fn group_texts_into_rows(texts: &[TextItem]) -> Vec<Vec<&TextItem>> {
+    let mut heights: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height)
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .collect();
+    heights.sort_by(|a, b| a.total_cmp(b));
+    let median_height = if heights.is_empty() {
+        2.0
+    } else {
+        heights[heights.len() / 2].max(1e-3)
+    };
+    let max_x_gap = 25.0 * median_height;
+
     let mut rows: Vec<Vec<&TextItem>> = Vec::new();
     for item in texts {
         let tol = item.height.max(2.0) * 0.75;
@@ -975,10 +1013,25 @@ fn group_texts_into_rows(texts: &[TextItem]) -> Vec<Vec<&TextItem>> {
             rows.push(vec![item]);
         }
     }
-    for row in &mut rows {
+
+    let mut split_rows: Vec<Vec<&TextItem>> = Vec::with_capacity(rows.len());
+    for mut row in rows {
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut cur: Vec<&TextItem> = Vec::new();
+        for item in row {
+            if let Some(prev) = cur.last() {
+                if item.x - prev.x > max_x_gap {
+                    split_rows.push(cur);
+                    cur = Vec::new();
+                }
+            }
+            cur.push(item);
+        }
+        if !cur.is_empty() {
+            split_rows.push(cur);
+        }
     }
-    rows
+    split_rows
 }
 
 fn extract_schedule_definitions(sh: &ExtractedSheet, out: &mut Vec<ScheduleDefinition>) {
@@ -988,8 +1041,10 @@ fn extract_schedule_definitions(sh: &ExtractedSheet, out: &mut Vec<ScheduleDefin
             row_strings.push(r.clone());
         }
     }
-    for row in group_texts_into_rows(&sh.texts) {
-        row_strings.push(row.iter().map(|t| t.text.clone()).collect());
+    if sh.record.role == "schedule" {
+        for row in group_texts_into_rows(&sh.texts) {
+            row_strings.push(row.iter().map(|t| t.text.clone()).collect());
+        }
     }
 
     static RE_DOOR_WIN: OnceLock<Regex> = OnceLock::new();
@@ -1169,7 +1224,7 @@ fn extract_equipment_mentions(sh: &ExtractedSheet, out: &mut Vec<EquipmentMentio
         Regex::new(r"(?i)\b(\d+#[A-Za-z]{1,4}|[A-Za-z]{1,4}-\d{2,4}[A-Za-z]?)\b[^0-9A-Za-z\n]{0,12}(\d+(?:\.\d+)?\s*(?:kVA|kW|MVA|MW|kV|A|HP|RT|m3/h|kPa))")
             .expect("valid regex")
     });
-    let is_sched = sh.record.role == "schedule" || !sh.native_tables.is_empty();
+    let is_sched = sh.record.role == "schedule";
 
     let mut row_texts: Vec<String> = sh.texts.iter().map(|t| t.text.clone()).collect();
     for row in group_texts_into_rows(&sh.texts) {

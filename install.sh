@@ -80,7 +80,7 @@ lookup_builtin_sha256() {
       printf '%s' "1bd8521f1d3a6844c96eb697a351ca37c7408346ae094e696c5ec720c129a6d0"
       ;;
     v11.0.0:maiyulao-cad-v11.0.0-darwin-x86_64.tar.gz)
-      printf '%s' "a8f315588f23b61328eb45a911b2f9580f1dcd2b21c3182871c653e49c093ee6"
+      printf '%s' "a8f135588f23b61328eb45a911b2f9580f1dcd2b21c3182871c653e49c093ee6"
       ;;
     v11.0.0:maiyulao-cad-v11.0.0-linux-aarch64.tar.gz)
       printf '%s' "0f6331a0dc49430799b7b12baa0d51da6d50bdacae9cbcf43cf6704146707e1a"

@@ -226,16 +226,35 @@ pub fn build_accore_invocation(
         .filter(|s| !s.is_empty())
         .unwrap_or("dwg");
 
+    let trimmed_out_name = config.output_json_name.trim();
+    if trimmed_out_name.is_empty()
+        || trimmed_out_name == "."
+        || config.output_json_name.contains('/')
+        || config.output_json_name.contains('\\')
+        || config.output_json_name.contains("..")
+        || config.output_json_name.contains('\0')
+    {
+        return Err(AccoreBridgeError::UnsafeInput(format!(
+            "unsafe output_json_name '{}': must be a plain filename without '/', '\\', '..', or NUL",
+            config.output_json_name
+        )));
+    }
+
     let sandbox_dwg = sandbox_dir.join(format!("{stem}_sandbox.{ext}"));
     let canon_src = dwg_path.canonicalize().unwrap_or_else(|_| dwg_path.to_path_buf());
     let canon_sandbox_dir = sandbox_dir
         .canonicalize()
         .unwrap_or_else(|_| sandbox_dir.to_path_buf());
     let canon_dst = canon_sandbox_dir.join(format!("{stem}_sandbox.{ext}"));
-    if canon_src == canon_dst {
+    if sandbox_dwg == canon_src || canon_src == canon_dst {
         return Err(AccoreBridgeError::InvalidDwg(
             "sandbox copy path must not overwrite original DWG".to_string(),
         ));
+    }
+
+    // Remove any pre-existing file or symlink at sandbox_dwg so copy never writes through a symlink.
+    if std::fs::symlink_metadata(&sandbox_dwg).is_ok() {
+        std::fs::remove_file(&sandbox_dwg)?;
     }
 
     // Copy original drawing into isolated sandbox — original file is strictly read-only.
@@ -324,21 +343,58 @@ pub fn build_accore_invocation(
     })
 }
 
+struct AccoreChildGuard(Option<std::process::Child>);
+
+impl AccoreChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn inner_mut(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("child guard already consumed")
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.inner_mut().try_wait()
+    }
+
+    fn kill_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = self.0.take().expect("child guard already consumed");
+        let _ = child.kill();
+        child.wait()
+    }
+
+    fn disarm_on_exit(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AccoreChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Execute a staged [`AccoreInvocation`] with strict timeout & kill-on-timeout protection,
 /// then parse the resulting JSON dump (from `expected_output_json` or stdout JSON fallback).
 pub fn execute_accore_invocation(
     invocation: &AccoreInvocation,
     timeout: Duration,
 ) -> Result<AccoreExecutionResult, AccoreBridgeError> {
-    let mut child = Command::new(&invocation.program)
-        .args(&invocation.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = AccoreChildGuard::new(
+        Command::new(&invocation.program)
+            .args(&invocation.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let mut stdout_pipe = child.inner_mut().stdout.take();
+    let mut stderr_pipe = child.inner_mut().stderr.take();
 
     let out_thread = thread::spawn(move || {
         let mut s = String::new();
@@ -359,12 +415,12 @@ pub fn execute_accore_invocation(
     let mut timed_out = false;
     let exit_status = loop {
         if let Some(status) = child.try_wait()? {
+            child.disarm_on_exit();
             break status;
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            break child.wait()?;
+            break child.kill_and_wait()?;
         }
         thread::sleep(Duration::from_millis(10));
     };

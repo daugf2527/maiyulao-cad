@@ -312,20 +312,36 @@ fn test_stroke_ocr_detects_exploded_text_when_text_count_zero() {
     add_line(&mut doc, 400.0, 300.0, 0.0, 300.0, "BORDER", Color::ByLayer);
     add_line(&mut doc, 0.0, 300.0, 0.0, 0.0, "BORDER", Color::ByLayer);
 
-    // Horizontal reading line of 6 exploded vector glyphs (height=5, width=3.5, spacing=5.5)
-    for i in 0..6 {
+    // Horizontal reading line of 13 exploded vector glyphs (height=5, width=3.5, spacing=5.5) => 52 strokes >= 50
+    for i in 0..13 {
         add_exploded_glyph(&mut doc, 50.0 + (i as f64) * 5.5, 120.0, 3.5, 5.0);
     }
 
     let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
     assert!(diag.exploded_stroke_text_detected);
     assert_eq!(diag.text_entity_count, 0);
-    assert_eq!(diag.total_short_strokes, 24);
+    assert_eq!(diag.total_short_strokes, 52);
     assert_eq!(diag.candidate_text_rois.len(), 1);
     let roi = &diag.candidate_text_rois[0];
     assert_eq!(roi.orientation, "horizontal");
-    assert_eq!(roi.glyph_cluster_count, 6);
-    assert!(roi.bbox[0] <= 50.1 && roi.bbox[2] >= 80.5);
+    assert_eq!(roi.glyph_cluster_count, 13);
+    assert!(roi.bbox[0] <= 50.1 && roi.bbox[2] >= 119.0);
+}
+
+#[test]
+fn test_stroke_ocr_ignores_single_box_when_text_count_zero() {
+    let mut doc = CadDocument::new();
+    // Single 4-line 10x10 rectangle with 0 TEXT entities must NOT trigger false positive
+    add_line(&mut doc, 0.0, 0.0, 10.0, 0.0, "0", Color::ByLayer);
+    add_line(&mut doc, 10.0, 0.0, 10.0, 10.0, "0", Color::ByLayer);
+    add_line(&mut doc, 10.0, 10.0, 0.0, 10.0, "0", Color::ByLayer);
+    add_line(&mut doc, 0.0, 10.0, 0.0, 0.0, "0", Color::ByLayer);
+
+    let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
+    assert!(!diag.exploded_stroke_text_detected);
+    assert_eq!(diag.text_entity_count, 0);
+    assert_eq!(diag.total_short_strokes, 4);
+    assert!(diag.candidate_text_rois.is_empty());
 }
 
 #[test]
@@ -362,7 +378,7 @@ fn test_stroke_ocr_triggers_when_low_text_and_many_short_strokes() {
 #[test]
 fn test_stroke_ocr_sidecar_stdio_jsonrpc_roundtrip() {
     let mut doc = CadDocument::new();
-    for i in 0..4 {
+    for i in 0..13 {
         add_exploded_glyph(&mut doc, 20.0 + (i as f64) * 5.5, 40.0, 3.5, 5.0);
     }
     let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
@@ -396,7 +412,7 @@ print(json.dumps({"jsonrpc": "2.0", "id": req.get("id", 1), "results": results})
 #[test]
 fn test_stroke_ocr_sidecar_timeout_kills_hung_process() {
     let mut doc = CadDocument::new();
-    for i in 0..3 {
+    for i in 0..13 {
         add_exploded_glyph(&mut doc, 20.0 + (i as f64) * 5.5, 40.0, 3.5, 5.0);
     }
     let diag = detect_exploded_stroke_text(&doc, &StrokeOcrConfig::default());
@@ -730,4 +746,205 @@ fn test_lisp_step_budget_terminates_infinite_loop_and_blocks_io() {
 
     let err_mut = eval_autolisp(&doc, "(entdel nil)").expect_err("entdel must be blocked");
     assert!(matches!(err_mut, LispError::ForbiddenOperation(_)));
+}
+
+fn add_entity_to_uninserted_block(doc: &mut CadDocument, block_name: &str, ent: EntityType) {
+    if doc.block_records.get(block_name).is_none() {
+        let _ = doc.block_records.add(BlockRecord::new(block_name));
+    }
+    let h = doc.add_entity(ent).expect("add entity");
+    if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+        ms.entity_handles.retain(|x| *x != h);
+    }
+    if let Some(br) = doc.block_records.get_mut(block_name) {
+        br.entity_handles.push(h);
+    }
+}
+
+#[test]
+fn test_lisp_overflow_vectors_and_uninserted_block_exclusion() {
+    // 1. Uninserted BLOCK entities must NOT leak into LispSandbox ssget/entget
+    let mut doc = build_lisp_test_doc();
+    let mut hidden_line = Line::from_coords(0.0, 0.0, 0.0, 999.0, 0.0, 0.0);
+    hidden_line.common.layer = "HIDDEN_BLOCK_LAYER".to_string();
+    add_entity_to_uninserted_block(&mut doc, "UNINSERTED_TEMPLATE", EntityType::Line(hidden_line));
+
+    let rep_hidden = eval_autolisp(&doc, r#"(ssget "X" '((8 . "HIDDEN_BLOCK_LAYER")))"#)
+        .expect("ssget on hidden layer");
+    assert_eq!(rep_hidden.value, LispValue::Nil);
+
+    // 2. Vector A (Parser nesting): deep parens, quotes, and ssget -4 filter nesting
+    let parens = "(".repeat(25_000);
+    let err_parens = eval_autolisp(&doc, &parens).expect_err("deep parens must fail cleanly");
+    assert_eq!(err_parens, LispError::CallDepthExceeded(256));
+
+    let quotes = "'".repeat(25_000);
+    let err_quotes = eval_autolisp(&doc, &quotes).expect_err("deep quotes must fail cleanly");
+    assert_eq!(err_quotes, LispError::CallDepthExceeded(256));
+
+    let deep_or = format!(
+        "(ssget \"X\" '({}{}))",
+        "(-4 . \"<OR\") ".repeat(300),
+        "(-4 . \"OR>\") ".repeat(300)
+    );
+    let err_ssget = eval_autolisp(&doc, &deep_or).expect_err("deep ssget filter must fail cleanly");
+    assert_eq!(err_ssget, LispError::CallDepthExceeded(256));
+
+    // 3. Vector B (eval built-in nesting): 200-deep (+ 1 ...) hits CallDepthExceeded(128);
+    //    15,000-deep (+ 1 ...) returns CallDepthExceeded cleanly without stack overflow.
+    let mut expr_200 = "0".to_string();
+    for _ in 0..200 {
+        expr_200 = format!("(+ 1 {expr_200})");
+    }
+    let err_eval_200 = eval_autolisp(&doc, &expr_200).expect_err("200-deep eval must fail cleanly");
+    assert_eq!(err_eval_200, LispError::CallDepthExceeded(128));
+
+    let expr_15k = format!("{}0{}", "(+ 1 ".repeat(15_000), ")".repeat(15_000));
+    let err_eval_15k = eval_autolisp(&doc, &expr_15k).expect_err("15k-deep eval must fail cleanly");
+    assert!(matches!(err_eval_15k, LispError::CallDepthExceeded(_)));
+
+    // 4. Vector C (LispValue::Cons iterative Drop/Clone/PartialEq/Display/Debug on 2MB stack)
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let doc_inner = build_lisp_test_doc();
+            let cfg = LispConfig {
+                max_eval_steps: 500_000,
+                max_call_depth: 128,
+            };
+            let prog = r#"
+                (setq x nil)
+                (setq i 0)
+                (while (< i 16000)
+                  (setq x (cons 1 x))
+                  (setq i (+ i 1))
+                )
+                (list (= x x) x)
+            "#;
+            let rep = eval_autolisp_with_config(&doc_inner, prog, cfg).expect("16k cons list");
+            let pair = rep.value.to_vec().expect("pair vec");
+            assert!(pair[0].is_truthy());
+            let list_val = &pair[1];
+            let cloned = list_val.clone();
+            assert_eq!(list_val, &cloned);
+            let disp = format!("{}", list_val);
+            assert!(disp.starts_with("(1 1 "));
+            let dbg = format!("{:?}", list_val);
+            assert!(dbg.starts_with("Cons(Int(1)"));
+            let js = list_val.to_json();
+            assert_eq!(js.as_array().map(|a| a.len()), Some(16_000));
+        })
+        .expect("spawn 2MB stack thread");
+    handle.join().expect("2MB stack thread must not overflow");
+}
+
+#[test]
+fn test_project_graph_floor_plan_with_table_and_x_gap_and_uninserted_block() {
+    // Schedule sheet defining M1021 qty = 2
+    let mut sched = CadDocument::new();
+    add_text(&mut sched, "图号: A-01", 800.0, 20.0, 5.0, "TB");
+    add_text(&mut sched, "图名: 门窗表", 800.0, 40.0, 8.0, "TB");
+    let sched_tbl = TableBuilder::new(2, 3)
+        .cell_text(0, 0, "编号")
+        .cell_text(0, 1, "洞口尺寸")
+        .cell_text(0, 2, "数量")
+        .cell_text(1, 0, "M1021")
+        .cell_text(1, 1, "1000x2100")
+        .cell_text(1, 2, "2")
+        .build();
+    sched
+        .add_entity(EntityType::Table(Box::new(sched_tbl)))
+        .expect("sched table");
+    // Add an unrelated text 50m away at same Y in sched to ensure horizontal X-gap split works
+    add_text(&mut sched, "M1521", 50.0, 300.0, 4.0, "SCHED");
+    add_text(&mut sched, "1800x2400", 50_000.0, 300.0, 4.0, "SCHED");
+
+    // Plan sheet A-02_floor1_plan.dxf with "一层平面图" + 2 M1021 doors + 1 native Table + uninserted block
+    let mut plan = CadDocument::new();
+    add_text(&mut plan, "图号: A-02", 800.0, 20.0, 5.0, "TB");
+    add_text(&mut plan, "图名: 一层平面图", 800.0, 40.0, 8.0, "TB");
+    add_text(&mut plan, "M1021", 100.0, 100.0, 3.0, "DOOR");
+    add_text(&mut plan, "M1021", 200.0, 100.0, 3.0, "DOOR");
+    let small_tbl = TableBuilder::new(2, 2)
+        .cell_text(0, 0, "图例")
+        .cell_text(0, 1, "说明")
+        .cell_text(1, 0, "防火区")
+        .cell_text(1, 1, "一区")
+        .build();
+    plan.add_entity(EntityType::Table(Box::new(small_tbl)))
+        .expect("plan small table");
+
+    let mut ghost_door = Text::new();
+    ghost_door.value = "M1021".to_string();
+    ghost_door.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+    ghost_door.height = 3.0;
+    add_entity_to_uninserted_block(&mut plan, "UNUSED_DOOR_TEMPLATE", EntityType::Text(ghost_door));
+
+    let graph = ProjectGraph::from_documents(&[
+        ("A-01_schedule.dxf", &sched),
+        ("A-02_floor1_plan.dxf", &plan),
+    ]);
+    let plan_rec = graph
+        .sheets
+        .iter()
+        .find(|s| s.drawing_no == "A-02")
+        .expect("A-02 sheet");
+    assert_eq!(plan_rec.role, "plan");
+    assert_eq!(graph.plan_tag_counts.get("M1021"), Some(&2));
+    assert!(
+        !graph
+            .schedule_definitions
+            .iter()
+            .any(|d| d.tag == "M1521" && d.width_mm == Some(1800.0)),
+        "X-gap > 25*median_height must split unrelated row texts"
+    );
+    assert!(
+        !graph
+            .cross_sheet_contradictions
+            .iter()
+            .any(|c| c.tag == "M1021"),
+        "2 doors on plan matching qty=2 in schedule must produce zero contradictions"
+    );
+}
+
+#[test]
+fn test_accore_bridge_rejects_bad_output_name_and_unlinks_symlink() {
+    let dir = make_temp_dir("cad_sidecar_accore_sec");
+    let orig_dwg = dir.join("orig.dwg");
+    std::fs::write(&orig_dwg, b"ORIG_BYTES").expect("write orig");
+
+    let sandbox_dir = dir.join("sb");
+    std::fs::create_dir_all(&sandbox_dir).expect("mkdir sb");
+
+    // 1. Reject unsafe output_json_name
+    for bad_name in ["../evil.json", "sub/out.json", "sub\\out.json", "bad\0.json", ""] {
+        let cfg = AccoreBridgeConfig {
+            output_json_name: bad_name.to_string(),
+            ..AccoreBridgeConfig::default()
+        };
+        let err = build_accore_invocation(&cfg, &orig_dwg, &[], &[], &sandbox_dir)
+            .expect_err("must reject unsafe output_json_name");
+        assert!(matches!(err, AccoreBridgeError::UnsafeInput(_)));
+    }
+
+    // 2. Pre-existing symlink at sandbox_dwg must be unlinked, never overwriting symlink target
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.dwg");
+        std::fs::write(&victim, b"DO_NOT_TOUCH").expect("write victim");
+        let pre_sandbox_dwg = sandbox_dir.join("orig_sandbox.dwg");
+        std::os::unix::fs::symlink(&victim, &pre_sandbox_dwg).expect("plant symlink");
+
+        let cfg = AccoreBridgeConfig::default();
+        let inv = build_accore_invocation(&cfg, &orig_dwg, &[], &[], &sandbox_dir)
+            .expect("build invocation");
+        assert_eq!(std::fs::read(&victim).expect("read victim"), b"DO_NOT_TOUCH");
+        assert_eq!(std::fs::read(&inv.sandbox_dwg).expect("read copy"), b"ORIG_BYTES");
+        assert!(!std::fs::symlink_metadata(&inv.sandbox_dwg)
+            .expect("meta")
+            .file_type()
+            .is_symlink());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

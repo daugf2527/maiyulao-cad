@@ -65,8 +65,10 @@ impl fmt::Display for LispError {
 
 impl std::error::Error for LispError {}
 
+/// Hard nesting cap for S-expression and `ssget` filter parsers to prevent stack overflow.
+const MAX_PARSE_DEPTH: usize = 256;
+
 /// Runtime value in the AutoLISP sandbox.
-#[derive(Debug, Clone, PartialEq)]
 pub enum LispValue {
     Nil,
     Bool(bool),
@@ -82,6 +84,297 @@ pub enum LispValue {
         locals: Vec<String>,
         body: Vec<LispValue>,
     },
+}
+
+impl Drop for LispValue {
+    fn drop(&mut self) {
+        match self {
+            LispValue::Cons(head, tail)
+                if matches!(&**head, LispValue::Nil) && matches!(&**tail, LispValue::Nil) =>
+            {
+                return;
+            }
+            LispValue::Lambda { body, .. } if body.is_empty() => return,
+            LispValue::Cons(_, _) | LispValue::Lambda { .. } => {}
+            _ => return,
+        }
+        let root = std::mem::replace(self, LispValue::Nil);
+        let mut stack = vec![root];
+        while let Some(mut node) = stack.pop() {
+            match node {
+                LispValue::Cons(ref mut head, ref mut tail) => {
+                    let h = std::mem::replace(&mut **head, LispValue::Nil);
+                    let t = std::mem::replace(&mut **tail, LispValue::Nil);
+                    if matches!(h, LispValue::Cons(_, _) | LispValue::Lambda { .. }) {
+                        stack.push(h);
+                    }
+                    if matches!(t, LispValue::Cons(_, _) | LispValue::Lambda { .. }) {
+                        stack.push(t);
+                    }
+                }
+                LispValue::Lambda { ref mut body, .. } => {
+                    for item in body.drain(..) {
+                        if matches!(item, LispValue::Cons(_, _) | LispValue::Lambda { .. }) {
+                            stack.push(item);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Clone for LispValue {
+    fn clone(&self) -> Self {
+        enum Task<'a> {
+            Visit(&'a LispValue),
+            BuildCons,
+            BuildLambda {
+                params: Vec<String>,
+                locals: Vec<String>,
+                body_len: usize,
+            },
+        }
+
+        match self {
+            Self::Nil => return Self::Nil,
+            Self::Bool(b) => return Self::Bool(*b),
+            Self::Int(i) => return Self::Int(*i),
+            Self::Real(r) => return Self::Real(*r),
+            Self::Str(s) => return Self::Str(s.clone()),
+            Self::Symbol(s) => return Self::Symbol(s.clone()),
+            Self::EntityName(e) => return Self::EntityName(*e),
+            Self::SelectionSet(s) => return Self::SelectionSet(s.clone()),
+            Self::Cons(_, _) | Self::Lambda { .. } => {}
+        }
+
+        let mut tasks = vec![Task::Visit(self)];
+        let mut results: Vec<LispValue> = Vec::new();
+
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(val) => match val {
+                    Self::Nil => results.push(Self::Nil),
+                    Self::Bool(b) => results.push(Self::Bool(*b)),
+                    Self::Int(i) => results.push(Self::Int(*i)),
+                    Self::Real(r) => results.push(Self::Real(*r)),
+                    Self::Str(s) => results.push(Self::Str(s.clone())),
+                    Self::Symbol(s) => results.push(Self::Symbol(s.clone())),
+                    Self::EntityName(e) => results.push(Self::EntityName(*e)),
+                    Self::SelectionSet(s) => results.push(Self::SelectionSet(s.clone())),
+                    Self::Cons(a, b) => {
+                        tasks.push(Task::BuildCons);
+                        tasks.push(Task::Visit(b));
+                        tasks.push(Task::Visit(a));
+                    }
+                    Self::Lambda { params, locals, body } => {
+                        tasks.push(Task::BuildLambda {
+                            params: params.clone(),
+                            locals: locals.clone(),
+                            body_len: body.len(),
+                        });
+                        for item in body.iter().rev() {
+                            tasks.push(Task::Visit(item));
+                        }
+                    }
+                },
+                Task::BuildCons => {
+                    let tail = results.pop().expect("tail");
+                    let head = results.pop().expect("head");
+                    results.push(Self::Cons(Box::new(head), Box::new(tail)));
+                }
+                Task::BuildLambda {
+                    params,
+                    locals,
+                    body_len,
+                } => {
+                    let start = results.len() - body_len;
+                    let body = results.drain(start..).collect();
+                    results.push(Self::Lambda {
+                        params,
+                        locals,
+                        body,
+                    });
+                }
+            }
+        }
+
+        results.pop().expect("root result")
+    }
+}
+
+impl PartialEq for LispValue {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (Self::Nil, Self::Nil) => {}
+                (Self::Bool(x), Self::Bool(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::Int(x), Self::Int(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::Real(x), Self::Real(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::Str(x), Self::Str(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::Symbol(x), Self::Symbol(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::EntityName(x), Self::EntityName(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::SelectionSet(x), Self::SelectionSet(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (Self::Cons(a1, a2), Self::Cons(b1, b2)) => {
+                    stack.push((a2, b2));
+                    stack.push((a1, b1));
+                }
+                (
+                    Self::Lambda {
+                        params: p1,
+                        locals: l1,
+                        body: b1,
+                    },
+                    Self::Lambda {
+                        params: p2,
+                        locals: l2,
+                        body: b2,
+                    },
+                ) => {
+                    if p1 != p2 || l1 != l2 || b1.len() != b2.len() {
+                        return false;
+                    }
+                    for (x, y) in b1.iter().zip(b2.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for LispValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Task<'a> {
+            Val(&'a LispValue),
+            Lit(&'static str),
+        }
+        let mut stack = vec![Task::Val(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Lit(s) => f.write_str(s)?,
+                Task::Val(v) => match v {
+                    Self::Nil => f.write_str("Nil")?,
+                    Self::Bool(b) => write!(f, "Bool({b})")?,
+                    Self::Int(i) => write!(f, "Int({i})")?,
+                    Self::Real(r) => write!(f, "Real({r:?})")?,
+                    Self::Str(s) => write!(f, "Str({s:?})")?,
+                    Self::Symbol(s) => write!(f, "Symbol({s:?})")?,
+                    Self::EntityName(e) => write!(f, "EntityName({e})")?,
+                    Self::SelectionSet(ids) => write!(f, "SelectionSet({ids:?})")?,
+                    Self::Cons(a, b) => {
+                        f.write_str("Cons(")?;
+                        stack.push(Task::Lit(")"));
+                        stack.push(Task::Val(b));
+                        stack.push(Task::Lit(", "));
+                        stack.push(Task::Val(a));
+                    }
+                    Self::Lambda {
+                        params,
+                        locals,
+                        body,
+                    } => {
+                        write!(
+                            f,
+                            "Lambda {{ params: {params:?}, locals: {locals:?}, body: ["
+                        )?;
+                        stack.push(Task::Lit("] }"));
+                        for (idx, item) in body.iter().enumerate().rev() {
+                            stack.push(Task::Val(item));
+                            if idx > 0 {
+                                stack.push(Task::Lit(", "));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for LispValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Task<'a> {
+            Val(&'a LispValue),
+            Lit(&'static str),
+        }
+        let mut stack = vec![Task::Val(self)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Lit(s) => f.write_str(s)?,
+                Task::Val(v) => match v {
+                    Self::Nil | Self::Bool(false) => f.write_str("nil")?,
+                    Self::Bool(true) => f.write_str("T")?,
+                    Self::Int(i) => write!(f, "{i}")?,
+                    Self::Real(r) => write!(f, "{r}")?,
+                    Self::Str(s) => write!(f, "{s:?}")?,
+                    Self::Symbol(s) => f.write_str(s)?,
+                    Self::EntityName(e) => write!(f, "<Entity:{e}>")?,
+                    Self::SelectionSet(ids) => write!(f, "<SelectionSet:{}>", ids.len())?,
+                    Self::Lambda { params, .. } => write!(f, "<Lambda:{params:?}>")?,
+                    Self::Cons(_, _) => {
+                        let mut items = Vec::new();
+                        let mut cur = v;
+                        let tail = loop {
+                            match cur {
+                                Self::Cons(h, t) => {
+                                    items.push(h.as_ref());
+                                    cur = t.as_ref();
+                                }
+                                other => break other,
+                            }
+                        };
+                        f.write_str("(")?;
+                        stack.push(Task::Lit(")"));
+                        if !matches!(tail, Self::Nil) {
+                            stack.push(Task::Val(tail));
+                            stack.push(Task::Lit(" . "));
+                        }
+                        for (idx, item) in items.iter().enumerate().rev() {
+                            stack.push(Task::Val(item));
+                            if idx > 0 {
+                                stack.push(Task::Lit(" "));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
 }
 
 impl LispValue {
@@ -151,24 +444,67 @@ impl LispValue {
 
     /// Convert a [`LispValue`] into a JSON representation for structured downstream consumption.
     pub fn to_json(&self) -> serde_json::Value {
-        match self {
-            LispValue::Nil => serde_json::Value::Null,
-            LispValue::Bool(b) => serde_json::Value::Bool(*b),
-            LispValue::Int(i) => serde_json::json!(i),
-            LispValue::Real(r) => serde_json::json!(r),
-            LispValue::Str(s) => serde_json::json!(s),
-            LispValue::Symbol(s) => serde_json::json!(s),
-            LispValue::EntityName(idx) => serde_json::json!({ "ename_index": idx }),
-            LispValue::SelectionSet(ids) => serde_json::json!({ "selection_set": ids }),
-            LispValue::Lambda { params, .. } => serde_json::json!({ "lambda_params": params }),
-            LispValue::Cons(a, b) => {
-                if let Ok(items) = self.to_vec() {
-                    serde_json::Value::Array(items.iter().map(LispValue::to_json).collect())
-                } else {
-                    serde_json::json!([a.to_json(), b.to_json()])
+        enum Task<'a> {
+            Visit(&'a LispValue),
+            BuildArray(usize),
+        }
+        let mut tasks = vec![Task::Visit(self)];
+        let mut results: Vec<serde_json::Value> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(v) => match v {
+                    LispValue::Nil => results.push(serde_json::Value::Null),
+                    LispValue::Bool(b) => results.push(serde_json::Value::Bool(*b)),
+                    LispValue::Int(i) => results.push(serde_json::json!(i)),
+                    LispValue::Real(r) => results.push(serde_json::json!(r)),
+                    LispValue::Str(s) => results.push(serde_json::json!(s)),
+                    LispValue::Symbol(s) => results.push(serde_json::json!(s)),
+                    LispValue::EntityName(idx) => {
+                        results.push(serde_json::json!({ "ename_index": idx }))
+                    }
+                    LispValue::SelectionSet(ids) => {
+                        results.push(serde_json::json!({ "selection_set": ids }))
+                    }
+                    LispValue::Lambda { params, .. } => {
+                        results.push(serde_json::json!({ "lambda_params": params }))
+                    }
+                    LispValue::Cons(a, b) => {
+                        let mut elems = Vec::new();
+                        let mut cur = v;
+                        let mut is_proper = false;
+                        loop {
+                            match cur {
+                                LispValue::Cons(h, t) => {
+                                    elems.push(h.as_ref());
+                                    cur = t.as_ref();
+                                }
+                                LispValue::Nil => {
+                                    is_proper = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if is_proper {
+                            tasks.push(Task::BuildArray(elems.len()));
+                            for elem in elems.into_iter().rev() {
+                                tasks.push(Task::Visit(elem));
+                            }
+                        } else {
+                            tasks.push(Task::BuildArray(2));
+                            tasks.push(Task::Visit(b));
+                            tasks.push(Task::Visit(a));
+                        }
+                    }
+                },
+                Task::BuildArray(len) => {
+                    let start = results.len() - len;
+                    let arr = results.drain(start..).collect();
+                    results.push(serde_json::Value::Array(arr));
                 }
             }
         }
+        results.pop().unwrap_or(serde_json::Value::Null)
     }
 }
 
@@ -211,7 +547,7 @@ pub fn eval_autolisp_with_config(
 
 impl<'a> LispSandbox<'a> {
     pub fn new(doc: &'a CadDocument, config: LispConfig) -> Self {
-        let entities: Vec<&'a EntityType> = doc.entities().collect();
+        let entities: Vec<&'a EntityType> = doc.model_space_entities().collect();
         let mut globals = BTreeMap::new();
         globals.insert("PI".to_string(), LispValue::Real(std::f64::consts::PI));
         globals.insert("T".to_string(), LispValue::Bool(true));
@@ -235,8 +571,10 @@ impl<'a> LispSandbox<'a> {
         let exprs = parse_program(source)?;
         let mut last = LispValue::Nil;
         let mut env = BTreeMap::new();
-        for expr in &exprs {
-            last = self.eval(expr, &mut env)?;
+        let len = exprs.len();
+        for (idx, expr) in exprs.iter().enumerate() {
+            let need_value = idx + 1 == len;
+            last = self.eval_with_mode(expr, &mut env, need_value)?;
         }
         Ok(last)
     }
@@ -276,10 +614,53 @@ impl<'a> LispSandbox<'a> {
         }
     }
 
+    fn take_var(&mut self, name: &str, locals: &mut BTreeMap<String, LispValue>) -> LispValue {
+        if name == "NIL" {
+            return LispValue::Nil;
+        }
+        if name == "T" {
+            return LispValue::Bool(true);
+        }
+        if let Some(slot) = locals.get_mut(name) {
+            return std::mem::replace(slot, LispValue::Nil);
+        }
+        if let Some(slot) = self.globals.get_mut(name) {
+            return std::mem::replace(slot, LispValue::Nil);
+        }
+        if let Some(f) = self.functions.get(name) {
+            return f.clone();
+        }
+        LispValue::Nil
+    }
+
     fn eval(
         &mut self,
         expr: &LispValue,
         locals: &mut BTreeMap<String, LispValue>,
+    ) -> Result<LispValue, LispError> {
+        self.eval_with_mode(expr, locals, true)
+    }
+
+    fn eval_with_mode(
+        &mut self,
+        expr: &LispValue,
+        locals: &mut BTreeMap<String, LispValue>,
+        need_value: bool,
+    ) -> Result<LispValue, LispError> {
+        if self.call_depth >= self.config.max_call_depth {
+            return Err(LispError::CallDepthExceeded(self.config.max_call_depth));
+        }
+        self.call_depth += 1;
+        let res = self.eval_inner(expr, locals, need_value);
+        self.call_depth -= 1;
+        res
+    }
+
+    fn eval_inner(
+        &mut self,
+        expr: &LispValue,
+        locals: &mut BTreeMap<String, LispValue>,
+        need_value: bool,
     ) -> Result<LispValue, LispError> {
         self.tick()?;
         match expr {
@@ -337,7 +718,8 @@ impl<'a> LispSandbox<'a> {
                                 ));
                             }
                             let mut last = LispValue::Nil;
-                            for pair in args.chunks_exact(2) {
+                            let pair_count = args.len() / 2;
+                            for (pidx, pair) in args.chunks_exact(2).enumerate() {
                                 let var = match &pair[0] {
                                     LispValue::Symbol(s) => s.clone(),
                                     other => {
@@ -346,9 +728,51 @@ impl<'a> LispSandbox<'a> {
                                         )))
                                     }
                                 };
-                                let val = self.eval(&pair[1], locals)?;
-                                self.set_var(&var, val.clone(), locals);
-                                last = val;
+                                let want_ret = need_value && pidx + 1 == pair_count;
+
+                                // Fast-path O(1) move for `(setq var (cons head var))` so building
+                                // large lists in a loop does not degrade to O(N^2) deep clones.
+                                let in_place_cons_head = if !self.functions.contains_key("CONS")
+                                    && var != "NIL"
+                                    && var != "T"
+                                {
+                                    extract_self_cons_head(&pair[1], &var)
+                                } else {
+                                    None
+                                };
+
+                                if let Some(head_expr) = in_place_cons_head {
+                                    if self.call_depth >= self.config.max_call_depth {
+                                        return Err(LispError::CallDepthExceeded(
+                                            self.config.max_call_depth,
+                                        ));
+                                    }
+                                    self.call_depth += 1;
+                                    let step_res = (|| {
+                                        self.tick()?; // for `(cons ...)`
+                                        let head_val = self.eval(&head_expr, locals)?;
+                                        if self.call_depth >= self.config.max_call_depth {
+                                            return Err(LispError::CallDepthExceeded(
+                                                self.config.max_call_depth,
+                                            ));
+                                        }
+                                        self.tick()?; // for `var` lookup
+                                        let tail_val = self.take_var(&var, locals);
+                                        Ok(LispValue::dotted(head_val, tail_val))
+                                    })();
+                                    self.call_depth -= 1;
+                                    let combined = step_res?;
+                                    if want_ret {
+                                        last = combined.clone();
+                                    }
+                                    self.set_var(&var, combined, locals);
+                                } else {
+                                    let val = self.eval(&pair[1], locals)?;
+                                    if want_ret {
+                                        last = val.clone();
+                                    }
+                                    self.set_var(&var, val, locals);
+                                }
                             }
                             return Ok(last);
                         }
@@ -395,9 +819,9 @@ impl<'a> LispSandbox<'a> {
                             }
                             let cond = self.eval(&args[0], locals)?;
                             if cond.is_truthy() {
-                                return self.eval(&args[1], locals);
+                                return self.eval_with_mode(&args[1], locals, need_value);
                             } else if args.len() == 3 {
-                                return self.eval(&args[2], locals);
+                                return self.eval_with_mode(&args[2], locals, need_value);
                             } else {
                                 return Ok(LispValue::Nil);
                             }
@@ -414,8 +838,10 @@ impl<'a> LispSandbox<'a> {
                                         return Ok(test);
                                     }
                                     let mut res = test;
-                                    for body_expr in &parts[1..] {
-                                        res = self.eval(body_expr, locals)?;
+                                    let body_parts = &parts[1..];
+                                    for (idx, body_expr) in body_parts.iter().enumerate() {
+                                        let want = need_value && idx + 1 == body_parts.len();
+                                        res = self.eval_with_mode(body_expr, locals, want)?;
                                     }
                                     return Ok(res);
                                 }
@@ -424,8 +850,9 @@ impl<'a> LispSandbox<'a> {
                         }
                         "PROGN" => {
                             let mut last = LispValue::Nil;
-                            for e in args {
-                                last = self.eval(e, locals)?;
+                            for (idx, e) in args.iter().enumerate() {
+                                let want = need_value && idx + 1 == args.len();
+                                last = self.eval_with_mode(e, locals, want)?;
                             }
                             return Ok(last);
                         }
@@ -434,9 +861,11 @@ impl<'a> LispSandbox<'a> {
                                 return Err(LispError::ArityError("while requires condition".into()));
                             }
                             let mut last = LispValue::Nil;
+                            let body = &args[1..];
                             while self.eval(&args[0], locals)?.is_truthy() {
-                                for body_expr in &args[1..] {
-                                    last = self.eval(body_expr, locals)?;
+                                for (idx, body_expr) in body.iter().enumerate() {
+                                    let want = need_value && idx + 1 == body.len();
+                                    last = self.eval_with_mode(body_expr, locals, want)?;
                                 }
                             }
                             return Ok(last);
@@ -459,10 +888,12 @@ impl<'a> LispSandbox<'a> {
                             let items = list_val.to_vec()?;
                             let prev = locals.get(&var).cloned();
                             let mut last = LispValue::Nil;
+                            let body = &args[2..];
                             for item in items {
                                 locals.insert(var.clone(), item);
-                                for body_expr in &args[2..] {
-                                    last = self.eval(body_expr, locals)?;
+                                for (idx, body_expr) in body.iter().enumerate() {
+                                    let want = need_value && idx + 1 == body.len();
+                                    last = self.eval_with_mode(body_expr, locals, want)?;
                                 }
                             }
                             match prev {
@@ -581,8 +1012,9 @@ impl<'a> LispSandbox<'a> {
         }
         let mut last = LispValue::Nil;
         let res = (|| {
-            for e in body {
-                last = self.eval(e, &mut frame)?;
+            for (idx, e) in body.iter().enumerate() {
+                let want = idx + 1 == body.len();
+                last = self.eval_with_mode(e, &mut frame, want)?;
             }
             Ok(last)
         })();
@@ -596,8 +1028,9 @@ impl<'a> LispSandbox<'a> {
             params,
             locals,
             body,
-        }) = self.functions.get(op).cloned()
+        }) = self.functions.get(op)
         {
+            let (params, locals, body) = (params.clone(), locals.clone(), body.clone());
             return self.call_lambda(&params, &locals, &body, args);
         }
 
@@ -1364,14 +1797,18 @@ enum FilterNode {
 fn parse_ssget_filter(val: &LispValue) -> Result<Vec<FilterNode>, LispError> {
     let entries = val.to_vec()?;
     let mut idx = 0usize;
-    parse_filter_seq(&entries, &mut idx, None)
+    parse_filter_seq(&entries, &mut idx, None, 0)
 }
 
 fn parse_filter_seq(
     entries: &[LispValue],
     idx: &mut usize,
     stop_tag: Option<&str>,
+    depth: usize,
 ) -> Result<Vec<FilterNode>, LispError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(LispError::CallDepthExceeded(MAX_PARSE_DEPTH));
+    }
     let mut nodes = Vec::new();
     let mut pending_rel_op: Option<String> = None;
 
@@ -1395,15 +1832,15 @@ fn parse_filter_seq(
             }
             match tag.as_str() {
                 "<OR" => {
-                    let sub = parse_filter_seq(entries, idx, Some("OR>"))?;
+                    let sub = parse_filter_seq(entries, idx, Some("OR>"), depth + 1)?;
                     nodes.push(FilterNode::Or(sub));
                 }
                 "<AND" => {
-                    let sub = parse_filter_seq(entries, idx, Some("AND>"))?;
+                    let sub = parse_filter_seq(entries, idx, Some("AND>"), depth + 1)?;
                     nodes.push(FilterNode::And(sub));
                 }
                 "<NOT" => {
-                    let sub = parse_filter_seq(entries, idx, Some("NOT>"))?;
+                    let sub = parse_filter_seq(entries, idx, Some("NOT>"), depth + 1)?;
                     let inner = if sub.len() == 1 {
                         sub.into_iter().next().expect("len == 1")
                     } else {
@@ -1507,6 +1944,23 @@ fn compare_numeric_op(a: f64, b: f64, op: Option<&str>) -> bool {
 
 // ==================== Helpers & Wildcard Matching ====================
 
+fn extract_self_cons_head(expr: &LispValue, target_var: &str) -> Option<LispValue> {
+    if let LispValue::Cons(op, rest1) = expr {
+        if matches!(&**op, LispValue::Symbol(s) if s == "CONS") {
+            if let LispValue::Cons(head_expr, rest2) = &**rest1 {
+                if let LispValue::Cons(tail_expr, end) = &**rest2 {
+                    if matches!(&**end, LispValue::Nil)
+                        && matches!(&**tail_expr, LispValue::Symbol(s) if s == target_var)
+                    {
+                        return Some((**head_expr).clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn require_arity(op: &str, args: &[LispValue], expected: usize) -> Result<(), LispError> {
     if args.len() != expected {
         return Err(LispError::ArityError(format!(
@@ -1526,22 +1980,53 @@ fn lisp_bool(b: bool) -> LispValue {
 }
 
 fn lisp_equal(a: &LispValue, b: &LispValue) -> bool {
-    match (a, b) {
-        (LispValue::Nil, LispValue::Nil) => true,
-        (LispValue::Bool(x), LispValue::Bool(y)) => x == y,
-        (LispValue::Int(x), LispValue::Int(y)) => x == y,
-        (LispValue::Real(x), LispValue::Real(y)) => (x - y).abs() <= 1e-9,
-        (LispValue::Int(x), LispValue::Real(y)) | (LispValue::Real(y), LispValue::Int(x)) => {
-            ((*x as f64) - y).abs() <= 1e-9
+    let mut stack = vec![(a, b)];
+    while let Some((lhs, rhs)) = stack.pop() {
+        match (lhs, rhs) {
+            (LispValue::Nil, LispValue::Nil) => {}
+            (LispValue::Bool(x), LispValue::Bool(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (LispValue::Int(x), LispValue::Int(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (LispValue::Real(x), LispValue::Real(y)) => {
+                if (x - y).abs() > 1e-9 {
+                    return false;
+                }
+            }
+            (LispValue::Int(x), LispValue::Real(y)) | (LispValue::Real(y), LispValue::Int(x)) => {
+                if ((*x as f64) - y).abs() > 1e-9 {
+                    return false;
+                }
+            }
+            (LispValue::Str(x), LispValue::Str(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (LispValue::Symbol(x), LispValue::Symbol(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (LispValue::EntityName(x), LispValue::EntityName(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (LispValue::Cons(a1, a2), LispValue::Cons(b1, b2)) => {
+                stack.push((a2, b2));
+                stack.push((a1, b1));
+            }
+            _ => return false,
         }
-        (LispValue::Str(x), LispValue::Str(y)) => x == y,
-        (LispValue::Symbol(x), LispValue::Symbol(y)) => x == y,
-        (LispValue::EntityName(x), LispValue::EntityName(y)) => x == y,
-        (LispValue::Cons(a1, a2), LispValue::Cons(b1, b2)) => {
-            lisp_equal(a1, b1) && lisp_equal(a2, b2)
-        }
-        _ => false,
     }
+    true
 }
 
 fn compare_atoms(a: &LispValue, b: &LispValue) -> Result<i32, LispError> {
@@ -1588,8 +2073,8 @@ fn parse_param_spec(val: &LispValue) -> Result<(Vec<String>, Vec<String>), LispE
     let mut locals = Vec::new();
     let mut in_locals = false;
     for item in items {
-        let sym = match item {
-            LispValue::Symbol(s) => s,
+        let sym = match &item {
+            LispValue::Symbol(s) => s.clone(),
             other => {
                 return Err(LispError::TypeError(format!(
                     "parameter must be symbol, got {other:?}"
@@ -1776,19 +2261,22 @@ fn parse_program(src: &str) -> Result<Vec<LispValue>, LispError> {
     let mut pos = 0usize;
     let mut exprs = Vec::new();
     while pos < tokens.len() {
-        exprs.push(parse_expr(&tokens, &mut pos)?);
+        exprs.push(parse_expr(&tokens, &mut pos, 0)?);
     }
     Ok(exprs)
 }
 
-fn parse_expr(tokens: &[Token], pos: &mut usize) -> Result<LispValue, LispError> {
+fn parse_expr(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<LispValue, LispError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(LispError::CallDepthExceeded(MAX_PARSE_DEPTH));
+    }
     if *pos >= tokens.len() {
         return Err(LispError::ParseError("unexpected EOF".into()));
     }
     match &tokens[*pos] {
         Token::Quote => {
             *pos += 1;
-            let inner = parse_expr(tokens, pos)?;
+            let inner = parse_expr(tokens, pos, depth + 1)?;
             Ok(LispValue::from_vec(vec![
                 LispValue::Symbol("QUOTE".to_string()),
                 inner,
@@ -1796,7 +2284,7 @@ fn parse_expr(tokens: &[Token], pos: &mut usize) -> Result<LispValue, LispError>
         }
         Token::LParen => {
             *pos += 1;
-            parse_list(tokens, pos)
+            parse_list(tokens, pos, depth + 1)
         }
         Token::RParen => Err(LispError::ParseError("unexpected ')'".into())),
         Token::Dot => Err(LispError::ParseError("unexpected '.' outside list".into())),
@@ -1813,7 +2301,10 @@ fn parse_expr(tokens: &[Token], pos: &mut usize) -> Result<LispValue, LispError>
     }
 }
 
-fn parse_list(tokens: &[Token], pos: &mut usize) -> Result<LispValue, LispError> {
+fn parse_list(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<LispValue, LispError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(LispError::CallDepthExceeded(MAX_PARSE_DEPTH));
+    }
     let mut elems = Vec::new();
     let mut dotted_tail: Option<LispValue> = None;
 
@@ -1832,7 +2323,7 @@ fn parse_list(tokens: &[Token], pos: &mut usize) -> Result<LispValue, LispError>
                     return Err(LispError::ParseError("missing car before '.'".into()));
                 }
                 *pos += 1;
-                let tail = parse_expr(tokens, pos)?;
+                let tail = parse_expr(tokens, pos, depth)?;
                 dotted_tail = Some(tail);
                 if tokens.get(*pos) != Some(&Token::RParen) {
                     return Err(LispError::ParseError(
@@ -1841,7 +2332,7 @@ fn parse_list(tokens: &[Token], pos: &mut usize) -> Result<LispValue, LispError>
                 }
             }
             _ => {
-                elems.push(parse_expr(tokens, pos)?);
+                elems.push(parse_expr(tokens, pos, depth)?);
             }
         }
     }
