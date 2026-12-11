@@ -165,8 +165,7 @@ fn overlay_difference_area_and_pt(
     if raw_clips.is_empty() {
         return (poly_signed_area(subj_ccw).abs(), None);
     }
-    let clip_union = FloatOverlay::<[f64; 2], i64>::from_subj(&raw_clips)
-        .overlay(OverlayRule::Subject, FillRule::NonZero);
+    let clip_union = crate::scene_ir::union_polygons_i64(&raw_clips);
     if clip_union.is_empty() {
         return (poly_signed_area(subj_ccw).abs(), None);
     }
@@ -398,26 +397,9 @@ fn poly_centroid(pts: &[[f64; 2]]) -> [f64; 2] {
     [cx / (6.0 * a), cy / (6.0 * a)]
 }
 
+#[inline]
 fn point_in_poly(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let xi = poly[i][0];
-        let yi = poly[i][1];
-        let xj = poly[j][0];
-        let yj = poly[j][1];
-        let intersect = ((yi > pt[1]) != (yj > pt[1]))
-            && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi + 1e-30) + xi);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
+    crate::scene_ir::point_in_polygon(pt[0], pt[1], poly)
 }
 
 /// Find a guaranteed interior sample point of a simple polygon (centroid if inside, otherwise

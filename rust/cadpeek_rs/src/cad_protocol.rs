@@ -1581,29 +1581,8 @@ fn is_label_or_kv(raw: &str) -> bool {
     false
 }
 
-fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
-    let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
-    for i in 0..n {
-        let xi = poly[i][0];
-        let yi = poly[i][1];
-        let xj = poly[j][0];
-        let yj = poly[j][1];
-        let crosses = (yi > py) != (yj > py);
-        if crosses {
-            let x_int = (xj - xi) * (py - yi) / (yj - yi) + xi;
-            if px < x_int {
-                inside = !inside;
-            }
-        }
-        j = i;
-    }
-    inside
-}
+// Single-source-of-truth point-in-polygon lives in `crate::scene_ir::point_in_polygon`.
+use crate::scene_ir::point_in_polygon;
 
 /// Level 3 fallback: construct exact PSLG planar arrangement 2-cells from raw linework in the
 /// title-block zone, assign texts by Point-in-Polygon, and extract label-value pairs over

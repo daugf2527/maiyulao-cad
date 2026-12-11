@@ -24,6 +24,8 @@ use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
+use i_overlay::float::relate::FloatRelate;
+use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::string::clip::ClipRule;
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -4805,6 +4807,33 @@ pub(crate) fn clip_open_polyline_by_contour(
         .into_iter()
         .filter(|chain| chain.len() >= 2)
         .collect()
+}
+
+/// Fast early-exit `i64` spatial predicate: returns true iff polygon `outer` completely covers `inner`
+/// (powered by `i_overlay 9.3::FloatRelate::covers_as::<i64>`).
+pub(crate) fn polygon_covers_i64(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool {
+    if outer.len() < 3 || inner.len() < 3 {
+        return false;
+    }
+    outer.covers_as::<i64>(&inner)
+}
+
+/// Fast early-exit `i64` spatial predicate: returns true iff two polygons share any point
+/// (powered by `i_overlay 9.3::FloatRelate::intersects_as::<i64>`).
+pub(crate) fn polygons_intersect_i64(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    a.intersects_as::<i64>(&b)
+}
+
+/// Batch union/simplification of multiple polygons via `i_overlay 9.3`'s recommended
+/// `SimplifyShape::simplify_shape_as::<i64>` (official FAQ #2).
+pub(crate) fn union_polygons_i64(polys: &[Vec<[f64; 2]>]) -> Vec<Vec<Vec<[f64; 2]>>> {
+    if polys.is_empty() {
+        return Vec::new();
+    }
+    polys.simplify_shape_as::<i64>(FillRule::NonZero)
 }
 
 fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
@@ -9741,8 +9770,7 @@ fn compute_clipped_model_region(
     if local_clips.is_empty() {
         return empty_ok();
     }
-    let clip_union =
-        FloatOverlay::<[f64; 2], i64>::from_subj(&local_clips).overlay(OverlayRule::Subject, FillRule::NonZero);
+    let clip_union = union_polygons_i64(&local_clips);
     if clip_union.is_empty() {
         return empty_ok();
     }
@@ -9771,8 +9799,7 @@ fn compute_clipped_model_region(
                 pts
             })
             .collect();
-        let u_d_shapes = FloatOverlay::<[f64; 2], i64>::from_subj(&ccw_level)
-            .overlay(OverlayRule::Subject, FillRule::NonZero);
+        let u_d_shapes = union_polygons_i64(&ccw_level);
         if u_d_shapes.is_empty() {
             continue;
         }
@@ -11391,5 +11418,49 @@ mod tests {
         assert_eq!(chains.len(), 1, "expected 1 clipped segment, got {chains:?}");
         let len = polyline_perimeter(&chains[0], false);
         assert!((len - 50.0).abs() < 1e-3, "expected clipped length 50, got {len}");
+    }
+
+    #[test]
+    fn test_stage1_i_overlay_i64_mega_coords_relate_and_simplify_union() {
+        // CGCS2000 mega-coordinate shift (38.5M, 4.2M): i32 engine would lose precision, i64 stays exact.
+        let ox = 38_500_000.0_f64;
+        let oy = 4_200_000.0_f64;
+        let outer = vec![
+            [ox, oy],
+            [ox + 100.0, oy],
+            [ox + 100.0, oy + 100.0],
+            [ox, oy + 100.0],
+        ];
+        let inner = vec![
+            [ox + 20.0, oy + 20.0],
+            [ox + 80.0, oy + 20.0],
+            [ox + 80.0, oy + 80.0],
+            [ox + 20.0, oy + 80.0],
+        ];
+        let clipped = clip_polygon_by_contour(&inner, &outer);
+        let area: f64 = clipped.iter().map(|r| contour_signed_area(r).abs()).sum();
+        assert!((area - 3600.0).abs() < 1e-2, "expected 3600 at CGCS2000 coords, got {area}");
+
+        // FloatRelate i64 predicates
+        assert!(polygon_covers_i64(&outer, &inner));
+        assert!(!polygon_covers_i64(&inner, &outer));
+        assert!(polygons_intersect_i64(&outer, &inner));
+        let distant = vec![
+            [ox + 500.0, oy + 500.0],
+            [ox + 600.0, oy + 500.0],
+            [ox + 600.0, oy + 600.0],
+            [ox + 500.0, oy + 600.0],
+        ];
+        assert!(!polygons_intersect_i64(&outer, &distant));
+
+        // SimplifyShape batch union (two adjacent 10x10 tiles -> single 20x10 shape)
+        let tiles = vec![
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            vec![[10.0, 0.0], [20.0, 0.0], [20.0, 10.0], [10.0, 10.0]],
+        ];
+        let merged = union_polygons_i64(&tiles);
+        assert_eq!(merged.len(), 1);
+        let merged_area: f64 = merged[0].iter().map(|r| contour_signed_area(r).abs()).sum();
+        assert!((merged_area - 200.0).abs() < 1e-3);
     }
 }

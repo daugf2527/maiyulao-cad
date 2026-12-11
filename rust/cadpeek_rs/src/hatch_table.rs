@@ -641,21 +641,125 @@ fn emit_hatch_family(
 }
 
 // ============================================================================
-// 3. Variable-width LwPolyline trapezoid generator (arrows & thick frames)
+// 3. Variable-width LwPolyline stroke/offset engine powered by `i_overlay 9.3`
 // ============================================================================
 
 /// Given world-space polyline vertices `(x, y, start_width, end_width)` where at least one
-/// segment has non-zero width (in world units), build filled trapezoid polygons.
+/// segment has non-zero width (in world units), generate clean, self-intersection-free filled
+/// stroke contours using `i_overlay 9.3`'s native `i64` stroke / variable-stroke / simplify engine.
+///
+/// - Constant-width chains use `StrokeOffset::stroke_as::<i64>` (crisp miter joins, butt caps,
+///   no corner gaps or EvenOdd self-overlap holes; immune to #95 half-width > seg_len loss).
+/// - Smoothly varying widths (`verts[i].3 == verts[i+1].2`) use `VariableStrokeOffset::variable_stroke_as::<i64>`.
+/// - Discontinuous step widths (e.g. CAD tapered arrow heads) union per-segment trapezoids via
+///   `SimplifyShape::simplify_shape_as::<i64>(FillRule::NonZero)` so overlapping corners merge cleanly.
 pub(crate) fn build_var_width_quads(
     verts: &[(f64, f64, f64, f64)],
     closed: bool,
 ) -> Vec<Vec<(f64, f64)>> {
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::float::simplify::SimplifyShape;
+    use i_overlay::mesh::float::stroke::offset::StrokeOffset;
+    use i_overlay::mesh::float::style::{LineCap, LineJoin, StrokeStyle};
+    use i_overlay::mesh::float::variable_stroke::offset::VariableStrokeOffset;
+    use i_overlay::mesh::float::variable_stroke::{StrokeVertex, VariableStrokeStyle};
+
     let n = verts.len();
     if n < 2 {
         return Vec::new();
     }
     let segs = if closed { n } else { n - 1 };
-    let mut out = Vec::new();
+
+    // Inspect width uniformity & continuity across active segments.
+    let mut first_w: Option<f64> = None;
+    let mut all_constant = true;
+    let mut all_continuous_positive = !closed;
+    let mut any_positive = false;
+    for i in 0..segs {
+        let (_, _, w0, w1) = verts[i];
+        if w0 > 1e-9 || w1 > 1e-9 {
+            any_positive = true;
+        }
+        if w0 <= 1e-9 || w1 <= 1e-9 {
+            all_constant = false;
+            all_continuous_positive = false;
+            continue;
+        }
+        match first_w {
+            None => {
+                first_w = Some(w0);
+                if (w1 - w0).abs() > 1e-6 * w0.max(1.0) {
+                    all_constant = false;
+                }
+            }
+            Some(fw) => {
+                let tol = 1e-6 * fw.max(1.0);
+                if (w0 - fw).abs() > tol || (w1 - fw).abs() > tol {
+                    all_constant = false;
+                }
+            }
+        }
+        if i + 1 < segs {
+            let next_w0 = verts[i + 1].2;
+            if (w1 - next_w0).abs() > 1e-6 * w1.max(next_w0).max(1.0) {
+                all_continuous_positive = false;
+            }
+        }
+    }
+    if !any_positive {
+        return Vec::new();
+    }
+
+    // Shift to local origin so `i64` grid scaling retains maximum precision even at CGCS2000 coords.
+    let ox = verts[0].0;
+    let oy = verts[0].1;
+    let shapes_to_contours = |shapes: Vec<Vec<Vec<[f64; 2]>>>| -> Vec<Vec<(f64, f64)>> {
+        let mut out = Vec::new();
+        for shape in shapes {
+            for ring in shape {
+                if ring.len() >= 3 {
+                    out.push(ring.into_iter().map(|p| (p[0] + ox, p[1] + oy)).collect());
+                }
+            }
+        }
+        out
+    };
+
+    // Fast path 1: Uniform constant width -> native `i_overlay` `StrokeOffset::stroke_as::<i64>`.
+    if all_constant {
+        if let Some(w) = first_w {
+            if w > 1e-9 {
+                let path: Vec<[f64; 2]> = verts.iter().map(|v| [v.0 - ox, v.1 - oy]).collect();
+                let style = StrokeStyle::new(w)
+                    .line_join(LineJoin::Miter(1.0))
+                    .start_cap(LineCap::Butt)
+                    .end_cap(LineCap::Butt);
+                let shapes = path.stroke_as::<i64>(style, closed);
+                let out = shapes_to_contours(shapes);
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+
+    // Fast path 2: Open continuously varying width -> native `i_overlay` `VariableStrokeOffset`.
+    if all_continuous_positive && !closed {
+        let mut sv: Vec<StrokeVertex<[f64; 2]>> = Vec::with_capacity(n);
+        for (i, &(x, y, w0, _)) in verts.iter().enumerate() {
+            let w = if i + 1 < n { w0 } else { verts[n - 2].3 };
+            sv.push(StrokeVertex::new([x - ox, y - oy], w));
+        }
+        let shapes = sv.variable_stroke_as::<i64>(VariableStrokeStyle::new());
+        let out = shapes_to_contours(shapes);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // General path (step-width arrows / mixed zero+wide segments): build per-segment trapezoids
+    // in local coordinates and boolean-simplify via `i_overlay::SimplifyShape::simplify_shape_as::<i64>`.
+    let mut raw_quads: Vec<Vec<[f64; 2]>> = Vec::new();
     for i in 0..segs {
         let (x0, y0, w0, w1) = verts[i];
         let (x1, y1, _, _) = verts[(i + 1) % n];
@@ -672,14 +776,30 @@ pub(crate) fn build_var_width_quads(
         let ny = dx / len;
         let hw0 = w0 * 0.5;
         let hw1 = w1 * 0.5;
-        out.push(vec![
-            (x0 + nx * hw0, y0 + ny * hw0),
-            (x1 + nx * hw1, y1 + ny * hw1),
-            (x1 - nx * hw1, y1 - ny * hw1),
-            (x0 - nx * hw0, y0 - ny * hw0),
+        let lx0 = x0 - ox;
+        let ly0 = y0 - oy;
+        let lx1 = x1 - ox;
+        let ly1 = y1 - oy;
+        // Orient CCW for NonZero union via `simplify_shape_as::<i64>`.
+        raw_quads.push(vec![
+            [lx0 - nx * hw0, ly0 - ny * hw0],
+            [lx1 - nx * hw1, ly1 - ny * hw1],
+            [lx1 + nx * hw1, ly1 + ny * hw1],
+            [lx0 + nx * hw0, ly0 + ny * hw0],
         ]);
     }
-    out
+    if raw_quads.is_empty() {
+        return Vec::new();
+    }
+    let shapes = raw_quads.simplify_shape_as::<i64>(FillRule::NonZero);
+    let out = shapes_to_contours(shapes);
+    if !out.is_empty() {
+        return out;
+    }
+    raw_quads
+        .into_iter()
+        .map(|q| q.into_iter().map(|p| (p[0] + ox, p[1] + oy)).collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -705,5 +825,35 @@ mod tests {
         assert_eq!(layout.n_cols, 3);
         assert_eq!(layout.xs.len(), 4);
         assert!(layout.xs[3] > layout.xs[0]);
+    }
+
+    #[test]
+    fn test_stage1_i_overlay_var_width_polyline_miter_variable_and_arrow() {
+        // 1. Constant-width L-shape: StrokeOffset merges corner cleanly into 1 polygon (no gap/overlap).
+        let l_verts = vec![
+            (0.0, 0.0, 4.0, 4.0),
+            (10.0, 0.0, 4.0, 4.0),
+            (10.0, 10.0, 4.0, 4.0),
+        ];
+        let l_out = build_var_width_quads(&l_verts, false);
+        assert_eq!(l_out.len(), 1, "constant-width L-stroke must merge into 1 clean contour");
+
+        // 2. Continuously varying width: VariableStrokeOffset produces valid filled contour.
+        let v_verts = vec![
+            (0.0, 0.0, 2.0, 6.0),
+            (10.0, 0.0, 6.0, 2.0),
+            (20.0, 0.0, 2.0, 2.0),
+        ];
+        let v_out = build_var_width_quads(&v_verts, false);
+        assert_eq!(v_out.len(), 1, "variable-width stroke must produce 1 clean contour");
+
+        // 3. Discontinuous CAD arrow (wide head tapering to 0 + thin shaft): SimplifyShape unions cleanly.
+        let arrow = vec![
+            (0.0, 0.0, 0.0, 6.0),
+            (8.0, 0.0, 2.0, 2.0),
+            (20.0, 0.0, 0.0, 0.0),
+        ];
+        let a_out = build_var_width_quads(&arrow, false);
+        assert_eq!(a_out.len(), 1, "tapered arrow + shaft must union via SimplifyShape into 1 contour");
     }
 }

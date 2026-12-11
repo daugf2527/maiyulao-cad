@@ -407,26 +407,8 @@ fn is_standard_dim_annotation(s: &str) -> bool {
     })
 }
 
-fn point_in_polygon(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
-    if poly.len() < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let xi = poly[i][0];
-        let yi = poly[i][1];
-        let xj = poly[j][0];
-        let yj = poly[j][1];
-        let intersect = ((yi > py) != (yj > py))
-            && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-30) + xi);
-        if intersect {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
+// Single-source-of-truth point-in-polygon lives in `crate::scene_ir::point_in_polygon`.
+use crate::scene_ir::point_in_polygon;
 
 fn point_to_bbox_dist(px: f64, py: f64, bb: [f64; 4]) -> f64 {
     let dx = if px < bb[0] {
