@@ -20,7 +20,7 @@ jobs:
         working-directory: rust/cadpeek_rs
         run: |
           cargo test --workspace --no-default-features --features cli
-          for crate in cad-plugin-api cad-enablers cad-standards cad-sidecar; do
+          for crate in cad-kernel cad-plugin-api cad-enablers cad-standards cad-sidecar; do
             cargo test --manifest-path "../crates/$crate/Cargo.toml" --target-dir target
           done
       - name: Build standalone CLI
@@ -29,7 +29,7 @@ jobs:
       - name: Check version sync, kernel boundaries & release binary size (<= 23 MiB)
         run: |
           python3 scripts/ci/sync_versions.py --check
-          python3 scripts/ci/verify_architecture_gates.py --phase p1 --check-binary
+          python3 scripts/ci/verify_architecture_gates.py --phase p2 --check-binary
           ls -lh rust/cadpeek_rs/target/release/maiyulao-cad
       - name: Smoke test CLI
         run: |

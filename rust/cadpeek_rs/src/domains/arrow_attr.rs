@@ -552,7 +552,8 @@ pub fn extract_arrow_attributions_from_doc(
                         }
                     }
                 }
-                EntityType::Insert(sub_ins) => {
+                other if cad_kernel::is_insert(other) => {
+                    let sub_ins = cad_kernel::as_insert(other).unwrap();
                     index_insert_block_curves(
                         doc,
                         sub_ins,
@@ -738,7 +739,8 @@ pub fn extract_arrow_attributions_from_doc(
                     );
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 // Recurse into INSERT block entities (up to depth 6 with affine 2D transform)
                 // and index their actual transformed boundary curves (never a filled BBox!).
                 let mut ins_acc_bb: Option<[f64; 4]> = None;

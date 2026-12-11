@@ -906,7 +906,7 @@ pub fn extract_protocol_title_block(
     let mut best_cand: Option<CandidateBlock> = None;
 
     for &e in ents {
-        let EntityType::Insert(ins) = e else {
+        let Some(ins) = cad_kernel::as_insert(e) else {
             continue;
         };
         if !crate::entity_is_visible(e, layer_states) {

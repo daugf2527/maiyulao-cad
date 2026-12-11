@@ -2197,7 +2197,7 @@ fn dxftype_name(e: &EntityType) -> &'static str {
         EntityType::Hatch(_) => "HATCH",
         EntityType::Solid(_) => "SOLID",
         EntityType::Face3D(_) => "3DFACE",
-        EntityType::Insert(_) => "INSERT",
+        other if cad_kernel::is_insert(other) => "INSERT",
         EntityType::Ray(_) => "RAY",
         EntityType::XLine(_) => "XLINE",
         EntityType::Viewport(_) => "VIEWPORT",
@@ -2558,7 +2558,10 @@ impl<'a> BuildCtx<'a> {
                     let base_loc = match e {
                         EntityType::Text(t) => Some((t.insertion_point.x, t.insertion_point.y)),
                         EntityType::MText(m) => Some((m.insertion_point.x, m.insertion_point.y)),
-                        EntityType::Insert(ins) => Some((ins.insert_point.x, ins.insert_point.y)),
+                        other if cad_kernel::is_insert(other) => {
+                            let ins = cad_kernel::as_insert(other).unwrap();
+                            Some((ins.insert_point.x, ins.insert_point.y))
+                        }
                         _ => None,
                     };
                     if let Some((bx, by)) = base_loc {
@@ -2584,7 +2587,7 @@ impl<'a> BuildCtx<'a> {
         let handle_hex = format!("{:X}", handle);
         let etype = dxftype_name(e).to_string();
 
-        if let EntityType::Insert(ins) = e {
+        if let Some(ins) = cad_kernel::as_insert(e) {
             return self.visit_insert(
                 ins,
                 eff_mat,
@@ -2614,8 +2617,10 @@ impl<'a> BuildCtx<'a> {
         handle_hex: String,
         etype: String,
     ) -> Option<[f64; 4]> {
+        if cad_kernel::is_insert(e) {
+            return None;
+        }
         match e {
-            EntityType::Insert(_) => return None,
             EntityType::Line(ln) => {
                 let (x0, y0) = mat.apply(ln.start.x, ln.start.y);
                 let (x1, y1) = mat.apply(ln.end.x, ln.end.y);

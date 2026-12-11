@@ -1593,7 +1593,7 @@ fn entity_type_name(ent: &EntityType) -> &'static str {
         EntityType::LwPolyline(_) => "LWPOLYLINE",
         EntityType::Circle(_) => "CIRCLE",
         EntityType::Arc(_) => "ARC",
-        EntityType::Insert(_) => "INSERT",
+        other if cad_kernel::is_insert(other) => "INSERT",
         EntityType::Text(_) => "TEXT",
         EntityType::MText(_) => "MTEXT",
         EntityType::Spline(_) => "SPLINE",
@@ -1697,7 +1697,8 @@ fn entity_to_dxf_alist(ent: &EntityType) -> LispValue {
                 LispValue::Real(a.end_angle),
             ));
         }
-        EntityType::Insert(ins) => {
+        other if cad_kernel::is_insert(other) => {
+            let ins = cad_kernel::as_insert(other).unwrap();
             pairs.push(LispValue::dotted(
                 LispValue::Int(2),
                 LispValue::Str(ins.block_name.clone()),
@@ -1891,8 +1892,8 @@ fn eval_filter_node(node: &FilterNode, ent: &EntityType) -> bool {
                     .as_str()
                     .is_ok_and(|pat| wcmatch_ci(actual, pat))
             }
-            2 => match ent {
-                EntityType::Insert(ins) => expected
+            2 => match cad_kernel::as_insert(ent) {
+                Some(ins) => expected
                     .as_str()
                     .is_ok_and(|pat| wcmatch_ci(&ins.block_name, pat)),
                 _ => false,

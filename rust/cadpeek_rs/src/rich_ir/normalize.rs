@@ -170,7 +170,7 @@ impl<'a> PreparedLayout<'a> {
                     do_rot,
                 );
                 let mut pushed_xref = false;
-                if let EntityType::Insert(ins) = e {
+                if let Some(ins) = cad_kernel::as_insert(e) {
                     let tiny_or_none = eb_opt
                         .map(|b| (b.2 - b.0).abs() < 1e-6 && (b.3 - b.1).abs() < 1e-6)
                         .unwrap_or(true);
@@ -222,7 +222,7 @@ impl<'a> PreparedLayout<'a> {
                 if !entity_is_visible(e, &layer_states) {
                     continue;
                 }
-                if let EntityType::Insert(ins) = e {
+                if let Some(ins) = cad_kernel::as_insert(e) {
                     if resolve_insert_xclip_wcs_indexed(doc, &xclip_map, ins).is_none() {
                         expand_insert_boxes_for_smart_bbox(
                             doc,
@@ -380,7 +380,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             if !entity_is_visible(e, layer_states) {
                 continue;
             }
-            if let EntityType::Insert(ins) = e {
+            if let Some(ins) = cad_kernel::as_insert(e) {
                 if xref_map.contains_key(&ins.block_name.to_ascii_lowercase()) {
                     let eb_opt = entity_bbox_rotated_indexed(
                         doc,
@@ -446,7 +446,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             if !entity_is_visible(e, layer_states) {
                 continue;
             }
-            if let EntityType::Insert(ins) = e {
+            if let Some(ins) = cad_kernel::as_insert(e) {
                 if resolve_insert_xclip_wcs_indexed(doc, xclip_map, ins).is_none() {
                     expand_insert_boxes_for_smart_bbox(
                         doc,
@@ -572,7 +572,7 @@ fn collect_xref_insert_boxes(
                 if !entity_is_visible(xe, &xref.layer_states) {
                     continue;
                 }
-                if let EntityType::Insert(sub_ins) = xe {
+                if let Some(sub_ins) = cad_kernel::as_insert(xe) {
                     if child_xref_map.contains_key(&sub_ins.block_name.to_ascii_lowercase()) {
                         let mut sub_out = Vec::new();
                         collect_xref_insert_boxes(
@@ -1813,13 +1813,14 @@ impl<'a> RichBuildCtx<'a> {
             return;
         }
         if let Some(ref lf) = self.layer_filter {
-            if !matches!(e, EntityType::Insert(_)) && !lf.contains(&eff_layer_lower) {
+            if !cad_kernel::is_insert(e) && !lf.contains(&eff_layer_lower) {
                 return;
             }
         }
 
         // Fast skip for `labels-json` text-only mode
         if self.text_only
+            && !cad_kernel::is_insert(e)
             && !matches!(
                 e,
                 EntityType::Text(_)
@@ -1829,7 +1830,6 @@ impl<'a> RichBuildCtx<'a> {
                     | EntityType::Table(_)
                     | EntityType::MultiLeader(_)
                     | EntityType::Tolerance(_)
-                    | EntityType::Insert(_)
             )
         {
             return;
@@ -3564,7 +3564,8 @@ impl<'a> RichBuildCtx<'a> {
                     });
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 let child_clip = if let Some((cx0, cy0, cx1, cy1)) =
                     resolve_insert_xclip_wcs_indexed(self.doc, &self.xclip_map, ins)
                 {

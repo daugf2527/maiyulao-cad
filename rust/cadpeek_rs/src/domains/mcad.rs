@@ -1512,7 +1512,8 @@ pub fn extract_pmi_from_doc(
                     }
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 // 1. Collect ATTRIB entities attached to this INSERT (e.g. roughness symbol blocks `Ra1.6`)
                 for att in &ins.attributes {
                     if !att.flags.invisible {

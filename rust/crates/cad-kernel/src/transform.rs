@@ -13,7 +13,7 @@ use acadrust::entities::Insert;
 use acadrust::types::Vector3;
 use acadrust::{CadDocument, EntityType};
 
-use crate::{check_block_expand, BlockExpandGuard, LayerState};
+use crate::expander::{as_insert, check_block_expand, BlockExpandGuard, LayerState};
 
 /// Row-major 4x4 homogeneous affine matrix (`m[row * 4 + col]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -525,7 +525,7 @@ pub fn walk_entity_dag_with_mat4<'a, F>(
         *seen += 1;
         visitor(doc, e, &mat, eff_ly, depth);
 
-        if let EntityType::Insert(ins) = e {
+        if let Some(ins) = as_insert(e) {
             if depth < opts.max_depth
                 && check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow
             {

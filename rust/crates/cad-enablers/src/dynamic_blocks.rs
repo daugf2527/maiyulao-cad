@@ -420,10 +420,7 @@ pub fn extract_dynamic_blocks_from_entities<'a>(
 ) -> Vec<DynamicBlockInstanceInfo> {
     entities
         .into_iter()
-        .filter_map(|e| match e {
-            EntityType::Insert(ins) => Some(extract_dynamic_block_instance(doc, ins)),
-            _ => None,
-        })
+        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| extract_dynamic_block_instance(doc, ins)))
         .collect()
 }
 

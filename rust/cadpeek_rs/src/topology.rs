@@ -667,7 +667,8 @@ pub(crate) fn audit_doc_filtered_with_source(
             e.common().layer.clone()
         };
         match e {
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 if crate::check_block_expand(depth, &ins.block_name, &ancestors)
                     != crate::BlockExpandGuard::Allow
                 {
@@ -2276,7 +2277,8 @@ fn hash_entity_local_content(
             let (_s, th) = table_content_summary_and_hash(tb, decode_ctx);
             fnv_bytes(&mut h, &th.to_le_bytes());
         }
-        EntityType::Insert(ins) => {
+        other if cad_kernel::is_insert(other) => {
+            let ins = cad_kernel::as_insert(other).unwrap();
             let sub_h = compute_block_hash_rec(
                 doc,
                 decode_ctx,
@@ -2549,7 +2551,8 @@ fn extract_diff_entities_aligned(
             EntityType::Text(t) => decode_ctx.decode_text(&t.value, "").trim().to_string(),
             EntityType::MText(m) => decode_ctx.strip_mtext(&m.value, ""),
             EntityType::Dimension(d) => format_diff_dim_text(doc, d),
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 let bname = decode_ctx.decode_text(&ins.block_name, "");
                 let (att_s, _) = hash_insert_attributes(doc, &decode_ctx, ins, &q);
                 if att_s.is_empty() {
@@ -2598,7 +2601,8 @@ fn extract_diff_entities_aligned(
                 let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
                 apply_r(ox, oy)
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
                 apply_r(mir * ins.insert_point.x, ins.insert_point.y)
             }
@@ -2759,7 +2763,8 @@ fn extract_diff_entities_aligned(
                 cont_geom = DiffGeom::TableOrOle(th);
                 format!("T:{},{},{},{}:{:016x}", q(bb.0), q(bb.1), q(bb.2), q(bb.3), th)
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
                 let (ox, oy) = (mir * ins.insert_point.x, ins.insert_point.y);
                 let (rx, ry) = apply_r(ox, oy);

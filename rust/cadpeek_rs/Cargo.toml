@@ -36,6 +36,7 @@ sha2 = "0.10"
 [dependencies]
 acadrust = "0.6.9"
 cad-enablers = { path = "../crates/cad-enablers" }
+cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }

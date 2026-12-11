@@ -471,7 +471,8 @@ fn extract_sheet(
                     });
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 insert_block_names.push(ins.block_name.clone());
                 for attr in &ins.attributes {
                     let clean = attr.value.trim().to_string();

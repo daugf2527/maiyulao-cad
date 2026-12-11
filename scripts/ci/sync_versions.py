@@ -43,6 +43,7 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 CARGO_MANIFESTS = [
     "rust/cadpeek_rs/Cargo.toml",
+    "rust/crates/cad-kernel/Cargo.toml",
     "rust/crates/cad-plugin-api/Cargo.toml",
     "rust/crates/cad-enablers/Cargo.toml",
     "rust/crates/cad-standards/Cargo.toml",

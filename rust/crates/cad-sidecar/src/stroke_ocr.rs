@@ -175,7 +175,8 @@ pub fn detect_exploded_stroke_text(
                     text_entity_count += 1;
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 for a in &ins.attributes {
                     if !a.value.trim().is_empty() {
                         text_entity_count += 1;

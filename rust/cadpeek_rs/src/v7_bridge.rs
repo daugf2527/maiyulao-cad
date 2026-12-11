@@ -435,7 +435,10 @@ fn compute_doc_quick_bbox(doc: &CadDocument) -> Option<[f64; 4]> {
             }
             EntityType::Text(t) => push_pt(t.insertion_point.x, t.insertion_point.y),
             EntityType::MText(m) => push_pt(m.insertion_point.x, m.insertion_point.y),
-            EntityType::Insert(ins) => push_pt(ins.insert_point.x, ins.insert_point.y),
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
+                push_pt(ins.insert_point.x, ins.insert_point.y);
+            }
             EntityType::Point(p) => push_pt(p.location.x, p.location.y),
             _ => {}
         }
@@ -826,7 +829,7 @@ pub fn build_scene_summary_view(
             if let Some(ref zk) = zero_key {
                 *zero_style_counts.entry(zk.clone()).or_insert(0) += 1;
             }
-        } else if !matches!(ent, EntityType::Insert(_)) {
+        } else if !cad_kernel::is_insert(ent) {
             if let Some(ref zk) = zero_key {
                 *zero_style_counts.entry(zk.clone()).or_insert(0) += 1;
             }
@@ -930,7 +933,8 @@ pub fn build_scene_summary_view(
                     }
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
                     if !att.flags.invisible && !att.value.trim().is_empty() {
                         *text_count += 1;
@@ -951,40 +955,24 @@ pub fn build_scene_summary_view(
                     }
                 }
                 if depth < MAX_REC_DEPTH && open_segs.len() < MAX_COLLECT_SEGS {
-                    let key_up = ins.block_name.to_ascii_uppercase();
-                    if !visited_blocks.contains(&key_up) {
-                        if let Some(blk) = doc.block_records.get(&ins.block_name) {
-                            visited_blocks.insert(key_up.clone());
-                            let (sr, cr) = ins.rotation.sin_cos();
-                            let sx = ins.x_scale();
-                            let sy = ins.y_scale();
-                            let local = [
-                                cr * sx,
-                                -sr * sy,
-                                sr * sx,
-                                cr * sy,
-                                ins.insert_point.x,
-                                ins.insert_point.y,
-                            ];
-                            let child_mat = [
-                                mat[0] * local[0] + mat[1] * local[2],
-                                mat[0] * local[1] + mat[1] * local[3],
-                                mat[2] * local[0] + mat[3] * local[2],
-                                mat[2] * local[1] + mat[3] * local[3],
-                                mat[0] * local[4] + mat[1] * local[5] + mat[4],
-                                mat[2] * local[4] + mat[3] * local[5] + mat[5],
-                            ];
-                            for &eh in &blk.entity_handles {
-                                let Some(sub) = doc.get_entity(eh) else {
-                                    continue;
-                                };
+                    cad_kernel::walk_insert_entities(
+                        doc,
+                        ins,
+                        mat,
+                        &layer_name,
+                        depth,
+                        MAX_REC_DEPTH,
+                        64,
+                        visited_blocks,
+                        &mut |sub, child_mat, eff_parent, next_depth| {
+                            if open_segs.len() < MAX_COLLECT_SEGS {
                                 visit_entity_rec(
                                     doc,
                                     sub,
                                     child_mat,
-                                    &layer_name,
-                                    depth + 1,
-                                    visited_blocks,
+                                    eff_parent,
+                                    next_depth,
+                                    &mut HashSet::new(),
                                     layer_distribution,
                                     text_heights,
                                     zero_style_counts,
@@ -998,9 +986,8 @@ pub fn build_scene_summary_view(
                                     check_note_text,
                                 );
                             }
-                            visited_blocks.remove(&key_up);
-                        }
-                    }
+                        },
+                    );
                 }
             }
             _ => {}

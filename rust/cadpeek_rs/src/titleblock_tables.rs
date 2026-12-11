@@ -1,0 +1,2507 @@
+#![allow(unused_imports)]
+use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::objects::ObjectType;
+use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::{
+    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
+    expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
+    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
+    transform, v7_bridge,
+};
+
+use crate::{
+    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
+    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
+    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
+};
+use crate::text_decode::*;
+use crate::doc_loader::*;
+use crate::geometry_core::*;
+use crate::dimensions_scale::*;
+use crate::inspect_engine::*;
+use crate::measure_search::*;
+
+/// Cell-face orthogonal grid table extractor (1-to-1 aligned with Old `geometry.py`,
+/// working on >=3 MB big drawings too and preserving merged-cell `rowspan`/`colspan`!).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_grid_tables_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    texts: &[TextItem],
+    native_tables: &[NativeTableItem],
+    smart_bbox: Option<&BBoxDict>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> (Vec<GridTableItem>, usize, bool, Option<String>) {
+    if texts.is_empty() {
+        return (Vec::new(), 0, false, Some("no_texts".to_string()));
+    }
+    use rstar::primitives::{GeomWithData, Rectangle};
+    use rstar::{RTree, AABB};
+
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let sheet_ref = smart_bbox
+        .map(|b| b.width.max(b.height))
+        .unwrap_or(1000.0)
+        .max(1e-6);
+    let med_th = if hs.is_empty() {
+        (sheet_ref * 0.003).max(1e-4)
+    } else {
+        hs[hs.len() / 2]
+    };
+    let min_seg_len = (med_th * 0.45).max(1e-5);
+
+    // On massive terrain/plan drawings (>20k entities), pre-filter orthogonal segments by proximity
+    // to extracted texts so 400k+ distant contour lines cannot exhaust the segment budget before
+    // reaching parameter tables and title blocks at the end of the DWG.
+    let text_tree_opt: Option<(RTree<[f64; 2]>, f64, f64)> = if ents.len() > 20_000 {
+        let pts: Vec<[f64; 2]> = texts.iter().map(|t| [t.x, t.y]).collect();
+        let pad = (med_th * 16.0).max(sheet_ref * 0.04);
+        Some((RTree::bulk_load(pts), pad, min_seg_len))
+    } else {
+        None
+    };
+
+    // (p0, p1, is_horizontal) + non-orthogonal straight segments for rotated table discovery
+    let mut ortho_segs: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
+    let mut oblique_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_ortho_recursive(
+        doc: &CadDocument,
+        e: &EntityType,
+        layer_states: &HashMap<String, LayerState>,
+        parent_mat: [f64; 6],
+        parent_layer: &str,
+        default_min_len: f64,
+        do_rot: bool,
+        cos_a: f64,
+        sin_a: f64,
+        depth: usize,
+        stack: &mut Vec<String>,
+        text_filter: Option<(&RTree<[f64; 2]>, f64, f64)>,
+        out: &mut Vec<((f64, f64), (f64, f64), bool)>,
+        out_oblique: &mut Vec<((f64, f64), (f64, f64))>,
+    ) {
+        if depth > MAX_BLOCK_DEPTH || out.len() >= 120_000 {
+            return;
+        }
+        let raw_ly = &e.common().layer;
+        let eff_ly = if depth > 0 && (raw_ly.is_empty() || raw_ly == "0") && !parent_layer.is_empty() {
+            parent_layer
+        } else {
+            raw_ly.as_str()
+        };
+        if e.common().invisible
+            || !layer_states
+                .get(&eff_ly.to_ascii_lowercase())
+                .map(|ls| ls.visible)
+                .unwrap_or(true)
+        {
+            return;
+        }
+        let min_len = text_filter.map(|(_, _, ml)| ml).unwrap_or(default_min_len);
+        let xf = |lx: f64, ly: f64| -> (f64, f64) {
+            let wx = parent_mat[0] * lx + parent_mat[1] * ly + parent_mat[4];
+            let wy = parent_mat[2] * lx + parent_mat[3] * ly + parent_mat[5];
+            if do_rot {
+                rot_xy(wx, wy, cos_a, sin_a)
+            } else {
+                (wx, wy)
+            }
+        };
+        let mut push_seg = |p0: (f64, f64), p1: (f64, f64)| {
+            let dx = (p1.0 - p0.0).abs();
+            let dy = (p1.1 - p0.1).abs();
+            let len = dx.hypot(dy);
+            if len < min_len {
+                return;
+            }
+            let is_h = dy <= len * 0.015 && dx >= min_len;
+            let is_v = !is_h && dx <= len * 0.015 && dy >= min_len;
+            if let Some((ttree, pad, _)) = text_filter {
+                let env = AABB::from_corners(
+                    [p0.0.min(p1.0) - pad, p0.1.min(p1.1) - pad],
+                    [p0.0.max(p1.0) + pad, p0.1.max(p1.1) + pad],
+                );
+                if ttree.locate_in_envelope_intersecting(env).next().is_none() {
+                    return;
+                }
+            }
+            if !is_h && !is_v {
+                if out_oblique.len() < 120_000 {
+                    out_oblique.push((p0, p1));
+                }
+                return;
+            }
+            if is_h {
+                let y = 0.5 * (p0.1 + p1.1);
+                out.push(((p0.0.min(p1.0), y), (p0.0.max(p1.0), y), true));
+            } else {
+                let x = 0.5 * (p0.0 + p1.0);
+                out.push(((x, p0.1.min(p1.1)), (x, p0.1.max(p1.1)), false));
+            }
+        };
+        match e {
+            EntityType::Line(ln) => {
+                push_seg(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
+            }
+            EntityType::LwPolyline(lp) => {
+                let n = lp.vertices.len();
+                if n >= 2 && (text_filter.is_none() || n <= 16) {
+                    let count = if lp.is_closed { n } else { n - 1 };
+                    for i in 0..count {
+                        let v0 = &lp.vertices[i];
+                        let v1 = &lp.vertices[(i + 1) % n];
+                        if v0.bulge.abs() > 0.05 {
+                            continue;
+                        }
+                        let (ox0, oy0) = ocs_xy(lp.normal.z, v0.location.x, v0.location.y);
+                        let (ox1, oy1) = ocs_xy(lp.normal.z, v1.location.x, v1.location.y);
+                        push_seg(xf(ox0, oy0), xf(ox1, oy1));
+                    }
+                }
+            }
+            EntityType::Polyline2D(p2) => {
+                let n = p2.vertices.len();
+                if n >= 2 && (text_filter.is_none() || n <= 16) {
+                    let count = if p2.flags.is_closed() { n } else { n - 1 };
+                    for i in 0..count {
+                        let v0 = &p2.vertices[i];
+                        let v1 = &p2.vertices[(i + 1) % n];
+                        let (ox0, oy0) = ocs_xy(p2.normal.z, v0.location.x, v0.location.y);
+                        let (ox1, oy1) = ocs_xy(p2.normal.z, v1.location.x, v1.location.y);
+                        push_seg(xf(ox0, oy0), xf(ox1, oy1));
+                    }
+                }
+            }
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
+                if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+                    return;
+                }
+                if let Some(br) = doc.block_records.get(&ins.block_name) {
+                    if br.entity_handles.len() <= 4000 {
+                        let mir = if ins.normal.z < -0.999 { -1.0 } else { 1.0 };
+                        let gcr = ins.rotation.cos();
+                        let gsr = ins.rotation.sin();
+                        let sx = mir * ins.x_scale();
+                        let sy = ins.y_scale();
+                        let eff_rot = mir * ins.rotation;
+                        let cr = eff_rot.cos();
+                        let sr = eff_rot.sin();
+                        let bp = br.base_point;
+                        let la = cr * sx;
+                        let lb = -sr * sy;
+                        let lc = sr * sx;
+                        let ld = cr * sy;
+                        let [pa, pb, pc, pd, ptx, pty] = parent_mat;
+                        let rows = (ins.row_count.max(1) as usize).min(200);
+                        let cols = (ins.column_count.max(1) as usize).min(200);
+                        stack.push(ins.block_name.clone());
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                if r * cols + c >= 2500 {
+                                    break;
+                                }
+                                let gx = (c as f64) * ins.column_spacing;
+                                let gy = (r as f64) * ins.row_spacing;
+                                let ix = mir * (ins.insert_point.x + gx * gcr - gy * gsr);
+                                let iy = ins.insert_point.y + gx * gsr + gy * gcr;
+                                let ltx = ix - (la * bp.x + lb * bp.y);
+                                let lty = iy - (lc * bp.x + ld * bp.y);
+                                let next_mat = [
+                                    pa * la + pb * lc,
+                                    pa * lb + pb * ld,
+                                    pc * la + pd * lc,
+                                    pc * lb + pd * ld,
+                                    pa * ltx + pb * lty + ptx,
+                                    pc * ltx + pd * lty + pty,
+                                ];
+                                for &bh in &br.entity_handles {
+                                    if let Some(be) = doc.get_entity(bh) {
+                                        collect_ortho_recursive(
+                                            doc,
+                                            be,
+                                            layer_states,
+                                            next_mat,
+                                            eff_ly,
+                                            default_min_len,
+                                            do_rot,
+                                            cos_a,
+                                            sin_a,
+                                            depth + 1,
+                                            stack,
+                                            text_filter,
+                                            out,
+                                            out_oblique,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        stack.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tf_ref = text_tree_opt.as_ref().map(|(t, p, ml)| (t, *p, *ml));
+    let mut ortho_stack: Vec<String> = Vec::new();
+    for &e in ents {
+        collect_ortho_recursive(
+            doc,
+            e,
+            layer_states,
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            "",
+            min_seg_len,
+            do_rot,
+            cos_a,
+            sin_a,
+            0,
+            &mut ortho_stack,
+            tf_ref,
+            &mut ortho_segs,
+            &mut oblique_segs,
+        );
+    }
+    if ortho_segs.len() < 3 && oblique_segs.len() < 6 {
+        return (Vec::new(), 0, false, None);
+    }
+
+    fn build_from_ortho(
+        ortho_segs: &[((f64, f64), (f64, f64), bool)],
+        texts: &[TextItem],
+        native_tables: &[NativeTableItem],
+        smart_bbox: Option<&BBoxDict>,
+        med_th: f64,
+    ) -> Vec<GridTableItem> {
+        if ortho_segs.len() < 6 {
+            return Vec::new();
+        }
+
+    // Sheet extents for outer-border face discarding
+    let mut s_xmin = f64::INFINITY;
+    let mut s_ymin = f64::INFINITY;
+    let mut s_xmax = f64::NEG_INFINITY;
+    let mut s_ymax = f64::NEG_INFINITY;
+    let mut lens = Vec::with_capacity(ortho_segs.len());
+    for &(a, b, _) in ortho_segs {
+        s_xmin = s_xmin.min(a.0).min(b.0);
+        s_ymin = s_ymin.min(a.1).min(b.1);
+        s_xmax = s_xmax.max(a.0).max(b.0);
+        s_ymax = s_ymax.max(a.1).max(b.1);
+        lens.push((b.0 - a.0).hypot(b.1 - a.1));
+    }
+    for t in texts {
+        s_xmin = s_xmin.min(t.x);
+        s_ymin = s_ymin.min(t.y);
+        s_xmax = s_xmax.max(t.x);
+        s_ymax = s_ymax.max(t.y);
+    }
+    let raw_sheet_w = (s_xmax - s_xmin)
+        .max(smart_bbox.map(|b| b.width).unwrap_or(0.0))
+        .max(1e-6);
+    let raw_sheet_h = (s_ymax - s_ymin)
+        .max(smart_bbox.map(|b| b.height).unwrap_or(0.0))
+        .max(1e-6);
+    let raw_sheet_area = raw_sheet_w * raw_sheet_h;
+    lens.sort_by(|a, b| a.total_cmp(b));
+    let p10_len = lens[lens.len() / 10];
+    let max_snap = (raw_sheet_w.max(raw_sheet_h) * 0.002).max(med_th * 0.6).max(1e-5);
+    let snap_tol = (p10_len * 0.025).clamp(1e-6, max_snap);
+
+    // Connected components of orthogonal segments via R*-tree
+    let n_segs = ortho_segs.len();
+    let seg_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = ortho_segs
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b, _))| {
+            GeomWithData::new(
+                Rectangle::from_corners([a.0.min(b.0), a.1.min(b.1)], [a.0.max(b.0), a.1.max(b.1)]),
+                i,
+            )
+        })
+        .collect();
+    let seg_tree = RTree::bulk_load(seg_items);
+
+    let mut parent: Vec<usize> = (0..n_segs).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (i, &(a, b, _)) in ortho_segs.iter().enumerate() {
+        let env = AABB::from_corners(
+            [a.0.min(b.0) - snap_tol, a.1.min(b.1) - snap_tol],
+            [a.0.max(b.0) + snap_tol, a.1.max(b.1) + snap_tol],
+        );
+        for cand in seg_tree.locate_in_envelope_intersecting(env) {
+            let j = cand.data;
+            if j > i {
+                let ri = uf_find(&mut parent, i);
+                let rj = uf_find(&mut parent, j);
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut seg_comps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n_segs {
+        let r = uf_find(&mut parent, i);
+        seg_comps.entry(r).or_default().push(i);
+    }
+
+    // Polygonize each component into rectangular cell faces!
+    let mut raw_cells: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // (x0, y0, x1, y1, area)
+    for (_root, idxs) in &seg_comps {
+        if idxs.len() < 6 || idxs.len() > 8_000 {
+            continue;
+        }
+        let n_h = idxs.iter().filter(|&&i| ortho_segs[i].2).count();
+        let n_v = idxs.len() - n_h;
+        if n_h < 3 || n_v < 3 {
+            continue;
+        }
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        let mut comp_segs = Vec::with_capacity(idxs.len());
+        for &i in idxs {
+            let (a, b, _) = ortho_segs[i];
+            bx0 = bx0.min(a.0).min(b.0);
+            by0 = by0.min(a.1).min(b.1);
+            bx1 = bx1.max(a.0).max(b.0);
+            by1 = by1.max(a.1).max(b.1);
+            comp_segs.push((a, b));
+        }
+        let comp_span = (bx1 - bx0).max(by1 - by0).max(1e-6);
+        let t_margin = (med_th * 0.6).max(comp_span * 0.005);
+        let texts_in = texts
+            .iter()
+            .filter(|t| {
+                t.x >= bx0 - t_margin
+                    && t.x <= bx1 + t_margin
+                    && t.y >= by0 - t_margin
+                    && t.y <= by1 + t_margin
+            })
+            .count();
+        if texts_in < 2 {
+            continue;
+        }
+        let comp_snap = (comp_span * 0.0025).clamp(snap_tol, (med_th * 0.8).max(comp_span * 0.01));
+        let cycles = crate::scene_ir::extract_cycles_from_point_segments(&comp_segs, comp_snap);
+        for poly in cycles {
+            let area = crate::scene_ir::contour_signed_area(&poly).abs();
+            if area <= 0.0 {
+                continue;
+            }
+            let mut cx0 = f64::INFINITY;
+            let mut cy0 = f64::INFINITY;
+            let mut cx1 = f64::NEG_INFINITY;
+            let mut cy1 = f64::NEG_INFINITY;
+            for p in &poly {
+                cx0 = cx0.min(p[0]);
+                cy0 = cy0.min(p[1]);
+                cx1 = cx1.max(p[0]);
+                cy1 = cy1.max(p[1]);
+            }
+            let cw = cx1 - cx0;
+            let ch = cy1 - cy0;
+            if cw.min(ch) <= snap_tol * 2.0 {
+                continue;
+            }
+            if area / (cw * ch).max(1e-9) < 0.90 {
+                continue;
+            }
+            raw_cells.push((cx0, cy0, cx1, cy1, area));
+        }
+    }
+    if raw_cells.len() < 4 {
+        return Vec::new();
+    }
+
+    // Discard giant outer sheet border faces against full raw sheet bbox (detaches titleblocks from outer frame)
+    let mut sorted_areas: Vec<f64> = raw_cells.iter().map(|c| c.4).collect();
+    sorted_areas.sort_by(|a, b| a.total_cmp(b));
+    let med_area = sorted_areas[sorted_areas.len() / 2];
+    let is_giant_void_cell = |cw: f64, ch: f64, area: f64| -> bool {
+        cw > raw_sheet_w * 0.45
+            && ch > raw_sheet_h * 0.40
+            && (area > med_area * 3.0 || (cw > raw_sheet_w * 0.65 && ch > raw_sheet_h * 0.65))
+    };
+    let has_sheet_void = raw_cells
+        .iter()
+        .any(|&(x0, y0, x1, y1, area)| is_giant_void_cell(x1 - x0, y1 - y0, area));
+    let has_ext = seg_comps.len() > 1
+        || !native_tables.is_empty()
+        || has_sheet_void
+        || (sorted_areas[sorted_areas.len() - 1] > raw_sheet_area * 0.18
+            && sorted_areas[sorted_areas.len() - 1] > med_area * 6.0);
+
+    let cell_has_any_text = |cx0: f64, cy0: f64, cx1: f64, cy1: f64| -> bool {
+        let pad = (med_th * 0.5).max(1e-4);
+        texts.iter().any(|t| {
+            t.cx >= cx0 - pad && t.cx <= cx1 + pad && t.cy >= cy0 - pad && t.cy <= cy1 + pad
+        })
+    };
+
+    let mut cell_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
+    for (cx0, cy0, cx1, cy1, area) in raw_cells {
+        let cw = cx1 - cx0;
+        let ch = cy1 - cy0;
+        // 1. Interior sheet-sized void rectangle
+        if is_giant_void_cell(cw, ch, area) {
+            continue;
+        }
+        // 2. Thin double-border outer frame margin strips (only when outer sheet void exists or strip is an empty perimeter frame)
+        let is_thin_strip = (cw > raw_sheet_w * 0.55 && cw / ch.max(1e-6) > 10.0)
+            || (ch > raw_sheet_h * 0.55 && ch / cw.max(1e-6) > 10.0);
+        let is_empty_perimeter_strip = ((cw > raw_sheet_w * 0.80 && cw / ch.max(1e-6) > 15.0)
+            || (ch > raw_sheet_h * 0.80 && ch / cw.max(1e-6) > 15.0))
+            && !cell_has_any_text(cx0, cy0, cx1, cy1);
+        if (has_sheet_void && is_thin_strip) || is_empty_perimeter_strip {
+            continue;
+        }
+        // 3. Oversized sheet-background cell when external structures exist
+        if has_ext && area > raw_sheet_area * 0.18 && area > med_area * 4.0 {
+            continue;
+        }
+        cell_boxes.push((cx0, cy0, cx1, cy1));
+    }
+    if cell_boxes.len() < 4 {
+        return Vec::new();
+    }
+
+    // Group adjacent cells into individual tables
+    let min_cell_dim = cell_boxes
+        .iter()
+        .map(|b| (b.2 - b.0).min(b.3 - b.1))
+        .fold(f64::INFINITY, f64::min);
+    let cell_buf = (min_cell_dim * 0.15)
+        .max(snap_tol * 2.0)
+        .min((med_th * 0.8).max(min_cell_dim * 0.25));
+    let nc = cell_boxes.len();
+    let cell_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = cell_boxes
+        .iter()
+        .enumerate()
+        .map(|(i, &(x0, y0, x1, y1))| GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i))
+        .collect();
+    let cell_tree = RTree::bulk_load(cell_items);
+    let mut c_parent: Vec<usize> = (0..nc).collect();
+    for (i, &(x0, y0, x1, y1)) in cell_boxes.iter().enumerate() {
+        let env = AABB::from_corners([x0 - cell_buf, y0 - cell_buf], [x1 + cell_buf, y1 + cell_buf]);
+        for cand in cell_tree.locate_in_envelope_intersecting(env) {
+            let j = cand.data;
+            if j > i {
+                let ri = uf_find(&mut c_parent, i);
+                let rj = uf_find(&mut c_parent, j);
+                if ri != rj {
+                    c_parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut tbl_comps: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..nc {
+        let r = uf_find(&mut c_parent, i);
+        tbl_comps.entry(r).or_default().push(i);
+    }
+
+    let cluster_coords = |mut vals: Vec<f64>, tol: f64| -> Vec<f64> {
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let mut out: Vec<f64> = Vec::new();
+        for v in vals {
+            if let Some(last) = out.last_mut() {
+                if (v - *last).abs() <= tol {
+                    *last = 0.5 * (*last + v);
+                    continue;
+                }
+            }
+            out.push(v);
+        }
+        out
+    };
+    let nearest_idx = |val: f64, edges: &[f64]| -> usize {
+        edges
+            .iter()
+            .enumerate()
+            .min_by(|a, b| (a.1 - val).abs().total_cmp(&(b.1 - val).abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut tables_out = Vec::new();
+
+    // Split off internal drawing-frame cavities inside each connected component purely by
+    // local component geometry (no full-sheet bbox dependency and no text-keyword blacklists).
+    let mut clean_comps: Vec<Vec<usize>> = Vec::with_capacity(tbl_comps.len());
+    for (_root, comp) in tbl_comps {
+        if comp.len() < 4 {
+            continue;
+        }
+        let mut ctx0 = f64::INFINITY;
+        let mut cty0 = f64::INFINITY;
+        let mut ctx1 = f64::NEG_INFINITY;
+        let mut cty1 = f64::NEG_INFINITY;
+        let mut careas: Vec<f64> = Vec::with_capacity(comp.len());
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            ctx0 = ctx0.min(x0);
+            cty0 = cty0.min(y0);
+            ctx1 = ctx1.max(x1);
+            cty1 = cty1.max(y1);
+            careas.push(((x1 - x0) * (y1 - y0)).max(0.0));
+        }
+        careas.sort_by(|a, b| a.total_cmp(b));
+        let comp_med_area = careas[careas.len() / 2];
+        let comp_w = (ctx1 - ctx0).max(1e-9);
+        let comp_h = (cty1 - cty0).max(1e-9);
+        let comp_area = comp_w * comp_h;
+
+        let mut drop_idx: HashSet<usize> = HashSet::new();
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            let cw = (x1 - x0).max(0.0);
+            let ch = (y1 - y0).max(0.0);
+            let ca = cw * ch;
+            if ca >= 0.45 * comp_area {
+                let is_huge_vs_peers = ca >= 4.0 * comp_med_area;
+                let has_scattered_texts = if is_huge_vs_peers {
+                    false
+                } else {
+                    let tpad = (med_th * 0.25).max(1e-4);
+                    texts
+                        .iter()
+                        .filter(|t| {
+                            t.cx >= x0 + tpad
+                                && t.cx <= x1 - tpad
+                                && t.cy >= y0 + tpad
+                                && t.cy <= y1 - tpad
+                        })
+                        .take(4)
+                        .count()
+                        >= 4
+                };
+                if is_huge_vs_peers || has_scattered_texts {
+                    drop_idx.insert(ci);
+                }
+            }
+        }
+        if drop_idx.is_empty() {
+            clean_comps.push(comp);
+            continue;
+        }
+        let mut surviving: Vec<usize> = Vec::with_capacity(comp.len());
+        for &ci in &comp {
+            if drop_idx.contains(&ci) {
+                continue;
+            }
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            let cw = (x1 - x0).max(0.0);
+            let ch = (y1 - y0).max(0.0);
+            let is_comp_strip = (cw > comp_w * 0.55 && cw / ch.max(1e-6) > 10.0)
+                || (ch > comp_h * 0.55 && ch / cw.max(1e-6) > 10.0);
+            if is_comp_strip && !cell_has_any_text(x0, y0, x1, y1) {
+                continue;
+            }
+            surviving.push(ci);
+        }
+        if surviving.len() < 4 {
+            continue;
+        }
+        let s_min_dim = surviving
+            .iter()
+            .map(|&ci| {
+                (cell_boxes[ci].2 - cell_boxes[ci].0).min(cell_boxes[ci].3 - cell_boxes[ci].1)
+            })
+            .fold(f64::INFINITY, f64::min);
+        let s_buf = (s_min_dim * 0.15)
+            .max(snap_tol * 2.0)
+            .min((med_th * 0.8).max(s_min_dim * 0.25));
+        let mut sub_parent: Vec<usize> = (0..surviving.len()).collect();
+        for a in 0..surviving.len() {
+            let (ax0, ay0, ax1, ay1) = cell_boxes[surviving[a]];
+            for b in (a + 1)..surviving.len() {
+                let (bx0, by0, bx1, by1) = cell_boxes[surviving[b]];
+                if ax0 - s_buf <= bx1
+                    && ax1 + s_buf >= bx0
+                    && ay0 - s_buf <= by1
+                    && ay1 + s_buf >= by0
+                {
+                    let ra = uf_find(&mut sub_parent, a);
+                    let rb = uf_find(&mut sub_parent, b);
+                    if ra != rb {
+                        sub_parent[ra] = rb;
+                    }
+                }
+            }
+        }
+        let mut sub_map: HashMap<usize, Vec<usize>> = HashMap::new();
+        for a in 0..surviving.len() {
+            let r = uf_find(&mut sub_parent, a);
+            sub_map.entry(r).or_default().push(surviving[a]);
+        }
+        for (_, sc) in sub_map {
+            if sc.len() >= 4 {
+                clean_comps.push(sc);
+            }
+        }
+    }
+
+    for comp in clean_comps {
+        if comp.len() < 4 {
+            continue;
+        }
+        let mut tx0 = f64::INFINITY;
+        let mut ty0 = f64::INFINITY;
+        let mut tx1 = f64::NEG_INFINITY;
+        let mut ty1 = f64::NEG_INFINITY;
+        let mut min_cw = f64::INFINITY;
+        let mut min_ch = f64::INFINITY;
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            tx0 = tx0.min(x0);
+            ty0 = ty0.min(y0);
+            tx1 = tx1.max(x1);
+            ty1 = ty1.max(y1);
+            min_cw = min_cw.min(x1 - x0);
+            min_ch = min_ch.min(y1 - y0);
+        }
+        let tw = tx1 - tx0;
+        let th = ty1 - ty0;
+        if tw <= 1e-3 || th <= 1e-3 || tw.max(th) / tw.min(th).max(1e-6) > 15.0 {
+            continue;
+        }
+        // Skip if overlaps native ACAD_TABLE
+        let overlaps_native = native_tables.iter().any(|nt| {
+            let ix0 = tx0.max(nt.bbox[0]);
+            let iy0 = ty0.max(nt.bbox[1]);
+            let ix1 = tx1.min(nt.bbox[2]);
+            let iy1 = ty1.min(nt.bbox[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return false;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = tw * th
+                + (nt.bbox[2] - nt.bbox[0]).max(0.0) * (nt.bbox[3] - nt.bbox[1]).max(0.0)
+                - inter;
+            inter / uni.max(1e-6) > 0.45
+        });
+        if overlaps_native {
+            continue;
+        }
+
+        // Assign each text inside table bbox to at most ONE cell using its TRUE visual center (cx, cy)
+        // so left-aligned texts whose insertion anchor slightly touches a vertical border never shift left!
+        let pad = (min_cw.min(min_ch) * 0.15)
+            .clamp((med_th * 0.2).max(1e-5), (min_cw.min(min_ch) * 0.35).max(med_th * 1.5));
+        let mut cell_txts: Vec<Vec<&TextItem>> = vec![Vec::new(); comp.len()];
+        let mut unassigned_in_tbl: Vec<&TextItem> = Vec::new();
+        for t in texts {
+            if t.cx < tx0 - pad || t.cx > tx1 + pad || t.cy < ty0 - pad || t.cy > ty1 + pad {
+                continue;
+            }
+            let mut chosen: Option<usize> = None;
+            for (li, &ci) in comp.iter().enumerate() {
+                let (x0, y0, x1, y1) = cell_boxes[ci];
+                if t.cx >= x0 && t.cx <= x1 && t.cy >= y0 && t.cy <= y1 {
+                    chosen = Some(li);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                let mut best_d = f64::INFINITY;
+                for (li, &ci) in comp.iter().enumerate() {
+                    let (x0, y0, x1, y1) = cell_boxes[ci];
+                    if t.cx >= x0 - pad && t.cx <= x1 + pad && t.cy >= y0 - pad && t.cy <= y1 + pad {
+                        let dx = (x0 - t.cx).max(0.0).max(t.cx - x1);
+                        let dy = (y0 - t.cy).max(0.0).max(t.cy - y1);
+                        let d = dx.hypot(dy);
+                        if d < best_d {
+                            best_d = d;
+                            chosen = Some(li);
+                        }
+                    }
+                }
+            }
+            if let Some(li) = chosen {
+                cell_txts[li].push(t);
+            } else {
+                unassigned_in_tbl.push(t);
+            }
+        }
+        let populated = cell_txts.iter().filter(|v| !v.is_empty()).count();
+        if populated + unassigned_in_tbl.len() < 2 {
+            continue;
+        }
+
+        let x_tol = (min_cw * 0.12).max(snap_tol * 2.0);
+        let y_tol = (min_ch * 0.12).max(snap_tol * 2.0);
+        let mut xs_raw = Vec::with_capacity(comp.len() * 2);
+        let mut ys_raw = Vec::with_capacity(comp.len() * 2);
+        for &ci in &comp {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            xs_raw.push(x0);
+            xs_raw.push(x1);
+            ys_raw.push(y0);
+            ys_raw.push(y1);
+        }
+        let x_edges = cluster_coords(xs_raw, x_tol);
+        let mut y_edges = cluster_coords(ys_raw, y_tol);
+        y_edges.reverse(); // top-to-bottom!
+        if x_edges.len() < 3 || y_edges.len() < 3 || y_edges.len() > 2000 || x_edges.len() > 200 {
+            continue;
+        }
+        let n_rows = y_edges.len() - 1;
+        let n_cols = x_edges.len() - 1;
+        let tbl_area = (tw * th).max(1e-9);
+        let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
+        let mut covered: Vec<Vec<bool>> = vec![vec![false; n_cols]; n_rows];
+        let mut cells_meta: Vec<GridCellItem> = Vec::new();
+
+        for (li, &ci) in comp.iter().enumerate() {
+            let (x0, y0, x1, y1) = cell_boxes[ci];
+            let c0 = nearest_idx(x0, &x_edges).min(n_cols - 1);
+            let c1 = nearest_idx(x1, &x_edges).max(c0 + 1).min(n_cols);
+            let r0 = nearest_idx(y1, &y_edges).min(n_rows - 1);
+            let r1 = nearest_idx(y0, &y_edges).max(r0 + 1).min(n_rows);
+            for rr in r0..r1 {
+                for cc in c0..c1 {
+                    covered[rr][cc] = true;
+                }
+            }
+            let items = &mut cell_txts[li];
+            if !items.is_empty() {
+                let txt = join_cell_texts_rs(items);
+                let rowspan = r1 - r0;
+                let colspan = c1 - c0;
+                grid[r0][c0] = txt.clone();
+                // Inherit vertically merged data-column cells downward (matches ACAD_TABLE behavior,
+                // while skipping multi-column title-block center banners where colspan > 1)
+                if rowspan > 1 && colspan == 1 {
+                    for rr in (r0 + 1)..r1 {
+                        if grid[rr][c0].is_empty() {
+                            grid[rr][c0] = txt.clone();
+                        }
+                    }
+                }
+                let cell_area = ((x1 - x0).abs() * (y1 - y0).abs()) / tbl_area;
+                cells_meta.push(GridCellItem {
+                    r0,
+                    c0,
+                    rowspan,
+                    colspan,
+                    text: txt,
+                    area_ratio: cell_area,
+                });
+            }
+        }
+
+        // Open/incomplete corner-cell recovery: recover texts inside the table X[] x Y[] grid
+        // whose surrounding border had a small drafting gap (so no closed cycle existed)
+        if !unassigned_in_tbl.is_empty() {
+            let mut open_slots: HashMap<(usize, usize), Vec<&TextItem>> = HashMap::new();
+            for t in unassigned_in_tbl {
+                let c_opt = (0..n_cols).find(|&c| t.cx >= x_edges[c] - pad && t.cx <= x_edges[c + 1] + pad);
+                let r_opt = (0..n_rows).find(|&r| t.cy <= y_edges[r] + pad && t.cy >= y_edges[r + 1] - pad);
+                if let (Some(r), Some(c)) = (r_opt, c_opt) {
+                    if !covered[r][c] {
+                        open_slots.entry((r, c)).or_default().push(t);
+                    }
+                }
+            }
+            for ((r, c), mut items) in open_slots {
+                let txt = join_cell_texts_rs(&mut items);
+                if !txt.is_empty() {
+                    covered[r][c] = true;
+                    grid[r][c] = txt.clone();
+                    let cell_area =
+                        ((x_edges[c + 1] - x_edges[c]).abs() * (y_edges[r] - y_edges[r + 1]).abs())
+                            / tbl_area;
+                    cells_meta.push(GridCellItem {
+                        r0: r,
+                        c0: c,
+                        rowspan: 1,
+                        colspan: 1,
+                        text: txt,
+                        area_ratio: cell_area,
+                    });
+                }
+            }
+        }
+        cells_meta.sort_by_key(|c| (c.r0, c.c0));
+        if cells_meta.len() < 2 {
+            continue;
+        }
+        // Collapse completely empty ghost columns (e.g. stray hatch/tick vertical lines inside a table)
+        let active_cols: Vec<usize> = (0..n_cols)
+            .filter(|&c| grid.iter().any(|r| r.get(c).is_some_and(|s| !s.trim().is_empty())))
+            .collect();
+        let (n_cols, grid, cells_meta) = if !active_cols.is_empty() && active_cols.len() < n_cols {
+            let mut old_to_new: Vec<Option<usize>> = vec![None; n_cols];
+            for (new_c, &old_c) in active_cols.iter().enumerate() {
+                old_to_new[old_c] = Some(new_c);
+            }
+            let new_grid: Vec<Vec<String>> = grid
+                .into_iter()
+                .map(|r| {
+                    active_cols
+                        .iter()
+                        .map(|&c| r.get(c).cloned().unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+            let mut new_cells: Vec<GridCellItem> = Vec::with_capacity(cells_meta.len());
+            for mut cm in cells_meta {
+                let c_end = (cm.c0 + cm.colspan).min(n_cols);
+                let mapped: Vec<usize> = (cm.c0..c_end).filter_map(|oc| old_to_new[oc]).collect();
+                if let (Some(&first_c), Some(&last_c)) = (mapped.first(), mapped.last()) {
+                    cm.c0 = first_c;
+                    cm.colspan = (last_c - first_c + 1).max(1);
+                    new_cells.push(cm);
+                }
+            }
+            (active_cols.len(), new_grid, new_cells)
+        } else {
+            (n_cols, grid, cells_meta)
+        };
+        let rows_str: Vec<String> = grid
+            .iter()
+            .map(|r| r.join("  |  ").trim_end_matches(|c| c == ' ' || c == '|').to_string())
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if rows_str.len() >= 2 {
+            if tw > raw_sheet_w * 0.85 && th > raw_sheet_h * 0.85 {
+                let grid_area = (tw * th).max(1e-9);
+                let has_giant_empty_cell = comp.iter().enumerate().any(|(li, &ci)| {
+                    let (x0, y0, x1, y1) = cell_boxes[ci];
+                    let cell_area = (x1 - x0) * (y1 - y0);
+                    cell_area > grid_area * 0.45 && cell_txts[li].len() <= 2
+                });
+                let fill_ratio = (cells_meta.len() as f64) / (comp.len().max(1) as f64);
+                if has_giant_empty_cell || (fill_ratio < 0.20 && rows_str.len() <= 2) {
+                    continue;
+                }
+            }
+            let bbox_arr = [r2(tx0), r2(ty0), r2(tx1), r2(ty1)];
+            let avg_rh = (ty1 - ty0) / (n_rows.max(1) as f64);
+            let table_title = find_table_title_rs(texts, bbox_arr, avg_rh);
+            tables_out.push(GridTableItem {
+                source: "line_grid",
+                table_title,
+                bbox: bbox_arr,
+                row_count: n_rows,
+                col_count: n_cols,
+                cell_count: cells_meta.len().max(comp.len()),
+                rows: rows_str,
+                grid,
+                cells: cells_meta,
+                handle: None,
+                space: None,
+                angle_deg: None,
+                table_style: None,
+            });
+        }
+    }
+        tables_out
+    }
+
+    let mut tables_out = build_from_ortho(&ortho_segs, texts, native_tables, smart_bbox, med_th);
+
+    // Orientation-invariant pass: recover line-grid tables drawn at arbitrary non-orthogonal angles (3 deg .. 87 deg)
+    if oblique_segs.len() >= 6 {
+        let mut bins: [Vec<usize>; 90] = std::array::from_fn(|_| Vec::new());
+        let mut seg_angles: Vec<f64> = Vec::with_capacity(oblique_segs.len());
+        for (i, &(a, b)) in oblique_segs.iter().enumerate() {
+            let ang = (b.1 - a.1)
+                .atan2(b.0 - a.0)
+                .rem_euclid(std::f64::consts::FRAC_PI_2);
+            seg_angles.push(ang);
+            let deg = ((ang.to_degrees()).floor() as usize).min(89);
+            if (3..=87).contains(&deg) {
+                bins[deg].push(i);
+            }
+        }
+        let mut peak_bins: Vec<(usize, usize)> = bins
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.len() >= 6)
+            .map(|(d, v)| (d, v.len()))
+            .collect();
+        peak_bins.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut picked_angles: Vec<usize> = Vec::new();
+        for (d, _) in peak_bins {
+            if picked_angles
+                .iter()
+                .all(|&pd| (pd as isize - d as isize).abs() > 3)
+            {
+                picked_angles.push(d);
+                if picked_angles.len() >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let iou_bboxes = |a: [f64; 4], b: [f64; 4]| -> f64 {
+            let ix0 = a[0].max(b[0]);
+            let iy0 = a[1].max(b[1]);
+            let ix1 = a[2].min(b[2]);
+            let iy1 = a[3].min(b[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return 0.0;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
+                + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
+                - inter;
+            inter / uni.max(1e-6)
+        };
+
+        for bin_d in picked_angles {
+            let target_rad = (bin_d as f64 + 0.5).to_radians();
+            let tol_rad = 2.0_f64.to_radians();
+            let mut sum_a = 0.0_f64;
+            let mut cnt_a = 0usize;
+            for &ang in &seg_angles {
+                if (ang - target_rad).abs() <= tol_rad {
+                    sum_a += ang;
+                    cnt_a += 1;
+                }
+            }
+            if cnt_a < 6 {
+                continue;
+            }
+            let theta = sum_a / (cnt_a as f64);
+            let (cn, sn) = ((-theta).cos(), (-theta).sin());
+            let (cp, sp) = (theta.cos(), theta.sin());
+
+            let mut rot_ortho: Vec<((f64, f64), (f64, f64), bool)> = Vec::new();
+            for &(a, b) in &oblique_segs {
+                let ra = rot_xy(a.0, a.1, cn, sn);
+                let rb = rot_xy(b.0, b.1, cn, sn);
+                let dx = (rb.0 - ra.0).abs();
+                let dy = (rb.1 - ra.1).abs();
+                let len = dx.hypot(dy);
+                if len < min_seg_len {
+                    continue;
+                }
+                if dy <= len * 0.015 && dx >= min_seg_len {
+                    let y = 0.5 * (ra.1 + rb.1);
+                    rot_ortho.push(((ra.0.min(rb.0), y), (ra.0.max(rb.0), y), true));
+                } else if dx <= len * 0.015 && dy >= min_seg_len {
+                    let x = 0.5 * (ra.0 + rb.0);
+                    rot_ortho.push(((x, ra.1.min(rb.1)), (x, ra.1.max(rb.1)), false));
+                }
+            }
+            if rot_ortho.len() < 6 {
+                continue;
+            }
+
+            let rot_texts: Vec<TextItem> = texts
+                .iter()
+                .map(|t| {
+                    let (rx, ry) = rot_xy(t.x, t.y, cn, sn);
+                    let (rcx, rcy) = rot_xy(t.cx, t.cy, cn, sn);
+                    let mut nt = t.clone();
+                    nt.x = rx;
+                    nt.y = ry;
+                    nt.cx = rcx;
+                    nt.cy = rcy;
+                    nt
+                })
+                .collect();
+            let rot_smart_bbox = smart_bbox.map(|bb| {
+                let pts = [
+                    rot_xy(bb.xmin, bb.ymin, cn, sn),
+                    rot_xy(bb.xmax, bb.ymin, cn, sn),
+                    rot_xy(bb.xmax, bb.ymax, cn, sn),
+                    rot_xy(bb.xmin, bb.ymax, cn, sn),
+                ];
+                let x0 = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                let y0 = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let x1 = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                let y1 = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                BBoxDict::from_bounds(x0, y0, x1, y1)
+            });
+
+            let rot_tables = build_from_ortho(
+                &rot_ortho,
+                &rot_texts,
+                &[],
+                rot_smart_bbox.as_ref(),
+                med_th,
+            );
+            let r2 = |v: f64| (v * 100.0).round() / 100.0;
+            let ang_deg = r2(theta.to_degrees());
+            for mut gt in rot_tables {
+                let corners = [
+                    rot_xy(gt.bbox[0], gt.bbox[1], cp, sp),
+                    rot_xy(gt.bbox[2], gt.bbox[1], cp, sp),
+                    rot_xy(gt.bbox[2], gt.bbox[3], cp, sp),
+                    rot_xy(gt.bbox[0], gt.bbox[3], cp, sp),
+                ];
+                let wx0 = r2(corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min));
+                let wy0 = r2(corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min));
+                let wx1 = r2(corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max));
+                let wy1 = r2(corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max));
+                gt.bbox = [wx0, wy0, wx1, wy1];
+                gt.angle_deg = Some(ang_deg);
+
+                let dup = native_tables.iter().any(|nt| iou_bboxes(gt.bbox, nt.bbox) > 0.45)
+                    || tables_out.iter().any(|ex| iou_bboxes(gt.bbox, ex.bbox) > 0.45);
+                if !dup {
+                    tables_out.push(gt);
+                }
+            }
+        }
+    }
+
+    // Open 3-line borderless table pass (`三线表`, `V6-18c`):
+    // Detect groups of >= 3 horizontal parallel rules sharing a matching X-span (without vertical
+    // borders) enclosing >= 2 visual text rows across >= 2 aligned text columns.
+    {
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        let iou_bb = |a: [f64; 4], b: [f64; 4]| -> f64 {
+            let ix0 = a[0].max(b[0]);
+            let iy0 = a[1].max(b[1]);
+            let ix1 = a[2].min(b[2]);
+            let iy1 = a[3].min(b[3]);
+            if ix1 <= ix0 || iy1 <= iy0 {
+                return 0.0;
+            }
+            let inter = (ix1 - ix0) * (iy1 - iy0);
+            let uni = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0)
+                + (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
+                - inter;
+            inter / uni.max(1e-6)
+        };
+        let min_rule_len = (med_th * 6.0).max(1e-3);
+        let mut h_rules: Vec<(f64, f64, f64)> = Vec::new();
+        for &(p0, p1, is_h) in &ortho_segs {
+            if !is_h {
+                continue;
+            }
+            let x0 = p0.0.min(p1.0);
+            let x1 = p0.0.max(p1.0);
+            if x1 - x0 >= min_rule_len {
+                h_rules.push((x0, x1, 0.5 * (p0.1 + p1.1)));
+            }
+        }
+        // Group horizontal rules with matching [x0, x1] span
+        let mut span_groups: Vec<(f64, f64, Vec<f64>)> = Vec::new();
+        for (x0, x1, y) in h_rules {
+            let len = x1 - x0;
+            let x_tol = (len * 0.08).max(med_th * 2.0);
+            if let Some(g) = span_groups
+                .iter_mut()
+                .find(|(gx0, gx1, _)| (gx0 - x0).abs() <= x_tol && (gx1 - x1).abs() <= x_tol)
+            {
+                g.0 = g.0.min(x0);
+                g.1 = g.1.max(x1);
+                g.2.push(y);
+            } else {
+                span_groups.push((x0, x1, vec![y]));
+            }
+        }
+        for (gx0, gx1, mut ys) in span_groups {
+            if ys.len() < 3 {
+                continue;
+            }
+            ys.sort_by(|a, b| b.total_cmp(a));
+            // Deduplicate near-coincident horizontal rules
+            let mut uniq_ys: Vec<f64> = Vec::new();
+            for y in ys {
+                if uniq_ys.last().is_none_or(|&py| (py - y).abs() > med_th * 0.5) {
+                    uniq_ys.push(y);
+                }
+            }
+            if uniq_ys.len() < 3 {
+                continue;
+            }
+            let y_top = uniq_ys[0];
+            let y_bot = *uniq_ys.last().unwrap();
+            let tw = gx1 - gx0;
+            let th = y_top - y_bot;
+            if th < med_th * 3.5 || tw / th.max(1e-6) > 20.0 || th / tw.max(1e-6) > 20.0 {
+                continue;
+            }
+            let cand_bb = [r2(gx0), r2(y_bot), r2(gx1), r2(y_top)];
+            if native_tables.iter().any(|nt| iou_bb(cand_bb, nt.bbox) > 0.30)
+                || tables_out.iter().any(|ex| iou_bb(cand_bb, ex.bbox) > 0.30)
+            {
+                continue;
+            }
+            let pad = (med_th * 0.6).max(1e-4);
+            let mut inside: Vec<&TextItem> = texts
+                .iter()
+                .filter(|t| {
+                    !t.text.trim().is_empty()
+                        && t.cx >= gx0 - pad
+                        && t.cx <= gx1 + pad
+                        && t.cy >= y_bot - pad
+                        && t.cy <= y_top + pad
+                })
+                .collect();
+            if inside.len() < 4 {
+                continue;
+            }
+            inside.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+            // Group into horizontal text rows by baseline y
+            let mut row_groups: Vec<(f64, Vec<&TextItem>)> = Vec::new();
+            for t in inside {
+                let row_tol = (t.height.abs().max(med_th) * 0.75).max(1e-4);
+                if let Some(rg) = row_groups.iter_mut().find(|(ry, _)| (*ry - t.y).abs() <= row_tol)
+                {
+                    rg.1.push(t);
+                } else {
+                    row_groups.push((t.y, vec![t]));
+                }
+            }
+            row_groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, grp) in &mut row_groups {
+                grp.sort_by(|a, b| a.x.total_cmp(&b.x));
+            }
+            let multi_cell_rows = row_groups.iter().filter(|(_, g)| g.len() >= 2).count();
+            if row_groups.len() < 2 || multi_cell_rows * 2 < row_groups.len() {
+                continue;
+            }
+            // Estimate column x-anchor clusters from intra-row spacing
+            let mut min_intra_dx = f64::INFINITY;
+            for (_, grp) in &row_groups {
+                for w in grp.windows(2) {
+                    let dx = (w[1].x - w[0].x).abs();
+                    if dx > med_th * 0.5 {
+                        min_intra_dx = min_intra_dx.min(dx);
+                    }
+                }
+            }
+            let col_tol = if min_intra_dx.is_finite() {
+                (min_intra_dx * 0.35).clamp(med_th * 0.8, tw * 0.15)
+            } else {
+                (med_th * 2.0).min(tw * 0.12)
+            };
+            let mut col_xs: Vec<f64> = Vec::new();
+            for (_, grp) in &row_groups {
+                for t in grp {
+                    if let Some(cx) = col_xs.iter_mut().find(|cx| (**cx - t.x).abs() <= col_tol) {
+                        *cx = 0.5 * (*cx + t.x);
+                    } else {
+                        col_xs.push(t.x);
+                    }
+                }
+            }
+            col_xs.sort_by(f64::total_cmp);
+            if col_xs.len() < 2 || col_xs.len() > 64 {
+                continue;
+            }
+            let n_rows = row_groups.len();
+            let n_cols = col_xs.len();
+            let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
+            let mut cells_meta: Vec<GridCellItem> = Vec::new();
+            for (ri, (_, grp)) in row_groups.iter().enumerate() {
+                for t in grp {
+                    let mut best_c = 0usize;
+                    let mut best_d = f64::INFINITY;
+                    for (ci, &cx) in col_xs.iter().enumerate() {
+                        let d = (t.x - cx).abs();
+                        if d < best_d {
+                            best_d = d;
+                            best_c = ci;
+                        }
+                    }
+                    if !grid[ri][best_c].is_empty() {
+                        grid[ri][best_c].push(' ');
+                    }
+                    grid[ri][best_c].push_str(t.text.trim());
+                }
+                for (ci, cell_txt) in grid[ri].iter().enumerate() {
+                    if !cell_txt.is_empty() {
+                        cells_meta.push(GridCellItem {
+                            r0: ri,
+                            c0: ci,
+                            rowspan: 1,
+                            colspan: 1,
+                            text: cell_txt.clone(),
+                            area_ratio: 1.0 / ((n_rows * n_cols).max(1) as f64),
+                        });
+                    }
+                }
+            }
+            let rows_str: Vec<String> = grid
+                .iter()
+                .map(|r| r.join("  |  ").trim_end_matches(|c| c == ' ' || c == '|').to_string())
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if rows_str.len() >= 2 {
+                let avg_rh = th / (n_rows.max(1) as f64);
+                let table_title = find_table_title_rs(texts, cand_bb, avg_rh);
+                tables_out.push(GridTableItem {
+                    source: "three_line_open",
+                    table_title,
+                    bbox: cand_bb,
+                    row_count: n_rows,
+                    col_count: n_cols,
+                    cell_count: cells_meta.len(),
+                    rows: rows_str,
+                    grid,
+                    cells: cells_meta,
+                    handle: None,
+                    space: None,
+                    angle_deg: None,
+                    table_style: Some("three_line_open"),
+                });
+            }
+        }
+    }
+
+    tables_out.sort_by(|a, b| b.bbox[3].total_cmp(&a.bbox[3]).then_with(|| a.bbox[0].total_cmp(&b.bbox[0])));
+    let total_tables = tables_out.len();
+    let truncated = total_tables > 64;
+    tables_out.truncate(64);
+    (tables_out, total_tables, truncated, None)
+}
+
+/// Join multiple text entities inside a single grid cell in natural visual reading order:
+/// groups same-line fragments within `0.78 * max(h1, h2)` sorted left-to-right, and
+/// stitches raised superscript unit digits (`m` + `3` -> `m³`, `m` + `2` -> `m²`).
+pub(crate) fn join_cell_texts_rs(items: &mut [&TextItem]) -> String {
+    if items.len() <= 1 {
+        return items.first().map(|t| t.text.clone()).unwrap_or_default();
+    }
+    let mut hs: Vec<f64> = items
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    hs.sort_by(f64::total_cmp);
+    let med_h = hs.get(hs.len() / 2).copied().unwrap_or(1e-4).max(1e-4);
+    items.sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
+    let mut lines: Vec<Vec<&TextItem>> = Vec::new();
+    for &it in items.iter() {
+        let mut placed = false;
+        for line in &mut lines {
+            let ref_y = line.iter().map(|t| t.y).sum::<f64>() / (line.len() as f64);
+            let max_h = line
+                .iter()
+                .map(|t| t.height.abs())
+                .fold(it.height.abs(), f64::max)
+                .max(med_h);
+            if (ref_y - it.y).abs() <= max_h * 0.78 {
+                line.push(it);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            lines.push(vec![it]);
+        }
+    }
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    for mut line in lines {
+        line.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut s = String::new();
+        for (i, &it) in line.iter().enumerate() {
+            let t = it.text.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if i > 0 && !s.is_empty() {
+                let prev = line[i - 1];
+                let prev_h = prev.height.abs().max(med_h);
+                let cur_h = it.height.abs();
+                let is_sup_digit = matches!(t, "2" | "3")
+                    && (cur_h <= prev_h * 0.82 || it.y > prev.y + prev_h * 0.12)
+                    && (it.x - prev.x) <= prev_h * 2.2
+                    && (s.ends_with('m') || s.ends_with('M'));
+                if is_sup_digit {
+                    s.push(if t == "3" { '³' } else { '²' });
+                    continue;
+                }
+                s.push(' ');
+            }
+            s.push_str(t);
+        }
+        if !s.is_empty() {
+            out_lines.push(s);
+        }
+    }
+    out_lines.join(" ")
+}
+
+/// 4-Level CAD Protocol Title Block Extraction Priority:
+/// 1. Native `INSERT.attributes` JOIN `BlockRecord.ATTDEF(tag, prompt)` + `Field` + `SummaryInfo`
+/// 2. Native `AcDbTable` (`EntityType::Table`) in the title-block region
+/// 3. PSLG Planar Arrangement 2-Cell Face Topology + Directed Adjacency Matching
+/// 4. Grid table / bottom-right text cluster fallback
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn extract_title_block_layered_rs(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    text_style_fonts: &HashMap<String, (String, String)>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    native_tables: &[NativeTableItem],
+    bbox: Option<&BBoxDict>,
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+    pslg_budget_capped: &mut bool,
+) -> Option<TitleBlockInfo> {
+    if let Some(tb) = crate::cad_protocol::extract_protocol_title_block(
+        doc,
+        decode_ctx,
+        ents,
+        layer_states,
+        text_style_fonts,
+        blk_bboxes,
+        do_rot,
+        cos_a,
+        sin_a,
+        bbox,
+    ) {
+        return Some(tb);
+    }
+    if let Some(tb) =
+        crate::cad_protocol::extract_native_table_title_block(native_tables, texts, bbox)
+    {
+        return Some(tb);
+    }
+    if let Some(tb) = crate::cad_protocol::extract_pslg_title_block(
+        doc,
+        ents,
+        layer_states,
+        texts,
+        do_rot,
+        cos_a,
+        sin_a,
+        bbox,
+        pslg_budget_capped,
+    ) {
+        return Some(tb);
+    }
+    extract_title_block_rs(texts, grid_tables, bbox)
+}
+
+/// Structural title-candidate scorer (core kernel, zero drawing-title lexicon).
+/// Ranks title-block cells strictly via orientation-agnostic prominence: CAD text height rank,
+/// physical cell area share (`area_ratio`), merge span (`rowspan * colspan`), and structural
+/// label-neighbor checks — with ZERO hardcoded vertical row-index (`r == 0` / `r >= 2`) biases,
+/// so both vertical stacked and horizontal ISO/AIA title blocks work identically.
+/// Shared by ALL 4 title-block extraction paths (`attrib_attdef_schema`, `native_table`,
+/// `pslg_2cell`, and `grid_table`).
+/// Consults `domains::titleblock` strictly as a read-only exclusion filter when enabled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn score_title_block_candidate_unified(
+    tb_grid: &[Vec<String>],
+    gt_opt: Option<&GridTableItem>,
+    explicit_cells: Option<(&[(usize, usize, usize, usize, f64, f64, String)], usize, usize)>,
+    tb_bbox: [f64; 4],
+    texts: &[TextItem],
+    captured_non_title_vals: &HashSet<String>,
+    use_domain_exclusions: bool,
+) -> Option<TitleCandidate> {
+    if tb_grid.is_empty() && explicit_cells.is_none_or(|(c, _, _)| c.is_empty()) {
+        return None;
+    }
+    let pad = ((tb_bbox[2] - tb_bbox[0]).max(tb_bbox[3] - tb_bbox[1]) * 0.05).max(1e-6);
+    let tb_texts: Vec<&TextItem> = texts
+        .iter()
+        .filter(|t| {
+            t.cx >= tb_bbox[0] - pad
+                && t.cx <= tb_bbox[2] + pad
+                && t.cy >= tb_bbox[1] - pad
+                && t.cy <= tb_bbox[3] + pad
+                && t.height.is_finite()
+                && t.height.abs() > 1e-6
+        })
+        .collect();
+    let mut all_hs: Vec<f64> = Vec::new();
+    if let Some((ec, _, _)) = explicit_cells {
+        for &(_, _, _, _, _, h, _) in ec {
+            if h.is_finite() && h > 1e-6 {
+                all_hs.push(h);
+            }
+        }
+    }
+    if all_hs.is_empty() {
+        all_hs.extend(tb_texts.iter().map(|t| t.height.abs()));
+    }
+    all_hs.sort_by(|a, b| a.total_cmp(b));
+    let med_tb_h = all_hs.get(all_hs.len() / 2).copied().unwrap_or(0.0);
+    let mut distinct_hs: Vec<f64> = all_hs;
+    distinct_hs.reverse();
+    distinct_hs.dedup_by(|a, b| (*a - *b).abs() <= (*a).max(*b) * 0.08);
+    let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
+    let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
+
+    let lookup_cell_height = |cell_txt: &str, hint_h: f64| -> f64 {
+        let mut best_h = if hint_h.is_finite() && hint_h > 1e-6 {
+            hint_h
+        } else {
+            0.0_f64
+        };
+        for line in cell_txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let line_compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            if line_compact.is_empty() {
+                continue;
+            }
+            for t in &tb_texts {
+                let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
+                if tc.is_empty() {
+                    continue;
+                }
+                if tc == line_compact || line_compact.contains(&tc) || tc.contains(&line_compact) {
+                    best_h = best_h.max(t.height.abs());
+                }
+            }
+        }
+        best_h
+    };
+
+    // Build deduplicated cell list with (r, c, rowspan, colspan, area_ratio, hint_h, text)
+    let mut cells: Vec<(usize, usize, usize, usize, f64, f64, String)> = Vec::new();
+    if let Some((ec, _, _)) = explicit_cells {
+        for (r, c, rs, cs, ar, h, txt) in ec {
+            let t = txt.trim();
+            if !t.is_empty() {
+                cells.push((*r, *c, (*rs).max(1), (*cs).max(1), *ar, *h, t.to_string()));
+            }
+        }
+    }
+    if cells.is_empty() {
+        if let Some(gt) = gt_opt {
+            if !gt.cells.is_empty() {
+                for cell in &gt.cells {
+                    let txt = cell.text.trim();
+                    if !txt.is_empty() {
+                        cells.push((
+                            cell.r0,
+                            cell.c0,
+                            cell.rowspan.max(1),
+                            cell.colspan.max(1),
+                            cell.area_ratio,
+                            0.0,
+                            txt.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        let mut seen_text: HashSet<String> = HashSet::new();
+        for (r, row) in tb_grid.iter().enumerate() {
+            for (c, txt) in row.iter().enumerate() {
+                let t = txt.trim();
+                if !t.is_empty() && seen_text.insert(t.to_string()) {
+                    cells.push((r, c, 1, 1, 0.0, 0.0, t.to_string()));
+                }
+            }
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+
+    let (n_rows, n_cols) = if let Some((_, nr, nc)) = explicit_cells {
+        (nr.max(tb_grid.len()), nc.max(tb_grid.iter().map(|r| r.len()).max().unwrap_or(0)))
+    } else {
+        (tb_grid.len(), tb_grid.iter().map(|r| r.len()).max().unwrap_or(0))
+    };
+    let has_2d_merged_box = cells.iter().any(|(_, _, rs, cs, _, _, _)| *rs >= 2 && *cs >= 2);
+    let max_span = cells
+        .iter()
+        .map(|(_, _, rs, cs, _, _, _)| rs * cs)
+        .max()
+        .unwrap_or(1);
+    let max_area_ratio = cells
+        .iter()
+        .map(|(_, _, _, _, ar, _, _)| *ar)
+        .fold(0.0_f64, f64::max);
+
+    let is_code_or_numeric = |s: &str| -> bool {
+        if crate::cad_protocol::is_strict_ratio_scale_bnf(s)
+            || crate::cad_protocol::is_valid_date_bnf(s)
+        {
+            return true;
+        }
+        let non_ws: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
+        if non_ws.len() < 3 {
+            return true;
+        }
+        let digit_punct = non_ws
+            .iter()
+            .filter(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '.' | '-' | '/' | ':' | '_' | '#' | '(' | ')' | '（' | '）')
+            })
+            .count();
+        if digit_punct * 2 >= non_ws.len() {
+            return true;
+        }
+        // Short ASCII code token (e.g., "A1", "S1-04", "A-101", "GB/T", "DWG1"):
+        // reject ONLY when it contains an ASCII digit or code separator, NEVER pure alphabetic
+        // short English titles like "ROOF", "SITE", "INDEX", "PLAN".
+        let non_ascii = non_ws.iter().filter(|c| !c.is_ascii()).count();
+        if non_ascii == 0 && non_ws.len() <= 6 {
+            let has_code_marker = non_ws
+                .iter()
+                .any(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '_' | '.' | '#'));
+            if has_code_marker {
+                return true;
+            }
+        }
+        false
+    };
+
+    let left_neighbor_text = |r: usize, c: usize| -> Option<&str> {
+        if c == 0 || r >= tb_grid.len() {
+            return None;
+        }
+        for pc in (0..c).rev() {
+            if let Some(s) = tb_grid[r].get(pc) {
+                let st = s.trim();
+                if !st.is_empty() {
+                    return Some(st);
+                }
+            }
+        }
+        None
+    };
+
+    let mut best: Option<(TitleCandidate, f64, f64)> = None;
+    for (r, c, rs, cs, area_ratio, hint_h, txt) in cells {
+        let trimmed = txt.trim();
+        // Trailing-colon/semicolon cell (e.g. "Company (Logo):", "date;", "设计单位：") is
+        // structurally an unfilled field label, never a drawing title value.
+        if trimmed.ends_with(':')
+            || trimmed.ends_with('：')
+            || trimmed.ends_with(';')
+            || trimmed.ends_with('；')
+        {
+            continue;
+        }
+        let compact: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact.chars().count() < 3 {
+            continue;
+        }
+        if captured_non_title_vals.contains(&compact) {
+            continue;
+        }
+        if is_code_or_numeric(trimmed) {
+            continue;
+        }
+        if use_domain_exclusions
+            && (domains::titleblock::is_titleblock_label(trimmed)
+                || domains::titleblock::is_titleblock_boilerplate(trimmed))
+        {
+            continue;
+        }
+
+        let left = left_neighbor_text(r, c);
+        if let Some(ltxt) = left {
+            if use_domain_exclusions
+                && domains::titleblock::is_titleblock_label(ltxt)
+                && !domains::titleblock::is_explicit_title_label(ltxt)
+            {
+                continue;
+            }
+        }
+
+        let mut score = 0.0_f64;
+        let mut reasons: Vec<String> = Vec::new();
+
+        // 1. CAD text height rank (orientation- and row-index-agnostic!)
+        let ch = lookup_cell_height(trimmed, hint_h);
+        if h_top1 > 1e-6 && ch >= h_top1 * 0.95 {
+            score += 3.5;
+            reasons.push("top1_text_height".to_string());
+        } else if h_top2 > 1e-6 && ch >= h_top2 * 0.92 && ch >= med_tb_h * 0.95 {
+            score += 2.8;
+            reasons.push("top2_text_height".to_string());
+        } else if med_tb_h > 1e-6 && ch > 1e-6 && ch < med_tb_h * 0.85 {
+            score -= 1.0;
+            reasons.push("penalize_fine_print".to_string());
+        }
+
+        // 2. Physical cell area share (works equally well on horizontal ISO/AIA & vertical grids)
+        if max_area_ratio > 1e-6 && area_ratio > 1e-6 {
+            let rel_area = area_ratio / max_area_ratio;
+            if rel_area >= 0.85 {
+                score += 2.8;
+                reasons.push("largest_cell_area".to_string());
+            } else if rel_area >= 0.55 {
+                score += 1.6;
+                reasons.push("large_cell_area".to_string());
+            }
+        }
+
+        // 3. Merged cell span bonus & 1D full-width header/footer strip vs 2D title box distinction
+        //    (purely geometric aspect/merge topology, zero row-index bias)
+        let is_thin_fullwidth_strip = n_rows >= 4
+            && n_cols >= 4
+            && has_2d_merged_box
+            && rs == 1
+            && cs >= n_cols.saturating_sub(1);
+        let span = rs * cs;
+        if is_thin_fullwidth_strip {
+            score -= 4.0;
+            reasons.push("penalize_thin_fullwidth_strip".to_string());
+        } else if span >= 2 && span == max_span {
+            score += 2.2;
+            reasons.push(format!("largest_cell_span({rs}x{cs})"));
+        } else if span >= 2 {
+            score += 1.0 + 0.8 * (span as f64 / max_span.max(1) as f64);
+            reasons.push(format!("merged_cell_span({rs}x{cs})"));
+        }
+
+        // 4. Concise title length range (permits short EN titles like "ROOF"/"SITE"/"INDEX")
+        let char_len = compact.chars().count();
+        if (4..=60).contains(&char_len) {
+            score += 1.2;
+            reasons.push("title_length_range".to_string());
+        } else if char_len > 60 {
+            score -= 1.0;
+        }
+
+        if trimmed.contains('\n') || (char_len >= 8 && !trimmed.contains(':') && !trimmed.contains('：')) {
+            score += 0.8;
+            reasons.push("descriptive_text".to_string());
+        }
+
+        if trimmed.contains(':') || trimmed.contains('：') {
+            score -= 2.5;
+            reasons.push("penalize_key_value_cell".to_string());
+        }
+
+        // 5. Structural left-neighbor label check (active even when domain exclusions are disabled)
+        if let Some(ltxt) = left {
+            let lcomp_len = ltxt.chars().filter(|ch| !ch.is_whitespace()).count();
+            if c == 1 && lcomp_len <= 4 && tb_grid[r].iter().filter(|s| !s.trim().is_empty()).count() >= 3 {
+                score -= 2.5;
+                reasons.push("penalize_left_kv_slot".to_string());
+            }
+        }
+
+        // Clean whitespace inside candidate text while preserving meaningful spaces,
+        // and strip explicit "TITLE " / "TITLE:" label prefix if attached to the same cell.
+        let mut normalized_text = trimmed
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let upper_norm = normalized_text.to_ascii_uppercase();
+        for prefix in ["DRAWING TITLE:", "DRAWING TITLE ", "TITLE:", "TITLE "] {
+            if upper_norm.starts_with(prefix) && normalized_text.len() > prefix.len() + 2 {
+                normalized_text = normalized_text[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
+
+        let r2_score = (score * 100.0).round() / 100.0;
+        if r2_score >= 2.0 {
+            let replace = match &best {
+                None => true,
+                Some((prev, prev_h, prev_ar)) => {
+                    if (r2_score - prev.score).abs() > 1e-6 {
+                        r2_score > prev.score
+                    } else if (ch - *prev_h).abs() > 1e-3 {
+                        ch > *prev_h
+                    } else if (area_ratio - *prev_ar).abs() > 1e-4 {
+                        area_ratio > *prev_ar
+                    } else {
+                        normalized_text.chars().count() > prev.text.chars().count()
+                    }
+                }
+            };
+            if replace {
+                best = Some((
+                    TitleCandidate {
+                        text: normalized_text,
+                        cell: [r, c],
+                        score: r2_score,
+                        reasons,
+                    },
+                    ch,
+                    area_ratio,
+                ));
+            }
+        }
+    }
+    best.map(|(cand, _, _)| cand)
+}
+
+/// Extract structured `title_block` from a corner/perimeter grid table or text cluster.
+/// All natural-language label lexicons live strictly in `domains::titleblock` under
+/// `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1` (`P1-11`, `BOMB-9`).
+pub(crate) fn extract_title_block_rs(
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    bbox: Option<&BBoxDict>,
+) -> Option<TitleBlockInfo> {
+    let bb = bbox?;
+    let ablated = crate::domains::titleblock::lexicon_ablation_enabled();
+    let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
+        crate::domains::titleblock::match_canonical_tb_label(raw)
+    };
+    let is_any_key_label = |raw: &str| -> bool {
+        if exact_key_label(raw).is_some() {
+            return true;
+        }
+        if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
+            if exact_key_label(lhs).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+
+    // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
+    //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
+    let mut best_gt: Option<&GridTableItem> = None;
+    let mut best_score = 0usize;
+    for gt in grid_tables {
+        let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
+        let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
+        let gw = (gt.bbox[2] - gt.bbox[0]).abs();
+        let gh = (gt.bbox[3] - gt.bbox[1]).abs();
+        let covers_most_of_bbox = gw >= bb.width * 0.70 && gh >= bb.height * 0.70;
+        let in_center_only = cx > bb.xmin + bb.width * 0.28
+            && cx < bb.xmax - bb.width * 0.28
+            && cy > bb.ymin + bb.height * 0.28
+            && cy < bb.ymax - bb.height * 0.28;
+        if !covers_most_of_bbox && in_center_only {
+            continue;
+        }
+        let sc = if !ablated {
+            let kw = crate::domains::titleblock::count_tb_label_hits_in_cells(
+                gt.grid.iter().flat_map(|row| row.iter().map(String::as_str)),
+            );
+            if kw >= 2 { kw } else { 0 }
+        } else {
+            let mut non_empty = 0usize;
+            let mut bnf_hits = 0usize;
+            for row in &gt.grid {
+                for cell in row {
+                    let t = cell.trim();
+                    if !t.is_empty() {
+                        non_empty += 1;
+                        if crate::cad_protocol::is_strict_ratio_scale_bnf(t)
+                            || crate::cad_protocol::is_valid_date_bnf(t)
+                        {
+                            bnf_hits += 1;
+                        }
+                    }
+                }
+            }
+            let is_br =
+                cx >= bb.xmin + bb.width * 0.50 && cy <= bb.ymin + bb.height * 0.45;
+            let compact = gw <= bb.width * 0.65 && gh <= bb.height * 0.45;
+            if non_empty >= 4 && ((is_br && compact) || bnf_hits >= 1 || covers_most_of_bbox) {
+                bnf_hits * 40 + if is_br { 30 } else { 0 } + non_empty.min(25)
+            } else {
+                0
+            }
+        };
+        if sc > best_score {
+            best_score = sc;
+            best_gt = Some(gt);
+        }
+    }
+
+    let mut fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut raw_cells: Vec<(String, String)> = Vec::new();
+    let raw_rows: Vec<String>;
+    let tb_bbox: [f64; 4];
+    let mut source: &'static str = "grid_table";
+
+    let mut tb_grid: Vec<Vec<String>> = Vec::new();
+    if let Some(gt) = best_gt {
+        tb_bbox = gt.bbox;
+        raw_rows = gt.rows.clone();
+        tb_grid = gt.grid.clone();
+        for r_idx in 0..gt.grid.len() {
+            let row = &gt.grid[r_idx];
+            let mut c = 0usize;
+            while c < row.len() {
+                let cell_txt = row[c].trim();
+                if cell_txt.is_empty() {
+                    c += 1;
+                    continue;
+                }
+                // Check inline "KEY: VALUE" / "KEY：VALUE" / "KEY; VALUE"
+                if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
+                    let kp = k_part.trim();
+                    let vp = v_part.trim();
+                    if !kp.is_empty() && !vp.is_empty() {
+                        raw_cells.push((kp.to_string(), vp.to_string()));
+                    }
+                }
+                let mut matched_key: Option<&str> = None;
+                let mut is_date_key = false;
+                // Pass 1: EXACT label match across ALL multilingual labels (GB/EN/DIN/JIS/KS).
+                if let Some((kl, is_dt)) = exact_key_label(cell_txt) {
+                    matched_key = Some(kl);
+                    is_date_key = is_dt;
+                } else if let Some((k_part, v_part)) = cell_txt.split_once([':', '：', ';', '；']) {
+                    // Pass 2a: Explicit delimiter inline "KEY: VALUE" / "KEY; VALUE"
+                    let vp = v_part.trim();
+                    if !vp.is_empty() {
+                        if let Some((kl, is_dt)) = exact_key_label(k_part) {
+                            if !is_dt || is_valid_date_field(vp) {
+                                fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                                raw_cells.push((kl.to_string(), vp.to_string()));
+                            }
+                        }
+                    }
+                } else if let Some((kl, is_dt, val)) =
+                    crate::domains::titleblock::match_inline_tb_prefix(cell_txt)
+                {
+                    // Pass 2b: Space-delimited or code-prefixed inline label (gated by domain lexicon).
+                    if !is_dt || is_valid_date_field(&val) {
+                        fields.entry(kl.to_string()).or_insert_with(|| val.clone());
+                        raw_cells.push((kl.to_string(), val));
+                    }
+                }
+                if let Some(kl) = matched_key {
+                    let mut filled_left = false;
+                    for nc in (c + 1)..row.len() {
+                        let v = row[nc].trim();
+                        if v.is_empty() {
+                            continue;
+                        }
+                        if is_any_key_label(v) {
+                            break;
+                        }
+                        if is_date_key && !is_valid_date_field(v) {
+                            break;
+                        }
+                        fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                        raw_cells.push((kl.to_string(), v.to_string()));
+                        filled_left = true;
+                        break;
+                    }
+                    // Also check vertical top-label neighbor (r_idx, c) -> (r_idx + 1, c)
+                    if !filled_left && r_idx + 1 < gt.grid.len() && c < gt.grid[r_idx + 1].len() {
+                        let below = gt.grid[r_idx + 1][c].trim();
+                        if !below.is_empty()
+                            && !is_any_key_label(below)
+                            && (!is_date_key || is_valid_date_field(below))
+                        {
+                            fields.entry(kl.to_string()).or_insert_with(|| below.to_string());
+                            raw_cells.push((kl.to_string(), below.to_string()));
+                        }
+                    }
+                }
+                c += 1;
+            }
+        }
+    } else {
+        // Fallback: bottom-right text cluster (also handles sparse sheets where smart_bbox clipped to the title block itself)
+        let rx0 = bb.xmin + bb.width * 0.58;
+        let ry1 = bb.ymin + bb.height * 0.30;
+        let mut br_texts: Vec<&TextItem> = texts
+            .iter()
+            .filter(|t| t.x >= rx0 && t.y <= ry1 && t.etype != "ACAD_TABLE_CELL")
+            .collect();
+        if br_texts.len() < 4 && texts.len() <= 40 {
+            let pad = (bb.width.max(bb.height) * 0.002).max(1e-4);
+            let in_bb: Vec<&TextItem> = texts
+                .iter()
+                .filter(|t| {
+                    t.x >= bb.xmin - pad
+                        && t.x <= bb.xmax + pad
+                        && t.y >= bb.ymin - pad
+                        && t.y <= bb.ymax + pad
+                        && t.etype != "ACAD_TABLE_CELL"
+                })
+                .collect();
+            if in_bb.len() >= 4 {
+                br_texts = in_bb;
+            }
+        }
+        if ablated || br_texts.len() < 4 {
+            return None;
+        }
+        let kw_hits = crate::domains::titleblock::count_tb_label_hits_in_cells(
+            br_texts.iter().map(|t| t.text.as_str()),
+        );
+        if kw_hits < 3 {
+            return None;
+        }
+        source = "bottom_right_cluster";
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        for t in &br_texts {
+            bx0 = bx0.min(t.x);
+            by0 = by0.min(t.y);
+            bx1 = bx1.max(t.x);
+            by1 = by1.max(t.y);
+        }
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        tb_bbox = [r2(bx0), r2(by0), r2(bx1), r2(by1)];
+        let br_owned: Vec<TextItem> = br_texts.into_iter().cloned().collect();
+        raw_rows = build_text_rows_rs(&br_owned).into_iter().map(|r| r.line).collect();
+        for row_s in &raw_rows {
+            let parts: Vec<&str> = row_s.split("  |  ").map(str::trim).filter(|s| !s.is_empty()).collect();
+            for (idx, &cell_txt) in parts.iter().enumerate() {
+                if let Some((kp, vp)) = cell_txt.split_once([':', '：', ';', '；']) {
+                    let kp = kp.trim();
+                    let vp = vp.trim();
+                    if !kp.is_empty() && !vp.is_empty() {
+                        raw_cells.push((kp.to_string(), vp.to_string()));
+                        if let Some((kl, is_dt)) = exact_key_label(kp) {
+                            if !is_dt || is_valid_date_field(vp) {
+                                fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
+                            }
+                        }
+                    } else if !kp.is_empty() && vp.is_empty() && idx + 1 < parts.len() {
+                        let nxt = parts[idx + 1];
+                        if !is_any_key_label(nxt) {
+                            if let Some((kl, is_dt)) = exact_key_label(kp) {
+                                if !is_dt || is_valid_date_field(nxt) {
+                                    fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
+                                    raw_cells.push((kl.to_string(), nxt.to_string()));
+                                }
+                            }
+                        }
+                    }
+                } else if idx + 1 < parts.len() {
+                    let nxt = parts[idx + 1];
+                    if !is_any_key_label(nxt) {
+                        if let Some((kl, is_dt)) = exact_key_label(cell_txt) {
+                            if !is_dt || is_valid_date_field(nxt) {
+                                fields.entry(kl.to_string()).or_insert_with(|| nxt.to_string());
+                                raw_cells.push((kl.to_string(), nxt.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Vertical top-down label->value pairing for ungridded North-American/ISO title blocks
+        // (e.g., small "drawing no." label positioned directly above larger "A-05" value in same column).
+        let cluster_w = (bx1 - bx0).abs().max(1e-4);
+        let cluster_h = (by1 - by0).abs().max(1e-4);
+        for (li, lbl) in br_owned.iter().enumerate() {
+            let Some((kl, is_dt)) = exact_key_label(&lbl.text) else {
+                continue;
+            };
+            if fields.contains_key(kl) {
+                continue;
+            }
+            let lh = lbl.height.abs().max(1e-4);
+            let mut best_below: Option<(f64, &TextItem)> = None;
+            for (vi, cand) in br_owned.iter().enumerate() {
+                if vi == li {
+                    continue;
+                }
+                let dy = lbl.y - cand.y;
+                let max_h = lh.max(cand.height.abs());
+                if dy <= max_h * 0.4 || dy > (max_h * 10.0).min(cluster_h * 0.38) {
+                    continue;
+                }
+                let dx = (cand.x - lbl.x).abs().min((cand.cx - lbl.cx).abs());
+                let x_tol = (max_h * 8.0).max(cluster_w * 0.28);
+                if dx > x_tol {
+                    continue;
+                }
+                let ct = cand.text.trim();
+                if ct.is_empty() || is_any_key_label(ct) || (is_dt && !is_valid_date_field(ct)) {
+                    continue;
+                }
+                if best_below.is_none_or(|(best_dy, _)| dy < best_dy) {
+                    best_below = Some((dy, cand));
+                }
+            }
+            if let Some((_, val_item)) = best_below {
+                let v = val_item.text.trim();
+                fields.entry(kl.to_string()).or_insert_with(|| v.to_string());
+                raw_cells.push((kl.to_string(), v.to_string()));
+            }
+        }
+    }
+
+    if tb_grid.is_empty() {
+        tb_grid = raw_rows
+            .iter()
+            .map(|r| {
+                r.split("  |  ")
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
+
+    // Deterministic label-neighbor contract only (zero domain keyword/length heuristics):
+    // When no explicit label cell matches, fields faithfully return None while full `grid` &
+    // `title_block_raw_cells` are exposed for upstream LLM/VLM interpretation.
+    let company = crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Company,
+    );
+    let project = crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Project,
+    );
+    let is_title_boilerplate = |s: &str| -> bool {
+        crate::domains::titleblock::is_titleblock_boilerplate(s)
+    };
+
+    let mut fields_rejected: Vec<RejectedTitleField> = Vec::new();
+    let drawing_title = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::DrawingTitle,
+    ) {
+        Some(v) if is_title_boilerplate(&v) => {
+            rule_telemetry::record_hit("titleblock.reject_title_boilerplate");
+            fields_rejected.push(RejectedTitleField {
+                field: "drawing_title".to_string(),
+                value: v,
+                reason: "sheet_count_boilerplate",
+            });
+            None
+        }
+        other => other,
+    };
+    let drawing_no = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::DrawingNo,
+    ) {
+        Some(v) => {
+            if let Some(reason) = validate_title_drawing_no(&v, is_strict_calendar_date, is_title_boilerplate) {
+                rule_telemetry::record_hit("titleblock.reject_drawing_no");
+                fields_rejected.push(RejectedTitleField {
+                    field: "drawing_no".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    let scale = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Scale,
+    ) {
+        Some(v) => {
+            if let Some(reason) = validate_title_scale(&v) {
+                rule_telemetry::record_hit("titleblock.reject_scale");
+                fields_rejected.push(RejectedTitleField {
+                    field: "scale".to_string(),
+                    value: v,
+                    reason,
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+    let date = match crate::domains::titleblock::lookup_canonical_tb_field(
+        &fields,
+        crate::cad_protocol::CanonicalTbSlot::Date,
+    ) {
+        Some(v) => {
+            if !is_valid_date_field(&v) {
+                rule_telemetry::record_hit("titleblock.reject_date");
+                fields_rejected.push(RejectedTitleField {
+                    field: "date".to_string(),
+                    value: v,
+                    reason: "invalid_date_format",
+                });
+                None
+            } else {
+                Some(v)
+            }
+        }
+        None => None,
+    };
+
+    let mut captured_non_title: HashSet<String> = HashSet::new();
+    for (k, v) in &fields {
+        if !crate::domains::titleblock::is_canonical_title_key(k) {
+            let comp: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            if !comp.is_empty() {
+                captured_non_title.insert(comp);
+            }
+        }
+    }
+    let use_domain_exclusions = !crate::domains::titleblock::lexicon_ablation_enabled();
+    let drawing_title_candidate = score_title_block_candidate_unified(
+        &tb_grid,
+        best_gt,
+        None,
+        tb_bbox,
+        texts,
+        &captured_non_title,
+        use_domain_exclusions,
+    );
+
+    Some(TitleBlockInfo {
+        source,
+        bbox: tb_bbox,
+        company,
+        project,
+        drawing_title,
+        drawing_title_candidate,
+        drawing_no,
+        scale,
+        date,
+        fields,
+        fields_rejected,
+        raw_rows,
+        title_block_raw_cells: raw_cells,
+        grid: tb_grid,
+    })
+}
+
+/// Extract language-agnostic paragraph text blocks via pure layout & geometry:
+/// 1) Standalone multi-line `MTEXT` blocks with >= 24 non-whitespace chars;
+/// 2) >= 3 consecutive left-aligned vertical lines (X deviation <= 1.5 * med_h,
+///    uniform line spacing within 0.8 * med_h .. 3.0 * med_h),
+/// strictly excluding texts inside `grid_tables`, `native_tables`, `ole_tables`, or `title_block`.
+pub(crate) fn extract_design_notes_rs(
+    texts: &[TextItem],
+    grid_tables: &[GridTableItem],
+    native_tables: &[NativeTableItem],
+    ole_tables: &[advanced_tables::OleTableItem],
+    title_block: Option<&TitleBlockInfo>,
+) -> Vec<DesignNoteBlock> {
+    let mut hs: Vec<f64> = texts
+        .iter()
+        .map(|t| t.height.abs())
+        .filter(|&h| h.is_finite() && h > 1e-6)
+        .collect();
+    hs.sort_by(|a, b| a.total_cmp(b));
+    let med_th = hs.get(hs.len() / 2).copied().unwrap_or(2.5);
+    let table_pad = (med_th * 0.4).max(1e-4);
+    let in_box = |x: f64, y: f64, b: [f64; 4], pad: f64| -> bool {
+        x >= b[0] - pad && x <= b[2] + pad && y >= b[1] - pad && y <= b[3] + pad
+    };
+    let in_any_table = |x: f64, y: f64| -> bool {
+        grid_tables.iter().any(|g| in_box(x, y, g.bbox, table_pad))
+            || native_tables.iter().any(|n| in_box(x, y, n.bbox, table_pad))
+            || ole_tables.iter().any(|o| in_box(x, y, o.bbox, table_pad))
+            || title_block
+                .map(|tb| in_box(x, y, tb.bbox, table_pad))
+                .unwrap_or(false)
+    };
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let mut out: Vec<DesignNoteBlock> = Vec::new();
+    let mut used: Vec<bool> = vec![false; texts.len()];
+
+    // Rule 1: Standalone MTEXT paragraphs (>= 24 non-whitespace chars, OR concise >= 2-line
+    // heading/numbered technical note with >= 10 non-whitespace chars, `P1-11`, `P1-F`, `ADV61-16`) outside tables/title_block.
+    let starts_numbered_1 = |s: &str| -> bool {
+        let t = s.trim();
+        t.starts_with("1.")
+            || t.starts_with("1、")
+            || t.starts_with("1)")
+            || t.starts_with("1）")
+            || t.starts_with("(1)")
+            || t.starts_with("（1）")
+            || t.starts_with('①')
+            || t.starts_with("- ")
+            || t.starts_with("• ")
+    };
+    let starts_numbered_2 = |s: &str| -> bool {
+        let t = s.trim();
+        t.starts_with("2.")
+            || t.starts_with("2、")
+            || t.starts_with("2)")
+            || t.starts_with("2）")
+            || t.starts_with("(2)")
+            || t.starts_with("（2）")
+            || t.starts_with('②')
+            || t.starts_with("- ")
+            || t.starts_with("• ")
+    };
+    let is_plain_note_heading = |s: &str| -> bool {
+        crate::domains::titleblock::is_plain_note_heading_domain(s)
+    };
+    let is_short_heading_led_note = |ls: &[String]| -> bool {
+        if ls.len() < 2 {
+            return false;
+        }
+        let l0 = ls[0].trim();
+        let l1 = ls[1].trim();
+        is_plain_note_heading(l0)
+            || starts_numbered_1(l1)
+            || (starts_numbered_1(l0) && starts_numbered_2(l1))
+    };
+    for (idx, item) in texts.iter().enumerate() {
+        if used[idx] || item.etype == "ACAD_TABLE_CELL" || item.etype == "ACAD_TABLE_FIELD" {
+            continue;
+        }
+        if in_any_table(item.x, item.y) || item.etype != "MTEXT" {
+            continue;
+        }
+        let trimmed = item.text.trim();
+        let non_ws_chars = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+        let raw_lines: Vec<String> = trimmed
+            .split('\n')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if non_ws_chars < 24 && !(non_ws_chars >= 10 && is_short_heading_led_note(&raw_lines)) {
+            continue;
+        }
+        used[idx] = true;
+        let mut lines = raw_lines;
+        if lines.len() == 1 {
+            let body = &lines[0];
+            let mut split_lines = Vec::new();
+            let mut cur = String::new();
+            let chars: Vec<char> = body.chars().collect();
+            for ci in 0..chars.len() {
+                if ci > 2
+                    && chars[ci - 1].is_whitespace()
+                    && chars[ci].is_ascii_digit()
+                    && ci + 1 < chars.len()
+                    && (chars[ci + 1] == '、' || chars[ci + 1] == '.' || chars[ci + 1] == '）')
+                {
+                    if !cur.trim().is_empty() {
+                        split_lines.push(cur.trim().to_string());
+                        cur.clear();
+                    }
+                }
+                cur.push(chars[ci]);
+            }
+            if !cur.trim().is_empty() {
+                split_lines.push(cur.trim().to_string());
+            }
+            if split_lines.len() > 1 {
+                lines = split_lines;
+            }
+        }
+        let text_joined = lines.join("\n");
+        let hdr_title = lines.first().cloned().unwrap_or_default();
+        let (x0, y0, x1, y1) = if let Some(vb) = item.visual_bbox {
+            (vb[0], vb[1], vb[2], vb[3])
+        } else {
+            let th = if item.height.is_finite() && item.height.abs() > 1e-6 {
+                item.height.abs()
+            } else {
+                med_th
+            };
+            let max_line_w = lines
+                .iter()
+                .map(|l| estimate_cad_text_width(l, th, 0.85))
+                .fold(0.0_f64, f64::max)
+                .max(th * 2.0);
+            let total_h = (lines.len().max(1) as f64) * th * 1.35;
+            (item.x, item.y - total_h, item.x + max_line_w, item.y)
+        };
+        out.push(DesignNoteBlock {
+            header: hdr_title,
+            bbox: [r2(x0), r2(y0), r2(x1), r2(y1)],
+            line_count: lines.len(),
+            lines,
+            text: text_joined,
+            space: None,
+        });
+    }
+
+    // Rule 2: >= 3 consecutive left-aligned vertical lines with uniform spacing
+    #[derive(Clone)]
+    struct LineRow {
+        x: f64,
+        y: f64,
+        x_end: f64,
+        h: f64,
+        bbox: [f64; 4],
+        text: String,
+    }
+
+    let mut remaining: Vec<(usize, &TextItem)> = texts
+        .iter()
+        .enumerate()
+        .filter(|&(idx, t)| {
+            !used[idx]
+                && t.etype != "ACAD_TABLE_CELL"
+                && t.etype != "ACAD_TABLE_FIELD"
+                && !in_any_table(t.x, t.y)
+                && !t.text.trim().is_empty()
+        })
+        .collect();
+    remaining.sort_by(|a, b| b.1.y.total_cmp(&a.1.y).then_with(|| a.1.x.total_cmp(&b.1.x)));
+
+    // Merge short horizontal continuations on the same baseline (e.g. "1." + body text)
+    let mut rows: Vec<LineRow> = Vec::new();
+    for (_idx, t) in remaining {
+        let th = if t.height.is_finite() && t.height.abs() > 1e-6 {
+            t.height.abs()
+        } else {
+            med_th
+        };
+        let txt = t.text.trim();
+        let est_w = estimate_cad_text_width(txt, th, 0.85).max(th);
+        let t_bb = t
+            .visual_bbox
+            .unwrap_or([t.x, t.y, t.x + est_w, t.y + th]);
+        if let Some(last) = rows.iter_mut().rev().find(|r| {
+            let ref_h = r.h.max(th).max(med_th);
+            (r.y - t.y).abs() <= ref_h * 0.45
+                && t.x >= r.x
+                && (t.x - r.x_end) <= ref_h * 6.0
+        }) {
+            if !last.text.is_empty() {
+                last.text.push(' ');
+            }
+            last.text.push_str(txt);
+            last.x_end = last.x_end.max(t_bb[2]);
+            last.bbox = [
+                last.bbox[0].min(t_bb[0]),
+                last.bbox[1].min(t_bb[1]),
+                last.bbox[2].max(t_bb[2]),
+                last.bbox[3].max(t_bb[3]),
+            ];
+        } else {
+            rows.push(LineRow {
+                x: t.x,
+                y: t.y,
+                x_end: t_bb[2],
+                h: th,
+                bbox: t_bb,
+                text: txt.to_string(),
+            });
+        }
+    }
+
+    let mut row_used = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        if row_used[i] {
+            continue;
+        }
+        let anchor_x = rows[i].x;
+        let x_tol = (med_th * 1.5).max(1e-4);
+        let step_min = (med_th * 0.8).max(1e-4);
+        let step_max = (med_th * 3.0).max(1e-3);
+
+        let mut cluster_indices = vec![i];
+        let mut prev_y = rows[i].y;
+        let mut prev_dy: Option<f64> = None;
+
+        for (j, rj) in rows.iter().enumerate().skip(i + 1) {
+            if row_used[j] {
+                continue;
+            }
+            let dy = prev_y - rj.y;
+            if dy > step_max {
+                break;
+            }
+            if dy < step_min {
+                continue;
+            }
+            if (rj.x - anchor_x).abs() > x_tol {
+                continue;
+            }
+            if let Some(pdy) = prev_dy {
+                if dy > pdy * 1.85 || dy < pdy * 0.55 {
+                    continue;
+                }
+            } else {
+                prev_dy = Some(dy);
+            }
+            cluster_indices.push(j);
+            prev_y = rj.y;
+        }
+
+        // Allow concise 2-line heading-led MCAD technical notes (e.g. "技术要求：" + "1. ...") (`V6-18c`)
+        let is_heading_led_note = cluster_indices.len() == 2 && {
+            let l0 = rows[cluster_indices[0]].text.trim();
+            let l1 = rows[cluster_indices[1]].text.trim();
+            let l0_heading = (l0.ends_with(':') || l0.ends_with('：'))
+                && l0.chars().filter(|c| !c.is_whitespace()).count() <= 16;
+            let l1_numbered = {
+                let mut cs = l1.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(c0), Some(c1))
+                        if c0.is_ascii_digit() && matches!(c1, '.' | '、' | ')' | '）') =>
+                    {
+                        true
+                    }
+                    (Some('(' | '（'), Some(c1)) if c1.is_ascii_digit() => true,
+                    _ => false,
+                }
+            };
+            l0_heading && l1_numbered
+        };
+        if cluster_indices.len() < 3 && !is_heading_led_note {
+            continue;
+        }
+        let non_ws_total: usize = cluster_indices
+            .iter()
+            .map(|&k| rows[k].text.chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        if non_ws_total < 12 {
+            continue;
+        }
+
+        let mut lines = Vec::with_capacity(cluster_indices.len());
+        let mut bx0 = f64::INFINITY;
+        let mut by0 = f64::INFINITY;
+        let mut bx1 = f64::NEG_INFINITY;
+        let mut by1 = f64::NEG_INFINITY;
+        for &k in &cluster_indices {
+            row_used[k] = true;
+            let r = &rows[k];
+            bx0 = bx0.min(r.bbox[0]);
+            by0 = by0.min(r.bbox[1]);
+            bx1 = bx1.max(r.bbox[2]);
+            by1 = by1.max(r.bbox[3]);
+            lines.push(r.text.clone());
+        }
+        let text_joined = lines.join("\n");
+        let hdr_title = lines.first().cloned().unwrap_or_default();
+        out.push(DesignNoteBlock {
+            header: hdr_title,
+            bbox: [r2(bx0), r2(by0), r2(bx1), r2(by1)],
+            line_count: lines.len(),
+            lines,
+            text: text_joined,
+            space: None,
+        });
+    }
+    out
+}
+

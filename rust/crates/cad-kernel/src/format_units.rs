@@ -7,10 +7,41 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use crate::{cad_trace, DeclaredUnitVote};
+/// Tri-state whole-drawing declared-unit vote (`P1-6`):
+/// Distinguishes "no unit note found", "single unambiguous declared unit", and
+/// "conflicting unit declarations" (fail-closed -> `m2 = null`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeclaredUnitVote {
+    Unspecified,
+    Verified {
+        code: i16,
+        name: &'static str,
+        len_to_m: f64,
+        area_to_m2: f64,
+        evidence: String,
+    },
+    Conflicting(&'static str),
+}
+
+impl DeclaredUnitVote {
+    pub fn verified_len_to_m(&self) -> Option<f64> {
+        match self {
+            Self::Verified { len_to_m, .. } => Some(*len_to_m),
+            _ => None,
+        }
+    }
+
+    pub fn conflict_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Conflicting(r) => Some(*r),
+            _ => None,
+        }
+    }
+}
+
 
 /// Parse an explicit length-unit suffix from AutoCAD `DIMPOST` (e.g. `"<>mm"`, `"<> cm"`, `"<>米"`).
-pub(crate) fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
+pub fn parse_dimpost_unit_to_m(dimpost: &str) -> Option<f64> {
     let raw = dimpost.trim();
     if raw.is_empty() || raw == "." {
         return None;
@@ -59,7 +90,7 @@ const SUBJECT_STRIP_TOKENS: &str = "技术要求|说明|附注|注|图中|图示
 /// Detect explicit drawing-unit declarations in design notes / text annotations
 /// (e.g. "图中高程以m计，其余尺寸均以cm计" or "ALL DIMENSIONS IN CM") via tri-state
 /// whole-drawing voting (`Unspecified | Verified | Conflicting`).
-pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
+pub fn detect_declared_unit_vote_from_texts<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     has_bbox_filter: bool,
 ) -> DeclaredUnitVote {
@@ -257,42 +288,15 @@ pub(crate) fn detect_declared_unit_vote_from_texts<'a>(
     }
 
     if global_votes.is_empty() {
-        cad_trace!(
-            "unit.note_vote",
-            "status" => "unspecified",
-            "global_votes" => 0,
-            "local_votes" => local_votes.len()
-        );
         return DeclaredUnitVote::Unspecified;
     }
     let first = global_votes[0].0;
     if global_votes.iter().any(|(u, _)| u.0 != first.0) {
-        cad_trace!(
-            "unit.note_vote",
-            "status" => "conflicting",
-            "reason" => "conflicting_unit_notes",
-            "global_votes" => global_votes.len(),
-            "local_votes" => local_votes.len()
-        );
         return DeclaredUnitVote::Conflicting("conflicting_unit_notes");
     }
     if !has_bbox_filter && local_votes.iter().any(|u| u.0 != first.0) {
-        cad_trace!(
-            "unit.note_vote",
-            "status" => "conflicting",
-            "reason" => "mixed_local_and_global_units",
-            "global_unit" => first.1,
-            "local_votes" => local_votes.len()
-        );
         return DeclaredUnitVote::Conflicting("mixed_local_and_global_units");
     }
-    cad_trace!(
-        "unit.note_vote",
-        "status" => "verified",
-        "unit" => first.1,
-        "global_votes" => global_votes.len(),
-        "local_votes" => local_votes.len()
-    );
     DeclaredUnitVote::Verified {
         code: first.0,
         name: first.1,

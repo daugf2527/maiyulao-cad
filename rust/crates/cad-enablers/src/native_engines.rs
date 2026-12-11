@@ -202,17 +202,25 @@ pub fn evaluate_document_fields_with_context(
                     results.push(entry);
                 }
             }
-            EntityType::Insert(ins) => {
-                for a in &ins.attributes {
-                    let host = a.common.handle;
-                    if seen_hosts.contains(&(host, None)) {
-                        continue;
-                    }
-                    if let Some(entry) =
-                        eval_text_host(doc, host, a.common.xdictionary_handle, &xdict_by_owner, "ATTRIB", &a.value, ctx)
-                    {
-                        seen_hosts.insert((host, None));
-                        results.push(entry);
+            other if cad_kernel::is_insert(other) => {
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    for a in &ins.attributes {
+                        let host = a.common.handle;
+                        if seen_hosts.contains(&(host, None)) {
+                            continue;
+                        }
+                        if let Some(entry) = eval_text_host(
+                            doc,
+                            host,
+                            a.common.xdictionary_handle,
+                            &xdict_by_owner,
+                            "ATTRIB",
+                            &a.value,
+                            ctx,
+                        ) {
+                            seen_hosts.insert((host, None));
+                            results.push(entry);
+                        }
                     }
                 }
             }
@@ -506,8 +514,8 @@ pub fn run_smart_block_count_in_area(
     let mut overlapping_duplicates = Vec::new();
     for inst in &instances {
         if let Some(orig) = inst.duplicate_of {
-            let (pt, rot) = match doc.get_entity(inst.handle) {
-                Some(EntityType::Insert(ins)) => (
+            let (pt, rot) = match doc.get_entity(inst.handle).and_then(cad_kernel::as_insert) {
+                Some(ins) => (
                     [ins.insert_point.x, ins.insert_point.y, ins.insert_point.z],
                     ins.rotation,
                 ),

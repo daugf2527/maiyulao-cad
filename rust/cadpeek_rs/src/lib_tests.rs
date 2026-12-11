@@ -1,0 +1,2333 @@
+#![allow(unused_imports)]
+use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
+use acadrust::objects::ObjectType;
+use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+use super::*;
+use acadrust::entities::{MText, Text};
+use acadrust::Vector3;
+
+fn fanout_dxf(fan: usize, levels: usize) -> String {
+    let mut blocks = String::new();
+    for i in 0..=levels {
+        let mut body = String::new();
+        if i < levels {
+            for k in 0..fan {
+                body.push_str(&format!("0\nINSERT\n8\n0\n2\nF{}\n10\n{}\n20\n0\n30\n0\n", i + 1, k));
+            }
+        } else {
+            body.push_str("0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n");
+        }
+        blocks.push_str(&format!(
+            "0\nBLOCK\n8\n0\n2\nF{i}\n70\n0\n10\n0\n20\n0\n30\n0\n3\nF{i}\n1\n\n{body}0\nENDBLK\n8\n0\n"
+        ));
+    }
+    format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nF0\n10\n0\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n"
+    )
+}
+
+#[test]
+fn test_expansion_budget_rejects_nested_block_bomb_and_accepts_normal_nesting() {
+    let dir = std::env::temp_dir().join(format!("cadpeek_budget_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 4^12 = 16.7M leaf entities from a ~2.5 KB file: must fail fast, not allocate.
+    let bomb = dir.join("bomb.dxf");
+    std::fs::write(&bomb, fanout_dxf(4, 12)).unwrap();
+    let t0 = std::time::Instant::now();
+    let err = load_cad_doc(&bomb).err().expect("bomb must be rejected");
+    assert!(err.contains("ExpansionBudgetExceeded"), "{err}");
+    assert!(t0.elapsed().as_secs_f64() < 5.0, "guard must be cheap");
+    // 4^5 = 1024 leaves: legitimate nesting must still load.
+    let ok = dir.join("ok.dxf");
+    std::fs::write(&ok, fanout_dxf(4, 5)).unwrap();
+    let (doc, _) = load_cad_doc(&ok).expect("normal nesting loads");
+    let est = estimate_expanded_entities(&doc);
+    assert!(est >= 1024 && est < 5_000, "estimate {est}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
+    let dir = std::env::temp_dir().join(format!("cadpeek_phase1_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Repeated block insertions -> distinct insert_handle_path, plus multiline MTEXT parity
+    let blk_dxf = dir.join("instances_and_mtext.dxf");
+    let dxf_body = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+        "0\nSECTION\n2\nBLOCKS\n",
+        "0\nBLOCK\n8\n0\n2\nUNIT_BLK\n70\n0\n10\n0\n20\n0\n30\n0\n3\nUNIT_BLK\n1\n\n",
+        "0\nTEXT\n8\n0\n10\n1\n20\n1\n30\n0\n40\n2.5\n1\nPUMP\n",
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n",
+        "0\nENDBLK\n8\n0\n",
+        "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+        "0\nINSERT\n8\n0\n2\nUNIT_BLK\n10\n0\n20\n0\n30\n0\n",
+        "0\nINSERT\n8\n0\n2\nUNIT_BLK\n10\n50\n20\n0\n30\n0\n",
+        "0\nMTEXT\n8\n0\n10\n0\n20\n30\n30\n0\n40\n3.0\n1\nLineA\\PLineB\n",
+        // Two overlapping identical TEXTs (distinct handles) must remain lossless in both inspect & query
+        "0\nTEXT\n8\n0\n10\n20\n20\n20\n30\n0\n40\n2.5\n1\nDUP_LABEL\n",
+        "0\nTEXT\n8\n0\n10\n20\n20\n20\n30\n0\n40\n2.5\n1\nDUP_LABEL\n",
+        // Collinear DIMENSION entities (6, 5, 5) must NOT be fabricated into STITCHED_TOKEN "655"
+        "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n10\n31\n0\n70\n32\n1\n6\n13\n0\n23\n0\n33\n0\n14\n6\n24\n0\n34\n0\n",
+        "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n13\n31\n0\n70\n32\n1\n5\n13\n0\n23\n0\n33\n0\n14\n5\n24\n0\n34\n0\n",
+        "0\nDIMENSION\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n16\n31\n0\n70\n32\n1\n5\n13\n0\n23\n0\n33\n0\n14\n5\n24\n0\n34\n0\n",
+        // Top-level ATTDEF template must NOT pollute physical inspect.texts / query ANY_TEXT
+        "0\nATTDEF\n8\n0\n10\n0\n20\n60\n30\n0\n40\n2.5\n1\nTEMPLATE_VAL\n3\nPROMPT\n2\nTMPL_TAG\n70\n0\n",
+        // Collinear single-char numeric TEXTs ('7','8','4') stitch into STITCHED_TOKEN "784":
+        // counted in stitched_tokens_total and queryable via --type STITCHED_TOKEN, NOT mixed into physical ANY_TEXT
+        "0\nTEXT\n8\n0\n10\n40\n20\n40\n30\n0\n40\n3.0\n1\n7\n",
+        "0\nTEXT\n8\n0\n10\n42\n20\n40\n30\n0\n40\n3.0\n1\n8\n",
+        "0\nTEXT\n8\n0\n10\n44\n20\n40\n30\n0\n40\n3.0\n1\n4\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    std::fs::write(&blk_dxf, dxf_body).unwrap();
+    let p_str = blk_dxf.to_string_lossy().to_string();
+
+    let ins = inspect_impl(&p_str, "Model", false).unwrap();
+    let q = crate::scene_ir::query_scene_entities_rs_opts(
+        &p_str,
+        "Model",
+        false,
+        None,
+        &[],
+        &["ANY_TEXT".to_string()],
+        None,
+        false,
+        1000,
+    )
+    .unwrap();
+
+    // Physical texts only: 2 PUMP + 1 MTEXT + 2 DUP_LABEL + 3 single-char TEXT ('7','8','4') = 8
+    // (ATTDEF template & synthetic STITCHED_TOKEN excluded from physical texts_total / ANY_TEXT)
+    assert_eq!(ins.texts.len(), q.total, "inspect.texts vs query ANY_TEXT total mismatch");
+    assert_eq!(q.total, 8);
+    assert_eq!(ins.stitched_tokens_total, 1);
+    assert!(!ins.texts.iter().any(|t| t.etype == "STITCHED_TOKEN" || t.etype == "ATTDEF"));
+    assert!(!q.entities.iter().any(|e| e.etype == "STITCHED_TOKEN" || e.etype == "ATTDEF"));
+    // Explicit queries still retrieve derived STITCHED_TOKEN and template ATTDEF
+    let q_st = crate::scene_ir::query_scene_entities_rs_opts(
+        &p_str, "Model", false, None, &[], &["STITCHED_TOKEN".to_string()], None, false, 100,
+    )
+    .unwrap();
+    assert_eq!(q_st.total, 1);
+    assert_eq!(q_st.entities[0].text.as_deref(), Some("784"));
+    let q_ad = crate::scene_ir::query_scene_entities_rs_opts(
+        &p_str, "Model", false, None, &[], &["ATTDEF".to_string()], None, false, 100,
+    )
+    .unwrap();
+    assert_eq!(q_ad.total, 1);
+    assert_eq!(q_ad.entities[0].text.as_deref(), Some("TEMPLATE_VAL"));
+    // Multiline MTEXT preserves '\n' identically in inspect and query
+    assert!(ins.texts.iter().any(|t| t.text == "LineA\nLineB"));
+    assert!(q.entities.iter().any(|e| e.text.as_deref() == Some("LineA\nLineB")));
+    // Repeated block instances have distinct insert_handle_path
+    let pump_paths: HashSet<Vec<String>> = q
+        .entities
+        .iter()
+        .filter(|e| e.text.as_deref() == Some("PUMP"))
+        .map(|e| e.insert_handle_path.clone())
+        .collect();
+    assert_eq!(pump_paths.len(), 2, "repeated INSERTs must yield distinct insert_handle_path");
+    assert!(pump_paths.iter().all(|p| p.len() == 1 && !p[0].is_empty()));
+
+    // 2. Measure serialization is byte-for-byte deterministic across runs
+    let s1 = serde_json::to_string(&stats_impl(&p_str, "Model", false, None, None).unwrap()).unwrap();
+    let s2 = serde_json::to_string(&stats_impl(&p_str, "Model", false, None, None).unwrap()).unwrap();
+    assert_eq!(s1, s2);
+
+    // 3. Deep block nesting (200 levels) agrees across inspect.bbox, query, and measure (all 64 levels)
+    let mut blocks = String::new();
+    for i in 0..200usize {
+        let next = if i < 199 {
+            format!("0\nINSERT\n8\n0\n2\nN{}\n10\n0.1\n20\n0\n30\n0\n", i + 1)
+        } else {
+            String::new()
+        };
+        blocks.push_str(&format!(
+            "0\nBLOCK\n8\n0\n2\nN{i}\n70\n0\n10\n0\n20\n0\n30\n0\n3\nN{i}\n1\n\n\
+             0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n{next}0\nENDBLK\n8\n0\n"
+        ));
+    }
+    let deep_dxf = dir.join("deep200.dxf");
+    std::fs::write(
+        &deep_dxf,
+        format!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
+             0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nN0\n10\n0\n20\n0\n30\n0\n0\nENDSEC\n0\nEOF\n"
+        ),
+    )
+    .unwrap();
+    let dp = deep_dxf.to_string_lossy().to_string();
+    let dins = inspect_impl(&dp, "Model", false).unwrap();
+    let dq = crate::scene_ir::query_scene_entities_rs_opts(
+        &dp, "Model", false, None, &[], &[], None, false, 1000,
+    )
+    .unwrap();
+    let dstat = stats_impl(&dp, "Model", false, None, None).unwrap();
+    assert_eq!(dq.total, MAX_BLOCK_DEPTH);
+    assert!((dstat.total_linear_length - (MAX_BLOCK_DEPTH as f64)).abs() < 1e-3);
+    let expected_w = (MAX_BLOCK_DEPTH - 1) as f64 * 0.1 + 1.0; // 6.3 + 1.0 = 7.3
+    let bb = dins.bbox.expect("deep bbox");
+    assert!(
+        (bb.width - expected_w).abs() < 1e-3,
+        "inspect.bbox width {} != expected 64-level width {}",
+        bb.width,
+        expected_w
+    );
+    assert_eq!(dins.depth_truncated_count, 1);
+    assert_eq!(dq.depth_truncated_count, 1);
+    assert_eq!(dstat.depth_truncated_count, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_single_text_and_mtext_visual_bbox() {
+    let doc = CadDocument::new();
+    let blk_bboxes = HashMap::new();
+
+    let mut t = Text::default();
+    t.value = "SHX_TITLE_123".to_string();
+    t.insertion_point = Vector3::new(100.0, 200.0, 0.0);
+    t.height = 10.0;
+    t.width_factor = 0.85;
+    t.rotation = 0.0;
+    let te = EntityType::Text(t.clone());
+    let tb = entity_bbox_rotated(&doc, &te, &blk_bboxes, 1.0, 0.0, false).unwrap();
+    assert!(tb.2 - tb.0 > 40.0, "expected non-zero text width, got {:?}", tb);
+    assert!((tb.3 - tb.1 - 10.0).abs() < 1e-6, "expected height 10, got {:?}", tb);
+
+    // Rotated 90 deg: width becomes Y span, height becomes X span
+    t.rotation = std::f64::consts::FRAC_PI_2;
+    let te_rot = EntityType::Text(t);
+    let tb_rot = entity_bbox_rotated(&doc, &te_rot, &blk_bboxes, 1.0, 0.0, false).unwrap();
+    assert!(tb_rot.3 - tb_rot.1 > 40.0, "expected rotated Y span > 40, got {:?}", tb_rot);
+    assert!((tb_rot.2 - tb_rot.0 - 10.0).abs() < 1e-6, "expected rotated X span == 10, got {:?}", tb_rot);
+
+    // Single-TEXT smart bbox must not collapse to zero area
+    let sb = compute_smart_bbox_rs(&[tb]).unwrap();
+    assert!(sb.width > 40.0 && sb.height >= 10.0);
+
+    let mut m = MText::default();
+    m.value = "LINE1\\PLINE2".to_string();
+    m.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+    m.height = 5.0;
+    m.rectangle_width = 0.0;
+    let me = EntityType::MText(Box::new(m));
+    let mb = entity_bbox_rotated(&doc, &me, &blk_bboxes, 1.0, 0.0, false).unwrap();
+    assert!(mb.2 - mb.0 > 10.0 && mb.3 - mb.1 >= 5.0, "expected non-zero mtext box, got {:?}", mb);
+}
+
+#[test]
+fn test_decode_cad_text_with_font_and_mtext_strip() {
+    assert_eq!(decode_cad_text_with_font_rs("\u{0082}12", "tssdeng.shx"), "Φ(Ⅰ)12");
+    assert_eq!(decode_cad_text_with_font_rs("%%13012", "tssdeng.shx"), "Φ(Ⅰ)12");
+    assert_eq!(decode_cad_text_with_font_rs("%%13216", "tssdeng.shx"), "Φ(Ⅲ)16");
+    // General GB font without rebar SHX file on disk must NOT silently map to rebar
+    assert_eq!(decode_cad_text_with_font_rs("%%13216", "gbenor.shx"), "„16");
+    // Windows-1252 default code page decodes %%131 -> 'ƒ', %%132 -> '„', %%233 -> 'é' (zero C1 controls)
+    assert_eq!(decode_cad_text_with_font_rs("%%131", "Standard"), "ƒ");
+    assert_eq!(decode_cad_text_with_font_rs("E%%13216", "Standard"), "E„16");
+    assert_eq!(decode_cad_text_with_font_rs("%%233", "Standard"), "é");
+    // Raw C1 control chars on non-rebar fonts are stripped globally
+    assert_eq!(decode_cad_text_with_font_rs("\u{0082}12", "arial.ttf"), "12");
+    // Multi-byte ANSI_936 preserves literal %%132 and increments undecodable count
+    let (s_gbk, undec_gbk, _) = decode_cad_text_with_font_cp_rs("E%%13216", "Standard", "ANSI_936");
+    assert_eq!(s_gbk, "E%%13216");
+    assert_eq!(undec_gbk, 1);
+    assert_eq!(decode_cad_text_rs("%%c25%%p0.1%%d90"), "Ø25±0.1°90");
+
+    let stripped = strip_mtext_formatting(r"{\H0.7x;\W1.2;\T0.5;\Q15;\A1;\S3^ ;LINE1\PLINE2}");
+    assert!(stripped.contains("³LINE1\nLINE2"), "got {stripped:?}");
+    let col = strip_mtext_formatting(r"COL1\NCOL2 TAIL");
+    assert_eq!(col, "COL1\nCOL2 TAIL");
+    let dim_x = strip_mtext_formatting(r"ABOVE\XBELOW");
+    assert_eq!(dim_x, "ABOVE\nBELOW");
+}
+
+#[test]
+fn test_mirrored_arc_bbox_no_double_negation() {
+    use acadrust::entities::Arc;
+    let doc = CadDocument::new();
+    let blk_bboxes = HashMap::new();
+    let mut a = Arc::default();
+    a.center = Vector3::new(100.0, 20.0, 0.0);
+    a.radius = 10.0;
+    a.start_angle = 0.0;
+    a.end_angle = std::f64::consts::PI;
+    a.normal = Vector3::new(0.0, 0.0, -1.0);
+    let ae = EntityType::Arc(a);
+    let bb = entity_bbox_rotated(&doc, &ae, &blk_bboxes, 1.0, 0.0, true).unwrap();
+    // With normal.z = -1, center OCS (100, 20) maps to WCS (-100, 20); arc radius 10 spans [-110, -90].
+    assert!(bb.0 <= -109.0 && bb.2 >= -91.0 && bb.2 <= -89.0, "unexpected arc bbox: {:?}", bb);
+}
+
+#[test]
+fn test_dim_override_and_multilingual_title_block() {
+    assert_eq!(format_dim_override_text("L=<>mm", 125.0), "L=125mm");
+    assert_eq!(format_dim_override_text("Ø<>", 24.5), "Ø24.5");
+    assert_eq!(format_dim_override_text("<> (TYP)", 10.0), "10 (TYP)");
+
+    let gt = GridTableItem {
+        source: "line_grid",
+        table_title: None,
+        bbox: [600.0, 0.0, 840.0, 120.0],
+        row_count: 3,
+        col_count: 2,
+        cell_count: 6,
+        rows: vec![
+            "PROJECT  |  Alpha Substation".to_string(),
+            "TITLE  |  General Arrangement".to_string(),
+            "DWG NO  |  E-101".to_string(),
+        ],
+        grid: vec![
+            vec!["PROJECT".to_string(), "Alpha Substation".to_string()],
+            vec!["TITLE".to_string(), "General Arrangement".to_string()],
+            vec!["DWG NO".to_string(), "E-101".to_string()],
+            vec!["SCALE".to_string(), "1:50".to_string()],
+            vec!["DATE".to_string(), "2026-12-01".to_string()],
+        ],
+        cells: Vec::new(),
+        handle: None,
+        space: None,
+        angle_deg: None,
+        table_style: None,
+    };
+    let sheet_bb = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
+    let tb = extract_title_block_rs(&[], &[gt], Some(&sheet_bb)).expect("English title block");
+    assert_eq!(tb.drawing_no.as_deref(), Some("E-101"));
+    assert_eq!(tb.drawing_title.as_deref(), Some("General Arrangement"));
+    assert_eq!(tb.project.as_deref(), Some("Alpha Substation"));
+    assert_eq!(tb.scale.as_deref(), Some("1:50"));
+    assert_eq!(tb.date.as_deref(), Some("2026-12-01"));
+    assert!(!tb.title_block_raw_cells.is_empty());
+}
+
+#[test]
+fn test_search_inspect_output_returns_all_table_rows_and_handles() {
+    let probe = ProbeInfo {
+        version_code: Some("AC1024".to_string()),
+        tianzheng_suspected: false,
+        tianzheng_markers: Vec::new(),
+        file_size_bytes: 128,
+        skipped_records: 0,
+        recovered_errors: 0,
+        unknown_entities: 0,
+        extended_entities: 0,
+        diag_count: 0,
+        invalid_entities: 0,
+        invalid_entity_samples: Vec::new(),
+    };
+    let out = InspectOutput {
+        ok: true,
+        probe,
+        active_layout: "Model".to_string(),
+        raw_layout: "Model".to_string(),
+        layout_selection_reason: "tilemode_1_model".to_string(),
+        ucs_deg: 0.0,
+        visible_entities: 5,
+        bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
+        sheet_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
+        extents_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
+        bbox_outliers_excluded: 0,
+        layouts: Vec::new(),
+        rich_other_layouts: Vec::new(),
+        other_layouts: Vec::new(),
+        entity_types: BTreeMap::new(),
+        layers_counts: BTreeMap::new(),
+        aci_counts: BTreeMap::new(),
+        texts: vec![TextItem {
+            x: 10.0,
+            y: 20.0,
+            cx: 10.0,
+            cy: 20.0,
+            text: "M10 BOLT".to_string(),
+            etype: "TEXT".to_string(),
+            layer: "A-DETAIL".to_string(),
+            aci: 7,
+            height: 3.0,
+            handle: Some("1A".to_string()),
+            visual_bbox: None,
+        }],
+        text_rows: Vec::new(),
+        vertical_labels: Vec::new(),
+        callout_clusters: Vec::new(),
+        dims: vec![DimItem {
+            x: 50.0,
+            y: 60.0,
+            shown: "M10 x 40".to_string(),
+            override_txt: String::new(),
+            measured_cad: Some(40.0),
+            layer: "A-DIM".to_string(),
+            aci: 3,
+            handle: Some("2B".to_string()),
+            ..Default::default()
+        }],
+        native_tables: vec![NativeTableItem {
+            source: "ACAD_TABLE",
+            layer: "A-SCHED".to_string(),
+            table_title: Some("FASTENER SCHEDULE".to_string()),
+            bbox: [100.0, 100.0, 200.0, 200.0],
+            row_count: 3,
+            col_count: 2,
+            cell_count: 6,
+            rows: vec![
+                "ITEM | SPEC".to_string(),
+                "B1 | M10 HEX".to_string(),
+                "B2 | M10 SOCKET".to_string(),
+            ],
+            grid: Vec::new(),
+            cells: Vec::new(),
+            handle: Some("3C".to_string()),
+            space: Some("Model".to_string()),
+        }],
+        grid_tables: vec![GridTableItem {
+            source: "line_grid",
+            table_title: Some("PIPE SCHEDULE".to_string()),
+            bbox: [220.0, 100.0, 320.0, 200.0],
+            row_count: 2,
+            col_count: 2,
+            cell_count: 4,
+            rows: vec!["P1 | M10 FLANGE".to_string(), "P2 | M10 GASKET".to_string()],
+            grid: Vec::new(),
+            cells: Vec::new(),
+            handle: Some("4D".to_string()),
+            space: Some("Model".to_string()),
+            angle_deg: None,
+            table_style: None,
+        }],
+        grid_tables_total: 1,
+        grid_tables_truncated: false,
+        grid_tables_skipped_reason: None,
+        design_notes: vec![DesignNoteBlock {
+            header: "NOTES".to_string(),
+            bbox: [350.0, 100.0, 450.0, 200.0],
+            line_count: 2,
+            lines: vec![
+                "1. Use M10 stainless fasteners.".to_string(),
+                "2. Torque M10 bolts to 45 Nm.".to_string(),
+            ],
+            text: String::new(),
+            space: Some("Model".to_string()),
+        }],
+        title_block: None,
+        xrefs: Vec::new(),
+        has_3d: BTreeMap::new(),
+        needs_oda_fallback: false,
+        oda_fallback_reason: None,
+        degraded: false,
+        degraded_reasons: Vec::new(),
+        calibrated_scale: None,
+        warning_counts: BTreeMap::new(),
+        warning_samples: BTreeMap::new(),
+        entity_rows: Vec::new(),
+        geodata: None,
+        diagonal_headers: Vec::new(),
+        stitched_tables: Vec::new(),
+        ole_tables: Vec::new(),
+        xref_status: Vec::new(),
+        missing_shx_fonts: Vec::new(),
+        rebar_font_inferred_by_name: false,
+        undecodable_percent_codes: 0,
+        unit_mismatch_warning: None,
+        depth_truncated_count: 0,
+        cycle_refs_count: 0,
+        stitched_tokens_total: 0,
+        occluded_entities_count: 0,
+        paper_layouts_summary: Vec::new(),
+        dynamic_fields: Vec::new(),
+        layout_rot_rad: 0.0,
+        layout_canon_bbox: None,
+        layout_canon_grid_bboxes: Vec::new(),
+        layout_canon_note_bboxes: Vec::new(),
+        layout_canon_tb_bbox: None,
+    };
+
+    let full = search_inspect_output(&out, "M10", false, 100).unwrap();
+    // 1 TEXT + 1 DIM + 2 NATIVE_TABLE rows + 2 GRID_TABLE rows + 2 DESIGN_NOTE lines = 8
+    assert_eq!(full.hit_count, 8);
+    assert_eq!(full.returned_hits, 8);
+    assert!(!full.truncated);
+    assert_eq!(full.hits[0].handle.as_deref(), Some("1A"));
+    assert_eq!(full.hits[1].handle.as_deref(), Some("2B"));
+    assert_eq!(full.hits[2].handle.as_deref(), Some("3C"));
+    assert_eq!(full.hits[4].handle.as_deref(), Some("4D"));
+
+    let capped = search_inspect_output(&out, "M10", false, 3).unwrap();
+    assert_eq!(capped.hit_count, 8);
+    assert_eq!(capped.returned_hits, 3);
+    assert!(capped.truncated);
+    assert_eq!(capped.hits.len(), 3);
+}
+
+#[test]
+fn test_sparse_sheet_and_outer_border_grid_table_filtering() {
+    use acadrust::entities::Line;
+
+    // 1. Sparse sheet: clipped smart_bbox matches only the corner title block while raw lines span 841x594
+    let mut doc = CadDocument::new();
+    // Outer sheet border [0..841, 0..594]
+    for (x0, y0, x1, y1) in [
+        (0.0, 0.0, 841.0, 0.0),
+        (841.0, 0.0, 841.0, 594.0),
+        (841.0, 594.0, 0.0, 594.0),
+        (0.0, 594.0, 0.0, 0.0),
+    ] {
+        doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+            .unwrap();
+    }
+    // Dense title block in bottom-right [720..841, 0..210] (3 cols x 4 rows)
+    for &y in &[0.0, 50.0, 100.0, 150.0, 210.0] {
+        doc.add_entity(EntityType::Line(Line::from_coords(720.0, y, 0.0, 841.0, y, 0.0)))
+            .unwrap();
+    }
+    for &x in &[720.0, 760.0, 800.0, 841.0] {
+        doc.add_entity(EntityType::Line(Line::from_coords(x, 0.0, 0.0, x, 210.0, 0.0)))
+            .unwrap();
+    }
+    let mk_t = |x: f64, y: f64, text: &str| TextItem {
+        x,
+        y,
+        cx: x,
+        cy: y,
+        text: text.to_string(),
+        etype: "TEXT".to_string(),
+        layer: "0".to_string(),
+        aci: 7,
+        height: 3.0,
+        handle: None,
+        visual_bbox: None,
+    };
+    let texts = vec![
+        mk_t(740.0, 180.0, "NO."),
+        mk_t(780.0, 180.0, "TITLE"),
+        mk_t(820.0, 180.0, "DATE"),
+        mk_t(740.0, 125.0, "DWG NO"),
+        mk_t(780.0, 125.0, "ISO-01"),
+        mk_t(740.0, 25.0, "SCALE"),
+        mk_t(780.0, 25.0, "1:100"),
+    ];
+
+    let layer_states = build_layer_states(&doc);
+    let (_, _, ents, _) = resolve_active_layout(&doc, "Model", &layer_states).unwrap();
+    // Simulate compute_smart_bbox_rs clipping to the title block region [720..841, 0..210]
+    let clipped_smart_bbox = BBoxDict::from_bounds(720.0, 0.0, 841.0, 210.0);
+    let (tables, _, _, _) = extract_grid_tables_rs(
+        &doc,
+        &ents,
+        &layer_states,
+        &texts,
+        &[],
+        Some(&clipped_smart_bbox),
+        false,
+        1.0,
+        0.0,
+    );
+    assert_eq!(tables.len(), 1, "clipped sparse-sheet title block must NOT be discarded");
+    assert!(tables[0].bbox[0] >= 719.0 && tables[0].bbox[2] <= 842.0);
+    assert!(tables[0].bbox[3] <= 211.0, "outer sheet border must still be stripped");
+
+    let tb = extract_title_block_rs(&texts, &tables, Some(&clipped_smart_bbox))
+        .expect("title block extracted even when smart_bbox clipped to title block");
+    assert_eq!(tb.drawing_no.as_deref(), Some("ISO-01"));
+    assert_eq!(tb.scale.as_deref(), Some("1:100"));
+
+    // 2. Standalone schedule spanning 100% of sheet with NO outer border must be kept
+    let mut solo_doc = CadDocument::new();
+    for &y in &[0.0, 25.0, 50.0, 75.0, 100.0] {
+        solo_doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 300.0, y, 0.0)))
+            .unwrap();
+    }
+    for &x in &[0.0, 100.0, 200.0, 300.0] {
+        solo_doc
+            .add_entity(EntityType::Line(Line::from_coords(x, 0.0, 0.0, x, 100.0, 0.0)))
+            .unwrap();
+    }
+    let solo_texts = vec![
+        mk_t(50.0, 88.0, "ITEM"),
+        mk_t(150.0, 88.0, "SPEC"),
+        mk_t(50.0, 62.0, "P1"),
+        mk_t(150.0, 62.0, "DN100"),
+        mk_t(50.0, 37.0, "P2"),
+    ];
+    let solo_ls = build_layer_states(&solo_doc);
+    let (_, _, solo_ents, _) = resolve_active_layout(&solo_doc, "Model", &solo_ls).unwrap();
+    let solo_bb = BBoxDict::from_bounds(0.0, 0.0, 300.0, 100.0);
+    let (solo_tables, _, _, _) = extract_grid_tables_rs(
+        &solo_doc,
+        &solo_ents,
+        &solo_ls,
+        &solo_texts,
+        &[],
+        Some(&solo_bb),
+        false,
+        1.0,
+        0.0,
+    );
+    assert_eq!(solo_tables.len(), 1, "standalone 100%-sheet schedule must be kept");
+}
+
+#[test]
+fn test_doc_cache_byte_budget_lru_eviction() {
+    let make_entry = |name: &str, est_bytes: usize| -> DocCacheEntry {
+        let probe = ProbeInfo {
+            version_code: None,
+            tianzheng_suspected: false,
+            tianzheng_markers: Vec::new(),
+            file_size_bytes: 100,
+            skipped_records: 0,
+            recovered_errors: 0,
+            unknown_entities: 0,
+            extended_entities: 0,
+            diag_count: 0,
+            invalid_entities: 0,
+            invalid_entity_samples: Vec::new(),
+        };
+        DocCacheEntry {
+            canon_path: name.to_string(),
+            raw_path: name.to_string(),
+            dev: 1,
+            ino: 42,
+            size: 100,
+            mtime_ns: 1,
+            content_hash: Some([0x1111, 0x2222]),
+            est_bytes,
+            cached: Arc::new(CachedCadDoc {
+                doc: Arc::new(CadDocument::new()),
+                probe,
+                decode_ctx: decode_ctx::DocDecodeCtx::default_western(),
+            }),
+        }
+    };
+
+    let budget = 100;
+    let mut cache = DocLruCache::new();
+    assert!(cache.insert_with_budget(make_entry("a", 40), budget).is_empty());
+    assert!(cache.insert_with_budget(make_entry("b", 40), budget).is_empty());
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.total_bytes(), 80);
+
+    // Inserting 40 bytes exceeds 100-byte budget -> evicts oldest ("a")
+    let evicted = cache.insert_with_budget(make_entry("c", 40), budget);
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].canon_path, "a");
+    assert_eq!(cache.entries.len(), 2);
+    assert_eq!(cache.total_bytes(), 80);
+
+    // Single mega entry exceeding budget (150 > 100) must NOT reside in the global cache
+    let evicted_mega = cache.insert_with_budget(make_entry("mega", 150), budget);
+    assert_eq!(evicted_mega.len(), 1);
+    assert_eq!(evicted_mega[0].canon_path, "mega");
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.total_bytes() <= budget);
+
+    // L1 stat hit, L2 CAS utime immunity (matching full hash), and L2 content-change invalidation
+    assert!(cache.get_matching("b", "b", 1, 42, 100, 1, || None).is_some());
+    assert!(cache
+        .get_matching("b", "b", 1, 42, 100, 2, || Some([0x1111, 0x2222]))
+        .is_some());
+    assert!(cache
+        .get_matching("b", "b", 1, 43, 100, 3, || Some([0x9999, 0x2222]))
+        .is_none());
+
+    // Zero budget disables caching and drains existing entries
+    let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
+    assert_eq!(evicted_zero.len(), 1);
+    assert!(cache.entries.is_empty());
+}
+
+#[test]
+fn test_generic_callout_clusters_tight_stack_leader_bar_and_exclusions() {
+    let mk = |x: f64, y: f64, cx: f64, cy: f64, h: f64, etype: &str, layer: &str, text: &str| TextItem {
+        x,
+        y,
+        cx,
+        cy,
+        text: text.to_string(),
+        etype: etype.to_string(),
+        layer: layer.to_string(),
+        aci: 7,
+        height: h,
+        handle: None,
+        visual_bbox: None,
+    };
+    let texts = vec![
+        // 1. Direct tight stack (dy = 1.58 * h) across two layers
+        mk(100.0, 200.0, 110.0, 201.25, 2.5, "TEXT", "0", "7#Unit"),
+        mk(100.3, 196.05, 110.0, 197.30, 2.5, "TEXT", "ANNO", "(630KVA)"),
+        // 2. Leader-bar stack (dy = 2.68 * h) with MULTILEADER + TEXT
+        mk(400.0, 200.0, 385.0, 200.0, 10.0, "MULTILEADER", "0", "10#Unit"),
+        mk(365.0, 173.2, 385.0, 173.2, 10.0, "TEXT", "ANNO", "1000kVA"),
+        // 3. Unbarred wide legend pair (dy = 2.25 * h) -> must NOT merge
+        mk(700.0, 200.0, 720.0, 200.0, 10.0, "TEXT", "LEGEND", "Legend Item A"),
+        mk(700.0, 177.5, 720.0, 177.5, 10.0, "TEXT", "LEGEND", "Legend Item B"),
+        // 4. Long vertical unbarred list (5 rows at dy = 1.4 * h) -> must NOT merge
+        mk(900.0, 200.0, 910.0, 200.0, 5.0, "TEXT", "LIST", "Row 01"),
+        mk(900.0, 193.0, 910.0, 193.0, 5.0, "TEXT", "LIST", "Row 02"),
+        mk(900.0, 186.0, 910.0, 186.0, 5.0, "TEXT", "LIST", "Row 03"),
+        mk(900.0, 179.0, 910.0, 179.0, 5.0, "TEXT", "LIST", "Row 04"),
+        mk(900.0, 172.0, 910.0, 172.0, 5.0, "TEXT", "LIST", "Row 05"),
+        // 5. Inside excluded table bbox -> must NOT merge
+        mk(10.0, 20.0, 20.0, 20.0, 3.0, "TEXT", "TBL", "Cell Top"),
+        mk(10.0, 15.5, 20.0, 15.5, 3.0, "TEXT", "TBL", "Cell Bot"),
+    ];
+    let tables = vec![NativeTableItem {
+        source: "ACAD_TABLE",
+        layer: "TBL".to_string(),
+        table_title: None,
+        bbox: [0.0, 0.0, 60.0, 40.0],
+        row_count: 2,
+        col_count: 1,
+        cell_count: 2,
+        rows: vec!["Cell Top".to_string(), "Cell Bot".to_string()],
+        grid: vec![],
+        cells: vec![],
+        handle: None,
+        space: None,
+    }];
+    let clusters = extract_callout_clusters_from_parts(&texts, &[], &tables, &[], None, &[]);
+    assert_eq!(clusters.len(), 2, "expected exactly 2 valid callout clusters, got {:?}", clusters.iter().map(|c| &c.text).collect::<Vec<_>>());
+    assert!(clusters.iter().any(|c| c.text == "7#Unit (630KVA)" && !c.has_leader_bar && c.layers.len() == 2));
+    assert!(clusters.iter().any(|c| c.text == "10#Unit 1000kVA" && c.has_leader_bar));
+}
+
+#[test]
+fn test_gb_title_block_rejects_sheet_count_and_detects_unit_mismatch() {
+    let w = detect_unit_mismatch_from_texts(
+        4,
+        ["说明：1、图中高程以m计，其余尺寸均以cm计。"],
+    )
+    .expect("should detect cm vs mm mismatch");
+    assert_eq!(w.header_insunits, 4);
+    assert_eq!(w.declared_unit, "centimeters");
+    assert!((w.area_ratio_vs_header - 100.0).abs() < 1e-6);
+    assert!(detect_unit_mismatch_from_texts(5, ["图中尺寸均以cm计"]).is_none());
+
+    // Unlabeled title block must return drawing_title = None while exposing complete 2D grid
+    let gt = GridTableItem {
+        source: "line_grid",
+        bbox: [200.0, 0.0, 420.0, 60.0],
+        table_title: None,
+        row_count: 3,
+        col_count: 3,
+        cell_count: 9,
+        rows: vec![
+            "制图  |  张三  |  低速轴".to_string(),
+            "比例  |  1:1  |  45钢".to_string(),
+            "日期  |  2024.05  |  共   张     第   张".to_string(),
+        ],
+        grid: vec![
+            vec!["制图".into(), "张三".into(), "低速轴".into()],
+            vec!["比例".into(), "1:1".into(), "45钢".into()],
+            vec!["日期".into(), "2024.05".into(), "共   张     第   张".into()],
+        ],
+        cells: vec![],
+        handle: None,
+        space: None,
+        angle_deg: None,
+        table_style: None,
+    };
+    let bb = BBoxDict::from_bounds(0.0, 0.0, 420.0, 297.0);
+    let tb = extract_title_block_rs(&[], &[gt], Some(&bb)).expect("title block");
+    assert!(tb.drawing_title.is_none(), "unlabeled cell must not guess drawing_title: {:?}", tb.drawing_title);
+    assert_eq!(tb.grid.len(), 3);
+    assert_eq!(tb.grid[0][2], "低速轴");
+
+    // Adversarial Case 1: English 2-row unlabeled title block -> drawing_title == None + grid retained
+    let en_unlabeled = GridTableItem {
+        source: "line_grid",
+        bbox: [600.0, 0.0, 840.0, 80.0],
+        table_title: None,
+        row_count: 2,
+        col_count: 2,
+        cell_count: 4,
+        rows: vec![
+            "ACME HYDROPOWER STATION  |  REV A".to_string(),
+            "GENERAL ARRANGEMENT PLAN  |  SHEET 1 OF 2".to_string(),
+        ],
+        grid: vec![
+            vec!["ACME HYDROPOWER STATION".into(), "REV A".into()],
+            vec!["GENERAL ARRANGEMENT PLAN".into(), "SHEET 1 OF 2".into()],
+        ],
+        cells: vec![],
+        handle: None,
+        space: None,
+        angle_deg: None,
+        table_style: None,
+    };
+    let bb2 = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
+    let tb2 = extract_title_block_rs(&[], &[en_unlabeled], Some(&bb2)).expect("english unlabeled");
+    assert!(tb2.drawing_title.is_none());
+    assert_eq!(tb2.grid.len(), 2);
+    assert_eq!(tb2.grid[1][0], "GENERAL ARRANGEMENT PLAN");
+}
+
+#[test]
+fn test_rotated_35deg_sparse_frame_not_clipped_by_smart_bbox() {
+    use acadrust::entities::{Line, Text};
+    use acadrust::types::Vector3;
+    let mut doc = CadDocument::new();
+    let theta = 35.0_f64.to_radians();
+    let (ct, st) = (theta.cos(), theta.sin());
+    let rot = |x: f64, y: f64| -> (f64, f64) { (x * ct - y * st, x * st + y * ct) };
+
+    // Wide title-block sheet [0..1000, 0..700] with geometry dense only on right edge [780..980]
+    // rotated 35 deg and evaluated with auto_rotate=false (--no-rotate)
+    let corners = [rot(0.0, 0.0), rot(1000.0, 0.0), rot(1000.0, 700.0), rot(0.0, 700.0)];
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        doc.add_entity(EntityType::Line(Line::from_coords(a.0, a.1, 0.0, b.0, b.1, 0.0)))
+            .unwrap();
+    }
+    // 15 dense cells at right bottom corner
+    for k in 0..15 {
+        let (x0, y0) = rot(800.0, (k as f64) * 12.0);
+        let (x1, y1) = rot(980.0, (k as f64) * 12.0);
+        doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+            .unwrap();
+        let (tx, ty) = rot(820.0, (k as f64) * 12.0 + 3.0);
+        doc.add_entity(EntityType::Text(
+            Text::with_value(format!("ROW-{k}"), Vector3::new(tx, ty, 0.0)).with_height(4.0),
+        ))
+        .unwrap();
+    }
+
+    let probe = ProbeInfo::default();
+    let out = inspect_doc_rs("rotated_tb_35.dxf", &doc, probe, "Model", false).expect("inspect");
+    let bb = out.bbox.expect("bbox");
+    let exp_xmin = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let exp_xmax = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let exp_ymin = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    let exp_ymax = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        bb.xmin <= exp_xmin + 1.0 && bb.xmax >= exp_xmax - 1.0 && bb.ymin <= exp_ymin + 1.0 && bb.ymax >= exp_ymax - 1.0,
+        "rotated 35deg border was clipped! got={bb:?} expected=[{exp_xmin}, {exp_ymin}, {exp_xmax}, {exp_ymax}]"
+    );
+}
+
+#[test]
+fn test_collinear_elevation_stitching_and_row_column_gap_split() {
+    let mk = |x: f64, y: f64, h: f64, layer: &str, text: &str| TextItem {
+        x,
+        y,
+        cx: x,
+        cy: y,
+        text: text.to_string(),
+        etype: "TEXT".to_string(),
+        layer: layer.to_string(),
+        aci: 7,
+        height: h,
+        handle: None,
+        visual_bbox: None,
+    };
+    // Horizontal fragmented elevation '421.00' + 45-degree rotated '784.000'
+    let mut texts = vec![
+        mk(100.0, 50.0, 2.5, "ELEV", "4"),
+        mk(102.0, 50.0, 2.5, "ELEV", "2"),
+        mk(104.0, 50.0, 2.5, "ELEV", "1"),
+        mk(105.8, 50.0, 2.5, "ELEV", "."),
+        mk(107.6, 50.0, 2.5, "ELEV", "0"),
+        mk(109.6, 50.0, 2.5, "ELEV", "0"),
+    ];
+    let step = 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for (idx, ch) in ["7", "8", "4", ".", "0", "0", "0"].iter().enumerate() {
+        let d = idx as f64 * step;
+        texts.push(mk(300.0 + d, 200.0 + d, 2.5, "ELEV_ROT", ch));
+    }
+    stitch_collinear_numeric_tokens(&mut texts);
+    assert!(texts.iter().any(|t| t.text == "421.00"), "missing 421.00 in {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+    assert!(texts.iter().any(|t| t.text == "784.000"), "missing 784.000 in {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+
+    // Horizontal column-gap split in build_text_rows_rs (same Y, 200 units apart at height 2.5 -> gap 200 > col_break_gap)
+    let row_items = vec![
+        mk(10.0, 100.0, 2.5, "0", "LeftCol"),
+        mk(250.0, 100.0, 2.5, "0", "RightCol"),
+    ];
+    let rows = build_text_rows_rs(&row_items);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].line, "LeftCol");
+    assert_eq!(rows[1].line, "RightCol");
+}
+
+#[test]
+fn test_tarch_dxf_probe_and_conservation_identities_a_b_c() {
+    let tmp_dir = std::env::temp_dir().join(format!("cadpeek_conserve_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    // 1. Minimal DXF containing a TCH_WALL unknown entity -> probe must flag tianzheng_suspected
+    let tarch_dxf_path = tmp_dir.join("tarch_probe.dxf");
+    let tarch_dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n100.0\n21\n0.0\n\
+0\nTCH_WALL\n8\nWALL\n10\n0.0\n20\n0.0\n11\n100.0\n21\n100.0\n\
+0\nENDSEC\n0\nEOF\n";
+    std::fs::write(&tarch_dxf_path, tarch_dxf).unwrap();
+    let (_tz_doc, tz_probe) = load_cad_doc(&tarch_dxf_path).expect("load tarch dxf");
+    assert!(
+        tz_probe.tianzheng_suspected || tz_probe.skipped_records >= 1,
+        "TCH_WALL must be flagged or counted: {:?}",
+        (tz_probe.tianzheng_suspected, tz_probe.unknown_entities, tz_probe.skipped_records)
+    );
+
+    // 2. Multi-block + overlapping nested polyline DXF for Conservation Identities A, B, C:
+    // - Outer closed LWPOLYLINE [0..100, 0..80] (area = 8000)
+    // - Inner nested LWPOLYLINE [20..40, 20..40] (area = 400): NonZero union deduplicates overlap -> 8000 (not 8400!)
+    // - INSERT of UNIT_SQ ([0..10, 0..10], area=100) scaled (sx=2, sy=3) at (120, 10) -> [120..140, 10..40] (net area = 600)
+    // Total union/net area across all pipelines = 8600.0; exact bbox = [0, 0, 140, 80]
+    let cons_dxf_path = tmp_dir.join("conserve_multi.dxf");
+    let cons_dxf = "\
+0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n\
+0\nSECTION\n2\nBLOCKS\n\
+0\nBLOCK\n8\n0\n2\nUNIT_SQ\n70\n0\n10\n0.0\n20\n0.0\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0.0\n20\n0.0\n10\n10.0\n20\n0.0\n10\n10.0\n20\n10.0\n10\n0.0\n20\n10.0\n\
+0\nENDBLK\n\
+0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n0.0\n20\n0.0\n10\n100.0\n20\n0.0\n10\n100.0\n20\n80.0\n10\n0.0\n20\n80.0\n\
+0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n10\n20.0\n20\n20.0\n10\n20.0\n20\n40.0\n10\n40.0\n20\n40.0\n10\n40.0\n20\n20.0\n\
+0\nINSERT\n8\n0\n2\nUNIT_SQ\n10\n120.0\n20\n10.0\n41\n2.0\n42\n3.0\n\
+0\nENDSEC\n0\nEOF\n";
+    std::fs::write(&cons_dxf_path, cons_dxf).unwrap();
+    let cons_str = cons_dxf_path.to_str().unwrap();
+
+    let (cons_doc, cons_probe) = load_cad_doc(&cons_dxf_path).expect("load cons_dxf");
+    let ins = inspect_doc_rs(cons_str, &cons_doc, cons_probe, "Model", false)
+        .expect("inspect_doc_rs");
+    let ib = ins.bbox.as_ref().expect("inspect bbox");
+
+    let jpg_out = tmp_dir.join("out.jpg");
+    let pdf_out = tmp_dir.join("out.pdf");
+    let ren = crate::render::render_file_impl(
+        cons_str,
+        jpg_out.to_str().unwrap(),
+        "Model",
+        false,
+        "light",
+        None,
+        400,
+        100,
+        None,
+    )
+    .expect("render_file_impl");
+    let pdf = crate::pdf_export::export_pdf_impl(
+        cons_str,
+        pdf_out.to_str().unwrap(),
+        "Model",
+        false,
+        "light",
+        None,
+        None,
+        None,
+        false,
+    )
+    .expect("export_pdf_impl");
+
+    // Identity A: inspect.bbox == render.bbox == pdf.bbox
+    let ib_arr = [ib.xmin, ib.ymin, ib.xmax, ib.ymax];
+    for i in 0..4 {
+        assert!((ib_arr[i] - ren.bbox[i]).abs() <= 1e-3, "render bbox mismatch at {i}: {:?} vs {:?}", ib_arr, ren.bbox);
+        assert!((ib_arr[i] - pdf.pages[0].bbox[i]).abs() <= 1e-3, "pdf bbox mismatch at {i}: {:?} vs {:?}", ib_arr, pdf.pages[0].bbox);
+    }
+
+    // Identity B: query with exact bbox returns all flattened polylines
+    let q = crate::scene_ir::query_scene_entities_rs(cons_str, "Model", Some(ib_arr), &[], &[], None, false, 100)
+        .expect("query_scene_entities_rs");
+    assert_eq!(q.total, 3, "expected 3 expanded polylines in full bbox");
+
+    // Identity C (v11 D2 Even-Odd hole subtraction):
+    // Outer [0..100,0..80] (8000) minus inner hole [20..40,20..40] (400) + external [120..140,10..40] (600)
+    // => net = 8200.0, gross = 8600.0 across all 3 pipelines (measure == loops == audit)
+    let st = stats_impl(cons_str, "Model", false, None, None).expect("stats_impl");
+    let lp = crate::scene_ir::extract_closed_loops_rs_opts(cons_str, "Model", false, &[], None, 0.0, false, 100)
+        .expect("extract_closed_loops_rs_opts");
+    let aud = crate::topology::audit_doc_filtered(&cons_doc, "Model", false, None, None, &[])
+        .expect("audit_doc_filtered");
+    assert!((st.total_closed_area.unwrap() - 8200.0).abs() < 1e-3, "stats area={:?}", st.total_closed_area);
+    assert!((st.total_net_area.unwrap() - 8200.0).abs() < 1e-3, "stats net_area={:?}", st.total_net_area);
+    assert!((st.total_gross_area.unwrap() - 8600.0).abs() < 1e-3, "stats gross_area={:?}", st.total_gross_area);
+    assert!((lp.total_net_area.unwrap() - 8200.0).abs() < 1e-3, "loops net_area={:?}", lp.total_net_area);
+    assert!((lp.total_gross_area.unwrap() - 8600.0).abs() < 1e-3, "loops gross_area={:?}", lp.total_gross_area);
+    assert!((aud.total_net_area_cad.unwrap() - 8200.0).abs() < 1e-3, "audit net_area={:?}", aud.total_net_area_cad);
+    assert!((aud.total_gross_area_cad.unwrap() - 8600.0).abs() < 1e-3, "audit gross_area={:?}", aud.total_gross_area_cad);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_dim_anchors_dimlfac_and_bound_targets() {
+    use acadrust::entities::{Dimension, DimensionLinear, Line, LwPolyline, LwVertex};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+    use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+    let mut doc = CadDocument::new();
+    let mut ds = DimStyle::new("MY_5X".to_string());
+    ds.dimlfac = 5.0;
+    let _ = doc.dim_styles.add(ds);
+
+    // Two distinct boundary layers measured at defpoint1=(100,200) and defpoint2=(945,200)
+    let mut poly_outer = LwPolyline::new();
+    poly_outer.common.layer = "EXCAV_OUTER".to_string();
+    poly_outer.vertices = vec![
+        LwVertex::from_coords(100.0, 0.0),
+        LwVertex::from_coords(100.0, 400.0),
+    ];
+    let outer_h = doc.add_entity(EntityType::LwPolyline(poly_outer)).unwrap();
+
+    let mut line_center = Line::from_coords(945.0, 0.0, 0.0, 945.0, 400.0, 0.0);
+    line_center.common.layer = "CENTERLINE".to_string();
+    let center_h = doc.add_entity(EntityType::Line(line_center)).unwrap();
+
+    let mut dim = DimensionLinear::horizontal(
+        Vector3::new(100.0, 200.0, 0.0),
+        Vector3::new(945.0, 200.0, 0.0),
+    );
+    dim.definition_point = Vector3::new(945.0, 260.0, 0.0);
+    dim.base.text_middle_point = Vector3::new(522.5, 270.0, 0.0);
+    dim.base.style_name = "MY_5X".to_string();
+    // Also verify XDATA DSTYLE 144 per-entity override takes precedence over DimStyle
+    let mut rec = ExtendedDataRecord::new("ACAD");
+    rec.add_value(XDataValue::String("DSTYLE".to_string()));
+    rec.add_value(XDataValue::ControlString("{".to_string()));
+    rec.add_value(XDataValue::Integer16(144));
+    rec.add_value(XDataValue::Real(2.5));
+    rec.add_value(XDataValue::ControlString("}".to_string()));
+    dim.base.common.extended_data.add_record(rec);
+    doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim)))).unwrap();
+
+    let probe = ProbeInfo::default();
+    let out = inspect_doc_rs("synthetic_dims.dxf", &doc, probe, "Model", false).expect("inspect");
+    assert_eq!(out.dims.len(), 1);
+    let d = &out.dims[0];
+    assert_eq!(d.dim_type.as_deref(), Some("linear"));
+    assert_eq!(d.defpoint1, Some([100.0, 200.0]));
+    assert_eq!(d.defpoint2, Some([945.0, 200.0]));
+    assert_eq!(d.dim_line_point, Some([945.0, 260.0]));
+    assert_eq!(d.direction, Some([1.0, 0.0]));
+    assert_eq!(d.angle_deg, Some(0.0));
+    assert_eq!(d.dimlfac, Some(2.5));
+    let outer_hex = format!("{:X}", outer_h.value());
+    let center_hex = format!("{:X}", center_h.value());
+    assert!(
+        d.bound_targets.iter().any(|t| t.anchor == "defpoint1" && t.handle == outer_hex && t.layer == "EXCAV_OUTER"),
+        "missing defpoint1 target: {:?}",
+        d.bound_targets.iter().map(|t| (&t.handle, &t.layer, t.anchor, t.match_kind)).collect::<Vec<_>>()
+    );
+    assert!(
+        d.bound_targets.iter().any(|t| t.anchor == "defpoint2" && t.handle == center_hex && t.layer == "CENTERLINE"),
+        "missing defpoint2 target: {:?}",
+        d.bound_targets.iter().map(|t| (&t.handle, &t.layer, t.anchor, t.match_kind)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
+    use acadrust::entities::{Insert, Line, Text};
+    use acadrust::objects::{Dictionary, Field, XRecord};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::Vector3;
+    use acadrust::DxfWriter;
+
+    let mut doc = CadDocument::new();
+
+    // 1. Dynamic block definition "Door_Single" referenced by anonymous block "*U12" via
+    // INSERT's extension dictionary -> AcDbBlockRepresentation -> block_representations
+    let mut dyn_def = BlockRecord::new("Door_Single");
+    let dyn_def_h = doc.allocate_handle();
+    dyn_def.handle = dyn_def_h;
+    doc.block_records.add(dyn_def).unwrap();
+
+    let mut anon_br = BlockRecord::new("*U12");
+    let anon_h = doc.allocate_handle();
+    anon_br.handle = anon_h;
+    doc.block_records.add(anon_br).unwrap();
+    let door_line = Line::from_coords(0.0, 0.0, 0.0, 900.0, 0.0, 0.0);
+    let dl_h = doc.add_entity(EntityType::Line(door_line)).unwrap();
+    doc.block_records
+        .get_mut("*U12")
+        .unwrap()
+        .entity_handles
+        .push(dl_h);
+
+    let mut ins = Insert::new("*U12", Vector3::new(1000.0, 1000.0, 0.0));
+    let xdict_h = doc.allocate_handle();
+    let rep_h = doc.allocate_handle();
+    ins.common.xdictionary_handle = Some(xdict_h);
+    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+    let mut xdict = Dictionary::default();
+    xdict.handle = xdict_h;
+    xdict.owner = ins_h;
+    xdict.entries.push(("AcDbBlockRepresentation".to_string(), rep_h));
+    doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+
+    let mut xrec = XRecord::default();
+    xrec.handle = rep_h;
+    xrec.owner = xdict_h;
+    doc.objects.insert(rep_h, ObjectType::XRecord(xrec));
+    doc.block_representations.insert(rep_h, dyn_def_h);
+
+    // 2. ACAD_FIELD object in doc.objects
+    let mut fld = Field::default();
+    fld.handle = doc.allocate_handle();
+    fld.code = "%<\\AcObjProp Object(%<\\_ObjId 42>%).Area>%".to_string();
+    fld.evaluator_id = "AcObjProp".to_string();
+    fld.format = "%lu2%pr2".to_string();
+    fld.value_string = "36.50".to_string();
+    fld.referenced_objects.push(dyn_def_h);
+    doc.objects.insert(fld.handle, ObjectType::Field(fld));
+
+    // Verify direct dynamic-block name recovery + field extraction on in-memory CadDocument
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 1);
+    assert_eq!(scene.block_instances[0].block_name, "Door_Single");
+    assert_eq!(scene.block_instances[0].raw_block_name, "*U12");
+    assert!(scene.block_instances[0].is_dynamic_block);
+    let insts = crate::scene_ir::list_block_instances_in_scene(&scene, Some("*U12"), None, None, 0);
+    assert_eq!(insts.instances.len(), 1);
+    assert_eq!(insts.instances[0].block_name, "Door_Single");
+    let fields = collect_dynamic_fields_rs(&doc);
+    assert!(
+        fields
+            .iter()
+            .any(|f| f.value == "36.50" && f.evaluator_id == "AcObjProp" && f.referenced_handles.len() == 1),
+        "missing dynamic_fields: {:?}",
+        fields
+    );
+
+    // 3. 2x2 grid table rotated by 22.5 degrees (no orthogonal segments at 0 deg) via DXF roundtrip
+    let theta = 22.5_f64.to_radians();
+    let (ct, st) = (theta.cos(), theta.sin());
+    let rot_pt = |lx: f64, ly: f64| -> (f64, f64) {
+        (5000.0 + lx * ct - ly * st, 2000.0 + lx * st + ly * ct)
+    };
+    for y in [0.0_f64, 50.0, 100.0] {
+        let (x0, y0) = rot_pt(0.0, y);
+        let (x1, y1) = rot_pt(200.0, y);
+        doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+            .unwrap();
+    }
+    for x in [0.0_f64, 100.0, 200.0] {
+        let (x0, y0) = rot_pt(x, 0.0);
+        let (x1, y1) = rot_pt(x, 100.0);
+        doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+            .unwrap();
+    }
+    for (txt, lx, ly) in [
+        ("ITEM", 50.0, 75.0),
+        ("QTY", 150.0, 75.0),
+        ("BOLT", 50.0, 25.0),
+        ("24", 150.0, 25.0),
+    ] {
+        let (tx, ty) = rot_pt(lx, ly);
+        doc.add_entity(EntityType::Text(
+            Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0)).with_height(8.0),
+        ))
+        .unwrap();
+    }
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_v10_s3_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let p = dir.join("dyn_field_rot.dxf");
+    DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+    let out = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect");
+    assert!(
+        out.grid_tables
+            .iter()
+            .any(|t| t.row_count == 2
+                && t.col_count == 2
+                && t.rows.iter().any(|r| r.contains("BOLT") && r.contains("24"))
+                && t.angle_deg.is_some_and(|a| (a - 22.5).abs() < 0.5)),
+        "missing 22.5-deg rotated grid_table: {:?}",
+        out.grid_tables
+            .iter()
+            .map(|t| (&t.rows, t.angle_deg))
+            .collect::<Vec<_>>()
+    );
+
+    let st_out = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats");
+    assert!(st_out.by_block.iter().any(|b| b.count == 1 && b.dynamic_count == 1));
+
+    // Explicit --unit m & --scale 20 unit/scale differential test on 2m x 2m structure
+    let dir2 = std::env::temp_dir().join(format!("cadpeek_v10_unit_scale_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir2);
+    let up = dir2.join("small_2x2m.dxf");
+    let mut udoc = CadDocument::new();
+    udoc.header.insertion_units = 4; // header mistakenly left as mm
+    let mut pl = acadrust::entities::LwPolyline::new();
+    pl.is_closed = true;
+    pl.vertices = vec![
+        acadrust::entities::LwVertex::from_coords(0.0, 0.0),
+        acadrust::entities::LwVertex::from_coords(2.0, 0.0),
+        acadrust::entities::LwVertex::from_coords(2.0, 2.0),
+        acadrust::entities::LwVertex::from_coords(0.0, 2.0),
+    ];
+    udoc.add_entity(EntityType::LwPolyline(pl)).unwrap();
+    DxfWriter::new(&udoc).write_to_file(&up).unwrap();
+
+    let auto_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, None, None).unwrap();
+    let m_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, Some("m"), None).unwrap();
+    let sc_st = stats_impl_with_measure_opts(up.to_str().unwrap(), "Model", false, None, None, Some("m"), Some(20.0)).unwrap();
+    assert!((auto_st.total_net_area_m2.unwrap_or(0.0) - 0.0).abs() < 1e-6);
+    assert!((m_st.total_net_area_m2.unwrap_or(0.0) - 4.0).abs() < 1e-3);
+    assert!((sc_st.total_net_area.unwrap() - 1600.0).abs() < 1e-3);
+    assert!((sc_st.total_net_area_m2.unwrap_or(0.0) - 1600.0).abs() < 1e-3);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
+    use acadrust::entities::{
+        BoundaryEdge, BoundaryPath, CircularArcEdge, EntityCommon, ExtendedEntity,
+        ExtendedEntityData, Hatch, Insert, Line, LwPolyline, LwVertex, ProxyEntityData, Region,
+        Solid3D, Text,
+    };
+    use acadrust::objects::ProxyPayload;
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::{Vector2, Vector3};
+
+    // 1. Partial circular arc HATCH with huge radius must NOT inflate to full circle
+    let mut h = Hatch::new();
+    let mut path = BoundaryPath::new();
+    path.edges.push(BoundaryEdge::CircularArc(CircularArcEdge {
+        center: Vector2::new(-50_000.0, 100.0),
+        radius: 50_100.0,
+        start_angle: -0.001,
+        end_angle: 0.001,
+        counter_clockwise: true,
+    }));
+    h.paths.push(path);
+    let h_bb = entity_raw_bbox_2d(&EntityType::Hatch(Box::new(h))).expect("hatch bbox");
+    assert!(
+        h_bb.0 > 50.0 && h_bb.2 < 150.0 && h_bb.1 > 40.0 && h_bb.3 < 160.0,
+        "partial circular arc hatch inflated to full circle: {h_bb:?}"
+    );
+
+    // 2. Empty-wire Solid3D & Region must return None (never (0,0,0,0) sentinel)
+    assert!(entity_raw_bbox_2d(&EntityType::Solid3D(Solid3D::new())).is_none());
+    assert!(entity_raw_bbox_2d(&EntityType::Region(Region::new())).is_none());
+
+    // 3. Recursive compute_block_bboxes on nested INSERT + empty-wire REGION inside block
+    let mut doc = CadDocument::new();
+    let child_br = BlockRecord::new("CHILD_OFFSET");
+    let _ = doc.block_records.add(child_br);
+    let h_line = doc
+        .add_entity(EntityType::Line(Line::from_coords(
+            100_000.0, 500.0, 0.0, 100_050.0, 520.0, 0.0,
+        )))
+        .unwrap();
+    let h_reg = doc.add_entity(EntityType::Region(Region::new())).unwrap();
+    if let Some(br) = doc.block_records.get_mut("CHILD_OFFSET") {
+        br.entity_handles.push(h_line);
+        br.entity_handles.push(h_reg);
+    }
+    let mut parent_br = BlockRecord::new("PARENT_WRAP");
+    parent_br.base_point = Vector3::ZERO;
+    let _ = doc.block_records.add(parent_br);
+    let nested_ins = Insert::new("CHILD_OFFSET", Vector3::new(-99_900.0, -400.0, 0.0));
+    let h_ins = doc.add_entity(EntityType::Insert(nested_ins)).unwrap();
+    if let Some(br) = doc.block_records.get_mut("PARENT_WRAP") {
+        br.entity_handles.push(h_ins);
+    }
+
+    let ls = build_layer_states(&doc);
+    let blk_bb = compute_block_bboxes(&doc, &ls);
+    let pbb = blk_bb.get("PARENT_WRAP").copied().expect("parent block bbox");
+    assert!(
+        (pbb.0 - 100.0).abs() < 1e-3 && (pbb.2 - 150.0).abs() < 1e-3,
+        "nested insert / empty region polluted block bbox: {pbb:?}"
+    );
+
+    // 4. 3D vertical LWPOLYLINE Arbitrary Axis OCS -> WCS
+    let mut vpl = LwPolyline::new();
+    vpl.normal = Vector3::new(-0.819686779574583, -0.5728119965491724, 0.0);
+    vpl.elevation = -2_241_911.525783664;
+    vpl.vertices = vec![
+        LwVertex::from_coords(-2_313_954.130805902, 2132.0),
+        LwVertex::from_coords(-2_314_022.830805901, 2132.0),
+    ];
+    let vbb = entity_raw_bbox_2d(&EntityType::LwPolyline(vpl)).expect("3d ocs lwpoly bbox");
+    assert!(
+        vbb.0 > 512_000.0 && vbb.2 < 512_300.0 && vbb.1 > 3_180_800.0 && vbb.3 < 3_181_100.0,
+        "3D vertical LWPOLYLINE OCS->WCS wrong: {vbb:?}"
+    );
+
+    // 5. AcGi proxy text fallback + unextracted proxy warning + sheet_bbox/extents_bbox + TEXT non-zero bbox
+    let dir = std::env::temp_dir().join(format!("cadpeek_oracle_fixes_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let mut tdoc = CadDocument::new();
+    // Dense main cluster (10 lines in [100..200, 100..200]) + 1 tiny far outlier at (50000, 50000)
+    for i in 0..10 {
+        let y = 100.0 + (i as f64) * 10.0;
+        tdoc.add_entity(EntityType::Line(Line::from_coords(
+            100.0, y, 0.0, 200.0, y, 0.0,
+        )))
+        .unwrap();
+    }
+    tdoc.add_entity(EntityType::Line(Line::from_coords(
+        50_000.0, 50_000.0, 0.0, 50_000.1, 50_000.1, 0.0,
+    )))
+    .unwrap();
+    let mut tx = Text::new();
+    tx.value = "Pump Station A1".to_string();
+    tx.insertion_point = Vector3::new(110.0, 150.0, 0.0);
+    tx.height = 5.0;
+    tx.width_factor = 1.0;
+    tdoc.add_entity(EntityType::Text(tx)).unwrap();
+
+    // Build an AcGi UnicodeText (rec_type 36) proxy payload
+    let mut stream = Vec::new();
+    let mut rec = Vec::new();
+    // pos (120, 160, 0)
+    for v in [120.0_f64, 160.0, 0.0] {
+        rec.extend_from_slice(&v.to_le_bytes());
+    }
+    // normal + direction (48 bytes)
+    rec.extend_from_slice(&[0u8; 48]);
+    // height at offset 72
+    rec.extend_from_slice(&4.0_f64.to_le_bytes());
+    // pad to offset 96 (16 bytes)
+    rec.extend_from_slice(&[0u8; 16]);
+    for u in "JTP1.6 Winch".encode_utf16() {
+        rec.extend_from_slice(&u.to_le_bytes());
+    }
+    rec.extend_from_slice(&[0u8, 0u8]);
+    while rec.len() % 4 != 0 {
+        rec.push(0);
+    }
+    let rec_size = (8 + rec.len()) as u32;
+    let total_size = 8 + rec_size;
+    stream.extend_from_slice(&total_size.to_le_bytes());
+    stream.extend_from_slice(&1u32.to_le_bytes());
+    stream.extend_from_slice(&rec_size.to_le_bytes());
+    stream.extend_from_slice(&36u32.to_le_bytes());
+    stream.extend_from_slice(&rec);
+
+    let proxy_good = EntityType::Extended(Box::new(ExtendedEntity {
+        common: EntityCommon::new(),
+        data: ExtendedEntityData::Proxy(ProxyEntityData {
+            proxy_id: 498,
+            class_id: 500,
+            dxf_subclass: "AcDbMLeader".to_string(),
+            version: 0,
+            dwg_version: 21,
+            maintenance_version: 0,
+            from_dxf: false,
+            graphics: ProxyPayload::from_bytes(&stream),
+            payload: ProxyPayload::default(),
+            text_payload: ProxyPayload::default(),
+            object_ids: Vec::new(),
+            dxf_data: Vec::new(),
+        }),
+    }));
+    let proxy_empty = EntityType::Extended(Box::new(ExtendedEntity {
+        common: EntityCommon::new(),
+        data: ExtendedEntityData::Proxy(ProxyEntityData {
+            proxy_id: 498,
+            class_id: 501,
+            dxf_subclass: "AcDbOpaqueCustom".to_string(),
+            version: 0,
+            dwg_version: 21,
+            maintenance_version: 0,
+            from_dxf: false,
+            graphics: ProxyPayload::default(),
+            payload: ProxyPayload::default(),
+            text_payload: ProxyPayload::default(),
+            object_ids: Vec::new(),
+            dxf_data: Vec::new(),
+        }),
+    }));
+    tdoc.add_entity(proxy_good).unwrap();
+    tdoc.add_entity(proxy_empty).unwrap();
+
+    let p_dwg = dir.join("oracle_fixes.dwg");
+    acadrust::DwgWriter::write_to_file(&p_dwg, &tdoc).unwrap();
+
+    let ins = inspect_impl(p_dwg.to_str().unwrap(), "Model", false).expect("inspect dwg");
+    assert!(
+        ins.texts.iter().any(|t| t.text.contains("JTP1.6 Winch")),
+        "inspect missed AcGi proxy text: {:?}",
+        ins.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    assert_eq!(ins.warning_counts.get("ACAD_PROXY_FALLBACK").copied(), Some(1));
+    assert_eq!(ins.warning_counts.get("ACAD_PROXY_UNEXTRACTED").copied(), Some(1));
+    assert!(ins.needs_oda_fallback, "unextracted proxy must trigger needs_oda_fallback");
+    assert_eq!(ins.bbox_outliers_excluded, 1);
+    let sb = ins.sheet_bbox.as_ref().unwrap();
+    let eb = ins.extents_bbox.as_ref().unwrap();
+    assert!(sb.xmax < 300.0 && eb.xmax > 49_000.0, "sheet={sb:?}, extents={eb:?}");
+
+    let q = scene_ir::query_scene_entities_rs(
+        p_dwg.to_str().unwrap(),
+        "Model",
+        None,
+        &[],
+        &["ANY_TEXT".to_string()],
+        None,
+        false,
+        100,
+    )
+    .expect("query ANY_TEXT");
+    assert!(q.entities.iter().any(|e| e.text.as_deref() == Some("JTP1.6 Winch")));
+    let pump = q
+        .entities
+        .iter()
+        .find(|e| e.text.as_deref() == Some("Pump Station A1"))
+        .expect("pump text in query");
+    assert!(
+        (pump.bbox[2] - pump.bbox[0]) > 10.0 && (pump.bbox[3] - pump.bbox[1]) >= 4.0,
+        "TEXT bbox in query must have real width and height, got {:?}",
+        pump.bbox
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_phase2_clip_missing_glyphs_bad_coords_cycles_and_preflight() {
+    let dir = std::env::temp_dir().join(format!("cadpeek_phase2_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    // 2.1: Exact f64 Liang-Barsky clipping preserves slope 0.3 at far = 1e7
+    let clipped = render::clip_segment_f64((0.0, 0.0), (1e7, 3e6), [-10.0, -10.0, 110.0, 110.0])
+        .expect("clipped segment");
+    let dx = clipped.1.0 - clipped.0.0;
+    let dy = clipped.1.1 - clipped.0.1;
+    assert!(dx > 100.0 && ((dy / dx) - 0.3).abs() < 1e-9, "clipped={clipped:?}");
+
+    // 2.2: Missing-glyph report when rendering CJK text with Latin-only font
+    let latin_font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    if Path::new(latin_font).is_file() {
+        let cjk_dxf = dir.join("cjk_missing.dxf");
+        let cjk_body = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n31\n0\n",
+            "0\nTEXT\n8\n0\n10\n10\n20\n10\n30\n0\n40\n5\n1\n总平面布置图\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        fs::write(&cjk_dxf, cjk_body).unwrap();
+        let jpg_p = dir.join("cjk_missing.jpg");
+        let pdf_p = dir.join("cjk_missing.pdf");
+        let ro = render::render_file_impl(
+            cjk_dxf.to_str().unwrap(),
+            jpg_p.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            400,
+            100,
+            Some(latin_font),
+        )
+        .expect("render jpg");
+        let mg_jpg = ro.missing_glyphs.expect("jpg must report missing CJK glyphs");
+        assert_eq!(mg_jpg.count, 6);
+        assert_eq!(mg_jpg.unique_chars, 6);
+
+        let po = pdf_export::export_pdf_impl(
+            cjk_dxf.to_str().unwrap(),
+            pdf_p.to_str().unwrap(),
+            "Model",
+            false,
+            "light",
+            None,
+            Some(latin_font),
+            None,
+            false,
+        )
+        .expect("render pdf");
+        let mg_pdf = po.missing_glyphs.expect("pdf must report missing CJK glyphs");
+        assert_eq!(mg_pdf.count, 6);
+    }
+
+    // 2.3: Bad coords (1e308, NaN) + giant_text_height=1e9
+    let bad_dxf = dir.join("bad_coords.dxf");
+    let bad_body = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n31\n0\n",
+        "0\nLINE\n8\n0\n10\n100\n20\n0\n30\n0\n11\n100\n21\n50\n31\n0\n",
+        "0\nLINE\n8\n0\n10\n1e308\n20\n0\n30\n0\n11\n-1e308\n21\n10\n31\n0\n",
+        "0\nLINE\n8\n0\n10\nnan\n20\n0\n30\n0\n11\n10\n21\n10\n31\n0\n",
+        "0\nTEXT\n8\n0\n10\n0\n20\n0\n30\n0\n40\n1e9\n1\nHUGE\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    fs::write(&bad_dxf, bad_body).unwrap();
+    let ins = inspect_impl(bad_dxf.to_str().unwrap(), "Model", false).expect("inspect bad");
+    assert_eq!(ins.probe.invalid_entities, 2);
+    assert_eq!(ins.warning_counts.get("invalid_coordinates").copied(), Some(2));
+    assert_eq!(ins.bbox_outliers_excluded, 1);
+    let sb = ins.sheet_bbox.as_ref().unwrap();
+    assert!(sb.xmax <= 101.0 && sb.ymax <= 51.0, "sheet_bbox inflated: {sb:?}");
+    let st = stats_impl(bad_dxf.to_str().unwrap(), "Model", false, None, None)
+        .expect("stats bad");
+    assert!((st.total_linear_length - 150.0).abs() < 1e-3, "len={}", st.total_linear_length);
+
+    // 2.4: Mutual recursion cycle_refs_count >= 1
+    let cyc_dxf = dir.join("mutual_cycle.dxf");
+    let cyc_body = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+        "0\nSECTION\n2\nBLOCKS\n",
+        "0\nBLOCK\n8\n0\n2\nA\n70\n0\n10\n0\n20\n0\n30\n0\n3\nA\n1\n\n",
+        "0\nINSERT\n8\n0\n2\nB\n10\n1\n20\n0\n30\n0\n0\nENDBLK\n8\n0\n",
+        "0\nBLOCK\n8\n0\n2\nB\n70\n0\n10\n0\n20\n0\n30\n0\n3\nB\n1\n\n",
+        "0\nINSERT\n8\n0\n2\nA\n10\n0\n20\n1\n30\n0\n0\nENDBLK\n8\n0\n",
+        "0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+        "0\nINSERT\n8\n0\n2\nA\n10\n0\n20\n0\n30\n0\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    fs::write(&cyc_dxf, cyc_body).unwrap();
+    let cins = inspect_impl(cyc_dxf.to_str().unwrap(), "Model", false).expect("inspect cycle");
+    assert!(cins.cycle_refs_count >= 1);
+    assert_eq!(cins.warning_counts.get("block_cycle_refs").copied(), Some(cins.cycle_refs_count));
+    let cq = scene_ir::query_scene_entities_rs(
+        cyc_dxf.to_str().unwrap(), "Model", None, &[], &[], None, false, 50,
+    )
+    .expect("query cycle");
+    assert!(cq.cycle_refs_count >= 1);
+    let cs = stats_impl(cyc_dxf.to_str().unwrap(), "Model", false, None, None)
+        .expect("stats cycle");
+    assert!(cs.cycle_refs_count >= 1);
+
+    // 2.5: Pre-flight guards against negative LTYPE 73, DXF count bomb, OLE bomb
+    let neg73 = dir.join("neg73.dxf");
+    fs::write(
+        &neg73,
+        "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLTYPE\n0\nLTYPE\n2\nBAD\n73\n-5\n0\nENDTAB\n0\nENDSEC\n0\nEOF\n",
+    )
+    .unwrap();
+    let e1 = load_cad_doc(&neg73).err().expect("neg73 must fail cleanly");
+    assert!(e1.contains("DxfReadError"), "err={e1}");
+
+    let cnt_bomb = dir.join("cnt_bomb.dxf");
+    fs::write(
+        &cnt_bomb,
+        "0\nSECTION\n2\nOBJECTS\n0\nACDBASSOCNETWORK\n90\n500000000\n0\nENDSEC\n0\nEOF\n",
+    )
+    .unwrap();
+    let e2 = load_cad_doc(&cnt_bomb).err().expect("count bomb must fail");
+    assert!(e2.contains("ResourceLimitExceeded"), "err={e2}");
+
+    let ole_bomb = dir.join("ole_bomb.dxf");
+    fs::write(
+        &ole_bomb,
+        "0\nSECTION\n2\nENTITIES\n0\nOLE2FRAME\n8\n0\n90\n500000000\n0\nENDSEC\n0\nEOF\n",
+    )
+    .unwrap();
+    let e3 = load_cad_doc(&ole_bomb).err().expect("ole bomb must fail");
+    assert!(e3.contains("ResourceLimitExceeded"), "err={e3}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_phase3_semantics_v11() {
+    use acadrust::entities::{
+        AttributeDefinition, Dimension, DimensionLinear, Ellipse, EntityType, LwPolyline,
+        LwVertex,
+    };
+    use acadrust::types::{DxfVersion, Vector3};
+    use acadrust::{CadDocument, DxfWriter};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_p3_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 3.1: Partial ELLIPSE arc bbox matches SceneIR query union (not acadrust full-radius box)
+    {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        let mut el = Ellipse::new();
+        el.center = Vector3::new(100.0, 100.0, 0.0);
+        el.major_axis = Vector3::new(40.0, 0.0, 0.0);
+        el.minor_axis_ratio = 0.5;
+        // Small arc near bottom (t in [4.5, 4.9], y around 80)
+        el.start_parameter = 4.5;
+        el.end_parameter = 4.9;
+        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        let mut attdef = AttributeDefinition::new(
+            "TEMPLATE_ONLY".to_string(),
+            "PROMPT".to_string(),
+            "SHOULD_NOT_POLLUTE".to_string(),
+        );
+        attdef.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
+        attdef.height = 5.0;
+        doc.add_entity(EntityType::AttributeDefinition(attdef)).unwrap();
+        let p = dir.join("p31_ellipse.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
+        let q = scene_ir::query_scene_entities_rs(
+            p.to_str().unwrap(),
+            "Model",
+            None,
+            &[],
+            &[],
+            None,
+            false,
+            100,
+        )
+        .expect("query p31");
+        let eb = ins.extents_bbox.as_ref().expect("extents_bbox");
+        let ents: Vec<_> = q
+            .entities
+            .iter()
+            .filter(|e| !matches!(e.etype.as_str(), "ATTDEF" | "STITCHED_TOKEN" | "RAY" | "XLINE"))
+            .collect();
+        assert_eq!(ents.len(), 1);
+        let qb = ents[0].bbox;
+        assert!(
+            (eb.xmin - qb[0]).abs() < 0.05
+                && (eb.ymin - qb[1]).abs() < 0.05
+                && (eb.xmax - qb[2]).abs() < 0.05
+                && (eb.ymax - qb[3]).abs() < 0.05,
+            "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}"
+        );
+        assert!(eb.ymax < 90.0, "partial ellipse must not expand to center+major_r (140): {eb:?}");
+    }
+
+    // 3.2: Even-Odd hole + island subtraction & duplicate-contour non-cancellation across measure/loops/audit
+    {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> LwPolyline {
+            let mut p = LwPolyline::new();
+            p.is_closed = true;
+            for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)] {
+                p.vertices.push(LwVertex::from_coords(x, y));
+            }
+            p
+        };
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        // Outer 100x100 (10000), duplicated to ensure no self-cancellation
+        doc.add_entity(EntityType::LwPolyline(rect(0.0, 0.0, 100.0, 100.0))).unwrap();
+        doc.add_entity(EntityType::LwPolyline(rect(0.0, 0.0, 100.0, 100.0))).unwrap();
+        // Hole 60x60 (-3600)
+        doc.add_entity(EntityType::LwPolyline(rect(20.0, 20.0, 80.0, 80.0))).unwrap();
+        // Island 20x20 (+400) -> net = 6800, gross = 10000
+        doc.add_entity(EntityType::LwPolyline(rect(40.0, 40.0, 60.0, 60.0))).unwrap();
+        let p = dir.join("p32_evenodd.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let st = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats p32");
+        let lp = scene_ir::extract_closed_loops_rs(
+            p.to_str().unwrap(),
+            "Model",
+            &[],
+            None,
+            0.0,
+            false,
+            50,
+        )
+        .expect("loops p32");
+        let au = topology::audit_impl(p.to_str().unwrap(), "Model", false).expect("audit p32");
+        assert!((st.total_net_area.unwrap() - 6800.0).abs() < 1e-2, "net={:?}", st.total_net_area);
+        assert!((st.total_gross_area.unwrap() - 10000.0).abs() < 1e-2, "gross={:?}", st.total_gross_area);
+        assert!((lp.total_net_area.unwrap() - 6800.0).abs() < 1e-2);
+        assert!((lp.total_gross_area.unwrap() - 10000.0).abs() < 1e-2);
+        assert!((au.total_net_area_cad.unwrap() - 6800.0).abs() < 1e-2);
+        assert!((au.total_gross_area_cad.unwrap() - 10000.0).abs() < 1e-2);
+    }
+
+    // 3.3: Bilingual titleblock domain helpers + end-to-end structural title candidate
+    {
+        assert!(domains::titleblock::is_titleblock_label("DRAWN BY"));
+        assert!(domains::titleblock::is_titleblock_label("校核"));
+        assert!(domains::titleblock::is_explicit_title_label("DRAWING TITLE"));
+        assert!(domains::titleblock::is_titleblock_boilerplate("SHEET 1 OF 3"));
+        assert!(domains::titleblock::is_titleblock_boilerplate("PROJECT NAME AND ADDRESS"));
+        assert!(!domains::titleblock::is_titleblock_boilerplate("PIER 4 PILE CAP REINFORCEMENT"));
+
+        // Minimal ASME-style grid title block in bottom-right of 841x594 frame
+        let mut dxf = String::from(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+        );
+        // Outer frame
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            // Title block horizontal grid lines (x: 641..841, y: 0..100)
+            (641.0, 0.0, 841.0, 0.0),
+            (641.0, 25.0, 841.0, 25.0),
+            (641.0, 50.0, 841.0, 50.0),
+            (641.0, 75.0, 841.0, 75.0),
+            (641.0, 100.0, 841.0, 100.0),
+            // Vertical grid lines
+            (641.0, 0.0, 641.0, 100.0),
+            (700.0, 0.0, 700.0, 50.0),
+            (841.0, 0.0, 841.0, 100.0),
+        ] {
+            dxf.push_str(&format!(
+                "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+            ));
+        }
+        for (x, y, h, s) in [
+            (650.0, 84.0, 4.5, "ACME STRUCTURAL CONSULTING CO."),
+            (650.0, 58.0, 8.0, "PIER 4 PILE CAP REINFORCEMENT"),
+            (650.0, 34.0, 3.5, "DRAWN"),
+            (710.0, 34.0, 3.5, "J. DOE"),
+            (650.0, 10.0, 3.5, "SCALE"),
+            (710.0, 10.0, 3.5, "1:50"),
+        ] {
+            dxf.push_str(&format!(
+                "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{h}\n1\n{s}\n"
+            ));
+        }
+        dxf.push_str("0\nENDSEC\n0\nEOF\n");
+        let p = dir.join("p33_asme.dxf");
+        fs::write(&p, dxf).unwrap();
+        let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p33");
+        let tb = ins.title_block.expect("title_block detected");
+        assert!(tb.drawing_title.is_none(), "no explicit TITLE label -> drawing_title stays null");
+        let cand = tb.drawing_title_candidate.expect("drawing_title_candidate present");
+        assert_eq!(cand.text, "PIER 4 PILE CAP REINFORCEMENT");
+    }
+
+    // 3.4: resolve_area_m2_calibration safety & unit_mismatch_warning suppression
+    {
+        let warn_cm_vs_mm =
+            detect_unit_mismatch_from_texts(4, ["图中尺寸单位均以cm计"]).expect("raw warn");
+        // Zero dims -> m2 = None, no spurious "$INSUNITS m2 mismatch" warning
+        let (m0, src0, rsn0, emit0) =
+            resolve_area_m2_calibration(None, None, 4, Some(0.001), Some(&warn_cm_vs_mm), None);
+        assert!(m0.is_none());
+        assert_eq!(src0, "uncalibrated");
+        assert_eq!(rsn0.as_deref(), Some("no_calibrating_dimensions"));
+        assert!(!emit0);
+
+        // Consistent dims + note -> calibrated_dims_and_note, no warning
+        let good_cal = CalibratedScale {
+            value: 1.0,
+            n_dims: 5,
+            spread: 0.005,
+            confidence: "high",
+        };
+        let (m1, src1, rsn1, emit1) = resolve_area_m2_calibration(
+            None,
+            None,
+            4,
+            Some(0.001),
+            Some(&warn_cm_vs_mm),
+            Some(&good_cal),
+        );
+        assert!((m1.unwrap() - 0.01).abs() < 1e-9);
+        assert_eq!(src1, "note");
+        assert!(rsn1.is_none());
+        assert!(!emit1);
+
+        // Ambiguous DIMLFAC=1000 on meter drawing without independent evidence -> MUST return None
+        let ambig_cal = CalibratedScale {
+            value: 1000.0,
+            n_dims: 3,
+            spread: 0.0,
+            confidence: "medium",
+        };
+        let (ma, srca, rsna, _) = resolve_area_m2_calibration(
+            None,
+            None,
+            6,
+            Some(1.0),
+            None,
+            Some(&ambig_cal),
+        );
+        assert!(ma.is_none(), "ambiguous DIMLFAC=1000 must not produce 1e8 m2");
+        assert_eq!(srca, "uncalibrated");
+        assert_eq!(rsna.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+
+        // Non-unit-conversion DIMLFAC=0.2 (5x enlarged detail) on mm drawing -> local scale 0.0002 m/cad
+        let detail_cal = CalibratedScale {
+            value: 0.2,
+            n_dims: 3,
+            spread: 0.0,
+            confidence: "medium",
+        };
+        let (md, srcd, rsnd, _) = resolve_area_m2_calibration(
+            None,
+            None,
+            4,
+            Some(0.001),
+            None,
+            Some(&detail_cal),
+        );
+        assert!((md.unwrap() - 0.0002).abs() < 1e-9);
+        assert_eq!(srcd, "insunits×dimlfac_local");
+        assert!(rsnd.is_none());
+
+        // High-spread dims (>10%) + conflicting note/$INSUNITS -> m2 = None AND emit warning
+        let bad_cal = CalibratedScale {
+            value: 1.0,
+            n_dims: 6,
+            spread: 0.45,
+            confidence: "low",
+        };
+        let (m2, src2, rsn2, emit2) = resolve_area_m2_calibration(
+            None,
+            None,
+            4,
+            Some(0.001),
+            Some(&warn_cm_vs_mm),
+            Some(&bad_cal),
+        );
+        assert!(m2.is_none());
+        assert_eq!(src2, "uncalibrated");
+        assert!(rsn2
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("dim_scale_spread_gt_10pct"));
+        assert!(emit2);
+
+        // End-to-end DXF with linear dimension verifying calibrated_scale
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        doc.header.insertion_units = 4; // millimeters
+        let mut lp = LwPolyline::new();
+        lp.is_closed = true;
+        for (x, y) in [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0)] {
+            lp.vertices.push(LwVertex::from_coords(x, y));
+        }
+        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        let mut dim = DimensionLinear::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(1000.0, 0.0, 0.0),
+        );
+        dim.base.definition_point = Vector3::new(1000.0, -100.0, 0.0);
+        dim.base.text_middle_point = Vector3::new(500.0, -100.0, 0.0);
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+            .unwrap();
+        let p = dir.join("p34_cal.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+        let st = stats_impl(p.to_str().unwrap(), "Model", false, None, None).expect("stats p34");
+        assert_eq!(st.scale_source, "insunits");
+        assert!((st.total_net_area_m2.unwrap() - 1.0).abs() < 1e-3);
+    }
+
+    // 3.5: degraded + deprecated needs_oda_fallback preserved + budget pruning + retrieval_hints
+    {
+        let mut big_texts = Vec::new();
+        for i in 0..120 {
+            big_texts.push(serde_json::json!({
+                "x": i as f64, "y": 10.0, "text": format!("SAMPLE_TEXT_ENTRY_{i:04}_PADDING_PAYLOAD"),
+                "type": "TEXT", "layer": "0", "aci": 7, "height": 3.0
+            }));
+        }
+        let mut val = serde_json::json!({
+            "ok": true,
+            "active_layout": "Model",
+            "title_block": {"drawing_title": "TEST SHEET", "grid": []},
+            "texts": big_texts,
+            "texts_total": 120,
+            "texts_truncated": false,
+            "dims": [],
+            "dims_total": 0,
+            "dims_truncated": false,
+            "degraded": false,
+            "needs_oda_fallback": false,
+        });
+        let before = serde_json::to_string(&val).unwrap().len();
+        apply_inspect_token_budget(val.as_object_mut().unwrap(), 400, "sample.dwg");
+        let after = serde_json::to_string(&val).unwrap().len();
+        assert!(after < before, "budget must shrink payload: before={before} after={after}");
+        assert!(after <= 400 * 4 + 512, "after={after}");
+        assert_eq!(val["title_block"]["drawing_title"], "TEST SHEET");
+        assert!(val["budget_pruned"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+        assert!(val["retrieval_hints"].as_object().map(|o| !o.is_empty()).unwrap_or(false));
+        // Default fields keep backward compatibility
+        assert!(val.get("needs_oda_fallback").is_some());
+        assert!(val.get("degraded").is_some());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_phase4_anti_overfitting_and_generalization() {
+    use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, LineEdge};
+    use acadrust::entities::{EntityType, Hatch};
+    use acadrust::types::Vector2;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_p4_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 4.1a: MTEXT soft-wrap CR/LF vs explicit \P
+    assert_eq!(strip_mtext_formatting("分块长\r\n度在施工时"), "分块长度在施工时");
+    assert_eq!(strip_mtext_formatting("hello\r\nworld"), "hello world");
+    assert_eq!(strip_mtext_formatting("Line1\\PLine2"), "Line1\nLine2");
+
+    // 4.1b: Degenerate (0,0)->(0,0) HATCH placeholder path skipped when real paths exist
+    {
+        let mut h = Hatch::new();
+        let mut real_path = BoundaryPath::new();
+        for ((x0, y0), (x1, y1)) in [
+            ((1000.0, 2000.0), (1050.0, 2000.0)),
+            ((1050.0, 2000.0), (1050.0, 2040.0)),
+            ((1050.0, 2040.0), (1000.0, 2040.0)),
+            ((1000.0, 2040.0), (1000.0, 2000.0)),
+        ] {
+            real_path.edges.push(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(x0, y0),
+                end: Vector2::new(x1, y1),
+            }));
+        }
+        let mut degen_path = BoundaryPath::new();
+        for _ in 0..4 {
+            degen_path.edges.push(BoundaryEdge::Line(LineEdge {
+                start: Vector2::new(0.0, 0.0),
+                end: Vector2::new(0.0, 0.0),
+            }));
+        }
+        h.paths.push(real_path);
+        h.paths.push(degen_path);
+        let bb = entity_raw_bbox_2d(&EntityType::Hatch(Box::new(h))).expect("hatch bbox");
+        assert!(bb.0 >= 999.0 && bb.1 >= 1999.0, "degenerate (0,0) loop leaked into bbox: {bb:?}");
+    }
+
+    // Helper: build an engineering sheet (border + grid title block + design notes) rotated by `deg` and scaled by `sc`
+    let build_sheet_dxf = |deg: f64, sc: f64, draw_no_val: &str, scale_val: &str| -> String {
+        let rad = deg.to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let xf = |x: f64, y: f64| -> (f64, f64) {
+            let sx = x * sc;
+            let sy = y * sc;
+            (sx * c - sy * s, sx * s + sy * c)
+        };
+        let mut dxf = String::from(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+        );
+        let lines = [
+            // Outer border 841x594
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            // Title block grid in bottom-right [641..841, 0..100]
+            (641.0, 0.0, 841.0, 0.0),
+            (641.0, 25.0, 841.0, 25.0),
+            (641.0, 50.0, 841.0, 50.0),
+            (641.0, 75.0, 841.0, 75.0),
+            (641.0, 100.0, 841.0, 100.0),
+            (641.0, 0.0, 641.0, 100.0),
+            (700.0, 0.0, 700.0, 50.0),
+            (841.0, 0.0, 841.0, 100.0),
+        ];
+        for (x0, y0, x1, y1) in lines {
+            let (ax, ay) = xf(x0, y0);
+            let (bx, by) = xf(x1, y1);
+            dxf.push_str(&format!(
+                "0\nLINE\n8\n0\n10\n{ax}\n20\n{ay}\n30\n0\n11\n{bx}\n21\n{by}\n31\n0\n"
+            ));
+        }
+        let texts = [
+            (650.0, 84.0, 4.5, "ACME STRUCTURAL CONSULTING CO."),
+            (650.0, 58.0, 8.0, "PIER 4 PILE CAP REINFORCEMENT"),
+            (650.0, 34.0, 3.5, "DWG NO"),
+            (710.0, 34.0, 3.5, draw_no_val),
+            (650.0, 10.0, 3.5, "SCALE"),
+            (710.0, 10.0, 3.5, scale_val),
+            // Design notes block on top-left (4 aligned lines)
+            (40.0, 520.0, 4.5, "GENERAL NOTES:"),
+            (40.0, 510.0, 4.0, "1. ALL DIMENSIONS ARE IN MILLIMETERS UNLESS NOTED."),
+            (40.0, 500.0, 4.0, "2. CONCRETE GRADE SHALL BE C35 PER SPEC."),
+            (40.0, 490.0, 4.0, "3. REINFORCEMENT COVER SHALL BE 50MM MINIMUM."),
+        ];
+        for (x, y, h, txt) in texts {
+            let (tx, ty) = xf(x, y);
+            let th = h * sc;
+            dxf.push_str(&format!(
+                "0\nTEXT\n8\n0\n10\n{tx}\n20\n{ty}\n30\n0\n40\n{th}\n50\n{deg}\n1\n{txt}\n"
+            ));
+        }
+        dxf.push_str("0\nENDSEC\n0\nEOF\n");
+        dxf
+    };
+
+    // 4.2 + 4.3: Upright (0 deg, 1x), Meter-scale (0 deg, 0.001x), Rotated 30 deg, Rotated 90 deg
+    let p0 = dir.join("sheet_0.dxf");
+    let p_m = dir.join("sheet_meter.dxf");
+    let p30 = dir.join("sheet_30.dxf");
+    let p90 = dir.join("sheet_90.dxf");
+    fs::write(&p0, build_sheet_dxf(0.0, 1.0, "S1-04", "1:50")).unwrap();
+    fs::write(&p_m, build_sheet_dxf(0.0, 0.001, "S1-04", "1:50")).unwrap();
+    fs::write(&p30, build_sheet_dxf(30.0, 1.0, "S1-04", "1:50")).unwrap();
+    fs::write(&p90, build_sheet_dxf(90.0, 1.0, "S1-04", "1:50")).unwrap();
+
+    let i0 = inspect_impl(p0.to_str().unwrap(), "Model", false).expect("inspect 0");
+    assert_eq!(i0.layout_rot_rad, 0.0);
+    let im = inspect_impl(p_m.to_str().unwrap(), "Model", false).expect("inspect meter");
+    let i30 = inspect_impl(p30.to_str().unwrap(), "Model", false).expect("inspect 30");
+    let i90 = inspect_impl(p90.to_str().unwrap(), "Model", false).expect("inspect 90");
+
+    for (tag, ins) in [("0deg", &i0), ("meter_0.001x", &im), ("rot30", &i30), ("rot90", &i90)] {
+        let tb = ins.title_block.as_ref().unwrap_or_else(|| panic!("{tag}: missing title_block"));
+        assert_eq!(tb.drawing_no.as_deref(), Some("S1-04"), "{tag}: drawing_no");
+        assert_eq!(tb.scale.as_deref(), Some("1:50"), "{tag}: scale");
+        assert_eq!(
+            tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+            Some("PIER 4 PILE CAP REINFORCEMENT"),
+            "{tag}: title candidate"
+        );
+        assert!(
+            !ins.design_notes.is_empty(),
+            "{tag}: design_notes lost under transform"
+        );
+        assert_eq!(ins.grid_tables.len(), i0.grid_tables.len(), "{tag}: grid_tables count");
+    }
+    assert!((i30.layout_rot_rad.to_degrees() - 30.0).abs() < 1.0);
+    assert!((i90.layout_rot_rad.to_degrees() - 90.0).abs() < 1.0);
+
+    // 4.4 + 4.5: Reject date in drawing_no & invalid scale into fields_rejected,
+    // while NEVER falsely rejecting dotted/dashed drawing numbers like "11-19" or "7.5.2-2".
+    for valid_no in ["11-19", "7.5.2-2", "8.2.2-7"] {
+        let pv = dir.join(format!("sheet_ok_{valid_no}.dxf"));
+        fs::write(&pv, build_sheet_dxf(0.0, 1.0, valid_no, "NTS")).unwrap();
+        let iv = inspect_impl(pv.to_str().unwrap(), "Model", false).expect("inspect valid no");
+        let tbv = iv.title_block.as_ref().expect("tb valid");
+        assert_eq!(tbv.drawing_no.as_deref(), Some(valid_no), "valid drawing_no rejected: {valid_no}");
+        assert_eq!(tbv.scale.as_deref(), Some("NTS"));
+        assert!(tbv.fields_rejected.is_empty());
+    }
+    let p_bad = dir.join("sheet_bad_fields.dxf");
+    fs::write(&p_bad, build_sheet_dxf(0.0, 1.0, "2022年9月12日", "张三")).unwrap();
+    let ib = inspect_impl(p_bad.to_str().unwrap(), "Model", false).expect("inspect bad fields");
+    let tb_b = ib.title_block.as_ref().expect("tb bad");
+    assert!(tb_b.drawing_no.is_none(), "date must be rejected from drawing_no");
+    assert!(tb_b.scale.is_none(), "person name must be rejected from scale");
+    assert!(
+        tb_b.fields_rejected.iter().any(|r| r.field == "drawing_no" && r.reason == "matches_date_format"),
+        "missing drawing_no rejection: {:?}", tb_b.fields_rejected
+    );
+    assert!(
+        tb_b.fields_rejected.iter().any(|r| r.field == "scale" && r.reason == "invalid_scale_format"),
+        "missing scale rejection: {:?}", tb_b.fields_rejected
+    );
+    #[cfg(debug_assertions)]
+    {
+        let snap = rule_telemetry::snapshot();
+        assert!(snap.get("titleblock.reject_drawing_no").copied().unwrap_or(0) >= 1);
+        assert!(snap.get("layout.rotation_normalized").copied().unwrap_or(0) >= 2);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_audit_fixes_scale_date_horizontal_tb_upright_guard_and_geometry_invariance() {
+    use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, LineEdge, Spline};
+    use acadrust::types::Vector3;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. Audit #1: validate_title_scale MUST reject stray words/names containing "NA" / "无" / "NONE" / "FULL"
+    for bad in ["TINA", "MANAGER", "DRAINAGE", "无锡分公司", "NONELECTRICAL", "FULLERTON", "张三"] {
+        assert_eq!(
+            validate_title_scale(bad),
+            Some("invalid_scale_format"),
+            "validate_title_scale falsely accepted {bad:?}"
+        );
+    }
+    for good in ["1:100", "1:50, 1:100", "2/1", "NTS", "N/A", "(NTS)", "无", "见图", "示意", "FULL"] {
+        assert_eq!(
+            validate_title_scale(good),
+            None,
+            "validate_title_scale falsely rejected {good:?}"
+        );
+    }
+
+    // 2. Audit #4: Date validation split (strict calendar date vs DATE field validator)
+    for strict_ok in [
+        "2022年9月12日",
+        "2022.09.12",
+        "2022-09",
+        "20220912",
+        "12 Sep 2022",
+        "10-DEC-2026",
+        "Sep 12, 2022",
+        "2022-DEC-10",
+        "September 2022",
+    ] {
+        assert!(is_strict_calendar_date(strict_ok), "strict missed {strict_ok:?}");
+        assert!(is_valid_date_field(strict_ok), "date field missed {strict_ok:?}");
+    }
+    for not_strict_drawing_no in ["11-19", "7.5.2-2", "8.2.2-7", "S1-04", "DEC-01", "22.09.12"] {
+        assert!(
+            !is_strict_calendar_date(not_strict_drawing_no),
+            "strict falsely matched {not_strict_drawing_no:?}"
+        );
+    }
+    for date_field_ok in ["22.09.12", "22-09-12", "09/12/22", "12-Sep-22", "10 DEC 26", "Sep-22", "22.09"] {
+        assert!(is_valid_date_field(date_field_ok), "date field rejected {date_field_ok:?}");
+    }
+    for bad_date in ["张三", "1:100", "A-101", "施工图", "TBD"] {
+        assert!(!is_valid_date_field(bad_date), "date field accepted {bad_date:?}");
+    }
+
+    // 3. Audit #3B & #3C: SPLINE bbox invariance (do_rot=false vs do_rot=true @ 0°) &
+    //    HATCH zero-extent degenerate path dropped anywhere (not only at origin (0,0)).
+    let mut sp = Spline::new();
+    sp.degree = 3;
+    sp.control_points = vec![
+        Vector3::new(0.0, 0.0, 0.0),
+        Vector3::new(10.0, 100.0, 0.0),
+        Vector3::new(90.0, 100.0, 0.0),
+        Vector3::new(100.0, 0.0, 0.0),
+    ];
+    sp.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let sp_ent = EntityType::Spline(sp);
+    let doc_empty = CadDocument::new();
+    let blk_empty = HashMap::new();
+    let bb_norot = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, false)
+        .expect("spline bbox !do_rot");
+    let bb_rot0 = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, true)
+        .expect("spline bbox do_rot");
+    assert!((bb_norot.0 - bb_rot0.0).abs() < 1e-9);
+    assert!((bb_norot.1 - bb_rot0.1).abs() < 1e-9);
+    assert!((bb_norot.2 - bb_rot0.2).abs() < 1e-9);
+    assert!((bb_norot.3 - bb_rot0.3).abs() < 1e-9);
+    // Cubic Bezier peak is at y = 75.0, strictly below control-point hull y = 100.0
+    assert!(bb_norot.3 < 80.0, "spline bbox fell back to control points: {bb_norot:?}");
+
+    let mut h = Hatch::new();
+    let mut p_degen = BoundaryPath::new();
+    p_degen.edges.push(BoundaryEdge::Line(LineEdge {
+        start: acadrust::types::Vector2::new(5000.0, 3000.0),
+        end: acadrust::types::Vector2::new(5000.0, 3000.0),
+    }));
+    h.paths.push(p_degen);
+    assert!(
+        hatch_boundary_points_2d(&h).is_empty(),
+        "zero-extent hatch loop at non-origin (5000,3000) must be dropped"
+    );
+
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("cadpeek_audit_fixes_{ts}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    // 4. Audit #2: Horizontal ISO/AIA title block where row 0 right column holds a short
+    //    English title ("ROOF") or a title containing "ADDRESS" ("PUBLIC ADDRESS SYSTEM DIAGRAM")
+    for expected_title in ["ROOF", "SITE", "INDEX", "PUBLIC ADDRESS SYSTEM DIAGRAM"] {
+        let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+        // Sheet border [0..841, 0..594] + horizontal 3-row title block [341..841, 0..90]
+        // Left columns [341..560]: metadata (DRAWN / DWG NO / DATE);
+        // Right column [560..841]: Row 0 [30..90] tall merged title cell, Row 1 [0..30] SCALE/SHEET
+        let lines = [
+            (0.0, 0.0, 841.0, 0.0),
+            (841.0, 0.0, 841.0, 594.0),
+            (841.0, 594.0, 0.0, 594.0),
+            (0.0, 594.0, 0.0, 0.0),
+            // Horizontal TB outer & internal grid
+            (341.0, 0.0, 841.0, 0.0),
+            (341.0, 30.0, 841.0, 30.0),
+            (341.0, 60.0, 560.0, 60.0),
+            (341.0, 90.0, 841.0, 90.0),
+            (341.0, 0.0, 341.0, 90.0),
+            (430.0, 0.0, 430.0, 90.0),
+            (560.0, 0.0, 560.0, 90.0),
+            (680.0, 0.0, 680.0, 30.0),
+            (841.0, 0.0, 841.0, 90.0),
+        ];
+        for (x0, y0, x1, y1) in lines {
+            dxf.push_str(&format!(
+                "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+            ));
+        }
+        let texts = [
+            (350.0, 70.0, 3.5, "DWG NO"),
+            (440.0, 70.0, 3.5, "A-101"),
+            (350.0, 40.0, 3.5, "DATE"),
+            (440.0, 40.0, 3.5, "12 Sep 2022"),
+            (350.0, 10.0, 3.5, "SCALE"),
+            (440.0, 10.0, 3.5, "1:100"),
+            (575.0, 52.0, 8.5, expected_title),
+            (575.0, 10.0, 3.5, "REV"),
+            (695.0, 10.0, 3.5, "SHEET 1 OF 4"),
+        ];
+        for (x, y, h, txt) in texts {
+            dxf.push_str(&format!(
+                "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{h}\n50\n0\n1\n{txt}\n"
+            ));
+        }
+        dxf.push_str("0\nENDSEC\n0\nEOF\n");
+        let fp = dir.join(format!("horiz_{}.dxf", expected_title.replace(' ', "_")));
+        fs::write(&fp, dxf).unwrap();
+        let ins = inspect_impl(fp.to_str().unwrap(), "Model", false).unwrap();
+        let tb = ins.title_block.as_ref().expect("horizontal title_block");
+        assert_eq!(tb.date.as_deref(), Some("12 Sep 2022"), "EN date in horizontal TB");
+        assert_eq!(
+            tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+            Some(expected_title),
+            "horizontal row-0 title candidate failed for {expected_title:?}: {:?}",
+            tb.drawing_title_candidate
+        );
+    }
+
+    // 5. Audit #3A: Upright 0° outer border & upright 0° title block + 37° tilted route main
+    //    view holding >75% of all sheet characters -> MUST NOT rotate the upright title block!
+    let mut dxf_mix = String::from("0\nSECTION\n2\nENTITIES\n");
+    let mix_lines = [
+        (0.0, 0.0, 841.0, 0.0),
+        (841.0, 0.0, 841.0, 594.0),
+        (841.0, 594.0, 0.0, 594.0),
+        (0.0, 594.0, 0.0, 0.0),
+        (641.0, 0.0, 841.0, 0.0),
+        (641.0, 25.0, 841.0, 25.0),
+        (641.0, 50.0, 841.0, 50.0),
+        (641.0, 75.0, 841.0, 75.0),
+        (641.0, 100.0, 841.0, 100.0),
+        (641.0, 0.0, 641.0, 100.0),
+        (700.0, 0.0, 700.0, 50.0),
+        (841.0, 0.0, 841.0, 100.0),
+    ];
+    for (x0, y0, x1, y1) in mix_lines {
+        dxf_mix.push_str(&format!(
+            "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n30\n0\n11\n{x1}\n21\n{y1}\n31\n0\n"
+        ));
+    }
+    // Upright 0° title block (~65 chars)
+    let tb_texts = [
+        (650.0, 84.0, 4.5, "ACME CONSULTING CO."),
+        (650.0, 58.0, 8.0, "ROUTE ALIGNMENT PLAN"),
+        (650.0, 34.0, 3.5, "DWG NO"),
+        (710.0, 34.0, 3.5, "R-01"),
+        (650.0, 10.0, 3.5, "DATE"),
+        (710.0, 10.0, 3.5, "22.09.12"),
+    ];
+    for (x, y, h, txt) in tb_texts {
+        dxf_mix.push_str(&format!(
+            "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n{h}\n50\n0\n1\n{txt}\n"
+        ));
+    }
+    // 37° tilted route corridor labels (~400 chars = >80% of all text on sheet!)
+    for i in 0..16 {
+        let x = 80.0 + (i as f64) * 32.0;
+        let y = 180.0 + (i as f64) * 22.0;
+        dxf_mix.push_str(&format!(
+            "0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n30\n0\n40\n4.0\n50\n37\n1\nSTATION K{i}+250.00 ALIGNMENT\n"
+        ));
+    }
+    dxf_mix.push_str("0\nENDSEC\n0\nEOF\n");
+    let fp_mix = dir.join("upright_frame_tilted_route.dxf");
+    fs::write(&fp_mix, dxf_mix).unwrap();
+    let ins_mix = inspect_impl(fp_mix.to_str().unwrap(), "Model", false).unwrap();
+    assert_eq!(
+        ins_mix.layout_rot_rad, 0.0,
+        "upright 0° border + title block MUST NOT be rotated by 37° route labels!"
+    );
+    let tb_mix = ins_mix.title_block.as_ref().expect("mixed title_block preserved");
+    assert_eq!(tb_mix.drawing_no.as_deref(), Some("R-01"));
+    assert_eq!(tb_mix.date.as_deref(), Some("22.09.12"));
+    assert_eq!(
+        tb_mix.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+        Some("ROUTE ALIGNMENT PLAN")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_dimpost_recall_and_negative_guardrails_v5() {
+    // 1. parse_dimpost_unit_to_m: suffix-only protocol rules
+    assert_eq!(parse_dimpost_unit_to_m("<>mm"), Some(0.001));
+    assert_eq!(parse_dimpost_unit_to_m("L=<>mm"), Some(0.001));
+    assert_eq!(parse_dimpost_unit_to_m("<> m"), Some(1.0));
+    assert_eq!(parse_dimpost_unit_to_m("<>\""), Some(0.0254));
+    assert_eq!(parse_dimpost_unit_to_m("<>ft"), Some(0.3048));
+    assert_eq!(parse_dimpost_unit_to_m("mm"), Some(0.001));
+    // Prefix-only templates MUST return None (never mistake `M<>` for meters!)
+    assert_eq!(parse_dimpost_unit_to_m("M<>"), None);
+    assert_eq!(parse_dimpost_unit_to_m("L=<>"), None);
+    assert_eq!(parse_dimpost_unit_to_m("Ø<>"), None);
+    assert_eq!(parse_dimpost_unit_to_m("TYP. <>"), None);
+    assert_eq!(parse_dimpost_unit_to_m("<> TYP"), None);
+    assert_eq!(parse_dimpost_unit_to_m("."), None);
+
+    let mk_sample = |dimlfac: f64, dimpost: &str, explicit_em: Option<f64>| DimScaleSample {
+        bbox: [0.0, 0.0, 10.0, 10.0],
+        dimlfac,
+        dimpost_unit_to_m: parse_dimpost_unit_to_m(dimpost),
+        explicit_m_per_cad: explicit_em,
+    };
+
+    // 2. cm drawing ($INSUNITS=5, 0.01 m/cad) with DIMLFAC=10:
+    //    (a) No DIMPOST -> None (dimlfac_scale_or_unit_ambiguous)
+    let s_none = vec![mk_sample(10.0, "", None); 3];
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_none, None);
+    assert!(m.is_none());
+    assert_eq!(src, "uncalibrated");
+    assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+    assert_eq!(cal.unwrap().confidence, "low");
+
+    //    (b) Unit note ALONE (no DIMPOST) -> still None (note cannot decide alone!)
+    let warn_mm = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以mm计"]);
+    let (m, cal, _, rsn, _) =
+        resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_none, None);
+    assert!(m.is_none());
+    assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+    assert_eq!(cal.unwrap().confidence, "low");
+
+    //    (c) DIMPOST="<>mm" alone -> resolved (0.01 m/cad), scale_source="dimpost", confidence="medium"
+    let s_mm = vec![mk_sample(10.0, "<>mm", None); 3];
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_mm, None);
+    assert!((m.unwrap() - 0.01).abs() < 1e-12);
+    assert_eq!(src, "dimpost");
+    assert!(rsn.is_none());
+    assert_eq!(cal.unwrap().confidence, "medium");
+
+    //    (d) DIMPOST="<>mm" + corroborating unit note ("图中尺寸单位均以mm计") -> confidence="high"
+    let (m, cal, src, rsn, _) =
+        resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_mm, None);
+    assert!((m.unwrap() - 0.01).abs() < 1e-12);
+    assert_eq!(src, "dimpost");
+    assert!(rsn.is_none());
+    assert_eq!(cal.unwrap().confidence, "high");
+
+    // 3. inch drawing ($INSUNITS=1, 0.0254 m/cad) with DIMLFAC=1/12 + DIMPOST="<>ft"
+    let s_ft = vec![mk_sample(1.0 / 12.0, "<>ft", None); 3];
+    let (m, cal, src, rsn, _) =
+        resolve_m_per_cad(None, None, 1, Some(0.0254), None, None, &s_ft, None);
+    assert!((m.unwrap() - 0.0254).abs() < 1e-12);
+    assert_eq!(src, "dimpost");
+    assert!(rsn.is_none());
+    assert_eq!(cal.unwrap().confidence, "medium");
+
+    // 4. Negative Guardrail #1: DIMPOST contradicts $INSUNITS
+    //    (a) $INSUNITS=4 (mm), DIMLFAC=10, DIMPOST="<>mm" -> 10*0.001=0.01 != 0.001 -> None
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 4, Some(0.001), None, None, &s_mm, None);
+    assert!(m.is_none());
+    assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
+    assert_eq!(cal.unwrap().confidence, "low");
+    //    (b) $INSUNITS=6 (m), DIMLFAC=1, DIMPOST="<>mm" -> 0.001 != 1.0 -> None
+    let s_mm_unity = vec![mk_sample(1.0, "<>mm", None); 3];
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 6, Some(1.0), None, None, &s_mm_unity, None);
+    assert!(m.is_none());
+    assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
+    assert_eq!(cal.unwrap().confidence, "low");
+
+    // 5. Negative Guardrail #2: DIMPOST prefix-only (`M<>`, `L=<>`) with DIMLFAC=10 -> None
+    let s_pref = vec![mk_sample(10.0, "M<>", None); 3];
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_pref, None);
+    assert!(m.is_none());
+    assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
+    assert_eq!(cal.unwrap().confidence, "low");
+
+    // 6. Negative Guardrail #3: Unit note contradicts DIMPOST ($INSUNITS=5 cm, DIMLFAC=10, DIMPOST="<>mm", note="单位：m")
+    let warn_m = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以m计"]);
+    let (m, cal, _, rsn, _) =
+        resolve_m_per_cad(None, None, 5, Some(0.01), warn_m.as_ref(), Some(1.0), &s_mm, None);
+    assert!(m.is_none());
+    assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_unit_note"));
+    assert_eq!(cal.unwrap().confidence, "low");
+}

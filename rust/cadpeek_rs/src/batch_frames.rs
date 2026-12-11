@@ -500,7 +500,8 @@ fn block_looks_like_border(
             EntityType::Line(ln) => {
                 check_seg(ln.start.x, ln.start.y, ln.end.x, ln.end.y);
             }
-            EntityType::Insert(sub) if depth < 2 => {
+            other if depth < 2 && cad_kernel::is_insert(other) => {
+                let sub = cad_kernel::as_insert(other).unwrap();
                 if block_looks_like_border(doc, &sub.block_name, local_bbox, layer_states, depth + 1) {
                     return true;
                 }
@@ -1155,7 +1156,8 @@ fn collect_raw_frame_candidates(
                 let p1 = apply_r(ln.end.x, ln.end.y);
                 push_hv_seg(p0, p1, &ly);
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 let Some(&local_bb) = blk_bboxes.get(&ins.block_name) else {
                     continue;
                 };

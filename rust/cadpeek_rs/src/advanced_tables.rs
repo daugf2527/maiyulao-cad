@@ -447,7 +447,8 @@ fn collect_segments_in_bbox(
                 }
             }
         }
-        EntityType::Insert(ins) => {
+        other if cad_kernel::is_insert(other) => {
+            let ins = cad_kernel::as_insert(other).unwrap();
             if crate::check_block_expand(depth, &ins.block_name, stack)
                 != crate::BlockExpandGuard::Allow
             {
@@ -962,7 +963,8 @@ fn collect_ole_tables_rec(
                 }
             }
         }
-        EntityType::Insert(ins) => {
+        other if cad_kernel::is_insert(other) => {
+            let ins = cad_kernel::as_insert(other).unwrap();
             if crate::check_block_expand(depth, &ins.block_name, stack)
                 != crate::BlockExpandGuard::Allow
             {

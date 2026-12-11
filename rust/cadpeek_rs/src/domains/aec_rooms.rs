@@ -1205,7 +1205,8 @@ pub fn extract_virtual_rooms_from_doc(
                     });
                 }
             }
-            EntityType::Insert(ins) => {
+            other if cad_kernel::is_insert(other) => {
+                let ins = cad_kernel::as_insert(other).unwrap();
                 for att in &ins.attributes {
                     if !att.flags.invisible {
                         let txt = decode_ctx.extract_attrib_text(doc, att, "").trim().to_string();

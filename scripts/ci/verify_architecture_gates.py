@@ -34,12 +34,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO / "rust/cadpeek_rs/src"
+KERNEL_CRATE_ROOT = REPO / "rust/crates/cad-kernel"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
 MAX_RELEASE_BYTES = int(23.0 * 1024 * 1024)  # 24,117,248 bytes (23.0 MiB)
 MAX_PY_SHIM_LINES = 200
 
-# Pure kernel modules that MUST NEVER call `domains::`
+# Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
 PURE_KERNEL_NO_DOMAINS = [
     "decode_ctx.rs",
     "scene_ir.rs",
@@ -50,18 +51,19 @@ PURE_KERNEL_NO_DOMAINS = [
     "rich_ir/explode_bridge.rs",
     "protocol.rs",
     "cad_protocol.rs",
-    "curves.rs",
-    "transform.rs",
     "render.rs",
     "pdf_export.rs",
     "svg_labels.rs",
     "fidelity_ext.rs",
     "topology.rs",
     "batch_frames.rs",
-    "format_units.rs",
+    "text_decode.rs",
+    "geometry_core.rs",
+    "inspect_engine.rs",
+    "measure_search.rs",
 ]
 
-# Kernel modules that MUST have 0 production CJK string literals
+# Kernel modules in `rust/cadpeek_rs/src` that MUST have 0 production CJK string literals
 STRICT_ZERO_CJK_KERNEL = [
     "decode_ctx.rs",
     "scene_ir.rs",
@@ -72,8 +74,6 @@ STRICT_ZERO_CJK_KERNEL = [
     "rich_ir/explode_bridge.rs",
     "protocol.rs",
     "cad_protocol.rs",
-    "curves.rs",
-    "transform.rs",
     "render.rs",
     "pdf_export.rs",
     "svg_labels.rs",
@@ -81,9 +81,17 @@ STRICT_ZERO_CJK_KERNEL = [
     "batch_frames.rs",
     "v7_bridge.rs",
     "lib.rs",
+    "text_decode.rs",
+    "doc_loader.rs",
+    "geometry_core.rs",
+    "dimensions_scale.rs",
+    "inspect_engine.rs",
+    "titleblock_tables.rs",
+    "measure_search.rs",
+    "pyo3_bindings.rs",
 ]
 
-# Kernel modules that MUST NOT hardcode vendor class strings (`TCH_`, `TIANZHENG`, `TARCH`, `AECC_`)
+# Kernel modules in `rust/cadpeek_rs/src` that MUST NOT hardcode vendor class strings (`TCH_`, `TIANZHENG`, `TARCH`, `AECC_`)
 STRICT_ZERO_VENDOR_KERNEL = [
     "decode_ctx.rs",
     "scene_ir.rs",
@@ -91,13 +99,20 @@ STRICT_ZERO_VENDOR_KERNEL = [
     "rich_ir/normalize.rs",
     "protocol.rs",
     "cad_protocol.rs",
-    "curves.rs",
     "render.rs",
     "pdf_export.rs",
     "fidelity_ext.rs",
     "topology.rs",
     "batch_frames.rs",
     "lib.rs",
+    "text_decode.rs",
+    "doc_loader.rs",
+    "geometry_core.rs",
+    "dimensions_scale.rs",
+    "inspect_engine.rs",
+    "titleblock_tables.rs",
+    "measure_search.rs",
+    "pyo3_bindings.rs",
 ]
 
 VENDOR_RE = re.compile(r'"[^"]*(?:TCH_|TIANZHENG|TARCH|AECC_)[^"]*"')
@@ -143,7 +158,7 @@ def has_cjk(s: str) -> bool:
 def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
     errors: list[str] = []
 
-    # 1. Pure kernel modules MUST have 0 `domains::` references
+    # 1. Pure kernel modules MUST have 0 `domains::` references (including all `cad-kernel/src/*.rs`)
     for rel in PURE_KERNEL_NO_DOMAINS:
         p = SRC_ROOT / rel
         if not p.exists():
@@ -151,6 +166,18 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if "domains::" in code:
                 errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
+    if (KERNEL_CRATE_ROOT / "src").is_dir():
+        for p in sorted((KERNEL_CRATE_ROOT / "src").rglob("*.rs")):
+            rel = str(p.relative_to(REPO))
+            for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
+                if "domains::" in code:
+                    errors.append(f"[KERNEL-DOMAIN] {rel}:{ln} references `domains::`: {code.strip()[:100]}")
+                if VENDOR_RE.search(code):
+                    errors.append(f"[KERNEL-VENDOR] {rel}:{ln} hardcodes vendor class token: {code.strip()[:100]}")
+                if p.name != "format_units.rs":
+                    for lit in STR_LIT_RE.findall(code):
+                        if has_cjk(lit):
+                            errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
     # 2. Strict zero CJK literals in pure kernel modules
     for rel in STRICT_ZERO_CJK_KERNEL:
@@ -162,10 +189,13 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
                 if has_cjk(lit):
                     errors.append(f"[KERNEL-CJK] {rel}:{ln} contains CJK literal {lit!r}")
 
-    # 2b. Format-standard CJK allowlist cap (`format_units.rs` + `topology.rs` dim modifiers)
+    # 2b. Format-standard CJK allowlist cap (`cad-kernel/src/format_units.rs` + `topology.rs` dim modifiers)
     fmt_cjk = 0
-    for rel in ("format_units.rs", "topology.rs"):
-        p = SRC_ROOT / rel
+    for p in (
+        KERNEL_CRATE_ROOT / "src/format_units.rs",
+        SRC_ROOT / "format_units.rs",
+        SRC_ROOT / "topology.rs",
+    ):
         if not p.exists():
             continue
         for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
@@ -187,7 +217,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
     # 3. Single unified ablation switch check
     for p in sorted(SRC_ROOT.rglob("*.rs")):
         rel = str(p.relative_to(SRC_ROOT))
-        if rel == "domains/titleblock.rs":
+        if rel in ("domains/titleblock.rs", "lib_tests.rs"):
             continue
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN" in code or "MAIYULAO_NO_TITLEBLOCK_LEXICON" in code:
@@ -227,7 +257,7 @@ def check_p1() -> list[str]:
     enablers = 0
     analyzers = 0
     for p in sorted((REPO / "rust").rglob("*.rs")):
-        if "/tests/" in str(p) or "/target/" in str(p):
+        if "/tests/" in str(p) or "/target/" in str(p) or p.name == "lib_tests.rs":
             continue
         for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if re.search(r"\bimpl\b.*\bCustomObjectEnabler\b", code):
@@ -247,6 +277,8 @@ def check_p1() -> list[str]:
     # 9. Heuristic rule_telemetry coverage (>= 25 distinct rule IDs)
     telemetry_ids: set[str] = set()
     for p in sorted(SRC_ROOT.rglob("*.rs")):
+        if p.name == "lib_tests.rs":
+            continue
         for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             for rid in re.findall(r'rule_telemetry::record_hit\("([^"]+)"\)', code):
                 telemetry_ids.add(rid)
@@ -257,15 +289,21 @@ def check_p1() -> list[str]:
 
 def check_p2() -> list[str]:
     errors: list[str] = []
-    if not (REPO / "rust/crates/cad-kernel/Cargo.toml").is_file():
+    kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
+    if not kernel_toml.is_file():
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
+    else:
+        toml_text = kernel_toml.read_text(encoding="utf-8")
+        for forbidden in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar", "maiyulao-cad"):
+            if re.search(rf"(?m)^\s*{re.escape(forbidden)}\s*=", toml_text):
+                errors.append(f"[P2-KERNEL-DEP] rust/crates/cad-kernel/Cargo.toml must not depend on `{forbidden}`")
     lib_lines = len((SRC_ROOT / "lib.rs").read_text(encoding="utf-8").splitlines())
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs"):
             continue
         if any("EntityType::Insert(" in code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))):
             insert_files.append(str(p.relative_to(REPO)))

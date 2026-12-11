@@ -95,10 +95,12 @@ impl CustomObjectEnabler for AcadArchEnabler {
 
     fn matches_dxf_class(&self, dxf_name: &str, cpp_class_name: &str) -> bool {
         let d = dxf_name.trim();
+        let d_up = d.to_ascii_uppercase();
         let c = cpp_class_name.trim().to_ascii_uppercase();
-        arch::is_architecture_name(d)
-            || d.to_ascii_uppercase().starts_with("AEC_")
-            || c.starts_with("AECDB")
+        if civil::is_civil_name(d) || d_up.starts_with("AECC_") || c.starts_with("AECCDB") {
+            return false;
+        }
+        arch::is_architecture_name(d) || d_up.starts_with("AEC_") || c.starts_with("AECDB")
     }
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
