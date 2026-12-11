@@ -55,13 +55,12 @@ pub struct ShxFont {
     pub below: f64,
     pub is_bigfont: bool,
     pub is_extended: bool,
-    pub is_vertical_default: bool,
-    pub dual_orientation: bool,
     pub vertical_dual_mode: bool,
     pub info: String,
     has_header_shape0: bool,
     /// Native upstream `acadrust::shx::ShxFont` backing Shapes 1.0/1.1 & Unifont 1.0.
     native: Option<acadrust::shx::ShxFont>,
+    /// Raw BigFont glyph bytecode definitions (only populated when `is_bigfont == true`).
     glyphs: HashMap<u16, Vec<u8>>,
     names: HashMap<String, u16>,
 }
@@ -133,8 +132,6 @@ impl ShxFont {
                     .map_err(|e| format!("acadrust::shx parse failed: {e:?}"))?;
                 let mut above = 8.0f64;
                 let mut below = 2.0f64;
-                let mut is_vertical_default = false;
-                let mut dual_orientation = false;
                 let mut info_str = String::new();
                 let has_header_shape0 = native.info.is_some() || kind == ShxFontKind::Unifont;
                 if let Some(ref fi) = native.info {
@@ -143,21 +140,12 @@ impl ShxFont {
                         above = fi.above as f64;
                     }
                     below = fi.below as f64;
-                    apply_orientation_modes(
-                        fi.modes,
-                        &mut is_vertical_default,
-                        &mut dual_orientation,
-                    );
                 }
-                let mut glyphs = HashMap::new();
                 let mut names = HashMap::new();
                 for g in native.glyphs() {
                     if let Ok(code16) = u16::try_from(g.code) {
                         if !g.name.is_empty() {
                             names.insert(g.name.to_ascii_uppercase(), code16);
-                        }
-                        if !g.definition.is_empty() {
-                            glyphs.insert(code16, g.definition.clone());
                         }
                     }
                 }
@@ -168,13 +156,11 @@ impl ShxFont {
                     below,
                     is_bigfont: false,
                     is_extended: false,
-                    is_vertical_default,
-                    dual_orientation,
                     vertical_dual_mode: false,
                     info: info_str,
                     has_header_shape0,
                     native: Some(native),
-                    glyphs,
+                    glyphs: HashMap::new(),
                     names,
                 })
             }
@@ -196,12 +182,20 @@ impl ShxFont {
 
     /// Number of glyph/shape entries indexed in this font.
     pub fn glyph_count(&self) -> usize {
-        self.glyphs.len()
+        if let Some(ref native) = self.native {
+            native.glyphs().count()
+        } else {
+            self.glyphs.len()
+        }
     }
 
     /// Check whether a raw shape/character code is present.
     pub fn has_code(&self, code: u16) -> bool {
-        self.glyphs.contains_key(&code)
+        if let Some(ref native) = self.native {
+            native.glyph(code as u32).is_some()
+        } else {
+            self.glyphs.contains_key(&code)
+        }
     }
 
     /// Analyze glyphs `130..=134` directly from this `.shx` font's vector geometry to determine
@@ -270,7 +264,7 @@ impl ShxFont {
         let cp = ch as u32;
         if cp <= u16::MAX as u32 {
             let code = cp as u16;
-            if self.glyphs.contains_key(&code) {
+            if self.has_code(code) {
                 return Some(code);
             }
         }
@@ -294,23 +288,18 @@ impl ShxFont {
         if code == 0 || !height.is_finite() || height <= 0.0 {
             return None;
         }
-        let raw = self.glyphs.get(&code)?;
         let wf = if width_factor.is_finite() && width_factor > 0.05 {
             width_factor
         } else {
             1.0
         };
         let raw_strokes = if let Some(ref native) = self.native {
-            match native.strokes(code as u32, false) {
-                Ok(ns) => convert_acadrust_shx_strokes(ns, self.above),
-                Err(_) => {
-                    let bytecode = self.prepare_glyph_bytecode(code, raw);
-                    self.interpret_bytecode(bytecode, !self.is_bigfont, true, 0)
-                }
-            }
+            let ns = native.strokes(code as u32, false).ok()?;
+            convert_acadrust_shx_strokes(ns, self.above)
         } else {
+            let raw = self.glyphs.get(&code)?;
             let bytecode = self.prepare_glyph_bytecode(code, raw);
-            self.interpret_bytecode(bytecode, !self.is_bigfont, true, 0)
+            self.interpret_bigfont_bytecode(bytecode, false, true, 0)
         };
 
         let is_plain_shape = self.kind == ShxFontKind::Shapes && !self.has_header_shape0;
@@ -353,7 +342,7 @@ impl ShxFont {
         data
     }
 
-    fn interpret_bytecode(
+    fn interpret_bigfont_bytecode(
         &self,
         data: &[u8],
         initial_pen_down: bool,
@@ -612,8 +601,8 @@ impl ShxFont {
             0x0E => {
                 // Vertical-only next command flag: skip next command in horizontal mode
                 st.pending_terminal_advance = false;
-                if self.should_skip_vertical_command() && i + 1 < data.len() {
-                    i = self.skip_command(data, i + 1);
+                if !self.vertical_dual_mode && i + 1 < data.len() {
+                    i = self.skip_bigfont_command(data, i + 1);
                 }
             }
             _ => {}
@@ -631,64 +620,43 @@ impl ShxFont {
         let mut i = index;
         st.flush_polyline();
 
-        let sub_code: u16;
+        if i + 1 >= data.len() {
+            return data.len();
+        }
+        i += 1;
+        if self.vertical_dual_mode && data[i] == 0x8E {
+            return i;
+        }
+        if self.vertical_dual_mode && data[i] == 0x8F {
+            return (i + 1).min(data.len().saturating_sub(1));
+        }
         let mut ox = st.cur_x;
         let mut oy = st.cur_y;
         let mut sub_w = st.scale * self.above;
         let mut sub_h = sub_w;
-
-        match self.kind {
-            ShxFontKind::Shapes => {
-                if i + 1 < data.len() {
-                    i += 1;
-                    sub_code = data[i] as u16;
-                } else {
-                    return data.len();
-                }
+        let first = data[i] as u16;
+        let sub_code = if first == 0 {
+            // Extended BigFont primitive: 7, 0, code_hi, code_lo, ox, oy, [w], h
+            let needed = if self.is_extended { 6 } else { 5 };
+            if i + needed >= data.len() {
+                return data.len();
             }
-            ShxFontKind::Unifont => {
-                if i + 2 < data.len() {
-                    sub_code = ((data[i + 1] as u16) << 8) | (data[i + 2] as u16);
-                    i += 2;
-                } else {
-                    return data.len();
-                }
+            let code = ((data[i + 1] as u16) << 8) | (data[i + 2] as u16);
+            ox = ((data[i + 3] as i8) as f64) * st.scale;
+            oy = ((data[i + 4] as i8) as f64) * st.scale;
+            if self.is_extended {
+                sub_w = (data[i + 5] as f64) * st.scale;
+                sub_h = (data[i + 6] as f64) * st.scale;
+                i += 6;
+            } else {
+                sub_h = (data[i + 5] as f64) * st.scale;
+                sub_w = sub_h;
+                i += 5;
             }
-            ShxFontKind::Bigfont => {
-                if i + 1 >= data.len() {
-                    return data.len();
-                }
-                i += 1;
-                if self.vertical_dual_mode && data[i] == 0x8E {
-                    return i;
-                }
-                if self.vertical_dual_mode && data[i] == 0x8F {
-                    return (i + 1).min(data.len().saturating_sub(1));
-                }
-                let first = data[i] as u16;
-                if first == 0 {
-                    // Extended BigFont primitive: 7, 0, code_hi, code_lo, ox, oy, [w], h
-                    let needed = if self.is_extended { 6 } else { 5 };
-                    if i + needed >= data.len() {
-                        return data.len();
-                    }
-                    sub_code = ((data[i + 1] as u16) << 8) | (data[i + 2] as u16);
-                    ox = ((data[i + 3] as i8) as f64) * st.scale;
-                    oy = ((data[i + 4] as i8) as f64) * st.scale;
-                    if self.is_extended {
-                        sub_w = (data[i + 5] as f64) * st.scale;
-                        sub_h = (data[i + 6] as f64) * st.scale;
-                        i += 6;
-                    } else {
-                        sub_h = (data[i + 5] as f64) * st.scale;
-                        sub_w = sub_h;
-                        i += 5;
-                    }
-                } else {
-                    sub_code = first;
-                }
-            }
-        }
+            code
+        } else {
+            first
+        };
 
         if sub_code == 0 || depth >= MAX_SUBSHAPE_DEPTH {
             return i;
@@ -697,96 +665,37 @@ impl ShxFont {
             return i;
         };
         let sub_bytes = self.prepare_glyph_bytecode(sub_code, sub_raw);
+        let sub = self.interpret_bigfont_bytecode(sub_bytes, false, false, depth + 1);
+        let (min_x, min_y, max_x, max_y) = polylines_bbox(&sub.polylines);
+        let bw = (max_x - min_x).max(0.0);
+        let bh = (max_y - min_y).max(0.0);
+        let sx = if bw > 1e-9 { sub_w / bw } else { st.scale };
+        let sy = if bh > 1e-9 { sub_h / bh } else { st.scale };
+        let base_x = if bw > 1e-9 { min_x } else { 0.0 };
+        let base_y = if bh > 1e-9 { min_y } else { 0.0 };
 
-        match self.kind {
-            ShxFontKind::Unifont => {
-                let sub = self.interpret_bytecode(sub_bytes, st.pen_down, true, depth + 1);
-                let factor = sub_h / self.above.max(1.0);
-                let has_ink = sub.polylines.iter().any(|pl| pl.len() >= 2);
-                for pl in sub.polylines {
-                    if pl.len() >= 2 {
-                        st.polylines.push(
-                            pl.into_iter()
-                                .map(|(px, py)| (ox + px * factor, oy + py * factor))
-                                .collect(),
-                        );
-                    }
-                }
-                if has_ink {
-                    st.cur_x = ox + sub.advance * factor;
-                    st.cur_y = oy;
-                    st.current_polyline.clear();
-                    if st.pen_down {
-                        st.current_polyline.push((st.cur_x, st.cur_y));
-                    }
-                }
-            }
-            ShxFontKind::Shapes => {
-                let sub = self.interpret_bytecode(sub_bytes, true, true, depth + 1);
-                let factor = sub_h / self.above.max(1.0);
-                for pl in sub.polylines {
-                    if pl.len() >= 2 {
-                        st.polylines.push(
-                            pl.into_iter()
-                                .map(|(px, py)| (ox + px * factor, oy + py * factor))
-                                .collect(),
-                        );
-                    }
-                }
-                st.cur_x = ox + sub.advance * factor;
-                st.cur_y = oy;
-                st.current_polyline.clear();
-                if st.pen_down {
-                    st.current_polyline.push((st.cur_x, st.cur_y));
-                }
-            }
-            ShxFontKind::Bigfont => {
-                let sub = self.interpret_bytecode(sub_bytes, false, false, depth + 1);
-                let (min_x, min_y, max_x, max_y) = polylines_bbox(&sub.polylines);
-                let bw = (max_x - min_x).max(0.0);
-                let bh = (max_y - min_y).max(0.0);
-                let sx = if bw > 1e-9 { sub_w / bw } else { st.scale };
-                let sy = if bh > 1e-9 { sub_h / bh } else { st.scale };
-                let base_x = if bw > 1e-9 { min_x } else { 0.0 };
-                let base_y = if bh > 1e-9 { min_y } else { 0.0 };
-
-                for pl in sub.polylines {
-                    if pl.len() >= 2 {
-                        st.polylines.push(
-                            pl.into_iter()
-                                .map(|(px, py)| (ox + (px - base_x) * sx, oy + (py - base_y) * sy))
-                                .collect(),
-                        );
-                    }
-                }
-                // BigFont code #2 is the horizontal cell advance marker in hztxt/gbcbig.
-                if sub_code == 2 {
-                    let cell_adv = sub.advance * sx;
-                    if cell_adv > st.cur_x {
-                        st.cur_x = cell_adv;
-                    }
-                    st.has_explicit_advance = true;
-                }
-                st.current_polyline.clear();
+        for pl in sub.polylines {
+            if pl.len() >= 2 {
+                st.polylines.push(
+                    pl.into_iter()
+                        .map(|(px, py)| (ox + (px - base_x) * sx, oy + (py - base_y) * sy))
+                        .collect(),
+                );
             }
         }
+        // BigFont code #2 is the horizontal cell advance marker in hztxt/gbcbig.
+        if sub_code == 2 {
+            let cell_adv = sub.advance * sx;
+            if cell_adv > st.cur_x {
+                st.cur_x = cell_adv;
+            }
+            st.has_explicit_advance = true;
+        }
+        st.current_polyline.clear();
         i
     }
 
-    fn should_skip_vertical_command(&self) -> bool {
-        match self.kind {
-            ShxFontKind::Bigfont => !self.vertical_dual_mode,
-            ShxFontKind::Shapes | ShxFontKind::Unifont => {
-                if self.dual_orientation {
-                    true
-                } else {
-                    !self.is_vertical_default
-                }
-            }
-        }
-    }
-
-    fn skip_command(&self, data: &[u8], index: usize) -> usize {
+    fn skip_bigfont_command(&self, data: &[u8], index: usize) -> usize {
         if index >= data.len() {
             return index;
         }
@@ -794,28 +703,24 @@ impl ShxFont {
         match cb {
             0x00 | 0x01 | 0x02 | 0x05 | 0x06 | 0x0E => index,
             0x03 | 0x04 => (index + 1).min(data.len().saturating_sub(1)),
-            0x07 => match self.kind {
-                ShxFontKind::Shapes => (index + 1).min(data.len().saturating_sub(1)),
-                ShxFontKind::Unifont => (index + 2).min(data.len().saturating_sub(1)),
-                ShxFontKind::Bigfont => {
-                    let next = index + 1;
-                    if next >= data.len() {
-                        return data.len().saturating_sub(1);
-                    }
-                    if self.vertical_dual_mode && data[next] == 0x8E {
-                        return next;
-                    }
-                    if self.vertical_dual_mode && data[next] == 0x8F {
-                        return (next + 1).min(data.len().saturating_sub(1));
-                    }
-                    if data[next] == 0 {
-                        let extra = if self.is_extended { 6 } else { 5 };
-                        (next + extra).min(data.len().saturating_sub(1))
-                    } else {
-                        next
-                    }
+            0x07 => {
+                let next = index + 1;
+                if next >= data.len() {
+                    return data.len().saturating_sub(1);
                 }
-            },
+                if self.vertical_dual_mode && data[next] == 0x8E {
+                    return next;
+                }
+                if self.vertical_dual_mode && data[next] == 0x8F {
+                    return (next + 1).min(data.len().saturating_sub(1));
+                }
+                if data[next] == 0 {
+                    let extra = if self.is_extended { 6 } else { 5 };
+                    (next + extra).min(data.len().saturating_sub(1))
+                } else {
+                    next
+                }
+            }
             0x08 => (index + 2).min(data.len().saturating_sub(1)),
             0x09 => {
                 let mut i = index;
@@ -1099,27 +1004,6 @@ fn parse_shx_header(bytes: &[u8]) -> Result<(ShxFontKind, usize), String> {
     Ok((kind, end + 1))
 }
 
-fn apply_orientation_modes(
-    modes: u8,
-    is_vertical_default: &mut bool,
-    dual_orientation: &mut bool,
-) {
-    match modes {
-        0 => {
-            *is_vertical_default = false;
-            *dual_orientation = false;
-        }
-        2 => {
-            *is_vertical_default = false;
-            *dual_orientation = true;
-        }
-        _ => {
-            *is_vertical_default = true;
-            *dual_orientation = false;
-        }
-    }
-}
-
 fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Result<ShxFont, String> {
     let body = &full_bytes[body_offset..];
     if body.len() < 6 {
@@ -1153,7 +1037,6 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
     let mut above = 8.0f64;
     let mut below = 2.0f64;
     let mut is_extended = false;
-    let mut is_vertical_default = false;
     let mut vertical_dual_mode = false;
 
     for (code, len, abs_offset) in items {
@@ -1175,18 +1058,15 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
                 {
                     above = (raw[m] as f64).max(1.0);
                     below = 0.0;
-                    is_vertical_default = raw[m + 2] != 0;
                     is_extended = true;
                 } else if rem == 4 {
                     above = (raw[m] as f64).max(1.0);
                     below = raw[m + 1] as f64;
-                    is_vertical_default = raw[m + 2] != 0;
                     is_extended = false;
                 } else if rem == 3 {
                     above = (raw[m] as f64).max(1.0);
                     below = 0.0;
                     let modes = raw[m + 1];
-                    is_vertical_default = modes != 0;
                     vertical_dual_mode = modes == 2;
                     is_extended = vertical_dual_mode;
                 }
@@ -1203,8 +1083,6 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
         below,
         is_bigfont: true,
         is_extended,
-        is_vertical_default,
-        dual_orientation: false,
         vertical_dual_mode,
         info,
         has_header_shape0: true,
@@ -2071,13 +1949,16 @@ mod tests {
 
     #[test]
     fn test_shapes_1_1_and_subshape_depth_guard() {
-        // Recursive self-calling subshape 1 -> 1 should never overflow stack
+        // Recursive self-calling subshape 1 -> 1 must never overflow stack (guarded by acadrust::shx)
         let self_rec: &[u8] = &[b'R', b'E', b'C', 0x00, 0x07, 1, 0x20, 0x00];
-        let bin = build_shapes_shx("Shapes 1.1", 8, 2, 0, &[(1, self_rec)]);
+        let sub_leaf: &[u8] = &[b'L', b'E', b'A', b'F', 0x00, 0x40, 0x00];
+        let parent: &[u8] = &[b'P', b'A', b'R', 0x00, 0x07, 2, 0x24, 0x00];
+        let bin = build_shapes_shx("Shapes 1.1", 8, 2, 0, &[(1, self_rec), (2, sub_leaf), (3, parent)]);
         let font = ShxFont::parse("ltypeshp", &bin).expect("parse shapes 1.1");
         assert_eq!(font.kind, ShxFontKind::Shapes);
         assert_eq!(font.code_by_name("rec"), Some(1));
-        let g = font.decode_glyph(1, 8.0, 1.0).expect("depth-guarded decode");
+        assert!(font.decode_glyph(1, 8.0, 1.0).is_none());
+        let g = font.decode_glyph(3, 8.0, 1.0).expect("valid nested subshape decode");
         assert!(!g.polylines.is_empty());
     }
 
