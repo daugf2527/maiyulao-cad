@@ -898,6 +898,7 @@ const ANNOTATE_ARGS: &[ArgSpec] = &[
     ARG_LAYOUT,
     ARG_NO_ROTATE,
     flg("allow_lossy_dwg", "--allow-lossy-dwg", None, ArgType::Boolean, false, Some("false"), &[], "Explicitly allow lossy DWG version upgrade or omitting non-encodable custom records when writing .dwg"),
+    flg("strict_lossless", "--strict-lossless", None, ArgType::Boolean, false, Some("false"), &[], "Refuse publishing output (.dxf or .dwg) with LOSSY_WRITE_REFUSED if readback detects any metadata, XDATA, handle, custom-record, or version loss"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,

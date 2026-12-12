@@ -86,3 +86,11 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
   - 公开评估门禁：`.venv/bin/python scripts/eval/ci_gate.py` **全项通过**（L1a 20/20、L1b 21+5、L2 15/15 跨 1/16/4 线程逐字节一致、INV 5/5、T4 P=1.0/R=1.0/dual_switch=0、T5 解析 5/5 最大相对误差 `3.12e-12` + 15/15 守恒、T6 P=1.0/R=1.0/fp=0、L3 58/60=96.67%）。
   - Python/PyO3 全量测试：非 `needs_local_fixture` 286/286 passed（1 skipped：`test_v710_polish.py` 可选 `CADPEEK_TEST_CJK_DWG` 未设）；`needs_local_fixture` 3/3 passed；合计 **289 passed, 0 failed, 1 skipped**。
   - 遗留边界（留待后续阶段）：Release LTO 构建与 `<= 23 MiB` 体积验收、Windows/macOS 跨平台 CI 仍待 GitHub Actions；独立实图真值（T5 完整模式）、XDATA 1005 写回保真（第二阶段）和 13 张高峰图内存归因（第三阶段）尚未开始。
+
+## C10 第二阶段 · 写回保真与严格无损契约（2026-12-12）
+
+- **XDATA 1005 根因定位**：`title_block-iso.dwg` 实体 `0x2103` 的 `AcDbBlockRepETag` 句柄 `0x54B` 为源图已悬空句柄（501 条记录 0 跳过，库内无 `0x54B`）；上游 `acadrust::DxfWriter` 为满足 CAD `AUDIT` 将悬空 `1005` 归零为 `0`，而 `DwgWriter` 原样保留 8 字节句柄；全部 350/351 活跃 `1005` 句柄在三条格式路径均无损保留。
+- **回读与无损契约增强**：
+  - `writeback_differences` 增补图层属性（冻结/关闭/锁定/可打印/颜色/透明度）、非缓存数据库对象留存（检出 `sample_AC1014`/`AC1015` DWG 省略 `Dictionary`/`MultiLeaderStyle`/`TableStyle` 与 `new-office-layout-with-xref` DXF 省略 `Unknown(3364)`）、内联 `ATTRIB` 与 `object_xdata` 检查（放行图层 `AcCmTransparency` 的 `0 -> OPAQUE(0x020000FF)` 等价规范化）、以及 `xdata_dangling_handle_zeroed` / `xdata_live_handle_lost` 分类；DXF 接入 `proxy_format_substitutions()`，ASCII 批注保持 `< AC1021` 源版本不强制升级。
+  - CLI / MCP / PyO3 / `command_spec` 统一新增 `--strict-lossless`（`strict_lossless`），任意格式路径检出损失均在落盘前返回 `LOSSY_WRITE_REFUSED` 且保持原目标完整。
+- **验收证据**：新增 4 项 Rust 单测（`health_annotate` 16/16）与 `tests/test_writeback_fidelity.py`（CLI / MCP / PyO3 + 15 张公开图 4 档矩阵与二次写回 + 并发同目标），细节见[批注写回](refactor_writeback.md)。

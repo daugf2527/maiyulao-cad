@@ -1089,10 +1089,177 @@ pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>)
     (total_omitted, warnings)
 }
 
+fn collect_known_handles(doc: &CadDocument) -> std::collections::HashSet<acadrust::Handle> {
+    let mut handles = std::collections::HashSet::new();
+    for h in doc.objects.keys() {
+        if !h.is_null() {
+            handles.insert(*h);
+        }
+    }
+    for br in doc.block_records.iter() {
+        for h in [br.handle, br.block_entity_handle, br.block_end_handle] {
+            if !h.is_null() {
+                handles.insert(h);
+            }
+        }
+        for &eh in &br.entity_handles {
+            if !eh.is_null() {
+                handles.insert(eh);
+            }
+        }
+    }
+    for e in doc.entities() {
+        let h = e.common().handle;
+        if !h.is_null() {
+            handles.insert(h);
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            for attr in &ins.attributes {
+                if !attr.common.handle.is_null() {
+                    handles.insert(attr.common.handle);
+                }
+            }
+            if let Some(sh) = ins.seqend_handle.filter(|h| !h.is_null()) {
+                handles.insert(sh);
+            }
+        } else {
+            match e {
+                EntityType::Polyline2D(p) => {
+                    for v in &p.vertices {
+                        if !v.handle.is_null() {
+                            handles.insert(v.handle);
+                        }
+                    }
+                    if let Some(sh) = p.seqend_handle.filter(|h| !h.is_null()) {
+                        handles.insert(sh);
+                    }
+                }
+                EntityType::Polyline3D(p) => {
+                    for v in &p.vertices {
+                        if !v.handle.is_null() {
+                            handles.insert(v.handle);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for r in doc.layers.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.line_types.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.text_styles.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.dim_styles.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.app_ids.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.views.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.vports.iter() {
+        handles.insert(r.handle);
+    }
+    for r in doc.ucss.iter() {
+        handles.insert(r.handle);
+    }
+    for th in [
+        doc.layers.handle(),
+        doc.line_types.handle(),
+        doc.text_styles.handle(),
+        doc.dim_styles.handle(),
+        doc.app_ids.handle(),
+        doc.views.handle(),
+        doc.vports.handle(),
+        doc.ucss.handle(),
+        doc.block_records.handle(),
+    ] {
+        if !th.is_null() {
+            handles.insert(th);
+        }
+    }
+    handles.remove(&acadrust::Handle::NULL);
+    handles
+}
+
+fn classify_xdata_diff(
+    owner_label: &str,
+    expected: &acadrust::xdata::ExtendedData,
+    actual: &acadrust::xdata::ExtendedData,
+    known_handles: &std::collections::HashSet<acadrust::Handle>,
+    dangling_zeroed: &mut Vec<String>,
+    live_handle_lost: &mut Vec<String>,
+    other_xdata: &mut usize,
+) {
+    use acadrust::xdata::XDataValue;
+    for rec in expected.records() {
+        let Some(saved) = actual.get_record(&rec.application_name) else {
+            *other_xdata += 1;
+            continue;
+        };
+        if saved == rec {
+            continue;
+        }
+        // Layer `AcCmTransparency` raw 0 (default opaque) canonicalizes to `Transparency::OPAQUE`
+        // (`0x020000FF`) on write while `Layer::transparency` itself is checked explicitly below.
+        if rec.application_name.eq_ignore_ascii_case("AcCmTransparency")
+            && rec.values.as_slice() == [XDataValue::Integer32(0)]
+            && saved.values.as_slice()
+                == [XDataValue::Integer32(acadrust::types::Transparency::OPAQUE.to_dxf_value())]
+        {
+            continue;
+        }
+        if saved.values.len() != rec.values.len() {
+            *other_xdata += 1;
+            continue;
+        }
+        let mut only_zeroed_handles = true;
+        let mut local_dangling: Vec<u64> = Vec::new();
+        let mut local_live: Vec<u64> = Vec::new();
+        for (a, b) in rec.values.iter().zip(&saved.values) {
+            if a == b {
+                continue;
+            }
+            match (a, b) {
+                (XDataValue::Handle(h_exp), XDataValue::Handle(h_act))
+                    if !h_exp.is_null() && h_act.is_null() =>
+                {
+                    if known_handles.contains(h_exp) {
+                        local_live.push(h_exp.value());
+                    } else {
+                        local_dangling.push(h_exp.value());
+                    }
+                }
+                _ => {
+                    only_zeroed_handles = false;
+                    break;
+                }
+            }
+        }
+        if only_zeroed_handles && (!local_dangling.is_empty() || !local_live.is_empty()) {
+            for h in local_dangling {
+                dangling_zeroed.push(format!("{owner_label} {} 0x{h:X}->0", rec.application_name));
+            }
+            for h in local_live {
+                live_handle_lost.push(format!("{owner_label} {} 0x{h:X}->0", rec.application_name));
+            }
+        } else {
+            *other_xdata += 1;
+        }
+    }
+}
+
 /// Compare the document after intentional changes with a fresh, uncached read.
 /// Do not use entity counts alone: losing XDATA can leave counts unchanged.
 fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<String> {
     let mut issues = Vec::new();
+    let known_handles = collect_known_handles(expected);
     if expected.version != actual.version {
         issues.push(format!("version({:?}->{:?})", expected.version, actual.version));
     }
@@ -1105,8 +1272,28 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
     }) {
         issues.push("layouts".into());
     }
-    if expected.layers.iter().any(|l| !actual.layers.contains(&l.name)) {
+    let mut layers_missing = 0usize;
+    let mut layers_changed = 0usize;
+    for l in expected.layers.iter() {
+        let Some(saved) = actual.layers.get(&l.name) else {
+            layers_missing += 1;
+            continue;
+        };
+        if l.is_frozen() != saved.is_frozen()
+            || l.is_off() != saved.is_off()
+            || l.is_locked() != saved.is_locked()
+            || l.is_plottable != saved.is_plottable
+            || l.color != saved.color
+            || l.transparency != saved.transparency
+        {
+            layers_changed += 1;
+        }
+    }
+    if layers_missing > 0 {
         issues.push("layers".into());
+    }
+    if layers_changed > 0 {
+        issues.push(format!("layer_props({layers_changed})"));
     }
     if expected.app_ids.iter().any(|a| !actual.app_ids.contains(&a.name)) {
         issues.push("appids".into());
@@ -1129,10 +1316,13 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
         }
     }
     let mut changed = 0usize;
-    let mut xdata = 0usize;
+    let mut dangling_xdata: Vec<String> = Vec::new();
+    let mut live_xdata_lost: Vec<String> = Vec::new();
+    let mut other_xdata = 0usize;
     let mut dstyle = 0usize;
     for e in expected.entities() {
-        let Some(saved) = actual.get_entity(e.common().handle) else {
+        let handle = e.common().handle;
+        let Some(saved) = actual.get_entity(handle) else {
             changed += 1;
             continue;
         };
@@ -1141,10 +1331,38 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
         {
             changed += 1;
         }
-        let data = &e.common().extended_data;
-        let dest = &saved.common().extended_data;
-        if data.records().iter().any(|r| dest.get_record(&r.application_name) != Some(r)) {
-            xdata += 1;
+        classify_xdata_diff(
+            &format!("entity {:X}", handle.value()),
+            &e.common().extended_data,
+            &saved.common().extended_data,
+            &known_handles,
+            &mut dangling_xdata,
+            &mut live_xdata_lost,
+            &mut other_xdata,
+        );
+        if let (Some(a), Some(b)) = (cad_kernel::as_insert(e), cad_kernel::as_insert(saved)) {
+            for attr_a in &a.attributes {
+                if attr_a.common.extended_data.is_empty() {
+                    continue;
+                }
+                let matched_b = b
+                    .attributes
+                    .iter()
+                    .find(|x| x.common.handle == attr_a.common.handle);
+                if let Some(attr_b) = matched_b {
+                    classify_xdata_diff(
+                        &format!("attrib {:X}", attr_a.common.handle.value()),
+                        &attr_a.common.extended_data,
+                        &attr_b.common.extended_data,
+                        &known_handles,
+                        &mut dangling_xdata,
+                        &mut live_xdata_lost,
+                        &mut other_xdata,
+                    );
+                } else {
+                    other_xdata += 1;
+                }
+            }
         }
         if let (EntityType::Dimension(a), EntityType::Dimension(b)) = (e, saved) {
             if a.base().style_name != b.base().style_name
@@ -1155,13 +1373,75 @@ fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<St
             }
         }
     }
+    let actual_known_handles = collect_known_handles(actual);
+    let mut obj_xdata_keys: Vec<acadrust::Handle> = expected.object_xdata.keys().copied().collect();
+    obj_xdata_keys.sort_by_key(|h| h.value());
+    for h in obj_xdata_keys {
+        if !actual_known_handles.contains(&h) {
+            continue;
+        }
+        let Some(exp_xd) = expected.object_xdata.get(&h) else {
+            continue;
+        };
+        if exp_xd.is_empty() {
+            continue;
+        }
+        let empty = acadrust::xdata::ExtendedData::default();
+        let act_xd = actual.object_xdata.get(&h).unwrap_or(&empty);
+        classify_xdata_diff(
+            &format!("object {:X}", h.value()),
+            exp_xd,
+            act_xd,
+            &known_handles,
+            &mut dangling_xdata,
+            &mut live_xdata_lost,
+            &mut other_xdata,
+        );
+    }
+    let mut objects_missing = 0usize;
+    for (h, obj) in crate::iter_object_entries_deterministic(expected) {
+        if expected.is_unwritten_object(obj) {
+            continue;
+        }
+        if !actual.objects.contains_key(&h) {
+            objects_missing += 1;
+        }
+    }
     for (name, count) in [
-        ("blocks", blocks), ("xrefs", xrefs), ("entities", changed),
-        ("xdata", xdata), ("dstyle", dstyle),
+        ("blocks", blocks),
+        ("xrefs", xrefs),
+        ("objects", objects_missing),
+        ("entities", changed),
+        ("xdata", other_xdata),
+        ("dstyle", dstyle),
     ] {
         if count > 0 {
             issues.push(format!("{name}({count})"));
         }
+    }
+    if !live_xdata_lost.is_empty() {
+        let sample = live_xdata_lost
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        issues.push(format!(
+            "xdata_live_handle_lost({}: {sample})",
+            live_xdata_lost.len()
+        ));
+    }
+    if !dangling_xdata.is_empty() {
+        let sample = dangling_xdata
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        issues.push(format!(
+            "xdata_dangling_handle_zeroed({}: {sample})",
+            dangling_xdata.len()
+        ));
     }
     issues
 }
@@ -1306,6 +1586,37 @@ pub fn annotate_review_dxf_with_full_opts(
     auto_rotate: bool,
     allow_lossy_dwg: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
+    annotate_review_dxf_with_strict_opts(
+        input_path,
+        out_dxf_path,
+        notes,
+        include_audit_anomalies,
+        layer_name,
+        layout,
+        auto_rotate,
+        allow_lossy_dwg,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn annotate_review_dxf_with_strict_opts(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    include_audit_anomalies: bool,
+    layer_name: Option<&str>,
+    layout: &str,
+    auto_rotate: bool,
+    allow_lossy_dwg: bool,
+    strict_lossless: bool,
+) -> Result<AnnotateReviewOutcome, String> {
+    if strict_lossless && allow_lossy_dwg {
+        return Err(
+            "LOSSY_WRITE_REFUSED: strict_lossless cannot be combined with allow_lossy_dwg"
+                .to_string(),
+        );
+    }
     if out_dxf_path.trim().is_empty() {
         return Err("Output DXF path must not be empty".to_string());
     }
@@ -1329,11 +1640,6 @@ pub fn annotate_review_dxf_with_full_opts(
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
     let mut doc = (*doc_arc).clone();
     let orig_version = doc.version;
-    // Only auto-upgrade to UTF-8 R2013 for DXF outputs; for DWG outputs, never silently mutate
-    // the source DWG version (which would also invalidate verbatim source-version custom records).
-    if !is_dwg_out && doc.version < DxfVersion::AC1021 {
-        doc.version = DxfVersion::AC1027;
-    }
 
     let layout_arg = if layout.trim().is_empty() {
         "auto"
@@ -1468,11 +1774,12 @@ pub fn annotate_review_dxf_with_full_opts(
     let mut degraded_reasons: Vec<String> = Vec::new();
     crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
 
+    let has_non_ascii_note = !target_layer.is_ascii()
+        || placements.iter().any(|p| !p.message.is_ascii());
+    let needs_version_upgrade = doc.version == DxfVersion::Unknown
+        || (doc.version < DxfVersion::AC1021 && has_non_ascii_note);
+
     let (omitted_arch_records, mut write_warnings) = if is_dwg_out {
-        let has_non_ascii_note = !target_layer.is_ascii()
-            || placements.iter().any(|p| !p.message.is_ascii());
-        let needs_version_upgrade = doc.version == DxfVersion::Unknown
-            || (doc.version < DxfVersion::AC1021 && has_non_ascii_note);
         let target_ver = if needs_version_upgrade {
             DxfVersion::AC1027
         } else {
@@ -1491,9 +1798,14 @@ pub fn annotate_review_dxf_with_full_opts(
                 "dwg_omitted_custom_records({would_omit})"
             ));
         }
-        if !loss_reasons.is_empty() && !allow_lossy_dwg {
+        if !loss_reasons.is_empty() && (!allow_lossy_dwg || strict_lossless) {
+            let code = if strict_lossless {
+                "LOSSY_WRITE_REFUSED"
+            } else {
+                "LOSSY_DWG_WRITE_REFUSED"
+            };
             return Err(format!(
-                "LOSSY_DWG_WRITE_REFUSED: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
+                "{code}: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
                 out_p.display(),
                 loss_reasons.join(", ")
             ));
@@ -1511,9 +1823,33 @@ pub fn annotate_review_dxf_with_full_opts(
         }
         (omitted_cnt, warnings)
     } else {
+        if needs_version_upgrade {
+            if strict_lossless {
+                return Err(format!(
+                    "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
+                    out_p.display()
+                ));
+            }
+            doc.version = DxfVersion::AC1027;
+        }
         let writer = DxfWriter::new(&doc);
         let omissions = writer.omitted_architecture_records();
+        let proxy_subs = writer.proxy_format_substitutions();
         let omitted_count = omissions.len();
+        if strict_lossless && (omitted_count > 0 || !proxy_subs.is_empty()) {
+            let mut loss_reasons = Vec::new();
+            if omitted_count > 0 {
+                loss_reasons.push(format!("dxf_omitted_custom_records({omitted_count})"));
+            }
+            if !proxy_subs.is_empty() {
+                loss_reasons.push(format!("dxf_proxy_format_substitutions({})", proxy_subs.len()));
+            }
+            return Err(format!(
+                "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would be lossy ({}).",
+                out_p.display(),
+                loss_reasons.join(", ")
+            ));
+        }
         let mut warnings: Vec<String> = omissions
             .iter()
             .take(20)
@@ -1524,6 +1860,15 @@ pub fn annotate_review_dxf_with_full_opts(
                 "... and {} more omitted architecture/custom record(s)",
                 omitted_count - 20
             ));
+        }
+        if !proxy_subs.is_empty() {
+            degraded_reasons.push(format!("dxf_proxy_format_substitutions({})", proxy_subs.len()));
+            warnings.extend(
+                proxy_subs
+                    .iter()
+                    .take(20)
+                    .map(|om| format!("Substituted {} (handle {}): {}", om.name, om.handle, om.reason)),
+            );
         }
         (omitted_count, warnings)
     };
@@ -1537,6 +1882,13 @@ pub fn annotate_review_dxf_with_full_opts(
     if is_dwg_out {
         let diagnostics = DwgWriter::write_diagnostics(&doc);
         if !diagnostics.is_empty() {
+            if strict_lossless {
+                return Err(format!(
+                    "LOSSY_WRITE_REFUSED: DWG writer diagnostics ({}) prevent lossless write to '{}'.",
+                    diagnostics.len(),
+                    out_p.display()
+                ));
+            }
             degraded_reasons.push(format!("dwg_write_diagnostics({})", diagnostics.len()));
             write_warnings.extend(diagnostics.iter().take(20)
                 .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)));
@@ -1566,6 +1918,9 @@ pub fn annotate_review_dxf_with_full_opts(
         }
         let issues = writeback_differences(&doc, reread);
         if !issues.is_empty() {
+            if strict_lossless {
+                return Err(format!("LOSSY_WRITE_REFUSED: Readback would lose {}", issues.join(", ")));
+            }
             if is_dwg_out && !allow_lossy_dwg {
                 return Err(format!("Readback would lose {}", issues.join(", ")));
             }
@@ -1574,7 +1929,18 @@ pub fn annotate_review_dxf_with_full_opts(
         }
         Ok(())
     }).map_err(|e| {
-        if is_dwg_out && !allow_lossy_dwg && (e.starts_with("DWG writer")
+        if e.starts_with("LOSSY_WRITE_REFUSED:") {
+            e
+        } else if strict_lossless
+            && (e.starts_with("DWG writer")
+                || e.starts_with("DXF writer")
+                || e.starts_with("Readback")
+                || e.starts_with("Review ")
+                || e.starts_with("Annotated layout")
+                || e.starts_with("Annotation readback"))
+        {
+            format!("LOSSY_WRITE_REFUSED: {e}")
+        } else if is_dwg_out && !allow_lossy_dwg && (e.starts_with("DWG writer")
             || e.starts_with("Readback") || e.starts_with("Review ")
             || e.starts_with("Annotated layout") || e.starts_with("Annotation readback"))
         {
@@ -2323,5 +2689,476 @@ mod tests {
             .any(|f| f.code == "MISSING_EXTERNAL_IMAGES"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writeback_xdata_1005_live_handles_and_metadata_across_three_paths() {
+        use acadrust::entities::{AttributeEntity, Dimension, DimensionAligned, Insert};
+        use acadrust::objects::XRecord;
+        use acadrust::tables::{AppId, BlockRecord};
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dxf = dir.path().join("full_meta_src.dxf");
+        let src_dwg = dir.path().join("full_meta_src.dwg");
+
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        doc.header.insertion_units = 6; // Meters
+
+        // Custom layers with distinct frozen/off/locked/non-plot/color/transparency states
+        let mut lay_frozen = Layer::with_color("ARCH_FROZEN", Color::GREEN);
+        lay_frozen.freeze();
+        lay_frozen.is_plottable = false;
+        let frozen_h = doc.allocate_handle();
+        lay_frozen.handle = frozen_h;
+        doc.layers.add(lay_frozen).unwrap();
+
+        let mut lay_off = Layer::with_color("ARCH_OFF", Color::CYAN);
+        lay_off.turn_off();
+        lay_off.lock();
+        doc.layers.add(lay_off).unwrap();
+
+        // Custom APPID
+        let mut app = AppId::new("CADPEEK_LINK");
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+
+        // Reusable block + XREF block record
+        let mut blk = BlockRecord::new("TAG_BLK");
+        let blk_h = doc.allocate_handle();
+        blk.handle = blk_h;
+        doc.block_records.add(blk).unwrap();
+
+        let mut xref_blk = BlockRecord::new("EXT_SITE");
+        xref_blk.handle = doc.allocate_handle();
+        xref_blk.flags.is_xref = true;
+        xref_blk.flags.is_xref_overlay = true;
+        xref_blk.xref_path = "missing_site_ref.dwg".to_string();
+        doc.block_records.add(xref_blk).unwrap();
+
+        // Live target entity
+        let target_line = Line::from_coords(0.0, 0.0, 0.0, 200.0, 0.0, 0.0);
+        let line_h = doc.add_entity(EntityType::Line(target_line)).unwrap();
+
+        // Live XRecord object
+        let mut xrec = XRecord::new();
+        let xrec_h = doc.allocate_handle();
+        xrec.handle = xrec_h;
+        doc.objects.insert(xrec_h, ObjectType::XRecord(xrec));
+
+        // Live INSERT with inline ATTRIB carrying XDATA 1005 -> line_h
+        let mut ins = Insert::new("TAG_BLK", Vector3::new(50.0, 50.0, 0.0));
+        let mut attr = AttributeEntity::new("MARK".to_string(), "A-01".to_string());
+        attr.insertion_point = Vector3::new(50.0, 52.0, 0.0);
+        let attr_h = doc.allocate_handle();
+        attr.common.handle = attr_h;
+        let mut attr_xd = ExtendedDataRecord::new("CADPEEK_LINK");
+        attr_xd.add_value(XDataValue::String("attrib-ref".into()));
+        attr_xd.add_value(XDataValue::Handle(line_h));
+        attr.common.extended_data.add_record(attr_xd);
+        ins.attributes.push(attr);
+        let _ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        // Entity carrying live XDATA 1005 handles to entity, layer, block_record, object, and inline ATTRIB
+        let mut carrier = Line::from_coords(10.0, 10.0, 0.0, 100.0, 10.0, 0.0);
+        let mut xd = ExtendedDataRecord::new("CADPEEK_LINK");
+        xd.add_value(XDataValue::Integer16(1));
+        xd.add_value(XDataValue::Handle(line_h));
+        xd.add_value(XDataValue::Handle(frozen_h));
+        xd.add_value(XDataValue::Handle(blk_h));
+        xd.add_value(XDataValue::Handle(xrec_h));
+        xd.add_value(XDataValue::Handle(attr_h));
+        carrier.common.extended_data.add_record(xd);
+        let carrier_h = doc.add_entity(EntityType::Line(carrier)).unwrap();
+
+        // Dimension with explicit ACAD DSTYLE override
+        let mut dim = DimensionAligned::default();
+        dim.first_point = Vector3::new(0.0, 0.0, 0.0);
+        dim.second_point = Vector3::new(200.0, 0.0, 0.0);
+        let mut dstyle_xd = ExtendedDataRecord::new("ACAD");
+        for v in [
+            XDataValue::String("DSTYLE".into()),
+            XDataValue::ControlString("{".into()),
+            XDataValue::Integer16(144),
+            XDataValue::Real(2.5),
+            XDataValue::ControlString("}".into()),
+        ] {
+            dstyle_xd.add_value(v);
+        }
+        dim.base.common.extended_data.add_record(dstyle_xd);
+        let dim_h = doc
+            .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim))))
+            .unwrap();
+
+        // PaperSpace entity to ensure multi-layout preservation
+        doc.add_entity_to_layout(
+            EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 50.0, 50.0, 0.0)),
+            "Layout1",
+        )
+        .unwrap();
+
+        DxfWriter::new(&doc).write_to_file(&src_dxf).unwrap();
+        DwgWriter::write_to_file(&src_dwg, &doc).unwrap();
+        let src_dxf_bytes = fs::read(&src_dxf).unwrap();
+        let src_dwg_bytes = fs::read(&src_dwg).unwrap();
+
+        let note1 = [ReviewAnnotation {
+            x: 20.0,
+            y: 20.0,
+            message: "PASS1_OK".into(),
+            radius: Some(4.0),
+            severity: Some("info".into()),
+        }];
+        let note2 = [ReviewAnnotation {
+            x: 60.0,
+            y: 20.0,
+            message: "PASS2_OK".into(),
+            radius: Some(4.0),
+            severity: Some("warning".into()),
+        }];
+
+        // Test all 3 core format paths: DXF->DXF, DWG->DWG, DWG->DXF (each with strict_lossless + pass2)
+        for (tag, src, ext) in [
+            ("dxf_to_dxf", &src_dxf, "dxf"),
+            ("dwg_to_dwg", &src_dwg, "dwg"),
+            ("dwg_to_dxf", &src_dwg, "dxf"),
+        ] {
+            let out1 = dir.path().join(format!("{tag}_p1.{ext}"));
+            let out2 = dir.path().join(format!("{tag}_p2.{ext}"));
+            let r1 = annotate_review_dxf_with_strict_opts(
+                src.to_str().unwrap(),
+                out1.to_str().unwrap(),
+                &note1,
+                false,
+                None,
+                "Model",
+                false,
+                false,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{tag} pass1 failed: {e}"));
+            assert!(!r1.degraded, "{tag} pass1 degraded: {:?}", r1.degraded_reasons);
+            assert!(r1.write_warnings.is_empty(), "{tag} pass1 warnings: {:?}", r1.write_warnings);
+
+            let r2 = annotate_review_dxf_with_strict_opts(
+                out1.to_str().unwrap(),
+                out2.to_str().unwrap(),
+                &note2,
+                false,
+                None,
+                "Model",
+                false,
+                false,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{tag} pass2 failed: {e}"));
+            assert!(!r2.degraded, "{tag} pass2 degraded: {:?}", r2.degraded_reasons);
+
+            let (reopened, _) = crate::load_cad_doc(&out2).unwrap();
+            assert_eq!(reopened.header.insertion_units, 6, "{tag} insertion_units");
+            assert!(reopened.app_ids.contains("CADPEEK_LINK"), "{tag} appid");
+            let lf = reopened.layers.get("ARCH_FROZEN").unwrap();
+            assert!(lf.is_frozen() && !lf.is_plottable && lf.color == Color::GREEN, "{tag} frozen layer");
+            let lo = reopened.layers.get("ARCH_OFF").unwrap();
+            assert!(lo.is_off() && lo.is_locked() && lo.color == Color::CYAN, "{tag} off layer");
+            let xr = reopened.block_records.get("EXT_SITE").unwrap();
+            assert!(xr.flags.is_xref && xr.flags.is_xref_overlay && xr.xref_path == "missing_site_ref.dwg", "{tag} xref");
+            let layouts = crate::collect_layouts(&reopened);
+            assert!(layouts.iter().any(|(n, _)| n.eq_ignore_ascii_case("Layout1")), "{tag} layout");
+            let carrier_re = reopened.get_entity(carrier_h).unwrap();
+            let rec_re = carrier_re
+                .common()
+                .extended_data
+                .get_record("CADPEEK_LINK")
+                .expect("carrier XDATA must survive");
+            assert_eq!(
+                rec_re.values,
+                vec![
+                    XDataValue::Integer16(1),
+                    XDataValue::Handle(line_h),
+                    XDataValue::Handle(frozen_h),
+                    XDataValue::Handle(blk_h),
+                    XDataValue::Handle(xrec_h),
+                    XDataValue::Handle(attr_h),
+                ],
+                "{tag} live 1005 handles must survive roundtrip"
+            );
+            let dim_re = match reopened.get_entity(dim_h).unwrap() {
+                EntityType::Dimension(d) => d,
+                other => panic!("{tag} expected dimension, got {:?}", crate::dxftype_name(other)),
+            };
+            let ov = crate::dimensions_scale::resolve_dim_style_overrides(&reopened, dim_re);
+            assert!(
+                ov.0.is_some_and(|v| (v - 2.5).abs() < 1e-9),
+                "{tag} DSTYLE dimlfac lost: {ov:?}"
+            );
+            assert_eq!(
+                reopened
+                    .entities()
+                    .filter(|e| matches!(e, EntityType::Text(t) if t.value == "PASS1_OK" || t.value == "PASS2_OK"))
+                    .count(),
+                2,
+                "{tag} both pass annotations must exist"
+            );
+        }
+
+        // Source files must remain byte-for-byte identical
+        assert_eq!(fs::read(&src_dxf).unwrap(), src_dxf_bytes);
+        assert_eq!(fs::read(&src_dwg).unwrap(), src_dwg_bytes);
+    }
+
+    #[test]
+    fn writeback_xdata_1005_dangling_handle_dwg_preserves_and_dxf_strict_refuses() {
+        use acadrust::tables::AppId;
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dwg = dir.path().join("dangling_1005.dwg");
+        let out_dwg = dir.path().join("out_strict.dwg");
+        let out_dxf_default = dir.path().join("out_default.dxf");
+        let out_dxf_strict = dir.path().join("out_strict.dxf");
+
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        let mut app = AppId::new("AcDbBlockRepETag");
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+        let mut xd = ExtendedDataRecord::new("AcDbBlockRepETag");
+        xd.add_value(XDataValue::Integer16(1));
+        xd.add_value(XDataValue::Integer32(88));
+        xd.add_value(XDataValue::Handle(acadrust::Handle::new(0x54B)));
+        line.common.extended_data.add_record(xd);
+        let line_h = doc.add_entity(EntityType::Line(line)).unwrap();
+        DwgWriter::write_to_file(&src_dwg, &doc).unwrap();
+        let src_bytes = fs::read(&src_dwg).unwrap();
+
+        let notes = [ReviewAnnotation {
+            x: 10.0,
+            y: 10.0,
+            message: "CHECK_1005".into(),
+            radius: Some(3.0),
+            severity: None,
+        }];
+
+        // 1. DWG -> DWG strict lossless preserves 0x54B verbatim
+        let dwg_res = annotate_review_dxf_with_strict_opts(
+            src_dwg.to_str().unwrap(),
+            out_dwg.to_str().unwrap(),
+            &notes,
+            false,
+            None,
+            "Model",
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!dwg_res.degraded);
+        let (re_dwg, _) = crate::load_cad_doc(&out_dwg).unwrap();
+        let xd_dwg = re_dwg
+            .get_entity(line_h)
+            .unwrap()
+            .common()
+            .extended_data
+            .get_record("AcDbBlockRepETag")
+            .unwrap();
+        assert_eq!(
+            xd_dwg.values[2],
+            XDataValue::Handle(acadrust::Handle::new(0x54B))
+        );
+
+        // 2. DWG -> DXF default succeeds with explicit dangling-handle diagnostic
+        let dxf_res = annotate_review_dxf_with_strict_opts(
+            src_dwg.to_str().unwrap(),
+            out_dxf_default.to_str().unwrap(),
+            &notes,
+            false,
+            None,
+            "Model",
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(dxf_res.degraded);
+        assert!(
+            dxf_res
+                .write_warnings
+                .iter()
+                .any(|w| w.contains("xdata_dangling_handle_zeroed") && w.contains("0x54B->0")),
+            "expected explicit 0x54B->0 diagnostic, got {:?}",
+            dxf_res.write_warnings
+        );
+
+        // 3. DWG -> DXF strict lossless refuses and preserves pre-existing target untouched
+        fs::write(&out_dxf_strict, b"PRE_EXISTING_TARGET").unwrap();
+        let err = annotate_review_dxf_with_strict_opts(
+            src_dwg.to_str().unwrap(),
+            out_dxf_strict.to_str().unwrap(),
+            &notes,
+            false,
+            None,
+            "Model",
+            false,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("LOSSY_WRITE_REFUSED:") && err.contains("0x54B->0"),
+            "unexpected strict refusal: {err}"
+        );
+        assert_eq!(fs::read(&out_dxf_strict).unwrap(), b"PRE_EXISTING_TARGET");
+        assert_eq!(fs::read(&src_dwg).unwrap(), src_bytes);
+        // Zero leftover temp files
+        let stray: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".cad-review-"))
+            .collect();
+        assert!(stray.is_empty(), "leftover temp files: {stray:?}");
+    }
+
+    #[test]
+    fn writeback_concurrent_same_target_preserves_integrity_and_cleans_tempfiles() {
+        use std::sync::{atomic::AtomicBool, Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_dxf = dir.path().join("concurrent_src.dxf");
+        let shared_out = dir.path().join("shared_target.dxf");
+
+        let mut doc = CadDocument::with_version(DxfVersion::AC1027);
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 100., 50., 0.)))
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&src_dxf).unwrap();
+        let orig_bytes = fs::read(&src_dxf).unwrap();
+        fs::write(&shared_out, b"OLD_SENTINEL").unwrap();
+
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::new();
+        for idx in 0..workers {
+            let b = Arc::clone(&barrier);
+            let src = src_dxf.clone();
+            let out = shared_out.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let notes = [ReviewAnnotation {
+                    x: 10.0 + idx as f64,
+                    y: 20.0,
+                    message: format!("WORKER-{idx}"),
+                    radius: Some(3.0),
+                    severity: None,
+                }];
+                if idx < 4 {
+                    // Normal concurrent writers racing on same target
+                    let res = annotate_review_dxf_with_strict_opts(
+                        src.to_str().unwrap(),
+                        out.to_str().unwrap(),
+                        &notes,
+                        false,
+                        None,
+                        "Model",
+                        false,
+                        false,
+                        true,
+                    );
+                    assert!(res.is_ok(), "worker {idx} failed: {res:?}");
+                } else if idx < 6 {
+                    // Pre-cancelled concurrent workers must fail cleanly without corrupting target
+                    let cancel = Arc::new(AtomicBool::new(true));
+                    let res = crate::mcp_stdio::with_request(Some(cancel), || {
+                        annotate_review_dxf_with_strict_opts(
+                            src.to_str().unwrap(),
+                            out.to_str().unwrap(),
+                            &notes,
+                            false,
+                            None,
+                            "Model",
+                            false,
+                            false,
+                            true,
+                        )
+                    });
+                    assert!(res.unwrap_err().starts_with("Cancelled"));
+                } else {
+                    // Contradictory strict+lossy workers must fail cleanly
+                    let res = annotate_review_dxf_with_strict_opts(
+                        src.to_str().unwrap(),
+                        out.to_str().unwrap(),
+                        &notes,
+                        false,
+                        None,
+                        "Model",
+                        false,
+                        true,
+                        true,
+                    );
+                    assert!(res.unwrap_err().starts_with("LOSSY_WRITE_REFUSED"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Final target must be a complete, valid DXF from one of workers 0..4
+        let (reloaded, probe) = crate::load_cad_doc(&shared_out).unwrap();
+        assert_eq!(probe.recovered_errors, 0);
+        assert_eq!(probe.skipped_records, 0);
+        let texts: Vec<String> = reloaded
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Text(t) if e.common().layer == "AI_REVIEW_NOTES" => Some(t.value.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 1, "expected exactly one winner's review text, got {texts:?}");
+        assert!(texts[0].starts_with("WORKER-"));
+        assert_eq!(fs::read(&src_dxf).unwrap(), orig_bytes);
+
+        let stray: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".cad-review-"))
+            .collect();
+        assert!(stray.is_empty(), "leftover temp files: {stray:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writeback_refuses_hardlink_and_symlink_to_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orig.dxf");
+        let hard = dir.path().join("orig_hardlink.dxf");
+        let sym = dir.path().join("orig_symlink.dxf");
+
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&src).unwrap();
+        let orig_bytes = fs::read(&src).unwrap();
+        fs::hard_link(&src, &hard).unwrap();
+        std::os::unix::fs::symlink(&src, &sym).unwrap();
+
+        let notes = [ReviewAnnotation {
+            x: 1.0,
+            y: 1.0,
+            message: "NO_OVERWRITE".into(),
+            radius: None,
+            severity: None,
+        }];
+        for alias in [&hard, &sym] {
+            let err = annotate_review_dxf_rs(
+                src.to_str().unwrap(),
+                alias.to_str().unwrap(),
+                &notes,
+                false,
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("Refusing to overwrite original CAD file"), "got: {err}");
+        }
+        assert_eq!(fs::read(&src).unwrap(), orig_bytes);
     }
 }

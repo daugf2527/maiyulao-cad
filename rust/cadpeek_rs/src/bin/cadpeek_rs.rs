@@ -20,7 +20,7 @@ use _rust_core::batch_frames::{
     split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
 use _rust_core::health_annotate::{
-    annotate_review_dxf_with_full_opts, compute_health_filtered_rs, compute_health_rs,
+    annotate_review_dxf_with_strict_opts, compute_health_filtered_rs, compute_health_rs,
     ReviewAnnotation,
 };
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
@@ -1268,6 +1268,9 @@ AI AGENT NOTES:
         /// Explicitly allow lossy DWG version upgrade or stripping non-encodable custom records when writing .dwg
         #[arg(long)]
         allow_lossy_dwg: bool,
+        /// Refuse publishing output (.dxf or .dwg) if readback detects any metadata, XDATA, handle, custom-record, or version loss
+        #[arg(long)]
+        strict_lossless: bool,
         /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
         #[arg(long)]
         context: Option<String>,
@@ -1556,6 +1559,11 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
         (
             "UNSUPPORTED_FORMAT",
             "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
+        )
+    } else if msg.contains("LOSSY_WRITE_REFUSED") {
+        (
+            "LOSSY_WRITE_REFUSED",
+            "Output would lose metadata, XDATA/handle fidelity, or custom records; write to .dwg (matching source version) or omit --strict-lossless to accept explicitly degraded output.",
         )
     } else if msg.contains("LOSSY_DWG_WRITE_REFUSED") {
         (
@@ -4855,6 +4863,7 @@ fn run() -> Result<(), String> {
             layout,
             no_rotate,
             allow_lossy_dwg,
+            strict_lossless,
             context,
             save_context,
             json,
@@ -4871,7 +4880,7 @@ fn run() -> Result<(), String> {
             for raw_note in &note {
                 all_notes.push(parse_review_note_arg(raw_note)?);
             }
-            let res = annotate_review_dxf_with_full_opts(
+            let res = annotate_review_dxf_with_strict_opts(
                 &file,
                 &out,
                 &all_notes,
@@ -4880,6 +4889,7 @@ fn run() -> Result<(), String> {
                 &layout,
                 !no_rotate,
                 allow_lossy_dwg,
+                strict_lossless,
             )?;
             if json {
                 let mut val = serde_json::to_value(&res)

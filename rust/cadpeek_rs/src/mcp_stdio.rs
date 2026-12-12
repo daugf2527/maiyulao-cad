@@ -13,7 +13,7 @@ use crate::domains::{
     aec, attach_axis_locations_to_json, enrich_audit_json_with_domain_filtered, mcad,
 };
 use crate::health_annotate::{
-    annotate_review_dxf_with_full_opts, compute_health_filtered_rs, compute_health_rs,
+    annotate_review_dxf_with_strict_opts, compute_health_filtered_rs, compute_health_rs,
     ReviewAnnotation,
 };
 use crate::pdf_export::export_pdf_impl_with_layers;
@@ -2544,6 +2544,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
     let no_rotate = opt_bool(args, "no_rotate", false);
     let include_audit = opt_bool(args, "include_audit", false);
     let allow_lossy_dwg = opt_bool(args, "allow_lossy_dwg", false);
+    let strict_lossless = opt_bool(args, "strict_lossless", false);
     let layer = opt_str(args, "layer");
 
     let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
@@ -2565,7 +2566,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
 
-    let res = annotate_review_dxf_with_full_opts(
+    let res = annotate_review_dxf_with_strict_opts(
         file,
         out,
         &all_notes,
@@ -2574,6 +2575,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         layout,
         !no_rotate,
         allow_lossy_dwg,
+        strict_lossless,
     )?;
     let mut val = serde_json::to_value(&res)
         .map_err(|e| format!("Failed serializing annotate result: {e}"))?;

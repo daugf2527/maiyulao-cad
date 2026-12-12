@@ -813,7 +813,7 @@ fn compute_health_json(
 }
 
 #[pyfunction]
-#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None, layout="auto", auto_rotate=true, allow_lossy_dwg=false))]
+#[pyo3(signature = (input_path, out_dxf_path, notes_json="[]", include_audit_anomalies=false, layer_name=None, layout="auto", auto_rotate=true, allow_lossy_dwg=false, strict_lossless=false))]
 #[allow(clippy::too_many_arguments)]
 fn annotate_review_dxf_json(
     py: Python<'_>,
@@ -825,6 +825,7 @@ fn annotate_review_dxf_json(
     layout: &str,
     auto_rotate: bool,
     allow_lossy_dwg: bool,
+    strict_lossless: bool,
 ) -> PyResult<String> {
     let trimmed = notes_json.trim();
     let notes: Vec<health_annotate::ReviewAnnotation> = if trimmed.is_empty() {
@@ -836,7 +837,7 @@ fn annotate_review_dxf_json(
     let layout_owned = layout.to_string();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            health_annotate::annotate_review_dxf_with_full_opts(
+            health_annotate::annotate_review_dxf_with_strict_opts(
                 &input_path,
                 &out_dxf_path,
                 &notes,
@@ -845,6 +846,7 @@ fn annotate_review_dxf_json(
                 &layout_owned,
                 auto_rotate,
                 allow_lossy_dwg,
+                strict_lossless,
             )
         }));
         match res {

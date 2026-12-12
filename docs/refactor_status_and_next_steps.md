@@ -2,7 +2,7 @@
 
 2026-12-12 · 11.1.0 · Linux 本地调试构建
 
-**第一阶段（远端整合 + 冻结同版本 + 全量本地集成回归）已完成。** 已在本地分支 `refactor/phase1-integration-baseline`（暂未推送）完成工作区保护性提交并合并 `origin/main`（`3fc5622`），统一调试版 CLI 与 editable PyO3 源码哈希 `src_hash = 0938f052f06f8c12...`，全部 Rust（310/310）、Python/PyO3（289 passed, 1 skipped）、Node（5/5）、架构/版本门禁、定向 13/13 与公开评估 `ci_gate.py`（L1–L3 / T4–T6）已同版本通过，详见[阶段总记录](engineering_refactor_progress.md)。下一步进入第二阶段（写回与数据保真）。
+**第一阶段（远端整合 + 冻结同版本 + 全量本地集成回归）与第二阶段（写回与数据保真）已完成。** 已在本地分支 `refactor/phase1-integration-baseline`（暂未推送）完成两阶段提交与全项回归，详见[阶段总记录](engineering_refactor_progress.md)与[批注写回](refactor_writeback.md)。下一步进入第三阶段（内存分配归因、共享对象计费、并发压力与解码取消）。
 
 ## 一、从输入到输出
 
@@ -30,7 +30,7 @@
 | B13 | MTEXT 复用上游样式段，色彩、字号和标签画布已核对，24 项专项 Rust 测试通过 | 位图仍过滤低于 1.5 像素的小字，BigFont、复杂文字和真实字形对照待补 |
 | R10 | 新增共享工作区预估、Linux 地址空间及 cgroup 余量检查、瓦片取消、缓存容量与延迟视图估重。公开大图三档限额各三次均返回 RESOURCE_LIMIT | 未覆盖所有分配点，最新缓存和瓦片改动需集成复验。工作区额度不能代替进程硬限制 |
 | R12 | 同一慢图 5 视口、8 曲面，展开 40 次降至 8 次，1,976 条查询逐字节相同，单轮 39.15 秒降至 9.31 秒 | 该图仍报告 loops_incomplete 和 degraded，不能据此认定量算完整 |
-| C10 | 批注同目录暂存、回读、核对源文件和取消后再替换。公开 15 张 DWG 两格式及二次写回累计 60 次，原图哈希未变 | 已定位一处 DXF 扩展数据句柄丢失。插件重叠匹配、无图元诊断、领域解耦、外部 CAD 验收未完成 |
+| C10 | 已定位 `title_block-iso.dwg` 0x54B 为源图悬空句柄（350/351 活跃 1005 全保留）；回读覆盖图层属性、非缓存对象、ATTRIB/object XDATA 与 `proxy_format_substitutions`；全链路落地 `--strict-lossless`（`LOSSY_WRITE_REFUSED`）；补齐三条格式路径、15 图矩阵、并发同目标、取消、硬/软链保护测试 | 插件重叠匹配、无图元诊断、领域解耦（第五阶段）与外部 CAD 验收（第六阶段）待完成 |
 | C11 | 共用类型映射、画布与统计和目录 CSV 写出。两构建 11 份 CSV 文件逐字节一致 | 仍使用单处已有转义，待可用时评估 csv 库。孤立 CR、取消发布和跨平台兼容需复核 |
 | V00 | 第一阶段本地同版本集成回归已完成（Rust 310/310、PyO3/pytest 289 passed / 1 skipped、Node 5/5、架构与版本门禁、定向 13/13、公开 `ci_gate.py` 全过），修复 4 处门禁/测试滞后 | Release LTO 体积、跨平台 CI（macOS/Windows）、独立实图真值与发布前全库复验待后续阶段完成 |
 
