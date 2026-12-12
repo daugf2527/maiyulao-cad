@@ -23,13 +23,13 @@ use super::{
 };
 use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
 use crate::hatch_table::{
-    build_var_width_quads, extract_mtext_inline_aci, fit_table_cell_lines,
+    build_var_width_quads, fit_table_cell_lines,
     generate_hatch_pattern_segments, MergedTableLayout,
 };
 use crate::render::{
     append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
     effective_text_rot, is_renderable_ps_viewport,
-    viewport_model_to_paper_mat, wrap_mtext_lines_with_ctx, Mat2D,
+    viewport_model_to_paper_mat, Mat2D,
 };
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline, compute_block_bboxes,
@@ -37,14 +37,13 @@ use crate::{
     compute_smart_bbox_with_stats,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
     expand_insert_boxes_for_smart_bbox, insert_xclip_box_wcs, is_finite_box, ocs_xy,
-    parse_mtext_leading_hw, resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
+    resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
 };
 use acadrust::entities::hatch::HatchStyleType;
-use acadrust::entities::mtext::AttachmentPoint;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
@@ -761,6 +760,7 @@ struct RichBuildCtx<'a> {
     complex_linetypes: HashMap<String, &'a LineType>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
+    layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
     /// (`1.0` in ModelSpace and when `PSLTSCALE == 1`). Block `INSERT` scaling never
@@ -2190,14 +2190,9 @@ impl<'a> RichBuildCtx<'a> {
             }
             EntityType::Arc(ar) => {
                 let r = ar.radius.abs();
-                let raw_diff = ar.end_angle - ar.start_angle;
-                let mut sweep = raw_diff.rem_euclid(TAU);
-                if sweep < 1e-6 {
-                    if raw_diff.abs() < 1e-4 {
-                        return;
-                    }
-                    sweep = TAU;
-                }
+                let Some(sweep) = crate::transform::positive_sweep(ar.start_angle, ar.end_angle) else {
+                    return;
+                };
                 let arc_px = r * sweep * px_scale;
                 if self.subpixel_cull && arc_px < 0.3 {
                     return;
@@ -2227,32 +2222,18 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Ellipse(el) => {
-                let a_len = el.major_axis.x.hypot(el.major_axis.y);
-                if a_len < 1e-9 {
+                let Some(arc) = crate::transform::Mat4::IDENTITY.project_ellipse(el) else {
                     return;
-                }
-                let b_len = a_len * el.minor_axis_ratio.abs();
-                let rot = el.major_axis.y.atan2(el.major_axis.x);
-                let (cr, sr) = (rot.cos(), rot.sin());
-                let mut sweep = el.end_parameter - el.start_parameter;
-                if sweep <= 1e-9 {
-                    sweep += TAU;
-                }
-                let steps = (((a_len * sweep * px_scale) / 3.0).ceil() as usize).clamp(12, 72);
-                let minor_sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
-                let mut pts = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
-                    let lx = a_len * t.cos();
-                    let ly = minor_sign * b_len * t.sin();
-                    let wx = el.center.x + lx * cr - ly * sr;
-                    let wy = el.center.y + lx * sr + ly * cr;
-                    let (mx, my) = mat.apply(wx, wy);
-                    pts.push([mx, my]);
-                }
+                };
+                let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
+                let steps = ((radius * arc.sweep * px_scale / 3.0).ceil() as usize).clamp(12, 72);
+                let pts = arc.samples(steps, !arc.full()).map(|(x, y)| {
+                    let (mx, my) = mat.apply(x, y);
+                    [mx, my]
+                }).collect();
                 self.emit_polyline_with_linetype(
                     pts,
-                    (sweep - TAU).abs() < 1e-3,
+                    arc.full(),
                     style_id,
                     &lt_name,
                     c.linetype_scale,
@@ -3063,110 +3044,58 @@ impl<'a> RichBuildCtx<'a> {
                     m.common.xdictionary_handle,
                     &sfont,
                 );
-                let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&m.value));
-                let raw = field_txt
-                    .unwrap_or_else(|| self.decode_ctx.decode_text(&m.value, &sfont));
+                let raw = field_txt.as_deref().unwrap_or(&m.value);
                 let (base_wf, base_h) =
                     resolve_style_wf_h(&self.text_styles, &m.style, None, m.height, 0.78);
-                let (h_eff, wf) = parse_mtext_leading_hw(&raw, base_h, base_wf);
-
-                let mtext_style = if let Some(aci) = extract_mtext_inline_aci(&raw) {
-                    let oc = match aci {
-                        0 => Color::ByBlock,
-                        256 => Color::ByLayer,
-                        idx => Color::from_index(idx),
-                    };
-                    let mc =
-                        resolve_entity_color(oc, &eff_layer_lower, self.layer_states, parent_color);
-                    self.styles.intern(StyleEntry {
-                        layer_name: eff_layer.clone(),
-                        color: mc,
-                        alpha: alpha_u8,
-                        lineweight_mm_x100: lw_mm_x100,
-                        linetype_name: "continuous".to_string(),
-                        linetype_scale_x1000: 1000,
-                    })
-                } else {
-                    style_id
-                };
-
-                let lines = wrap_mtext_lines_with_ctx(
-                    &self.decode_ctx,
-                    &sfont,
-                    &raw,
-                    h_eff,
-                    wf,
-                    m.rectangle_width,
-                );
-                if lines.is_empty() {
+                let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
+                let layout = super::text_layout::layout(m, &decoded, base_h, base_wf, self.layout_font);
+                if layout.incomplete {
+                    self.note_unsupported("MTEXT_RUN_LIMIT");
                     return;
                 }
-                let (align_x, v_mode) = match m.attachment_point {
-                    AttachmentPoint::TopLeft => (0.0f32, 0u8),
-                    AttachmentPoint::TopCenter => (0.5f32, 0u8),
-                    AttachmentPoint::TopRight => (1.0f32, 0u8),
-                    AttachmentPoint::MiddleLeft => (0.0f32, 1u8),
-                    AttachmentPoint::MiddleCenter => (0.5f32, 1u8),
-                    AttachmentPoint::MiddleRight => (1.0f32, 1u8),
-                    AttachmentPoint::BottomLeft => (0.0f32, 2u8),
-                    AttachmentPoint::BottomCenter => (0.5f32, 2u8),
-                    AttachmentPoint::BottomRight => (1.0f32, 2u8),
-                };
-                let h_world = h_eff * mat_scale;
-                let sp_fac = if m.line_spacing_factor.is_finite() && m.line_spacing_factor > 0.1 {
-                    m.line_spacing_factor.clamp(0.5, 3.0)
-                } else {
-                    1.0
-                };
-                let line_step = h_eff * 1.48 * sp_fac;
-                let n_lines = lines.len() as f64;
-                let cr = m.rotation.cos();
-                let sr = m.rotation.sin();
-                let mrot = effective_text_rot(m.rotation, m.normal.z, &mat);
+                let rotation = m.dwg_x_direction
+                    .filter(|dir| dir.x.abs() + dir.y.abs() > 1e-12)
+                    .map_or(m.rotation, |dir| dir.y.atan2(dir.x));
+                let (sr, cr) = rotation.sin_cos();
+                let mrot = effective_text_rot(rotation, m.normal.z, &mat);
                 let (pf, bf) = self.style_font_pair(&m.style);
-                let grp = if lines.len() > 1 {
+                let grp = (layout.runs.len() > 1).then(|| {
                     self.next_label_group = self.next_label_group.wrapping_add(1);
-                    Some(self.next_label_group)
-                } else {
-                    None
-                };
-                let full_text = if grp.is_some() {
-                    Some(self.decode_ctx.strip_mtext(&raw, ""))
-                } else {
-                    None
-                };
+                    self.next_label_group
+                });
+                let mut full_text = grp.map(|_| crate::decode_ctx::DocDecodeCtx::plain_mtext(&decoded));
                 let orig_anchor = mat.apply(m.insertion_point.x, m.insertion_point.y);
-                for (li, line) in lines.iter().enumerate() {
-                    let local_dy = match v_mode {
-                        0 => -((li as f64) + 0.5) * line_step,
-                        1 => ((n_lines - 1.0) * 0.5 - (li as f64)) * line_step,
-                        _ => ((n_lines - 1.0) - (li as f64) + 0.5) * line_step,
+                for (i, run) in layout.runs.into_iter().enumerate() {
+                    let style = if let Some(color) = run.color() {
+                        let color = resolve_entity_color(color, &eff_layer_lower, eff_layer_states, parent_color);
+                        self.styles.intern_ref(&eff_layer, color, alpha_u8, lw_mm_x100, "continuous", 1000)
+                    } else {
+                        style_id
                     };
-                    let lx = m.insertion_point.x - local_dy * sr;
-                    let ly = m.insertion_point.y + local_dy * cr;
-                    let (wx, wy) = mat.apply(lx, ly);
+                    let (wx, wy) = mat.apply(
+                        m.insertion_point.x + run.x * cr - run.y * sr,
+                        m.insertion_point.y + run.x * sr + run.y * cr,
+                    );
+                    let primary_font = run.properties.font.as_ref()
+                        .map(|f| &f.name).filter(|s| !s.is_empty()).unwrap_or(&pf).clone();
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                        text: line.clone(),
+                        text: run.text,
                         anchor_world: [wx, wy],
-                        height_world: h_world,
-                        width_factor: wf,
+                        height_world: run.height * mat_scale,
+                        width_factor: run.width,
                         rotation_rad: mrot,
-                        align_x,
-                        align_y: 0.5,
-                        underlined,
-                        primary_font: pf.clone(),
+                        align_x: 0.0,
+                        align_y: 0.0,
+                        underlined: run.properties.underline(),
+                        primary_font,
                         big_font: bf.clone(),
                         etype: "MTEXT",
                         handle: handle_hex(),
                         is_label: true,
                         label_group: grp,
-                        group_full_text: if li == 0 { full_text.clone() } else { None },
-                        group_anchor_world: if li == 0 && grp.is_some() {
-                            Some([orig_anchor.0, orig_anchor.1])
-                        } else {
-                            None
-                        },
-                        style: mtext_style,
+                        group_full_text: full_text.take(),
+                        group_anchor_world: (i == 0 && grp.is_some()).then_some([orig_anchor.0, orig_anchor.1]),
+                        style,
                         clip_id,
                     })));
                 }
@@ -4132,6 +4061,17 @@ pub fn build_rich_scene_ir_prepared<'a>(
     prepared: &'a PreparedLayout<'a>,
     opts: &RichBuildOptions,
 ) -> RichSceneIR {
+    let font = crate::render::load_font(None);
+    build_rich_scene_ir_prepared_with_font(doc, parent_path, prepared, opts, font.as_deref())
+}
+
+pub(crate) fn build_rich_scene_ir_prepared_with_font<'a>(
+    doc: &'a CadDocument,
+    parent_path: &'a Path,
+    prepared: &'a PreparedLayout<'a>,
+    opts: &RichBuildOptions,
+    layout_font: Option<&'a crate::lazy_font::LazyFont>,
+) -> RichSceneIR {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(parent_path));
     let used_draworder = prepared.sort_index.get(prepared.block_record_handle).is_some();
     let (linetypes, lt_by_handle) = build_linetype_tables(doc);
@@ -4173,6 +4113,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
         complex_linetypes,
         merged_linetypes: linetypes,
         shx_reg,
+        layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
         vp_frozen_layers: HashSet::new(),

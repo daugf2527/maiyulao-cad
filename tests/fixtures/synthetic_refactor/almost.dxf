@@ -1,0 +1,56 @@
+  0
+SECTION
+  2
+HEADER
+  9
+$ACADVER
+  1
+AC1015
+  9
+$INSUNITS
+ 70
+6
+  0
+ENDSEC
+  0
+SECTION
+  2
+ENTITIES
+  0
+ELLIPSE
+  5
+20
+100
+AcDbEntity
+  8
+0
+100
+AcDbEllipse
+ 10
+0
+ 20
+0
+ 30
+0
+ 11
+1000000.0
+ 21
+0
+ 31
+0
+210
+0
+220
+0
+230
+1
+ 40
+0.5
+ 41
+0
+ 42
+6.283135307179586
+  0
+ENDSEC
+  0
+EOF

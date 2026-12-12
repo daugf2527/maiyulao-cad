@@ -8,6 +8,7 @@ description = "Pure domain-agnostic CAD geometry, SE(3) transforms, analytic cur
 
 [dependencies]
 acadrust = { workspace = true }
+kurbo = "0.13.1"
 regex = "1"
 rstar = "0.14"
 serde = { version = "1", features = ["derive"] }

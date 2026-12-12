@@ -79,6 +79,8 @@ def p_determinism(f):
         for i in range(3):
             env = dict(os.environ, RAYON_NUM_THREADS=str([1, 16, 4][i]))
             r = safe_run([B, *args, "--json"], timeout=300, env=env)
+            if r["rc"] != 0 or not r["out"] or json.loads(r["out"]).get("ok") is False:
+                raise RuntimeError(f"{name}: invalid response rc={r['rc']}, threads={env['RAYON_NUM_THREADS']}")
             outs.append(r["out"])
         if len(set(outs)) == 1:
             res[name] = "identical"
@@ -310,6 +312,8 @@ PROBES = {"determinism": (p_determinism, dict(n=30, max_kb=1500)), "paginate": (
 if __name__ == "__main__":
     name = sys.argv[1]
     fn, sel = PROBES[name]
+    if name == "determinism" and os.environ.get("EVAL_SET", "public") == "public":
+        sel = {}  # size filters only apply to private sampling, never to the public gate
     files = sample_files(**sel)
     jobs = int(os.environ.get("JOBS", "4"))
     tag = os.environ.get("EVAL_SET", "public")

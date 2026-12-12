@@ -47,20 +47,7 @@ pub struct DrawingScaleContext {
 impl DrawingScaleContext {
     /// Conversion factor from `$INSUNITS` code to millimeters (`None` for unitless/unknown).
     pub fn insunits_scale_to_mm(code: i16) -> Option<f64> {
-        match code {
-            1 => Some(25.4),           // Inches
-            2 => Some(304.8),          // Feet
-            3 => Some(1_609_344.0),    // Miles
-            4 => Some(1.0),            // Millimeters
-            5 => Some(10.0),           // Centimeters
-            6 => Some(1000.0),         // Meters
-            7 => Some(1_000_000.0),    // Kilometers
-            8 => Some(0.0000254),      // Microinches
-            9 => Some(0.0254),         // Mils
-            10 => Some(914.4),         // Yards
-            14 => Some(100.0),         // Decimeters
-            _ => None,
-        }
+        cad_plugin_api::rule_pack::insertion_unit(code).map(|(_, _, m)| m * 1000.0)
     }
 
     pub fn from_span_and_texts(

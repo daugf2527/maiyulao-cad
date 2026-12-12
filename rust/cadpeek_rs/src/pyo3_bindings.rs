@@ -9,6 +9,50 @@ use std::sync::Arc;
 
 use crate::*;
 
+// Do not configure or implicitly initialize the embedding application's global
+// Rayon pool. Child processes created by fork cannot reuse the parent's threads.
+fn check_process() -> Result<(), String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static OWNER: AtomicU32 = AtomicU32::new(0);
+    let pid = std::process::id();
+    match OWNER.compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed) {
+        Err(parent) if parent != pid => Err(
+            "CAD worker threads cannot survive fork. Start a fresh process with spawn.".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn compute(
+    py: Python<'_>,
+    run: impl FnOnce() -> Result<String, String> + Send,
+) -> Result<String, String> {
+    static POOL: std::sync::OnceLock<Result<rayon::ThreadPool, String>> = std::sync::OnceLock::new();
+    py.allow_threads(move || {
+        check_process()?;
+        let pool = POOL.get_or_init(|| {
+            let threads = match std::env::var("CADPEEK_PYTHON_THREADS") {
+                Ok(raw) => raw.trim().parse::<usize>().ok()
+                    .filter(|n| (1..=rayon::max_num_threads()).contains(n))
+                    .ok_or_else(|| "Invalid CADPEEK_PYTHON_THREADS".to_owned())?,
+                Err(std::env::VarError::NotPresent) =>
+                    std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4),
+                Err(_) => return Err("Invalid CADPEEK_PYTHON_THREADS".into()),
+            };
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(8 * 1024 * 1024)
+                .thread_name(|i| format!("cadpeek-py-{i}"))
+                .build()
+                .map_err(|e| format!("CAD Python pool initialization failed: {e}"))?;
+            crate::cad_trace!("runtime.python_pool", "threads" => pool.current_num_threads());
+            Ok(pool)
+        }).as_ref().map_err(Clone::clone)?;
+        let context = crate::mcp_stdio::RequestContext::capture();
+        pool.install(move || context.run(run))
+    })
+}
+
 fn map_err(e: String) -> PyErr {
     if e.starts_with("FileNotFound:") {
         PyFileNotFoundError::new_err(e)
@@ -52,7 +96,7 @@ fn build_git_head() -> &'static str {
 
 #[pyfunction]
 fn probe_file(py: Python<'_>, path: String) -> PyResult<String> {
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let (_doc, probe) = load_cad_doc(Path::new(&path))?;
         serde_json::to_string(&probe).map_err(|e| e.to_string())
     });
@@ -69,7 +113,7 @@ fn inspect_file(
     include_occluded: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = inspect_impl_with_opts(&path, &layout_owned, auto_rotate, include_occluded)?;
         let vis = res.visible_entities;
         let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
@@ -98,7 +142,7 @@ fn stats_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let unit_owned = unit.clone();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = stats_impl_with_all_opts(
             &path,
             &layout_owned,
@@ -121,13 +165,15 @@ fn stats_file(
 }
 
 #[pyfunction]
-fn clear_cache(py: Python<'_>) {
+fn clear_cache(py: Python<'_>) -> PyResult<()> {
+    check_process().map_err(map_err)?;
     // Release Python GIL before acquiring global cache mutexes and trimming allocator arenas.
     py.allow_threads(|| {
         clear_cad_doc_cache();
         render::clear_font_caches();
         scene_ir::clear_scene_cache();
     });
+    Ok(())
 }
 
 #[pyfunction]
@@ -148,7 +194,7 @@ fn render_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             render::render_file_ex(
                 &path,
@@ -194,7 +240,7 @@ fn export_pdf_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             pdf_export::export_pdf_impl(
                 &path,
@@ -235,7 +281,7 @@ fn frames_file(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             topology::frames_impl(
                 &path,
@@ -267,7 +313,7 @@ fn audit_file(
     gap_tol: Option<f64>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| match gap_tol {
             Some(gt) => topology::audit_impl_ex(&path, &layout_owned, auto_rotate, gt),
             None => topology::audit_impl(&path, &layout_owned, auto_rotate),
@@ -296,7 +342,7 @@ fn diff_files(
     auto_align: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             topology::diff_impl_opts(
                 &path_a,
@@ -346,7 +392,7 @@ fn generate_tiles_json(
             parsed_gcps.push(tiles::parse_gcp_arg(&raw).map_err(map_err)?);
         }
     }
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             tiles::generate_tiles_with_opts_rs(
                 &path,
@@ -391,7 +437,7 @@ fn match_symbol_json(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let layer_vec = layers.unwrap_or_default();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             symbol_match::match_symbol_file_rs(
                 &path,
@@ -426,7 +472,7 @@ fn export_frames_cad_json(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let fmt_owned = cad_format.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             batch_frames::export_frames_unified_with_cad_rs(
                 &path,
@@ -462,7 +508,7 @@ fn axes_json(
     auto_rotate: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             domains::aec::extract_axis_grid_rs(&path, &layout_owned, auto_rotate)
         }));
@@ -484,7 +530,7 @@ fn cross_check_json(
     auto_rotate: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             domains::aec::cross_check_schedule_rs(&path, &layout_owned, auto_rotate)
         }));
@@ -513,7 +559,7 @@ fn overlay_check_json(
     let layout_owned = layout.to_string();
     let bl = base_layers.unwrap_or_default();
     let ol = other_layers.unwrap_or_default();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             domains::aec::overlay_check_rs(&files, &layout_owned, auto_rotate, &bl, &ol, clash_tol, limit)
         }));
@@ -535,7 +581,7 @@ fn pmi_json(
     auto_rotate: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             domains::mcad::extract_pmi_rs(&path, &layout_owned, auto_rotate)
         }));
@@ -557,7 +603,7 @@ fn detect_frames_json(
     auto_rotate: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             batch_frames::detect_frames_rs(&path, &layout_owned, auto_rotate)
         }));
@@ -589,7 +635,7 @@ fn split_frames_json(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             batch_frames::split_frames_export_rs(
                 &path,
@@ -626,7 +672,7 @@ fn batch_catalog_json(
     max_files: Option<usize>,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             batch_frames::batch_catalog_rs(
                 &input_dir,
@@ -655,7 +701,7 @@ fn search_catalog_json(
     is_regex: bool,
     limit: usize,
 ) -> PyResult<String> {
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             batch_frames::search_catalog_rs(&catalog_dir, &query, is_regex, limit)
         }));
@@ -684,7 +730,7 @@ fn export_svg_json(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let theme_owned = theme.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             svg_labels::export_svg_rs(
                 &path,
@@ -722,7 +768,7 @@ fn export_labels_json(
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
     let rb = [rendered_bbox.0, rendered_bbox.1, rendered_bbox.2, rendered_bbox.3];
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             svg_labels::export_labels_json_rs(
                 &path,
@@ -753,7 +799,7 @@ fn compute_health_json(
     auto_rotate: bool,
 ) -> PyResult<String> {
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             health_annotate::compute_health_rs(&path, &layout_owned, auto_rotate)
         }));
@@ -788,7 +834,7 @@ fn annotate_review_dxf_json(
             .map_err(|e| PyValueError::new_err(format!("Invalid notes_json: {e}")))?
     };
     let layout_owned = layout.to_string();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             health_annotate::annotate_review_dxf_with_full_opts(
                 &input_path,
@@ -838,7 +884,7 @@ fn query_file(
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let layer_vec = layers.unwrap_or_default();
     let type_vec = types.unwrap_or_default();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             scene_ir::query_scene_entities_rs_with_text_paged_opts(
                 &path,
@@ -887,7 +933,7 @@ fn block_instances_file(
     }
     let layout_owned = layout.to_string();
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             scene_ir::list_block_instances_rs_paged(
                 &path,
@@ -941,7 +987,7 @@ fn loops_file(
     let layer_vec = layers.unwrap_or_default();
     let bb = bbox.map(|b| [b.0, b.1, b.2, b.3]);
     let unit_owned = unit.clone();
-    let out = py.allow_threads(|| {
+    let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
             scene_ir::extract_closed_loops_rs_with_all_opts(
                 &path,

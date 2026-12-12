@@ -36,15 +36,12 @@ pub(crate) fn parse_explicit_unit_to_meters(unit: Option<&str>) -> Result<Option
     let u = raw.trim().to_ascii_lowercase();
     match u.as_str() {
         "" | "auto" => Ok(None),
-        "mm" | "millimeter" | "millimeters" => Ok(Some(0.001)),
-        "cm" | "centimeter" | "centimeters" => Ok(Some(0.01)),
-        "m" | "meter" | "meters" => Ok(Some(1.0)),
-        "in" | "inch" | "inches" => Ok(Some(0.0254)),
-        "ft" | "foot" | "feet" => Ok(Some(0.3048)),
-        _ => Err(format!(
-            "InvalidUnit: unsupported --unit '{}', expected auto|mm|cm|m|in|ft",
-            raw
-        )),
+        _ => cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit")
+            .map(|factor| Some(factor.len_to_m))
+            .ok_or_else(|| format!(
+                "InvalidUnit: unsupported --unit '{}', expected auto|mm|cm|m|in|ft",
+                raw
+            )),
     }
 }
 
@@ -271,39 +268,7 @@ pub fn stats_impl_with_all_opts(
                 | "POINT"
                 | "STITCHED_TOKEN"
         ) {
-            if let Some(nb) = norm_region {
-                let fully_inside = ent.bbox[0] >= nb[0]
-                    && ent.bbox[1] >= nb[1]
-                    && ent.bbox[2] <= nb[2]
-                    && ent.bbox[3] <= nb[3];
-                if fully_inside || ent.points.len() < 2 {
-                    ent.length
-                } else {
-                    // Geometrically clip the polyline/boundary to the query `--bbox` so a long pipe
-                    // grazing a small room never adds its entire out-of-box length to the room total.
-                    let box_contour: [[f64; 2]; 4] = [
-                        [nb[0], nb[1]],
-                        [nb[2], nb[1]],
-                        [nb[2], nb[3]],
-                        [nb[0], nb[3]],
-                    ];
-                    let mut pts = ent.points.clone();
-                    if ent.closed && pts.len() >= 3 && pts.first() != pts.last() {
-                        pts.push(pts[0]);
-                    }
-                    let chains = crate::scene_ir::clip_open_polyline_by_contour(&pts, &box_contour);
-                    chains
-                        .iter()
-                        .map(|c| {
-                            c.windows(2)
-                                .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
-                                .sum::<f64>()
-                        })
-                        .sum()
-                }
-            } else {
-                ent.length
-            }
+            norm_region.map_or(ent.length, |nb| crate::scene_ir::length_in_rect(ent, nb))
         } else {
             0.0
         };

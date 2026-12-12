@@ -200,6 +200,8 @@ pub struct BatchCatalogOutcome {
     pub catalog_json_path: String,
     pub catalog_csv_path: String,
     pub catalog_jsonl_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_graph: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2470,20 +2472,24 @@ fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
     recursive: bool,
+    exclude: Option<&Path>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
     let entries = fs::read_dir(cur)
         .map_err(|e| format!("Failed reading directory {}: {e}", cur.display()))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        crate::cache_version::check_cancelled()?;
+        let entry = entry.map_err(|e| format!("Failed reading entry in {}: {e}", cur.display()))?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+        let ft = entry.file_type().map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
         if ft.is_dir() {
             if recursive && !should_skip_dir_name(&name_str) {
-                collect_cad_files_walk(root, &path, recursive, out)?;
+                if exclude.is_some_and(|dir| path.canonicalize().as_deref().ok() == Some(dir)) {
+                    continue;
+                }
+                collect_cad_files_walk(root, &path, recursive, exclude, out)?;
             }
             continue;
         }
@@ -2509,6 +2515,7 @@ fn collect_cad_files_walk(
 
 fn discover_cad_files(
     input_dir: &str,
+    out_root: &Path,
     recursive: bool,
     max_files: Option<usize>,
 ) -> Result<Vec<(String, PathBuf)>, String> {
@@ -2517,7 +2524,8 @@ fn discover_cad_files(
         return Err(format!("Input directory does not exist: {input_dir}"));
     }
     let mut files = Vec::new();
-    collect_cad_files_walk(root, root, recursive, &mut files)?;
+    let exclude = out_root.canonicalize().ok().filter(|p| root.canonicalize().as_ref().ok() != Some(p));
+    collect_cad_files_walk(root, root, recursive, exclude.as_deref(), &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     if let Some(limit) = max_files {
         files.truncate(limit);
@@ -2525,54 +2533,8 @@ fn discover_cad_files(
     Ok(files)
 }
 
-fn csv_escape(field: &str) -> String {
-    let cleaned = field.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    if cleaned.contains(',') || cleaned.contains('"') {
-        format!("\"{}\"", cleaned.replace('"', "\"\""))
-    } else {
-        cleaned
-    }
-}
-
-fn format_csv_row(fields: &[String]) -> String {
-    fields
-        .iter()
-        .map(|f| csv_escape(f))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn render_catalog_csv(entries: &[CatalogEntry]) -> String {
-    let mut out = String::from("\u{FEFF}");
-    out.push_str(
-        "index,filename,rel_path,drawing_no,drawing_title,project,designer,checker,reviewer,date,scale,entity_count,text_count,table_count,needs_fallback\r\n",
-    );
-    for e in entries {
-        let tb = e.title_block.as_ref();
-        let [drawing_no, drawing_title, project, designer, checker, reviewer, date, scale] =
-            extract_tb_csv_roles(tb);
-        let row = [
-            e.index.to_string(),
-            e.file_name.clone(),
-            e.rel_path.clone(),
-            drawing_no,
-            drawing_title,
-            project,
-            designer,
-            checker,
-            reviewer,
-            date,
-            scale,
-            e.visible_entities.to_string(),
-            e.text_count.to_string(),
-            e.table_count.to_string(),
-            if e.needs_oda_fallback { "true" } else { "false" }.to_string(),
-        ];
-        out.push_str(&format_csv_row(&row));
-        out.push_str("\r\n");
-    }
-    out
-}
+mod csv_export;
+pub use csv_export::write_stats_csv;
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
@@ -2742,13 +2704,16 @@ fn build_search_record(
     }
 }
 
+type CatalogRow = (CatalogEntry, CatalogSearchRecord, Option<cad_sidecar::project_graph::SheetSummary>);
+
 fn process_single_catalog_file(
     idx: usize,
     rel_path: &str,
     path: &Path,
     layout_arg: &str,
     auto_rotate: bool,
-) -> (CatalogEntry, CatalogSearchRecord) {
+    with_graph: bool,
+) -> CatalogRow {
     let file_str = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
@@ -2758,21 +2723,24 @@ fn process_single_catalog_file(
         .map(|m| ((m.len() as f64 / 1024.0) * 100.0).round() / 100.0)
         .unwrap_or(0.0);
 
-    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(InspectOutput, usize), String> {
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+        crate::cache_version::check_cancelled()?;
         let (doc, probe) = load_cad_doc(path)?;
         let inspect = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)?;
         let frame_count = detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate)
             .map(|f| f.frame_count)
             .unwrap_or(if inspect.bbox.is_some() { 1 } else { 0 });
         let vis = inspect.visible_entities;
+        crate::cache_version::check_cancelled()?;
+        let summary = with_graph.then(|| cad_sidecar::project_graph::SheetSummary::from_document(rel_path, &doc));
         drop(doc);
         maybe_trim_heap(vis);
-        Ok((inspect, frame_count))
+        Ok((inspect, frame_count, summary))
     }));
 
     let elapsed_ms: u64 = 0;
     match res {
-        Ok(Ok((inspect, frame_count))) => {
+        Ok(Ok((inspect, frame_count, summary))) => {
             let mut table_titles: Vec<String> = Vec::new();
             for gt in &inspect.grid_tables {
                 if let Some(t) = &gt.table_title {
@@ -2825,7 +2793,7 @@ fn process_single_catalog_file(
                 elapsed_ms,
                 keywords: build_keywords_for_inspect(&inspect),
             };
-            (entry, search_rec)
+            (entry, search_rec, summary)
         }
         Ok(Err(err_msg)) => {
             let entry = CatalogEntry {
@@ -2861,7 +2829,7 @@ fn process_single_catalog_file(
                 design_notes: Vec::new(),
                 texts: Vec::new(),
             };
-            (entry, rec)
+            (entry, rec, None)
         }
         Err(_) => {
             let entry = CatalogEntry {
@@ -2897,7 +2865,7 @@ fn process_single_catalog_file(
                 design_notes: Vec::new(),
                 texts: Vec::new(),
             };
-            (entry, rec)
+            (entry, rec, None)
         }
     }
 }
@@ -2919,7 +2887,8 @@ fn batch_rayon_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    let threads = cores.div_ceil(2).clamp(2, 4);
+    let threads = std::env::var("CADPEEK_BATCH_THREADS").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(cores.div_ceil(2)).clamp(1, 4);
     let built = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .stack_size(8 * 1024 * 1024)
@@ -2946,65 +2915,82 @@ pub fn batch_catalog_rs(
     auto_rotate: bool,
     max_files: Option<usize>,
 ) -> Result<BatchCatalogOutcome, String> {
+    catalog_impl(input_dir, out_dir, recursive, layout_arg, auto_rotate, max_files, false)
+}
+
+pub fn inspect_directory_rs(
+    input_dir: &str, out_dir: &str, recursive: bool, layout_arg: &str,
+    auto_rotate: bool, max_files: Option<usize>,
+) -> Result<BatchCatalogOutcome, String> {
+    catalog_impl(input_dir, out_dir, recursive, layout_arg, auto_rotate, max_files, true)
+}
+
+fn catalog_impl(
+    input_dir: &str, out_dir: &str, recursive: bool, layout_arg: &str,
+    auto_rotate: bool, max_files: Option<usize>, with_graph: bool,
+) -> Result<BatchCatalogOutcome, String> {
     crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
-    let files = discover_cad_files(input_dir, recursive, max_files)?;
+    let files = discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
 
+    use crate::cache_version::{check_cancelled, wait_for_key};
+    use tempfile::NamedTempFile;
+
+    check_cancelled()?;
+    let search_tmp = NamedTempFile::new_in(out_root)
+        .map_err(|e| format!("Failed creating temp catalog_search.jsonl: {e}"))?;
+    let mut search_out = BufWriter::with_capacity(64 * 1024, search_tmp.as_file());
+    let request = crate::mcp_stdio::RequestContext::capture();
+    let pool = batch_rayon_pool();
+    let batch_size = pool.as_ref().map_or(1, |pool| pool.current_num_threads());
+    let mut entries = Vec::with_capacity(files.len());
+    let mut sheets = Vec::new();
+
+    // Discovery already sorted and truncated the list. Collect only one worker
+    // window, preserving indexed Rayon order even when a later file finishes first.
     const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
-    let (mega_files, small_files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, p)| {
-        fs::metadata(p)
-            .map(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
-            .unwrap_or(false)
-    });
-
-    // Propagate parent thread-local RulePack & external-xref setting into Rayon workers.
-    let inherited_pack = crate::v7_bridge::snapshot_active_rule_pack();
-    let inherited_allow_ext = crate::fidelity_ext::allow_external_xrefs_enabled();
-
-    // Small/medium drawings run in a bounded pool; mega drawings (>=10 MB) run sequentially so
-    // at most one mega CadDocument is decoded in RAM at a time.
-    let run_small = || -> Vec<(CatalogEntry, CatalogSearchRecord)> {
-        small_files
-            .par_iter()
-            .enumerate()
-            .map(|(idx, (rel, path))| {
-                let _rp_guard =
-                    crate::v7_bridge::enter_active_rule_pack_opt(inherited_pack.as_ref());
-                let _xr_guard =
-                    crate::fidelity_ext::enter_allow_external_xrefs(inherited_allow_ext);
-                process_single_catalog_file(idx, rel, path, layout_arg, auto_rotate)
+    while entries.len() < files.len() {
+        check_cancelled()?;
+        let first = entries.len();
+        let window = &files[first..files.len().min(first + batch_size)];
+        let count = window.iter().position(|(_, path)| {
+            fs::metadata(path).is_ok_and(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
+        }).unwrap_or(window.len());
+        let process = |i: usize| {
+            let (rel, path) = &window[i];
+            process_single_catalog_file(first + i, rel, path, layout_arg, auto_rotate, with_graph)
+        };
+        let rows: Vec<CatalogRow> = if count == 0 {
+            // Keep the large-file permit outside the Rayon pool and release it before I/O.
+            let _permit = wait_for_key(mega_file_gate())?;
+            check_cancelled()?;
+            vec![process(0)]
+        } else if let Some(pool) = pool.as_ref() {
+            pool.install(|| {
+                (0..count).into_par_iter().map(|i| request.run(|| process(i))).collect()
             })
-            .collect()
-    };
-    let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = if let Some(pool) = batch_rayon_pool() {
-        let res = pool.install(run_small);
-        pool.broadcast(|_| crate::maybe_trim_heap(60_000));
-        res
-    } else {
-        run_small()
-    };
-    if !mega_files.is_empty() {
-        let _mega_lock = mega_file_gate().lock().unwrap_or_else(|e| e.into_inner());
-        for (offset, (rel, path)) in mega_files.iter().enumerate() {
-            pairs.push(process_single_catalog_file(
-                pairs.len() + offset,
-                rel,
-                path,
-                layout_arg,
-                auto_rotate,
-            ));
+        } else {
+            vec![process(0)]
+        };
+        for (entry, record, sheet) in rows {
+            check_cancelled()?;
+            serde_json::to_writer(&mut search_out, &record)
+                .map_err(|e| format!("Failed writing search record: {e}"))?;
+            search_out.write_all(b"\n")
+                .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
+            entries.push(entry);
+            sheets.extend(sheet);
         }
     }
-
-    // Ensure deterministic order & sequential 1-based indices
-    pairs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
-    for (i, (entry, _)) in pairs.iter_mut().enumerate() {
-        entry.index = i + 1;
+    search_out.flush().map_err(|e| format!("Failed flushing catalog_search.jsonl: {e}"))?;
+    drop(search_out);
+    drop(files);
+    if let Some(pool) = pool {
+        pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
-
-    let entries: Vec<CatalogEntry> = pairs.iter().map(|(e, _)| e.clone()).collect();
+    check_cancelled()?;
     let succeeded = entries.iter().filter(|e| e.ok).count();
     let failed = entries.len().saturating_sub(succeeded);
     let elapsed_ms: u64 = 0;
@@ -3025,39 +3011,55 @@ pub fn batch_catalog_rs(
         succeeded,
         failed,
         elapsed_ms,
-        entries: entries.clone(),
+        entries,
     };
-    let json_bytes = serde_json::to_string_pretty(&index_file)
-        .map_err(|e| format!("Failed serializing catalog.json: {e}"))?;
-    fs::write(&catalog_json_path, json_bytes)
-        .map_err(|e| format!("Failed writing catalog.json: {e}"))?;
-
-    let csv_text = render_catalog_csv(&entries);
-    fs::write(&catalog_csv_path, csv_text.as_bytes())
-        .map_err(|e| format!("Failed writing catalog_summary.csv: {e}"))?;
-
+    let json_tmp = NamedTempFile::new_in(out_root)
+        .map_err(|e| format!("Failed creating temp catalog.json: {e}"))?;
     {
-        let tmp = tempfile::NamedTempFile::new_in(out_root)
-            .map_err(|e| format!("Failed creating temp catalog_search.jsonl: {e}"))?;
-        let mut bw = BufWriter::with_capacity(64 * 1024, tmp.as_file());
-        for (_, rec) in &pairs {
-            serde_json::to_writer(&mut bw, rec)
-                .map_err(|e| format!("Failed writing search record: {e}"))?;
-            bw.write_all(b"\n")
-                .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
-        }
-        bw.flush()
-            .map_err(|e| format!("Failed flushing catalog_search.jsonl: {e}"))?;
-        drop(bw);
-        tmp.persist(&catalog_jsonl_path)
-            .map_err(|e| format!("Failed finalizing catalog_search.jsonl: {}", e.error))?;
+        let mut out = BufWriter::new(json_tmp.as_file());
+        serde_json::to_writer_pretty(&mut out, &index_file)
+            .map_err(|e| format!("Failed writing catalog.json: {e}"))?;
+        out.flush().map_err(|e| format!("Failed flushing catalog.json: {e}"))?;
     }
+    let csv_tmp = NamedTempFile::new_in(out_root)
+        .map_err(|e| format!("Failed creating temp catalog_summary.csv: {e}"))?
+        .into_temp_path();
+    csv_export::write_catalog_csv(&csv_tmp, &index_file.entries)?;
+    let total_files = index_file.total_files;
+    drop(index_file);
+    check_cancelled()?;
+    let project_graph = with_graph.then(|| {
+        crate::v7_bridge::directory_graph_summary(cad_sidecar::ProjectGraph::from_summaries(sheets), failed)
+    });
 
+    // Stage all output before publication. Serialize competing writers in this
+    // process and publish the manifest last. Each rename is individually atomic.
+    static PUBLISH: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
+    let directory = out_root.canonicalize()
+        .map_err(|e| format!("Failed resolving output dir {out_dir}: {e}"))?;
+    let publish = PUBLISH.acquire(&directory.to_string_lossy());
+    let _publication = wait_for_key(&publish)?;
+    let outputs = [
+        (search_tmp.into_temp_path(), &catalog_jsonl_path),
+        (csv_tmp, &catalog_csv_path),
+        (json_tmp.into_temp_path(), &catalog_json_path),
+    ];
+    for (_, path) in &outputs {
+        if path.is_dir() {
+            return Err(format!("Catalog target is a directory: {}", path.display()));
+        }
+    }
+    check_cancelled()?;
+    for (tmp, path) in outputs {
+        tmp.persist(path)
+            .map_err(|e| format!("Failed finalizing {}: {}", path.display(), e.error))?;
+    }
     Ok(BatchCatalogOutcome {
+        project_graph,
         ok: true,
         input_dir: input_dir.to_string(),
         out_dir: out_dir.to_string(),
-        total_files: entries.len(),
+        total_files,
         succeeded,
         failed,
         elapsed_ms,
@@ -3349,7 +3351,7 @@ pub fn search_dir_or_catalog_rs(
         ));
     }
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    collect_cad_files_walk(root, root, true, &mut files)?;
+    collect_cad_files_walk(root, root, true, None, &mut files)?;
     if files.is_empty() {
         return Ok(CatalogSearchOutput {
             ok: true,
@@ -3369,8 +3371,7 @@ pub fn search_dir_or_catalog_rs(
             .map(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
             .unwrap_or(false)
     });
-    let inherited_pack = crate::v7_bridge::snapshot_active_rule_pack();
-    let inherited_allow_ext = crate::fidelity_ext::allow_external_xrefs_enabled();
+    let request = crate::mcp_stdio::RequestContext::capture();
 
     let search_one = |(rel_path, p): &(String, PathBuf)| -> Option<(String, PathBuf, crate::SearchOutput)> {
         let p_str = p.to_string_lossy();
@@ -3390,11 +3391,7 @@ pub fn search_dir_or_catalog_rs(
         small_files
             .par_iter()
             .filter_map(|item| {
-                let _rp_guard =
-                    crate::v7_bridge::enter_active_rule_pack_opt(inherited_pack.as_ref());
-                let _xr_guard =
-                    crate::fidelity_ext::enter_allow_external_xrefs(inherited_allow_ext);
-                search_one(item)
+                request.run(|| search_one(item))
             })
             .collect()
     };
@@ -3406,12 +3403,15 @@ pub fn search_dir_or_catalog_rs(
         };
     // Process mega drawings (>= 10 MB) sequentially so peak memory stays bounded to one mega doc.
     for item in &mega_files {
+        let _permit = crate::cache_version::wait_for_key(mega_file_gate())?;
+        crate::cache_version::check_cancelled()?;
         if let Some(hit) = search_one(item) {
             per_file_outcomes.push(hit);
         }
     }
 
     let mut total_hits = 0usize;
+    crate::cache_version::check_cancelled()?;
     let mut results: Vec<CatalogSearchHit> = Vec::with_capacity(per_file_outcomes.len());
     for (rel_path, p, sr) in per_file_outcomes {
         let mut seen_snippets: HashSet<String> = HashSet::new();
@@ -3574,7 +3574,9 @@ mod tests {
             "厂房 \"主厂房\", 剖面图\n第1页",
             vec!["工程量表", "材料,汇总表"],
         );
-        let csv = render_catalog_csv(&[e]);
+        let mut bytes = Vec::new();
+        csv_export::catalog(&mut bytes, &[e]).unwrap();
+        let csv = String::from_utf8(bytes).unwrap();
         assert!(csv.starts_with('\u{FEFF}'), "CSV must begin with UTF-8 BOM");
         let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
         assert_eq!(lines.len(), 2, "Newlines inside fields must be flattened");

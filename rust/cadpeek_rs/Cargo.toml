@@ -65,6 +65,7 @@ ttf-parser = "0.25"
 i_overlay = { version = "9.3", features = ["allow_multithreading"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 krilla = "0.8.2"
+lopdf = { version = "0.38.0", default-features = false }
 memchr = "2"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"], optional = true }
 quick-xml = { version = "0.42", features = ["encoding"] }
@@ -82,6 +83,9 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "0.1", default-features = false, features = ["extended"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [lints.rust]
 warnings = "deny"

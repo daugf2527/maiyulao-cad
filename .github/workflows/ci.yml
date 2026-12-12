@@ -52,7 +52,7 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy
+          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pikepdf pymupdf Pillow numpy
       - name: Build standalone CLI for CLI/agent integration tests
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad
@@ -61,10 +61,14 @@ jobs:
       - name: Verify Rust PyO3 core & run full zero-ODA pytest suite
         run: |
           .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
+          export MAIYULAO_CAD_BIN="$PWD/rust/cadpeek_rs/target/release/maiyulao-cad"
+          export CAD_BIN="$MAIYULAO_CAD_BIN"
           .venv/bin/pytest -q -rs -m "not needs_local_fixture" tests/
       - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
         run: |
           .venv/bin/python scripts/eval/ci_gate.py
+      - name: Check synthetic geometry, PDF, catalog and XREF regressions
+        run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/release/maiyulao-cad
 
   npm-pack:
     name: npm Package Check
@@ -80,3 +84,4 @@ jobs:
           node -c npm/bin/maiyulao-cad.js
           node -c npm/scripts/postinstall.js
           node -c npm/index.js
+          node --test tests/node_runtime.test.js

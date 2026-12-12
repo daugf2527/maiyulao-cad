@@ -11,7 +11,7 @@ use crate::render::{
     cached_shx_registry, load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
+    build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
 use crate::{is_finite_box, rot_xy};
 use acadrust::objects::ObjectType;
@@ -35,6 +35,8 @@ const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
 const MAX_MERCATOR_LAT: f64 = 85.0511287798066;
 const MAX_TILES_HARD_CAP: usize = 4096;
+const MAX_TILE_CLIP_MASKS: usize = 16;
+const MAX_TILE_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Reuse the unified `render::FONT_CACHE` instead of holding a duplicate ~20 MB CJK font cache.
 fn load_tile_font(font_path: Option<&str>) -> Option<Arc<Font>> {
@@ -1606,7 +1608,6 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         } else {
             parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
         };
-        const MAX_TILE_CLIP_MASKS: usize = 16;
         if self.clip_cache.len() >= MAX_TILE_CLIP_MASKS {
             // Evict only non-ancestor entries so active recursion frames never lose parent masks.
             self.clip_cache.retain(|k, _| visiting.contains(k));
@@ -2527,7 +2528,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         shx_dir: shx_dir.map(String::from),
         layer_filter,
     };
-    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    let font = load_tile_font(font_path);
+    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
+    ir.check_text_layout()?;
 
     if fmt == "geojson" {
         let out_root = Path::new(out_dir);
@@ -2579,6 +2582,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         };
         let json_text = serde_json::to_string_pretty(&outcome)
             .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
+        crate::cache_version::check_cancelled()?;
         fs::write(&tilemap_path, json_text)
             .map_err(|e| format!("write tilemap.json failed: {e}"))?;
         return Ok(outcome);
@@ -2763,20 +2767,20 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     }
 
     let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
-    let font = load_tile_font(font_path);
     let transparent_bg = is_geo && fmt == "png";
 
-    let results: Vec<Result<Option<(u32, u32, u32, (f64, f64, f64, f64))>, String>> = jobs
+    let request = crate::mcp_stdio::RequestContext::capture();
+    let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
+        + MAX_TILE_GLYPH_CACHE_BYTES;
+    let results: Result<Vec<_>, String> = jobs
         .par_iter()
         .map_init(
-            || {
-                (
-                    HashMap::with_capacity(256),
-                    Pixmap::new(tile_size, tile_size),
-                )
-            },
-            |(glyph_cache, pixmap_slot), job| {
-                const MAX_TILE_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
+            || (HashMap::new(), None, None),
+            |(glyph_cache, pixmap_slot, reservation), job| request.run(|| {
+                crate::cache_version::check_cancelled()?;
+                if reservation.is_none() {
+                    *reservation = Some(crate::memory_budget::reserve("tile workspace", tile_bytes)?);
+                }
                 // Bound per-worker glyph cache by both entry count and decoded bitmap bytes.
                 if glyph_cache.len() > 2048
                     || glyph_cache
@@ -2922,7 +2926,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                         },
                         clip_cache: HashMap::new(),
                     };
-                    for &idx in &job.indices {
+                    for (i, &idx) in job.indices.iter().enumerate() {
+                        if i % 256 == 0 && crate::mcp_stdio::request_cancelled() {
+                            return (Err("Cancelled: request cancelled".to_owned()), emitter.canvas.pixmap);
+                        }
                         if let Some(prim) = ir.primitives.get(idx) {
                             emitter.emit_primitive(prim);
                         }
@@ -2948,6 +2955,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                                     .join(job.z.to_string())
                                     .join(job.tx.to_string())
                                     .join(format!("{}.{fmt}", job.ty));
+                                crate::cache_version::check_cancelled()?;
                                 fs::write(&tile_path, &bytes).map_err(|e| {
                                     format!("write tile {} failed: {e}", tile_path.display())
                                 })?;
@@ -2960,15 +2968,17 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                         job.z, job.tx, job.ty
                     )),
                 }
-            },
+            }),
         )
         .collect();
+    let results = results?;
+    crate::cache_version::check_cancelled()?;
     rayon::broadcast(|_| crate::maybe_trim_heap(60_000));
 
     let mut generated_tiles = Vec::new();
     let mut skipped_after_render = 0usize;
     for r in results {
-        if let Some(tile_meta) = r? {
+        if let Some(tile_meta) = r {
             generated_tiles.push(tile_meta);
         } else {
             skipped_after_render += 1;
@@ -3021,7 +3031,9 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     }
     let json_text = serde_json::to_string_pretty(&tilemap_val)
         .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
+    crate::cache_version::check_cancelled()?;
     fs::write(&tilemap_path, json_text).map_err(|e| format!("write tilemap.json failed: {e}"))?;
+    crate::cache_version::check_cancelled()?;
     fs::write(&index_html_path, build_leaflet_html(&outcome))
         .map_err(|e| format!("write index.html failed: {e}"))?;
 

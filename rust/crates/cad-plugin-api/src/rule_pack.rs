@@ -46,14 +46,15 @@ pub fn normalize_unit_name(raw: &str) -> Option<&'static str> {
 /// Compute exact SI conversion factors for a canonical unit string with the given confidence tag.
 pub fn unit_conversion_for(unit_str: &str, confidence: &str) -> Option<UnitConversion> {
     let canonical = normalize_unit_name(unit_str)?;
-    let len_to_m = match canonical {
-        "mm" => 1e-3,
-        "cm" => 1e-2,
-        "m" => 1.0,
-        "inch" => 0.0254,
-        "foot" => 0.3048,
+    let code = match canonical {
+        "inch" => 1,
+        "foot" => 2,
+        "mm" => 4,
+        "cm" => 5,
+        "m" => 6,
         _ => return None,
     };
+    let (_, _, len_to_m) = insertion_unit(code)?;
     Some(UnitConversion {
         unit: canonical.to_string(),
         len_to_m,
@@ -62,18 +63,46 @@ pub fn unit_conversion_for(unit_str: &str, confidence: &str) -> Option<UnitConve
     })
 }
 
-/// Map standard DXF `$INSUNITS` code to an SI conversion (`confidence = "insunits_header"`).
-/// Returns `None` for `0` (Unitless) or unsupported/custom codes.
-pub fn unit_conversion_from_insunits(insunits: i16) -> Option<UnitConversion> {
-    let unit = match insunits {
-        1 => "inch",
-        2 => "foot",
-        4 => "mm",
-        5 => "cm",
-        6 => "m",
+/// DXF insertion unit, display name, canonical symbol and SI metres per drawing unit.
+/// Unknown and unitless drawings carry no implicit physical scale.
+pub fn insertion_unit(code: i16) -> Option<(&'static str, &'static str, f64)> {
+    Some(match code {
+        1 => ("Inches", "inch", 0.0254),
+        2 => ("Feet", "foot", 0.3048),
+        3 => ("Miles", "mi", 1609.344),
+        4 => ("Millimeters", "mm", 0.001),
+        5 => ("Centimeters", "cm", 0.01),
+        6 => ("Meters", "m", 1.0),
+        7 => ("Kilometers", "km", 1000.0),
+        8 => ("Microinches", "uin", 2.54e-8),
+        9 => ("Mils", "mil", 2.54e-5),
+        10 => ("Yards", "yd", 0.9144),
+        11 => ("Angstroms", "angstrom", 1e-10),
+        12 => ("Nanometers", "nm", 1e-9),
+        13 => ("Microns", "um", 1e-6),
+        14 => ("Decimeters", "dm", 0.1),
+        15 => ("Decameters", "dam", 10.0),
+        16 => ("Hectometers", "hm", 100.0),
+        17 => ("Gigameters", "Gm", 1e9),
+        18 => ("Astronomical Units", "au", 1.495978707e11),
+        19 => ("Light Years", "ly", 9.4607304725808e15),
+        20 => ("Parsecs", "pc", 3.085677581491367e16),
+        21 => ("US Survey Feet", "ft_us", 1200.0 / 3937.0),
+        22 => ("US Survey Inches", "in_us", 100.0 / 3937.0),
+        23 => ("US Survey Yards", "yd_us", 3600.0 / 3937.0),
+        24 => ("US Survey Miles", "mi_us", 6336000.0 / 3937.0),
         _ => return None,
-    };
-    unit_conversion_for(unit, "insunits_header")
+    })
+}
+
+pub fn unit_conversion_from_insunits(insunits: i16) -> Option<UnitConversion> {
+    let (_, unit, len_to_m) = insertion_unit(insunits)?;
+    Some(UnitConversion {
+        unit: unit.to_owned(),
+        len_to_m,
+        area_to_m2: len_to_m * len_to_m,
+        confidence: "insunits_header".to_owned(),
+    })
 }
 
 /// Confirmed project-level priors answered via `--context` or persisted in `.maiyulao-context.toml`.

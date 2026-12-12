@@ -426,3 +426,34 @@ pub fn parse_gdt_tolerance_text(raw: &str) -> Vec<GdtRow> {
     }
     rows
 }
+
+
+/// Compare physical anchors before rounding coordinates for presentation.
+pub(crate) fn anchor_order(
+    (ax, ay, ah): (f64, f64, &str),
+    (bx, by, bh): (f64, f64, &str),
+) -> std::cmp::Ordering {
+    by.total_cmp(&ay).then_with(|| ax.total_cmp(&bx)).then_with(|| ah.cmp(bh))
+}
+
+pub(crate) fn tolerance_display(ctx: &crate::decode_ctx::DocDecodeCtx, raw: &str) -> String {
+    let rows = crate::protocol::parse_gdt_tolerance_text(raw);
+    let txt = if !rows.is_empty() {
+        rows.iter()
+            .map(|r| {
+                if r.datums.is_empty() {
+                    format!("{} {}", r.symbol, r.raw_tolerance)
+                } else {
+                    format!("{} {} | {}", r.symbol, r.raw_tolerance, r.datums.join(" | "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    } else {
+        ctx.strip_mtext(
+            &raw.replace("%%v", " | ").replace("^J", " / "),
+            "",
+        )
+    };
+    txt.trim().to_string()
+}

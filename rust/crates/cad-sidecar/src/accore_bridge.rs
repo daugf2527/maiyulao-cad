@@ -6,14 +6,13 @@
 //! `QSAVE`, `QUIT`), produces deterministic argv for `accoreconsole.exe` or `ZWCAD.exe`, and
 //! executes with strict timeout process-kill protection and JSON dump parsing.
 
+use crate::process_tree::{output_limit, run_bounded, Deadline};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
+use std::process::Command;
+use std::time::Duration;
 
 /// Supported headless CAD host engines.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,10 +139,12 @@ impl From<std::io::Error> for AccoreBridgeError {
 
 /// Validate that a plugin path has an allowed extension and contains no script-injection characters.
 pub fn validate_plugin_path(path: &Path) -> Result<PluginKind, AccoreBridgeError> {
-    let raw = path.to_str().ok_or_else(|| AccoreBridgeError::InvalidPlugin {
-        path: path.to_path_buf(),
-        reason: "plugin path must be valid UTF-8".to_string(),
-    })?;
+    let raw = path
+        .to_str()
+        .ok_or_else(|| AccoreBridgeError::InvalidPlugin {
+            path: path.to_path_buf(),
+            reason: "plugin path must be valid UTF-8".to_string(),
+        })?;
     if raw.trim().is_empty() {
         return Err(AccoreBridgeError::InvalidPlugin {
             path: path.to_path_buf(),
@@ -258,7 +259,9 @@ pub fn build_accore_invocation(
     }
 
     let sandbox_dwg = sandbox_dir.join(format!("{stem}_sandbox.{ext}"));
-    let canon_src = dwg_path.canonicalize().unwrap_or_else(|_| dwg_path.to_path_buf());
+    let canon_src = dwg_path
+        .canonicalize()
+        .unwrap_or_else(|_| dwg_path.to_path_buf());
     let canon_sandbox_dir = sandbox_dir
         .canonicalize()
         .unwrap_or_else(|_| sandbox_dir.to_path_buf());
@@ -390,70 +393,41 @@ pub fn execute_accore_invocation(
     invocation: &AccoreInvocation,
     timeout: Duration,
 ) -> Result<AccoreExecutionResult, AccoreBridgeError> {
-    let mut cmd = Command::new(&invocation.program);
-    cmd.args(&invocation.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = crate::process_tree::ProcessTreeGuard::spawn(&mut cmd)?;
-
-    let stdout_pipe = child.inner_mut().stdout.take();
-    let stderr_pipe = child.inner_mut().stderr.take();
-
-    const MAX_CHILD_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
-    let (tx_out, rx_out) = std::sync::mpsc::channel();
-    let _out_thread = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(p) = stdout_pipe {
-            let _ = p.take(MAX_CHILD_OUTPUT_BYTES).read_to_string(&mut s);
-        }
-        let _ = tx_out.send(s);
-    });
-    let (tx_err, rx_err) = std::sync::mpsc::channel();
-    let _err_thread = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(p) = stderr_pipe {
-            let _ = p.take(MAX_CHILD_OUTPUT_BYTES).read_to_string(&mut s);
-        }
-        let _ = tx_err.send(s);
-    });
-
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let exit_status = loop {
-        if let Some(status) = child.try_wait()? {
-            child.disarm_on_exit();
-            break status;
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            break child.kill_and_wait()?;
-        }
-        thread::sleep(Duration::from_millis(10));
+    const MAX_CHILD_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+    let deadline = Deadline::new(timeout);
+    let io_error = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::TimedOut => AccoreBridgeError::Timeout(timeout),
+        _ => AccoreBridgeError::Io(e),
     };
-
-    if timed_out {
-        // Bounded drain: never hang indefinitely on `.join()` if a grandchild inherited a pipe.
-        let _ = rx_out.recv_timeout(Duration::from_millis(50));
-        let _ = rx_err.recv_timeout(Duration::from_millis(50));
-        return Err(AccoreBridgeError::Timeout(timeout));
-    }
-
-    let stdout = rx_out
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
-    let stderr = rx_err
-        .recv_timeout(Duration::from_millis(500))
-        .unwrap_or_default();
-
+    let output = run_bounded(
+        Command::new(&invocation.program).args(&invocation.args),
+        None,
+        MAX_CHILD_OUTPUT_BYTES,
+        deadline,
+    )
+    .map_err(io_error)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_status = output.status;
     let dump_json = if invocation.expected_output_json.is_file() {
-        let raw = std::fs::read_to_string(&invocation.expected_output_json)?;
-        let val: serde_json::Value = serde_json::from_str(raw.trim())
+        let file = std::fs::File::open(&invocation.expected_output_json)?;
+        if file.metadata()?.len() > MAX_CHILD_OUTPUT_BYTES as u64 {
+            return Err(output_limit("JSON dump", MAX_CHILD_OUTPUT_BYTES).into());
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_CHILD_OUTPUT_BYTES as u64 + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_CHILD_OUTPUT_BYTES {
+            return Err(output_limit("JSON dump", MAX_CHILD_OUTPUT_BYTES).into());
+        }
+        deadline.remaining().map_err(io_error)?;
+        let val: serde_json::Value = serde_json::from_slice(&raw)
             .map_err(|e| AccoreBridgeError::JsonParse(e.to_string()))?;
         Some(val)
     } else {
         extract_json_from_stdout(&stdout)
     };
+    deadline.remaining().map_err(io_error)?;
 
     Ok(AccoreExecutionResult {
         exit_code: exit_status.code(),
@@ -477,4 +451,39 @@ fn extract_json_from_stdout(stdout: &str) -> Option<serde_json::Value> {
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn accore_file_limit_parse_errors_and_inherited_pipe() {
+    let path = std::env::temp_dir().join(format!("cad-sidecar-test-{}.json", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    let mut invocation = AccoreInvocation {
+        host_kind: HostKind::AutoCadCoreConsole,
+        program: "sh".into(),
+        args: vec!["-c".into(), "exit 0".into()],
+        source_dwg: PathBuf::new(),
+        sandbox_dwg: PathBuf::new(),
+        script_path: PathBuf::new(),
+        script_contents: String::new(),
+        expected_output_json: path.clone(),
+    };
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    let timeout = Duration::from_secs(2);
+    assert!(matches!(execute_accore_invocation(&invocation, timeout),
+        Err(AccoreBridgeError::Io(e)) if e.kind() == std::io::ErrorKind::FileTooLarge));
+    std::fs::write(&path, b"{").unwrap();
+    assert!(matches!(
+        execute_accore_invocation(&invocation, timeout),
+        Err(AccoreBridgeError::JsonParse(_))
+    ));
+    std::fs::remove_file(path).unwrap();
+    invocation.args[1] = "sleep 5 >/dev/null & printf '[]\\n'".into();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        execute_accore_invocation(&invocation, Duration::from_millis(100)),
+        Err(AccoreBridgeError::Timeout(_))
+    ));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }

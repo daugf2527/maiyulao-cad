@@ -469,11 +469,48 @@ pub fn resolve_xrefs_rs(
     parent_path: &Path,
     max_depth: usize,
 ) -> Vec<ResolvedXref> {
-    if max_depth == 0 {
-        return Vec::new();
-    }
     let policy = current_xref_sandbox_policy(parent_path);
-    if matches!(policy, XrefSandboxPolicy::Disabled) {
+    resolve_xrefs_tracked(doc, parent_path, max_depth, &policy, None)
+}
+
+/// Keep resolution decisions (including missing files) separate from file contents.
+/// A new sibling can take precedence even when the old target has not changed.
+#[derive(Default)]
+pub(crate) struct XrefDependencies {
+    paths: Vec<(PathBuf, String, Option<PathBuf>)>,
+    versions: HashMap<PathBuf, crate::cache_version::FileVersion>,
+    pub(crate) incomplete: bool,
+}
+
+impl XrefDependencies {
+    pub(crate) fn is_current(&self, policy: &XrefSandboxPolicy) -> bool {
+        self.paths.iter().all(|(parent, raw, old)| {
+            !crate::mcp_stdio::request_cancelled()
+                && resolve_xref_path_with_policy(raw, parent, policy)
+                    .map(|p| canonicalize_best_effort(&p)) == *old
+        }) && self.versions.iter().all(|(path, version)| version.unchanged(path))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.paths.iter().map(|(p, r, t)| p.capacity() + r.capacity()
+            + t.as_ref().map_or(0, PathBuf::capacity) + std::mem::size_of::<(PathBuf, String, Option<PathBuf>)>())
+            .sum::<usize>() + self.versions.keys().map(PathBuf::capacity).sum::<usize>()
+            + self.versions.capacity() * std::mem::size_of::<(PathBuf, crate::cache_version::FileVersion)>()
+    }
+}
+
+pub(crate) fn resolve_xrefs_tracked(
+    doc: &CadDocument,
+    parent_path: &Path,
+    max_depth: usize,
+    policy: &XrefSandboxPolicy,
+    dependencies: Option<&mut XrefDependencies>,
+) -> Vec<ResolvedXref> {
+    if max_depth == 0 || matches!(policy, XrefSandboxPolicy::Disabled) {
         return Vec::new();
     }
     let mut active_stack = HashSet::new();
@@ -484,14 +521,16 @@ pub fn resolve_xrefs_rs(
     resolve_xrefs_inner(
         doc,
         parent_path,
-        &policy,
+        policy,
         0,
         max_depth,
         &mut active_stack,
         &mut cache,
+        dependencies,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_xrefs_inner(
     doc: &CadDocument,
     parent_path: &Path,
@@ -500,6 +539,7 @@ fn resolve_xrefs_inner(
     max_depth: usize,
     active_stack: &mut HashSet<PathBuf>,
     cache: &mut HashMap<PathBuf, CachedXrefDoc>,
+    mut dependencies: Option<&mut XrefDependencies>,
 ) -> Vec<ResolvedXref> {
     if depth >= max_depth {
         return Vec::new();
@@ -507,6 +547,9 @@ fn resolve_xrefs_inner(
 
     let mut resolved_list = Vec::new();
     for br in doc.block_records.iter() {
+        if crate::mcp_stdio::request_cancelled() {
+            break;
+        }
         if br.xref_path.trim().is_empty() {
             continue;
         }
@@ -514,8 +557,12 @@ fn resolve_xrefs_inner(
         if depth > 0 && br.flags.is_xref_overlay {
             continue;
         }
-        let Some(resolved_path) = resolve_xref_path_with_policy(&br.xref_path, parent_path, policy)
-        else {
+        let target = resolve_xref_path_with_policy(&br.xref_path, parent_path, policy)
+            .map(|p| canonicalize_best_effort(&p));
+        if let Some(deps) = dependencies.as_deref_mut() {
+            deps.paths.push((parent_path.to_owned(), br.xref_path.clone(), target.clone()));
+        }
+        let Some(canon) = target else {
             crate::cad_trace!(
                 "xref.sandbox",
                 "block" => &br.name,
@@ -526,7 +573,6 @@ fn resolve_xrefs_inner(
             );
             continue;
         };
-        let canon = canonicalize_best_effort(&resolved_path);
         if active_stack.contains(&canon) {
             continue;
         }
@@ -534,7 +580,16 @@ fn resolve_xrefs_inner(
         let cached = if let Some(hit) = cache.get(&canon) {
             hit.clone()
         } else {
+            if let Some(deps) = dependencies.as_deref_mut() {
+                match crate::cache_version::FileVersion::read(&canon, None) {
+                    Ok(version) => { deps.versions.insert(canon.clone(), version); }
+                    Err(_) => deps.incomplete = true,
+                }
+            }
             let Ok((child_doc, _probe)) = load_cad_doc(&canon) else {
+                if let Some(deps) = dependencies.as_deref_mut() {
+                    deps.incomplete = true;
+                }
                 continue;
             };
             let child_ctx = DocDecodeCtx::from_doc(&child_doc, Some(&canon));
@@ -557,6 +612,7 @@ fn resolve_xrefs_inner(
             max_depth,
             active_stack,
             cache,
+            dependencies.as_deref_mut(),
         );
         active_stack.remove(&canon);
 

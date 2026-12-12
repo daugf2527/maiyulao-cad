@@ -11,10 +11,10 @@ use crate::render::{
     ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
-use crate::rot_xy;
+use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -85,140 +85,11 @@ struct LabelsJsonPayload<'a> {
 // Exact Viewport Projection (1:1 match with `render::Viewport`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct SvgViewport {
-    xmin: f64,
-    ymax: f64,
-    scale: f64,
-    ox: f64,
-    oy: f64,
-    width: u32,
-    height: u32,
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
-}
-
 impl SvgViewport {
-    /// Identical margin, aspect, scale, and offset math as `render::Viewport::new`.
-    fn new(bbox: (f64, f64, f64, f64), max_px: u32, ucs_deg: f64) -> Self {
-        let bw = (bbox.2 - bbox.0).max(1e-6);
-        let bh = (bbox.3 - bbox.1).max(1e-6);
-        let max_px = max_px.clamp(8, 4096);
-        let min_dim = (max_px.min(8)) as f64;
-        let margin = if max_px >= 64 {
-            ((max_px as f64) * 0.025).clamp(4.0, 28.0)
-        } else {
-            0.0
-        };
-        let aspect = bw / bh;
-        let (w, h) = if aspect >= 1.0 {
-            (
-                max_px,
-                ((max_px as f64) / aspect)
-                    .round()
-                    .clamp(min_dim, max_px as f64) as u32,
-            )
-        } else {
-            (
-                ((max_px as f64) * aspect)
-                    .round()
-                    .clamp(min_dim, max_px as f64) as u32,
-                max_px,
-            )
-        };
-        let avail_w = ((w as f64) - 2.0 * margin).max(1.0);
-        let avail_h = ((h as f64) - 2.0 * margin).max(1.0);
-        let scale = (avail_w / bw).min(avail_h / bh);
-        let ox = margin + 0.5 * (avail_w - bw * scale);
-        let oy = margin + 0.5 * (avail_h - bh * scale);
-        let do_rot = ucs_deg.abs() > 1.0;
-        let rad = -ucs_deg.to_radians();
-        Self {
-            xmin: bbox.0,
-            ymax: bbox.3,
-            scale,
-            ox,
-            oy,
-            width: w,
-            height: h,
-            do_rot,
-            cos_a: rad.cos(),
-            sin_a: rad.sin(),
-        }
-    }
-
-    /// Reconstruct exact `Viewport` parameters from a previously rendered image's `(width, height, bbox)`.
-    fn from_rendered(rendered_bbox: [f64; 4], width: u32, height: u32, ucs_deg: f64) -> Self {
-        let xmin = rendered_bbox[0].min(rendered_bbox[2]);
-        let ymin = rendered_bbox[1].min(rendered_bbox[3]);
-        let xmax = rendered_bbox[0].max(rendered_bbox[2]);
-        let ymax = rendered_bbox[1].max(rendered_bbox[3]);
-        let bw = (xmax - xmin).max(1e-6);
-        let bh = (ymax - ymin).max(1e-6);
-        let max_px = width.max(height).clamp(8, 4096);
-        let margin = if max_px >= 64 {
-            ((max_px as f64) * 0.025).clamp(4.0, 28.0)
-        } else {
-            0.0
-        };
-        let avail_w = ((width as f64) - 2.0 * margin).max(1.0);
-        let avail_h = ((height as f64) - 2.0 * margin).max(1.0);
-        let scale = (avail_w / bw).min(avail_h / bh);
-        let ox = margin + 0.5 * (avail_w - bw * scale);
-        let oy = margin + 0.5 * (avail_h - bh * scale);
-        let do_rot = ucs_deg.abs() > 1.0;
-        let rad = -ucs_deg.to_radians();
-        Self {
-            xmin,
-            ymax,
-            scale,
-            ox,
-            oy,
-            width,
-            height,
-            do_rot,
-            cos_a: rad.cos(),
-            sin_a: rad.sin(),
-        }
-    }
-
     #[inline]
-    fn world_to_rotated(&self, wx: f64, wy: f64) -> (f64, f64) {
-        if self.do_rot {
-            rot_xy(wx, wy, self.cos_a, self.sin_a)
-        } else {
-            (wx, wy)
-        }
-    }
-
-    #[inline]
-    fn to_px_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
-        let (rx, ry) = self.world_to_rotated(wx, wy);
-        (
-            self.ox + (rx - self.xmin) * self.scale,
-            self.oy + (self.ymax - ry) * self.scale,
-        )
-    }
-
-    #[inline]
-    fn clip_rect(&self) -> [f64; 4] {
-        [-256.0, -256.0, self.width as f64 + 256.0, self.height as f64 + 256.0]
-    }
-
-    #[inline]
-    fn to_px(&self, wx: f64, wy: f64) -> (f64, f64) {
+    fn to_svg_px(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (px, py) = self.to_px_f64(wx, wy);
         (px.clamp(-100_000.0, 100_000.0), py.clamp(-100_000.0, 100_000.0))
-    }
-
-    #[inline]
-    fn ucs_rad(&self) -> f64 {
-        if self.do_rot {
-            -self.sin_a.atan2(self.cos_a)
-        } else {
-            0.0
-        }
     }
 
     fn clip_rect_for(&self, clips: &[ClipRegion], clip_id: Option<u32>) -> Option<(f64, f64, f64, f64)> {
@@ -237,7 +108,7 @@ impl SvgViewport {
                 let (mut x0, mut y0, mut x1, mut y1) =
                     (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
                 for p in &reg.polygon_world {
-                    let (px, py) = self.to_px(p[0], p[1]);
+                    let (px, py) = self.to_svg_px(p[0], p[1]);
                     if px.is_finite() && py.is_finite() {
                         x0 = x0.min(px);
                         y0 = y0.min(py);
@@ -421,7 +292,7 @@ impl<'a> LabelMeasurer<'a> {
                         let rx = lx + dx;
                         let ry = ly + dy;
                         let (px, py) =
-                            self.vp.to_px(wx + rx * cr - ry * sr, wy + rx * sr + ry * cr);
+                            self.vp.to_svg_px(wx + rx * cr - ry * sr, wy + rx * sr + ry * cr);
                         if px.is_finite() && py.is_finite() {
                             sx0 = sx0.min(px);
                             sy0 = sy0.min(py);
@@ -438,7 +309,7 @@ impl<'a> LabelMeasurer<'a> {
                         (dx, dy + h_abs),
                     ] {
                         let (px, py) =
-                            self.vp.to_px(wx + lx * cr - ly * sr, wy + lx * sr + ly * cr);
+                            self.vp.to_svg_px(wx + lx * cr - ly * sr, wy + lx * sr + ly * cr);
                         if px.is_finite() && py.is_finite() {
                             sx0 = sx0.min(px);
                             sy0 = sy0.min(py);
@@ -455,23 +326,22 @@ impl<'a> LabelMeasurer<'a> {
         }
 
         let font = Arc::clone(self.font.as_ref()?);
-        let px_h = (h_abs * self.vp.scale * 1.28) as f32;
+        let px_h = (h_abs * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < 1.5 {
             return None;
         }
         let px_h = px_h.clamp(3.0, 112.0);
         let quant_h = (px_h.round() as u16).clamp(3, 112);
-        let wf = (width_factor as f32).clamp(0.35, 1.8);
-        let (base_x_f64, base_y_f64) = self.vp.to_px(wx, wy);
+        let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
+        let (base_x_f64, base_y_f64) = self.vp.to_svg_px(wx, wy);
         if !base_x_f64.is_finite() || !base_y_f64.is_finite() {
             return None;
         }
         let base_x = base_x_f64 as f32;
         let base_y = base_y_f64 as f32;
 
-        let ucs_rad = self.vp.ucs_rad();
-        let eff_rot = -(rot_rad - ucs_rad);
-        let rotated = eff_rot.abs() > 0.03;
+        let eff_rot = self.vp.screen_text_rot_rad(rot_rad);
+        let rotated = eff_rot.abs() > 0.02;
         let cos_r = eff_rot.cos() as f32;
         let sin_r = eff_rot.sin() as f32;
 
@@ -480,38 +350,14 @@ impl<'a> LabelMeasurer<'a> {
             return None;
         }
 
-        let mut is_multi_sp = vec![false; chars.len()];
-        let mut idx = 0usize;
-        while idx < chars.len() {
-            if chars[idx] == ' ' {
-                let st = idx;
-                while idx < chars.len() && chars[idx] == ' ' {
-                    idx += 1;
-                }
-                if idx - st >= 2 {
-                    for slot in &mut is_multi_sp[st..idx] {
-                        *slot = true;
-                    }
-                }
-            } else {
-                idx += 1;
-            }
-        }
         let mut total_w = 0.0f32;
-        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
-            let scaled = adv * wf;
-            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
-                scaled.max((quant_h as f32) * 0.56 * wf)
-            } else {
-                scaled
-            }
-        };
+        let cad_adv = |i, adv| crate::rich_ir::text_layout::pixel_advance(&chars, i, adv, quant_h, wf);
         for (i, &ch) in chars.iter().enumerate() {
             let m = *self
                 .glyph_metrics_cache
                 .entry((ch, quant_h))
                 .or_insert_with(|| font.metrics(ch, quant_h as f32));
-            total_w += cad_adv(i, ch, m.advance_width);
+            total_w += cad_adv(i, m.advance_width);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -534,7 +380,7 @@ impl<'a> LabelMeasurer<'a> {
                 ly_min = ly_min.min(gy0);
                 ly_max = ly_max.max(gy1);
             }
-            pen_x += cad_adv(i, ch, m.advance_width);
+            pen_x += cad_adv(i, m.advance_width);
         }
         if !ly_min.is_finite() || !ly_max.is_finite() {
             ly_min = y_shift - px_h * 0.85;
@@ -620,7 +466,7 @@ impl<'a> LabelMeasurer<'a> {
         }
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
-        let h_px = (height_world.abs() * self.vp.scale * 1.28).clamp(3.0, 112.0);
+        let h_px = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT).clamp(3.0, 112.0);
         Some(PixelLabelItem {
             text,
             etype: etype.to_string(),
@@ -681,12 +527,29 @@ pub fn export_labels_json_rs(
         shx_dir: None,
         layer_filter: None,
     };
-    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    let font = load_font(None);
+    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
+    ir.check_text_layout()?;
 
+    export_labels_from_scene(
+        out_json_path, &ir, vp, (rendered_width, rendered_height), rendered_bbox,
+        font, cached_shx_registry(None),
+    )
+}
+
+pub(crate) fn export_labels_from_scene(
+    out_json_path: &str,
+    ir: &RichSceneIR,
+    vp: SvgViewport,
+    (rendered_width, rendered_height): (u32, u32),
+    rendered_bbox: [f64; 4],
+    font: Option<Arc<Font>>,
+    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+) -> Result<LabelsExportOutcome, String> {
     let mut measurer = LabelMeasurer {
         vp: &vp,
-        shx_registry: cached_shx_registry(None),
-        font: load_font(None),
+        shx_registry,
+        font,
         glyph_metrics_cache: HashMap::with_capacity(256),
     };
 
@@ -701,7 +564,7 @@ pub fn export_labels_json_rs(
         box_acc: (f64, f64, f64, f64),
     }
 
-    let mut raw_items: Vec<PixelLabelItem> = Vec::with_capacity(ir.primitives.len());
+    let mut raw_items: Vec<PixelLabelItem> = Vec::with_capacity(ir.visible_texts);
     let mut active_group: Option<(u32, PendingGroup)> = None;
 
     let flush_group = |pending: Option<(u32, PendingGroup)>,
@@ -786,6 +649,7 @@ pub fn export_labels_json_rs(
                 g.box_acc.1 = g.box_acc.1.min(sb.1);
                 g.box_acc.2 = g.box_acc.2.max(sb.2);
                 g.box_acc.3 = g.box_acc.3.max(sb.3);
+                g.height_world = g.height_world.max(*height_world);
             } else {
                 active_group = Some((
                     gid,
@@ -833,6 +697,10 @@ pub fn export_labels_json_rs(
         }
     }
 
+    // JPEG may be resized after rendering. Measure at the source resolution,
+    // then scale the boxes using the actual independently rounded dimensions.
+    let resize_x = f64::from(rendered_width) / f64::from(vp.width);
+    let resize_y = f64::from(rendered_height) / f64::from(vp.height);
     let scale_inv = 1.0 / vp.scale.max(1e-9);
     let as_text_items: Vec<crate::TextItem> = dedup
         .iter()
@@ -862,8 +730,8 @@ pub fn export_labels_json_rs(
                 )
             })
             .collect();
-        let rw = (rendered_width as f64).max(1.0);
-        let rh = (rendered_height as f64).max(1.0);
+        let rw = f64::from(vp.width);
+        let rh = f64::from(vp.height);
         for st in added {
             let k = (
                 (st.cx * 10.0).round() as i64,
@@ -875,7 +743,7 @@ pub fn export_labels_json_rs(
             }
             let h_px = (st.height * vp.scale).max(1.0);
             let half_w_px = (st.text.len() as f64) * h_px * 0.35;
-            let (px, py) = vp.to_px(st.cx, st.cy);
+            let (px, py) = vp.to_svg_px(st.cx, st.cy);
             let x0 = (px - half_w_px).clamp(0.0, rw);
             let y0 = (py - 0.5 * h_px).clamp(0.0, rh);
             let x1 = (px + half_w_px).clamp(0.0, rw);
@@ -893,6 +761,14 @@ pub fn export_labels_json_rs(
         }
     }
 
+    if vp.dims() != (rendered_width, rendered_height) {
+        for item in &mut dedup {
+            for (v, factor) in item.pixel_bbox.iter_mut().zip([resize_x, resize_y, resize_x, resize_y]) {
+                *v = (*v * factor * 100.0).round() / 100.0;
+            }
+            item.height_px = (item.height_px * resize_y * 100.0).round() / 100.0;
+        }
+    }
     let out_path = Path::new(out_json_path);
     ensure_parent_dir(out_path)?;
     let payload = LabelsJsonPayload {
@@ -926,6 +802,7 @@ pub fn export_labels_json_rs(
 struct SvgEmitter<'a> {
     ir: &'a RichSceneIR,
     vp: &'a SvgViewport,
+    font: Option<&'a Font>,
     lut: &'a PaletteLut,
     base_stroke_w: f32,
     subpixel_cull: bool,
@@ -946,6 +823,7 @@ impl<'a> SvgEmitter<'a> {
         ir: &'a RichSceneIR,
         vp: &'a SvgViewport,
         lut: &'a PaletteLut,
+        font: Option<&'a Font>,
         subpixel_cull: bool,
         mega_guard: bool,
     ) -> Self {
@@ -964,7 +842,7 @@ impl<'a> SvgEmitter<'a> {
                 .unwrap_or_default();
             let mut d = String::new();
             for (i, pt) in reg.polygon_world.iter().enumerate() {
-                let (px, py) = vp.to_px(pt[0], pt[1]);
+                let (px, py) = vp.to_svg_px(pt[0], pt[1]);
                 if !px.is_finite() || !py.is_finite() {
                     continue;
                 }
@@ -1002,6 +880,7 @@ impl<'a> SvgEmitter<'a> {
             ir,
             vp,
             lut,
+            font,
             base_stroke_w: 0.95,
             subpixel_cull,
             mega_guard,
@@ -1375,6 +1254,7 @@ impl<'a> SvgEmitter<'a> {
         text: &str,
         anchor_world: [f64; 2],
         height_world: f64,
+        width_factor: f64,
         rot_rad: f64,
         align_x: f32,
         align_y: f32,
@@ -1385,15 +1265,17 @@ impl<'a> SvgEmitter<'a> {
         if text.is_empty() {
             return;
         }
-        let px_h = height_world.abs() * self.vp.scale * 1.28;
+        let px_h = height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT;
         if etype == "LINETYPE" && px_h < 1.5 {
             return;
         }
         if px_h < 0.35 && (self.mega_guard || self.subpixel_cull) {
             return;
         }
-        let px_h = px_h.clamp(1.5, 220.0);
-        let (bx, by) = self.vp.to_px(anchor_world[0], anchor_world[1]);
+        if px_h <= 0.0 || !px_h.is_finite() {
+            return;
+        }
+        let (bx, by) = self.vp.to_svg_px(anchor_world[0], anchor_world[1]);
         if !bx.is_finite() || !by.is_finite() {
             return;
         }
@@ -1402,7 +1284,7 @@ impl<'a> SvgEmitter<'a> {
         if bx < -500.0 || bx > wf + 500.0 || by < -250.0 || by > hf + 250.0 {
             return;
         }
-        let eff_rot_deg = -(rot_rad - self.vp.ucs_rad()).to_degrees();
+        let eff_rot_deg = self.vp.screen_text_rot_rad(rot_rad).to_degrees();
         let anchor = if align_x >= 0.75 {
             "end"
         } else if align_x >= 0.25 {
@@ -1439,8 +1321,15 @@ impl<'a> SvgEmitter<'a> {
             ""
         };
         let clip_attr = self.clip_attr(clip_id, None);
+        let advance = crate::rich_ir::text_layout::line_advance_em(self.font, &expanded_text)
+            * px_h * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor));
+        let length = if advance > 0.0 && advance.is_finite() {
+            format!(" textLength=\"{}\" lengthAdjust=\"spacingAndGlyphs\"", fmt_coord(advance))
+        } else {
+            String::new()
+        };
         let elem = format!(
-            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.2}\" fill=\"{hex}\" stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
+            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.6}\" fill=\"{hex}\" stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{length}{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
             fmt_coord(bx),
             fmt_coord(by + baseline_dy),
             px_h,
@@ -1506,7 +1395,7 @@ impl<'a> SvgEmitter<'a> {
                     if (self.subpixel_cull || self.mega_guard) && r_px < 0.25 {
                         continue;
                     }
-                    let (cx, cy) = self.vp.to_px(center[0], center[1]);
+                    let (cx, cy) = self.vp.to_svg_px(center[0], center[1]);
                     if !cx.is_finite() || !cy.is_finite() || !r_px.is_finite() {
                         continue;
                     }
@@ -1629,6 +1518,7 @@ impl<'a> SvgEmitter<'a> {
                         text,
                         *anchor_world,
                         *height_world,
+                        pt_data.width_factor,
                         *rotation_rad,
                         *align_x,
                         *align_y,
@@ -1681,6 +1571,25 @@ pub fn export_svg_with_layers(
     ctb_path: Option<&str>,
     layers: Option<&[String]>,
 ) -> Result<SvgExportOutcome, String> {
+    export_svg_with_font(
+        path_str, out_svg_path, layout_arg, auto_rotate, theme, bbox_override, max_px, ctb_path,
+        layers, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_svg_with_font(
+    path_str: &str,
+    out_svg_path: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    ctb_path: Option<&str>,
+    layers: Option<&[String]>,
+    font_path: Option<&str>,
+) -> Result<SvgExportOutcome, String> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -1727,12 +1636,15 @@ pub fn export_svg_with_layers(
         shx_dir: None,
         layer_filter,
     };
-    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+    let font = load_font(font_path);
+    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
+    ir.check_text_layout()?;
 
     let mut emitter = SvgEmitter::new(
         &ir,
         &vp,
         &lut,
+        font.as_deref(),
         prepared.visible_entities > 60_000,
         prepared.visible_entities > 250_000,
     );
@@ -1832,7 +1744,7 @@ pub fn export_svg_with_layers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{render_file_ex, wrap_mtext_lines};
+    use crate::render::render_file_ex;
     use acadrust::entities::mtext::AttachmentPoint;
     use acadrust::entities::{Circle, Insert, Line, MText, Text};
     use acadrust::tables::BlockRecord;
@@ -1932,7 +1844,7 @@ mod tests {
         let vp = SvgViewport::new(crop_box, 800, 0.0);
         assert_eq!(vp.width, render_out.width);
         assert_eq!(vp.height, render_out.height);
-        let (expected_px, expected_py) = vp.to_px(50.0, 40.0);
+        let (expected_px, expected_py) = vp.to_svg_px(50.0, 40.0);
         let item = labels_out.labels.iter().find(|l| l.text == "ROOM-101").unwrap();
         assert!(
             (item.pixel_bbox[0] - expected_px).abs() <= 2.0,
@@ -2162,16 +2074,17 @@ mod tests {
         let wrap_w = (wrap_item.pixel_bbox[2] - wrap_item.pixel_bbox[0]) as f32;
         let px_h_wrap = ((8.0 * vp.scale * 1.28) as f32).clamp(3.0, 112.0);
         let q_wrap = (px_h_wrap.round() as u16).clamp(3, 112) as f32;
-        let wrapped_lines = wrap_mtext_lines("三级沉淀池+混凝剂、助凝剂", 8.0, 0.78, 55.0);
-        assert!(wrapped_lines.len() >= 2);
-        let max_line_adv = wrapped_lines
-            .iter()
-            .map(|line| {
-                line.chars()
-                    .map(|c| font.metrics(c, q_wrap).advance_width * 0.78)
-                    .sum::<f32>()
-            })
-            .fold(0.0f32, f32::max);
+        let s = "三级沉淀池+混凝剂、助凝剂";
+        let spans = crate::decode_ctx::DocDecodeCtx::default_western().decode_mtext_spans(s, "");
+        let mut m = MText::default();
+        m.rectangle_width = 55.0;
+        let layout = crate::rich_ir::text_layout::layout(&m, &spans, 8.0, 0.78, Some(&font));
+        assert!(layout.runs.len() >= 2);
+        let max_line_adv = layout.runs.iter().map(|run| {
+            run.text.chars()
+                .map(|c| font.metrics(c, q_wrap).advance_width * 0.78)
+                .sum::<f32>()
+        }).fold(0.0f32, f32::max);
         assert!(
             wrap_w >= max_line_adv - 0.5,
             "Wrapped MTEXT width {wrap_w} < max wrapped line fontdue advance {max_line_adv}"

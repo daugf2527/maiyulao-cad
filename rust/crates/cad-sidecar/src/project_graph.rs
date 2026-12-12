@@ -177,7 +177,7 @@ struct EquipmentMention {
 }
 
 impl ProjectGraph {
-    /// Load and join all `.dwg`, `.dxf`, and `.dst` files in `dir` (non-recursive + immediate subdirs).
+    /// Load a full project recursively, reducing each document before opening the next.
     pub fn from_directory(dir: &Path) -> Result<Self, ProjectGraphError> {
         let mut cad_files: Vec<PathBuf> = Vec::new();
         let mut dst_files: Vec<PathBuf> = Vec::new();
@@ -218,18 +218,14 @@ impl ProjectGraph {
             }
         }
 
-        let mut loaded: Vec<(String, CadDocument)> = Vec::new();
+        let mut sheets = Vec::new();
         for path in &unique_cad_files {
-            if !path.is_file() {
-                continue;
+            if path.is_file() {
+                let doc = load_cad_document(path)?;
+                sheets.push(SheetSummary::reduce(extract_sheet(&path.to_string_lossy(), &doc, &dst_meta)));
             }
-            let doc = load_cad_document(path)?;
-            loaded.push((path.display().to_string(), doc));
         }
-
-        let doc_refs: Vec<(&str, &CadDocument)> =
-            loaded.iter().map(|(p, d)| (p.as_str(), d)).collect();
-        Ok(build_graph_internal(&doc_refs, &dst_meta, &dst_sheets))
+        Ok(join_summaries(sheets, &dst_sheets))
     }
 
     /// Build a [`ProjectGraph`] starting from an Autodesk `.dst` sheet set file.
@@ -259,16 +255,14 @@ impl ProjectGraph {
             &mut cad_files,
         );
 
-        let mut loaded: Vec<(String, CadDocument)> = Vec::new();
+        let mut sheets = Vec::new();
         for path in &cad_files {
             if path.is_file() {
                 let doc = load_cad_document(path)?;
-                loaded.push((path.display().to_string(), doc));
+                sheets.push(SheetSummary::reduce(extract_sheet(&path.to_string_lossy(), &doc, &dst_meta)));
             }
         }
-        let doc_refs: Vec<(&str, &CadDocument)> =
-            loaded.iter().map(|(p, d)| (p.as_str(), d)).collect();
-        Ok(build_graph_internal(&doc_refs, &dst_meta, &dst_sheets))
+        Ok(join_summaries(sheets, &dst_sheets))
     }
 
     /// Build a [`ProjectGraph`] directly from in-memory `(file_path, &CadDocument)` pairs.
@@ -441,11 +435,10 @@ fn load_cad_document(path: &Path) -> Result<CadDocument, ProjectGraphError> {
 }
 
 fn normalize_file_key(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path)
-        .to_ascii_lowercase()
+    let path = Path::new(path);
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let key = canonical.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) { key.to_ascii_lowercase() } else { key }
 }
 
 fn normalize_sheet_no(raw: &str) -> String {
@@ -588,10 +581,10 @@ fn extract_sheet(
             .then_with(|| a.text.cmp(&b.text))
     });
 
-    let (mut drawing_no, mut drawing_title, scale) = extract_title_metadata(&texts, file_path);
+    let (mut drawing_no, mut drawing_title, scale) = extract_title_metadata(&texts);
 
-    let key = normalize_file_key(file_path);
-    if let Some((dst_no, dst_title)) = dst_meta.get(&key) {
+    if let Some((dst_no, dst_title)) = (!dst_meta.is_empty())
+        .then(|| dst_meta.get(&normalize_file_key(file_path))).flatten() {
         if !dst_no.is_empty() {
             drawing_no = dst_no.clone();
         }
@@ -621,22 +614,21 @@ fn extract_sheet(
 
 fn extract_title_metadata(
     texts: &[TextItem],
-    file_path: &str,
 ) -> (String, String, Option<String>) {
     static RE_DWG_NO: OnceLock<Regex> = OnceLock::new();
     static RE_TITLE: OnceLock<Regex> = OnceLock::new();
     static RE_SCALE: OnceLock<Regex> = OnceLock::new();
 
     let re_no = RE_DWG_NO.get_or_init(|| {
-        Regex::new(r"(?i)(?:图\s*号|DWG\.?\s*NO\.?|DRAWING\s*NO\.?|SHEET\s*NO\.?)\s*[:：=]?\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,24})")
+        Regex::new(r"(?i)^(?:图\s*号|DWG\.?\s*NO\.?|DRAWING\s*NO\.?|SHEET\s*NO\.?)\s*[:：=]?\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._-]{0,24})")
             .expect("valid regex")
     });
     let re_title = RE_TITLE.get_or_init(|| {
-        Regex::new(r"(?i)(?:图\s*名|DRAWING\s*TITLE|SHEET\s*TITLE|TITLE)\s*[:：=]\s*(.+)")
+        Regex::new(r"(?i)^(?:图\s*名|DRAWING\s*TITLE|SHEET\s*TITLE|TITLE)\s*[:：=]\s*(.+)")
             .expect("valid regex")
     });
     let re_scale = RE_SCALE.get_or_init(|| {
-        Regex::new(r"(?i)(?:比\s*例|SCALE)?\s*[:：=]?\s*\b(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)\b")
+        Regex::new(r"(?i)^(?:比\s*例|SCALE)\s*[:：=]?\s*\b(1\s*:\s*\d+(?:\.\d+)?|\d+\s*:\s*1)\b")
             .expect("valid regex")
     });
 
@@ -677,34 +669,7 @@ fn extract_title_metadata(
         }
     }
 
-    let stem = Path::new(file_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(file_path)
-        .to_string();
-
-    let final_no = drawing_no.unwrap_or_else(|| {
-        // Check if filename starts with a drawing number pattern like "J-05_detail" or "A-101 Plan"
-        static RE_STEM_NO: OnceLock<Regex> = OnceLock::new();
-        let re = RE_STEM_NO.get_or_init(|| {
-            Regex::new(r"^([A-Za-z]{1,4}-\d{1,4}[A-Za-z]?)\b").expect("valid regex")
-        });
-        re.captures(&stem)
-            .map(|c| c[1].to_string())
-            .unwrap_or_else(|| stem.clone())
-    });
-
-    let final_title = drawing_title.unwrap_or_else(|| {
-        // Prefer tallest descriptive heading text if present, otherwise stem.
-        texts
-            .iter()
-            .filter(|t| t.text.chars().count() >= 3 && !is_label_keyword(&t.text))
-            .max_by(|a, b| a.height.total_cmp(&b.height))
-            .map(|t| t.text.clone())
-            .unwrap_or(stem)
-    });
-
-    (final_no, final_title, scale)
+    (drawing_no.unwrap_or_default(), drawing_title.unwrap_or_default(), scale)
 }
 
 fn is_dwg_no_label(s: &str) -> bool {
@@ -729,7 +694,8 @@ fn is_label_keyword(s: &str) -> bool {
 
 fn find_right_or_below_value(texts: &[TextItem], label_idx: usize) -> Option<String> {
     let lbl = &texts[label_idx];
-    let h = lbl.height.max(2.0);
+    let h = lbl.height;
+    if !h.is_finite() || h <= 0.0 { return None; }
     // Prefer same-row text to the right, then directly below.
     let right = texts
         .iter()
@@ -742,7 +708,7 @@ fn find_right_or_below_value(texts: &[TextItem], label_idx: usize) -> Option<Str
         })
         .min_by(|a, b| a.1.x.total_cmp(&b.1.x));
     if let Some((_, t)) = right {
-        return Some(t.text.clone());
+        return (!is_label_keyword(&t.text)).then(|| t.text.clone());
     }
     let below = texts
         .iter()
@@ -754,7 +720,7 @@ fn find_right_or_below_value(texts: &[TextItem], label_idx: usize) -> Option<Str
                 && (lbl.y - t.y) <= h * 4.0
         })
         .max_by(|a, b| a.1.y.total_cmp(&b.1.y));
-    below.map(|(_, t)| t.text.clone())
+    below.filter(|(_, t)| !is_label_keyword(&t.text)).map(|(_, t)| t.text.clone())
 }
 
 fn infer_discipline(drawing_no: &str, title: &str) -> String {
@@ -811,16 +777,61 @@ fn classify_sheet_role(title: &str, texts: &[TextItem], has_native_table: bool) 
     }
 }
 
+/// Facts needed by cross-sheet joins only. No CAD objects or full text arrays survive.
+pub struct SheetSummary {
+    record: SheetRecord,
+    params: Vec<GlobalDesignParam>,
+    schedules: Vec<ScheduleDefinition>,
+    equipment: Vec<EquipmentMention>,
+    labels: BTreeSet<String>,
+    callouts: Vec<(String, String, String, [f64; 2])>,
+    plan_tags: Vec<String>,
+}
+
+impl SheetSummary {
+    pub fn from_document(path: &str, doc: &CadDocument) -> Self {
+        Self::reduce(extract_sheet(path, doc, &BTreeMap::new()))
+    }
+
+    fn reduce(sheet: ExtractedSheet) -> Self {
+        let mut params = Vec::new();
+        let mut schedules = Vec::new();
+        let mut equipment = Vec::new();
+        extract_global_params(&sheet, &mut params);
+        if sheet.record.role == "schedule" || !sheet.native_tables.is_empty() {
+            extract_schedule_definitions(&sheet, &mut schedules);
+        }
+        extract_equipment_mentions(&sheet, &mut equipment);
+        let plan_tags = if matches!(sheet.record.role.as_str(), "schedule" | "general_notes") {
+            Vec::new()
+        } else {
+            extract_plan_door_window_tags(&sheet)
+        };
+        Self {
+            labels: collect_defined_detail_labels(&sheet),
+            callouts: extract_detail_callouts(&sheet),
+            record: sheet.record, params, schedules, equipment, plan_tags,
+        }
+    }
+}
+
+impl ProjectGraph {
+    pub fn from_summaries(sheets: Vec<SheetSummary>) -> Self {
+        join_summaries(sheets, &[])
+    }
+}
+
 fn build_graph_internal(
     docs: &[(&str, &CadDocument)],
     dst_meta: &BTreeMap<String, (String, String)>,
     dst_sheets: &[SheetRecord],
 ) -> ProjectGraph {
-    let mut extracted: Vec<ExtractedSheet> = docs
-        .iter()
-        .map(|(path, doc)| extract_sheet(path, doc, dst_meta))
-        .collect();
+    join_summaries(docs.iter()
+        .map(|(path, doc)| SheetSummary::reduce(extract_sheet(path, doc, dst_meta)))
+        .collect(), dst_sheets)
+}
 
+fn join_summaries(mut extracted: Vec<SheetSummary>, dst_sheets: &[SheetRecord]) -> ProjectGraph {
     // Deterministic ordering by drawing_no then file_path.
     extracted.sort_by(|a, b| {
         a.record
@@ -844,39 +855,28 @@ fn build_graph_internal(
         }
     }
 
-    // 1. Extract Global Design Parameters from general notes (or any sheet carrying formal spec clauses).
-    for sh in &extracted {
-        extract_global_params(sh, &mut graph.global_design_params);
+    let mut equipment_mentions = Vec::new();
+    let mut detail_labels_by_sheet = BTreeMap::new();
+    for sh in &mut extracted {
+        graph.global_design_params.append(&mut sh.params);
+        graph.schedule_definitions.append(&mut sh.schedules);
+        equipment_mentions.append(&mut sh.equipment);
+        detail_labels_by_sheet.insert(normalize_sheet_no(&sh.record.drawing_no), std::mem::take(&mut sh.labels));
     }
 
-    // 2. Extract Schedule Definitions (door/window/equipment tables) and Equipment Mentions across all sheets.
-    let mut equipment_mentions: Vec<EquipmentMention> = Vec::new();
-    for sh in &extracted {
-        if sh.record.role == "schedule" || !sh.native_tables.is_empty() {
-            extract_schedule_definitions(sh, &mut graph.schedule_definitions);
-        }
-        extract_equipment_mentions(sh, &mut equipment_mentions);
-    }
-
-    // 3. Extract Detail Callout Links & join against project sheets + target detail labels.
-    let mut detail_labels_by_sheet: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for sh in &extracted {
-        let labels = collect_defined_detail_labels(sh);
-        detail_labels_by_sheet.insert(normalize_sheet_no(&sh.record.drawing_no), labels);
-    }
-
-    for sh in &extracted {
-        let callouts = extract_detail_callouts(sh);
+    for sh in &mut extracted {
+        let callouts = std::mem::take(&mut sh.callouts);
         for (detail_label, target_no, raw_text, loc) in callouts {
             let norm_target = normalize_sheet_no(&target_no);
             // Ignore self-references where a detail title echoes its own sheet number.
             if norm_target == normalize_sheet_no(&sh.record.drawing_no) {
                 continue;
             }
-            let target_sheet = graph
-                .sheets
-                .iter()
-                .find(|s| normalize_sheet_no(&s.drawing_no) == norm_target);
+            let mut targets = graph.sheets.iter()
+                .filter(|s| !norm_target.is_empty() && normalize_sheet_no(&s.drawing_no) == norm_target);
+            let first = targets.next();
+            let ambiguous = targets.next().is_some();
+            let target_sheet = if ambiguous { None } else { first };
 
             let (resolved, target_file_path, target_detail_found) = match target_sheet {
                 None => {
@@ -884,7 +884,7 @@ fn build_graph_internal(
                         source_sheet: sh.record.drawing_no.clone(),
                         detail_label: detail_label.clone(),
                         target_drawing_no: target_no.clone(),
-                        reason: "missing_target_sheet".to_string(),
+                        reason: if ambiguous { "ambiguous_target_sheet" } else { "missing_target_sheet" }.to_string(),
                         raw_text: raw_text.clone(),
                         location: loc,
                     });
@@ -922,13 +922,13 @@ fn build_graph_internal(
     }
 
     // 4. Count Door/Window tags on plan sheets & detect Schedule vs Plan contradictions.
-    let plan_sheets: Vec<&ExtractedSheet> = extracted
+    let plan_sheets: Vec<&SheetSummary> = extracted
         .iter()
         .filter(|sh| sh.record.role != "schedule" && sh.record.role != "general_notes")
         .collect();
     let mut plan_tag_sheets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for sh in &plan_sheets {
-        for tag in extract_plan_door_window_tags(sh) {
+        for tag in sh.plan_tags.iter().cloned() {
             *graph.plan_tag_counts.entry(tag.clone()).or_insert(0) += 1;
             plan_tag_sheets
                 .entry(tag)

@@ -41,6 +41,7 @@ pub struct LazyFont {
     yoked: Yoke<OwnedFace<'static>, Arc<Vec<u8>>>,
     face_index: u32,
     units_per_em: f32,
+    pdf: std::sync::OnceLock<Option<krilla::text::Font>>,
 }
 
 impl LazyFont {
@@ -69,6 +70,7 @@ impl LazyFont {
             yoked,
             face_index: idx,
             units_per_em: upem as f32,
+            pdf: std::sync::OnceLock::new(),
         })
     }
 
@@ -81,6 +83,13 @@ impl LazyFont {
     #[inline]
     pub fn face_index(&self) -> u32 {
         self.face_index
+    }
+
+    /// Use the exact face and backing bytes that produced the glyph metrics.
+    pub(crate) fn pdf_font(&self) -> Option<krilla::text::Font> {
+        self.pdf
+            .get_or_init(|| krilla::text::Font::new(self.krilla_data(), self.face_index()))
+            .clone()
     }
 
     #[inline]

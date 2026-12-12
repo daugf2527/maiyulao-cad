@@ -132,6 +132,43 @@ pub fn inspect_doc_rs_with_opts(
     auto_rotate: bool,
     include_occluded: bool,
 ) -> Result<InspectOutput, String> {
+    inspect_with_rows(path_str, doc, probe, layout_arg, auto_rotate, include_occluded, true)
+}
+
+/// CLI and MCP share a document snapshot and only retain rows needed for frame detection or output.
+pub fn inspect_for_output(
+    file: &str,
+    cached: &CachedCadDoc,
+    layout: &str,
+    rotate: bool,
+    include_occluded: bool,
+    fields: Option<&str>,
+    include_entities: bool,
+) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
+    let selected = v7_bridge::parse_fields_set(fields);
+    let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
+    let frames = wants("frames");
+    let rows = include_entities && wants("entity_rows");
+    let mut res = inspect_with_rows(
+        file, &cached.doc, cached.probe.clone(), layout, rotate, include_occluded, rows || frames,
+    )?;
+    let detected = if frames && res.visible_entities > 0 {
+        crate::cache_version::check_cancelled()?;
+        Some(batch_frames::detect_frames_from_loaded(file, &cached.doc, &res, layout, rotate)?)
+    } else { None };
+    if !rows {
+        res.entity_rows = Vec::new();
+    }
+    Ok((res, detected))
+}
+
+fn inspect_with_rows(
+    path_str: &str, doc: &CadDocument, probe: ProbeInfo, layout_arg: &str,
+    auto_rotate: bool, include_occluded: bool, retain_rows: bool,
+) -> Result<InspectOutput, String> {
+    crate::cache_version::check_cancelled()?;
+    crate::cad_trace!("inspect.extract", "retain_rows" => retain_rows);
+    let _inspection = crate::memory_budget::reserve("inspect", doc.entities().count().saturating_mul(512))?;
     let path = Path::new(path_str);
     let decode_ctx = decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
     let layer_states = build_layer_states(doc);
@@ -169,7 +206,8 @@ pub fn inspect_doc_rs_with_opts(
     let mut warning_samples: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len());
     let mut entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)> =
-        Vec::with_capacity(ents.len());
+        Vec::with_capacity(if retain_rows { ents.len() } else { 0 });
+    let mut entity_rows_total = 0;
     let mut geom_anchors: Vec<GeomAnchorEntry> = Vec::with_capacity(ents.len().min(8192));
     let mut referenced_styles: HashSet<String> = HashSet::new();
 
@@ -292,7 +330,6 @@ pub fn inspect_doc_rs_with_opts(
 
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         let mut cell_count = 0usize;
-        let n_rows = tb.rows.len().max(1) as f64;
         let mut blk_texts: Vec<(f64, f64, String)> = Vec::new();
         if !tb.block_name.is_empty() {
             if let Some(tbr) = doc.block_records.get(&tb.block_name) {
@@ -344,10 +381,9 @@ pub fn inspect_doc_rs_with_opts(
             .max(tb.columns.len());
         let mut grid_2d: Vec<Vec<String>> = vec![vec![String::new(); n_cols_usize]; n_rows_usize];
         let mut cells_meta: Vec<GridCellItem> = Vec::new();
-        let merged_layout = hatch_table::MergedTableLayout::from_table(tb);
+        let merged_layout = hatch_table::MergedTableLayout::from_table_with_doc(Some(doc), tb);
 
         for (r_idx, row) in tb.rows.iter().enumerate() {
-            let n_cols = row.cells.len().max(1) as f64;
             for (c_idx, cell) in row.cells.iter().enumerate() {
                 let ctxt = resolve_table_cell_text(doc, cell);
                 if !ctxt.is_empty() {
@@ -356,11 +392,16 @@ pub fn inspect_doc_rs_with_opts(
                     if r_idx < n_rows_usize && c_idx < n_cols_usize {
                         grid_2d[r_idx][c_idx] = ctxt.clone();
                     }
-                    let cx = bb.0 + (bb.2 - bb.0) * ((c_idx as f64 + 0.5) / n_cols);
-                    let cy = bb.3 - (bb.3 - bb.1) * ((r_idx as f64 + 0.5) / n_rows);
+                    let Some(layout) = &merged_layout else { continue };
+                    let bounds = layout.cell_bounds(r_idx, c_idx, |x, y| {
+                        let (x, y) = affine_apply(mat, x, y);
+                        if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+                    });
+                    let cx = (bounds[0] + bounds[2]) * 0.5;
+                    let cy = (bounds[1] + bounds[3]) * 0.5;
                     out_texts.push(TextItem {
-                        x: r2(cx),
-                        y: r2(cy),
+                        x: cx,
+                        y: cy,
                         cx,
                         cy,
                         text: ctxt,
@@ -450,8 +491,8 @@ pub fn inspect_doc_rs_with_opts(
                 seen_cell_texts.insert(btxt.clone());
                 cell_count += 1;
                 out_texts.push(TextItem {
-                    x: r2(bx),
-                    y: r2(by),
+                    x: bx,
+                    y: by,
                     cx: bx,
                     cy: by,
                     text: btxt.clone(),
@@ -473,8 +514,8 @@ pub fn inspect_doc_rs_with_opts(
                 let fcx = 0.5 * (bb.0 + bb.2);
                 let fcy = 0.5 * (bb.1 + bb.3);
                 out_texts.push(TextItem {
-                    x: r2(fcx),
-                    y: r2(fcy),
+                    x: fcx,
+                    y: fcy,
                     cx: fcx,
                     cy: fcy,
                     text: ftxt.clone(),
@@ -570,6 +611,9 @@ pub fn inspect_doc_rs_with_opts(
         stack.push(bname.to_string());
         let ordered_handles = sort_index.ordered_handles(br.handle, &br.entity_handles);
         for h in ordered_handles {
+            if crate::mcp_stdio::request_cancelled() {
+                break;
+            }
             let Some(be) = doc.get_entity(h) else {
                 continue;
             };
@@ -617,8 +661,8 @@ pub fn inspect_doc_rs_with_opts(
                             sin_a,
                         );
                         out_texts.push(TextItem {
-                            x: r2(rx),
-                            y: r2(ry),
+                            x: rx,
+                            y: ry,
                             cx: rcx,
                             cy: rcy,
                             text: txt,
@@ -654,8 +698,8 @@ pub fn inspect_doc_rs_with_opts(
                             sin_a,
                         );
                         out_texts.push(TextItem {
-                            x: r2(rx),
-                            y: r2(ry),
+                            x: rx,
+                            y: ry,
                             cx: rcx,
                             cy: rcy,
                             text: txt,
@@ -677,7 +721,7 @@ pub fn inspect_doc_rs_with_opts(
                             style_font_name(text_style_fonts, &att.text_style),
                         );
                         if !txt.is_empty() {
-                            let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                            let (ox, oy) = attrib_anchor_xy(att);
                             let (wx, wy) = affine_apply(parent_mat, ox, oy);
                             if in_clip(wx, wy) {
                                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
@@ -689,8 +733,8 @@ pub fn inspect_doc_rs_with_opts(
                                     sin_a,
                                 );
                                 out_texts.push(TextItem {
-                                    x: r2(rx),
-                                    y: r2(ry),
+                                    x: rx,
+                                    y: ry,
                                     cx: rx,
                                     cy: ry,
                                     text: txt,
@@ -734,8 +778,8 @@ pub fn inspect_doc_rs_with_opts(
                                 );
                                 let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
                                 out_texts.push(TextItem {
-                                    x: r2(rx),
-                                    y: r2(ry),
+                                    x: rx,
+                                    y: ry,
                                     cx: rx + 0.5 * est_w,
                                     cy: ry + 0.5 * h_w,
                                     text: txt,
@@ -772,8 +816,8 @@ pub fn inspect_doc_rs_with_opts(
                             let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                             let (rcx, rcy) = if do_rot { rot_xy(cwx, cwy, cos_a, sin_a) } else { (cwx, cwy) };
                             out_texts.push(TextItem {
-                                x: r2(rx),
-                                y: r2(ry),
+                                x: rx,
+                                y: ry,
                                 cx: rcx,
                                 cy: rcy,
                                 text: txt,
@@ -788,14 +832,14 @@ pub fn inspect_doc_rs_with_opts(
                     }
                 }
                 EntityType::Tolerance(tol) => {
-                    let txt = decode_ctx.strip_mtext(&tol.text, "");
+                    let txt = crate::protocol::tolerance_display(&decode_ctx, &tol.text);
                     if !txt.is_empty() {
                         let (wx, wy) = affine_apply(parent_mat, tol.insertion_point.x, tol.insertion_point.y);
                         if in_clip(wx, wy) {
                             let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                             out_texts.push(TextItem {
-                                x: r2(rx),
-                                y: r2(ry),
+                                x: rx,
+                                y: ry,
                                 cx: rx,
                                 cy: ry,
                                 text: txt,
@@ -884,7 +928,7 @@ pub fn inspect_doc_rs_with_opts(
                             style_font_name(text_style_fonts, &att.text_style),
                         );
                         if !txt.is_empty() {
-                            let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                            let (ox, oy) = attrib_anchor_xy(att);
                             let (wx, wy) = affine_apply(parent_mat, ox, oy);
                             if in_clip(wx, wy) {
                                 let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
@@ -901,8 +945,8 @@ pub fn inspect_doc_rs_with_opts(
                                     sin_a,
                                 );
                                 out_texts.push(TextItem {
-                                    x: r2(rx),
-                                    y: r2(ry),
+                                    x: rx,
+                                    y: ry,
                                     cx: rx,
                                     cy: ry,
                                     text: txt,
@@ -988,8 +1032,8 @@ pub fn inspect_doc_rs_with_opts(
                                         (wx, wy)
                                     };
                                     out_texts.push(TextItem {
-                                        x: r2(rx),
-                                        y: r2(ry),
+                                        x: rx,
+                                        y: ry,
                                         cx: rx,
                                         cy: ry,
                                         text: txt,
@@ -1015,6 +1059,7 @@ pub fn inspect_doc_rs_with_opts(
     let mut blk_stack: Vec<String> = Vec::new();
     let ordered_ents = sort_index.ordered_entities(br_h, &ents);
     for &e in &ordered_ents {
+        crate::cache_version::check_cancelled()?;
         // AutoCAD protocol (`V6-06`): turning OFF/freezing a PaperSpace VIEWPORT's layer hides
         // ONLY the viewport frame border — ModelSpace contents projected through the viewport
         // MUST still be extracted, matching `scene_ir.rs` and `rich_ir/normalize.rs`!
@@ -1112,7 +1157,10 @@ pub fn inspect_doc_rs_with_opts(
 
         if let Some(eb) = entity_bbox_rotated_indexed(doc, e, &blk_bboxes, Some(&xclip_index), cos_a, sin_a, do_rot) {
             boxes.push(eb);
-            entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
+            entity_rows_total += 1;
+            if retain_rows {
+                entity_rows.push((h_hex_str.clone(), dt.to_string(), ly.clone(), aci, eb.0, eb.1, eb.2, eb.3));
+            }
         }
 
         match e {
@@ -1140,8 +1188,8 @@ pub fn inspect_doc_rs_with_opts(
                     );
                     let eff_h = if has_anno_xf { t.height * anno_mat.scale_est() } else { t.height };
                     texts.push(TextItem {
-                        x: r2(rx),
-                        y: r2(ry),
+                        x: rx,
+                        y: ry,
                         cx: rcx,
                         cy: rcy,
                         text: txt,
@@ -1179,8 +1227,8 @@ pub fn inspect_doc_rs_with_opts(
                     );
                     let eff_h = if has_anno_xf { m.height * anno_mat.scale_est() } else { m.height };
                     texts.push(TextItem {
-                        x: r2(rx),
-                        y: r2(ry),
+                        x: rx,
+                        y: ry,
                         cx: rcx,
                         cy: rcy,
                         text: txt,
@@ -1209,8 +1257,8 @@ pub fn inspect_doc_rs_with_opts(
                         let (rx, ry) = if do_rot { rot_xy(pt.x, pt.y, cos_a, sin_a) } else { (pt.x, pt.y) };
                         let (rcx, rcy) = if do_rot { rot_xy(cx_ocs, pt.y, cos_a, sin_a) } else { (cx_ocs, pt.y) };
                         texts.push(TextItem {
-                            x: r2(rx),
-                            y: r2(ry),
+                            x: rx,
+                            y: ry,
                             cx: rcx,
                             cy: rcy,
                             text: txt,
@@ -1275,7 +1323,7 @@ pub fn inspect_doc_rs_with_opts(
                 );
             }
             EntityType::Tolerance(tol) => {
-                let txt = decode_ctx.strip_mtext(&tol.text, "");
+                let txt = crate::protocol::tolerance_display(&decode_ctx, &tol.text);
                 if !txt.is_empty() {
                     let (rx, ry) = if do_rot {
                         rot_xy(tol.insertion_point.x, tol.insertion_point.y, cos_a, sin_a)
@@ -1283,8 +1331,8 @@ pub fn inspect_doc_rs_with_opts(
                         (tol.insertion_point.x, tol.insertion_point.y)
                     };
                     texts.push(TextItem {
-                        x: r2(rx),
-                        y: r2(ry),
+                        x: rx,
+                        y: ry,
                         cx: rx,
                         cy: ry,
                         text: txt,
@@ -1317,7 +1365,7 @@ pub fn inspect_doc_rs_with_opts(
                         style_font_name(&text_style_fonts, &att.text_style),
                     );
                     if !txt.is_empty() {
-                        let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                        let (ox, oy) = attrib_anchor_xy(att);
                         let (rx, ry) = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
                         let att_h = if !att.common.handle.is_null() {
                             format!("{:X}", att.common.handle.value())
@@ -1332,8 +1380,8 @@ pub fn inspect_doc_rs_with_opts(
                             sin_a,
                         );
                         texts.push(TextItem {
-                            x: r2(rx),
-                            y: r2(ry),
+                            x: rx,
+                            y: ry,
                             cx: rx,
                             cy: ry,
                             text: txt,
@@ -1468,8 +1516,8 @@ pub fn inspect_doc_rs_with_opts(
                                     (tx, ty)
                                 };
                                 texts.push(TextItem {
-                                    x: r2(rx),
-                                    y: r2(ry),
+                                    x: rx,
+                                    y: ry,
                                     cx: rx,
                                     cy: ry,
                                     text: txt,
@@ -1509,6 +1557,7 @@ pub fn inspect_doc_rs_with_opts(
     // (`P1-7`, `BOMB-4`, `P1-D`, Cut 2): invokes scene build whenever the drawing has >= 1 `WIPEOUT`
     // OR external XREF so `inspect.texts` and `query --type ANY_TEXT` stay 100% consistent across
     // both WIPEOUT occlusion and external-reference (XREF) texts without duplicating XREF loading.
+    crate::cache_version::check_cancelled()?;
     let mut occluded_entities_count = 0usize;
     let xref_names_lower: HashSet<String> = doc
         .block_records
@@ -1561,17 +1610,6 @@ pub fn inspect_doc_rs_with_opts(
             if !xref_names_lower.is_empty() {
                 let any_text_filter: HashSet<String> =
                     std::iter::once("any_text".to_string()).collect();
-                let mut existing_keys: HashSet<(String, String, i64, i64)> = texts
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.handle.clone().unwrap_or_default().to_ascii_uppercase(),
-                            t.text.clone(),
-                            (t.x * 100.0).round() as i64,
-                            (t.y * 100.0).round() as i64,
-                        )
-                    })
-                    .collect();
                 for se in &scene.entities {
                     if !include_occluded && se.occluded_by_wipeout {
                         continue;
@@ -1609,18 +1647,8 @@ pub fn inspect_doc_rs_with_opts(
                         });
                     let cx = 0.5 * (se.bbox[0] + se.bbox[2]);
                     let cy = 0.5 * (se.bbox[1] + se.bbox[3]);
-                    let rx = r2(ax);
-                    let ry = r2(ay);
+                    let (rx, ry) = (ax, ay);
                     let h_upper = se.handle_hex.to_ascii_uppercase();
-                    let dedup_key = (
-                        h_upper.clone(),
-                        txt.to_string(),
-                        (rx * 100.0).round() as i64,
-                        (ry * 100.0).round() as i64,
-                    );
-                    if !existing_keys.insert(dedup_key) {
-                        continue;
-                    }
                     let visual_bbox = if is_finite_box((
                         se.bbox[0], se.bbox[1], se.bbox[2], se.bbox[3],
                     )) {
@@ -1715,6 +1743,7 @@ pub fn inspect_doc_rs_with_opts(
         Option<String>,
         Option<TitleBlockInfo>,
     )> = None;
+    crate::cache_version::check_cancelled()?;
     let mut pslg_budget_capped = false;
     if layout_rot_rad.abs() > 2.0_f64.to_radians() {
         use std::f64::consts::{PI, TAU};
@@ -2050,6 +2079,7 @@ pub fn inspect_doc_rs_with_opts(
         && raw_layout.eq_ignore_ascii_case("Model")
     {
         for ls_sum in &layouts {
+            crate::cache_version::check_cancelled()?;
             if ls_sum.raw_name.eq_ignore_ascii_case("Model") || ls_sum.entities == 0 {
                 continue;
             }
@@ -2064,6 +2094,7 @@ pub fn inspect_doc_rs_with_opts(
             let mut ps_boxes: Vec<(f64, f64, f64, f64)> = Vec::new();
             let mut ps_stack: Vec<String> = Vec::new();
             for &pe in &ps_ents {
+                crate::cache_version::check_cancelled()?;
                 if !entity_is_visible(pe, &layer_states) {
                     continue;
                 }
@@ -2170,7 +2201,7 @@ pub fn inspect_doc_rs_with_opts(
                                 style_font_name(&text_style_fonts, &att.text_style),
                             );
                             if !txt.is_empty() {
-                                let (ox, oy) = ocs_xy(att.normal.z, att.insertion_point.x, att.insertion_point.y);
+                                let (ox, oy) = attrib_anchor_xy(att);
                                 let vb = visual_corners_aabb_xf(
                                     attrib_visual_corners_2d(att, &decode_ctx),
                                     None,
@@ -2553,6 +2584,7 @@ pub fn inspect_doc_rs_with_opts(
             .or_insert(0) += undecodable_percent_codes;
     }
 
+    crate::cache_version::check_cancelled()?;
     Ok(InspectOutput {
         ok: true,
         probe,
@@ -2593,6 +2625,7 @@ pub fn inspect_doc_rs_with_opts(
         warning_counts,
         warning_samples,
         entity_rows,
+        entity_rows_total,
         geodata,
         diagonal_headers,
         stitched_tables,
@@ -2686,10 +2719,51 @@ pub fn format_inspect_obj_value(
     max_texts: usize,
     include_entities: bool,
 ) -> serde_json::Value {
+    // Build common small projections directly, preserving mandatory counts and truncation flags.
+    // Unknown or richer fields use the normal serializer to retain the exact public schema.
+    if let Some(wanted) = v7_bridge::parse_fields_set(fields) {
+        if wanted.iter().all(|key| matches!(key.as_str(),
+            "bbox" | "sheet_bbox" | "extents_bbox" | "active_layout" | "visible_entities"
+            | "texts" | "dims" | "frames" | "entity_rows" | "title_block" | "grid_tables"
+            | "design_notes" | "native_tables" | "callout_clusters"))
+        {
+            let cap = if full { usize::MAX } else { max_texts };
+            let mut value = serde_json::json!({
+                "ok": true,
+                "texts_total": res.texts.len(), "texts_truncated": res.texts.len() > cap,
+                "dims_total": res.dims.len(), "dims_truncated": res.dims.len() > cap,
+                "callout_clusters_total": res.callout_clusters.len(),
+                "callout_clusters_truncated": res.callout_clusters.len() > cap,
+                "entity_rows_total": res.entity_rows_total, "grid_tables_total": res.grid_tables_total,
+                "grid_tables_truncated": res.grid_tables_truncated, "stitched_tokens_total": res.stitched_tokens_total,
+            });
+            macro_rules! project {
+                ($key:ident, $expr:expr) => {
+                    if wanted.contains(stringify!($key)) {
+                        value[stringify!($key)] = serde_json::json!($expr);
+                    }
+                };
+            }
+            project!(bbox, res.bbox);
+            if res.sheet_bbox.is_some() { project!(sheet_bbox, res.sheet_bbox); }
+            if res.extents_bbox.is_some() { project!(extents_bbox, res.extents_bbox); }
+            project!(active_layout, res.active_layout);
+            project!(visible_entities, res.visible_entities);
+            project!(texts, &res.texts[..res.texts.len().min(cap)]);
+            project!(dims, &res.dims[..res.dims.len().min(cap)]);
+            project!(callout_clusters, &res.callout_clusters[..res.callout_clusters.len().min(cap)]);
+            project!(title_block, res.title_block);
+            project!(grid_tables, res.grid_tables);
+            project!(native_tables, res.native_tables);
+            project!(design_notes, res.design_notes);
+            if include_entities { project!(entity_rows, res.entity_rows); }
+            return value;
+        }
+    }
     let mut val = serde_json::to_value(res).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("ok".into(), serde_json::Value::Bool(true));
-        let entity_rows_total = res.entity_rows.len();
+        let entity_rows_total = res.entity_rows_total;
         let entity_rows_omitted = !include_entities;
         if include_entities {
             obj.insert("entity_rows".into(), serde_json::json!(res.entity_rows));
@@ -3485,11 +3559,14 @@ pub(crate) fn prepare_lossless_texts_rs(mut texts: Vec<TextItem>) -> (Vec<TextIt
             stitched_added += 1;
         }
     }
-    texts.sort_by(|a, b| {
-        b.y.total_cmp(&a.y)
-            .then_with(|| a.x.total_cmp(&b.x))
-            .then_with(|| a.handle.cmp(&b.handle))
-    });
+    texts.sort_by(|a, b| crate::protocol::anchor_order(
+        (a.x, a.y, a.handle.as_deref().unwrap_or_default()),
+        (b.x, b.y, b.handle.as_deref().unwrap_or_default()),
+    ));
+    for t in &mut texts {
+        t.x = (t.x * 100.0).round() / 100.0;
+        t.y = (t.y * 100.0).round() / 100.0;
+    }
     (texts, stitched_added)
 }
 

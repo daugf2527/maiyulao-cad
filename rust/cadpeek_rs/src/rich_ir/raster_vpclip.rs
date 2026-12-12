@@ -270,7 +270,9 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
     let file = File::open(path)
         .map_err(|e| format!("failed to open raster image {}: {e}", path.display()))?;
     let cap_hint = meta.len().min(MAX_RASTER_FILE_BYTES) as usize;
-    let mut bytes = Vec::with_capacity(cap_hint);
+    let _input = crate::memory_budget::reserve("raster input", cap_hint)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(cap_hint).map_err(|e| format!("ResourceLimitExceeded: raster input: {e}"))?;
     file.take(MAX_RASTER_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read raster image {}: {e}", path.display()))?;
@@ -303,6 +305,7 @@ pub fn decode_raster_image_from_bytes(
         ));
     }
 
+    let _copy = crate::memory_budget::reserve("raster source copy", raw_bytes.len())?;
     // Wrap headerless Windows BITMAPINFOHEADER / BITMAPCOREHEADER DIBs in a 14-byte BMP file header
     let _wrapped_bmp_storage: Vec<u8>;
     let bytes: &[u8] = if !raw_bytes.starts_with(b"BM")
@@ -391,6 +394,8 @@ pub fn decode_raster_image_from_bytes(
         ));
     }
 
+    // Up to four 32-bit channels plus the converted RGBA8 bitmap.
+    let _pixels = crate::memory_budget::reserve("raster decode", (total_pixels as usize).saturating_mul(20))?;
     let mut dec_reader = ImageReader::with_format(Cursor::new(bytes), format);
     dec_reader.limits(limits);
     let dyn_img = dec_reader

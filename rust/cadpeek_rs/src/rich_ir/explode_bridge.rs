@@ -235,6 +235,10 @@ pub fn explode_acis_or_mline_with_doc(
     doc: Option<&CadDocument>,
     ent: &EntityType,
 ) -> Vec<EntityType> {
+    expand_checked(doc, ent).0
+}
+
+fn expand_checked(doc: Option<&CadDocument>, ent: &EntityType) -> (Vec<EntityType>, bool) {
     if !matches!(
         ent,
         EntityType::Solid3D(_)
@@ -243,10 +247,11 @@ pub fn explode_acis_or_mline_with_doc(
             | EntityType::Body(_)
             | EntityType::MLine(_)
     ) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let mut complete = true;
         let mut out: Vec<EntityType> = Vec::new();
         let acis_xf = acis_placement_transform(ent);
         // For `MLine`, seed a lightweight scratch `CadDocument` with the referenced `MLineStyle`
@@ -352,6 +357,7 @@ pub fn explode_acis_or_mline_with_doc(
                 opts.linetypes = Some(false);
                 opts.max_vertices = Some(MAX_EXPLODE_PRIMITIVES * 4);
                 let scene = acadrust::render::compile(&single, &opts);
+                complete = scene.skipped.is_empty() && scene.fallbacks.is_empty();
                 let common = ent.common();
                 for stroke in scene.strokes {
                     if out.len() >= MAX_EXPLODE_PRIMITIVES {
@@ -412,12 +418,16 @@ pub fn explode_acis_or_mline_with_doc(
             }
         }
 
+        complete &= !out.is_empty() && out.len() < MAX_EXPLODE_PRIMITIVES;
         out.truncate(MAX_EXPLODE_PRIMITIVES);
-        out
+        (out, complete)
     }));
 
     res.unwrap_or_default()
 }
+
+mod surface_cache;
+pub(crate) use surface_cache::SurfaceCache;
 
 /// Compile a `PDF`/`DWF`/`DGN` `Underlay` entity through `acadrust::render::compile` (with
 /// host/underlay resource directory discovery) into 2D world strokes `(points, closed)` and

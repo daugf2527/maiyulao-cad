@@ -39,7 +39,11 @@ def dataset(name: str) -> list[str]:
     lst = DATA / f"{name}.txt"
     if not lst.is_file():
         raise SystemExit(f"dataset list not found: {lst} (create it locally; never commit private paths)")
-    return [l.strip() for l in lst.read_text(encoding="utf-8").splitlines() if l.strip() and Path(l.strip()).is_file()]
+    paths = [line.strip() for line in lst.read_text(encoding="utf-8").splitlines() if line.strip()]
+    missing = sum(not Path(path).is_file() for path in paths)
+    if missing or not paths:
+        raise SystemExit(f"dataset {name}: {missing} missing of {len(paths)} listed files")
+    return paths
 
 
 def dxf_for(dwg: str) -> Path:

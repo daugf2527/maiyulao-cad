@@ -8,7 +8,7 @@
 
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{rot_xy, ProbeInfo};
@@ -28,7 +28,17 @@ use tiny_skia::{
 // ---------------------------------------------------------------------------
 // Global CJK Font cache + SHX Registry cache + CadDocument cache wrapper
 // ---------------------------------------------------------------------------
-static FONT_CACHE: OnceLock<Mutex<Vec<(String, Arc<Font>, String)>>> = OnceLock::new();
+struct CachedFont {
+    source: String,
+    requested_face: u32,
+    version: Option<crate::cache_version::FileVersion>,
+    font: Arc<Font>,
+}
+
+static FONT_CACHE: OnceLock<Mutex<Vec<CachedFont>>> = OnceLock::new();
+static FONT_BUILD_LOCKS: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
+static FONT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "linux")]
 static FC_MATCH_ZH_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
@@ -108,11 +118,6 @@ pub(crate) fn scan_ir_missing_glyphs(
     })
 }
 
-pub(crate) fn font_cache_key(font_path: Option<&str>) -> String {
-    let env_a = std::env::var("MAIYULAO_CAD_FONT").unwrap_or_default();
-    let env_b = std::env::var("CADPEEK_CJK_FONT").unwrap_or_default();
-    format!("{}|{}|{}", font_path.unwrap_or("__default__"), env_a, env_b)
-}
 const MAX_FONT_CACHE_ENTRIES: usize = 4;
 const MAX_SHX_CACHE_ENTRIES: usize = 8;
 
@@ -178,20 +183,23 @@ pub fn clear_rust_doc_cache() {
     crate::clear_cad_doc_cache();
 }
 
+pub(crate) fn clear_typeface_cache() {
+    let dropped_fonts = {
+        let mut g = lock_vec_cache(FONT_CACHE.get_or_init(Mutex::default));
+        FONT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut *g)
+    };
+    drop(dropped_fonts);
+}
+
 pub fn clear_font_caches() {
-    let mut dropped_fonts = Vec::new();
-    if let Some(m) = FONT_CACHE.get() {
-        let mut g = lock_vec_cache(m);
-        dropped_fonts = std::mem::take(&mut *g);
-    }
+    clear_typeface_cache();
     let mut dropped_shx = Vec::new();
     if let Some(m) = SHX_REGISTRY_CACHE.get() {
         let mut g = lock_vec_cache(m);
         dropped_shx = std::mem::take(&mut *g);
     }
-    drop(dropped_fonts);
     drop(dropped_shx);
-    crate::pdf_export::clear_krilla_font_cache();
 }
 
 pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
@@ -201,34 +209,61 @@ pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool
 }
 
 pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
-    let key = font_cache_key(font_path);
+    use crate::cache_version::{FileVersion, MAX_LOAD_ATTEMPTS};
     let cache = FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut g = lock_vec_cache(cache);
-        if let Some(pos) = g.iter().position(|(k, _, _)| k == &key) {
-            let entry = g.remove(pos);
-            let out = (Arc::clone(&entry.1), entry.2.clone());
-            g.push(entry);
-            return Some(out);
+    // Resolve again so a newly installed, higher-priority font replaces a fallback.
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        let source = select_font_source(font_path)?;
+        let key = FONT_BUILD_LOCKS.acquire(&source.path);
+        let _guard = crate::cache_version::wait_for_key(&key).ok()?;
+        let matches = |entry: &CachedFont| {
+            entry.source == source.path && entry.requested_face == source.index
+        };
+        let (generation, cached) = {
+            let g = lock_vec_cache(cache);
+            (FONT_GENERATION.load(std::sync::atomic::Ordering::Relaxed),
+             g.iter().find(|e| matches(e)).map(|e| (e.version, Arc::clone(&e.font))))
+        };
+        let path = Path::new(&source.path);
+        let version = if source.embedded.is_some() {
+            None
+        } else {
+            Some(FileVersion::read(path, cached.as_ref().and_then(|(v, _)| *v)).ok()?)
+        };
+        if let Some((old, font)) = cached {
+            if version == old {
+                let mut g = lock_vec_cache(cache);
+                if let Some(pos) = g.iter().position(|e| Arc::ptr_eq(&e.font, &font)) {
+                    let entry = g.remove(pos);
+                    g.push(entry);
+                }
+                return Some((font, source.path));
+            }
         }
+        let bytes = source.read()?;
+        if version.is_some_and(|v| !v.unchanged(path)) {
+            continue;
+        }
+        let font = Arc::new(Font::from_bytes(bytes, source.index)?);
+        let evicted = {
+            let mut g = lock_vec_cache(cache);
+            if FONT_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation {
+                return Some((font, source.path));
+            }
+            let pos = g.iter().position(matches).or_else(|| (g.len() >= MAX_FONT_CACHE_ENTRIES).then_some(0));
+            let evicted = pos.map(|pos| g.remove(pos));
+            g.push(CachedFont {
+                source: source.path.clone(),
+                requested_face: source.index,
+                version,
+                font: Arc::clone(&font),
+            });
+            evicted
+        };
+        drop(evicted);
+        return Some((font, source.path));
     }
-    let (bytes, idx, src) = load_font_bytes_with_source(font_path)?;
-    let font = Font::from_bytes(bytes, idx)?;
-    let arc = Arc::new(font);
-    let evicted = {
-        let mut g = lock_vec_cache(cache);
-        let mut ev = Vec::new();
-        if let Some(pos) = g.iter().position(|(k, _, _)| k == &key) {
-            ev.push(g.remove(pos));
-        }
-        while g.len() >= MAX_FONT_CACHE_ENTRIES {
-            ev.push(g.remove(0));
-        }
-        g.push((key, Arc::clone(&arc), src.clone()));
-        ev
-    };
-    drop(evicted);
-    Some((arc, src))
+    None
 }
 
 pub(crate) fn load_font(font_path: Option<&str>) -> Option<Arc<Font>> {
@@ -394,7 +429,36 @@ fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
     None
 }
 
+struct FontSource {
+    path: String,
+    index: u32,
+    embedded: Option<&'static [u8]>,
+}
+
+impl FontSource {
+    fn file(path: String) -> Option<Self> {
+        let metadata = fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() == 0 || fs::File::open(&path).is_err() {
+            return None;
+        }
+        let index = if path.contains("NotoSansCJK") { 2 } else { 0 };
+        Some(Self { path, index, embedded: None })
+    }
+
+    fn read(&self) -> Option<Vec<u8>> {
+        match self.embedded {
+            Some(data) => Some(data.to_vec()),
+            None => fs::read(&self.path).ok(),
+        }
+    }
+}
+
 pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, u32, String)> {
+    let source = select_font_source(font_path)?;
+    Some((source.read()?, source.index, source.path))
+}
+
+fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
     let mut candidates: Vec<String> = Vec::with_capacity(28);
     if let Some(p) = font_path {
         if !p.is_empty() {
@@ -435,21 +499,11 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
     ] {
         candidates.push(p.to_string());
     }
-    // Linux fontconfig discovery before falling back to Latin-only fonts
-    if let Some(fc) = discover_linux_cjk_font_via_fc_match() {
-        candidates.push(fc);
+    if let Some(source) = candidates.into_iter().find_map(FontSource::file) {
+        return Some(source);
     }
-    for cand in candidates {
-        let p = Path::new(&cand);
-        if !p.is_file() {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(p) {
-            if !bytes.is_empty() {
-                let idx = if cand.contains("NotoSansCJK") { 2 } else { 0 };
-                return Some((bytes, idx, cand));
-            }
-        }
+    if let Some(source) = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file) {
+        return Some(source);
     }
     #[cfg(feature = "embedded-cjk-font")]
     {
@@ -459,11 +513,11 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
             include_str!(concat!(env!("OUT_DIR"), "/embedded_cjk_font_idx.txt"));
         if !EMBEDDED_CJK_BYTES.is_empty() {
             let idx = EMBEDDED_CJK_IDX_STR.trim().parse::<u32>().unwrap_or(0);
-            return Some((
-                EMBEDDED_CJK_BYTES.to_vec(),
-                idx,
-                "<embedded-cjk-font>".to_string(),
-            ));
+            return Some(FontSource {
+                embedded: Some(EMBEDDED_CJK_BYTES),
+                index: idx,
+                path: "<embedded-cjk-font>".to_string(),
+            });
         }
     }
     for cand in [
@@ -474,14 +528,8 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
         "C:\\Windows\\Fonts\\arial.ttf",
         "/system/fonts/Roboto-Regular.ttf",
     ] {
-        let p = Path::new(cand);
-        if !p.is_file() {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(p) {
-            if !bytes.is_empty() {
-                return Some((bytes, 0, cand.to_string()));
-            }
+        if let Some(source) = FontSource::file(cand.to_owned()) {
+            return Some(source);
         }
     }
     None
@@ -764,30 +812,26 @@ pub(crate) fn is_renderable_ps_viewport(vp: &acadrust::entities::Viewport) -> bo
     crate::scene_ir::is_renderable_ps_viewport(vp)
 }
 
-struct Viewport {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Viewport {
     xmin: f64,
     ymax: f64,
-    scale: f64,
+    pub(crate) scale: f64,
     ox: f64,
     oy: f64,
-    width: u32,
-    height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
 }
 
 impl Viewport {
-    fn new(bbox: (f64, f64, f64, f64), max_px: u32, ucs_deg: f64) -> Self {
+    pub(crate) fn new(bbox: (f64, f64, f64, f64), max_px: u32, ucs_deg: f64) -> Self {
         let bw = (bbox.2 - bbox.0).max(1e-6);
         let bh = (bbox.3 - bbox.1).max(1e-6);
         let max_px = max_px.clamp(8, 4096);
         let min_dim = (max_px.min(8)) as f64;
-        let margin = if max_px >= 64 {
-            ((max_px as f64) * 0.025).clamp(4.0, 28.0)
-        } else {
-            0.0
-        };
         let aspect = bw / bh;
         let (w, h) = if aspect >= 1.0 {
             (
@@ -804,6 +848,19 @@ impl Viewport {
                 max_px,
             )
         };
+        Self::from_rendered([bbox.0, bbox.1, bbox.2, bbox.3], w, h, ucs_deg)
+    }
+
+    /// Reconstruct a projection from the actual output dimensions, including rounding.
+    pub(crate) fn from_rendered(bbox: [f64; 4], w: u32, h: u32, ucs_deg: f64) -> Self {
+        let bw = (bbox[2] - bbox[0]).abs().max(1e-6);
+        let bh = (bbox[3] - bbox[1]).abs().max(1e-6);
+        let max_px = w.max(h).clamp(8, 4096);
+        let margin = if max_px >= 64 {
+            ((max_px as f64) * 0.025).clamp(4.0, 28.0)
+        } else {
+            0.0
+        };
         let avail_w = ((w as f64) - 2.0 * margin).max(1.0);
         let avail_h = ((h as f64) - 2.0 * margin).max(1.0);
         let scale = (avail_w / bw).min(avail_h / bh);
@@ -812,8 +869,8 @@ impl Viewport {
         let do_rot = ucs_deg.abs() > 1.0;
         let rad = -ucs_deg.to_radians();
         Self {
-            xmin: bbox.0,
-            ymax: bbox.3,
+            xmin: bbox[0].min(bbox[2]),
+            ymax: bbox[1].max(bbox[3]),
             scale,
             ox,
             oy,
@@ -823,6 +880,11 @@ impl Viewport {
             cos_a: rad.cos(),
             sin_a: rad.sin(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn ucs_rad(&self) -> f64 {
+        if self.do_rot { -self.sin_a.atan2(self.cos_a) } else { 0.0 }
     }
 }
 
@@ -885,12 +947,7 @@ impl PixelProjector for Viewport {
 
     #[inline]
     fn screen_text_rot_rad(&self, world_rot_rad: f64) -> f64 {
-        let ucs_rad = if self.do_rot {
-            -self.sin_a.atan2(self.cos_a)
-        } else {
-            0.0
-        };
-        -(world_rot_rad - ucs_rad)
+        -(world_rot_rad - self.ucs_rad())
     }
 }
 
@@ -1374,83 +1431,6 @@ fn elems_to_vector_dash_vec(
         return eval_at_scale(world_lt_scale * beta_paper);
     }
     None
-}
-
-/// Wrap MTEXT raw content into visual lines matching `render_file_ex` line-breaking.
-/// Delegates decoding & stacking directly to `DocDecodeCtx::strip_mtext` so document `$DWGCODEPAGE`,
-/// SHX glyph tables, and `StackingType::Limit` separators stay 100% consistent (`P1-8`).
-pub(crate) fn wrap_mtext_lines_with_ctx(
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-    font_name: &str,
-    raw: &str,
-    h_eff: f64,
-    wf: f64,
-    rect_w: f64,
-) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let stripped = decode_ctx.strip_mtext(raw, font_name);
-    for part in stripped.split(['\r', '\n']) {
-        let clean = part.trim().to_string();
-        if clean.is_empty() {
-            continue;
-        }
-        if rect_w > 1e-3 && h_eff > 1e-6 {
-            let char_w = h_eff * wf.clamp(0.35, 1.8);
-            let chars: Vec<char> = clean.chars().collect();
-            let total_est_w: f64 = chars
-                .iter()
-                .map(|&ch| {
-                    if matches!(ch, '²' | '³' | '¹' | '⁰' | '⁴'..='⁹' | '⁺' | '⁻') {
-                        0.42
-                    } else if ch.is_ascii() {
-                        0.56
-                    } else {
-                        0.95
-                    }
-                })
-                .sum::<f64>()
-                * char_w;
-            if total_est_w > rect_w * 0.99 && chars.len() <= 4000 {
-                let mut cur = String::new();
-                let mut col_units = 0.0f64;
-                for ch in chars {
-                    let cw = if matches!(ch, '²' | '³' | '¹' | '⁰' | '⁴'..='⁹' | '⁺' | '⁻') {
-                        0.42
-                    } else if ch.is_ascii() {
-                        0.56
-                    } else {
-                        0.95
-                    };
-                    if !cur.is_empty() && (col_units + cw) * char_w > rect_w * 0.99 {
-                        lines.push(cur);
-                        cur = String::new();
-                        col_units = 0.0;
-                    }
-                    cur.push(ch);
-                    col_units += cw;
-                }
-                if !cur.is_empty() {
-                    lines.push(cur);
-                }
-                continue;
-            }
-        }
-        lines.push(clean);
-    }
-    lines.truncate(512);
-    lines
-}
-
-#[cfg(test)]
-pub(crate) fn wrap_mtext_lines(raw: &str, h_eff: f64, wf: f64, rect_w: f64) -> Vec<String> {
-    wrap_mtext_lines_with_ctx(
-        &crate::decode_ctx::DocDecodeCtx::default_western(),
-        "",
-        raw,
-        h_eff,
-        wf,
-        rect_w,
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2000,16 +1980,14 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         if text.is_empty() {
             return;
         }
-        let px_h = (height_world.abs() * self.proj.px_scale() * 1.28) as f32;
+        let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
             return;
         }
         let max_h = self.max_text_px_h;
         let px_h = px_h.clamp(3.0, max_h);
         let quant_h = (px_h.round() as u16).clamp(3, max_h as u16);
-        // Compensate the 1.28x em-box cap-height inflation on fallback TrueType fonts so horizontal
-        // advance matches real AutoCAD narrow SHX/engineering typography (avoiding title-block overflow).
-        let wf = ((width_factor as f32) * 0.78).clamp(0.25, 1.5);
+        let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
         let (base_x, base_y) = self.proj.to_px(wx, wy);
         let w = self.pixmap.width() as i32;
         let h = self.pixmap.height() as i32;
@@ -2049,39 +2027,15 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         {
             self.glyph_cache.clear();
         }
-        let mut is_multi_sp = vec![false; chars.len()];
-        let mut idx = 0usize;
-        while idx < chars.len() {
-            if chars[idx] == ' ' {
-                let st = idx;
-                while idx < chars.len() && chars[idx] == ' ' {
-                    idx += 1;
-                }
-                if idx - st >= 2 {
-                    for slot in &mut is_multi_sp[st..idx] {
-                        *slot = true;
-                    }
-                }
-            } else {
-                idx += 1;
-            }
-        }
         let mut total_w = 0.0f32;
-        let cad_adv = |i: usize, ch: char, adv: f32| -> f32 {
-            let scaled = adv * wf;
-            if ch == ' ' && is_multi_sp.get(i).copied().unwrap_or(false) {
-                scaled.max((quant_h as f32) * 0.56 * wf)
-            } else {
-                scaled
-            }
-        };
+        let cad_adv = |i, adv| crate::rich_ir::text_layout::pixel_advance(&chars, i, adv, quant_h, wf);
         for (i, &ch) in chars.iter().enumerate() {
             let adv = if let Some((m, _)) = self.glyph_cache.get(&(ch, quant_h)) {
                 m.advance_width
             } else {
                 font.advance_width(ch, quant_h as f32)
             };
-            total_w += cad_adv(i, ch, adv);
+            total_w += cad_adv(i, adv);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -2224,11 +2178,11 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         }
                     }
                 }
-                hpen_x += cad_adv(i, ch, metrics.advance_width);
+                hpen_x += cad_adv(i, metrics.advance_width);
             }
         }
 
-        for (i, ch) in chars.into_iter().enumerate() {
+        for (i, &ch) in chars.iter().enumerate() {
             let (metrics, bitmap) = &self.glyph_cache[&(ch, quant_h)];
             let gw = metrics.width;
             let gh = metrics.height;
@@ -2292,7 +2246,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     }
                 }
             }
-            pen_x += cad_adv(i, ch, metrics.advance_width);
+            pen_x += cad_adv(i, metrics.advance_width);
         }
 
         if underlined && total_w > 1.5 {
@@ -2950,7 +2904,7 @@ pub struct RenderOutcome {
     pub degraded_reasons: Vec<String>,
 }
 
-fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
+fn encode_pixmap(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -2958,6 +2912,11 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
     }
     let w = pixmap.width();
     let h = pixmap.height();
+    if out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+        let bytes = pixmap.encode_png().map_err(|e| format!("encode png failed: {e}"))?;
+        fs::write(out_path, &bytes).map_err(|e| format!("write png failed: {e}"))?;
+        return Ok(((bytes.len() as f64 / 1024.0 * 10.0).round() / 10.0, w, h));
+    }
     let src = pixmap.data();
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in src.chunks_exact(4) {
@@ -2965,7 +2924,7 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
         rgb.push(px[1]);
         rgb.push(px[2]);
     }
-    let max_bytes = max_kb * 1024;
+    let max_bytes = max_kb.saturating_mul(1024);
     let mut best = Vec::new();
     let mut out_w = w;
     let mut out_h = h;
@@ -3184,6 +3143,31 @@ pub fn render_file_with_layers(
     shx_dir: Option<&str>,
     layers: Option<&[String]>,
 ) -> Result<RenderOutcome, String> {
+    render_file_with_labels(
+        path_str, out_path_str, layout_arg, auto_rotate, theme, bbox_override, max_px, max_kb,
+        font_path, ctb_path, coord_grid, revcloud_boxes, shx_dir, layers, None,
+    ).map(|(render, _)| render)
+}
+
+/// A label sidecar must use this render's exact IR, projection and fonts.
+#[allow(clippy::too_many_arguments)]
+pub fn render_file_with_labels(
+    path_str: &str,
+    out_path_str: &str,
+    layout_arg: &str,
+    auto_rotate: bool,
+    theme: &str,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+    max_px: u32,
+    max_kb: usize,
+    font_path: Option<&str>,
+    ctb_path: Option<&str>,
+    coord_grid: bool,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+    shx_dir: Option<&str>,
+    layers: Option<&[String]>,
+    labels_path: Option<&str>,
+) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
@@ -3215,6 +3199,7 @@ pub fn render_file_with_layers(
         .map(|cp| parse_ctb_file(Path::new(cp)))
         .filter(|m| !m.is_empty());
     let vp = Viewport::new(target_bbox, max_px, prepared.ucs_deg);
+    let _canvas = crate::memory_budget::reserve("raster canvas", (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12))?;
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
     let mut pixmap =
         Pixmap::new(vp.width, vp.height).ok_or_else(|| "Failed to allocate Pixmap".to_string())?;
@@ -3246,9 +3231,11 @@ pub fn render_file_with_layers(
         shx_dir: shx_dir.map(String::from),
         layer_filter,
     };
-    let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
-
     let font_pair = load_font_with_source(font_path);
+    let ir = build_rich_scene_ir_prepared_with_font(
+        &doc, path, &prepared, &opts, font_pair.as_ref().map(|(f, _)| f.as_ref()),
+    );
+    ir.check_text_layout()?;
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font_pair.as_ref().map(|(f, _)| f.as_ref()),
@@ -3335,7 +3322,11 @@ pub fn render_file_with_layers(
     }
 
     let (size_kb, final_w, final_h) =
-        encode_pixmap_jpeg(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
+        encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
+    let drawn_primitives = emitter.canvas.drawn;
+    let text_drawn = emitter.canvas.text_drawn;
+    drop(emitter);
+    drop(glyph_cache);
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -3346,7 +3337,10 @@ pub fn render_file_with_layers(
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let degraded = !degraded_reasons.is_empty();
-    Ok(RenderOutcome {
+    let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene(
+        path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg,
+    )).transpose()?;
+    Ok((RenderOutcome {
         ok: true,
         out_path: out_path_str.to_string(),
         layout: ir.active_layout.clone(),
@@ -3356,8 +3350,8 @@ pub fn render_file_with_layers(
         bbox: out_bb,
         doc_cache_hit: doc_hit,
         visible_entities: prepared.visible_entities,
-        drawn_primitives: emitter.canvas.drawn,
-        text_drawn: emitter.canvas.text_drawn,
+        drawn_primitives,
+        text_drawn,
         unsupported_count: ir.unsupported_count,
         unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
@@ -3365,7 +3359,7 @@ pub fn render_file_with_layers(
         missing_glyphs,
         degraded,
         degraded_reasons,
-    })
+    }, labels))
 }
 
 #[cfg(test)]
@@ -3375,6 +3369,53 @@ mod tests {
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn font_cache_rechecks_fallback_and_same_size_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user.ttf");
+        let custom = path.to_str();
+        let Some((mut bytes, _, _)) = load_font_bytes_with_source(None) else {
+            return;
+        };
+        let (_, fallback) = load_font_with_source(custom).unwrap();
+        assert_ne!(fallback, custom.unwrap());
+        bytes.push(0);
+        fs::write(&path, &bytes).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let (old, source) = load_font_with_source(custom).unwrap();
+        assert_eq!(source, custom.unwrap());
+        assert!(old.pdf_font().is_some());
+        *bytes.last_mut().unwrap() = 1;
+        fs::write(&path, &bytes).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let (new, _) = load_font_with_source(custom).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert!(new.pdf_font().is_some());
+    }
+
+    #[test]
+    fn pixel_projection_round_trips_rotated_and_mirrored_bounds() {
+        let bounds = (-42.0, -13.0, 54.0, 21.0);
+        for max_px in [8, 63, 64, 1057, 4096] {
+            for ucs in [0.0, 35.0, -90.0, 180.0] {
+                let vp = Viewport::new(bounds, max_px, ucs);
+                let rebuilt = Viewport::from_rendered(
+                    [bounds.2, bounds.3, bounds.0, bounds.1], vp.width, vp.height, ucs,
+                );
+                for x in [bounds.0, bounds.2] {
+                    for y in [bounds.1, bounds.3] {
+                        let (wx, wy) = rot_xy(x, y, vp.cos_a, -vp.sin_a);
+                        let (px, py) = vp.to_px_f64(wx, wy);
+                        assert_eq!(rebuilt.to_px_f64(wx, wy), (px, py));
+                        assert!((vp.xmin + (px - vp.ox) / vp.scale - x).abs() < 1e-10);
+                        assert!((vp.ymax - (py - vp.oy) / vp.scale - y).abs() < 1e-10);
+                    }
+                }
+                assert!((vp.screen_text_rot_rad(ucs.to_radians())).abs() < 1e-10);
+            }
+        }
+    }
 
     #[test]
     fn test_proxy_stub_text_filter_and_height_cap() {

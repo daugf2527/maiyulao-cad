@@ -52,7 +52,7 @@ def check_l1_crafted() -> None:
         for verb, info in (r.get("res") or {}).items():
             if not isinstance(info, dict):
                 continue
-            if info.get("timeout"):
+            if info.get("timeout") or info.get("rc") == "TIMEOUT":
                 failures.append(f"{name}/{verb}: TIMEOUT ({info.get('sec')}s)")
             if (info.get("rss_mb") or 0) > 1024:
                 failures.append(f"{name}/{verb}: RSS {info.get('rss_mb')} MB > 1024 MB")
@@ -60,7 +60,7 @@ def check_l1_crafted() -> None:
                 failures.append(f"{name}/{verb}: slow {info.get('sec')}s > 10s")
             rc = info.get("rc")
             # Process must either succeed (0) or return a structured non-signal error (1-2), never SIGSEGV/SIGABRT (<0 or >=128)
-            if rc is not None and (rc < 0 or rc >= 128):
+            if rc is not None and (not isinstance(rc, int) or rc < 0 or rc >= 128):
                 failures.append(f"{name}/{verb}: killed by signal rc={rc}")
     if failures:
         raise AssertionError("L1a crafted failures:\n  " + "\n  ".join(failures))
@@ -110,7 +110,9 @@ def check_l2_determinism() -> None:
         raise RuntimeError(f"probes.py determinism failed rc={cp.returncode}:\n{cp.stderr}")
     out_file = common.PROBES / "determinism_public.jsonl"
     rows = [json.loads(l) for l in out_file.read_text(encoding="utf-8").splitlines() if l.strip()]
-    assert len(rows) >= 10, f"Expected >= 10 public files, got {len(rows)}"
+    expected = common.dataset("public")
+    if len(expected) != 15 or sorted(r.get("f", "") for r in rows) != sorted(expected):
+        raise AssertionError(f"L2 incomplete or duplicate coverage: {len(rows)} rows, {len(expected)} fixtures")
     bad = [r for r in rows if any(r.get(k) != "identical" for k in ("inspect", "query_text", "measure", "audit"))]
     if bad:
         raise AssertionError(f"L2 determinism failure on {len(bad)} files: {bad[:2]}")

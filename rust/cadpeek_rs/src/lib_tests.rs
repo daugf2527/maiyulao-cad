@@ -428,6 +428,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         warning_counts: BTreeMap::new(),
         warning_samples: BTreeMap::new(),
         entity_rows: Vec::new(),
+        entity_rows_total: 0,
         geodata: None,
         diagonal_headers: Vec::new(),
         stitched_tables: Vec::new(),
@@ -594,11 +595,7 @@ fn test_doc_cache_byte_budget_lru_eviction() {
         DocCacheEntry {
             canon_path: name.to_string(),
             raw_path: name.to_string(),
-            dev: 1,
-            ino: 42,
-            size: 100,
-            mtime_ns: 1,
-            content_hash: Some([0x1111, 0x2222]),
+            version: crate::cache_version::FileVersion::sample(42),
             est_bytes,
             cached: Arc::new(CachedCadDoc {
                 doc: Arc::new(CadDocument::new()),
@@ -630,17 +627,13 @@ fn test_doc_cache_byte_budget_lru_eviction() {
     assert!(cache.total_bytes() <= budget);
 
     // L1 stat hit, L2 CAS utime immunity (matching full hash), and L2 content-change invalidation
-    assert!(cache.get_matching("b", "b", 1, 42, 100, 1, || None).is_some());
-    assert!(cache
-        .get_matching("b", "b", 1, 42, 100, 2, || Some([0x1111, 0x2222]))
-        .is_some());
-    assert!(cache
-        .get_matching("b", "b", 1, 43, 100, 3, || Some([0x9999, 0x2222]))
-        .is_none());
+    let version = crate::cache_version::FileVersion::sample;
+    assert!(cache.get_matching("b", "b", version(42)).is_some());
+    assert!(cache.get_matching("b", "b", version(43)).is_none());
 
     // Zero budget disables caching and drains existing entries
     let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
-    assert_eq!(evicted_zero.len(), 1);
+    assert_eq!(evicted_zero.iter().map(|e| e.raw_path.as_str()).collect::<Vec<_>>(), ["c", "b", "z"]);
     assert!(cache.entries.is_empty());
 }
 

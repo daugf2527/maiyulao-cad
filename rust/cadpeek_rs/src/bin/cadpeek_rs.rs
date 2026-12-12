@@ -15,7 +15,7 @@ use _rust_core::domains::{
 };
 
 use _rust_core::batch_frames::{
-    batch_catalog_rs, detect_frames_from_loaded, detect_frames_rs,
+    batch_catalog_rs, detect_frames_rs,
     export_frames_unified_with_cad_rs, search_catalog_rs, search_dir_or_catalog_rs,
     split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
 };
@@ -26,7 +26,7 @@ use _rust_core::health_annotate::{
 use _rust_core::mcp_stdio::run_mcp_stdio_with_profile;
 use _rust_core::pdf_export::export_pdf_impl_with_layers;
 use _rust_core::render::{
-    compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_layers,
+    compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
     RenderOutcome,
 };
 use _rust_core::scene_ir::{
@@ -34,14 +34,14 @@ use _rust_core::scene_ir::{
     list_block_instances_rs_paged, query_scene_entities_rs_with_text_paged_opts,
     BlockInstancesResult,
 };
-use _rust_core::svg_labels::{export_labels_json_rs, export_svg_with_layers};
+use _rust_core::svg_labels::export_svg_with_font;
 use _rust_core::symbol_match::match_symbol_file_rs;
 use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use _rust_core::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
 use _rust_core::v7_bridge;
 use _rust_core::{
     attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
-    inspect_doc_rs_with_opts, inspect_impl_with_opts, list_target_layouts_for_all_file,
+    inspect_for_output, list_target_layouts_for_all_file,
     load_cad_doc_cached, load_cad_doc_cached_with_hit, maybe_trim_heap,
     resolve_measure_layout_with_reason, search_file_rs_filtered_paged, stats_impl_with_all_opts,
     InspectOutput, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION,
@@ -79,26 +79,27 @@ fn configure_mimalloc_defaults() {
     }
 }
 
-fn configure_global_rayon_pool() {
+fn configure_global_rayon_pool() -> Result<(), String> {
     // Bound global Rayon threads (unless user explicitly set `RAYON_NUM_THREADS`) and
     // give every worker an 8 MiB stack so deep CAD block hierarchies never overflow 2 MiB stacks
     // or spawn 16–32 idle threads holding separate mimalloc thread-local segments.
-    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .stack_size(8 * 1024 * 1024)
-            .thread_name(|i| format!("cadpeek-rayon-{i}"))
-            .build_global();
-        return;
-    }
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    let threads = cores.clamp(2, 4);
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
+    let mut builder = rayon::ThreadPoolBuilder::new()
         .stack_size(8 * 1024 * 1024)
-        .thread_name(|i| format!("cadpeek-rayon-{i}"))
-        .build_global();
+        .thread_name(|i| format!("cadpeek-rayon-{i}"));
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let cores = std::thread::available_parallelism().map_or(2, usize::from);
+        let threads = cores.clamp(2, 4);
+        #[cfg(target_os = "linux")]
+        let threads = if rustix::process::getrlimit(rustix::process::Resource::As)
+            .current.is_some_and(|bytes| bytes <= 768 * 1024 * 1024) {
+            1
+        } else { threads };
+        builder = builder.num_threads(threads);
+    }
+    builder.build_global().map_err(|e| format!("Rayon initialization failed: {e}"))?;
+    _rust_core::cad_trace!("runtime.rayon", "threads" => rayon::current_num_threads(),
+        "explicit" => std::env::var_os("RAYON_NUM_THREADS").is_some());
+    Ok(())
 }
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1436,14 +1437,6 @@ fn parse_notes_json_file(path: &str) -> Result<Vec<ReviewAnnotation>, String> {
         .map_err(|e| format!("Invalid notes JSON schema '{path}': {e}"))
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
 fn parse_csv_list(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -1471,6 +1464,7 @@ fn format_inspect_json(
 #[allow(clippy::too_many_arguments)]
 fn inspect_all_layouts_payload(
     file: &str,
+    cached: &_rust_core::CachedCadDoc,
     preview_out: Option<&RenderOutcome>,
     fields: Option<&str>,
     full: bool,
@@ -1479,23 +1473,17 @@ fn inspect_all_layouts_payload(
     max_texts: usize,
     no_rotate: bool,
 ) -> Result<(InspectOutput, Value), String> {
-    let layout_names = list_target_layouts_for_all_file(file)?;
-    let wants_frames = match fields {
-        None => true,
-        Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
-    };
+    let layout_names = _rust_core::list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
     let mut primary_res: Option<InspectOutput> = None;
     let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
     for lay in &layout_names {
-        let res = inspect_impl_with_opts(file, lay, !no_rotate, include_occluded)?;
+        let (res, frames) = inspect_for_output(
+            file, cached, lay, !no_rotate, include_occluded, fields, include_entities,
+        )?;
         let mut obj_val =
             format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
-        if wants_frames && res.visible_entities > 0 {
-            if let Ok(fr) = detect_frames_rs(file, lay, !no_rotate) {
-                if let Some(m) = obj_val.as_object_mut() {
-                    attach_frames_to_inspect_obj(m, &fr);
-                }
-            }
+        if let (Some(fr), Some(m)) = (frames.as_ref(), obj_val.as_object_mut()) {
+            attach_frames_to_inspect_obj(m, fr);
         }
         if primary_res.is_none() {
             primary_res = Some(res);
@@ -1574,6 +1562,8 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
             "LOSSY_DWG_WRITE_REFUSED",
             "Write annotated output to a .dxf file (recommended, lossless) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
         )
+    } else if msg.contains("ResourceLimitExceeded") && msg.contains("available budget") {
+        ("RESOURCE_LIMIT", "Reduce concurrency or drawing size. Check CADPEEK_WORKING_SET_MB and operating system limits.")
     } else if msg.contains("ExpansionBudgetExceeded") || msg.contains("ResourceLimitExceeded") {
         (
             "RESOURCE_LIMIT",
@@ -1675,7 +1665,7 @@ fn print_inspect_full_streaming(
         dims_truncated: false,
         callout_clusters_total: res.callout_clusters.len(),
         callout_clusters_truncated: false,
-        entity_rows_total: res.entity_rows.len(),
+        entity_rows_total: res.entity_rows_total,
         entity_rows_omitted: true,
         multi_frame: frames_out.map(|fr| fr.frame_count > 1),
         frames: frames_out.map(|fr| FramesSection {
@@ -1802,6 +1792,7 @@ fn build_doctor_json() -> Value {
         "git_head": BUILD_GIT_HEAD,
         "src_hash": BUILD_SRC_HASH,
         "runtime": "pure-rust-standalone",
+        "rayon_threads": rayon::current_num_threads(),
         "allocator": allocator,
         "python_required": false,
         "oda_required": false,
@@ -2107,33 +2098,7 @@ fn execute_stats_cmd(
         include_occluded,
     )?;
     if let Some(dir) = csv_dir {
-        let d = Path::new(dir);
-        fs::create_dir_all(d).map_err(|e| format!("Failed creating csv-dir: {e}"))?;
-        let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
-        for b in &res.by_block {
-            b_csv.push_str(&format!(
-                "{},{},{},{}\n",
-                csv_escape(&b.block),
-                b.count,
-                b.dynamic_count,
-                csv_escape(&b.layers.join(";"))
-            ));
-        }
-        fs::write(d.join("blocks.csv"), b_csv)
-            .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
-
-        let mut l_csv = String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
-        for l in &res.by_layer {
-            l_csv.push_str(&format!(
-                "{},{},{:.3},{:.3}\n",
-                csv_escape(&l.layer),
-                l.entity_count,
-                l.total_length,
-                l.closed_area
-            ));
-        }
-        fs::write(d.join("layers.csv"), l_csv)
-            .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
+        _rust_core::batch_frames::write_stats_csv(Path::new(dir), &res)?;
     }
     if json {
         print_json_pretty(&res)?;
@@ -2280,7 +2245,7 @@ fn execute_crop_cmd(
         return Ok(());
     }
     let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = render_file_with_layers(
+    let (res, labels_out) = render_file_with_labels(
         file,
         out,
         layout,
@@ -2295,21 +2260,8 @@ fn execute_crop_cmd(
         &[],
         shx_dir,
         layers,
+        labels_json,
     )?;
-    let labels_out = if let Some(lp) = labels_json {
-        Some(export_labels_json_rs(
-            file,
-            lp,
-            layout,
-            !no_rotate,
-            resolved_bbox,
-            res.width,
-            res.height,
-            res.bbox,
-        )?)
-    } else {
-        None
-    };
     if json {
         let mut val = serde_json::to_value(&res)
             .map_err(|e| format!("Failed serializing crop result: {e}"))?;
@@ -2428,12 +2380,13 @@ fn execute_svg_cmd(
     theme: &str,
     max_px: u32,
     ctb: Option<&str>,
+    font: Option<&str>,
     layers: Option<&[String]>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack)>,
 ) -> Result<(), String> {
     let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_svg_with_layers(
+    let res = export_svg_with_font(
         file,
         out,
         layout,
@@ -2443,6 +2396,7 @@ fn execute_svg_cmd(
         max_px,
         ctb,
         layers,
+        font,
     )?;
     if json {
         let mut val = serde_json::to_value(&res)
@@ -2633,7 +2587,7 @@ fn run() -> Result<(), String> {
         configure_mimalloc_defaults();
         _rust_core::register_heap_collector(purge_mimalloc_heap);
     }
-    configure_global_rayon_pool();
+    configure_global_rayon_pool()?;
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }
@@ -2711,7 +2665,7 @@ fn run() -> Result<(), String> {
                     .into_owned();
                 let out_dir = out.as_deref().unwrap_or(&default_out);
                 if json {
-                    let res = batch_catalog_rs(
+                    let res = _rust_core::batch_frames::inspect_directory_rs(
                         &file,
                         out_dir,
                         effective_recursive,
@@ -2721,7 +2675,6 @@ fn run() -> Result<(), String> {
                     )?;
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing batch catalog: {e}"))?;
-                    v7_bridge::attach_directory_project_graph(&mut val, Path::new(&file));
                     if let Some(ctx_v) =
                         v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
                     {
@@ -2759,8 +2712,10 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
+                let cached = load_cad_doc_cached(&file)?;
                 let (res, mut val) = inspect_all_layouts_payload(
                     &file,
+                    &cached,
                     preview_out.as_ref(),
                     fields.as_deref(),
                     full,
@@ -2771,8 +2726,8 @@ fn run() -> Result<(), String> {
                 )?;
                 let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
                 if json {
-                    if let Ok(cached) = load_cad_doc_cached(&file) {
-                        let snap = val.clone();
+                    {
+                        let snap = v7_bridge::summary_inputs(&val);
                         if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
                             v7_bridge::attach_inspect_native_enrichments_with_opts(
                                 ins_obj,
@@ -2826,13 +2781,9 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
-                let res = inspect_doc_rs_with_opts(
-                    &file,
-                    &cached.doc,
-                    cached.probe.clone(),
-                    &layout,
-                    !no_rotate,
-                    include_occluded,
+                let (res, frames_out) = inspect_for_output(
+                    &file, &cached, &layout, !no_rotate, include_occluded,
+                    fields.as_deref(), include_entities,
                 )?;
                 let preview_out = if let Some(ref p) = preview {
                     Some(render_file_ex(
@@ -2848,15 +2799,6 @@ fn run() -> Result<(), String> {
                         ctb.as_deref(),
                         grid,
                     )?)
-                } else {
-                    None
-                };
-                let wants_frames = match fields.as_deref() {
-                    None => true,
-                    Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
-                };
-                let frames_out = if wants_frames && res.visible_entities > 0 {
-                    detect_frames_from_loaded(&file, &cached.doc, &res, &layout, !no_rotate).ok()
                 } else {
                     None
                 };
@@ -3829,34 +3771,7 @@ fn run() -> Result<(), String> {
                             include_occluded,
                         )?;
                         if let Some(dir) = csv_dir.as_deref() {
-                            let d = Path::new(dir);
-                            fs::create_dir_all(d)
-                                .map_err(|e| format!("Failed creating csv-dir: {e}"))?;
-                            let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
-                            for b in &res.by_block {
-                                b_csv.push_str(&format!(
-                                    "{},{},{},{}\n",
-                                    csv_escape(&b.block),
-                                    b.count,
-                                    b.dynamic_count,
-                                    csv_escape(&b.layers.join(";"))
-                                ));
-                            }
-                            fs::write(d.join("blocks.csv"), b_csv)
-                                .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
-                            let mut l_csv =
-                                String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
-                            for l in &res.by_layer {
-                                l_csv.push_str(&format!(
-                                    "{},{},{:.3},{:.3}\n",
-                                    csv_escape(&l.layer),
-                                    l.entity_count,
-                                    l.total_length,
-                                    l.closed_area
-                                ));
-                            }
-                            fs::write(d.join("layers.csv"), l_csv)
-                                .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
+                            _rust_core::batch_frames::write_stats_csv(Path::new(dir), &res)?;
                         }
                         let mut val = serde_json::to_value(&res)
                             .map_err(|e| format!("Failed serializing stats result: {e}"))?;
@@ -4045,6 +3960,7 @@ fn run() -> Result<(), String> {
                         &theme,
                         max_px,
                         ctb.as_deref(),
+                        font.as_deref(),
                         layers_opt,
                         json,
                         v7_ctx,
@@ -4896,6 +4812,7 @@ fn run() -> Result<(), String> {
                 max_px,
                 ctb.as_deref(),
                 None,
+                None,
                 json,
                 None,
             )?;
@@ -5320,6 +5237,7 @@ mod tests {
             warning_counts: std::collections::BTreeMap::new(),
             warning_samples: std::collections::BTreeMap::new(),
             entity_rows: Vec::new(),
+            entity_rows_total: 0,
             geodata: None,
             diagonal_headers: Vec::new(),
             stitched_tables: Vec::new(),

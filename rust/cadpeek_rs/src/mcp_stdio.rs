@@ -18,19 +18,19 @@ use crate::health_annotate::{
 };
 use crate::pdf_export::export_pdf_impl_with_layers;
 use crate::render::{
-    compute_robust_bbox_for_doc, render_file_with_layers,
+    compute_robust_bbox_for_doc, render_file_with_labels,
 };
 use crate::scene_ir::{
     list_block_instances_rs_opts, list_block_instances_rs_paged,
     query_scene_entities_rs_with_text_paged_opts,
 };
-use crate::svg_labels::{export_labels_json_rs, export_svg_with_layers};
+use crate::svg_labels::export_svg_with_font;
 use crate::symbol_match::match_symbol_file_rs;
 use crate::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
 use crate::topology::{audit_impl_opts_with_gap_tol, diff_impl_opts_with_theme};
 use crate::v7_bridge;
 use crate::{
-    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_impl_with_opts,
+    attach_frames_to_inspect_obj, format_inspect_obj_value, inspect_for_output,
     list_target_layouts_for_all_file, load_cad_doc_cached, search_file_rs,
     truncate_json_array, CORE_VERSION,
 };
@@ -141,7 +141,14 @@ fn read_next_mcp_message_ex<R: BufRead>(
                     recoverable: true,
                 });
             }
-            return Ok(Some((trimmed.to_string(), WireFraming::Newline)));
+            // serde_json accepts leading and trailing JSON whitespace. Reuse
+            // the line allocation instead of cloning a potentially 32 MiB frame.
+            first_line.truncate(first_line.trim_end().len());
+            let start = first_line.len() - first_line.trim_start().len();
+            if start > 0 {
+                first_line.drain(..start);
+            }
+            return Ok(Some((first_line, WireFraming::Newline)));
         }
         if trimmed.len() > MAX_MCP_HEADER_LINE_BYTES {
             return Err(McpFrameError {
@@ -319,30 +326,61 @@ pub fn write_mcp_response<W: Write>(
         .map_err(|e| format!("MCP stdout flush failed: {e}"))
 }
 
-struct McpToolJob {
-    id_key: String,
-    raw_msg: String,
-    framing: WireFraming,
-    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+thread_local! {
+    static ACTIVE_REQUEST: std::cell::RefCell<Option<CancelFlag>> = const { std::cell::RefCell::new(None) };
 }
 
-struct InFlightGuard<'a> {
-    map: &'a std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    >,
-    id_key: String,
+/// Shared checkpoint for CPU and I/O stages. Outside a tool invocation it is a no-op.
+pub(crate) fn request_cancelled() -> bool {
+    ACTIVE_REQUEST.with_borrow(|flag| flag.as_ref().is_some_and(|flag| {
+        flag.load(std::sync::atomic::Ordering::Acquire)
+    }))
 }
 
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        g.remove(&self.id_key);
+pub(crate) fn current_request() -> Option<CancelFlag> {
+    ACTIVE_REQUEST.with_borrow(Clone::clone)
+}
+
+pub(crate) fn with_request<T>(flag: Option<CancelFlag>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<CancelFlag>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_REQUEST.set(self.0.take());
+        }
+    }
+    let _restore = Restore(ACTIVE_REQUEST.replace(flag.clone()));
+    cad_sidecar::stroke_ocr::with_cancellation(flag, run)
+}
+
+/// Snapshot before scheduling. Install inside *each* Rayon task since workers
+/// can steal tasks from a caller with a different request context.
+#[derive(Clone)]
+pub(crate) struct RequestContext {
+    cancellation: Option<CancelFlag>,
+    rules: Option<cad_plugin_api::RulePack>,
+    allow_external_xrefs: bool,
+}
+
+impl RequestContext {
+    pub(crate) fn capture() -> Self {
+        Self {
+            cancellation: current_request(),
+            rules: v7_bridge::snapshot_active_rule_pack(),
+            allow_external_xrefs: crate::fidelity_ext::allow_external_xrefs_enabled(),
+        }
+    }
+
+    pub(crate) fn run<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _rules = v7_bridge::enter_rule_pack_snapshot(self.rules.as_ref());
+        let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(self.allow_external_xrefs);
+        with_request(self.cancellation.clone(), run)
     }
 }
 
-fn canonical_json_id_key(id: &Value) -> String {
-    serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
-}
+mod output;
+mod runtime;
 
 fn mcp_worker_count() -> usize {
     if let Ok(raw) = std::env::var("CADPEEK_MCP_WORKERS") {
@@ -361,160 +399,7 @@ pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
     writer: &mut W,
     profile: &str,
 ) -> Result<(), String> {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
-
-    let worker_count = mcp_worker_count();
-    let writer_lock = Mutex::new(writer);
-    let in_flight: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
-    let write_failed = AtomicBool::new(false);
-    let first_write_err: Mutex<Option<String>> = Mutex::new(None);
-    let (job_tx, job_rx) = mpsc::sync_channel::<McpToolJob>(64);
-    let job_rx = Mutex::new(job_rx);
-
-    let record_write_err = |err: String| {
-        write_failed.store(true, Ordering::Release);
-        let mut g = first_write_err.lock().unwrap_or_else(|e| e.into_inner());
-        if g.is_none() {
-            *g = Some(err);
-        }
-    };
-
-    let mut spawned_workers = 0usize;
-    std::thread::scope(|scope| {
-        for wid in 0..worker_count {
-            let rx_ref = &job_rx;
-            let writer_ref = &writer_lock;
-            let in_flight_ref = &in_flight;
-            let wf_ref = &write_failed;
-            let err_ref = &first_write_err;
-            let res = std::thread::Builder::new()
-                .name(format!("cadpeek-mcp-{wid}"))
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, move || loop {
-                    let job = {
-                        let rx = rx_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        rx.recv()
-                    };
-                    let Ok(job) = job else { break };
-                    let _guard = InFlightGuard {
-                        map: in_flight_ref,
-                        id_key: job.id_key,
-                    };
-                    if job.cancel_flag.load(Ordering::Acquire) || wf_ref.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let resp_opt = handle_mcp_message_with_profile(&job.raw_msg, profile);
-                    if job.cancel_flag.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    if let Some(resp) = resp_opt {
-                        let mut w = writer_ref.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Err(e) = write_mcp_response(*w, &resp, job.framing) {
-                            wf_ref.store(true, Ordering::Release);
-                            let mut eg = err_ref.lock().unwrap_or_else(|e| e.into_inner());
-                            if eg.is_none() {
-                                *eg = Some(e);
-                            }
-                            break;
-                        }
-                    }
-                });
-            if res.is_ok() {
-                spawned_workers += 1;
-            }
-        }
-        if spawned_workers == 0 {
-            record_write_err("Failed to spawn any MCP worker thread (OS resource limit)".to_string());
-            drop(job_tx);
-            return;
-        }
-
-        loop {
-            if write_failed.load(Ordering::Acquire) {
-                break;
-            }
-            match read_next_mcp_message_ex(reader) {
-                Ok(None) => break,
-                Ok(Some((msg, framing))) => {
-                    // Inspect method cheaply on the reader thread so control requests
-                    // (`ping`, `initialize`, `tools/list`, `notifications/cancelled`) are
-                    // handled immediately without ever waiting behind slow `tools/call` jobs.
-                    let parsed = serde_json::from_str::<Value>(&msg);
-                    let method = parsed
-                        .as_ref()
-                        .ok()
-                        .and_then(|v| v.get("method"))
-                        .and_then(|m| m.as_str());
-
-                    if method == Some("notifications/cancelled") {
-                        if let Ok(ref v) = parsed {
-                            if let Some(req_id) = v.get("params").and_then(|p| p.get("requestId")) {
-                                let key = canonical_json_id_key(req_id);
-                                let g = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(flag) = g.get(&key) {
-                                    flag.store(true, Ordering::Release);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    if method == Some("tools/call") {
-                        if let Ok(ref v) = parsed {
-                            if let Some(id_val) = v.get("id") {
-                                let id_key = canonical_json_id_key(id_val);
-                                let cancel_flag = Arc::new(AtomicBool::new(false));
-                                {
-                                    let mut g =
-                                        in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                                    g.insert(id_key.clone(), Arc::clone(&cancel_flag));
-                                }
-                                let job = McpToolJob {
-                                    id_key,
-                                    raw_msg: msg,
-                                    framing,
-                                    cancel_flag,
-                                };
-                                if job_tx.send(job).is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                    }
-
-                    // Fast path: `initialize`, `ping`, `tools/list`, notifications, parse errors
-                    if let Some(resp) = handle_mcp_message_with_profile(&msg, profile) {
-                        let mut w = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Err(e) = write_mcp_response(*w, &resp, framing) {
-                            record_write_err(e);
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let err = jsonrpc_error(Value::Null, e.code, &e.message);
-                    let mut w = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(we) = write_mcp_response(*w, &err, e.framing) {
-                        record_write_err(we);
-                        break;
-                    }
-                    if !e.recoverable {
-                        break;
-                    }
-                }
-            }
-        }
-        // Close job channel so scoped workers drain in-flight requests and exit cleanly.
-        drop(job_tx);
-    });
-
-    if let Some(err) = first_write_err.into_inner().unwrap_or(None) {
-        return Err(err);
-    }
-    Ok(())
+    runtime::serve(reader, writer, profile, Default::default())
 }
 
 pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
@@ -526,10 +411,7 @@ pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with the given tool profile.
 pub fn run_mcp_stdio_with_profile(profile: &str) -> Result<(), String> {
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut writer = io::stdout();
-    run_mcp_stdio_with_rw_profile(&mut reader, &mut writer, profile)
+    runtime::stdio(profile)
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop using the default `"core"` profile.
@@ -564,6 +446,10 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
         }
     };
 
+    handle_request(&req, profile)
+}
+
+fn handle_request(req: &Value, profile: &str) -> Option<String> {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -572,16 +458,19 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
         ));
     };
 
-    let id_opt = obj.get("id").cloned();
+    let id_opt = obj.get("id");
+    if id_opt.is_some_and(|id| !runtime::valid_id(id)) {
+        return Some(jsonrpc_error(Value::Null, -32600, "Invalid Request: invalid id"));
+    }
     let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
-        return id_opt.map(|id| jsonrpc_error(id, -32600, "Invalid Request: missing 'method'"));
+        return id_opt.map(|id| jsonrpc_error(id.clone(), -32600, "Invalid Request: missing 'method'"));
     };
 
     if method.starts_with("notifications/") || id_opt.is_none() {
         return None;
     }
 
-    let id = id_opt.unwrap_or(Value::Null);
+    let id = id_opt.cloned().unwrap_or(Value::Null);
     let params = obj.get("params");
 
     match method {
@@ -589,7 +478,7 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
             let negotiated_ver = params
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(|v| v.as_str())
-                .filter(|v| v.starts_with("2024-") || v.starts_with("2025-") || v.starts_with("2026-"))
+                .filter(|v| matches!(*v, MCP_PROTOCOL_VERSION | "2025-06-18" | "2025-11-25"))
                 .unwrap_or(MCP_PROTOCOL_VERSION);
             Some(jsonrpc_ok(
                 id,
@@ -612,7 +501,13 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
                 "tools": mcp_tool_definitions_for_profile(profile)
             }),
         )),
-        "tools/call" => Some(handle_tools_call(id, params)),
+        "tools/call" => {
+            let budget = Default::default();
+            let body = handle_tools_call(&id, params, &budget)
+                .map(|(text, _permit)| text)
+                .unwrap_or_else(|| runtime::output_exceeded(&id));
+            Some(body)
+        }
         _ => Some(jsonrpc_error(
             id,
             -32601,
@@ -649,17 +544,33 @@ fn jsonrpc_error(id: Value, code: i64, message: &str) -> String {
     })
 }
 
-fn handle_tools_call(id: Value, params: Option<&Value>) -> String {
+fn check_call(params: Option<&Value>) -> Result<(&str, Option<&Value>), &'static str> {
     let Some(p) = params.and_then(|v| v.as_object()) else {
-        return jsonrpc_error(id, -32602, "Invalid params: expected object");
+        return Err("Invalid params: expected object");
     };
     let Some(tool_name) = p.get("name").and_then(|v| v.as_str()) else {
-        return jsonrpc_error(id, -32602, "Invalid params: missing tool 'name'");
+        return Err("Invalid params: missing tool 'name'");
+    };
+    if tool_name.trim().is_empty() || p.get("arguments").is_some_and(|v| !v.is_object()) {
+        return Err("Invalid params: expected tool name and object arguments");
+    }
+    Ok((tool_name, p.get("arguments")))
+}
+
+fn handle_tools_call(
+    id: &Value, params: Option<&Value>, budget: &std::sync::Arc<output::Budget>,
+) -> Option<(String, Option<output::Permit>)> {
+    let (tool_name, args) = match check_call(params) {
+        Ok(call) => call,
+        Err(message) => return Some((jsonrpc_error(id.clone(), -32602, message), None)),
     };
     let empty_args = Value::Object(serde_json::Map::new());
-    let args = p.get("arguments").unwrap_or(&empty_args);
+    let args = args.unwrap_or(&empty_args);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args)));
+    if request_cancelled() {
+        return None;
+    }
     let res = match outcome {
         Ok(r) => r,
         Err(payload) => {
@@ -674,55 +585,7 @@ fn handle_tools_call(id: Value, params: Option<&Value>) -> String {
         }
     };
 
-    match res {
-        Ok((json_val, image_bytes)) => {
-            let text_payload = serde_json::to_string(&json_val).unwrap_or_else(|e| {
-                serde_json::to_string(&json!({
-                    "ok": false,
-                    "error_code": "SERIALIZE_ERROR",
-                    "message": format!("Failed serializing tool output: {e}")
-                }))
-                .unwrap_or_default()
-            });
-            let mut content = vec![json!({
-                "type": "text",
-                "text": text_payload
-            })];
-            if let Some(bytes) = image_bytes {
-                content.push(json!({
-                    "type": "image",
-                    "data": base64_encode(&bytes),
-                    "mimeType": "image/jpeg"
-                }));
-            }
-            jsonrpc_ok(
-                id,
-                json!({
-                    "content": content,
-                    "isError": false
-                }),
-            )
-        }
-        Err(err_msg) => {
-            let error_code = classify_mcp_error(&err_msg);
-            let err_payload = serde_json::to_string(&json!({
-                "ok": false,
-                "error_code": error_code,
-                "message": err_msg
-            }))
-            .unwrap_or_else(|_| "{\"ok\":false,\"error_code\":\"RUNTIME_ERROR\"}".to_string());
-            jsonrpc_ok(
-                id,
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": err_payload
-                    }],
-                    "isError": true
-                }),
-            )
-        }
-    }
+    output::encode(budget, id, res).map(|(body, permit)| (body, Some(permit)))
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
@@ -991,6 +854,7 @@ fn classify_mcp_error(msg: &str) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 fn inspect_single_layout_mcp_value(
     file: &str,
+    cached: &crate::CachedCadDoc,
     layout: &str,
     no_rotate: bool,
     fields: Option<&str>,
@@ -1003,22 +867,16 @@ fn inspect_single_layout_mcp_value(
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
 ) -> Result<Value, String> {
-    let res = inspect_impl_with_opts(file, layout, !no_rotate, include_occluded)?;
+    let (res, frames) = inspect_for_output(
+        file, cached, layout, !no_rotate, include_occluded, fields, include_entities,
+    )?;
     let mut val = format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
-    let wants_frames = match fields {
-        None => true,
-        Some(csv) => csv.split(',').any(|s| s.trim() == "frames"),
-    };
-    if wants_frames && res.visible_entities > 0 {
-        if let Ok(frames_out) = detect_frames_rs(file, layout, !no_rotate) {
-            if let Some(obj) = val.as_object_mut() {
-                attach_frames_to_inspect_obj(obj, &frames_out);
-            }
-        }
+    if let (Some(fr), Some(obj)) = (frames.as_ref(), val.as_object_mut()) {
+        attach_frames_to_inspect_obj(obj, fr);
     }
     let fields_set = v7_bridge::parse_fields_set(fields);
-    if let Ok(cached) = load_cad_doc_cached(file) {
-        let snap = val.clone();
+    {
+        let snap = v7_bridge::summary_inputs(&val);
         if let Some(obj) = val.as_object_mut() {
             v7_bridge::attach_inspect_native_enrichments_with_opts(
                 obj,
@@ -1144,10 +1002,9 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
         let batch_res =
-            batch_catalog_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
+            crate::batch_frames::inspect_directory_rs(file, out_dir, recursive, layout, !no_rotate, max_files)?;
         let mut val = serde_json::to_value(&batch_res)
             .map_err(|e| format!("Failed serializing batch catalog result: {e}"))?;
-        v7_bridge::attach_directory_project_graph(&mut val, Path::new(file));
         if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("context_applied".into(), ctx_v);
@@ -1156,12 +1013,14 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
         return Ok(val);
     }
 
+    let cached = load_cad_doc_cached(file)?;
     if layout.eq_ignore_ascii_case("all") {
-        let layout_names = list_target_layouts_for_all_file(file)?;
+        let layout_names = crate::list_target_layouts_for_all(&cached.doc, &crate::build_layer_states(&cached.doc));
         let mut layouts_inspected = Vec::with_capacity(layout_names.len());
         for lay in &layout_names {
             let v = inspect_single_layout_mcp_value(
                 file,
+                &cached,
                 lay,
                 no_rotate,
                 fields,
@@ -1187,6 +1046,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
 
     inspect_single_layout_mcp_value(
         file,
+        &cached,
         layout,
         no_rotate,
         fields,
@@ -1570,14 +1430,6 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing query result: {e}"))
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
 fn run_stats_or_instances_tool(
     args: &Value,
     default_limit: usize,
@@ -1721,33 +1573,7 @@ fn run_stats_or_instances_tool(
         include_occluded,
     )?;
     if let Some(dir) = csv_dir {
-        let d = Path::new(dir);
-        fs::create_dir_all(d).map_err(|e| format!("Failed creating csv_dir: {e}"))?;
-        let mut b_csv = String::from("\u{feff}block,count,dynamic_count,layers\n");
-        for b in &res.by_block {
-            b_csv.push_str(&format!(
-                "{},{},{},{}\n",
-                csv_escape(&b.block),
-                b.count,
-                b.dynamic_count,
-                csv_escape(&b.layers.join(";"))
-            ));
-        }
-        fs::write(d.join("blocks.csv"), b_csv)
-            .map_err(|e| format!("Failed writing blocks.csv: {e}"))?;
-
-        let mut l_csv = String::from("\u{feff}layer,entity_count,total_length,closed_area\n");
-        for l in &res.by_layer {
-            l_csv.push_str(&format!(
-                "{},{},{:.3},{:.3}\n",
-                csv_escape(&l.layer),
-                l.entity_count,
-                l.total_length,
-                l.closed_area
-            ));
-        }
-        fs::write(d.join("layers.csv"), l_csv)
-            .map_err(|e| format!("Failed writing layers.csv: {e}"))?;
+        crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
     }
 
     let mut val = serde_json::to_value(&res)
@@ -2030,7 +1856,7 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         layers = opt_string_list(args, "layer");
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-    let outcome = render_file_with_layers(
+    let (outcome, labels) = render_file_with_labels(
         file,
         out,
         layout,
@@ -2045,22 +1871,13 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         &revclouds,
         shx_dir,
         layers_opt,
+        labels_out_path,
     )?;
 
     let mut val = serde_json::to_value(&outcome)
         .map_err(|e| format!("Failed serializing render result: {e}"))?;
 
-    if let Some(lp) = labels_out_path {
-        let lo = export_labels_json_rs(
-            file,
-            lp,
-            layout,
-            !no_rotate,
-            resolved_bbox,
-            outcome.width,
-            outcome.height,
-            outcome.bbox,
-        )?;
+    if let Some(lo) = labels {
         if let Some(obj) = val.as_object_mut() {
             obj.insert(
                 "labels_json".into(),
@@ -2077,7 +1894,7 @@ fn tool_cad_crop(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
 
     let img_bytes = if return_base64 {
         let bytes = fs::read(&outcome.out_path)
-            .map_err(|e| format!("Failed reading rendered JPEG '{}': {e}", outcome.out_path))?;
+            .map_err(|e| format!("Failed reading rendered image '{}': {e}", outcome.out_path))?;
         Some(bytes)
     } else {
         None
@@ -2101,7 +1918,7 @@ fn tool_cad_svg(args: &Value) -> Result<Value, String> {
     }
     let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
 
-    let res = export_svg_with_layers(
+    let res = export_svg_with_font(
         file,
         out,
         layout,
@@ -2111,6 +1928,7 @@ fn tool_cad_svg(args: &Value) -> Result<Value, String> {
         max_px,
         ctb,
         layers_opt,
+        opt_str(args, "font"),
     )?;
     serde_json::to_value(&res).map_err(|e| format!("Failed serializing SVG result: {e}"))
 }

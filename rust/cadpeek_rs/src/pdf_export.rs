@@ -12,12 +12,12 @@
 use crate::ctb::{parse_ctb_file, CtbMap};
 use crate::lazy_font::LazyFont;
 use crate::render::{
-    font_cache_key, load_cached_doc, load_font_with_source, merge_missing_glyphs,
+    load_cached_doc, load_font_with_source, merge_missing_glyphs,
     resolve_linetype_dash_vector, scan_ir_missing_glyphs, scalloped_revcloud_pts,
     MissingGlyphsReport, PaletteLut, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
@@ -25,9 +25,6 @@ use crate::{
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
 use krilla::color::rgb;
 use krilla::destination::XyzDestination;
 use krilla::geom::{PathBuilder, Point, Rect, Size, Transform};
@@ -46,65 +43,16 @@ use krilla::Document;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
-use std::fs;
-use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
-const MAX_KRILLA_FONT_CACHE_ENTRIES: usize = 4;
+mod layers;
+mod publication;
+use layers::Layers;
 
-static KRILLA_FONT_CACHE: OnceLock<Mutex<Vec<(String, KrillaFont)>>> = OnceLock::new();
-
-fn lock_krilla_cache(m: &Mutex<Vec<(String, KrillaFont)>>) -> std::sync::MutexGuard<'_, Vec<(String, KrillaFont)>> {
-    m.lock().unwrap_or_else(|e| {
-        let mut g = e.into_inner();
-        g.clear();
-        g
-    })
-}
-
+/// Compatibility entry point. PDF fonts now belong to the cached OpenType face.
 pub fn clear_krilla_font_cache() {
-    let dropped = if let Some(m) = KRILLA_FONT_CACHE.get() {
-        let mut g = lock_krilla_cache(m);
-        std::mem::take(&mut *g)
-    } else {
-        Vec::new()
-    };
-    drop(dropped);
-}
-
-pub(crate) fn load_krilla_font(custom_path: Option<&str>) -> Option<KrillaFont> {
-    let key = font_cache_key(custom_path);
-    let cache = KRILLA_FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut g = lock_krilla_cache(cache);
-        if let Some(pos) = g.iter().position(|(k, _)| k == &key) {
-            let entry = g.remove(pos);
-            let out = entry.1.clone();
-            g.push(entry);
-            return Some(out);
-        }
-    }
-    // Reuse the zero-copy `krilla::Data` (`Arc<[u8]>`) already cached in `LazyFont` so raw
-    // CJK `.ttc` bytes are read and stored at most once across PNG/tiles/SVG/PDF pipelines.
-    let (lazy_font, _) = load_font_with_source(custom_path)?;
-    let shared = lazy_font.krilla_data();
-    let idx = lazy_font.face_index();
-    let font = KrillaFont::new(shared.clone(), idx).or_else(|| KrillaFont::new(shared, 0))?;
-    let evicted = {
-        let mut g = lock_krilla_cache(cache);
-        let mut ev = Vec::new();
-        if let Some(pos) = g.iter().position(|(k, _)| k == &key) {
-            ev.push(g.remove(pos));
-        }
-        while g.len() >= MAX_KRILLA_FONT_CACHE_ENTRIES {
-            ev.push(g.remove(0));
-        }
-        g.push((key, font.clone()));
-        ev
-    };
-    drop(evicted);
-    Some(font)
+    crate::render::clear_typeface_cache();
 }
 
 #[derive(Serialize, Clone)]
@@ -289,8 +237,7 @@ struct PdfEmitter<'a, 'b> {
     graphic_cache: HashMap<PdfGraphicKey, Graphic>,
     drawn: usize,
     text_drawn: usize,
-    layer_names: &'b mut Vec<String>,
-    layer_map: &'b mut HashMap<String, usize>,
+    layers: &'b mut Layers,
     current_ocg: Option<usize>,
 }
 
@@ -304,8 +251,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         font: Option<KrillaFont>,
         font_metrics: Option<&'a LazyFont>,
         base_lw: f32,
-        layer_names: &'b mut Vec<String>,
-        layer_map: &'b mut HashMap<String, usize>,
+        layers: &'b mut Layers,
     ) -> Self {
         let clip_paths = ir
             .clips
@@ -383,8 +329,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             graphic_cache: HashMap::new(),
             drawn: 0,
             text_drawn: 0,
-            layer_names,
-            layer_map,
+            layers,
             current_ocg: None,
         }
     }
@@ -522,49 +467,24 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn emit_ocg_sentinel(&mut self, x1: f32) {
-        let mut pb = PathBuilder::new();
-        pb.move_to(-912_345.0, -912_345.0);
-        pb.line_to(x1, -912_345.0);
-        if let Some(p) = pb.finish() {
-            self.surface.set_fill(None);
-            self.surface.set_stroke(Some(Stroke {
-                paint: rgb::Color::new(0, 0, 0).into(),
-                width: 0.01,
-                opacity: NormalizedF32::new(0.01).unwrap_or(NormalizedF32::ONE),
-                ..Default::default()
-            }));
-            self.surface.draw_path(&p);
-        }
-    }
-
     fn switch_ocg_layer(&mut self, layer_name: &str) {
-        const MAX_OCG_LAYERS: usize = 512;
-        let clean = if layer_name.trim().is_empty() {
-            "0"
-        } else {
-            layer_name.trim()
-        };
-        let idx = if let Some(&existing) = self.layer_map.get(clean) {
-            existing
-        } else if self.layer_names.len() < MAX_OCG_LAYERS {
-            let new_idx = self.layer_names.len();
-            self.layer_names.push(clean.to_string());
-            self.layer_map.insert(clean.to_string(), new_idx);
-            new_idx
-        } else {
-            self.close_ocg_layer();
-            return;
-        };
+        use krilla::tagging::{Artifact, ArtifactType, ContentTag};
+        let idx = self.layers.index(layer_name);
         if self.current_ocg != Some(idx) {
+            self.close_ocg_layer();
+            self.layers.record(idx);
+            // Use a real marked-content pair, never a path or coordinates.
+            // This wrapper also encloses Do calls to nested, shared Form XObjects.
+            self.surface.start_tagged(ContentTag::Artifact(
+                Artifact::with_kind(ArtifactType::Other),
+            ));
             self.current_ocg = Some(idx);
-            self.emit_ocg_sentinel(-912_345.0 - (idx as f32) - 1.0);
         }
     }
 
     fn close_ocg_layer(&mut self) {
         if self.current_ocg.take().is_some() {
-            self.emit_ocg_sentinel(-912_344.0);
+            self.surface.end_tagged();
         }
     }
 
@@ -673,30 +593,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
     }
 
     fn estimate_line_width_pt(&self, s: &str, font_pt: f32) -> f32 {
-        let mut w = 0.0_f32;
-        if let Some(fm) = self.font_metrics {
-            for ch in crate::render::expand_single_line_tabs(s, 512) {
-                let adv = fm.advance_width(ch, font_pt);
-                if adv > 0.0 && adv.is_finite() {
-                    w += adv;
-                } else if ch.is_ascii() {
-                    w += font_pt * 0.56;
-                } else {
-                    w += font_pt * 1.02;
-                }
-            }
-            return w;
-        }
-        for ch in crate::render::expand_single_line_tabs(s, 512) {
-            if ch == ' ' {
-                w += font_pt * 0.56;
-            } else if ch.is_ascii() {
-                w += font_pt * 0.56;
-            } else {
-                w += font_pt * 1.02;
-            }
-        }
-        w
+        (crate::rich_ir::text_layout::line_advance_em(self.font_metrics, s) * f64::from(font_pt)) as f32
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -715,27 +612,18 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let Some(ref font) = self.font else {
             return;
         };
-        let expanded: String = crate::render::expand_single_line_tabs(text.trim(), 512)
+        let expanded: String = crate::render::expand_single_line_tabs(text, 512)
             .into_iter()
             .collect();
         let cleaned = expanded.as_str();
         if cleaned.is_empty() {
             return;
         }
-        // Compensate the 1.26x em-box cap-height inflation on fallback TrueType fonts so horizontal
-        // glyph advance matches AutoCAD engineering typography and respects tight Fit/Aligned compression.
-        let wf = ((if width_factor.is_finite() && width_factor > 0.15 {
-            width_factor
-        } else {
-            1.0
-        } as f32)
-            * 0.79)
-            .clamp(0.25, 1.4);
-        let mut font_pt = (height_world.abs() * self.vp.scale * 1.26) as f32;
-        if font_pt < 1.2 || !font_pt.is_finite() {
+        let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
+        let font_pt = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+        if font_pt <= 0.0 || !font_pt.is_finite() {
             return;
         }
-        font_pt = font_pt.min(84.0);
         let (x, y) = self.vp.world_to_pt(anchor_world[0], anchor_world[1]);
         if x < -50.0 || y < -50.0 || x > self.vp.width_pt + 50.0 || y > self.vp.height_pt + 50.0 {
             return;
@@ -747,7 +635,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         };
         let deg_y_down = -(total_rot.to_degrees() as f32);
         let needs_rot = deg_y_down.abs() > 0.5;
-        let needs_scale = (wf - 1.0).abs() > 0.04;
+        let needs_scale = (wf - 1.0).abs() > f32::EPSILON;
         if needs_rot {
             self.surface
                 .push_transform(&Transform::from_rotate_at(deg_y_down, x, y));
@@ -762,14 +650,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             opacity: NormalizedF32::ONE,
             rule: FillRule::NonZero,
         }));
-        let line_h = font_pt * 1.18;
-        let ly = if v_align > 0.75 {
-            y + font_pt * 0.86
-        } else if v_align > 0.25 {
-            y - 0.5 * line_h + font_pt * 0.82
-        } else {
-            y
-        };
+        let ly = y + font_pt * 0.85 * v_align;
         let lw_est = self.estimate_line_width_pt(cleaned, font_pt);
         let lx = x - lw_est * h_align;
         // Preserve multi-space SHX column padding in TTF PDFs by advancing across runs of >=2 spaces
@@ -1008,7 +889,9 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             let Some(style) = self.ir.styles.get(prim.style_id()) else {
                 continue;
             };
-            self.switch_ocg_layer(&style.layer_name);
+            if self.layers.enabled() {
+                self.switch_ocg_layer(&style.layer_name);
+            }
             let base_lw_mul = self.lut.effective_lw_mul(style);
             let alpha_f = (style.alpha as f32) / 255.0;
             let clips_pushed = self.push_clip_chain(prim.clip_id());
@@ -1514,8 +1397,7 @@ fn render_prepared_into_pdf_doc<'a>(
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&std::collections::HashSet<String>>,
-    layer_names: &mut Vec<String>,
-    layer_map: &mut HashMap<String, usize>,
+    layers: &mut Layers,
 ) -> Result<PdfPageInfo, String> {
     let target_bbox = if let Some((x0, y0, x1, y1)) = bbox_opt {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
@@ -1548,7 +1430,10 @@ fn render_prepared_into_pdf_doc<'a>(
         shx_dir: None,
         layer_filter: layer_filter.cloned(),
     };
-    let ir = build_rich_scene_ir_prepared(doc, parent_path, prepared, &opts);
+    let ir = build_rich_scene_ir_prepared_with_font(
+        doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
+    );
+    ir.check_text_layout()?;
     let missing_glyphs = scan_ir_missing_glyphs(
         &ir,
         font_scan.map(|(f, _)| f),
@@ -1564,6 +1449,8 @@ fn render_prepared_into_pdf_doc<'a>(
             None,
         ));
     }
+    crate::cache_version::check_cancelled()?;
+    layers.begin_page();
     let mut page = pdf_doc.start_page_with(page_settings);
     let mut surface = page.surface();
 
@@ -1601,8 +1488,7 @@ fn render_prepared_into_pdf_doc<'a>(
             font,
             font_scan.map(|(f, _)| f),
             base_lw,
-            layer_names,
-            layer_map,
+            layers,
         );
         emitter.emit_all();
 
@@ -1735,13 +1621,13 @@ pub fn export_pdf_impl_with_layers(
         Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
         _ => None,
     };
-    let font = load_krilla_font(font_path);
     let font_scan_pair = load_font_with_source(font_path);
+    let font = font_scan_pair.as_ref().and_then(|(f, _)| f.pdf_font());
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
-        enable_tagging: false,
+        enable_tagging: true,
         ..Default::default()
     });
     let pdf_title = path
@@ -1756,8 +1642,7 @@ pub fn export_pdf_impl_with_layers(
             .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
     );
     let mut pages = Vec::new();
-    let mut layer_names: Vec<String> = Vec::new();
-    let mut layer_map: HashMap<String, usize> = HashMap::new();
+    let mut pdf_layers = Layers::new(layer_filter.is_some());
 
     if layout_arg.eq_ignore_ascii_case("all") {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
@@ -1780,7 +1665,7 @@ pub fn export_pdf_impl_with_layers(
                 auto_rotate,
                 true,
             );
-            if let Ok(info) = render_prepared_into_pdf_doc(
+            let info = render_prepared_into_pdf_doc(
                 &mut pdf_doc,
                 &doc,
                 path,
@@ -1794,11 +1679,9 @@ pub fn export_pdf_impl_with_layers(
                 coord_grid,
                 &[],
                 layer_filter.as_ref(),
-                &mut layer_names,
-                &mut layer_map,
-            ) {
-                pages.push(info);
-            }
+                &mut pdf_layers,
+            ).map_err(|e| format!("PDF layout {decoded:?}: {e}"))?;
+            pages.push(info);
         }
         if pages.is_empty() {
             return Err("No non-empty layouts found for --layout all".to_string());
@@ -1820,25 +1703,13 @@ pub fn export_pdf_impl_with_layers(
             coord_grid,
             &[],
             layer_filter.as_ref(),
-            &mut layer_names,
-            &mut layer_map,
+            &mut pdf_layers,
         )?;
         pages.push(info);
     }
 
     attach_page_outlines(&mut pdf_doc, &pages);
-    let raw_pdf_bytes = pdf_doc
-        .finish()
-        .map_err(|e| format!("krilla PDF finalize failed: {e:?}"))?;
-    let pdf_bytes = inject_pdf_ocg_layers(raw_pdf_bytes, &layer_names);
-    let out_p = Path::new(out_path_str);
-    if let Some(parent) = out_p.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing PDF: {e}"))?;
-    let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), &pdf_layers, &doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
@@ -1892,13 +1763,13 @@ pub fn export_pdf_frames(
         Some(p) if !p.trim().is_empty() => Some(parse_ctb_file(Path::new(p))),
         _ => None,
     };
-    let font = load_krilla_font(font_path);
     let font_scan_pair = load_font_with_source(font_path);
+    let font = font_scan_pair.as_ref().and_then(|(f, _)| f.pdf_font());
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
-        enable_tagging: false,
+        enable_tagging: true,
         ..Default::default()
     });
     let pdf_title = path
@@ -1913,8 +1784,7 @@ pub fn export_pdf_frames(
             .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
     );
     let mut pages = Vec::with_capacity(frames.len());
-    let mut layer_names: Vec<String> = Vec::new();
-    let mut layer_map: HashMap<String, usize> = HashMap::new();
+    let mut pdf_layers = Layers::new(false);
 
     for (label, bbox) in frames {
         let info = render_prepared_into_pdf_doc(
@@ -1931,25 +1801,13 @@ pub fn export_pdf_frames(
             false,
             &[],
             None,
-            &mut layer_names,
-            &mut layer_map,
+            &mut pdf_layers,
         )?;
         pages.push(info);
     }
 
     attach_page_outlines(&mut pdf_doc, &pages);
-    let raw_pdf_bytes = pdf_doc
-        .finish()
-        .map_err(|e| format!("krilla PDF finalize failed: {e:?}"))?;
-    let pdf_bytes = inject_pdf_ocg_layers(raw_pdf_bytes, &layer_names);
-    let out_p = Path::new(out_path_str);
-    if let Some(parent) = out_p.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing PDF: {e}"))?;
-    let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), pages.len(), &pdf_layers, &doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
     let missing_glyphs = merge_missing_glyphs(
         pages.iter().filter_map(|p| p.missing_glyphs.clone()),
@@ -1986,13 +1844,13 @@ pub fn export_diff_redline_pdf(
     crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
     let theme = parse_theme(theme_str);
-    let font = load_krilla_font(font_path);
     let font_scan_pair = load_font_with_source(font_path);
+    let font = font_scan_pair.as_ref().and_then(|(f, _)| f.pdf_font());
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
     let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
-        enable_tagging: false,
+        enable_tagging: true,
         ..Default::default()
     });
     let pdf_title = path
@@ -2006,8 +1864,7 @@ pub fn export_diff_redline_pdf(
             .creator("maiyulao-cad".to_string())
             .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
     );
-    let mut layer_names: Vec<String> = Vec::new();
-    let mut layer_map: HashMap<String, usize> = HashMap::new();
+    let mut pdf_layers = Layers::new(false);
     let info = render_prepared_into_pdf_doc(
         &mut pdf_doc,
         &doc,
@@ -2022,21 +1879,9 @@ pub fn export_diff_redline_pdf(
         false,
         revcloud_boxes,
         None,
-        &mut layer_names,
-        &mut layer_map,
+        &mut pdf_layers,
     )?;
-    let raw_pdf_bytes = pdf_doc
-        .finish()
-        .map_err(|e| format!("krilla diff PDF finalize failed: {e:?}"))?;
-    let pdf_bytes = inject_pdf_ocg_layers(raw_pdf_bytes, &layer_names);
-    let out_p = Path::new(out_path_str);
-    if let Some(parent) = out_p.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    fs::write(out_p, &pdf_bytes).map_err(|e| format!("Failed writing diff PDF: {e}"))?;
-    let size_kb = (pdf_bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+    let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), 1, &pdf_layers, &doc, &mut degraded_reasons)?;
     let missing_glyphs = info.missing_glyphs.clone();
     let degraded = !degraded_reasons.is_empty();
     Ok(PdfExportOutcome {
@@ -2052,412 +1897,15 @@ pub fn export_diff_redline_pdf(
     })
 }
 
-// ============================================================================
-// PDF 1.5 Optional Content Groups (/OCProperties & /OC BDC..EMC) Incremental Injector
-// ============================================================================
-
-fn encode_pdf_utf16be_hex(s: &str) -> String {
-    let mut out = String::with_capacity(6 + s.len() * 4);
-    out.push_str("<FEFF");
-    for u in s.encode_utf16() {
-        out.push_str(&format!("{u:04X}"));
-    }
-    out.push('>');
-    out
-}
-
+#[cfg(test)]
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return None;
-    }
     memchr::memmem::find(haystack, needle)
-}
-
-fn find_subslice_rev(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return None;
-    }
-    memchr::memmem::rfind(haystack, needle)
-}
-
-fn parse_u32_after(haystack: &[u8], key: &[u8]) -> Option<u32> {
-    let pos = find_subslice(haystack, key)?;
-    let mut i = pos + key.len();
-    while i < haystack.len() && haystack[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let start = i;
-    while i < haystack.len() && haystack[i].is_ascii_digit() {
-        i += 1;
-    }
-    std::str::from_utf8(&haystack[start..i]).ok()?.parse::<u32>().ok()
-}
-
-fn parse_xref_offsets(pdf: &[u8], xref_pos: usize) -> HashMap<u32, usize> {
-    let mut map = HashMap::new();
-    let Some(slice) = pdf.get(xref_pos..) else {
-        return map;
-    };
-    let text = String::from_utf8_lossy(slice);
-    let mut lines = text.lines();
-    let Some(first) = lines.next() else {
-        return map;
-    };
-    if first.trim() != "xref" {
-        return map;
-    }
-    while let Some(hdr) = lines.next() {
-        let ht = hdr.trim();
-        if ht.starts_with("trailer") {
-            break;
-        }
-        let mut parts = ht.split_whitespace();
-        let (Some(start_s), Some(cnt_s)) = (parts.next(), parts.next()) else {
-            break;
-        };
-        let (Ok(start_id), Ok(cnt)) = (start_s.parse::<u32>(), cnt_s.parse::<u32>()) else {
-            break;
-        };
-        for idx in 0..cnt {
-            let Some(entry) = lines.next() else {
-                break;
-            };
-            let mut ep = entry.split_whitespace();
-            if let (Some(off_s), Some(_gen_s), Some("n")) = (ep.next(), ep.next(), ep.next()) {
-                if let Ok(off) = off_s.parse::<usize>() {
-                    map.insert(start_id + idx, off);
-                }
-            }
-        }
-    }
-    map
-}
-
-fn extract_obj_body<'a>(pdf: &'a [u8], off: usize) -> Option<&'a [u8]> {
-    let slice = pdf.get(off..)?;
-    let obj_kw = find_subslice(slice, b"obj")?;
-    let body_start = obj_kw + 3;
-    let end_kw = find_subslice(&slice[body_start..], b"endobj")?;
-    Some(&slice[body_start..body_start + end_kw])
-}
-
-/// Streaming 12-line sliding-window OCG marker rewriter: decompresses a page `/Contents`
-/// stream directly through a `BufReader` into a `ZlibEncoder` without ever materializing
-/// the full uncompressed stream, `Vec<&str>` line array, or rewritten `String` in RAM.
-fn rewrite_stream_with_ocg_markers_streaming(
-    raw_stream: &[u8],
-    is_flate: bool,
-    max_layers: usize,
-) -> Option<(Vec<u8>, bool)> {
-    use std::collections::VecDeque;
-    use std::io::{BufRead, BufReader};
-
-    let reader: Box<dyn Read> = if is_flate {
-        Box::new(ZlibDecoder::new(raw_stream))
-    } else {
-        Box::new(raw_stream)
-    };
-    let mut br = BufReader::with_capacity(32 * 1024, reader);
-    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw_stream.len().min(64 * 1024)), Compression::default());
-    let mut window: VecDeque<String> = VecDeque::with_capacity(14);
-    let mut raw_buf: Vec<u8> = Vec::with_capacity(256);
-    let mut eof = false;
-
-    let refill = |br: &mut BufReader<Box<dyn Read>>,
-                      win: &mut VecDeque<String>,
-                      buf: &mut Vec<u8>,
-                      eof: &mut bool|
-     -> Result<(), ()> {
-        while win.len() < 13 && !*eof {
-            buf.clear();
-            let n = br.read_until(b'\n', buf).map_err(|_| ())?;
-            if n == 0 {
-                *eof = true;
-                break;
-            }
-            while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
-                buf.pop();
-            }
-            win.push_back(String::from_utf8_lossy(buf).into_owned());
-        }
-        Ok(())
-    };
-
-    let mut ocg_open = false;
-    let mut touched = false;
-
-    loop {
-        refill(&mut br, &mut window, &mut raw_buf, &mut eof).ok()?;
-        if window.is_empty() {
-            break;
-        }
-        let trimmed = window[0].trim();
-        let is_q_sentinel = (trimmed == "q" || trimmed.starts_with("q "))
-            && (0..=6).any(|k| window.get(k).is_some_and(|l| l.contains("-912345 -912345 m")));
-        if is_q_sentinel || trimmed.contains("-912345 -912345 m") {
-            let mut end_rel = 0usize;
-            let mut sentinel_x1: Option<f64> = None;
-            let scan_limit = window.len().min(12);
-            for j in 0..scan_limit {
-                let lj = window[j].trim();
-                if let Some(pos) = lj.find("-912345 -912345 m") {
-                    let after = &lj[pos + "-912345 -912345 m".len()..];
-                    if let Some(tok) = after.split_whitespace().next() {
-                        sentinel_x1 = tok.parse::<f64>().ok();
-                    }
-                }
-                end_rel = j;
-                if is_q_sentinel && (lj == "Q" || lj.ends_with(" Q")) {
-                    break;
-                }
-                if !is_q_sentinel && (lj.ends_with(" S") || lj == "S" || lj.ends_with(" Q")) {
-                    break;
-                }
-            }
-            if let Some(x1) = sentinel_x1 {
-                touched = true;
-                if x1 < -912_345.5 {
-                    let layer_idx = ((-912_345.0 - x1).round() as isize - 1).max(0) as usize;
-                    if layer_idx < max_layers {
-                        if ocg_open {
-                            enc.write_all(b"EMC\n").ok()?;
-                        }
-                        enc.write_all(format!("/OC /OC{layer_idx} BDC\n").as_bytes())
-                            .ok()?;
-                        ocg_open = true;
-                    }
-                } else if x1 > -912_344.5 && ocg_open {
-                    enc.write_all(b"EMC\n").ok()?;
-                    ocg_open = false;
-                }
-                for _ in 0..=end_rel {
-                    let _ = window.pop_front();
-                }
-                continue;
-            }
-        }
-        if let Some(line) = window.pop_front() {
-            enc.write_all(line.as_bytes()).ok()?;
-            enc.write_all(b"\n").ok()?;
-        }
-    }
-
-    if ocg_open {
-        enc.write_all(b"EMC\n").ok()?;
-    }
-    let compressed = enc.finish().ok()?;
-    Some((compressed, touched))
-}
-
-/// Rebuild a compact single-xref PDF 1.5 adding `/OCProperties`, `/Type /OCG` layer objects,
-/// page `/Resources /Properties`, and streaming `/OC /OCn BDC ... EMC` page content streams.
-/// Eliminates the ~2x disk bloat and 9–16x RAM peak of PDF incremental-update patching.
-fn inject_pdf_ocg_layers(pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
-    if layer_names.is_empty() {
-        return pdf;
-    }
-    let Some(startxref_pos) = find_subslice_rev(&pdf, b"startxref") else {
-        return pdf;
-    };
-    let tail = &pdf[startxref_pos..];
-    let Some(prev_xref) = parse_u32_after(tail, b"startxref") else {
-        return pdf;
-    };
-    let Some(trailer_pos) = find_subslice_rev(&pdf[..startxref_pos], b"trailer") else {
-        return pdf;
-    };
-    let trailer_slice = &pdf[trailer_pos..startxref_pos];
-    let Some(orig_size) = parse_u32_after(trailer_slice, b"/Size") else {
-        return pdf;
-    };
-    let Some(root_id) = parse_u32_after(trailer_slice, b"/Root") else {
-        return pdf;
-    };
-    let mut extra_trailer = String::new();
-    if let Some(id_pos) = find_subslice(trailer_slice, b"/ID") {
-        let rest = &trailer_slice[id_pos..];
-        if let Some(rb) = rest.iter().position(|&b| b == b']') {
-            if let Ok(id_frag) = std::str::from_utf8(&rest[..=rb]) {
-                extra_trailer.push_str(id_frag);
-            }
-        }
-    }
-    if let Some(info_id) = parse_u32_after(trailer_slice, b"/Info") {
-        extra_trailer.push_str(&format!("/Info {info_id} 0 R"));
-    }
-
-    let xref_map = parse_xref_offsets(&pdf, prev_xref as usize);
-    if !xref_map.contains_key(&root_id) || xref_map.is_empty() {
-        return pdf;
-    }
-
-    // Identify page /Resources and /Contents indirect object IDs.
-    let mut page_res_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut page_cnt_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut sorted_ids: Vec<u32> = xref_map.keys().copied().collect();
-    sorted_ids.sort_unstable();
-    for &oid in &sorted_ids {
-        let Some(&off) = xref_map.get(&oid) else {
-            continue;
-        };
-        let Some(body) = extract_obj_body(&pdf, off) else {
-            continue;
-        };
-        let is_page = (find_subslice(body, b"/Type/Page").is_some()
-            || find_subslice(body, b"/Type /Page").is_some())
-            && find_subslice(body, b"/Type/Pages").is_none()
-            && find_subslice(body, b"/Type /Pages").is_none();
-        if !is_page {
-            continue;
-        }
-        if let Some(rid) = parse_u32_after(body, b"/Resources") {
-            page_res_ids.insert(rid);
-        }
-        if let Some(cid) = parse_u32_after(body, b"/Contents") {
-            page_cnt_ids.insert(cid);
-        }
-    }
-
-    // Pre-build OCG reference strings for Catalog and Page /Resources.
-    let ocg_base_id = orig_size;
-    let mut ocg_refs = String::new();
-    let mut props_entries = String::new();
-    for idx in 0..layer_names.len() {
-        let oid = ocg_base_id + (idx as u32);
-        if !ocg_refs.is_empty() {
-            ocg_refs.push(' ');
-        }
-        ocg_refs.push_str(&format!("{oid} 0 R"));
-        props_entries.push_str(&format!("/OC{idx} {oid} 0 R"));
-    }
-    let oc_props = format!(
-        "/OCProperties<</OCGs[{ocg_refs}]/D<</Name(CAD Layers)/BaseState/ON/Order[{ocg_refs}]/ON[{ocg_refs}]>>>>"
-    );
-    let prop_str = format!("/Properties<<{props_entries}>>");
-
-    // Single compact output buffer (copy header + emit each object once, replacing only modified ones).
-    let header_end = sorted_ids
-        .first()
-        .and_then(|id| xref_map.get(id).copied())
-        .unwrap_or(0)
-        .min(pdf.len());
-    let new_size = orig_size + (layer_names.len() as u32);
-    let mut out = Vec::with_capacity(pdf.len() + layer_names.len() * 96 + 1024);
-    out.extend_from_slice(&pdf[..header_end]);
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-
-    let mut new_offsets: Vec<Option<usize>> = vec![None; new_size as usize];
-
-    for &oid in &sorted_ids {
-        let Some(&off) = xref_map.get(&oid) else {
-            continue;
-        };
-        let Some(body) = extract_obj_body(&pdf, off) else {
-            return pdf;
-        };
-        if (oid as usize) < new_offsets.len() {
-            new_offsets[oid as usize] = Some(out.len());
-        }
-        out.extend_from_slice(format!("{oid} 0 obj\n").as_bytes());
-        if oid == root_id {
-            if let Some(root_close) = find_subslice_rev(body, b">>") {
-                out.extend_from_slice(&body[..root_close]);
-                out.extend_from_slice(oc_props.as_bytes());
-                out.extend_from_slice(&body[root_close..]);
-            } else {
-                out.extend_from_slice(body);
-            }
-        } else if page_res_ids.contains(&oid) {
-            if let Some(rclose) = find_subslice_rev(body, b">>") {
-                out.extend_from_slice(&body[..rclose]);
-                out.extend_from_slice(prop_str.as_bytes());
-                out.extend_from_slice(&body[rclose..]);
-            } else {
-                out.extend_from_slice(body);
-            }
-        } else if page_cnt_ids.contains(&oid) {
-            let mut replaced = false;
-            if let (Some(st_pos), Some(end_st)) =
-                (find_subslice(body, b"stream"), find_subslice_rev(body, b"endstream"))
-            {
-                let mut data_start = st_pos + 6;
-                if body.get(data_start) == Some(&b'\r') {
-                    data_start += 1;
-                }
-                if body.get(data_start) == Some(&b'\n') {
-                    data_start += 1;
-                }
-                if end_st > data_start {
-                    let mut raw_stream = &body[data_start..end_st];
-                    while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
-                        raw_stream = &raw_stream[..raw_stream.len() - 1];
-                    }
-                    let is_flate = find_subslice(&body[..st_pos], b"/FlateDecode").is_some();
-                    if let Some((compressed, true)) = rewrite_stream_with_ocg_markers_streaming(
-                        raw_stream,
-                        is_flate,
-                        layer_names.len(),
-                    ) {
-                        out.extend_from_slice(
-                            format!(
-                                "<</Length {}/Filter/FlateDecode>>\nstream\n",
-                                compressed.len()
-                            )
-                            .as_bytes(),
-                        );
-                        out.extend_from_slice(&compressed);
-                        out.extend_from_slice(b"\nendstream");
-                        replaced = true;
-                    }
-                }
-            }
-            if !replaced {
-                out.extend_from_slice(body);
-            }
-        } else {
-            // Untouched object (fonts, images, Form XObjects, Page dicts): copy verbatim!
-            out.extend_from_slice(body);
-        }
-        out.extend_from_slice(b"\nendobj\n");
-    }
-
-    // Append new /Type /OCG indirect objects
-    for (idx, name) in layer_names.iter().enumerate() {
-        let oid = ocg_base_id + (idx as u32);
-        if (oid as usize) < new_offsets.len() {
-            new_offsets[oid as usize] = Some(out.len());
-        }
-        let hex_name = encode_pdf_utf16be_hex(name);
-        out.extend_from_slice(
-            format!("{oid} 0 obj\n<</Type/OCG/Name{hex_name}>>\nendobj\n").as_bytes(),
-        );
-    }
-
-    // Write single clean xref table (0..new_size) with zero dead duplicate streams.
-    let new_xref_pos = out.len();
-    out.extend_from_slice(format!("xref\n0 {new_size}\n").as_bytes());
-    out.extend_from_slice(b"0000000000 65535 f \n");
-    for off_opt in new_offsets.iter().skip(1) {
-        if let Some(off) = off_opt {
-            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        } else {
-            out.extend_from_slice(b"0000000000 65535 f \n");
-        }
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<</Size {new_size}/Root {root_id} 0 R{extra_trailer}>>\nstartxref\n{new_xref_pos}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use acadrust::entities::Line;
     use acadrust::{DxfWriter, EntityType, Layer};
 
@@ -2483,7 +1931,7 @@ mod tests {
         doc.add_entity(EntityType::Line(l2)).unwrap();
         DxfWriter::new(&doc).write_to_file(&dxf_p).unwrap();
 
-        let res = export_pdf_impl(
+        let res = export_pdf_impl_with_layers(
             dxf_p.to_str().unwrap(),
             pdf_p.to_str().unwrap(),
             "Model",
@@ -2493,6 +1941,7 @@ mod tests {
             None,
             None,
             false,
+            Some(&["A-WALL".into(), "A-AXIS".into()]),
         )
         .unwrap();
         assert!(res.ok && res.total_pages == 1);
@@ -2592,32 +2041,10 @@ mod tests {
         .unwrap();
         assert!(res.ok && res.total_pages == 1);
 
-        // Decompress all PDF streams and count dash operator (`]0 d`) occurrences:
-        // Note incremental OCG rewrite creates 2 copies (original + rewritten stream); count on last stream only.
-        let bytes = fs::read(&pdf_p).unwrap();
-        let mut dash_counts = Vec::new();
-        let mut pos = 0usize;
-        while let Some(s_off) = find_subslice(&bytes[pos..], b"stream") {
-            let mut start = pos + s_off + 6;
-            if bytes.get(start) == Some(&b'\r') {
-                start += 1;
-            }
-            if bytes.get(start) == Some(&b'\n') {
-                start += 1;
-            }
-            let Some(e_off) = find_subslice(&bytes[start..], b"endstream") else {
-                break;
-            };
-            let raw = &bytes[start..start + e_off];
-            let mut dec = flate2::read::ZlibDecoder::new(raw);
-            let mut txt = String::new();
-            if dec.read_to_string(&mut txt).is_ok() && txt.contains(" m ") {
-                let d_ops = txt.matches("]0 d").count() + txt.matches("] 0 d").count();
-                dash_counts.push(d_ops);
-            }
-            pos = start + e_off + 9;
-        }
-        let final_d_ops = *dash_counts.last().expect("expected at least one content stream");
+        let parsed = lopdf::Document::load(&pdf_p).unwrap();
+        let page = parsed.get_pages()[&1];
+        let ops = parsed.get_and_decode_page_content(page).unwrap();
+        let final_d_ops = ops.operations.iter().filter(|op| op.operator == "d").count();
         assert_eq!(
             final_d_ops, 1,
             "expected exactly 1 dashed stroke (REAL_DASHED) and 9 solid strokes, got {final_d_ops} dash ops"

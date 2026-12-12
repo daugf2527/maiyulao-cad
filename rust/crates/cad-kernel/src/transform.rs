@@ -298,26 +298,9 @@ impl Mat4 {
         radius: f64,
         normal: Vector3,
     ) -> Option<(f64, f64, f64, f64)> {
-        let r = radius.abs();
-        if !r.is_finite() {
-            return None;
-        }
-        let m_tot = self.mul(&Self::from_ocs_arbitrary_axis(normal));
-        let c = m_tot.transform_point(ocs_center);
-        let u = m_tot.transform_vector(Vector3::new(r, 0.0, 0.0));
-        let v = m_tot.transform_vector(Vector3::new(0.0, r, 0.0));
-        let hx = u.x.hypot(v.x);
-        let hy = u.y.hypot(v.y);
-        let b = (c.x - hx, c.y - hy, c.x + hx, c.y + hy);
-        if b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite() {
-            Some(b)
-        } else {
-            None
-        }
+        self.project_circle(ocs_center, radius, normal, 0.0, std::f64::consts::TAU)?.bbox()
     }
 
-    /// Exact analytic XY bounding box of an OCS circular arc `(center, radius, start, end, normal)`
-    /// mapped by `self` (endpoints + exact stationary angles `atan2(v_x, u_x)` and `atan2(v_y, u_y)`).
     pub fn transform_arc_bbox_xy(
         &self,
         ocs_center: Vector3,
@@ -326,119 +309,162 @@ impl Mat4 {
         end_angle: f64,
         normal: Vector3,
     ) -> Option<(f64, f64, f64, f64)> {
-        use std::f64::consts::{PI, TAU};
-        let r = radius.abs();
-        if !r.is_finite() || !start_angle.is_finite() || !end_angle.is_finite() {
+        self.project_circle(ocs_center, radius, normal, start_angle, end_angle)?.bbox()
+    }
+
+    /// DXF circles and arcs are in OCS. Apply the arbitrary axes before the parent transform.
+    pub fn project_circle(
+        &self, center: Vector3, radius: f64, normal: Vector3, start: f64, end: f64,
+    ) -> Option<ProjectedArc> {
+        let m = self.mul(&Self::from_ocs_arbitrary_axis(normal));
+        m.project_axes(center, Vector3::new(radius.abs(), 0.0, 0.0),
+            Vector3::new(0.0, radius.abs(), 0.0), start, end)
+    }
+
+    pub fn transform_ellipse_bbox_xy(
+        &self, center: Vector3, major: Vector3, ratio: f64, normal: Vector3,
+        start: f64, end: f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        self.project_ellipse_axes(center, major, ratio, normal, start, end)?.bbox()
+    }
+
+    pub fn project_ellipse(&self, el: &acadrust::entities::Ellipse) -> Option<ProjectedArc> {
+        self.project_ellipse_axes(el.center, el.major_axis, el.minor_axis_ratio,
+            el.normal, el.start_parameter, el.end_parameter)
+    }
+
+    /// DXF ellipse center and major axis are already in WCS.
+    fn project_ellipse_axes(
+        &self, center: Vector3, major: Vector3, ratio: f64, normal: Vector3,
+        start: f64, end: f64,
+    ) -> Option<ProjectedArc> {
+        let minor = normal.normalize().cross(&major) * ratio.abs();
+        if major.length() == 0.0 || minor.length() == 0.0 {
             return None;
         }
-        let mut sweep = (end_angle - start_angle).rem_euclid(TAU);
-        if sweep < 1e-9 {
-            return self.transform_circle_bbox_xy(ocs_center, r, normal);
-        }
-        if sweep > TAU - 1e-9 {
-            return self.transform_circle_bbox_xy(ocs_center, r, normal);
-        }
-        let m_tot = self.mul(&Self::from_ocs_arbitrary_axis(normal));
-        let c = m_tot.transform_point(ocs_center);
-        let u = m_tot.transform_vector(Vector3::new(r, 0.0, 0.0));
-        let v = m_tot.transform_vector(Vector3::new(0.0, r, 0.0));
-
-        let mut xmin = f64::INFINITY;
-        let mut ymin = f64::INFINITY;
-        let mut xmax = f64::NEG_INFINITY;
-        let mut ymax = f64::NEG_INFINITY;
-        let mut eval = |ang: f64| {
-            let (s, co) = ang.sin_cos();
-            let px = c.x + u.x * co + v.x * s;
-            let py = c.y + u.y * co + v.y * s;
-            if px.is_finite() && py.is_finite() {
-                xmin = xmin.min(px);
-                ymin = ymin.min(py);
-                xmax = xmax.max(px);
-                ymax = ymax.max(py);
-            }
-        };
-        eval(start_angle);
-        eval(start_angle + sweep);
-        let tx = v.x.atan2(u.x);
-        let ty = v.y.atan2(u.y);
-        for base_ang in [tx, tx + PI, ty, ty + PI] {
-            let delta = (base_ang - start_angle).rem_euclid(TAU);
-            if delta > 0.0 && delta < sweep {
-                eval(start_angle + delta);
-            }
-        }
-        sweep = sweep.max(0.0);
-        let _ = sweep;
-        if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
-            Some((xmin, ymin, xmax, ymax))
-        } else {
-            None
-        }
+        self.project_axes(center, major, minor, start, end)
     }
 
-    /// Exact analytic XY bounding box of a 3D `ELLIPSE` mapped by `self`.
-    pub fn transform_ellipse_bbox_xy(
-        &self,
-        center: Vector3,
-        major_axis: Vector3,
-        radius_ratio: f64,
-        normal: Vector3,
-        start_param: f64,
-        end_param: f64,
-    ) -> Option<(f64, f64, f64, f64)> {
-        use std::f64::consts::{PI, TAU};
-        let n_len = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
-        let n = if n_len > 1e-12 {
-            Vector3::new(normal.x / n_len, normal.y / n_len, normal.z / n_len)
-        } else {
-            Vector3::new(0.0, 0.0, 1.0)
-        };
-        let minor_axis = Vector3::new(
-            (n.y * major_axis.z - n.z * major_axis.y) * radius_ratio,
-            (n.z * major_axis.x - n.x * major_axis.z) * radius_ratio,
-            (n.x * major_axis.y - n.y * major_axis.x) * radius_ratio,
-        );
+    fn project_axes(&self, center: Vector3, major: Vector3, minor: Vector3, start: f64, end: f64)
+        -> Option<ProjectedArc>
+    {
         let c = self.transform_point(center);
-        let u = self.transform_vector(major_axis);
-        let v = self.transform_vector(minor_axis);
-        let raw_span = (end_param - start_param).abs();
-        if raw_span < 1e-9 || (raw_span - TAU).abs() < 1e-6 || raw_span >= TAU {
-            let hx = u.x.hypot(v.x);
-            let hy = u.y.hypot(v.y);
-            let b = (c.x - hx, c.y - hy, c.x + hx, c.y + hy);
-            return (b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite())
-                .then_some(b);
-        }
-        let sweep = (end_param - start_param).rem_euclid(TAU);
-        let mut xmin = f64::INFINITY;
-        let mut ymin = f64::INFINITY;
-        let mut xmax = f64::NEG_INFINITY;
-        let mut ymax = f64::NEG_INFINITY;
-        let mut eval = |ang: f64| {
-            let (s, co) = ang.sin_cos();
-            let px = c.x + u.x * co + v.x * s;
-            let py = c.y + u.y * co + v.y * s;
-            if px.is_finite() && py.is_finite() {
-                xmin = xmin.min(px);
-                ymin = ymin.min(py);
-                xmax = xmax.max(px);
-                ymax = ymax.max(py);
-            }
-        };
-        eval(start_param);
-        eval(start_param + sweep);
-        let tx = v.x.atan2(u.x);
-        let ty = v.y.atan2(u.y);
-        for base_ang in [tx, tx + PI, ty, ty + PI] {
-            let delta = (base_ang - start_param).rem_euclid(TAU);
-            if delta > 0.0 && delta < sweep {
-                eval(start_param + delta);
-            }
-        }
-        (xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite())
-            .then_some((xmin, ymin, xmax, ymax))
+        let u = self.transform_vector(major);
+        let v = self.transform_vector(minor);
+        let sweep = positive_sweep(start, end)?;
+        [c.x, c.y, u.x, u.y, v.x, v.y].iter().all(|n| n.is_finite()).then_some(ProjectedArc {
+            center: (c.x, c.y), u: (u.x, u.y), v: (v.x, v.y), start, sweep,
+        })
     }
+}
+
+/// Projected parametric ellipse, including non-orthogonal axes after a shear.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectedArc {
+    pub center: (f64, f64),
+    pub u: (f64, f64),
+    pub v: (f64, f64),
+    pub start: f64,
+    pub sweep: f64,
+}
+
+impl ProjectedArc {
+    /// Split at all intersections with the four supporting lines of a rectangle.
+    /// Each remaining open interval is either entirely inside or entirely outside.
+    pub fn intervals_in_rect(&self, rect: [f64; 4]) -> Vec<(f64, f64)> {
+        use std::f64::consts::TAU;
+        let start = self.start + self.sweep.min(0.0);
+        let span = self.sweep.abs();
+        let mut cuts = Vec::with_capacity(10);
+        cuts.extend([0.0, span]);
+        for (u, v, center, lo, hi) in [
+            (self.u.0, self.v.0, self.center.0, rect[0], rect[2]),
+            (self.u.1, self.v.1, self.center.1, rect[1], rect[3]),
+        ] {
+            let radius = u.hypot(v);
+            if radius == 0.0 {
+                continue;
+            }
+            let phase = v.atan2(u);
+            for edge in [lo, hi] {
+                let ratio = (edge - center) / radius;
+                if ratio.abs() > 1.0 {
+                    continue;
+                }
+                let delta = ratio.acos();
+                for angle in [phase - delta, phase + delta] {
+                    let dt = (angle - start).rem_euclid(TAU);
+                    if dt > 0.0 && dt < span {
+                        cuts.push(dt);
+                    }
+                }
+            }
+        }
+        cuts.sort_unstable_by(f64::total_cmp);
+        cuts.dedup();
+        cuts.windows(2).filter_map(|ab| {
+            let (x, y) = self.point(start + (ab[0] + ab[1]) * 0.5);
+            (x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3])
+                .then_some((start + ab[0], ab[1] - ab[0]))
+        }).collect()
+    }
+
+    pub fn full(&self) -> bool {
+        self.sweep.abs() >= std::f64::consts::TAU
+    }
+
+    pub fn det(&self) -> f64 {
+        self.u.0 * self.v.1 - self.u.1 * self.v.0
+    }
+
+    pub fn point(&self, t: f64) -> (f64, f64) {
+        let (s, c) = t.sin_cos();
+        (self.center.0 + self.u.0 * c + self.v.0 * s,
+         self.center.1 + self.u.1 * c + self.v.1 * s)
+    }
+
+    pub fn samples(&self, steps: usize, include_end: bool) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let n = steps.max(1);
+        (0..n + usize::from(include_end))
+            .map(move |i| self.point(self.start + self.sweep * i as f64 / n as f64))
+    }
+
+    pub fn bbox(&self) -> Option<(f64, f64, f64, f64)> {
+        use std::f64::consts::{PI, TAU};
+        let (cx, cy) = self.center;
+        let bounds = if self.full() {
+            let hx = self.u.0.hypot(self.v.0);
+            let hy = self.u.1.hypot(self.v.1);
+            (cx - hx, cy - hy, cx + hx, cy + hy)
+        } else {
+            let lo = self.start + self.sweep.min(0.0);
+            let p = self.point(lo);
+            let q = self.point(lo + self.sweep.abs());
+            let mut b = (p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1));
+            let tx = self.v.0.atan2(self.u.0);
+            let ty = self.v.1.atan2(self.u.1);
+            for t in [tx, tx + PI, ty, ty + PI] {
+                if (t - lo).rem_euclid(TAU) <= self.sweep.abs() {
+                    let (x, y) = self.point(t);
+                    b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                }
+            }
+            b
+        };
+        [bounds.0, bounds.1, bounds.2, bounds.3].iter().all(|n| n.is_finite()).then_some(bounds)
+    }
+}
+
+/// Preserve representable arcs, even when their angular span is tiny.
+/// Equal parameters have no span. A nonzero integral turn is a complete circle.
+pub fn positive_sweep(start: f64, end: f64) -> Option<f64> {
+    use std::f64::consts::TAU;
+    let span = end - start;
+    if !span.is_finite() || span == 0.0 {
+        return None;
+    }
+    let delta = span.rem_euclid(TAU);
+    Some(if delta == 0.0 { TAU } else { delta })
 }
 
 /// Map a point `(x, y, elevation)` from entity OCS (`normal`) directly into WCS 2D `(wx, wy)`.
@@ -452,6 +478,26 @@ pub fn ocs_to_wcs_2d(normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    #[test]
+    fn clip_conic_across_zero_tangent_and_shear() {
+        let mut arc = ProjectedArc {
+            center: (0., 0.), u: (10., 0.), v: (0., 5.),
+            start: -0.25, sweep: 0.5,
+        };
+        assert!(arc.intervals_in_rect([10., -1., 11., 1.]).is_empty());
+        let visible = arc.intervals_in_rect([9., -1., 12., 1.]);
+        assert_eq!(visible.len(), 1);
+        assert!((visible[0].1 - 2. * 0.2f64.asin()).abs() < 1e-14);
+        arc.start = 0.;
+        arc.sweep = std::f64::consts::TAU;
+        arc.v.0 = 3.;
+        let cuts = arc.intervals_in_rect([-20., -1., 20., 1.]);
+        assert_eq!(cuts.len(), 3);
+        assert!((cuts.iter().map(|p| p.1).sum::<f64>() - 4. * 0.2f64.asin()).abs() < 1e-14);
+        let thin = arc.intervals_in_rect([9., 0., 11., 1e-8]);
+        assert!((thin[0].1 - 2e-9).abs() < 1e-15);
+    }
 
     #[test]
     fn test_arbitrary_axis_standard_and_flipped_normals() {

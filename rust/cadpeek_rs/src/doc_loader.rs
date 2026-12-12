@@ -317,6 +317,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
         check_dxf_preflight_limits(path)?;
     }
 
+    let _reading = crate::memory_budget::reading(size, ext == "dwg")?;
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(CadDocument, usize, usize, usize), String> {
         if ext == "dwg" {
             let max_dwg_bytes = parse_cache_budget_bytes("CADPEEK_MAX_DWG_DECOMPRESSED_MB", 512);
@@ -404,6 +405,13 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     }
                 }
                 match e {
+                    EntityType::Table(table) => {
+                        let columns = table.rows.iter().map(|r| r.cells.len()).max()
+                            .unwrap_or(0).max(table.columns.len());
+                        if table.rows.len().saturating_mul(columns) > hatch_table::MAX_TABLE_LAYOUT_CELLS {
+                            return Err("ResourceLimitExceeded: table exceeds cell budget".into());
+                        }
+                    }
                     EntityType::Unknown(u) => {
                         unknown_entities += 1;
                         if crate::domains::tarch::is_tarch_class_name(&u.dxf_name) {
@@ -474,76 +482,30 @@ pub(crate) fn estimate_doc_bytes(file_size_bytes: u64, entity_count: usize) -> u
     let by_file = usize::try_from(file_size_bytes)
         .unwrap_or(usize::MAX)
         .saturating_mul(10);
-    let by_entities = entity_count.saturating_mul(400);
+    let by_entities = entity_count.saturating_mul(std::mem::size_of::<EntityType>() + 128);
     by_file.max(by_entities)
 }
 
-pub(crate) fn file_cas_fingerprint(meta: &fs::Metadata) -> (u64, u64, u64, u128) {
-    let size = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
-    (dev, ino, size, mtime_ns)
-}
-
-pub(crate) const FULL_CAS_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Streaming full-file 128-bit content hash via `xxhash-rust` (`XXH3-128`, reads EVERY byte).
-/// Used as Level-2 CAS verification when `(dev, ino, mtime_ns)` changes with identical `size`
-/// (e.g., `os.utime()` / `touch` without content change vs in-place same-size byte edits).
-pub(crate) fn compute_full_file_cas_hash(path: &Path, size: u64) -> Option<[u64; 2]> {
-    if size > FULL_CAS_HASH_MAX_BYTES {
-        return None;
-    }
-    let mut f = fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 65536];
-    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
-    let mut total: u64 = 0;
-    loop {
-        let n = std::io::Read::read(&mut f, &mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n as u64);
-        hasher.update(&buf[..n]);
-    }
-    if total != size {
-        return None;
-    }
-    let d128 = hasher.digest128();
-    Some([d128 as u64, (d128 >> 64) as u64])
-}
+use crate::cache_version::{FileVersion, KeyLocks, MAX_LOAD_ATTEMPTS};
 
 pub(crate) struct DocCacheEntry {
     pub(crate) canon_path: String,
     pub(crate) raw_path: String,
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
-    pub(crate) size: u64,
-    pub(crate) mtime_ns: u128,
-    pub(crate) content_hash: Option<[u64; 2]>,
+    pub(crate) version: FileVersion,
     pub(crate) est_bytes: usize,
     pub(crate) cached: Arc<CachedCadDoc>,
 }
 
 pub(crate) struct DocLruCache {
     pub(crate) entries: Vec<DocCacheEntry>,
+    generation: u64,
 }
 
 impl DocLruCache {
     pub(crate) fn new() -> Self {
         Self {
             entries: Vec::with_capacity(DOC_CACHE_CAP),
+            generation: 0,
         }
     }
 
@@ -551,101 +513,21 @@ impl DocLruCache {
         self.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.est_bytes))
     }
 
-    fn probe_stat_or_cas_candidate(
-        &mut self,
-        raw_path: &str,
-        canon_path: &str,
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_ns: u128,
-    ) -> (Option<Arc<CachedCadDoc>>, Option<[u64; 2]>, Option<DocCacheEntry>) {
-        let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.canon_path == canon_path || e.raw_path == raw_path)
-        else {
-            return (None, None, None);
-        };
-        let stat_hit = {
-            let e = &self.entries[idx];
-            e.dev == dev && e.ino == ino && e.size == size && e.mtime_ns == mtime_ns
-        };
-        if stat_hit {
-            let entry = self.entries.remove(idx);
-            let out = Arc::clone(&entry.cached);
-            self.entries.push(entry);
-            return (Some(out), None, None);
-        }
-        // Size matches and we have a cached 128-bit CAS hash -> return expected hash so caller
-        // hashes up to 64 MiB on disk OUTSIDE the global Mutex!
-        if self.entries[idx].size == size {
-            if let Some(cached_h) = self.entries[idx].content_hash {
-                return (None, Some(cached_h), None);
-            }
-        }
-        // Stale entry -> return it so the heavy `Arc<CachedCadDoc>` is dropped OUTSIDE the lock.
-        let stale = self.entries.remove(idx);
-        (None, None, Some(stale))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn verify_cas_hit(
-        &mut self,
-        raw_path: &str,
-        canon_path: &str,
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_ns: u128,
-        cur_hash: Option<[u64; 2]>,
-    ) -> (Option<Arc<CachedCadDoc>>, Option<DocCacheEntry>) {
-        let Some(idx) = self
-            .entries
-            .iter()
-            .position(|e| e.canon_path == canon_path || e.raw_path == raw_path)
-        else {
-            return (None, None);
-        };
-        if self.entries[idx].size == size
-            && cur_hash.is_some()
-            && self.entries[idx].content_hash == cur_hash
-        {
-            let mut entry = self.entries.remove(idx);
-            entry.dev = dev;
-            entry.ino = ino;
-            entry.mtime_ns = mtime_ns;
-            let out = Arc::clone(&entry.cached);
-            self.entries.push(entry);
-            return (Some(out), None);
-        }
-        (None, Some(self.entries.remove(idx)))
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_matching(
         &mut self,
-        path_str: &str,
+        raw_path: &str,
         canon_path: &str,
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_ns: u128,
-        probe_cas_hash: impl FnOnce() -> Option<[u64; 2]>,
+        version: FileVersion,
     ) -> Option<Arc<CachedCadDoc>> {
-        let (fast, cas_cand, _stale) =
-            self.probe_stat_or_cas_candidate(path_str, canon_path, dev, ino, size, mtime_ns);
-        if fast.is_some() {
-            return fast;
-        }
-        if cas_cand.is_some() {
-            let cur_h = probe_cas_hash();
-            let (hit, _stale2) =
-                self.verify_cas_hit(path_str, canon_path, dev, ino, size, mtime_ns, cur_h);
-            return hit;
-        }
-        None
+        // Decode context can depend on the directory used to open a symlink.
+        let idx = self.entries.iter().position(|e| {
+            e.canon_path == canon_path && e.raw_path == raw_path && e.version.same_content(version)
+        })?;
+        let mut entry = self.entries.remove(idx);
+        entry.version = version;
+        let cached = Arc::clone(&entry.cached);
+        self.entries.push(entry);
+        Some(cached)
     }
 
     pub(crate) fn insert_with_budget(&mut self, entry: DocCacheEntry, budget_bytes: usize) -> Vec<DocCacheEntry> {
@@ -659,6 +541,7 @@ impl DocLruCache {
         }
         if budget_bytes == 0 {
             evicted.extend(self.entries.drain(..));
+            evicted.push(entry);
             return evicted;
         }
         // Refuse to pin an over-budget mega-drawing into the global cache.
@@ -679,33 +562,10 @@ impl DocLruCache {
 
 pub(crate) static CORE_DOC_CACHE: OnceLock<Mutex<DocLruCache>> = OnceLock::new();
 
-static DOC_INFLIGHT_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> =
-    OnceLock::new();
+static DOC_INFLIGHT_LOCKS: KeyLocks = KeyLocks::new();
 
 fn lock_doc_cache(m: &Mutex<DocLruCache>) -> std::sync::MutexGuard<'_, DocLruCache> {
-    m.lock().unwrap_or_else(|e| {
-        let mut g = e.into_inner();
-        g.entries.clear();
-        g
-    })
-}
-
-fn acquire_doc_singleflight(key: &str) -> Arc<Mutex<()>> {
-    let map = DOC_INFLIGHT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut g = map.lock().unwrap_or_else(|e| {
-        let mut inner = e.into_inner();
-        inner.clear();
-        inner
-    });
-    if g.len() > 64 {
-        g.retain(|_, w| w.strong_count() > 0);
-    }
-    if let Some(arc) = g.get(key).and_then(|w| w.upgrade()) {
-        return arc;
-    }
-    let arc = Arc::new(Mutex::new(()));
-    g.insert(key.to_string(), Arc::downgrade(&arc));
-    arc
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -729,6 +589,7 @@ pub fn clear_cad_doc_cache() {
         .get()
         .map(|m| {
             let mut g = lock_doc_cache(m);
+            g.generation = g.generation.wrapping_add(1);
             std::mem::take(&mut g.entries)
         })
         .unwrap_or_default();
@@ -741,127 +602,71 @@ pub fn clear_cad_doc_cache() {
     }
 }
 
-fn try_lookup_doc_cache(
-    cell: &Mutex<DocLruCache>,
-    path: &Path,
-    path_str: &str,
-    canon_path: &str,
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: u128,
-    computed_hash: &mut Option<[u64; 2]>,
-) -> Option<Arc<CachedCadDoc>> {
-    let (fast_hit, cas_candidate, stale_first) = {
-        let mut guard = lock_doc_cache(cell);
-        guard.probe_stat_or_cas_candidate(path_str, canon_path, dev, ino, size, mtime_ns)
-    };
-    drop(stale_first);
-    if let Some(hit) = fast_hit {
-        return Some(hit);
-    }
-    if cas_candidate.is_some() {
-        // Compute up to 64 MiB full-file CAS hash completely OUTSIDE the global cache mutex.
-        let cur_h = (*computed_hash).or_else(|| {
-            let h = compute_full_file_cas_hash(path, size);
-            *computed_hash = h;
-            h
-        });
-        let (cas_hit, stale_second) = {
-            let mut guard = lock_doc_cache(cell);
-            guard.verify_cas_hit(path_str, canon_path, dev, ino, size, mtime_ns, cur_h)
-        };
-        drop(stale_second);
-        if let Some(hit) = cas_hit {
-            return Some(hit);
-        }
-    }
-    None
+pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>, bool), String> {
+    load_versioned_doc(path_str, None).map(|(doc, hit, _)| (doc, hit))
 }
 
-pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>, bool), String> {
+pub(crate) fn load_versioned_doc(
+    path_str: &str,
+    known: Option<FileVersion>,
+) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {
     let path = Path::new(path_str);
-    let meta = fs::metadata(path).map_err(|_| format!("FileNotFound: {}", path.display()))?;
-    let (dev, ino, size, mtime_ns) = file_cas_fingerprint(&meta);
-    let canon_path = fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| path_str.to_string());
+    let budget = parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB);
+    let cache = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
+    let generation = lock_doc_cache(cache).generation;
 
-    let budget_bytes = parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB);
-    let cell = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
-    let mut computed_hash: Option<[u64; 2]> = None;
-    if budget_bytes > 0 {
-        if let Some(hit) = try_lookup_doc_cache(
-            cell,
-            path,
-            path_str,
-            &canon_path,
-            dev,
-            ino,
-            size,
-            mtime_ns,
-            &mut computed_hash,
-        ) {
-            return Ok((hit, true));
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        let canonical = fs::canonicalize(path)
+            .map_err(|_| format!("FileNotFound: {}", path.display()))?;
+        let canon_path = canonical.to_string_lossy().into_owned();
+        let key_lock = DOC_INFLIGHT_LOCKS.acquire(&canon_path);
+        let _guard = crate::cache_version::wait_for_key(&key_lock)?;
+        if fs::canonicalize(path).ok().as_ref() != Some(&canonical) {
+            continue;
         }
-    }
-
-    // Per-file singleflight guard prevents thundering-herd N-way duplicate decoding of a large DWG.
-    let sf_lock = acquire_doc_singleflight(&canon_path);
-    let _sf_guard = sf_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if budget_bytes > 0 {
-        if let Some(hit) = try_lookup_doc_cache(
-            cell,
-            path,
-            path_str,
-            &canon_path,
-            dev,
-            ino,
-            size,
-            mtime_ns,
-            &mut computed_hash,
-        ) {
-            return Ok((hit, true));
+        let previous = lock_doc_cache(cache).entries.iter()
+            .find(|e| e.canon_path == canon_path && e.raw_path == path_str)
+            .map(|e| e.version);
+        let version = FileVersion::read(path, known.or(previous))?;
+        if budget != 0 {
+            let mut lru = lock_doc_cache(cache);
+            if let Some(hit) = lru.get_matching(path_str, &canon_path, version) {
+                return Ok((hit, true, version));
+            }
         }
-    }
 
-    let (doc, probe) = load_cad_doc(path)?;
-    let content_hash = computed_hash.or_else(|| compute_full_file_cas_hash(path, size));
-    let est_bytes = estimate_doc_bytes(size, doc.entities().count());
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
-    let cached = Arc::new(CachedCadDoc {
-        doc: Arc::new(doc),
-        probe,
-        decode_ctx,
-    });
-    let evicted = if budget_bytes == 0 {
-        let mut guard = lock_doc_cache(cell);
-        std::mem::take(&mut guard.entries)
-    } else {
-        let mut guard = lock_doc_cache(cell);
-        guard.insert_with_budget(
-            DocCacheEntry {
-                canon_path,
-                raw_path: path_str.to_string(),
-                dev,
-                ino,
-                size,
-                mtime_ns,
-                content_hash,
-                est_bytes,
-                cached: Arc::clone(&cached),
-            },
-            budget_bytes,
-        )
-    };
-    let large_evicted = evicted
-        .iter()
-        .any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
-    drop(evicted);
-    if large_evicted {
-        maybe_trim_heap(60_000);
+        let loaded = load_cad_doc(path);
+        crate::cache_version::check_cancelled()?;
+        if !version.unchanged(path) || fs::canonicalize(path).ok().as_ref() != Some(&canonical) {
+            continue;
+        }
+        let (doc, probe) = loaded?;
+        let est_bytes = estimate_doc_bytes(probe.file_size_bytes, doc.entities().count());
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
+        let cached = Arc::new(CachedCadDoc { doc: Arc::new(doc), probe, decode_ctx });
+        let evicted = {
+            let mut lru = lock_doc_cache(cache);
+            if generation != lru.generation {
+                Vec::new()
+            } else {
+                lru.insert_with_budget(DocCacheEntry {
+                    canon_path,
+                    raw_path: path_str.to_owned(),
+                    version,
+                    est_bytes,
+                    cached: Arc::clone(&cached),
+                }, budget)
+            }
+        };
+        drop(_guard);
+        let large_evicted = evicted.iter().any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
+        drop(evicted);
+        if large_evicted {
+            maybe_trim_heap(60_000);
+        }
+        return Ok((cached, false, version));
     }
-    Ok((cached, false))
+    Err("InputChanged: file changed repeatedly during CAD loading".to_owned())
 }
 
 pub fn load_cad_doc_cached(path: &str) -> Result<Arc<CachedCadDoc>, String> {

@@ -1350,6 +1350,8 @@ pub struct DiffOutcome {
     pub layout: String,
     pub total_a: usize,
     pub total_b: usize,
+    pub unresolved_a: usize,
+    pub unresolved_b: usize,
     pub unchanged: usize,
     pub added: usize,
     pub removed: usize,
@@ -1380,21 +1382,16 @@ pub struct DiffOutcome {
 #[derive(Clone, Debug)]
 enum DiffGeom {
     Line([f64; 2], [f64; 2]),
-    Circle([f64; 2], f64),
-    Arc {
-        center: [f64; 2],
-        radius: f64,
-        start_deg: f64,
-        end_deg: f64,
-    },
+    Conic(crate::transform::ProjectedArc),
     Polyline {
         pts: Vec<[f64; 2]>,
         bulges: Vec<f64>,
         closed: bool,
     },
-    CurveSamples {
-        pts: Vec<[f64; 2]>,
+    Spline {
+        controls: crate::curves::SplineControls,
         closed: bool,
+        degree: i32,
     },
     Point([f64; 2]),
     TableOrOle(u64),
@@ -1413,7 +1410,54 @@ enum DiffGeom {
     Other,
 }
 
-/// Exact translation-invariant continuous geometric equivalence within tolerance `tol`.
+fn conic_within_tol(a: &crate::transform::ProjectedArc, b: &crate::transform::ProjectedArc, tol: f64) -> bool {
+    let distance = |p: (f64, f64), q: (f64, f64)| (p.0-q.0).hypot(p.1-q.1);
+    if a.full() != b.full() || distance(a.center, b.center) > tol {
+        return false;
+    }
+    // The support radii in X, Y and a diagonal determine the symmetric
+    // shape matrix, including shear, independent of the chosen start axis.
+    let radius = |arc: &crate::transform::ProjectedArc, x: f64, y: f64| {
+        (x * arc.u.0 + y * arc.u.1).hypot(x * arc.v.0 + y * arc.v.1)
+    };
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    for (x, y) in [(1., 0.), (0., 1.), (diagonal, diagonal), (diagonal, -diagonal)] {
+        if (radius(a, x, y) - radius(b, x, y)).abs() > tol {
+            return false;
+        }
+    }
+    if a.full() {
+        return true;
+    }
+    let max_r = a.u.0.hypot(a.u.1).max(a.v.0.hypot(a.v.1));
+    if (a.sweep.abs() - b.sweep.abs()).abs() * max_r > tol {
+        return false;
+    }
+    [false, true].into_iter().any(|rev| {
+        [0., 0.5, 1.].into_iter().all(|t| {
+            let s = if rev { 1.0 - t } else { t };
+            distance(a.point(a.start + t * a.sweep), b.point(b.start + s * b.sweep)) <= tol
+        })
+    })
+}
+
+fn spline_within_tol(a: &crate::curves::SplineControls, b: &crate::curves::SplineControls, tol: f64) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    [false, true].into_iter().any(|rev| {
+        a.iter().enumerate().all(|(i, p)| {
+            let q = &b[if rev { b.len() - i - 1 } else { i }];
+            p.len() == q.len() && p.iter().enumerate().all(|(j, u)| {
+                let v = &q[if rev { q.len() - j - 1 } else { j }];
+                (u[0] - v[0]).hypot(u[1] - v[1]).hypot(u[2] - v[2]) <= tol
+                    && (u[3] - v[3]).abs() <= 16.0 * f64::EPSILON * u[3].max(v[3])
+            })
+        })
+    })
+}
+
+/// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val {
         return false;
@@ -1425,36 +1469,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             let rev = pt_d(*a0, *b1).max(pt_d(*a1, *b0));
             fwd.min(rev) <= tol
         }
-        (DiffGeom::Circle(ca, ra), DiffGeom::Circle(cb, rb)) => {
-            pt_d(*ca, *cb) <= tol && (ra - rb).abs() <= tol
-        }
-        (
-            DiffGeom::Arc {
-                center: ca,
-                radius: ra,
-                start_deg: sa,
-                end_deg: ea_deg,
-            },
-            DiffGeom::Arc {
-                center: cb,
-                radius: rb,
-                start_deg: sb,
-                end_deg: eb_deg,
-            },
-        ) => {
-            let r_max = ra.max(*rb).max(1.0);
-            let ang_diff = |d1: f64, d2: f64| {
-                let mut d = (d1 - d2).rem_euclid(360.0);
-                if d > 180.0 {
-                    d = 360.0 - d;
-                }
-                d.to_radians() * r_max
-            };
-            pt_d(*ca, *cb) <= tol
-                && (ra - rb).abs() <= tol
-                && ang_diff(*sa, *sb) <= tol
-                && ang_diff(*ea_deg, *eb_deg) <= tol
-        }
+        (DiffGeom::Conic(a), DiffGeom::Conic(b)) => conic_within_tol(a, b, tol),
         (
             DiffGeom::Polyline {
                 pts: pa,
@@ -1475,9 +1490,6 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             // (replaces hardcoded `1e-2` which ignored 500 mm arc bulge errors on 100 m chords).
             let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
                 let db = (b1 - b2).abs();
-                if db <= 1e-5 {
-                    return true;
-                }
                 let chord = pt_d(p0, p1);
                 0.5 * chord * db <= tol.max(1e-6)
             };
@@ -1537,37 +1549,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             false
         }
         (
-            DiffGeom::CurveSamples {
-                pts: pa,
-                closed: ca,
-            },
-            DiffGeom::CurveSamples {
-                pts: pb,
-                closed: cb,
-            },
-        ) => {
-            if ca != cb || pa.len() != pb.len() || pa.is_empty() {
-                return false;
-            }
-            let n = pa.len();
-            if !*ca {
-                let fwd = (0..n).all(|i| pt_d(pa[i], pb[i]) <= tol);
-                let rev = (0..n).all(|i| pt_d(pa[i], pb[n - 1 - i]) <= tol);
-                return fwd || rev;
-            }
-            for shift in 0..n {
-                if pt_d(pa[0], pb[shift]) > tol {
-                    continue;
-                }
-                if (0..n).all(|i| pt_d(pa[i], pb[(shift + i) % n]) <= tol) {
-                    return true;
-                }
-                if (0..n).all(|i| pt_d(pa[i], pb[(shift + n - i) % n]) <= tol) {
-                    return true;
-                }
-            }
-            false
-        }
+            DiffGeom::Spline { controls: a, closed: ca, degree: da },
+            DiffGeom::Spline { controls: b, closed: cb, degree: db },
+        ) => ca == cb && da == db && spline_within_tol(a, b, tol),
         (DiffGeom::Point(pa), DiffGeom::Point(pb)) => pt_d(*pa, *pb) <= tol,
         (DiffGeom::TableOrOle(ha), DiffGeom::TableOrOle(hb)) => {
             ha == hb
@@ -2282,36 +2266,12 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
 /// Evaluate an `Ellipse` entity at uniform parameter samples along `[start_parameter, end_parameter]`
 /// in 2D WCS.
 fn sample_ellipse_wcs_2d(el: &acadrust::entities::Ellipse, n_samples: usize) -> (Vec<(f64, f64)>, bool) {
-    let mut sweep = el.end_parameter - el.start_parameter;
-    if sweep <= 1e-9 {
-        sweep += TAU;
-    }
-    let closed = (sweep - TAU).abs() < 1e-4;
-    let ax = el.major_axis.x;
-    let ay = el.major_axis.y;
-    let a_len = ax.hypot(ay);
-    if !a_len.is_finite() || a_len <= 1e-12 {
-        return (Vec::new(), closed);
-    }
-    let ratio = el.minor_axis_ratio.abs().max(1e-6);
-    let sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
-    let bx = -ay * ratio * sign;
-    let by = ax * ratio * sign;
+    let Some(arc) = crate::transform::Mat4::IDENTITY.project_ellipse(el) else {
+        return (Vec::new(), false);
+    };
     let m = n_samples.max(8);
-    let mut pts = Vec::with_capacity(m);
-    for i in 0..m {
-        let frac = if closed {
-            (i as f64) / (m as f64)
-        } else {
-            (i as f64) / ((m - 1) as f64)
-        };
-        let t = el.start_parameter + sweep * frac;
-        let (st, ct) = t.sin_cos();
-        let px = el.center.x + ax * ct + bx * st;
-        let py = el.center.y + ay * ct + by * st;
-        pts.push((px, py));
-    }
-    (pts, closed)
+    let open = !arc.full();
+    (arc.samples(m - usize::from(open), open).collect(), !open)
 }
 
 fn hash_curve_samples_canonical(
@@ -2360,10 +2320,14 @@ fn hash_entity_local_content(
             hash_i64(&mut h, hi.1);
         }
         EntityType::Circle(c) => {
-            let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-            hash_i64(&mut h, q(ox));
-            hash_i64(&mut h, q(oy));
-            hash_i64(&mut h, q(c.radius.abs()));
+            if let Some(arc) = crate::transform::Mat4::IDENTITY
+                .project_circle(c.center, c.radius, c.normal, 0.0, TAU)
+            {
+                for v in [arc.center, arc.u, arc.v] {
+                    hash_i64(&mut h, q(v.0));
+                    hash_i64(&mut h, q(v.1));
+                }
+            }
         }
         EntityType::Arc(a) => {
             let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
@@ -2695,7 +2659,7 @@ fn extract_diff_entities_aligned(
     auto_rotate: bool,
     align: Option<Similarity2D>,
     q_step: f64,
-) -> Result<(String, Vec<DiffEnt>, crate::DrawingScaleContext), String> {
+) -> Result<(String, Vec<DiffEnt>, crate::DrawingScaleContext, usize), String> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);
     let blk_bboxes = compute_block_bboxes(doc, &layer_states);
@@ -2712,6 +2676,7 @@ fn extract_diff_entities_aligned(
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let mut out = Vec::with_capacity(ents.len());
+    let mut unresolved = 0;
     let align_scale = align.map(|s| s.scale).unwrap_or(1.0);
     let align_rot = align.map(|s| s.rot_rad).unwrap_or(0.0);
 
@@ -2721,6 +2686,9 @@ fn extract_diff_entities_aligned(
             continue;
         }
         let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+            if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
+                unresolved += 1;
+            }
             continue;
         };
         let bb = match align {
@@ -2803,49 +2771,27 @@ fn extract_diff_entities_aligned(
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 format!("L:{},{}_{},{}", lo.0, lo.1, hi.0, hi.1)
             }
-            EntityType::Circle(c) => {
-                let (ox, oy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-                let (rx, ry) = apply_r(ox, oy);
-                let r_eff = c.radius.abs() * align_scale;
-                cont_geom = DiffGeom::Circle([rx, ry], r_eff);
-                format!("C:{},{},{}", q(rx), q(ry), q(r_eff))
-            }
-            EntityType::Arc(a) => {
-                let (ox, oy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
-                let (rx, ry) = apply_r(ox, oy);
-                let (s_wcs, e_wcs) = if a.normal.z < -0.999 {
-                    (
-                        (PI - a.end_angle + align_rot).rem_euclid(TAU),
-                        (PI - a.start_angle + align_rot).rem_euclid(TAU),
-                    )
-                } else {
-                    (
-                        (a.start_angle + align_rot).rem_euclid(TAU),
-                        (a.end_angle + align_rot).rem_euclid(TAU),
-                    )
+            EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
+                let rotation = if do_rot { rad } else { 0.0 } + align_rot;
+                let (s, c) = rotation.sin_cos();
+                let (tx, ty) = apply_r(0.0, 0.0);
+                let m = crate::transform::Mat4::from_affine2d([
+                    align_scale * c, -align_scale * s, align_scale * s, align_scale * c, tx, ty,
+                ]);
+                let arc = match e {
+                    EntityType::Circle(c) => m.project_circle(c.center, c.radius, c.normal, 0.0, TAU),
+                    EntityType::Arc(a) => m.project_circle(
+                        a.center, a.radius, a.normal, a.start_angle, a.end_angle,
+                    ),
+                    EntityType::Ellipse(el) => m.project_ellipse(el),
+                    _ => unreachable!(),
                 };
-                cont_geom = DiffGeom::Arc {
-                    center: [rx, ry],
-                    radius: a.radius.abs() * align_scale,
-                    start_deg: s_wcs.to_degrees().rem_euclid(360.0),
-                    end_deg: e_wcs.to_degrees().rem_euclid(360.0),
+                let Some(arc) = arc else {
+                    unresolved += 1;
+                    continue;
                 };
-                let (sa, ea) = if align.is_some() {
-                    (
-                        (s_wcs.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-                        (e_wcs.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-                    )
-                } else {
-                    normalize_arc_angles_wcs(a.normal.z, a.start_angle, a.end_angle)
-                };
-                format!(
-                    "A:{},{},{},{},{}",
-                    q(rx),
-                    q(ry),
-                    q(a.radius.abs() * align_scale),
-                    sa,
-                    ea
-                )
+                cont_geom = DiffGeom::Conic(arc);
+                format!("CO:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
             EntityType::LwPolyline(lp) => {
                 let mir_sign = if lp.normal.z < -0.999 { -1.0 } else { 1.0 };
@@ -2905,24 +2851,20 @@ fn extract_diff_entities_aligned(
                 format!("P2:{}:{}:{:016x}", closed as u8, cn, h)
             }
             EntityType::Spline(sp) => {
-                let raw_pts = crate::eval_spline_2d(sp);
-                let wpts: Vec<(f64, f64)> = raw_pts.into_iter().map(|(x, y)| apply_r(x, y)).collect();
-                cont_geom = DiffGeom::CurveSamples {
-                    pts: wpts.iter().map(|&(x, y)| [x, y]).collect(),
-                    closed: sp.flags.closed,
+                let controls = crate::curves::spline_controls(sp, |p| {
+                    let (x, y) = apply_r(p.x, p.y);
+                    acadrust::Vector3::new(x, y, p.z * align_scale)
+                });
+                let Ok(controls) = controls else {
+                    unresolved += 1;
+                    continue;
                 };
-                let sh = hash_curve_samples_canonical(&wpts, sp.flags.closed, &q);
-                format!("SP:{}:{:016x}", sp.flags.closed as u8, sh)
-            }
-            EntityType::Ellipse(el) => {
-                let (raw_pts, closed) = sample_ellipse_wcs_2d(el, 16);
-                let wpts: Vec<(f64, f64)> = raw_pts.into_iter().map(|(x, y)| apply_r(x, y)).collect();
-                cont_geom = DiffGeom::CurveSamples {
-                    pts: wpts.iter().map(|&(x, y)| [x, y]).collect(),
-                    closed,
+                cont_geom = DiffGeom::Spline {
+                    controls,
+                    closed: sp.flags.closed || sp.flags.periodic,
+                    degree: if sp.control_points.is_empty() { 3 } else { sp.degree },
                 };
-                let eh = hash_curve_samples_canonical(&wpts, closed, &q);
-                format!("EL:{}:{:016x}", closed as u8, eh)
+                format!("SP:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
             EntityType::Text(_) => {
                 cont_geom = DiffGeom::Point([anchor_xy.0, anchor_xy.1]);
@@ -3144,7 +3086,7 @@ fn extract_diff_entities_aligned(
             geom: cont_geom,
         });
     }
-    Ok((decode_ctx.decode_text(&raw_layout, ""), out, scale_ctx))
+    Ok((decode_ctx.decode_text(&raw_layout, ""), out, scale_ctx, unresolved))
 }
 
 fn diff_text_compat_score(a: &str, b: &str) -> f64 {
@@ -3262,9 +3204,9 @@ pub fn diff_impl_opts_with_theme(
     // Lightweight scale probe on doc_b (avoids extracting & hashing doc_b twice!)
     let scale_b_probe = probe_diff_scale_ctx(&doc_b, layout_arg)?;
     let q_step = (1.0 / (scale_b_probe.sheet_diag * 1e-5).max(1e-6)).clamp(10.0, 100_000.0);
-    let (layout_name, mut ents_a, _scale_a) =
+    let (layout_name, mut ents_a, _scale_a, mut unresolved_a) =
         extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
-    let (_layout_b, ents_b, scale_b) =
+    let (_layout_b, ents_b, scale_b, unresolved_b) =
         extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, q_step)?;
     let tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
@@ -3273,7 +3215,7 @@ pub fn diff_impl_opts_with_theme(
     let alignment = if auto_align {
         let (sim_opt, info) = estimate_diff_alignment_ransac(&ents_a, &ents_b, tol);
         if let Some(sim) = sim_opt {
-            let (_la, aligned_a, _) = extract_diff_entities_aligned(
+            let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
                 &doc_a,
                 Some(pa_path),
                 layout_arg,
@@ -3282,6 +3224,7 @@ pub fn diff_impl_opts_with_theme(
                 q_step,
             )?;
             ents_a = aligned_a;
+            unresolved_a = unresolved;
         }
         Some(info)
     } else {
@@ -3295,7 +3238,11 @@ pub fn diff_impl_opts_with_theme(
     let total_a = ents_a.len();
     let total_b = ents_b.len();
 
-    // Tier 1: exact signature multiset match
+    // Signatures only narrow candidates. Verify geometry below quantization resolution.
+    let eff_unchanged_tol = tol_opt.filter(|v| v.is_finite() && *v > 0.0)
+        .map(|t| t * (1.0 - 1e-9))
+        .or(align_match_eps)
+        .unwrap_or_else(|| (1.0 / q_step).max(1e-6));
     let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
     for (i, e) in ents_a.iter().enumerate() {
         sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
@@ -3306,7 +3253,11 @@ pub fn diff_impl_opts_with_theme(
 
     for (bi, eb) in ents_b.iter().enumerate() {
         if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(ai) = list.pop() {
+            if let Some(pos) = list.iter().rposition(|&ai| {
+                matches!(eb.geom, DiffGeom::Other)
+                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
+            }) {
+                let ai = list.swap_remove(pos);
                 matched_a[ai] = true;
                 matched_b[bi] = true;
                 unchanged += 1;
@@ -3378,17 +3329,6 @@ pub fn diff_impl_opts_with_theme(
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
     });
-    let q_eps = (1.0 / q_step).max(1e-6);
-    let eff_unchanged_tol = if let Some(t) = tol_opt.filter(|v| v.is_finite() && *v > 0.0) {
-        // Explicit positive finite `--tol` takes strict precedence over `--auto-align` heuristic eps (`P0-4`, `P1-G`):
-        // subtract a tiny relative margin so displacements strictly `< tol` are unchanged
-        // while exact boundary edits (`dist == tol`) are still flagged as modified.
-        (t * (1.0 - 1e-9)).max(q_eps.min(t))
-    } else if let Some(eps) = align_match_eps {
-        eps
-    } else {
-        q_eps
-    };
     for (_d, _ld, _td, bi, ai) in cand_pairs {
         if matched_a[ai] || matched_b[bi] {
             continue;
@@ -3401,10 +3341,7 @@ pub fn diff_impl_opts_with_theme(
         // entities within effective Euclidean / D_n vertex tolerance are identical
         // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
         // true geometric tolerance to `align_match_eps`, NEVER override geometry mismatches via AABB corners alone!
-        let geom_tol = align_match_eps
-            .map(|eps| eff_unchanged_tol.max(eps))
-            .unwrap_or(eff_unchanged_tol);
-        if diff_geom_within_tol(ea, eb, geom_tol) {
+        if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
             unchanged += 1;
             continue;
         }
@@ -3700,14 +3637,19 @@ pub fn diff_impl_opts_with_theme(
         out_jpg = Some(jpg_p.to_string());
     }
 
+    if unresolved_a + unresolved_b > 0 {
+        diff_degraded_reasons.push("curve_geometry_unresolved".to_string());
+    }
     let diff_degraded = !diff_degraded_reasons.is_empty();
     Ok(DiffOutcome {
         ok: true,
         file_a: path_a.to_string(),
         file_b: path_b.to_string(),
         layout: layout_name,
-        total_a,
-        total_b,
+        total_a: total_a + unresolved_a,
+        total_b: total_b + unresolved_b,
+        unresolved_a,
+        unresolved_b,
         unchanged,
         added,
         removed,
@@ -3954,6 +3896,29 @@ mod tests {
 
         let out_tight = audit_doc_ex(&doc, "auto", false, 0.1).unwrap();
         assert_eq!(out_tight.stitched_open_cycles, 0);
+    }
+
+    #[test]
+    fn diff_preserves_projected_shape_and_homogeneous_weights() {
+        let circle = crate::transform::ProjectedArc {
+            center: (12.0, 25.0), u: (20., 0.), v: (0., 20.), start: 0., sweep: TAU,
+        };
+        let mut other = crate::transform::ProjectedArc {
+            u: (0., -20.), v: (-20., 0.), ..circle
+        };
+        assert!(conic_within_tol(&circle, &other, 1e-6));
+        other.u.1 = -19.999;
+        assert!(!conic_within_tol(&circle, &other, 1e-6));
+        let mut spline = Spline::from_control_points(2, vec![
+            Vector3::new(0., 0., 0.), Vector3::new(10., 0.0001, 0.), Vector3::new(20., 0., 0.),
+        ]);
+        let controls = |sp: &Spline| crate::curves::spline_controls(sp, |p| p).unwrap();
+        let a = controls(&spline);
+        spline.weights = vec![2., 2., 2.];
+        spline.control_points.reverse();
+        assert!(spline_within_tol(&a, &controls(&spline), 1e-8));
+        spline.weights[1] = 0.5;
+        assert!(!spline_within_tol(&a, &controls(&spline), 1e-8));
     }
 
     #[test]

@@ -123,6 +123,22 @@ fn test_project_graph_general_notes_and_schedules() {
 }
 
 #[test]
+fn graph_uses_only_explicit_sheet_metadata_and_rejects_ambiguous_links() {
+    let mut doc = CadDocument::new();
+    add_text(&mut doc, "Prominent heading", 0.0, 0.0, 50.0, "0");
+    add_text(&mut doc, "DETAIL 9 / J-99", 0.0, 100.0, 4.0, "0");
+    let mut duplicate = CadDocument::new();
+    add_text(&mut duplicate, "DWG NO: J-99", 0.0, 0.0, 5.0, "0");
+    let graph = ProjectGraph::from_documents(&[
+        ("A-123.dxf", &doc), ("one/detail.dxf", &duplicate), ("two/detail.dxf", &duplicate),
+    ]);
+    assert_eq!(graph.sheets.len(), 3);
+    assert!(graph.sheets[0].drawing_no.is_empty());
+    assert!(graph.sheets[0].drawing_title.is_empty());
+    assert!(graph.dangling_callout_refs.iter().any(|r| r.reason == "ambiguous_target_sheet"));
+}
+
+#[test]
 fn test_project_graph_detail_callout_join_and_dangling_refs() {
     // Plan sheet A-101 referencing:
     //  1) bubble "3" over "J-05" -> valid (J-05 exists & defines 详图3)

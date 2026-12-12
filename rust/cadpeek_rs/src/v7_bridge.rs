@@ -63,7 +63,14 @@ impl Drop for ActiveRulePackGuard {
 /// Enter an RAII thread-local [`RulePack`] scope. Restores previous pack on drop.
 #[must_use]
 pub fn enter_active_rule_pack(pack: &RulePack) -> ActiveRulePackGuard {
-    let prev = ACTIVE_RULE_PACK.with(|slot| slot.borrow_mut().replace(pack.clone()));
+    enter_rule_pack_snapshot(Some(pack))
+}
+
+/// A stolen Rayon job may run inside a different request. An absent pack must
+/// temporarily clear that request's pack, too.
+#[must_use]
+pub(crate) fn enter_rule_pack_snapshot(pack: Option<&RulePack>) -> ActiveRulePackGuard {
+    let prev = ACTIVE_RULE_PACK.replace(pack.cloned());
     ActiveRulePackGuard { prev }
 }
 
@@ -366,6 +373,21 @@ pub fn resolve_audit_domain<'a>(explicit_domain: &'a str, pack: &RulePack) -> &'
         return "core";
     }
     explicit_domain
+}
+
+/// Copy only signals consumed by build_scene_summary_view, never entity, text or layout arrays.
+pub fn summary_inputs(value: &Value) -> Value {
+    let mut signals = Map::new();
+    for name in ["file", "bbox", "sheet_bbox", "missing_shx_fonts", "xref_status",
+        "dim_anomalies", "calibrated_scale", "frames", "title_block"] {
+        if let Some(v) = value.get(name) {
+            signals.insert(name.to_owned(), v.clone());
+        }
+    }
+    if let Some(inner) = value.get("inspect") {
+        signals.insert("inspect".into(), summary_inputs(inner));
+    }
+    Value::Object(signals)
 }
 
 fn extract_bbox_from_value(val: &Value) -> Option<[f64; 4]> {
@@ -1745,23 +1767,18 @@ pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Gracefully attach a compact `"project_graph"` summary to a directory-mode `inspect` JSON payload.
-pub fn attach_directory_project_graph(val: &mut Value, dir_path: &Path) {
-    if let Ok(graph) = ProjectGraph::from_directory(dir_path) {
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert(
-                "project_graph".into(),
-                json!({
-                    "sheets_count": graph.sheets.len(),
-                    "contradictions_count": graph.cross_sheet_contradictions.len(),
-                    "dangling_callouts_count": graph.dangling_callout_refs.len(),
-                    "detail_links_count": graph.detail_callout_links.len(),
-                    "cross_sheet_contradictions": graph.cross_sheet_contradictions,
-                    "dangling_callout_refs": graph.dangling_callout_refs,
-                }),
-            );
-        }
-    }
+/// Summarize the selected documents only. Missing targets may be outside this selection.
+pub(crate) fn directory_graph_summary(graph: ProjectGraph, failed: usize) -> Value {
+    json!({
+        "scope": "selected_files",
+        "failed_files": failed,
+        "sheets_count": graph.sheets.len(),
+        "contradictions_count": graph.cross_sheet_contradictions.len(),
+        "dangling_callouts_count": graph.dangling_callout_refs.len(),
+        "detail_links_count": graph.detail_callout_links.len(),
+        "cross_sheet_contradictions": graph.cross_sheet_contradictions,
+        "dangling_callout_refs": graph.dangling_callout_refs,
+    })
 }
 
 /// Attach top-level `"dynamic_blocks"` to `query --instances` JSON when dynamic blocks exist.

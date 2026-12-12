@@ -1240,19 +1240,10 @@ pub fn detect_unit_mismatch_from_texts<'a>(
     if decl_code == header_insunits {
         return None;
     }
-    // Unitless (0) defaults to mm in area calculators; only warn when declared unit differs from mm.
-    if header_insunits == 0 && decl_code == 4 {
-        return None;
-    }
-    let (hdr_name, hdr_area_m2) = match header_insunits {
-        0 => ("unitless (default mm)", 1e-6),
-        1 => ("inches", 0.0254 * 0.0254),
-        2 => ("feet", 0.3048 * 0.3048),
-        4 => ("millimeters", 1e-6),
-        5 => ("centimeters", 1e-4),
-        6 => ("meters", 1.0),
-        _ => ("other", 1e-6),
-    };
+    // A missing physical unit cannot contradict a declaration or define an area ratio.
+    let (hdr_name, _, hdr_to_m) = cad_plugin_api::rule_pack::insertion_unit(header_insunits)?;
+    let hdr_name = hdr_name.to_ascii_lowercase();
+    let hdr_area_m2 = hdr_to_m * hdr_to_m;
     let ratio = decl_area_m2 / hdr_area_m2;
     let message = format!(
         "Drawing notes declare unit '{decl_name}', conflicting with header $INSUNITS={header_insunits} ({hdr_name}). Reported m² values using $INSUNITS differ by {ratio:.4}x; multiply length by {decl_len_m} and area by {decl_area_m2} for true meters/m²."
@@ -1261,11 +1252,11 @@ pub fn detect_unit_mismatch_from_texts<'a>(
         header_insunits,
         header_unit: hdr_name.to_string(),
         declared_unit: decl_name.to_string(),
-        header_scale_to_m: hdr_area_m2.sqrt(),
+        header_scale_to_m: hdr_to_m,
         declared_scale_to_m: decl_len_m,
         suggested_length_scale_to_m: decl_len_m,
         suggested_area_scale_to_m2: decl_area_m2,
-        area_ratio_vs_header: (ratio * 10000.0).round() / 10000.0,
+        area_ratio_vs_header: ratio,
         evidence,
         message,
     })
@@ -2220,6 +2211,8 @@ pub struct InspectOutput {
     pub warning_counts: BTreeMap<String, usize>,
     pub warning_samples: BTreeMap<String, Vec<String>>,
     /// Compact R*Tree rows: (handle_hex, dxftype, layer, aci, xmin, ymin, xmax, ymax)
+    #[serde(skip_serializing)]
+    pub entity_rows_total: usize,
     #[serde(skip_serializing)]
     pub entity_rows: Vec<(String, String, String, u16, f64, f64, f64, f64)>,
     pub geodata: Option<tiles::GeoDataInfo>,

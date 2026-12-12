@@ -9,19 +9,19 @@
 //! 2. Provides [`StrokeOcrSidecarClient`] to dispatch ROIs over JSON-RPC stdio to an external
 //!    offline OCR sidecar subprocess with deterministic timeout and kill-on-timeout protection.
 
-use std::collections::VecDeque;
-use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
-
+pub use crate::process_tree::with_cancellation;
+#[cfg(unix)]
+pub use crate::process_tree::InterruptiblePipe;
+use crate::process_tree::{run_bounded, Deadline};
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fmt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
 
 /// Configuration thresholds for exploded stroke-text detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,7 +105,12 @@ impl fmt::Display for StrokeOcrError {
             Self::Timeout(d) => write!(f, "OCR sidecar timed out after {:?}", d),
             Self::Protocol(msg) => write!(f, "OCR sidecar protocol error: {msg}"),
             Self::NonZeroExit { status, stderr } => {
-                write!(f, "OCR sidecar exited with status {:?}: {}", status, stderr.trim())
+                write!(
+                    f,
+                    "OCR sidecar exited with status {:?}: {}",
+                    status,
+                    stderr.trim()
+                )
             }
         }
     }
@@ -487,16 +492,14 @@ fn glyphs_on_same_reading_line(a: &GlyphCluster, b: &GlyphCluster, fallback_unit
     let min_h = ah.min(bh);
     let max_h = ah.max(bh);
     let x_gap = (a.xmin.max(b.xmin) - a.xmax.min(b.xmax)).max(0.0);
-    let horiz_match =
-        y_overlap >= min_h * 0.4 && max_h <= min_h * 2.5 && x_gap <= max_h * 2.2;
+    let horiz_match = y_overlap >= min_h * 0.4 && max_h <= min_h * 2.5 && x_gap <= max_h * 2.2;
 
     // Vertical reading line check
     let x_overlap = (a.xmax.min(b.xmax) - a.xmin.max(b.xmin)).max(0.0);
     let min_w = aw.min(bw);
     let max_w = aw.max(bw);
     let y_gap = (a.ymin.max(b.ymin) - a.ymax.min(b.ymax)).max(0.0);
-    let vert_match =
-        x_overlap >= min_w * 0.4 && max_w <= min_w * 2.5 && y_gap <= max_w * 2.2;
+    let vert_match = x_overlap >= min_w * 0.4 && max_w <= min_w * 2.5 && y_gap <= max_w * 2.2;
 
     horiz_match || vert_match
 }
@@ -574,120 +577,53 @@ impl StrokeOcrSidecarClient {
             return Ok(Vec::new());
         }
 
-        let mut cmd = Command::new(&self.command);
-        cmd.args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = crate::process_tree::ProcessTreeGuard::spawn(&mut cmd)?;
-
+        const MAX_SIDECAR_IO_BYTES: usize = 4 * 1024 * 1024;
+        let deadline = Deadline::new(self.timeout);
+        let io_error = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::TimedOut => StrokeOcrError::Timeout(self.timeout),
+            _ => StrokeOcrError::Io(e),
+        };
         let req = OcrRpcRequest {
             jsonrpc: "2.0",
             id: 1,
             method: "ocr_rois",
             rois,
         };
-        let payload = serde_json::to_string(&req)
+        let mut payload = serde_json::to_vec(&req)
             .map_err(|e| StrokeOcrError::Protocol(format!("serialize request failed: {e}")))?;
-
-        let stdin_pipe = child.inner_mut().stdin.take();
-        let stdout = child
-            .inner_mut()
-            .stdout
-            .take()
-            .ok_or_else(|| StrokeOcrError::Protocol("missing child stdout".to_string()))?;
-        let stderr = child
-            .inner_mut()
-            .stderr
-            .take()
-            .ok_or_else(|| StrokeOcrError::Protocol("missing child stderr".to_string()))?;
-
-        // Start timeout budget & spawn stdout/stderr readers BEFORE writing stdin so a
-        // >64KB payload can never deadlock on full OS pipe buffers.
-        let deadline = Instant::now() + self.timeout;
-        const MAX_SIDECAR_IO_BYTES: u64 = 4 * 1024 * 1024;
-        let (tx_out, rx_out) = mpsc::channel();
-        let out_handle = thread::spawn(move || {
-            let mut reader = BufReader::new(std::io::Read::take(stdout, MAX_SIDECAR_IO_BYTES));
-            let mut line = String::new();
-            let res = reader.read_line(&mut line).map(|_| line);
-            let _ = tx_out.send(res);
-        });
-
-        let (tx_err, rx_err) = mpsc::channel();
-        let err_handle = thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = BufReader::new(std::io::Read::take(stderr, MAX_SIDECAR_IO_BYTES));
-            let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
-            let _ = tx_err.send(buf);
-        });
-
-        let (tx_in, rx_in) = mpsc::channel();
-        let in_handle = thread::spawn(move || {
-            let res = if let Some(mut stdin) = stdin_pipe {
-                stdin
-                    .write_all(payload.as_bytes())
-                    .and_then(|_| stdin.write_all(b"\n"))
-                    .and_then(|_| stdin.flush())
-            } else {
-                Ok(())
-            };
-            let _ = tx_in.send(res);
-        });
-
-        let wait_out = deadline.saturating_duration_since(Instant::now());
-        let line_result = match rx_out.recv_timeout(wait_out) {
-            Ok(res) => res,
-            Err(_) => {
-                let _ = child.kill_and_wait();
-                // Do not block forever on `.join()` in case a grandchild escaped with an inherited pipe.
-                let _ = rx_in.recv_timeout(Duration::from_millis(50));
-                let _ = rx_err.recv_timeout(Duration::from_millis(50));
-                return Err(StrokeOcrError::Timeout(self.timeout));
-            }
-        };
-
-        // Wait for child process exit within remaining timeout budget.
-        let status = loop {
-            if let Some(st) = child.try_wait()? {
-                child.disarm_on_exit();
-                break st;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill_and_wait();
-                let _ = rx_in.recv_timeout(Duration::from_millis(50));
-                let _ = rx_err.recv_timeout(Duration::from_millis(50));
-                return Err(StrokeOcrError::Timeout(self.timeout));
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-
-        let _ = in_handle.join();
-        let _ = out_handle.join();
-        let stderr_text = rx_err
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_or_default();
-        let _ = err_handle.join();
-
-        if !status.success() {
+        payload.push(b'\n');
+        let mut cmd = Command::new(&self.command);
+        let output = run_bounded(
+            cmd.args(&self.args),
+            Some(payload),
+            MAX_SIDECAR_IO_BYTES,
+            deadline,
+        )
+        .map_err(io_error)?;
+        if !output.status.success() {
             return Err(StrokeOcrError::NonZeroExit {
-                status: status.code(),
-                stderr: stderr_text,
+                status: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             });
         }
-
-        let raw_line = line_result?;
-        let trimmed = raw_line.trim();
+        let first = output
+            .stdout
+            .split(|&ch| ch == b'\n')
+            .next()
+            .unwrap_or_default();
+        let trimmed = std::str::from_utf8(first)
+            .map_err(|e| StrokeOcrError::Protocol(format!("OCR response is not UTF-8: {e}")))?
+            .trim();
         if trimmed.is_empty() {
             return Err(StrokeOcrError::Protocol(
                 "empty response line from OCR sidecar".to_string(),
             ));
         }
 
-        let parsed: OcrRpcResponse = serde_json::from_str(trimmed).map_err(|e| {
-            StrokeOcrError::Protocol(format!("invalid JSON from OCR sidecar: {e}"))
-        })?;
+        let parsed: OcrRpcResponse = serde_json::from_str(trimmed)
+            .map_err(|e| StrokeOcrError::Protocol(format!("invalid JSON from OCR sidecar: {e}")))?;
 
+        deadline.remaining().map_err(io_error)?;
         match parsed {
             OcrRpcResponse::RawList(list) => Ok(list),
             OcrRpcResponse::Envelope {

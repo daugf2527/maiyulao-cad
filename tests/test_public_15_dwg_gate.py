@@ -9,7 +9,7 @@ Ground-truth correctness is verified independently by `scripts/eval/t5_oracle.py
 from __future__ import annotations
 
 import json
-import shutil
+import os
 import subprocess
 from pathlib import Path
 
@@ -32,7 +32,7 @@ PUBLIC_DIR = Path(__file__).resolve().parent / "fixtures" / "public_dwgs"
 SNAPSHOT_JSON = PUBLIC_DIR / "public_snapshot.json"
 NOTICES_MD = PUBLIC_DIR / "THIRD_PARTY_NOTICES.md"
 RUST_BIN = Path(
-    shutil.which("maiyulao-cad")
+    os.environ.get("CAD_BIN")
     or str(Path(__file__).resolve().parent.parent / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
 )
 
@@ -63,6 +63,7 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
     snapshot = json.loads(SNAPSHOT_JSON.read_text(encoding="utf-8"))
     entries = snapshot["files"]
     assert len(entries) == 15
+    assert sorted(e["file"] for e in entries) == sorted(p.relative_to(PUBLIC_DIR).as_posix() for p in PUBLIC_DIR.rglob("*.dwg"))
 
     by_name = {e["file"]: e for e in entries}
     for rel, exp in by_name.items():
@@ -228,3 +229,43 @@ def test_public_dwg_bbox_and_any_text_parity_regressions():
         (e["bbox"][2] - e["bbox"][0]) > 0.0 and (e["bbox"][3] - e["bbox"][1]) > 0.0
         for e in text_ents
     )
+
+
+@pytest.mark.parametrize("drawing", sorted(PUBLIC_DIR.rglob("*.dwg")), ids=lambda p: p.name)
+def test_public_text_pages_match_inspect(drawing):
+    view = _run_cli("inspect", str(drawing), "--full", "--fields", "texts", "--json")["inspect"]
+    expected = [(t.get("handle"), t["text"]) for t in view.get("texts", [])]
+
+    def query(offset, limit):
+        return _run_cli("query", str(drawing), "--type", "ANY_TEXT", "--offset",
+                        str(offset), "--limit", str(limit), "--json")
+
+    whole = query(0, 100000)
+    assert whole["total"] == len(expected)
+    rows = []
+    while len(rows) < len(expected):
+        page = query(len(rows), 37)
+        assert page["total"] == len(expected) and page["entities"]
+        rows.extend(page["entities"])
+        if len(rows) < len(expected):
+            assert page["next_offset"] == len(rows)
+    assert rows == whole["entities"]
+    assert [(e["handle_hex"], e.get("text")) for e in rows] == expected
+
+
+def test_each_layout_extracted_once(tmp_path, monkeypatch):
+    drawing = str(PUBLIC_DIR / "sample_AC1018.dwg")
+    for transport in ("cli", "mcp"):
+        trace = tmp_path / transport
+        monkeypatch.setenv("CADPEEK_TRACE_JSONL", str(trace))
+        if transport == "cli":
+            report = _run_cli("inspect", drawing, "--layout", "all", "--json")["inspect"]
+        else:
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": "cad_inspect", "arguments": {"file": drawing, "layout": "all"}}}
+            out = subprocess.check_output([str(RUST_BIN), "mcp"], text=True,
+                                          input=json.dumps(request) + "\n", timeout=60)
+            report = json.loads(json.loads(out)["result"]["content"][0]["text"])
+        calls = sum(json.loads(line)["node"] == "inspect.extract"
+                    for line in trace.read_text(encoding="utf-8").splitlines())
+        assert calls == report["layout_count"] == 4

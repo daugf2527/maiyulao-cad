@@ -1,0 +1,169 @@
+//! Shared file identity for the document, scene and XREF caches.
+//! All filesystem operations run outside the global LRU locks.
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let m = fs::metadata(path)?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            size: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+
+    fn needs_content_check(self) -> bool {
+        #[cfg(unix)]
+        if self.modified.is_some() && self.identity.3 != 0 {
+            return std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1");
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileVersion {
+    stamp: FileStamp,
+    digest: u128,
+}
+
+pub(crate) const MAX_LOAD_ATTEMPTS: usize = 3;
+
+impl FileVersion {
+    /// Reuse a previously verified digest only when the complete stamp still matches.
+    /// Full checks stream the entire file even for inputs larger than 64 MiB.
+    pub(crate) fn read(path: &Path, previous: Option<Self>) -> Result<Self, String> {
+        for _ in 0..MAX_LOAD_ATTEMPTS {
+            let stamp = FileStamp::read(path)
+                .map_err(|e| format!("FileNotFound: {} ({e})", path.display()))?;
+            if let Some(old) = previous {
+                if stamp == old.stamp && !stamp.needs_content_check() {
+                    return Ok(old);
+                }
+            }
+            let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            let mut buf = vec![0; 64 * 1024];
+            let mut remaining = stamp.size;
+            while remaining > 0 {
+                check_cancelled()?;
+                let n = remaining.min(buf.len() as u64) as usize;
+                match file.read_exact(&mut buf[..n]) {
+                    Ok(()) => hasher.update(&buf[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+                remaining -= n as u64;
+            }
+            if remaining == 0 && FileStamp::read(path).ok() == Some(stamp) {
+                return Ok(Self {
+                    stamp,
+                    digest: hasher.digest128(),
+                });
+            }
+        }
+        Err("InputChanged: file changed while computing its version".to_owned())
+    }
+
+    pub(crate) fn same_content(self, other: Self) -> bool {
+        self.stamp.size == other.stamp.size && self.digest == other.digest
+    }
+
+    pub(crate) fn unchanged(self, path: &Path) -> bool {
+        Self::read(path, Some(self)).is_ok_and(|v| self.same_content(v))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample(digest: u128) -> Self {
+        Self {
+            stamp: FileStamp::default(),
+            digest,
+        }
+    }
+}
+
+pub(crate) fn check_cancelled() -> Result<(), String> {
+    if crate::mcp_stdio::request_cancelled() {
+        Err("Cancelled: request cancelled".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn wait_for_key(lock: &Mutex<()>) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    if crate::mcp_stdio::current_request().is_none() {
+        return Ok(lock.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    loop {
+        check_cancelled()?;
+        match lock.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct KeyLocks(OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>>);
+
+impl KeyLocks {
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub(crate) fn acquire(&self, key: &str) -> Arc<Mutex<()>> {
+        let map = self.0.get_or_init(Mutex::default);
+        let mut locks = map.lock().unwrap_or_else(|e| e.into_inner());
+        if locks.len() > 64 {
+            locks.retain(|_, w| w.strong_count() > 0);
+        }
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_tracks_restored_mtime_and_touch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.dxf");
+        fs::write(&path, b"012345").unwrap();
+        let before = FileVersion::read(&path, None).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        let original = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(original + std::time::Duration::from_secs(1))
+            .unwrap();
+        let touched = FileVersion::read(&path, Some(before)).unwrap();
+        assert!(before.same_content(touched));
+        fs::write(&path, b"012346").unwrap();
+        file.set_modified(original).unwrap();
+        assert!(!before.unchanged(&path));
+        fs::remove_file(&path).unwrap();
+        assert!(!touched.unchanged(&path));
+    }
+}

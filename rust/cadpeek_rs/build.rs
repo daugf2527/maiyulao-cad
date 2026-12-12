@@ -97,16 +97,23 @@ fn main() {
 
     if let Some(rust_dir) = manifest_dir.parent() {
         let crates_root = rust_dir.join("crates");
-        for member in [
-            "cad-plugin-api",
-            "cad-enablers",
-            "cad-standards",
-            "cad-sidecar",
-        ] {
-            let member_dir = crates_root.join(member);
-            let cargo_toml = member_dir.join("Cargo.toml");
-            if cargo_toml.is_file() {
-                files.push((format!("crates/{member}/Cargo.toml"), cargo_toml));
+        // Keep the fingerprint in sync when a new sibling crate joins the workspace.
+        // The member directory name, not the checkout's absolute path, enters the hash.
+        if crates_root.is_dir() {
+            println!("cargo:rerun-if-changed={}", crates_root.display());
+        }
+        for entry in fs::read_dir(&crates_root).into_iter().flatten().flatten() {
+            let member_dir = entry.path();
+            if !member_dir.join("Cargo.toml").is_file() {
+                continue;
+            }
+            let member = entry.file_name();
+            let member = member.to_string_lossy();
+            for top in ["Cargo.toml", "build.rs"] {
+                let path = member_dir.join(top);
+                if path.is_file() {
+                    files.push((format!("crates/{member}/{top}"), path));
+                }
             }
             let member_src = member_dir.join("src");
             if member_src.is_dir() {

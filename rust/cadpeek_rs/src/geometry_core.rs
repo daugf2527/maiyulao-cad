@@ -785,6 +785,18 @@ pub(crate) fn mtext_visual_corners_2d(
     ])
 }
 
+pub(crate) fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
+    let use_align = (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
+        || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
+        && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
+    let pt = if use_align {
+        att.alignment_point
+    } else {
+        att.insertion_point
+    };
+    ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z)
+}
+
 pub(crate) fn attrib_visual_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
@@ -799,14 +811,6 @@ pub(crate) fn attrib_visual_corners_2d(
     }
     let h = att.height.abs().max(1e-4);
     let w = estimate_cad_text_width(trimmed, h, att.width_factor).max(h * 0.25);
-    let use_align = (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
-        || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
-        && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
-    let pt = if use_align {
-        att.alignment_point
-    } else {
-        att.insertion_point
-    };
     let align_x = match att.horizontal_alignment {
         acadrust::entities::HorizontalAlignment::Center
         | acadrust::entities::HorizontalAlignment::Middle => 0.5,
@@ -818,7 +822,7 @@ pub(crate) fn attrib_visual_corners_2d(
         acadrust::entities::VerticalAlignment::Middle => 0.5,
         _ => 0.0,
     };
-    let (ox, oy) = ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
+    let (ox, oy) = attrib_anchor_xy(att);
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
@@ -833,38 +837,6 @@ pub(crate) fn attrib_visual_corners_2d(
     ])
 }
 
-pub(crate) fn ellipse_sample_points_2d(el: &acadrust::entities::Ellipse) -> Vec<(f64, f64)> {
-    let a_len = el.major_axis.x.hypot(el.major_axis.y);
-    if !a_len.is_finite() || a_len < 1e-12 || !el.minor_axis_ratio.is_finite() {
-        return Vec::new();
-    }
-    let b_len = a_len * el.minor_axis_ratio.abs();
-    let rot = el.major_axis.y.atan2(el.major_axis.x);
-    let (cr, sr) = (rot.cos(), rot.sin());
-    let mut sweep = el.end_parameter - el.start_parameter;
-    if !sweep.is_finite() {
-        return Vec::new();
-    }
-    if sweep <= 1e-9 {
-        sweep += std::f64::consts::TAU;
-    }
-    let closed = (sweep - std::f64::consts::TAU).abs() < 1e-4;
-    let steps = ((sweep / (std::f64::consts::PI / 24.0)).ceil() as usize).clamp(12, 64);
-    let limit_s = if closed { steps } else { steps + 1 };
-    let sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
-    let mut pts = Vec::with_capacity(limit_s);
-    for s in 0..limit_s {
-        let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
-        let lx = a_len * t.cos();
-        let ly = sign * b_len * t.sin();
-        let ox = el.center.x + lx * cr - ly * sr;
-        let oy = el.center.y + lx * sr + ly * cr;
-        if ox.is_finite() && oy.is_finite() {
-            pts.push((ox, oy));
-        }
-    }
-    pts
-}
 
 #[cfg(test)]
 pub(crate) fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
@@ -887,104 +859,15 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
         EntityType::Text(t) => return text_visual_corners_2d(t, decode_ctx).and_then(|pts| aabb_of_4(&pts)),
         EntityType::MText(m) => return mtext_visual_corners_2d(m, decode_ctx).and_then(|pts| aabb_of_4(&pts)),
         EntityType::Circle(c) => {
-            let r = c.radius.abs();
-            if !r.is_finite() || r <= 1e-12 {
-                return None;
-            }
-            if c.normal.x.abs() < 1e-6 && c.normal.y.abs() < 1e-6 {
-                let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-                let b = (cx - r, cy - r, cx + r, cy + r);
-                return if is_finite_box(b) { Some(b) } else { None };
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for k in 0..32 {
-                let ang = std::f64::consts::TAU * (k as f64) / 32.0;
-                let (wx, wy) = ocs_to_wcs_xy(
-                    c.normal,
-                    c.center.x + r * ang.cos(),
-                    c.center.y + r * ang.sin(),
-                    c.center.z,
-                );
-                xmin = xmin.min(wx);
-                ymin = ymin.min(wy);
-                xmax = xmax.max(wx);
-                ymax = ymax.max(wy);
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
+            return crate::transform::Mat4::IDENTITY.transform_circle_bbox_xy(c.center, c.radius, c.normal);
         }
         EntityType::Arc(a) => {
-            let r = a.radius.abs();
-            if !r.is_finite() || r <= 1e-12 {
-                return None;
-            }
-            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(std::f64::consts::TAU);
-            if sweep < 1e-9 {
-                sweep = std::f64::consts::TAU;
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            let mut acc = |(x, y): (f64, f64)| {
-                xmin = xmin.min(x);
-                ymin = ymin.min(y);
-                xmax = xmax.max(x);
-                ymax = ymax.max(y);
-            };
-            if a.normal.x.abs() < 1e-6 && a.normal.y.abs() < 1e-6 {
-                let (cx, cy) = ocs_xy(a.normal.z, a.center.x, a.center.y);
-                let mirror = a.normal.z < -0.999;
-                let pt_at = |ang: f64| -> (f64, f64) {
-                    let dx = r * ang.cos();
-                    let dy = r * ang.sin();
-                    (cx + if mirror { -dx } else { dx }, cy + dy)
-                };
-                acc(pt_at(a.start_angle));
-                acc(pt_at(a.start_angle + sweep));
-                let sa = a.start_angle.rem_euclid(std::f64::consts::TAU);
-                for k in 0..4 {
-                    let card = (k as f64) * std::f64::consts::FRAC_PI_2;
-                    let diff = (card - sa).rem_euclid(std::f64::consts::TAU);
-                    if diff <= sweep + 1e-9 {
-                        acc(pt_at(card));
-                    }
-                }
-            } else {
-                let steps = ((sweep * 8.0).ceil() as usize).clamp(8, 32);
-                for s in 0..=steps {
-                    let ang = a.start_angle + sweep * (s as f64) / (steps as f64);
-                    acc(ocs_to_wcs_xy(
-                        a.normal,
-                        a.center.x + r * ang.cos(),
-                        a.center.y + r * ang.sin(),
-                        a.center.z,
-                    ));
-                }
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
+            return crate::transform::Mat4::IDENTITY.transform_arc_bbox_xy(
+                a.center, a.radius, a.start_angle, a.end_angle, a.normal,
+            );
         }
         EntityType::Ellipse(el) => {
-            let pts = ellipse_sample_points_2d(el);
-            if pts.is_empty() {
-                return None;
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (x, y) in pts {
-                xmin = xmin.min(x);
-                ymin = ymin.min(y);
-                xmax = xmax.max(x);
-                ymax = ymax.max(y);
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
+            return crate::transform::Mat4::IDENTITY.project_ellipse(el)?.bbox();
         }
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other).unwrap();
@@ -1104,26 +987,7 @@ pub(crate) fn entity_raw_bbox_2d_with_ctx(
             let b = (xmin, ymin, xmax, ymax);
             return if is_finite_box(b) { Some(b) } else { None };
         }
-        EntityType::Spline(sp) => {
-            let pts = eval_spline_2d(sp);
-            if pts.is_empty() {
-                return None;
-            }
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (x, y) in pts {
-                if x.is_finite() && y.is_finite() {
-                    xmin = xmin.min(x);
-                    ymin = ymin.min(y);
-                    xmax = xmax.max(x);
-                    ymax = ymax.max(y);
-                }
-            }
-            let b = (xmin, ymin, xmax, ymax);
-            return if is_finite_box(b) { Some(b) } else { None };
-        }
+        EntityType::Spline(sp) => return spline_bbox(sp, crate::transform::Mat4::IDENTITY),
         EntityType::Solid3D(_)
         | EntityType::Region(_)
         | EntityType::Surface(_)
@@ -1906,56 +1770,21 @@ pub(crate) fn entity_bbox_rotated_indexed(
             let pts: Vec<(f64, f64)> = p.vertices.iter().map(|v| (v.location.x, v.location.y)).collect();
             return box_of_pts(&pts);
         }
-        EntityType::Circle(c) if do_rot => {
-            if c.normal.x.abs() < 1e-6 && c.normal.y.abs() < 1e-6 {
-                let (cx, cy) = ocs_xy(c.normal.z, c.center.x, c.center.y);
-                let (rx, ry) = apply_r(cx, cy);
-                let r = c.radius.abs();
-                let b = (rx - r, ry - r, rx + r, ry + r);
-                return if is_finite_box(b) { Some(b) } else { None };
-            }
-            let r = c.radius.abs();
-            let mut pts = Vec::with_capacity(32);
-            for k in 0..32 {
-                let ang = std::f64::consts::TAU * (k as f64) / 32.0;
-                pts.push(ocs_to_wcs_xy(
-                    c.normal,
-                    c.center.x + r * ang.cos(),
-                    c.center.y + r * ang.sin(),
-                    c.center.z,
-                ));
-            }
-            return box_of_pts(&pts);
-        }
-        EntityType::Arc(a) if do_rot => {
-            let r = a.radius.abs();
-            let mut sweep = (a.end_angle - a.start_angle).rem_euclid(std::f64::consts::TAU);
-            if sweep < 1e-9 {
-                sweep = std::f64::consts::TAU;
-            }
-            let mut pts = Vec::with_capacity(9);
-            for s in 0..=8 {
-                let ang = a.start_angle + sweep * (s as f64) / 8.0;
-                pts.push(ocs_to_wcs_xy(
-                    a.normal,
-                    a.center.x + r * ang.cos(),
-                    a.center.y + r * ang.sin(),
-                    a.center.z,
-                ));
-            }
-            return box_of_pts(&pts);
-        }
-        EntityType::Ellipse(el) if do_rot => {
-            let pts = ellipse_sample_points_2d(el);
-            return box_of_pts(&pts);
+        EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) if do_rot => {
+            let m = crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0]);
+            return match e {
+                EntityType::Circle(c) => m.transform_circle_bbox_xy(c.center, c.radius, c.normal),
+                EntityType::Arc(a) => m.transform_arc_bbox_xy(a.center, a.radius, a.start_angle, a.end_angle, a.normal),
+                EntityType::Ellipse(el) => m.project_ellipse(el)?.bbox(),
+                _ => unreachable!(),
+            };
         }
         EntityType::Hatch(h) if do_rot => {
             let pts = hatch_boundary_points_2d(h);
             return box_of_pts(&pts);
         }
         EntityType::Spline(sp) if do_rot => {
-            let pts = eval_spline_2d(sp);
-            return box_of_pts(&pts);
+            return spline_bbox(sp, crate::transform::Mat4::rotation_z(sin_a.atan2(cos_a)));
         }
         EntityType::Solid(s) if do_rot => {
             let pts = [
@@ -2319,6 +2148,19 @@ pub(crate) fn compute_smart_bbox_with_stats(
     })
 }
 
+fn spline_bbox(
+    sp: &acadrust::entities::Spline,
+    m: crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let trace = crate::curves::trace_spline(sp, |p| {
+        let (x, y) = m.apply_xyz_xy(p.x, p.y, p.z);
+        acadrust::types::Vector3::new(x, y, 0.0)
+    }).ok()?;
+    trace.parts.iter().flat_map(|part| &part.points)
+        .map(|p| (p.x, p.y, p.x, p.y))
+        .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
+}
+
 /// True Cox-de Boor NURBS + chord-length C² cubic fit-point spline evaluator.
 /// Delegates to the single canonical implementation in [`crate::curves`].
 pub fn eval_spline_2d(sp: &acadrust::entities::Spline) -> Vec<(f64, f64)> {
@@ -2511,9 +2353,8 @@ pub(crate) fn exact_insert_bbox_mat4(
                     }
                     EntityType::Spline(sp) => {
                         *leaf_budget = leaf_budget.saturating_sub(1);
-                        for p in crate::curves::eval_spline_3d(sp) {
-                            let (wx, wy) = cell_m.apply_xyz_xy(p.x, p.y, p.z);
-                            push_xy!(wx, wy);
+                        if let Some(bounds) = spline_bbox(sp, cell_m) {
+                            push_box!(bounds);
                         }
                     }
                     EntityType::Point(p) => {

@@ -175,7 +175,7 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
             lp = _run_json(binary, ["measure", fp, "--loops", "--layout", "Model", "--no-rotate", "--json"])
             au = _run_json(binary, ["audit", fp, "--layout", "Model", "--no-rotate", "--json"])
         except Exception as exc:
-            rows.append({"file": Path(fp).name if ds_name == "public" else common.sha16(fp), "error": str(exc)[:120]})
+            rows.append({"id": Path(fp).name if ds_name == "public" else common.sha16(fp), "error": type(exc).__name__})
             continue
 
         mn = m.get("total_net_area")
@@ -183,13 +183,10 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
         an = au.get("total_net_area_cad")
         if an is None:
             an = (au.get("loops_summary") or {}).get("total_net_area")
-        conserved = True
-        if mn is not None and ln is not None:
-            if abs(float(mn) - float(ln)) > 1e-4 * max(abs(float(mn)), 1.0):
-                conserved = False
-        if mn is not None and an is not None:
-            if abs(float(mn) - float(an)) > 1e-4 * max(abs(float(mn)), 1.0):
-                conserved = False
+        comparable = all(type(n) in (float, int) and math.isfinite(n) for n in (mn, ln, an))
+        conserved = comparable and all(
+            abs(mn - n) <= 1e-4 * max(abs(mn), 1.0) for n in (ln, an)
+        )
         if not conserved:
             conservation_mismatches += 1
 
@@ -198,6 +195,7 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
             "tool_gross": m.get("total_gross_area"),
             "tool_net": mn,
             "tool_len": m.get("total_linear_length"),
+            "comparable": comparable,
             "conserved": conserved,
         }
 
@@ -234,12 +232,17 @@ def eval_real_corpus(binary: str, ds_name: str, use_oracle: bool) -> dict:
                         rec["oracle_len"] = round(olen, 2)
                         rec["len_rel_err"] = round(re_l, 6)
                 except Exception as exc:
-                    rec["oracle_err"] = str(exc)[:100]
+                    rec["oracle_err"] = type(exc).__name__
         rows.append(rec)
 
     summary = {
         "dataset": ds_name,
         "files": len(files),
+        "errors": sum("error" in r for r in rows),
+        "conservation_compared": sum(bool(r.get("comparable")) for r in rows),
+        "oracle_requested": use_oracle,
+        "oracle_errors": sum("oracle_err" in r for r in rows),
+        "failed": [r for r in rows if not r.get("conserved") or "oracle_err" in r],
         "conservation_mismatches": conservation_mismatches,
         "oracle_length_available": has_ezdxf and common.DXF_CACHE.exists(),
         "oracle_shapely_available": has_shapely and common.DXF_CACHE.exists(),
@@ -271,17 +274,25 @@ def main() -> int:
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
     ok = (
-        analytic["passed"] == analytic["total"]
+        analytic["passed"] == analytic["total"] > 0
         and analytic["conservation_mismatches"] == 0
         and corpus["conservation_mismatches"] == 0
+        and corpus["conservation_compared"] == corpus["files"] > 0
+        and (args.quick or (
+            corpus["area_compared"] > 0 and corpus["len_compared"] > 0
+            and corpus["oracle_errors"] == 0
+        ))
     )
     if not ok:
         print("T5 QUANTITIES GATE FAILED", file=sys.stderr)
         return 1
+    independent = "skipped (--quick)" if args.quick else (
+        f"area_within_0_5pct={corpus['area_within_0_5pct']}/{corpus['area_compared']}, "
+        f"length_within_1pct={corpus['len_within_1pct']}/{corpus['len_compared']}"
+    )
     print(
         f"PASS T5: analytic={analytic['passed']}/{analytic['total']} (max_rel_err={analytic['max_rel_err']:.2e}), "
-        f"conservation_mismatches={corpus['conservation_mismatches']}, "
-        f"area_within_0_5pct={corpus['area_within_0_5pct']}/{corpus['area_compared']}"
+        f"conserved={corpus['conservation_compared']}/{corpus['files']}, independent={independent}"
     )
     return 0
 

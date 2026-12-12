@@ -10,7 +10,7 @@
 //!    Chord-length parameterized $C^2$ cubic spline interpolation matching AutoCAD / SciPy:
 //!    - 2 points: straight segment.
 //!    - Explicit non-zero `start_tangent` / `end_tangent`: Clamped $C^2$ cubic spline.
-//!    - Closed curve (matching endpoints or `flags.is_closed()`): Periodic $C^2$ cubic spline
+//!    - Closed or periodic flag: Periodic $C^2$ cubic spline
 //!      solved via Sherman-Morrison cyclic tridiagonal algorithm.
 //!    - Open curve without explicit tangents: **Natural** $C^2$ cubic spline ($M_0 = M_{n-1} = 0$),
 //!      matching AutoCAD / BricsCAD / `ezdxf.math.fit_points_to_cad_cv` chord-length global
@@ -19,35 +19,281 @@
 use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
-/// Evaluate a DXF/DWG `SPLINE` entity into an ordered 3D polyline.
-pub fn eval_spline_3d(sp: &Spline) -> Vec<Vector3> {
-    let n_ctrl = sp.control_points.len();
-    let deg = (sp.degree.max(1) as usize).min(n_ctrl.saturating_sub(1));
-    if n_ctrl >= 2 && deg >= 1 && sp.knots.len() >= n_ctrl + deg + 1 {
-        if let Some(pts) = eval_nurbs_3d_checked(
-            deg,
+use kurbo::{
+    CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveExtrema, PathEl, PathSeg, Point,
+    QuadBez, Shape,
+};
+
+const MAX_POINTS: usize = 131_072;
+const MAX_DEGREE: usize = 16;
+const MAX_DEPTH: usize = 24;
+const MAX_WORK: usize = 16_000_000;
+
+#[derive(Debug)]
+pub struct SplinePart {
+    pub points: Vec<Vector3>,
+    pub length_xy: f64,
+}
+
+#[derive(Default, Debug)]
+pub struct SplineTrace {
+    pub parts: Vec<SplinePart>,
+    pub max_depth: usize,
+    pub point_count: usize,
+    work: usize,
+    controls: Option<SplineControls>,
+    contour_tol: f64,
+}
+
+/// Projected Bézier controls in traversal order. Each entry is (x,y,z,w), with
+/// weights normalized per span. Kept only during geometric revision checks.
+pub type SplineControls = Vec<Vec<[f64; 4]>>;
+
+type CurveResult<T> = Result<T, &'static str>;
+
+fn finite(p: Vector3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+impl SplineTrace {
+    fn append(&mut self, point: Vector3) -> CurveResult<()> {
+        if self.point_count >= MAX_POINTS {
+            return Err("spline_point_budget");
+        }
+        if !finite(point) {
+            return Err("spline_nonfinite");
+        }
+        self.parts.last_mut().unwrap().points.push(point);
+        self.point_count += 1;
+        Ok(())
+    }
+
+    fn start(&mut self, point: Vector3) -> CurveResult<()> {
+        self.parts.push(SplinePart {
+            points: Vec::new(),
+            length_xy: 0.0,
+        });
+        self.append(point)
+    }
+
+    // Include extrema explicitly so display tolerances cannot erase bounding coordinates.
+    fn polynomial(&mut self, seg: PathSeg, z: f64, scale: f64) -> CurveResult<()> {
+        let tol = (scale * 1e-4).max(self.contour_tol);
+        self.parts.last_mut().unwrap().length_xy += seg.arclen(scale * 1e-10);
+        for range in seg.extrema_ranges() {
+            if range.start >= range.end {
+                continue;
+            }
+            let mut result = Ok(());
+            kurbo::flatten(seg.subsegment(range).path_elements(tol), tol, |el| {
+                if let PathEl::LineTo(p) = el {
+                    if result.is_ok() {
+                        result = self.append(Vector3::new(p.x, p.y, z));
+                    }
+                }
+            });
+            result?;
+        }
+        Ok(())
+    }
+
+    fn spend(&mut self, cost: usize) -> CurveResult<()> {
+        self.work += cost;
+        if self.work > MAX_WORK {
+            return Err("spline_work_budget");
+        }
+        Ok(())
+    }
+
+    // For positive rational weights the chord and control polygon bound length.
+    // Keep the 3D coordinates even when the drawing plane projects to a point.
+    fn rational(&mut self, controls: &[Weighted], depth: usize, allowance: f64) -> CurveResult<()> {
+        self.max_depth = self.max_depth.max(depth);
+        self.spend(controls.len().pow(2))?;
+        let a = controls[0].0;
+        let b = controls.last().unwrap().0;
+        let polygon = controls
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].0).length())
+            .sum::<f64>();
+        let polygon_xy = controls
+            .windows(2)
+            .map(|w| xy(w[1].0).distance(xy(w[0].0)))
+            .sum::<f64>();
+        let chord_xy = xy(a).distance(xy(b));
+        // A local relative test alone cannot converge at a cusp or once
+        // coordinates round to adjacent ULPs. Split the span's absolute
+        // allowance along the recursion tree and account for roundoff.
+        let allowance = if depth == 0 {
+            polygon_xy * 1e-6
+        } else {
+            allowance
+        };
+        let ulp = f64::EPSILON
+            * controls
+                .iter()
+                .map(|p| p.0.x.abs().max(p.0.y.abs()).max(p.0.z.abs()))
+                .fold(0.0, f64::max)
+            * controls.len() as f64;
+        let limit = allowance.max(ulp);
+        if polygon - (b - a).length() <= limit.max(polygon * 1e-6)
+            && polygon_xy - chord_xy <= limit.max(polygon_xy * 1e-6)
+        {
+            self.parts.last_mut().unwrap().length_xy += (polygon_xy + chord_xy) * 0.5;
+            return self.append(b);
+        }
+        if depth == MAX_DEPTH {
+            return Err("spline_depth_budget");
+        }
+        let mut right = [Weighted::default(); MAX_DEGREE + 1];
+        let mut left = right;
+        let n = controls.len();
+        right[..n].copy_from_slice(controls);
+        for i in 0..n {
+            left[i] = right[0];
+            for j in 0..n - i - 1 {
+                right[j] = right[j].blend(right[j + 1], 0.5)?;
+            }
+        }
+        self.rational(&left[..n], depth + 1, allowance * 0.5)?;
+        self.rational(&right[..n], depth + 1, allowance * 0.5)
+    }
+
+    fn bezier(&mut self, controls: &[Weighted], split: bool) -> CurveResult<()> {
+        let first = controls[0];
+        if let Some(parts) = self.controls.as_mut() {
+            if split || parts.is_empty() {
+                parts.push(Vec::new());
+            }
+            let scale = controls.iter().map(|p| p.1).fold(0.0, f64::max);
+            parts
+                .last_mut()
+                .unwrap()
+                .extend(controls.iter().map(|p| [p.0.x, p.0.y, p.0.z, p.1 / scale]));
+            return Ok(());
+        }
+        if split || self.parts.is_empty() {
+            self.start(first.0)?;
+        }
+        if controls.len() > 4
+            || controls
+                .iter()
+                .any(|p| p.1 != first.1 || p.0.z != first.0.z)
+        {
+            return self.rational(controls, 0, 0.0);
+        }
+        let scale = controls
+            .windows(2)
+            .map(|w| xy(w[1].0).distance(xy(w[0].0)))
+            .sum::<f64>();
+        if !scale.is_finite() {
+            return Err("spline_nonfinite");
+        }
+        if scale <= f64::MIN_POSITIVE {
+            return self.append(controls.last().unwrap().0);
+        }
+        let seg = match controls {
+            [a, b] => PathSeg::Line(Line::new(xy(a.0), xy(b.0))),
+            [a, b, c] => PathSeg::Quad(QuadBez::new(xy(a.0), xy(b.0), xy(c.0))),
+            [a, b, c, d] => PathSeg::Cubic(CubicBez::new(xy(a.0), xy(b.0), xy(c.0), xy(d.0))),
+            _ => unreachable!(),
+        };
+        self.polynomial(seg, first.0.z, scale)
+    }
+
+    fn single(self) -> Vec<Vector3> {
+        if self.parts.len() == 1 {
+            self.parts.into_iter().next().unwrap().points
+        } else {
+            // A flat point list cannot represent pen-up moves.
+            Vec::new()
+        }
+    }
+}
+
+fn xy(p: Vector3) -> Point {
+    Point::new(p.x, p.y)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Weighted(Vector3, f64);
+
+impl Weighted {
+    fn blend(self, other: Self, t: f64) -> CurveResult<Self> {
+        if t == 0.0 {
+            return Ok(self);
+        }
+        if t == 1.0 {
+            return Ok(other);
+        }
+        let w = if self.1 == other.1 {
+            self.1
+        } else {
+            (1.0 - t) * self.1 + t * other.1
+        };
+        let fraction = t * other.1 / w;
+        let p = self.0 + (other.0 - self.0) * fraction;
+        if !finite(p) || !w.is_finite() || w <= 0.0 {
+            return Err("spline_nonfinite");
+        }
+        Ok(Self(p, w))
+    }
+}
+
+/// Apply placement before computing projected extrema and arc lengths.
+pub fn trace_spline(sp: &Spline, map: impl Fn(Vector3) -> Vector3) -> CurveResult<SplineTrace> {
+    trace_spline_into(sp, map, SplineTrace::default())
+}
+
+pub fn spline_controls(
+    sp: &Spline,
+    map: impl Fn(Vector3) -> Vector3,
+) -> CurveResult<SplineControls> {
+    let sink = SplineTrace {
+        controls: Some(Vec::new()),
+        ..Default::default()
+    };
+    Ok(trace_spline_into(sp, map, sink)?.controls.unwrap())
+}
+
+fn trace_spline_into(
+    sp: &Spline,
+    map: impl Fn(Vector3) -> Vector3,
+    trace: SplineTrace,
+) -> CurveResult<SplineTrace> {
+    if sp.control_points.len().max(sp.fit_points.len()) > MAX_POINTS {
+        return Err("spline_point_budget");
+    }
+    if !sp.control_points.is_empty() {
+        if sp.weights.iter().all(|&w| w == 1.0) {
+            if let Some((points, knots)) = sp.periodic_to_clamped_cubic() {
+                return trace_knots(3, &knots, &points, &[], map, trace);
+            }
+        }
+        return trace_knots(
+            sp.degree,
             &sp.knots,
             &sp.control_points,
             &sp.weights,
-        ) {
-            return pts;
-        }
+            map,
+            trace,
+        );
     }
-    if sp.fit_points.len() >= 2 {
-        let start_tan = nonzero_tangent(sp.begin_tangent);
-        let end_tan = nonzero_tangent(sp.end_tangent);
-        let closed = sp.flags.closed || sp.flags.periodic;
-        return eval_cubic_fit_spline_3d(&sp.fit_points, closed, start_tan, end_tan);
-    }
-    if !sp.control_points.is_empty() {
-        return sp
-            .control_points
-            .iter()
-            .copied()
-            .filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-            .collect();
-    }
-    Vec::new()
+    trace_fit(
+        &sp.fit_points,
+        sp.flags.closed || sp.flags.periodic,
+        nonzero_tangent(sp.begin_tangent),
+        nonzero_tangent(sp.end_tangent),
+        sp.knot_parameterization,
+        map,
+        trace,
+    )
+}
+
+pub fn eval_spline_3d(sp: &Spline) -> Vec<Vector3> {
+    trace_spline(sp, |p| p)
+        .map(SplineTrace::single)
+        .unwrap_or_default()
 }
 
 /// Evaluate a DXF/DWG `SPLINE` entity into 2D `(x, y)` points.
@@ -64,10 +310,7 @@ pub fn eval_spline_2d_arr(sp: &Spline) -> Vec<[f64; 2]> {
 pub fn eval_hatch_spline_edge_2d(se: &acadrust::entities::hatch::SplineEdge) -> Vec<(f64, f64)> {
     let ctrl: Vec<(f64, f64)> = se.control_points.iter().map(|p| (p.x, p.y)).collect();
     let weights: Vec<f64> = if se.rational {
-        se.control_points
-            .iter()
-            .map(|p| if p.z.is_finite() && p.z > 1e-12 { p.z } else { 1.0 })
-            .collect()
+        se.control_points.iter().map(|p| p.z).collect()
     } else {
         Vec::new()
     };
@@ -88,27 +331,27 @@ pub fn eval_nurbs_2d_raw(
         .iter()
         .map(|&(x, y)| Vector3::new(x, y, 0.0))
         .collect();
-    let n_ctrl = ctrl3.len();
-    let deg = (degree.max(1) as usize).min(n_ctrl.saturating_sub(1));
-    if n_ctrl >= 2 && deg >= 1 && knots.len() >= n_ctrl + deg + 1 {
-        if let Some(pts) = eval_nurbs_3d_checked(deg, knots, &ctrl3, weights) {
-            return pts.into_iter().map(|p| (p.x, p.y)).collect();
-        }
-    }
-    if fit_points.len() >= 2 {
-        let fp3: Vec<Vector3> = fit_points
+    let trace = if !ctrl3.is_empty() {
+        trace_knots(
+            degree,
+            knots,
+            &ctrl3,
+            weights,
+            |p| p,
+            SplineTrace::default(),
+        )
+    } else {
+        let fits: Vec<_> = fit_points
             .iter()
             .map(|&(x, y)| Vector3::new(x, y, 0.0))
             .collect();
-        return eval_cubic_fit_spline_3d(&fp3, closed, None, None)
-            .into_iter()
-            .map(|p| (p.x, p.y))
-            .collect();
-    }
-    control_points
-        .iter()
-        .copied()
-        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        trace_fit(&fits, closed, None, None, 0, |p| p, SplineTrace::default())
+    };
+    trace
+        .map(SplineTrace::single)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| (p.x, p.y))
         .collect()
 }
 
@@ -125,170 +368,111 @@ fn nonzero_tangent(v: Vector3) -> Option<Vector3> {
     }
 }
 
-/// Exact rational B-spline evaluation via de Boor's algorithm in homogeneous 4D coordinates.
-fn eval_nurbs_3d_checked(
-    deg: usize,
+// The locked acadrust revision exposes flatten() but keeps nurbs_curve_parts
+// private. Evaluate the de Boor blossom at the two ends of each nonempty span
+// to obtain exact Bernstein coefficients, even at adjacent floating-point knots.
+fn trace_knots(
+    degree: i32,
     knots: &[f64],
-    control_points: &[Vector3],
+    controls: &[Vector3],
     weights: &[f64],
-) -> Option<Vec<Vector3>> {
-    let n_ctrl = control_points.len();
-    if n_ctrl < 2 || deg == 0 || deg >= n_ctrl || knots.len() < n_ctrl + deg + 1 {
-        return None;
+    map: impl Fn(Vector3) -> Vector3,
+    mut trace: SplineTrace,
+) -> CurveResult<SplineTrace> {
+    let n = controls.len();
+    let d = degree as usize;
+    if !(1..=MAX_DEGREE).contains(&d)
+        || d >= n
+        || n > MAX_POINTS
+        || knots.len() != n + d + 1
+        || knots.iter().any(|k| !k.is_finite())
+        || knots.windows(2).any(|w| w[0] > w[1])
+        || knots[d] >= knots[n]
+        || knots.windows(d + 2).any(|w| w[0] == w[d + 1])
+    {
+        return Err("spline_invalid_knots");
     }
-    let k0 = knots[deg];
-    let k1 = knots[n_ctrl];
-    if !k0.is_finite() || !k1.is_finite() || (k1 - k0).abs() <= 1e-12 {
-        return None;
+    if (!weights.is_empty() && weights.len() != n)
+        || weights.iter().any(|w| !w.is_finite() || *w <= 0.0)
+    {
+        return Err("spline_invalid_weights");
     }
-
-    let steps = (n_ctrl * 8).clamp(32, 4096);
-    let mut out = Vec::with_capacity(steps + 1);
-    let is_rational = weights.len() == n_ctrl
-        && weights
+    let mut src = [Weighted::default(); MAX_DEGREE + 1];
+    let mut bez = src;
+    if n > 64 && trace.controls.is_none() {
+        // Use a common world-space flattening tolerance for long control nets.
+        // All span endpoints/extrema and the independent arclen are retained.
+        let base = xy(map(controls[0]));
+        let size = controls
             .iter()
-            .any(|&w| w.is_finite() && w > 1e-12 && (w - 1.0).abs() > 1e-12);
-    let mut span = deg;
-
-    if !is_rational {
-        // Non-rational B-spline fast path (99%+ of CAD splines): skip homogeneous weight `w`
-        // and 3 divisions per sample, advancing knot `span` monotonically in O(1) amortized.
-        let mut d3 = vec![[0.0_f64; 3]; deg + 1];
-        for step in 0..=steps {
-            let u = if step == steps {
-                k1
-            } else {
-                k0 + (k1 - k0) * (step as f64) / (steps as f64)
-            };
-            if step == steps {
-                span = n_ctrl - 1;
-                while span > deg && knots[span] >= k1 {
-                    span -= 1;
-                }
-            } else {
-                while span + 1 < n_ctrl && u >= knots[span + 1] {
-                    span += 1;
-                }
-            }
-            for j in 0..=deg {
-                let cp = control_points[span - deg + j];
-                d3[j] = [cp.x, cp.y, cp.z];
-            }
-            for r in 1..=deg {
-                for j in (r..=deg).rev() {
-                    let i_k = span - deg + j;
-                    let denom = knots[i_k + 1 + deg - r] - knots[i_k];
-                    let alpha = if denom.abs() > 1e-12 {
-                        (u - knots[i_k]) / denom
-                    } else {
-                        0.0
-                    };
-                    let om = 1.0 - alpha;
-                    d3[j][0] = om * d3[j - 1][0] + alpha * d3[j][0];
-                    d3[j][1] = om * d3[j - 1][1] + alpha * d3[j][1];
-                    d3[j][2] = om * d3[j - 1][2] + alpha * d3[j][2];
-                }
-            }
-            let pt = Vector3::new(d3[deg][0], d3[deg][1], d3[deg][2]);
-            if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
-                out.push(pt);
-            }
-        }
-    } else {
-        let mut d = vec![[0.0_f64; 4]; deg + 1];
-        for step in 0..=steps {
-            let u = if step == steps {
-                k1
-            } else {
-                k0 + (k1 - k0) * (step as f64) / (steps as f64)
-            };
-            if step == steps {
-                span = n_ctrl - 1;
-                while span > deg && knots[span] >= k1 {
-                    span -= 1;
-                }
-            } else {
-                while span + 1 < n_ctrl && u >= knots[span + 1] {
-                    span += 1;
-                }
-            }
-
-            for j in 0..=deg {
-                let idx = span - deg + j;
-                let cp = control_points[idx];
-                let w = if weights[idx].is_finite() && weights[idx] > 1e-12 {
-                    weights[idx]
-                } else {
-                    1.0
-                };
-                d[j] = [cp.x * w, cp.y * w, cp.z * w, w];
-            }
-            for r in 1..=deg {
-                for j in (r..=deg).rev() {
-                    let i_k = span - deg + j;
-                    let denom = knots[i_k + 1 + deg - r] - knots[i_k];
-                    let alpha = if denom.abs() > 1e-12 {
-                        (u - knots[i_k]) / denom
-                    } else {
-                        0.0
-                    };
-                    let om = 1.0 - alpha;
-                    d[j][0] = om * d[j - 1][0] + alpha * d[j][0];
-                    d[j][1] = om * d[j - 1][1] + alpha * d[j][1];
-                    d[j][2] = om * d[j - 1][2] + alpha * d[j][2];
-                    d[j][3] = om * d[j - 1][3] + alpha * d[j][3];
-                }
-            }
-            let w_sum = d[deg][3];
-            if w_sum.abs() > 1e-12 {
-                let inv_w = 1.0 / w_sum;
-                let pt = Vector3::new(d[deg][0] * inv_w, d[deg][1] * inv_w, d[deg][2] * inv_w);
-                if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
-                    out.push(pt);
-                }
-            }
-        }
+            .map(|&p| base.distance(xy(map(p))))
+            .fold(0.0, f64::max);
+        trace.contour_tol = size * 1e-5;
     }
-    (out.len() >= 2).then_some(out)
+    for i in d..n {
+        let (lo, hi) = (knots[i], knots[i + 1]);
+        if lo == hi {
+            continue;
+        }
+        trace.spend((d + 1).pow(3))?;
+        for (j, dst) in src[..=d].iter_mut().enumerate() {
+            let k = i - d + j;
+            let p = map(controls[k]);
+            if !finite(p) {
+                return Err("spline_nonfinite");
+            }
+            *dst = Weighted(p, weights.get(k).copied().unwrap_or(1.0));
+        }
+        for (j, ctrl) in bez[..=d].iter_mut().enumerate() {
+            let mut work = src;
+            for r in 1..=d {
+                let u = if r <= d - j { lo } else { hi };
+                for k in (r..=d).rev() {
+                    let a = knots[i - d + k];
+                    let b = knots[i + k + 1 - r];
+                    work[k] = work[k - 1].blend(work[k], (u - a) / (b - a))?;
+                }
+            }
+            *ctrl = work[d];
+        }
+        trace.bezier(&bez[..=d], knots[i - d] == lo)?;
+    }
+    Ok(trace)
 }
 
 /// Chord-length parameterized $C^2$ cubic spline interpolation through `fit_points`.
-fn eval_cubic_fit_spline_3d(
+fn trace_fit(
     raw_fit_points: &[Vector3],
     closed_flag: bool,
     start_tangent: Option<Vector3>,
     end_tangent: Option<Vector3>,
-) -> Vec<Vector3> {
+    parameterization: i32,
+    map: impl Fn(Vector3) -> Vector3,
+    mut trace: SplineTrace,
+) -> CurveResult<SplineTrace> {
+    if raw_fit_points.len() > MAX_POINTS || raw_fit_points.iter().any(|&p| !finite(p)) {
+        return Err("spline_invalid_fit");
+    }
     // Deduplicate consecutive identical points while preserving closure signal.
     let mut pts: Vec<Vector3> = Vec::with_capacity(raw_fit_points.len() + 1);
-    for &p in raw_fit_points {
-        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
-            continue;
-        }
-        if let Some(&prev) = pts.last() {
-            let d = ((p.x - prev.x).powi(2) + (p.y - prev.y).powi(2) + (p.z - prev.z).powi(2)).sqrt();
-            if d <= 1e-12 {
-                continue;
-            }
-        }
-        pts.push(p);
-    }
+    pts.extend_from_slice(raw_fit_points);
+    pts.dedup();
     if pts.len() < 2 {
-        return pts;
+        return Err("spline_invalid_fit");
     }
     let first = pts[0];
     let last = *pts.last().unwrap();
-    let endpoints_coincident =
-        ((first.x - last.x).powi(2) + (first.y - last.y).powi(2) + (first.z - last.z).powi(2)).sqrt()
-            <= 1e-9;
-    let is_periodic = (closed_flag || endpoints_coincident) && pts.len() >= 3 && start_tangent.is_none() && end_tangent.is_none();
+    let endpoints_coincident = first == last;
+    let is_periodic =
+        closed_flag && pts.len() >= 3 && start_tangent.is_none() && end_tangent.is_none();
     if is_periodic && !endpoints_coincident {
         pts.push(first);
     }
 
     let n = pts.len();
     if n == 2 {
-        return pts;
+        trace.bezier(&[first, last].map(|p| Weighted(map(p), 1.0)), true)?;
+        return Ok(trace);
     }
 
     // Cumulative chord-length parameterization: t_0 = 0, h_i = ||P_{i+1} - P_i||.
@@ -297,7 +481,13 @@ fn eval_cubic_fit_spline_3d(
         let dx = pts[i + 1].x - pts[i].x;
         let dy = pts[i + 1].y - pts[i].y;
         let dz = pts[i + 1].z - pts[i].z;
-        h.push((dx * dx + dy * dy + dz * dz).sqrt().max(1e-12));
+        let chord = dx.hypot(dy).hypot(dz);
+        h.push(match parameterization {
+            0 => chord,
+            1 => chord.sqrt(),
+            2 => 1.0,
+            _ => return Err("spline_custom_parameterization"),
+        });
     }
 
     let xs: Vec<f64> = pts.iter().map(|p| p.x).collect();
@@ -313,39 +503,17 @@ fn eval_cubic_fit_spline_3d(
         solve_clamped_or_natural_second_derivs_3d(&h, &xs, &ys, &zs, start_tangent, end_tangent)
     };
 
-    // Sample each cubic Hermite-M segment smoothly (more subdivisions for fewer spans to ensure high accuracy).
-    let segs = n - 1;
-    let sub_per_seg = (96 / segs.max(1)).clamp(8, 48);
-    let mut out = Vec::with_capacity(segs * sub_per_seg + 1);
-    for i in 0..segs {
-        let hi = h[i];
-        let x0 = xs[i];
-        let x1 = xs[i + 1];
-        let y0 = ys[i];
-        let y1 = ys[i + 1];
-        let z0 = zs[i];
-        let z1 = zs[i + 1];
-        let mx0 = mx[i];
-        let mx1 = mx[i + 1];
-        let my0 = my[i];
-        let my1 = my[i + 1];
-        let mz0 = mz[i];
-        let mz1 = mz[i + 1];
-        let start_s = if i == 0 { 0 } else { 1 };
-        for s in start_s..=sub_per_seg {
-            let u = (s as f64) / (sub_per_seg as f64);
-            let a = 1.0 - u;
-            let b = u;
-            let c = (a * a * a - a) * (hi * hi) / 6.0;
-            let d = (b * b * b - b) * (hi * hi) / 6.0;
-            out.push(Vector3::new(
-                a * x0 + b * x1 + c * mx0 + d * mx1,
-                a * y0 + b * y1 + c * my0 + d * my1,
-                a * z0 + b * z1 + c * mz0 + d * mz1,
-            ));
-        }
+    for i in 0..n - 1 {
+        let a = pts[i];
+        let b = pts[i + 1];
+        let m0 = Vector3::new(mx[i], my[i], mz[i]);
+        let m1 = Vector3::new(mx[i + 1], my[i + 1], mz[i + 1]);
+        let scale = h[i] * h[i] / 18.0;
+        let c1 = a + (b - a) / 3.0 - (m0 * 2.0 + m1) * scale;
+        let c2 = b + (a - b) / 3.0 - (m1 * 2.0 + m0) * scale;
+        trace.bezier(&[a, c1, c2, b].map(|p| Weighted(map(p), 1.0)), false)?;
     }
-    out
+    Ok(trace)
 }
 
 /// Factorize a tridiagonal matrix `(a, b, c)` ONCE via Thomas LU (`cp`, `inv_denom`) and solve
@@ -623,6 +791,113 @@ mod tests {
     }
 
     #[test]
+    fn narrow_and_reparameterized_spans_retain_extrema_and_length() {
+        let mut sp = Spline::from_control_points(
+            2,
+            vec![
+                Vector3::new(0., 0., 0.),
+                Vector3::new(5., 0., 0.),
+                Vector3::new(10., 0., 0.),
+                Vector3::new(11., 100., 0.),
+                Vector3::new(12., 0., 0.),
+                Vector3::new(15., 0., 0.),
+                Vector3::new(20., 0., 0.),
+            ],
+        );
+        let mut prev = None;
+        for (a, b) in [(0.501, 0.502), (0.5, 0.5f64.next_up()), (0.25, 0.75)] {
+            sp.knots = vec![0., 0., 0., a, a, b, b, 1., 1., 1.];
+            let trace = trace_spline(&sp, |p| p).unwrap();
+            assert_eq!(trace.parts.len(), 1);
+            let part = &trace.parts[0];
+            assert!(
+                (part.length_xy - (18.0 + 10001f64.sqrt() + 100f64.asinh() / 100.0)).abs() < 1e-8
+            );
+            assert!(part.points.iter().any(|p| p.y == 50.0));
+            if let Some(old) = prev {
+                assert_eq!(part.points, old);
+            }
+            prev = Some(part.points.clone());
+        }
+    }
+
+    #[test]
+    fn rational_quarter_circle_and_invalid_weights() {
+        let mut sp = Spline::from_control_points(
+            2,
+            vec![
+                Vector3::new(1., 0., 0.),
+                Vector3::new(1., 1., 0.),
+                Vector3::new(0., 1., 0.),
+            ],
+        );
+        sp.weights = vec![1., 0.5f64.sqrt(), 1.];
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        let part = &trace.parts[0];
+        assert!((part.length_xy - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!(part.points.iter().all(|p| (p.length() - 1.).abs() < 1e-12));
+        assert!(trace.max_depth > 0 && trace.max_depth < MAX_DEPTH);
+        assert!(trace.point_count < MAX_POINTS);
+        sp.weights[1] = 0.;
+        assert_eq!(
+            trace_spline(&sp, |p| p).unwrap_err(),
+            "spline_invalid_weights"
+        );
+        assert!(eval_spline_3d(&sp).is_empty());
+    }
+
+    #[test]
+    fn discontinuous_knots_split_without_jump_and_fail_closed_on_damage() {
+        let mut sp = Spline::from_control_points(
+            1,
+            vec![
+                Vector3::new(0., 0., 0.),
+                Vector3::new(1., 0., 0.),
+                Vector3::new(90., 0., 0.),
+                Vector3::new(92., 0., 0.),
+            ],
+        );
+        sp.knots = vec![0., 0., 1., 1., 2., 2.];
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        assert_eq!(trace.parts.len(), 2);
+        assert_eq!(
+            trace.parts.iter().map(|part| part.length_xy).sum::<f64>(),
+            3.0
+        );
+        sp.knots[2] = 3.;
+        assert_eq!(
+            trace_spline(&sp, |p| p).unwrap_err(),
+            "spline_invalid_knots"
+        );
+        sp.control_points.resize(MAX_POINTS + 1, Vector3::ZERO);
+        assert_eq!(trace_spline(&sp, |p| p).unwrap_err(), "spline_point_budget");
+    }
+
+    #[test]
+    fn periodic_dwg_and_fit_end_conditions() {
+        let mut sp = Spline::from_control_points(
+            3,
+            vec![
+                Vector3::new(0., 0., 0.),
+                Vector3::new(1., 0., 0.),
+                Vector3::new(1., 1., 0.),
+                Vector3::new(0., 1., 0.),
+            ],
+        );
+        sp.knots = vec![0., 1., 2., 3., 4.];
+        sp.flags.periodic = true;
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        let pts = &trace.parts[0].points;
+        assert_eq!(pts.first(), pts.last());
+        let mut fit = Spline::from_fit_points(sp.control_points);
+        let plain = trace_spline(&fit, |p| p).unwrap();
+        fit.begin_tangent = Vector3::new(0., 1., 0.);
+        fit.end_tangent = Vector3::new(-1., 0., 0.);
+        let clamped = trace_spline(&fit, |p| p).unwrap();
+        assert_ne!(plain.parts[0].length_xy, clamped.parts[0].length_xy);
+    }
+
+    #[test]
     fn test_v6_10_fit_point_only_cubic_spline_arc_length() {
         let mut sp = Spline::new();
         sp.degree = 3;
@@ -632,7 +907,11 @@ mod tests {
             Vector3::new(100.0, 0.0, 0.0),
         ];
         let pts = eval_spline_3d(&sp);
-        assert!(pts.len() >= 32, "must emit smooth sampled curve, got {}", pts.len());
+        assert!(
+            pts.len() >= 32,
+            "must emit smooth sampled curve, got {}",
+            pts.len()
+        );
         let len = polyline_len_3d(&pts);
         // Exact AutoCAD Natural C² cubic spline (`ezdxf.math.fit_points_to_cad_cv`) through
         // (0,0)-(50,40)-(100,0): y(u) = 40*(1.5u - 0.5u^3), exact arc length = 131.536028
@@ -645,7 +924,10 @@ mod tests {
         assert!((pts.first().unwrap().x - 0.0).abs() < 1e-9);
         assert!((pts.last().unwrap().x - 100.0).abs() < 1e-9);
         let max_y = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
-        assert!((max_y - 40.0).abs() < 1e-3, "peak y must be 40.0, got {max_y}");
+        assert!(
+            (max_y - 40.0).abs() < 1e-3,
+            "peak y must be 40.0, got {max_y}"
+        );
     }
 
     #[test]
@@ -666,6 +948,9 @@ mod tests {
         assert!(d_close < 1e-9, "periodic spline must close cleanly");
         // Smooth closed loop through diamond corners approximates a circle of radius 10 (perimeter ~62.83)
         let len = polyline_len_3d(&pts);
-        assert!(len > 60.0 && len < 66.0, "expected smooth closed loop ~62.83, got {len}");
+        assert!(
+            len > 60.0 && len < 66.0,
+            "expected smooth closed loop ~62.83, got {len}"
+        );
     }
 }

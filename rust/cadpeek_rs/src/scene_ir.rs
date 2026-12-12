@@ -15,7 +15,7 @@
 
 use acadrust::entities::{
     AttachmentPoint, AttributeEntity, Dimension, Entity, EntityCommon,
-    HorizontalAlignment, Insert, LwPolyline, MText, Polyline2D, Spline, Text, VerticalAlignment,
+    Insert, LwPolyline, MText, Polyline2D, Text,
     Viewport,
 };
 use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
@@ -909,41 +909,8 @@ fn exact_parametric_arc_bbox(
     t_start: f64,
     sweep: f64,
 ) -> Option<[f64; 4]> {
-    if !c.0.is_finite() || !c.1.is_finite() || !sweep.is_finite() {
-        return None;
-    }
-    let abs_sweep = sweep.abs();
-    if abs_sweep >= TAU - 1e-9 {
-        let rx = u.0.hypot(v.0);
-        let ry = u.1.hypot(v.1);
-        return Some([c.0 - rx, c.1 - ry, c.0 + rx, c.1 + ry]);
-    }
-    let t0 = if sweep >= 0.0 { t_start } else { t_start + sweep };
-    let t1 = t0 + abs_sweep;
-    let eval = |t: f64| -> (f64, f64) {
-        let (ct, st) = (t.cos(), t.sin());
-        (c.0 + u.0 * ct + v.0 * st, c.1 + u.1 * ct + v.1 * st)
-    };
-    let p0 = eval(t0);
-    let p1 = eval(t1);
-    let mut xmin = p0.0.min(p1.0);
-    let mut xmax = p0.0.max(p1.0);
-    let mut ymin = p0.1.min(p1.1);
-    let mut ymax = p0.1.max(p1.1);
-
-    let tx = v.0.atan2(u.0);
-    let ty = v.1.atan2(u.1);
-    for cand in [tx, tx + PI, ty, ty + PI] {
-        let dt = (cand - t0).rem_euclid(TAU);
-        if dt <= abs_sweep + 1e-12 {
-            let p = eval(cand);
-            xmin = xmin.min(p.0);
-            xmax = xmax.max(p.0);
-            ymin = ymin.min(p.1);
-            ymax = ymax.max(p.1);
-        }
-    }
-    Some([xmin, ymin, xmax, ymax])
+    crate::transform::ProjectedArc { center: c, u, v, start: t_start, sweep }
+        .bbox().map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])
 }
 
 /// Exact analytic bbox of a 2D polyline (including circular bulge arc extrema) under `mat`.
@@ -1072,7 +1039,7 @@ fn compute_hatch_area_by_style(
                         return None;
                     }
                     let bb = bbox_from_points(&pts)?;
-                    Some(ContourNode::new(pts, bb, a, false, eps_len))
+                    Some(ContourNode::new(pts, bb, a, None, eps_len))
                 })
                 .collect();
             if nodes.is_empty() {
@@ -1098,8 +1065,29 @@ fn compute_hatch_area_by_style(
     }
 }
 
-/// 8-point Gauss-Legendre quadrature for exact affine-transformed circular arc length
-/// (integrates `||M_lin * d/dt (r cos t, r sin t)||` over `[a0, a0 + sweep]`, accuracy < 1e-12).
+pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
+    if bbox_contained_in(ent.bbox, nb, 0.0) || ent.points.len() < 2 {
+        return ent.length;
+    }
+    if let Some(arc) = &ent.projected_arc {
+        return arc.intervals_in_rect(nb).into_iter()
+            .map(|(start, sweep)| affine_circular_arc_length_gl8(1.0, start, sweep, arc.u, arc.v))
+            .sum();
+    }
+    let contour = [[nb[0], nb[1]], [nb[2], nb[1]], [nb[2], nb[3]], [nb[0], nb[3]]];
+    let mut closed;
+    let points = if ent.closed && ent.points.len() >= 3 && ent.points.first() != ent.points.last() {
+        closed = ent.points.clone();
+        closed.push(closed[0]);
+        &closed
+    } else {
+        &ent.points
+    };
+    clip_open_polyline_by_contour(points, &contour).iter()
+        .map(|c| polyline_perimeter(c, false)).sum()
+}
+
+/// 8-point Gauss-Legendre quadrature for affine-transformed circular arc length.
 fn affine_circular_arc_length_gl8(
     r: f64,
     a0: f64,
@@ -1423,33 +1411,10 @@ pub struct DrawingUnits {
 
 /// Resolve an AutoCAD `$INSUNITS` code (`0..=24`) to exact scale factors (`None` when unitless/unknown).
 pub fn drawing_units_from_code(code: i16) -> DrawingUnits {
-    let (name, to_meters): (String, Option<f64>) = match code {
-        0 => ("Unitless".to_string(), None),
-        1 => ("Inches".to_string(), Some(0.0254)),
-        2 => ("Feet".to_string(), Some(0.3048)),
-        3 => ("Miles".to_string(), Some(1609.344)),
-        4 => ("Millimeters".to_string(), Some(0.001)),
-        5 => ("Centimeters".to_string(), Some(0.01)),
-        6 => ("Meters".to_string(), Some(1.0)),
-        7 => ("Kilometers".to_string(), Some(1000.0)),
-        8 => ("Microinches".to_string(), Some(2.54e-8)),
-        9 => ("Mils".to_string(), Some(2.54e-5)),
-        10 => ("Yards".to_string(), Some(0.9144)),
-        11 => ("Angstroms".to_string(), Some(1e-10)),
-        12 => ("Nanometers".to_string(), Some(1e-9)),
-        13 => ("Microns".to_string(), Some(1e-6)),
-        14 => ("Decimeters".to_string(), Some(0.1)),
-        15 => ("Decameters".to_string(), Some(10.0)),
-        16 => ("Hectometers".to_string(), Some(100.0)),
-        17 => ("Gigameters".to_string(), Some(1e9)),
-        18 => ("Astronomical Units".to_string(), Some(1.495978707e11)),
-        19 => ("Light Years".to_string(), Some(9.4607304725808e15)),
-        20 => ("Parsecs".to_string(), Some(3.085677581491367e16)),
-        21 => ("US Survey Feet".to_string(), Some(1200.0 / 3937.0)),
-        22 => ("US Survey Inches".to_string(), Some(100.0 / 3937.0)),
-        23 => ("US Survey Yards".to_string(), Some(3600.0 / 3937.0)),
-        24 => ("US Survey Miles".to_string(), Some(1609.3472186944373)),
-        _ => (format!("Unknown({code})"), None),
+    let (name, to_meters) = match cad_plugin_api::rule_pack::insertion_unit(code) {
+        Some((name, _, m)) => (name.to_owned(), Some(m)),
+        None if code == 0 => ("Unitless".to_owned(), None),
+        None => (format!("Unknown({code})"), None),
     };
     DrawingUnits {
         insunits_code: code,
@@ -1472,55 +1437,19 @@ pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits 
     if raw_layout.eq_ignore_ascii_case("Model") {
         return drawing_units_from_code(doc.header.insertion_units);
     }
-    if let Some(pi) = crate::cad_protocol::extract_layout_plot_info(doc, raw_layout) {
-        return match pi.plot_paper_units {
-            0 => DrawingUnits {
-                insunits_code: 1,
-                name: "Inches".to_string(),
-                to_meters: Some(0.0254),
-                to_mm: Some(25.4),
-                units_source: "plot_settings".to_string(),
-            },
-            1 => DrawingUnits {
-                insunits_code: 4,
-                name: "Millimeters".to_string(),
-                to_meters: Some(0.001),
-                to_mm: Some(1.0),
-                units_source: "plot_settings".to_string(),
-            },
-            2 => DrawingUnits {
-                insunits_code: 0,
-                name: "Pixels".to_string(),
-                to_meters: None,
-                to_mm: None,
-                units_source: "plot_settings".to_string(),
-            },
-            _ => DrawingUnits {
-                insunits_code: 4,
-                name: "Millimeters".to_string(),
-                to_meters: Some(0.001),
-                to_mm: Some(1.0),
-                units_source: "plot_settings".to_string(),
-            },
-        };
+    let paper = crate::cad_protocol::extract_layout_plot_info(doc, raw_layout)
+        .map(|pi| pi.plot_paper_units as i32)
+        .unwrap_or(doc.header.measurement as i32);
+    let mut units = drawing_units_from_code(match paper {
+        0 => 1,
+        1 => 4,
+        _ => 0,
+    });
+    if paper == 2 {
+        units.name = "Pixels".to_owned();
     }
-    if doc.header.measurement == 0 {
-        DrawingUnits {
-            insunits_code: 1,
-            name: "Inches".to_string(),
-            to_meters: Some(0.0254),
-            to_mm: Some(25.4),
-            units_source: "plot_settings".to_string(),
-        }
-    } else {
-        DrawingUnits {
-            insunits_code: 4,
-            name: "Millimeters".to_string(),
-            to_meters: Some(0.001),
-            to_mm: Some(1.0),
-            units_source: "plot_settings".to_string(),
-        }
-    }
+    units.units_source = "plot_settings".to_owned();
+    units
 }
 
 // ===========================================================================
@@ -1717,6 +1646,9 @@ pub struct SceneEntity {
     /// area and analytic arc perimeter (`V6-09b`).
     #[serde(skip)]
     pub seg_curvatures: Vec<(f64, f64)>,
+    /// Source geometry in scene coordinates. Kept only for conics, not serialized.
+    #[serde(skip)]
+    pub projected_arc: Option<Box<crate::transform::ProjectedArc>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1960,6 +1892,7 @@ pub struct NormalizedScene {
     pub invalid_entities_skipped: usize,
     pub occluded_entities_count: usize,
     pub calibrated_scale: Option<crate::CalibratedScale>,
+    spline_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
     cached_all_loops: OnceLock<CachedAllLoops>,
@@ -2031,14 +1964,23 @@ impl NormalizedScene {
                 invalid_entities_skipped: self.invalid_entities_skipped,
                 occluded_entities_count: self.occluded_entities_count,
                 bbox_outliers_excluded: 0,
-                degraded_reasons: Vec::new(),
+                degraded_reasons: self.spline_errors.clone(),
             },
         )
     }
 
     /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached via `OnceLock`).
     pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
-        self.cached_canonical.get_or_init(|| self.to_canonical_scene())
+        self.cached_canonical.get_or_init(|| {
+            let view = self.to_canonical_scene();
+            let bytes = storage(&view.entities) + view.entity_rtree.size() * 96
+                + storage(&view.visual_styles)
+                + view.visual_styles.iter().map(|v| v.layer_name.capacity() + v.linetype_name.capacity()).sum::<usize>()
+                + view.entities.iter().map(|e| e.etype.capacity() + e.layer.capacity()
+                    + e.text.as_ref().map_or(0, String::capacity) + strings(&e.block_path)).sum::<usize>();
+            self.charge_lazy_view(bytes);
+            view
+        })
     }
     /// Return dimension protocol samples inside `bbox` (or all scene samples when `bbox` is `None`
     /// or no local dimensions fall inside `bbox`).
@@ -2081,64 +2023,89 @@ impl NormalizedScene {
 
     /// Get or compute full-layout closed loops, net/gross/hatch area, and completion/degradation flags (cached via `OnceLock`).
     pub fn closed_loops_all(&self) -> &CachedAllLoops {
-        self.cached_all_loops
-            .get_or_init(|| compute_closed_loops_for_entities(self, &[], None, false))
+        self.cached_all_loops.get_or_init(|| {
+            let loops = compute_closed_loops_for_entities(self, &[], None, false);
+            let bytes = storage(&loops.rows) + strings(&loops.degraded_reasons)
+                + storage(&loops.excluded_nonplot_layers)
+                + loops.rows.iter().map(|r| storage(&r.vertices) + strings(&r.contained_texts)
+                    + r.layer.capacity() + r.source.capacity()).sum::<usize>();
+            self.charge_lazy_view(bytes);
+            loops
+        })
+    }
+
+    // The initializer runs only once. Do not touch other OnceLocks or drop a scene under the LRU lock.
+    fn charge_lazy_view(&self, bytes: usize) {
+        if let Some(cache) = SCENE_CACHE.get() {
+            let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+            let removed = lock_scene_cache(cache).charge(self, bytes, budget);
+            drop(removed);
+        }
     }
 }
 
-#[inline]
+fn storage<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn strings(items: &Vec<String>) -> usize {
+    storage(items) + items.iter().map(String::capacity).sum::<usize>()
+}
+
+// Owned buffers use capacity. R-tree nodes and B-tree overhead are estimates.
 fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
-    let loops_len = scene
-        .cached_all_loops
-        .get()
-        .map_or(0, |c| c.rows.len());
-    let mut point_bytes = 0usize;
-    let mut string_bytes = 0usize;
+    let mut bytes = std::mem::size_of::<NormalizedScene>()
+        + scene.path.capacity() + scene.active_layout.capacity()
+        + storage(&scene.entities) + storage(&scene.block_instances)
+        + storage(&scene.dim_samples) + strings(&scene.spline_errors)
+        + strings(&scene.missing_shx_fonts)
+        + (scene.entity_rtree.size() + scene.block_rtree.size()) * 96
+        + scene.text_rtree.size() * 64
+        + scene.layers.states.capacity() * 64 + scene.layers.canonical_names.capacity() * 64;
     for e in &scene.entities {
-        point_bytes = point_bytes.saturating_add(
-            e.points
-                .len()
-                .saturating_mul(std::mem::size_of::<[f64; 2]>()),
-        );
-        string_bytes = string_bytes
-            .saturating_add(e.handle_hex.len())
-            .saturating_add(e.etype.len())
-            .saturating_add(e.layer.len())
-            .saturating_add(e.space.len())
-            .saturating_add(e.text.as_ref().map_or(0, String::len));
+        bytes += storage(&e.points) + storage(&e.seg_curvatures)
+            + strings(&e.block_path) + strings(&e.insert_handle_path)
+            + e.handle_hex.capacity() + e.etype.capacity() + e.layer.capacity() + e.space.capacity()
+            + e.text.as_ref().map_or(0, String::capacity) + e.sub_id.as_ref().map_or(0, String::capacity)
+            + e.projected_arc.as_deref().map_or(0, std::mem::size_of_val);
     }
-    scene
-        .entities
-        .len()
-        .saturating_mul(std::mem::size_of::<SceneEntity>() + 96)
-        .saturating_add(point_bytes)
-        .saturating_add(string_bytes)
-        .saturating_add(scene.block_instances.len().saturating_mul(320))
-        .saturating_add(loops_len.saturating_mul(512))
+    for b in &scene.block_instances {
+        bytes += b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
+            + b.canonical_block.as_ref().map_or(0, String::capacity)
+            + b.layer.capacity() + b.space.capacity()
+            + b.attribs.iter().map(|(k,v)| k.capacity() + v.capacity() + 80).sum::<usize>();
+    }
+    bytes
 }
 
-struct CachedSceneSlot {
+use crate::cache_version::{FileVersion, KeyLocks, MAX_LOAD_ATTEMPTS};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SceneKey {
     path: String,
     layout: String,
     auto_rotate: bool,
-    xref_policy_tag: String,
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: u128,
-    content_hash: Option<[u64; 2]>,
+    policy: crate::fidelity_ext::XrefSandboxPolicy,
+}
+
+struct CachedSceneSlot {
+    key: SceneKey,
+    version: FileVersion,
+    dependencies: Arc<crate::fidelity_ext::XrefDependencies>,
     est_bytes: usize,
     scene: Arc<NormalizedScene>,
 }
 
 struct SceneLruCache {
     slots: VecDeque<CachedSceneSlot>,
+    generation: u64,
 }
 
 impl SceneLruCache {
     fn new() -> Self {
         Self {
             slots: VecDeque::with_capacity(SCENE_CACHE_CAPACITY),
+            generation: 0,
         }
     }
 
@@ -2148,126 +2115,23 @@ impl SceneLruCache {
             .fold(0usize, |acc, s| acc.saturating_add(s.est_bytes))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn probe_stat_or_cas_candidate(
-        &mut self,
-        key_path: &str,
-        layout: &str,
-        auto_rotate: bool,
-        xref_policy_tag: &str,
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_ns: u128,
-    ) -> (Option<Arc<NormalizedScene>>, Option<[u64; 2]>, Option<CachedSceneSlot>) {
-        let Some(idx) = self.slots.iter().position(|s| {
-            s.path == key_path
-                && s.layout == layout
-                && s.auto_rotate == auto_rotate
-                && s.xref_policy_tag == xref_policy_tag
-        }) else {
-            return (None, None, None);
-        };
-        let stat_hit = {
-            let s = &self.slots[idx];
-            s.dev == dev && s.ino == ino && s.size == size && s.mtime_ns == mtime_ns
-        };
-        if stat_hit {
-            if let Some(slot) = self.slots.remove(idx) {
-                let scene = Arc::clone(&slot.scene);
-                self.slots.push_back(slot);
-                return (Some(scene), None, None);
-            }
-            return (None, None, None);
-        }
-        if self.slots[idx].size == size {
-            if let Some(cached_h) = self.slots[idx].content_hash {
-                return (None, Some(cached_h), None);
-            }
-        }
-        (None, None, self.slots.remove(idx))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn verify_cas_hit(
-        &mut self,
-        key_path: &str,
-        layout: &str,
-        auto_rotate: bool,
-        xref_policy_tag: &str,
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_ns: u128,
-        cur_hash: Option<[u64; 2]>,
-    ) -> (Option<Arc<NormalizedScene>>, Option<CachedSceneSlot>) {
-        let Some(idx) = self.slots.iter().position(|s| {
-            s.path == key_path
-                && s.layout == layout
-                && s.auto_rotate == auto_rotate
-                && s.xref_policy_tag == xref_policy_tag
-        }) else {
-            return (None, None);
-        };
-        if self.slots[idx].size == size
-            && cur_hash.is_some()
-            && self.slots[idx].content_hash == cur_hash
-        {
-            if let Some(mut slot) = self.slots.remove(idx) {
-                slot.dev = dev;
-                slot.ino = ino;
-                slot.mtime_ns = mtime_ns;
-                let scene = Arc::clone(&slot.scene);
-                self.slots.push_back(slot);
-                return (Some(scene), None);
-            }
-        }
-        (None, self.slots.remove(idx))
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn get_matching(
-        &mut self,
-        key_path: &str,
-        layout: &str,
-        auto_rotate: bool,
-        xref_policy_tag: &str,
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_ns: u128,
-        probe_cas_hash: impl FnOnce() -> Option<[u64; 2]>,
-    ) -> Option<Arc<NormalizedScene>> {
-        let (fast, cas_cand, _stale) = self.probe_stat_or_cas_candidate(
-            key_path,
-            layout,
-            auto_rotate,
-            xref_policy_tag,
-            dev,
-            ino,
-            size,
-            mtime_ns,
-        );
-        if fast.is_some() {
-            return fast;
-        }
-        if cas_cand.is_some() {
-            let cur_h = probe_cas_hash();
-            let (hit, _stale2) = self.verify_cas_hit(
-                key_path,
-                layout,
-                auto_rotate,
-                xref_policy_tag,
-                dev,
-                ino,
-                size,
-                mtime_ns,
-                cur_h,
-            );
-            return hit;
+    fn charge(&mut self, scene: &NormalizedScene, bytes: usize, budget: usize) -> Option<CachedSceneSlot> {
+        let index = self.slots.iter().position(|s| std::ptr::eq(s.scene.as_ref(), scene))?;
+        let slot = &mut self.slots[index];
+        slot.est_bytes = slot.est_bytes.saturating_add(bytes);
+        if self.total_bytes() > budget {
+            return self.slots.remove(index);
         }
         None
+    }
+
+    fn get_matching(&mut self, key: &SceneKey, version: FileVersion) -> Option<Arc<NormalizedScene>> {
+        let idx = self.slots.iter().position(|s| &s.key == key && s.version.same_content(version))?;
+        let mut slot = self.slots.remove(idx)?;
+        slot.version = version;
+        let scene = Arc::clone(&slot.scene);
+        self.slots.push_back(slot);
+        Some(scene)
     }
 
     fn insert_with_budget(
@@ -2276,18 +2140,14 @@ impl SceneLruCache {
         budget_bytes: usize,
     ) -> Vec<CachedSceneSlot> {
         let mut evicted = Vec::new();
-        if let Some(pos) = self.slots.iter().position(|s| {
-            s.path == slot.path
-                && s.layout == slot.layout
-                && s.auto_rotate == slot.auto_rotate
-                && s.xref_policy_tag == slot.xref_policy_tag
-        }) {
+        if let Some(pos) = self.slots.iter().position(|s| s.key == slot.key) {
             if let Some(old) = self.slots.remove(pos) {
                 evicted.push(old);
             }
         }
         if budget_bytes == 0 {
             evicted.extend(self.slots.drain(..));
+            evicted.push(slot);
             return evicted;
         }
         // Refuse to pin an over-budget mega-scene into the global cache.
@@ -2309,33 +2169,10 @@ impl SceneLruCache {
 }
 
 static SCENE_CACHE: OnceLock<Mutex<SceneLruCache>> = OnceLock::new();
-static SCENE_INFLIGHT_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> =
-    OnceLock::new();
+static SCENE_INFLIGHT_LOCKS: KeyLocks = KeyLocks::new();
 
 fn lock_scene_cache(m: &Mutex<SceneLruCache>) -> std::sync::MutexGuard<'_, SceneLruCache> {
-    m.lock().unwrap_or_else(|e| {
-        let mut g = e.into_inner();
-        g.slots.clear();
-        g
-    })
-}
-
-fn acquire_scene_singleflight(key: &str) -> Arc<Mutex<()>> {
-    let map = SCENE_INFLIGHT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut g = map.lock().unwrap_or_else(|e| {
-        let mut inner = e.into_inner();
-        inner.clear();
-        inner
-    });
-    if g.len() > 64 {
-        g.retain(|_, w| w.strong_count() > 0);
-    }
-    if let Some(arc) = g.get(key).and_then(|w| w.upgrade()) {
-        return arc;
-    }
-    let arc = Arc::new(Mutex::new(()));
-    g.insert(key.to_string(), Arc::downgrade(&arc));
-    arc
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn clear_scene_cache() {
@@ -2343,6 +2180,7 @@ pub fn clear_scene_cache() {
         .get()
         .map(|m| {
             let mut g = lock_scene_cache(m);
+            g.generation = g.generation.wrapping_add(1);
             g.slots.drain(..).collect()
         })
         .unwrap_or_default();
@@ -2355,178 +2193,81 @@ pub fn clear_scene_cache() {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_lookup_scene_cache(
-    cache: &Mutex<SceneLruCache>,
-    path: &Path,
-    key_path: &str,
-    layout_key: &str,
-    auto_rotate: bool,
-    xref_policy_tag: &str,
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime_ns: u128,
-    computed_hash: &mut Option<[u64; 2]>,
-) -> Option<Arc<NormalizedScene>> {
-    let (fast_hit, cas_candidate, stale_first) = {
-        let mut g = lock_scene_cache(cache);
-        g.probe_stat_or_cas_candidate(
-            key_path,
-            layout_key,
-            auto_rotate,
-            xref_policy_tag,
-            dev,
-            ino,
-            size,
-            mtime_ns,
-        )
-    };
-    drop(stale_first);
-    if let Some(hit) = fast_hit {
-        return Some(hit);
-    }
-    if cas_candidate.is_some() {
-        let cur_h = (*computed_hash).or_else(|| {
-            let h = crate::compute_full_file_cas_hash(path, size);
-            *computed_hash = h;
-            h
-        });
-        let (cas_hit, stale_second) = {
-            let mut g = lock_scene_cache(cache);
-            g.verify_cas_hit(
-                key_path,
-                layout_key,
-                auto_rotate,
-                xref_policy_tag,
-                dev,
-                ino,
-                size,
-                mtime_ns,
-                cur_h,
-            )
-        };
-        drop(stale_second);
-        if let Some(hit) = cas_hit {
-            return Some(hit);
-        }
-    }
-    None
-}
-
-/// Load (or hit the byte-budgeted [`SCENE_CACHE`]) and return an `Arc<NormalizedScene>`,
-/// reusing `CORE_DOC_CACHE` to avoid double-reading CAD files from disk.
+/// Load a scene from a stable snapshot. The per-key guard never holds the global LRU mutex.
 pub fn load_or_build_scene_with_rotate(
     path_str: &str,
     layout: &str,
     auto_rotate: bool,
 ) -> Result<Arc<NormalizedScene>, String> {
     let path = Path::new(path_str);
-    let meta = fs::metadata(path).map_err(|_| format!("FileNotFound: {}", path.display()))?;
-    let (dev, ino, size, mtime_ns) = crate::file_cas_fingerprint(&meta);
-    let key_path = path.to_string_lossy().into_owned();
-    let layout_key = if layout.trim().is_empty() {
-        "auto".to_string()
-    } else {
-        layout.to_string()
-    };
-    let xref_policy_tag = format!(
-        "{}|{}|{}",
-        std::env::var("CADPEEK_XREF_SANDBOX").unwrap_or_default(),
-        std::env::var("CADPEEK_XREF_ROOT").unwrap_or_default(),
-        crate::fidelity_ext::allow_external_xrefs_enabled()
-    );
-
-    let budget_bytes =
-        crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
-    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
-    let mut computed_hash: Option<[u64; 2]> = None;
-    if budget_bytes > 0 {
-        if let Some(hit) = try_lookup_scene_cache(
-            cache,
-            path,
-            &key_path,
-            &layout_key,
-            auto_rotate,
-            &xref_policy_tag,
-            dev,
-            ino,
-            size,
-            mtime_ns,
-            &mut computed_hash,
-        ) {
-            return Ok(hit);
-        }
-    }
-
-    let sf_key = format!("{key_path}|{layout_key}|{auto_rotate}|{xref_policy_tag}");
-    let sf_lock = acquire_scene_singleflight(&sf_key);
-    let _sf_guard = sf_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if budget_bytes > 0 {
-        if let Some(hit) = try_lookup_scene_cache(
-            cache,
-            path,
-            &key_path,
-            &layout_key,
-            auto_rotate,
-            &xref_policy_tag,
-            dev,
-            ino,
-            size,
-            mtime_ns,
-            &mut computed_hash,
-        ) {
-            return Ok(hit);
-        }
-    }
-
-    // Reuse CORE_DOC_CACHE instead of double-reading the CAD file from disk (ARCH-01).
-    let (cached_doc, _hit) = crate::load_cad_doc_cached_with_hit(path_str)?;
-    let content_hash = computed_hash.or_else(|| crate::compute_full_file_cas_hash(path, size));
-    let mut scene = build_normalized_scene_with_opts(
-        &cached_doc.doc,
-        Some(path),
-        &layout_key,
+    let key = SceneKey {
+        path: path_str.to_owned(),
+        layout: if layout.trim().is_empty() { "auto" } else { layout }.to_owned(),
         auto_rotate,
-        &default_shx_dirs(),
-    )?;
-    let entity_count = scene.entities.len();
-    drop(cached_doc);
-    crate::maybe_trim_heap(entity_count);
-    scene.path = key_path.clone();
-    let est_bytes = estimate_scene_bytes(&scene);
-    let arc_scene = Arc::new(scene);
-
-    let evicted: Vec<CachedSceneSlot> = if budget_bytes == 0 {
-        let mut g = lock_scene_cache(cache);
-        g.slots.drain(..).collect()
-    } else {
-        let mut g = lock_scene_cache(cache);
-        g.insert_with_budget(
-            CachedSceneSlot {
-                path: key_path,
-                layout: layout_key,
-                auto_rotate,
-                xref_policy_tag,
-                dev,
-                ino,
-                size,
-                mtime_ns,
-                content_hash,
-                est_bytes,
-                scene: Arc::clone(&arc_scene),
-            },
-            budget_bytes,
-        )
+        policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
     };
-    let large_evicted = evicted
-        .iter()
-        .any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
-    drop(evicted);
-    if large_evicted {
-        crate::maybe_trim_heap(60_000);
+    let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
+    let generation = lock_scene_cache(cache).generation;
+    let key_lock = SCENE_INFLIGHT_LOCKS.acquire(&format!("{key:?}"));
+    let _guard = crate::cache_version::wait_for_key(&key_lock)?;
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        crate::cache_version::check_cancelled()?;
+        let allow_xref_cache = std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0");
+        let previous = lock_scene_cache(cache).slots.iter()
+            .find(|s| s.key == key).map(|s| (s.version, Arc::clone(&s.dependencies)));
+        let mut known = None;
+        if let Some((old, deps)) = previous {
+            let version = FileVersion::read(path, Some(old))?;
+            if budget != 0 && (allow_xref_cache || deps.is_empty())
+                && old.same_content(version) && deps.is_current(&key.policy)
+                && (deps.is_empty() || version.unchanged(path))
+            {
+                // Only this key's builder can insert. A concurrent clear/eviction
+                // removes the slot, in which case we fall through to a fresh load.
+                if let Some(hit) = lock_scene_cache(cache).get_matching(&key, version) {
+                    return Ok(hit);
+                }
+            }
+            known = Some(version);
+        }
+        let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, known)?;
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        let xrefs = crate::fidelity_ext::resolve_xrefs_tracked(
+            &cached.doc, path, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, &key.policy, Some(&mut deps),
+        );
+        let mut scene = build_scene_with_references(
+            &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
+        )?;
+        drop(xrefs);
+        drop(cached);
+        crate::cache_version::check_cancelled()?;
+        if !deps.is_current(&key.policy) || !version.unchanged(path) {
+            continue;
+        }
+        scene.path = path_str.to_owned();
+        let est_bytes = estimate_scene_bytes(&scene).saturating_add(deps.estimated_bytes());
+        let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty());
+        let dependencies = Arc::new(deps);
+        let scene = Arc::new(scene);
+        crate::cache_version::check_cancelled()?;
+        let evicted = {
+            let mut lru = lock_scene_cache(cache);
+            if generation != lru.generation || !cacheable {
+                Vec::new()
+            } else {
+                lru.insert_with_budget(CachedSceneSlot {
+                    key, version, dependencies, est_bytes, scene: Arc::clone(&scene),
+                }, budget)
+            }
+        };
+        drop(_guard);
+        let large = evicted.iter().any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
+        drop(evicted);
+        crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
+        return Ok(scene);
     }
-    Ok(arc_scene)
+    Err("InputChanged: file changed repeatedly during scene construction".to_owned())
 }
 
 /// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
@@ -2538,53 +2279,7 @@ pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<Normalize
 // Scene Normalization Engine
 // ===========================================================================
 
-fn dxftype_name(e: &EntityType) -> &'static str {
-    match e {
-        EntityType::Point(_) => "POINT",
-        EntityType::Line(_) => "LINE",
-        EntityType::Circle(_) => "CIRCLE",
-        EntityType::Arc(_) => "ARC",
-        EntityType::Ellipse(_) => "ELLIPSE",
-        EntityType::Polyline(_) | EntityType::Polyline2D(_) | EntityType::Polyline3D(_) => {
-            "POLYLINE"
-        }
-        EntityType::LwPolyline(_) => "LWPOLYLINE",
-        EntityType::Text(_) => "TEXT",
-        EntityType::MText(_) => "MTEXT",
-        EntityType::Spline(_) => "SPLINE",
-        EntityType::Helix(_) => "HELIX",
-        EntityType::Dimension(_) => "DIMENSION",
-        EntityType::Hatch(_) => "HATCH",
-        EntityType::Solid(_) => "SOLID",
-        EntityType::Face3D(_) => "3DFACE",
-        other if cad_kernel::is_insert(other) => "INSERT",
-        EntityType::Ray(_) => "RAY",
-        EntityType::XLine(_) => "XLINE",
-        EntityType::Viewport(_) => "VIEWPORT",
-        EntityType::AttributeDefinition(_) => "ATTDEF",
-        EntityType::AttributeEntity(_) => "ATTRIB",
-        EntityType::Leader(_) => "LEADER",
-        EntityType::MultiLeader(_) => "MULTILEADER",
-        EntityType::MLine(_) => "MLINE",
-        EntityType::Mesh(_) => "MESH",
-        EntityType::RasterImage(_) => "IMAGE",
-        EntityType::Solid3D(_) => "3DSOLID",
-        EntityType::Region(_) => "REGION",
-        EntityType::Body(_) => "BODY",
-        EntityType::Surface(_) => "SURFACE",
-        EntityType::Table(_) => "ACAD_TABLE",
-        EntityType::Tolerance(_) => "TOLERANCE",
-        EntityType::PolyfaceMesh(_) => "POLYFACE",
-        EntityType::Wipeout(_) => "WIPEOUT",
-        EntityType::Shape(_) => "SHAPE",
-        EntityType::Underlay(_) => "UNDERLAY",
-        EntityType::Ole2Frame(_) => "OLE2FRAME",
-        EntityType::PolygonMesh(_) => "POLYGONMESH",
-        EntityType::Extended(_) => "ACAD_PROXY_ENTITY",
-        EntityType::Unknown(_) => "UNKNOWN",
-        _ => "OTHER",
-    }
-}
+use crate::geometry_core::dxftype_name;
 
 fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
     let mut map = HashMap::with_capacity(doc.text_styles.len());
@@ -2606,71 +2301,6 @@ fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, style_name: 
         .get(&style_name.to_ascii_lowercase())
         .map(|s| s.as_str())
         .unwrap_or("")
-}
-
-/// Scale-, translation-, and rotation-invariant Ramer-Douglas-Peucker simplification for sampled splines.
-/// Uses polyline arc-length (strictly SE(2)-invariant, unlike AABB diagonal) for tolerance scaling.
-fn simplify_spline_rdp(pts: &[(f64, f64)], rel_tol: f64) -> Vec<(f64, f64)> {
-    let n = pts.len();
-    if n <= 3 {
-        return pts.to_vec();
-    }
-    let mut arc_len = 0.0_f64;
-    for w in pts.windows(2) {
-        let d = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
-        if d.is_finite() {
-            arc_len += d;
-        }
-    }
-    let tol = arc_len * rel_tol;
-    if !tol.is_finite() || tol <= 0.0 {
-        return pts.to_vec();
-    }
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-    let mut stack = vec![(0usize, n - 1)];
-    while let Some((lo, hi)) = stack.pop() {
-        if hi <= lo + 1 {
-            continue;
-        }
-        let a = pts[lo];
-        let b = pts[hi];
-        let dx = b.0 - a.0;
-        let dy = b.1 - a.1;
-        let len = dx.hypot(dy);
-        let mut best_i = lo;
-        let mut best_d = -1.0_f64;
-        for (i, &p) in pts.iter().enumerate().take(hi).skip(lo + 1) {
-            let d = if len > 1e-12 * arc_len {
-                ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / len
-            } else {
-                (p.0 - a.0).hypot(p.1 - a.1)
-            };
-            if d > best_d {
-                best_d = d;
-                best_i = i;
-            }
-        }
-        if best_d > tol && best_i > lo && best_i < hi {
-            keep[best_i] = true;
-            stack.push((lo, best_i));
-            stack.push((best_i, hi));
-        }
-    }
-    pts.iter()
-        .enumerate()
-        .filter_map(|(i, &p)| keep[i].then_some(p))
-        .collect()
-}
-
-fn sample_spline_local(sp: &Spline) -> Vec<(f64, f64)> {
-    let pts = crate::curves::eval_spline_2d(sp);
-    if pts.len() > 256 {
-        simplify_spline_rdp(&pts, 1e-4)
-    } else {
-        pts
-    }
 }
 
 pub(crate) fn viewport_model_to_paper_mat(vp: &Viewport) -> SceneMat2D {
@@ -2933,6 +2563,7 @@ pub fn evaluate_entity_annotative_shift(
 
 struct BuildCtx<'a> {
     doc: &'a CadDocument,
+    surfaces: &'a mut crate::rich_ir::explode_bridge::SurfaceCache,
     decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
     layers: &'a LayerTable,
     xclip: &'a XClipIndex,
@@ -2949,6 +2580,7 @@ struct BuildCtx<'a> {
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
+    spline_errors: std::collections::BTreeSet<&'static str>,
     dim_samples: Vec<crate::DimScaleSample>,
 }
 
@@ -3024,6 +2656,9 @@ impl<'a> BuildCtx<'a> {
         depth: usize,
         stack: &mut Vec<String>,
     ) -> Option<[f64; 4]> {
+        if crate::mcp_stdio::request_cancelled() {
+            return None;
+        }
         let c: &EntityCommon = e.common();
         if c.invisible {
             return None;
@@ -3244,235 +2879,50 @@ impl<'a> BuildCtx<'a> {
                 );
                 return Some(bbox);
             }
-            EntityType::Circle(ci) => {
-                let r = ci.radius.abs();
-                if !r.is_finite() || r <= 0.0 {
+            EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
+                let m = crate::transform::Mat4::from_affine2d([
+                    mat.a, mat.b, mat.c, mat.d, mat.tx, mat.ty,
+                ]);
+                let arc = match e {
+                    EntityType::Circle(ci) => m.project_circle(ci.center, ci.radius, ci.normal, 0.0, TAU),
+                    EntityType::Arc(ar) => m.project_circle(
+                        ar.center, ar.radius, ar.normal, ar.start_angle, ar.end_angle,
+                    ),
+                    EntityType::Ellipse(el) => m.project_ellipse(el),
+                    _ => unreachable!(),
+                }?;
+                let (x0, y0, x1, y1) = arc.bbox()?;
+                let bbox = [x0, y0, x1, y1];
+                let (sa, sb) = affine_ellipse_semi_axes(arc.u, arc.v);
+                if !sa.is_finite() || sa <= 0.0 {
                     return None;
                 }
-                let tilted = ci.normal.x.abs() >= 1e-6 || ci.normal.y.abs() >= 1e-6;
-                let (cx, cy) = ocs_xy(ci.normal.z, ci.center.x, ci.center.y);
-                let steps = adaptive_arc_steps(TAU, r);
-                let mut pts = Vec::with_capacity(steps);
-                for s in 0..steps {
-                    let a = TAU * (s as f64) / (steps as f64);
-                    let (ox, oy) = if tilted {
-                        crate::ocs_to_wcs_xy(
-                            ci.normal,
-                            ci.center.x + r * a.cos(),
-                            ci.center.y + r * a.sin(),
-                            ci.center.z,
-                        )
-                    } else {
-                        (cx + r * a.cos(), cy + r * a.sin())
-                    };
-                    let (wx, wy) = mat.apply(ox, oy);
-                    pts.push([wx, wy]);
-                }
-                let (bbox, len, area) = if !tilted {
-                    let cw = mat.apply(cx, cy);
-                    let u = (mat.a * r, mat.c * r);
-                    let v = (mat.b * r, mat.d * r);
-                    let bb = exact_parametric_arc_bbox(cw, u, v, 0.0, TAU)?;
-                    let l = if mat.is_conformal() {
-                        TAU * r * mat.a.hypot(mat.c)
-                    } else {
-                        crate::cad_trace!(
-                            "affine.non_conformal",
-                            "entity_type" => "CIRCLE",
-                            "det" => mat.det()
-                        );
-                        let (sa, sb) = affine_ellipse_semi_axes(u, v);
-                        ellipse_circumference_agm(sa, sb)
-                    };
-                    let a = PI * r * r * mat.det().abs();
-                    (bb, l, a)
+                let closed = arc.full();
+                let steps = adaptive_arc_steps(arc.sweep, sa);
+                let pts = arc.samples(steps, !closed).map(|(x, y)| [x, y]).collect();
+                let (length, area, seg_curvatures) = if closed {
+                    (ellipse_circumference_agm(sa, sb), PI * arc.det().abs(), Vec::new())
                 } else {
-                    (
-                        bbox_from_points(&pts)?,
-                        polyline_perimeter(&pts, true),
-                        contour_signed_area(&pts).abs(),
-                    )
+                    let dt = arc.sweep / steps as f64;
+                    let delta = 0.5 * (dt - dt.sin()) * arc.det();
+                    let segs: Vec<_> = (0..steps).map(|i| {
+                        (delta, affine_circular_arc_length_gl8(
+                            1.0, arc.start + dt * i as f64, dt, arc.u, arc.v,
+                        ))
+                    }).collect();
+                    (segs.iter().map(|s| s.1).sum(), 0.0, segs)
                 };
-                self.push_entity(
-                    SceneEntity {
-                        handle,
-                        handle_hex,
-                        etype,
-                        layer: eff_layer,
-                        space: space.to_string(),
-                        block_path: block_path.to_vec(),
-                        bbox,
-                        text: None,
-                        points: pts,
-                        length: len,
-                        area,
-                        closed: true,
-                        height: 0.0,
-                        rotation_deg: 0.0,
-                        ..Default::default()
-                    },
-                    clips,
-                );
-                return Some(bbox);
-            }
-            EntityType::Arc(ar) => {
-                let r = ar.radius.abs();
-                if !r.is_finite() || r <= 0.0 {
-                    return None;
-                }
-                let raw_diff = ar.end_angle - ar.start_angle;
-                let mut sweep = raw_diff.rem_euclid(TAU);
-                if sweep < 1e-6 {
-                    if raw_diff.abs() < 1e-4 {
-                        return None;
-                    }
-                    sweep = TAU;
-                }
-                let tilted = ar.normal.x.abs() >= 1e-6 || ar.normal.y.abs() >= 1e-6;
-                let steps = adaptive_arc_steps(sweep, r);
-                let mut pts = Vec::with_capacity(steps + 1);
-                for s in 0..=steps {
-                    let a = ar.start_angle + sweep * (s as f64) / (steps as f64);
-                    // Apply OCS transform once, then mat.apply once (zero double negation!)
-                    let (ox, oy) = crate::ocs_to_wcs_xy(
-                        ar.normal,
-                        ar.center.x + r * a.cos(),
-                        ar.center.y + r * a.sin(),
-                        ar.center.z,
-                    );
-                    let (wx, wy) = mat.apply(ox, oy);
-                    pts.push([wx, wy]);
-                }
-                let bbox = if !tilted {
-                    let sgn_x = if ar.normal.z < -0.999 { -1.0 } else { 1.0 };
-                    let cw = mat.apply(sgn_x * ar.center.x, ar.center.y);
-                    let u = (sgn_x * mat.a * r, sgn_x * mat.c * r);
-                    let v = (mat.b * r, mat.d * r);
-                    exact_parametric_arc_bbox(cw, u, v, ar.start_angle, sweep)?
-                } else {
-                    bbox_from_points(&pts)?
-                };
-                let (len, seg_curvatures) = if !tilted {
-                    let sgn_x = if ar.normal.z < -0.999 { -1.0 } else { 1.0 };
-                    let u = (sgn_x * mat.a * r, sgn_x * mat.c * r);
-                    let v = (mat.b * r, mat.d * r);
-                    let dtheta = sweep / (steps as f64);
-                    // Signed micro-segment Green area correction between directed sub-arc and its chord:
-                    // `0.5 * r^2 * (dtheta - sin(dtheta)) * det(M_world * M_ocs)`.
-                    let jac = sgn_x * mat.det();
-                    let delta_a_step = 0.5 * r * r * (dtheta - dtheta.sin()) * jac;
-                    let mut curvs = Vec::with_capacity(steps);
-                    let total_len = if mat.is_conformal() {
-                        let s_lin = mat.a.hypot(mat.c);
-                        let step_len = r * dtheta * s_lin;
-                        for _ in 0..steps {
-                            curvs.push((delta_a_step, step_len));
-                        }
-                        r * sweep * s_lin
-                    } else {
-                        let mut sum_l = 0.0;
-                        for s in 0..steps {
-                            let a_s = ar.start_angle + dtheta * (s as f64);
-                            let sl = affine_circular_arc_length_gl8(r, a_s, dtheta, u, v);
-                            curvs.push((delta_a_step, sl));
-                            sum_l += sl;
-                        }
-                        sum_l
-                    };
-                    (total_len, curvs)
-                } else {
-                    (polyline_perimeter(&pts, false), Vec::new())
-                };
-                self.push_entity(
-                    SceneEntity {
-                        handle,
-                        handle_hex,
-                        etype,
-                        layer: eff_layer,
-                        space: space.to_string(),
-                        block_path: block_path.to_vec(),
-                        bbox,
-                        text: None,
-                        points: pts,
-                        length: len,
-                        area: 0.0,
-                        closed: false,
-                        height: 0.0,
-                        rotation_deg: 0.0,
-                        seg_curvatures,
-                        ..Default::default()
-                    },
-                    clips,
-                );
-                return Some(bbox);
-            }
-            EntityType::Ellipse(el) => {
-                let a_len = el.major_axis.x.hypot(el.major_axis.y);
-                if !a_len.is_finite() || a_len <= 0.0 {
-                    return None;
-                }
-                let b_len = a_len * el.minor_axis_ratio.abs();
-                let rot = el.major_axis.y.atan2(el.major_axis.x);
-                let (cr, sr) = (rot.cos(), rot.sin());
-                let mut sweep = el.end_parameter - el.start_parameter;
-                if sweep <= 1e-9 {
-                    sweep += TAU;
-                }
-                let closed = (sweep - TAU).abs() < 1e-4;
-                let steps = adaptive_arc_steps(sweep, a_len.max(b_len));
-                let limit_s = if closed { steps } else { steps + 1 };
-                let mut pts = Vec::with_capacity(limit_s);
-                let sign = if el.normal.z < 0.0 { -1.0 } else { 1.0 };
-                for s in 0..limit_s {
-                    let t = el.start_parameter + sweep * (s as f64) / (steps as f64);
-                    let lx = a_len * t.cos();
-                    let ly = sign * b_len * t.sin();
-                    let ox = el.center.x + lx * cr - ly * sr;
-                    let oy = el.center.y + lx * sr + ly * cr;
-                    let (wx, wy) = mat.apply(ox, oy);
-                    pts.push([wx, wy]);
-                }
-                let cw = mat.apply(el.center.x, el.center.y);
-                let mx = a_len * cr;
-                let my = a_len * sr;
-                let nx = -sign * b_len * sr;
-                let ny = sign * b_len * cr;
-                let u = (mat.a * mx + mat.b * my, mat.c * mx + mat.d * my);
-                let v = (mat.a * nx + mat.b * ny, mat.c * nx + mat.d * ny);
-                let bbox = exact_parametric_arc_bbox(
-                    cw,
-                    u,
-                    v,
-                    el.start_parameter,
-                    if closed { TAU } else { sweep },
-                )?;
-                let len = if closed {
-                    let (sa, sb) = affine_ellipse_semi_axes(u, v);
-                    ellipse_circumference_agm(sa, sb)
-                } else {
-                    polyline_perimeter(&pts, false)
-                };
-                let area = if closed {
-                    PI * (u.0 * v.1 - u.1 * v.0).abs()
+                let rotation_deg = if matches!(e, EntityType::Ellipse(_)) {
+                    arc.u.1.atan2(arc.u.0).to_degrees()
                 } else {
                     0.0
                 };
                 self.push_entity(
                     SceneEntity {
-                        handle,
-                        handle_hex,
-                        etype,
-                        layer: eff_layer,
-                        space: space.to_string(),
-                        block_path: block_path.to_vec(),
-                        bbox,
-                        text: None,
-                        points: pts,
-                        length: len,
-                        area,
-                        closed,
-                        height: 0.0,
-                        rotation_deg: rot.to_degrees(),
+                        handle, handle_hex, etype, layer: eff_layer, space: space.to_string(),
+                        block_path: block_path.to_vec(), bbox, points: pts,
+                        length, area, closed, rotation_deg, seg_curvatures,
+                        projected_arc: Some(Box::new(arc)),
                         ..Default::default()
                     },
                     clips,
@@ -3480,48 +2930,56 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Spline(sp) => {
-                let local = sample_spline_local(sp);
-                if local.len() < 2 {
-                    return None;
-                }
-                let pts: Vec<[f64; 2]> = local
-                    .into_iter()
-                    .map(|(x, y)| {
-                        let (wx, wy) = mat.apply(x, y);
-                        [wx, wy]
-                    })
-                    .collect();
-                let bbox = bbox_from_points(&pts)?;
-                let close_dist = (pts[0][0] - pts[pts.len() - 1][0])
-                    .hypot(pts[0][1] - pts[pts.len() - 1][1]);
-                let closed = sp.flags.closed || (pts.len() >= 3 && close_dist < 1e-3);
-                let len = polyline_perimeter(&pts, closed);
-                let area = if closed {
-                    contour_signed_area(&pts).abs()
-                } else {
-                    0.0
+                let trace = match crate::curves::trace_spline(sp, |p| {
+                    let (x, y) = mat.apply(p.x, p.y);
+                    acadrust::types::Vector3::new(x, y, 0.0)
+                }) {
+                    Ok(trace) => trace,
+                    Err(reason) => {
+                        self.invalid_entities_skipped += 1;
+                        self.spline_errors.insert(reason);
+                        return None;
+                    }
                 };
-                self.push_entity(
-                    SceneEntity {
-                        handle,
-                        handle_hex,
-                        etype,
-                        layer: eff_layer,
-                        space: space.to_string(),
-                        block_path: block_path.to_vec(),
-                        bbox,
-                        text: None,
-                        points: pts,
-                        length: len,
-                        area,
-                        closed,
-                        height: 0.0,
-                        rotation_deg: 0.0,
-                        ..Default::default()
-                    },
-                    clips,
-                );
-                return Some(bbox);
+                let split = trace.parts.len() > 1;
+                let closed = !split && (sp.flags.closed || sp.flags.periodic);
+                let mut bounds: Option<[f64; 4]> = None;
+                for (part_id, part) in trace.parts.into_iter().enumerate() {
+                    let pts: Vec<_> = part.points.into_iter().map(|p| [p.x, p.y]).collect();
+                    let bbox = bbox_from_points(&pts)?;
+                    bounds = Some(match bounds {
+                        None => bbox,
+                        Some(b) => [
+                            b[0].min(bbox[0]), b[1].min(bbox[1]),
+                            b[2].max(bbox[2]), b[3].max(bbox[3]),
+                        ],
+                    });
+                    let mut length = part.length_xy;
+                    if closed {
+                        let end = pts[pts.len() - 1];
+                        length += (end[0] - pts[0][0]).hypot(end[1] - pts[0][1]);
+                    }
+                    let area = if closed { contour_signed_area(&pts).abs() } else { 0.0 };
+                    self.push_entity(
+                        SceneEntity {
+                            handle,
+                            handle_hex: handle_hex.clone(),
+                            etype: etype.clone(),
+                            layer: eff_layer.clone(),
+                            space: space.to_string(),
+                            block_path: block_path.to_vec(),
+                            sub_id: split.then(|| format!("span{part_id}")),
+                            bbox,
+                            points: pts,
+                            length,
+                            area,
+                            closed,
+                            ..Default::default()
+                        },
+                        clips,
+                    );
+                }
+                return bounds;
             }
             EntityType::Solid(so) => {
                 let raw = [
@@ -3733,7 +3191,7 @@ impl<'a> BuildCtx<'a> {
                 return None;
             }
             EntityType::Helix(hx) => {
-                let mut local = sample_spline_local(&hx.spline);
+                let mut local = crate::curves::eval_spline_2d(&hx.spline);
                 if local.len() < 2 && hx.radius.abs() > 1e-6 {
                     let turns = hx.turns.abs().clamp(0.25, 64.0);
                     let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
@@ -3993,37 +3451,15 @@ impl<'a> BuildCtx<'a> {
                 );
                 // Emit individual non-empty table cells as ACAD_TABLE_CELL text entities so
                 // `query --type ANY_TEXT` matches `inspect.texts_total` losslessly.
-                let n_rows = tbl.rows.len().max(1);
-                let mut y_acc = 0.0;
+                let Some(layout) = crate::hatch_table::MergedTableLayout::from_table_with_doc(Some(self.doc), tbl) else {
+                    return Some(bbox);
+                };
                 for (r_idx, row) in tbl.rows.iter().enumerate() {
-                    let rh = if row.height > 1e-9 {
-                        row.height
-                    } else if h > 1e-9 {
-                        h / (n_rows as f64)
-                    } else {
-                        0.0
-                    };
-                    let n_cols = row.cells.len().max(1);
-                    let mut x_acc = 0.0;
+                    let rh = (layout.ys[r_idx + 1] - layout.ys[r_idx]).abs();
                     for (c_idx, cell) in row.cells.iter().enumerate() {
-                        let cw = tbl
-                            .columns
-                            .get(c_idx)
-                            .map(|col| col.width)
-                            .filter(|&v| v > 1e-9)
-                            .unwrap_or_else(|| if w > 1e-9 { w / (n_cols as f64) } else { 0.0 });
                         let ctxt = crate::resolve_table_cell_text(self.doc, cell);
                         if !ctxt.is_empty() {
-                            let lx0 = tbl.insertion_point.x + x_acc;
-                            let ly0 = tbl.insertion_point.y - y_acc - rh;
-                            let lx1 = lx0 + cw;
-                            let ly1 = tbl.insertion_point.y - y_acc;
-                            let c0 = mat.apply(lx0, ly0);
-                            let c1 = mat.apply(lx1, ly0);
-                            let c2 = mat.apply(lx1, ly1);
-                            let c3 = mat.apply(lx0, ly1);
-                            let c_pts = [[c0.0, c0.1], [c1.0, c1.1], [c2.0, c2.1], [c3.0, c3.1]];
-                            let cell_bb = bbox_from_points(&c_pts).unwrap_or(bbox);
+                            let cell_bb = layout.cell_bounds(r_idx, c_idx, |x, y| mat.apply(x, y));
                             let cx = 0.5 * (cell_bb[0] + cell_bb[2]);
                             let cy = 0.5 * (cell_bb[1] + cell_bb[3]);
                             self.push_entity(
@@ -4048,9 +3484,7 @@ impl<'a> BuildCtx<'a> {
                                 clips,
                             );
                         }
-                        x_acc += cw;
                     }
-                    y_acc += rh;
                 }
                 return Some(bbox);
             }
@@ -4059,100 +3493,78 @@ impl<'a> BuildCtx<'a> {
             | EntityType::Surface(_)
             | EntityType::Body(_)
             | EntityType::MLine(_) => {
-                let exploded = crate::rich_ir::explode_bridge::explode_acis_or_mline(e);
-                if exploded.is_empty() {
-                    return None;
-                }
+                let exploded = self.surfaces.expand(e);
                 let cam = crate::rich_ir::explode_bridge::OrthoCamera3D::top_down();
                 let mut merged_bbox: Option<[f64; 4]> = None;
-                for sub in &exploded {
-                    for (pts2d, sub_closed) in
-                        crate::rich_ir::explode_bridge::project_exploded_entity_2d(sub, &cam)
-                    {
-                        let world_pts: Vec<[f64; 2]> = pts2d
-                            .into_iter()
-                            .filter_map(|p| {
-                                let (wx, wy) = mat.apply(p[0], p[1]);
-                                (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
-                            })
-                            .collect();
-                        if world_pts.len() < 2 {
-                            continue;
-                        }
-                        let Some(sub_bbox) = bbox_from_points(&world_pts) else {
-                            continue;
-                        };
-                        let mut seg_len = 0.0;
-                        for w in world_pts.windows(2) {
-                            seg_len += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-                        }
-                        let is_closed = sub_closed && world_pts.len() >= 3;
-                        if is_closed {
-                            let first = world_pts[0];
-                            let last = world_pts[world_pts.len() - 1];
-                            let d_close = (first[0] - last[0]).hypot(first[1] - last[1]);
-                            if d_close > 1e-9 {
-                                seg_len += d_close;
-                            }
-                        }
-                        let seg_area = if is_closed {
-                            contour_signed_area(&world_pts).abs()
-                        } else {
-                            0.0
-                        };
-                        merged_bbox = Some(match merged_bbox {
-                            Some(cur) => [
-                                cur[0].min(sub_bbox[0]),
-                                cur[1].min(sub_bbox[1]),
-                                cur[2].max(sub_bbox[2]),
-                                cur[3].max(sub_bbox[3]),
-                            ],
-                            None => sub_bbox,
-                        });
-                        self.push_entity(
-                            SceneEntity {
-                                handle,
-                                handle_hex: handle_hex.clone(),
-                                etype: etype.clone(),
-                                layer: eff_layer.clone(),
-                                space: space.to_string(),
-                                block_path: block_path.to_vec(),
-                                bbox: sub_bbox,
-                                text: None,
-                                points: world_pts,
-                                length: seg_len,
-                                area: seg_area,
-                                closed: is_closed,
-                                height: 0.0,
-                                rotation_deg: 0.0,
-                                ..Default::default()
-                            },
-                            clips,
-                        );
+                for (pts2d, sub_closed) in exploded.projected(&cam) {
+                    if crate::mcp_stdio::request_cancelled() {
+                        return None;
                     }
+                    let world_pts: Vec<[f64; 2]> = pts2d
+                        .into_iter()
+                        .filter_map(|p| {
+                            let (wx, wy) = mat.apply(p[0], p[1]);
+                            (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+                        })
+                        .collect();
+                    if world_pts.len() < 2 {
+                        continue;
+                    }
+                    let Some(sub_bbox) = bbox_from_points(&world_pts) else {
+                        continue;
+                    };
+                    let mut seg_len = 0.0;
+                    for w in world_pts.windows(2) {
+                        seg_len += (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                    }
+                    let is_closed = sub_closed && world_pts.len() >= 3;
+                    if is_closed {
+                        let first = world_pts[0];
+                        let last = world_pts[world_pts.len() - 1];
+                        let d_close = (first[0] - last[0]).hypot(first[1] - last[1]);
+                        if d_close > 1e-9 {
+                            seg_len += d_close;
+                        }
+                    }
+                    let seg_area = if is_closed {
+                        contour_signed_area(&world_pts).abs()
+                    } else {
+                        0.0
+                    };
+                    merged_bbox = Some(match merged_bbox {
+                        Some(cur) => [
+                            cur[0].min(sub_bbox[0]),
+                            cur[1].min(sub_bbox[1]),
+                            cur[2].max(sub_bbox[2]),
+                            cur[3].max(sub_bbox[3]),
+                        ],
+                        None => sub_bbox,
+                    });
+                    self.push_entity(
+                        SceneEntity {
+                            handle,
+                            handle_hex: handle_hex.clone(),
+                            etype: etype.clone(),
+                            layer: eff_layer.clone(),
+                            space: space.to_string(),
+                            block_path: block_path.to_vec(),
+                            bbox: sub_bbox,
+                            text: None,
+                            points: world_pts,
+                            length: seg_len,
+                            area: seg_area,
+                            closed: is_closed,
+                            height: 0.0,
+                            rotation_deg: 0.0,
+                            ..Default::default()
+                        },
+                        clips,
+                    );
                 }
                 return merged_bbox;
             }
             EntityType::Tolerance(tol) => {
-                let rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
-                let txt = if !rows.is_empty() {
-                    rows.iter()
-                        .map(|r| {
-                            if r.datums.is_empty() {
-                                format!("{} {}", r.symbol, r.raw_tolerance)
-                            } else {
-                                format!("{} {} | {}", r.symbol, r.raw_tolerance, r.datums.join(" | "))
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" / ")
-                } else {
-                    self.decode_ctx.strip_mtext(
-                        &tol.text.replace("%%v", " | ").replace("^J", " / "),
-                        "",
-                    )
-                };
-                let txt = txt.trim().to_string();
+                let txt = crate::protocol::tolerance_display(&self.decode_ctx, &tol.text);
                 let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
                 if !wx.is_finite() || !wy.is_finite() {
                     return None;
@@ -4754,15 +4166,7 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let use_align = (att.horizontal_alignment != HorizontalAlignment::Left
-            || att.vertical_alignment != VerticalAlignment::Baseline)
-            && (att.alignment_point.x.abs() > 1e-6 || att.alignment_point.y.abs() > 1e-6);
-        let pt = if use_align {
-            att.alignment_point
-        } else {
-            att.insertion_point
-        };
-        let (ox, oy) = crate::ocs_to_wcs_xy(att.normal, pt.x, pt.y, pt.z);
+        let (ox, oy) = crate::geometry_core::attrib_anchor_xy(att);
         let (wx, wy) = mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
@@ -4977,6 +4381,7 @@ impl<'a> BuildCtx<'a> {
                     .collect();
                 let mut xctx = BuildCtx {
                     doc: &xref.doc,
+                    surfaces: self.surfaces,
                     decode_ctx: Arc::clone(&xref.decode_ctx),
                     layers: &xref_layers,
                     xclip: &xref_xclip,
@@ -4992,6 +4397,7 @@ impl<'a> BuildCtx<'a> {
                     depth_truncated_count: 0,
                     cycle_refs_count: 0,
                     invalid_entities_skipped: 0,
+                    spline_errors: Default::default(),
                     dim_samples: Vec::new(),
                 };
                 if let Some(xms) = xref.doc.block_records.get("*Model_Space") {
@@ -5011,6 +4417,9 @@ impl<'a> BuildCtx<'a> {
                     let mut xstack = stack.clone();
                     let ordered_x = xref_sort.ordered_handles(xms.handle, &xms.entity_handles);
                     for xeh in ordered_x {
+                        if crate::mcp_stdio::request_cancelled() {
+                            break;
+                        }
                         if let Some(xe) = xref.doc.get_entity(xeh) {
                             xctx.visit_entity(
                                 xe,
@@ -5032,7 +4441,10 @@ impl<'a> BuildCtx<'a> {
                 self.depth_truncated_count += xctx.depth_truncated_count;
                 self.cycle_refs_count += xctx.cycle_refs_count;
                 self.invalid_entities_skipped += xctx.invalid_entities_skipped;
+                self.spline_errors.extend(xctx.spline_errors);
                 self.dim_samples.extend(xctx.dim_samples);
+                self.decode_ctx.merge_telemetry_from(&xctx.decode_ctx);
+                self.block_instances.extend(xctx.block_instances);
                 for ent in xctx.entities {
                     let ebb = ent.bbox;
                     if next_clips.is_empty()
@@ -5052,8 +4464,6 @@ impl<'a> BuildCtx<'a> {
                         self.entities.push(ent);
                     }
                 }
-                self.decode_ctx.merge_telemetry_from(&xctx.decode_ctx);
-                self.block_instances.extend(xctx.block_instances);
             } else {
                 let ordered_blk = self.sort_index.ordered_handles(br.handle, &br.entity_handles);
                 for eh in ordered_blk {
@@ -5385,6 +4795,24 @@ pub fn build_normalized_scene_with_opts(
     auto_rotate: bool,
     shx_dirs: &[PathBuf],
 ) -> Result<NormalizedScene, String> {
+    let xrefs = match parent_path {
+        Some(p) if !p.as_os_str().is_empty() => crate::fidelity_ext::resolve_xrefs_rs(
+            doc, p, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+        ),
+        _ => Vec::new(),
+    };
+    build_scene_with_references(doc, parent_path, layout_arg, auto_rotate, shx_dirs, &xrefs)
+}
+
+fn build_scene_with_references(
+    doc: &CadDocument,
+    parent_path: Option<&Path>,
+    layout_arg: &str,
+    auto_rotate: bool,
+    shx_dirs: &[PathBuf],
+    resolved_xrefs: &[crate::fidelity_ext::ResolvedXref],
+) -> Result<NormalizedScene, String> {
+    let _building = crate::memory_budget::reserve("scene", doc.entities().count().saturating_mul(1024))?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, parent_path);
     let canonical_layer_states = crate::build_layer_states(doc);
     let layers = LayerTable::from_layer_states(&canonical_layer_states);
@@ -5428,21 +4856,15 @@ pub fn build_normalized_scene_with_opts(
         SceneMat2D::identity()
     };
 
-    let resolved_xrefs: Vec<crate::fidelity_ext::ResolvedXref> = match parent_path {
-        Some(p) if !p.as_os_str().is_empty() => crate::fidelity_ext::resolve_xrefs_rs(
-            doc,
-            p,
-            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
-        ),
-        _ => Vec::new(),
-    };
     let xref_map: HashMap<String, &crate::fidelity_ext::ResolvedXref> = resolved_xrefs
         .iter()
         .map(|xr| (xr.block_name.to_ascii_lowercase(), xr))
         .collect();
 
+    let mut surfaces = crate::rich_ir::explode_bridge::SurfaceCache::new();
     let mut ctx = BuildCtx {
         doc,
+        surfaces: &mut surfaces,
         decode_ctx: Arc::clone(&decode_ctx),
         layers: &layers,
         xclip: &xclip,
@@ -5458,6 +4880,7 @@ pub fn build_normalized_scene_with_opts(
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
+        spline_errors: Default::default(),
         dim_samples: Vec::new(),
     };
 
@@ -5465,6 +4888,7 @@ pub fn build_normalized_scene_with_opts(
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 1);
 
     for &e in &ordered_ents {
+        crate::cache_version::check_cancelled()?;
         if !is_model {
             if let EntityType::Viewport(vp) = e {
                 if is_renderable_ps_viewport(vp) {
@@ -5500,6 +4924,7 @@ pub fn build_normalized_scene_with_opts(
                         let ordered_ms_handles =
                             sort_index.ordered_handles(ms_br.handle, &ms_br.entity_handles);
                         for mh in ordered_ms_handles {
+                            crate::cache_version::check_cancelled()?;
                             if let Some(me) = doc.get_entity(mh) {
                                 ctx.visit_entity(
                                     me,
@@ -5619,6 +5044,7 @@ pub fn build_normalized_scene_with_opts(
                                         sub.bbox = bb;
                                         sub.points = outer.clone();
                                         sub.seg_curvatures.clear();
+                                        sub.projected_arc = None;
                                         ctx.entities.push(sub);
                                     }
                                 }
@@ -5636,6 +5062,7 @@ pub fn build_normalized_scene_with_opts(
                                         sub.bbox = bb;
                                         sub.points = chain;
                                         sub.seg_curvatures.clear();
+                                        sub.projected_arc = None;
                                         ctx.entities.push(sub);
                                     }
                                 }
@@ -5694,6 +5121,7 @@ pub fn build_normalized_scene_with_opts(
         );
     }
 
+    crate::cache_version::check_cancelled()?;
     let mut entities = ctx.entities;
     stitch_collinear_scene_text_tokens(&mut entities);
     let occluded_entities_count = apply_wipeout_occlusion(&mut entities);
@@ -5702,6 +5130,7 @@ pub fn build_normalized_scene_with_opts(
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
+    let spline_errors = ctx.spline_errors.into_iter().map(str::to_owned).collect();
     let dim_samples = ctx.dim_samples;
     let global_dim_ratios: Vec<f64> = dim_samples.iter().map(|s| s.dimlfac).collect();
     let calibrated_scale = crate::compute_calibrated_scale_from_ratios(&global_dim_ratios);
@@ -5762,6 +5191,7 @@ pub fn build_normalized_scene_with_opts(
         depth_truncated_count,
         cycle_refs_count,
         invalid_entities_skipped,
+        spline_errors,
         occluded_entities_count,
         calibrated_scale,
         dim_samples,
@@ -6394,9 +5824,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
         let eb = &scene.entities[ib];
         let (ax, ay) = anchor_xy(ea);
         let (bx, by) = anchor_xy(eb);
-        by.total_cmp(&ay)
-            .then_with(|| ax.total_cmp(&bx))
-            .then_with(|| ea.handle_hex.cmp(&eb.handle_hex))
+        crate::protocol::anchor_order((ax, ay, &ea.handle_hex), (bx, by, &eb.handle_hex))
             .then_with(|| ea.insert_handle_path.cmp(&eb.insert_handle_path))
             .then_with(|| ea.sub_id.cmp(&eb.sub_id))
             .then_with(|| ia.cmp(&ib))
@@ -6439,6 +5867,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
                 rotation_deg: src.rotation_deg,
                 occluded_by_wipeout: src.occluded_by_wipeout,
                 seg_curvatures: Vec::new(),
+                projected_arc: None,
             }
         };
         entities.push(row);
@@ -6459,8 +5888,8 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
         cycle_refs_count: scene.cycle_refs_count,
         invalid_entities_skipped: scene.invalid_entities_skipped,
         occluded_entities_count: scene.occluded_entities_count,
-        degraded: false,
-        degraded_reasons: Vec::new(),
+        degraded: !scene.spline_errors.is_empty(),
+        degraded_reasons: scene.spline_errors.clone(),
         entities,
     })
 }
@@ -9265,7 +8694,7 @@ struct ContourNode {
     pts: Vec<[f64; 2]>,
     bbox: [f64; 4],
     area: f64,
-    is_curved_exact: bool,
+    arc: Option<crate::transform::ProjectedArc>,
     is_convex: bool,
     convex_ccw: bool,
     is_axis_aligned_rect: bool,
@@ -9276,7 +8705,7 @@ impl ContourNode {
         pts: Vec<[f64; 2]>,
         bbox: [f64; 4],
         area: f64,
-        is_curved_exact: bool,
+        arc: Option<crate::transform::ProjectedArc>,
         eps: f64,
     ) -> Self {
         let is_convex = is_strictly_convex_simple_polygon(&pts);
@@ -9300,7 +8729,7 @@ impl ContourNode {
             pts,
             bbox,
             area,
-            is_curved_exact,
+            arc,
             is_convex,
             convex_ccw,
             is_axis_aligned_rect,
@@ -9691,53 +9120,65 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Vec<usi
     depths
 }
 
-/// Union area of a family of contours at a single nesting level `d`, using exact closed-form
-/// Green's Theorem sum whenever curved analytic shapes are pairwise disjoint, and `i_overlay`
-/// `FillRule::NonZero` union otherwise.
-fn union_area_of_level(nodes: &[&ContourNode], eps_len: f64) -> (f64, usize) {
+/// Input points are already posed in the active space. Keep the source axes
+/// until Boolean union, where the scale and the conflicting contours are known.
+type AreaContour = (Vec<[f64; 2]>, Option<f64>, Option<crate::transform::ProjectedArc>);
+
+const AREA_REL_ERROR: f64 = 8e-7;
+const MAX_OVERLAY_CONIC_POINTS: usize = 1_048_576;
+
+/// An inscribed affine n-gon loses the fraction 1 - sin(t)/t <= t²/6,
+/// t = 2π/n. Bound the sum of deficits by a share of the largest known area.
+fn overlay_steps(area_ratio: f64) -> usize {
+    ((TAU * (area_ratio / (6.0 * AREA_REL_ERROR)).sqrt()).ceil() as usize).max(8)
+}
+
+fn overlay_conic(arc: &crate::transform::ProjectedArc, steps: usize) -> Vec<[f64; 2]> {
+    arc.samples(steps, false).map(|(x, y)| [x, y]).collect()
+}
+
+/// Keep analytic areas for every disjoint component, regardless of hole count.
+/// Materialize higher resolution polygons only for the current union operation.
+fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize)> {
     if nodes.is_empty() {
-        return (0.0, 0);
+        return Some((0.0, 0));
     }
     if nodes.len() == 1 {
-        return (nodes[0].area, 1);
+        return Some((nodes[0].area, 1));
     }
-    let has_curved = nodes.iter().any(|n| n.is_curved_exact);
-    if has_curved && nodes.len() <= 64 {
-        let mut any_overlap = false;
-        'chk: for i in 0..nodes.len() {
-            let bi = nodes[i].bbox;
-            let inf_i = [bi[0] - eps_len, bi[1] - eps_len, bi[2] + eps_len, bi[3] + eps_len];
-            for j in (i + 1)..nodes.len() {
-                if boxes_intersect(inf_i, nodes[j].bbox)
-                    && FloatPredicateOverlay::<[f64; 2], i64>::from_subj_and_clip(
-                        &nodes[i].pts,
-                        &nodes[j].pts,
-                    )
-                    .intersects()
-                {
-                    any_overlap = true;
-                    break 'chk;
-                }
-            }
+    let bboxes: Vec<_> = nodes.iter().map(|n| n.bbox).collect();
+    let mut total = 0.0;
+    let mut count = 0;
+    for group in partition_disjoint_bbox_components(&bboxes, 0.0) {
+        if group.len() == 1 {
+            total += nodes[group[0]].area;
+            count += 1;
+            continue;
         }
-        if !any_overlap {
-            let sum: f64 = nodes.iter().map(|n| n.area).sum();
-            return (sum, nodes.len());
-        }
-    }
-    // Normalize every contour to consistent CCW winding so `FillRule::NonZero` computes
-    // exact set union `⋃ P_i` (preventing mirrored/CW blocks from cancelling CCW regions!).
-    let raw: Vec<Vec<[f64; 2]>> = nodes
-        .iter()
-        .map(|n| {
-            let mut pts = n.pts.clone();
+        let max_area = group.iter().map(|&i| nodes[i].area).fold(0.0, f64::max);
+        let conic_area: f64 = group.iter().filter(|&&i| nodes[i].arc.is_some())
+            .map(|&i| nodes[i].area).sum();
+        let steps = overlay_steps(conic_area / max_area);
+        let mut point_budget = MAX_OVERLAY_CONIC_POINTS;
+        let mut raw = Vec::with_capacity(group.len());
+        for index in group {
+            let node = nodes[index];
+            let mut pts = if let Some(arc) = &node.arc {
+                point_budget = point_budget.checked_sub(steps)?;
+                overlay_conic(arc, steps)
+            } else {
+                node.pts.clone()
+            };
             if contour_signed_area(&pts) < 0.0 {
                 pts.reverse();
             }
-            pts
-        })
-        .collect();
-    overlay_area_with_rule(&raw, FillRule::NonZero)
+            raw.push(pts);
+        }
+        let (area, shapes) = overlay_area_with_rule(&raw, FillRule::NonZero);
+        total += area;
+        count += shapes;
+    }
+    Some((total, count))
 }
 
 /// Compute `(net_area, gross_area, outer_shapes_count)` under the W4 T5 contract in local coordinates:
@@ -9753,26 +9194,27 @@ fn union_area_of_level(nodes: &[&ContourNode], eps_len: f64) -> (f64, usize) {
 /// shift each component independently to its own local origin with component-scaled tolerances,
 /// and sum `(net_area, gross_area, shapes_count)` so outlier flyspecks never degrade precision.
 fn strictly_nested_net_and_gross_partitioned(
-    contours: &[(Vec<[f64; 2]>, Option<f64>)],
-) -> (f64, f64, usize) {
+    contours: &[AreaContour],
+) -> (f64, f64, usize, bool) {
     if contours.is_empty() {
-        return (0.0, 0.0, 0);
+        return (0.0, 0.0, 0, false);
     }
     let mut valid_idx: Vec<usize> = Vec::with_capacity(contours.len());
     let mut bboxes: Vec<[f64; 4]> = Vec::with_capacity(contours.len());
-    for (i, (pts, _)) in contours.iter().enumerate() {
+    for (i, (pts, _, arc)) in contours.iter().enumerate() {
         if pts.len() >= 3 {
-            if let Some(bb) = bbox_from_points(pts) {
+            if let Some(bb) = arc.as_ref().and_then(|a| a.bbox())
+                .map(|(x, y, u, v)| [x, y, u, v]).or_else(|| bbox_from_points(pts)) {
                 valid_idx.push(i);
                 bboxes.push(bb);
             }
         }
     }
     if valid_idx.is_empty() {
-        return (0.0, 0.0, 0);
+        return (0.0, 0.0, 0, false);
     }
     let comps = partition_disjoint_bbox_components(&bboxes, 1e-4);
-    let eval_comp = |comp: Vec<usize>| -> (f64, f64, usize) {
+    let eval_comp = |comp: Vec<usize>| -> Option<(f64, f64, usize)> {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -9786,22 +9228,26 @@ fn strictly_nested_net_and_gross_partitioned(
         }
         let diag = (max_x - min_x).hypot(max_y - min_y);
         if !diag.is_finite() || diag <= 0.0 {
-            return (0.0, 0.0, 0);
+            return Some((0.0, 0.0, 0));
         }
         let eps_len = (diag * 1e-6).max(f64::EPSILON * diag * 1024.0);
         let eps_area = eps_len * eps_len;
-        let comp_shifted: Vec<(Vec<[f64; 2]>, Option<f64>)> = comp
+        let comp_shifted: Vec<AreaContour> = comp
             .iter()
             .map(|&ci| {
-                let (ref pts, exact_a) = contours[valid_idx[ci]];
+                let (ref pts, exact_a, mut arc) = contours[valid_idx[ci]];
+                if let Some(a) = &mut arc {
+                    a.center.0 -= min_x;
+                    a.center.1 -= min_y;
+                }
                 let shifted: Vec<[f64; 2]> =
                     pts.iter().map(|&[x, y]| [x - min_x, y - min_y]).collect();
-                (shifted, exact_a)
+                (shifted, exact_a, arc)
             })
             .collect();
         strictly_nested_net_and_gross_local(&comp_shifted, eps_len, eps_area)
     };
-    let results: Vec<(f64, f64, usize)> = if comps.len() >= 2 && contours.len() >= 128 {
+    let results: Vec<Option<(f64, f64, usize)>> = if comps.len() >= 2 && contours.len() >= 128 {
         comps.into_par_iter().map(eval_comp).collect()
     } else {
         comps.into_iter().map(eval_comp).collect()
@@ -9809,19 +9255,20 @@ fn strictly_nested_net_and_gross_partitioned(
     let mut total_net = 0.0_f64;
     let mut total_gross = 0.0_f64;
     let mut total_shapes = 0usize;
-    for (net, gross, cnt) in results {
+    let incomplete = results.iter().any(Option::is_none);
+    for (net, gross, cnt) in results.into_iter().flatten() {
         total_net += net;
         total_gross += gross;
         total_shapes += cnt;
     }
-    (total_net, total_gross, total_shapes)
+    (total_net, total_gross, total_shapes, incomplete)
 }
 
 pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> f64 {
     if rows.is_empty() {
         return 0.0;
     }
-    let mut contours: Vec<(Vec<[f64; 2]>, Option<f64>)> = Vec::with_capacity(rows.len());
+    let mut contours: Vec<AreaContour> = Vec::with_capacity(rows.len());
     for r in rows {
         if !r.area.is_finite()
             || r.area <= 0.0
@@ -9842,23 +9289,23 @@ pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> 
                 [r.bbox[0], r.bbox[3]],
             ]
         };
-        contours.push((pts, Some(r.area)));
+        contours.push((pts, Some(r.area), None));
     }
     strictly_nested_net_and_gross_partitioned(&contours).0
 }
 
 fn strictly_nested_net_and_gross_local(
-    contours: &[(Vec<[f64; 2]>, Option<f64>)],
+    contours: &[AreaContour],
     eps_len: f64,
     eps_area: f64,
-) -> (f64, f64, usize) {
+) -> Option<(f64, f64, usize)> {
     if contours.is_empty() {
-        return (0.0, 0.0, 0);
+        return Some((0.0, 0.0, 0));
     }
     let dedup_eps = (eps_len * 10.0).max(f64::MIN_POSITIVE);
     let mut seen: HashSet<(u128, usize)> = HashSet::with_capacity(contours.len());
     let mut unique: Vec<ContourNode> = Vec::with_capacity(contours.len());
-    for (c, exact_opt) in contours {
+    for (c, exact_opt, arc) in contours {
         if c.len() < 3 {
             continue;
         }
@@ -9870,7 +9317,8 @@ fn strictly_nested_net_and_gross_local(
         if !eff_area.is_finite() || eff_area <= eps_area {
             continue;
         }
-        let Some(bb) = bbox_from_points(c) else {
+        let Some(bb) = arc.as_ref().and_then(|a| a.bbox())
+            .map(|(x, y, u, v)| [x, y, u, v]).or_else(|| bbox_from_points(c)) else {
             continue;
         };
         let sig = canonical_contour_signature(c, dedup_eps);
@@ -9879,13 +9327,13 @@ fn strictly_nested_net_and_gross_local(
                 c.clone(),
                 bb,
                 eff_area,
-                curved_analytic.is_some(),
+                *arc,
                 eps_len,
             ));
         }
     }
     if unique.is_empty() {
-        return (0.0, 0.0, 0);
+        return Some((0.0, 0.0, 0));
     }
 
     let depths = compute_strict_containment_depths(&unique, eps_len);
@@ -9895,20 +9343,20 @@ fn strictly_nested_net_and_gross_local(
         by_depth[d].push(node);
     }
 
-    let (gross_area, outer_cnt) = union_area_of_level(&by_depth[0], eps_len);
+    let (gross_area, outer_cnt) = union_area_of_level(&by_depth[0])?;
     let mut net_area = gross_area;
     for (d, level) in by_depth.iter().enumerate().skip(1) {
         if level.is_empty() {
             continue;
         }
-        let (u_d, _) = union_area_of_level(level, eps_len);
+        let (u_d, _) = union_area_of_level(level)?;
         if d % 2 == 1 {
             net_area -= u_d;
         } else {
             net_area += u_d;
         }
     }
-    (net_area.max(0.0), gross_area.max(0.0), outer_cnt)
+    Some((net_area.max(0.0), gross_area.max(0.0), outer_cnt))
 }
 
 #[cfg(test)]
@@ -9936,16 +9384,17 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
     let diag = (max_x - ox).hypot(max_y - oy);
     let eps_len = (diag * 1e-6).max(f64::EPSILON * diag * 1024.0);
     let eps_area = eps_len * eps_len;
-    let shifted: Vec<(Vec<[f64; 2]>, Option<f64>)> = contours
+    let shifted: Vec<AreaContour> = contours
         .iter()
         .map(|c| {
             (
                 c.iter().map(|&[x, y]| [x - ox, y - oy]).collect(),
                 None,
+                None,
             )
         })
         .collect();
-    let (net, _gross, cnt) = strictly_nested_net_and_gross_local(&shifted, eps_len, eps_area);
+    let (net, _gross, cnt) = strictly_nested_net_and_gross_local(&shifted, eps_len, eps_area).unwrap();
     (net, cnt)
 }
 
@@ -10003,6 +9452,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
         exact_area: Option<f64>,
         exact_perim: Option<f64>,
         exact_bbox: Option<[f64; 4]>,
+        arc: Option<crate::transform::ProjectedArc>,
     }
 
     #[derive(Default)]
@@ -10114,6 +9564,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                             exact_area,
                             exact_perim,
                             exact_bbox,
+                            arc: ent.projected_arc.as_deref().copied(),
                         });
                 }
             }
@@ -10160,9 +9611,9 @@ pub(crate) fn compute_closed_loops_with_all_opts(
     let mut gap_snapped_count = 0usize;
     let gap_tol_applied = gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0);
     let mut by_layer_net_area: HashMap<String, f64> = HashMap::new();
-    let mut any_incomplete = scene.truncated;
-    let mut any_area_degraded = false;
-    let mut degraded_reasons: Vec<String> = Vec::new();
+    let mut any_incomplete = scene.truncated || !scene.spline_errors.is_empty();
+    let mut any_area_degraded = !scene.spline_errors.is_empty();
+    let mut degraded_reasons = scene.spline_errors.clone();
 
     let mut text_hs: Vec<f64> = scene
         .entities
@@ -10380,9 +9831,9 @@ pub(crate) fn compute_closed_loops_with_all_opts(
             }
         }
 
-        let mut all_overlay_inputs: Vec<(Vec<[f64; 2]>, Option<f64>)> =
+        let mut all_overlay_inputs: Vec<AreaContour> =
             Vec::with_capacity(bucket.closed_contours.len() + stitched_world.len());
-        let mut by_layer_inputs: HashMap<String, Vec<(Vec<[f64; 2]>, Option<f64>)>> = HashMap::new();
+        let mut by_layer_inputs: HashMap<String, Vec<AreaContour>> = HashMap::new();
 
         struct RawLoopWorld {
             pts_world: Vec<[f64; 2]>,
@@ -10441,11 +9892,11 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                     .exact_perim
                     .map(|p| p * scale)
                     .unwrap_or_else(|| polyline_perimeter(&self_shifted, true));
-                all_overlay_inputs.push((ci.pts.clone(), exact_space_area));
+                all_overlay_inputs.push((ci.pts.clone(), exact_space_area, ci.arc));
                 by_layer_inputs
                     .entry(ci.layer.to_ascii_lowercase())
                     .or_default()
-                    .push((ci.pts.clone(), exact_space_area));
+                    .push((ci.pts.clone(), exact_space_area, ci.arc));
                 raw_loops.push(RawLoopWorld {
                     pts_world: ci.pts,
                     layer: ci.layer,
@@ -10476,11 +9927,11 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                     }
                     let mut shape_net_area = contour_signed_area(outer_local).abs();
                     let ly_key = ci.layer.to_ascii_lowercase();
-                    all_overlay_inputs.push((outer_world.clone(), None));
+                    all_overlay_inputs.push((outer_world.clone(), None, None));
                     by_layer_inputs
                         .entry(ly_key.clone())
                         .or_default()
-                        .push((outer_world.clone(), None));
+                        .push((outer_world.clone(), None, None));
                     for hole_local in &shape[1..] {
                         if hole_local.len() >= 3 {
                             let ha = contour_signed_area(hole_local).abs();
@@ -10490,11 +9941,11 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                                     .iter()
                                     .map(|&[x, y]| [x + ci_ox, y + ci_oy])
                                     .collect();
-                                all_overlay_inputs.push((hole_world.clone(), None));
+                                all_overlay_inputs.push((hole_world.clone(), None, None));
                                 by_layer_inputs
                                     .entry(ly_key.clone())
                                     .or_default()
-                                    .push((hole_world, None));
+                                    .push((hole_world, None, None));
                             }
                         }
                     }
@@ -10534,11 +9985,11 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                 let perim_space = cyc
                     .exact_perim
                     .unwrap_or_else(|| polyline_perimeter(&cyc_shifted, true));
-                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area));
+                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area, None));
                 by_layer_inputs
                     .entry(ly.to_ascii_lowercase())
                     .or_default()
-                    .push((pts_world.clone(), cyc.exact_area));
+                    .push((pts_world.clone(), cyc.exact_area, None));
                 raw_loops.push(RawLoopWorld {
                     pts_world,
                     layer: ly,
@@ -10550,7 +10001,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
             }
         }
 
-        let (net_space, gross_space, shapes_cnt) =
+        let (net_space, gross_space, shapes_cnt, mut incomplete) =
             strictly_nested_net_and_gross_partitioned(&all_overlay_inputs);
         let world_net = net_space * inv_scale2;
         if world_net > 0.0 {
@@ -10569,24 +10020,26 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                 }
             }
         } else if by_layer_inputs.len() >= 2 && all_overlay_inputs.len() >= 128 {
-            let mut layer_entries: Vec<(String, Vec<(Vec<[f64; 2]>, Option<f64>)>)> =
+            let mut layer_entries: Vec<(String, Vec<AreaContour>)> =
                 by_layer_inputs.into_iter().collect();
             layer_entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let layer_nets: Vec<(String, f64)> = layer_entries
+            let layer_nets: Vec<(String, f64, bool)> = layer_entries
                 .into_par_iter()
                 .map(|(ly_key, ly_contours)| {
-                    let (ly_net, _, _) = strictly_nested_net_and_gross_partitioned(&ly_contours);
-                    (ly_key, ly_net * inv_scale2)
+                    let (ly_net, _, _, partial) = strictly_nested_net_and_gross_partitioned(&ly_contours);
+                    (ly_key, ly_net * inv_scale2, partial)
                 })
                 .collect();
-            for (ly_key, world_ly) in layer_nets {
+            for (ly_key, world_ly, partial) in layer_nets {
+                incomplete |= partial;
                 if world_ly > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
                 }
             }
         } else {
             for (ly_key, ly_contours) in by_layer_inputs {
-                let (ly_net, _, _) = strictly_nested_net_and_gross_partitioned(&ly_contours);
+                let (ly_net, _, _, partial) = strictly_nested_net_and_gross_partitioned(&ly_contours);
+                incomplete |= partial;
                 let world_ly = ly_net * inv_scale2;
                 if world_ly > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
@@ -10594,6 +10047,11 @@ pub(crate) fn compute_closed_loops_with_all_opts(
             }
         }
 
+        if incomplete {
+            any_incomplete = true;
+            any_area_degraded = true;
+            degraded_reasons.push("conic_overlay_point_budget".into());
+        }
         // Deduplicate loop rows within this space using per-loop scale-adaptive canonical congruence!
         let mut seen_sigs: HashSet<(u128, usize)> = HashSet::with_capacity(raw_loops.len());
         for rl in raw_loops {
@@ -11356,7 +10814,7 @@ fn compute_clipped_model_region(
                 c,
                 bb,
                 eff_area,
-                curved_analytic.is_some(),
+                None,
                 eps_len,
             ));
         }
@@ -11498,7 +10956,7 @@ pub fn compute_paperspace_measure_breakdown(
             }
         }
         if ent.length.is_finite() && ent.length > 0.0 {
-            paper_linear_length += ent.length;
+            paper_linear_length += norm_bb.map_or(ent.length, |nb| length_in_rect(ent, nb));
         }
         paper_only_entities.push(ent.clone());
     }
@@ -11531,6 +10989,7 @@ pub fn compute_paperspace_measure_breakdown(
         depth_truncated_count: scene_ps.depth_truncated_count,
         cycle_refs_count: scene_ps.cycle_refs_count,
         invalid_entities_skipped: scene_ps.invalid_entities_skipped,
+        spline_errors: scene_ps.spline_errors.clone(),
         occluded_entities_count: scene_ps.occluded_entities_count,
         calibrated_scale: None,
         dim_samples: Vec::new(),
@@ -12672,19 +12131,28 @@ mod tests {
         let make_slot = |name: &str, est_bytes: usize| -> CachedSceneSlot {
             let scene = build_normalized_scene(&CadDocument::new(), "Model", &[]).unwrap();
             CachedSceneSlot {
-                path: name.to_string(),
-                layout: "Model".to_string(),
-                auto_rotate: true,
-                xref_policy_tag: String::new(),
-                dev: 1,
-                ino: 42,
-                size: 100,
-                mtime_ns: 1,
-                content_hash: Some([0x1111, 0x2222]),
+                key: SceneKey {
+                    path: name.to_string(),
+                    layout: "Model".to_string(),
+                    auto_rotate: true,
+                    policy: crate::fidelity_ext::XrefSandboxPolicy::Disabled,
+                },
+                version: FileVersion::sample(42),
+                dependencies: std::sync::Arc::default(),
                 est_bytes,
                 scene: std::sync::Arc::new(scene),
             }
         };
+
+        let mut lazy = SceneLruCache::new();
+        lazy.insert_with_budget(make_slot("cached", 40), 100);
+        let held = std::sync::Arc::clone(&lazy.slots[0].scene);
+        assert!(lazy.charge(&held, 60, 100).is_none());
+        assert_eq!(lazy.total_bytes(), 100);
+        assert!(lazy.charge(&held, 1, 100).is_some());
+        lazy.insert_with_budget(make_slot("cached", 40), 100);
+        assert!(lazy.charge(&held, 100, 100).is_none());
+        assert_eq!(lazy.total_bytes(), 40);
 
         let budget = 100;
         let mut cache = SceneLruCache::new();
@@ -12696,31 +12164,25 @@ mod tests {
         // Inserting 45 bytes exceeds 100-byte budget -> evicts LRU ("a")
         let evicted = cache.insert_with_budget(make_slot("c", 45), budget);
         assert_eq!(evicted.len(), 1);
-        assert_eq!(evicted[0].path, "a");
+        assert_eq!(evicted[0].key.path, "a");
         assert_eq!(cache.slots.len(), 2);
         assert_eq!(cache.total_bytes(), 90);
 
         // Mega scene exceeding budget must NOT reside in the global cache
         let evicted_mega = cache.insert_with_budget(make_slot("mega", 180), budget);
         assert_eq!(evicted_mega.len(), 1);
-        assert_eq!(evicted_mega[0].path, "mega");
+        assert_eq!(evicted_mega[0].key.path, "mega");
         assert_eq!(cache.slots.len(), 2);
         assert!(cache.total_bytes() <= budget);
 
         // L1 stat hit, L2 CAS utime immunity, and L2 content-change invalidation
-        assert!(cache
-            .get_matching("b", "Model", true, "", 1, 42, 100, 1, || None)
-            .is_some());
-        assert!(cache
-            .get_matching("b", "Model", true, "", 1, 42, 100, 2, || Some([0x1111, 0x2222]))
-            .is_some());
-        assert!(cache
-            .get_matching("b", "Model", true, "", 1, 43, 100, 3, || Some([0x9999, 0x2222]))
-            .is_none());
+        let b = make_slot("b", 45);
+        assert!(cache.get_matching(&b.key, FileVersion::sample(42)).is_some());
+        assert!(cache.get_matching(&b.key, FileVersion::sample(43)).is_none());
 
         // Budget == 0 disables caching and drains existing entries
         let evicted_zero = cache.insert_with_budget(make_slot("z", 10), 0);
-        assert_eq!(evicted_zero.len(), 1);
+        assert_eq!(evicted_zero.iter().map(|s| s.key.path.as_str()).collect::<Vec<_>>(), ["c", "b", "z"]);
         assert!(cache.slots.is_empty());
     }
 
@@ -12796,6 +12258,50 @@ mod tests {
             }),
             "expected slanted single-char MTEXT to stitch into 784.000 in SceneIR"
         );
+    }
+
+    #[test]
+    fn conic_overlay_disjoint_holes_and_nested_islands() {
+        for count in [2, 64, 65] {
+            let mut doc = CadDocument::new();
+            let mut border = LwPolyline::new();
+            border.is_closed = true;
+            for (x, y) in [(0., 0.), (250., 0.), (250., 250.), (0., 250.)] {
+                border.vertices.push(acadrust::entities::LwVertex::new(Vector2::new(x, y)));
+            }
+            doc.add_entity(EntityType::LwPolyline(border)).unwrap();
+            for i in 0..count {
+                let (x, y) = (15.0 + 25.0 * f64::from(i % 9), 15.0 + 25.0 * f64::from(i / 9));
+                doc.add_entity(EntityType::Circle(Circle::from_coords(x, y, 0., 10.))).unwrap();
+            }
+            let mut expected = 62_500.0 - f64::from(count) * 100.0 * PI;
+            if count == 2 {
+                for x in [15., 40.] {
+                    doc.add_entity(EntityType::Circle(Circle::from_coords(x, 15., 0., 5.))).unwrap();
+                }
+                expected += 50. * PI;
+            }
+            let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+            let sum = compute_closed_loops_with_gap_tol(&scene, &[], None, None);
+            assert!(!sum.degraded);
+            assert!((sum.total_net_area.unwrap() - expected).abs() < 1e-8, "{count} holes");
+            assert_eq!(sum.total_gross_area, Some(62_500.0));
+        }
+    }
+
+    #[test]
+    fn conic_overlay_translated_tangent_and_overlap() {
+        let ox = 22_500_123.456;
+        for (dx, expected) in [(200., 2. * PI), (100., 4. * PI / 3. + 3f64.sqrt() / 2.)] {
+            let mut doc = CadDocument::new();
+            for x in [ox, ox + dx] {
+                doc.add_entity(EntityType::Circle(Circle::from_coords(x, -ox, 0., 100.))).unwrap();
+            }
+            let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+            let sum = compute_closed_loops_with_gap_tol(&scene, &[], None, None);
+            assert!(!sum.degraded);
+            assert!((sum.total_net_area.unwrap() / 10000. / expected - 1.).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -13224,7 +12730,7 @@ mod tests {
         let make = |pts: Vec<[f64; 2]>| {
             let bb = bbox_from_points(&pts).unwrap();
             let a = contour_signed_area(&pts).abs();
-            ContourNode::new(pts, bb, a, false, 1e-4)
+            ContourNode::new(pts, bb, a, None, 1e-4)
         };
 
         let outer_c = make(c_poly);

@@ -678,6 +678,13 @@ fn same_target_path(input: &Path, output: &Path) -> bool {
     if input == output {
         return true;
     }
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (input.metadata(), output.metadata()) {
+        use std::os::unix::fs::MetadataExt;
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            return true;
+        }
+    }
     let Ok(in_canon) = input.canonicalize() else {
         return false;
     };
@@ -759,14 +766,12 @@ fn add_entity_in_target_layout(
     doc: &mut CadDocument,
     entity: EntityType,
     raw_layout: &str,
-) -> Result<(), String> {
+) -> Result<acadrust::Handle, String> {
     if raw_layout.eq_ignore_ascii_case("Model") {
         doc.add_entity(entity)
-            .map(|_| ())
             .map_err(|e| format!("Failed adding entity to ModelSpace: {e}"))
     } else {
         doc.add_entity_to_layout(entity, raw_layout)
-            .map(|_| ())
             .map_err(|e| format!("Failed adding entity to layout '{raw_layout}': {e}"))
     }
 }
@@ -778,7 +783,7 @@ fn add_revcloud_callout(
     text_style: &str,
     bbox: (f64, f64, f64, f64),
     note: &CalloutPlacement,
-) -> Result<(), String> {
+) -> Result<[acadrust::Handle; 3], String> {
     if !note.cloud_x.is_finite()
         || !note.cloud_y.is_finite()
         || !note.text_x.is_finite()
@@ -802,7 +807,7 @@ fn add_revcloud_callout(
         let vy = note.cloud_y + r * theta.sin();
         cloud.add_point_with_bulge(Vector2::new(vx, vy), REVCLOUD_BULGE);
     }
-    add_entity_in_target_layout(doc, EntityType::LwPolyline(cloud), raw_layout)?;
+    let cloud_h = add_entity_in_target_layout(doc, EntityType::LwPolyline(cloud), raw_layout)?;
 
     // Leader line from cloud perimeter facing staggered text endpoint (text_x, text_y)
     let dx = note.text_x - note.cloud_x;
@@ -820,7 +825,7 @@ fn add_revcloud_callout(
     let mut leader = Line::from_coords(edge_x, edge_y, 0.0, note.text_x, note.text_y, 0.0);
     leader.common.layer = layer.to_string();
     leader.common.color = color;
-    add_entity_in_target_layout(doc, EntityType::Line(leader), raw_layout)?;
+    let leader_h = add_entity_in_target_layout(doc, EntityType::Line(leader), raw_layout)?;
 
     let msg_line = sanitize_dxf_single_line(&note.message);
     let mut label =
@@ -828,9 +833,8 @@ fn add_revcloud_callout(
     label.common.layer = layer.to_string();
     label.common.color = color;
     label.style = text_style.to_string();
-    add_entity_in_target_layout(doc, EntityType::Text(label), raw_layout)?;
-
-    Ok(())
+    let label_h = add_entity_in_target_layout(doc, EntityType::Text(label), raw_layout)?;
+    Ok([cloud_h, leader_h, label_h])
 }
 
 fn coord_near_bbox(x: f64, y: f64, bbox: (f64, f64, f64, f64), span: f64) -> bool {
@@ -1085,6 +1089,167 @@ pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>)
     (total_omitted, warnings)
 }
 
+/// Compare the document after intentional changes with a fresh, uncached read.
+/// Do not use entity counts alone: losing XDATA can leave counts unchanged.
+fn writeback_differences(expected: &CadDocument, actual: &CadDocument) -> Vec<String> {
+    let mut issues = Vec::new();
+    if expected.version != actual.version {
+        issues.push(format!("version({:?}->{:?})", expected.version, actual.version));
+    }
+    if expected.header.insertion_units != actual.header.insertion_units {
+        issues.push("insertion_units".into());
+    }
+    let layouts = crate::collect_layouts(actual);
+    if crate::collect_layouts(expected).iter().any(|(name, _)| {
+        !layouts.iter().any(|(out, _)| out.eq_ignore_ascii_case(name))
+    }) {
+        issues.push("layouts".into());
+    }
+    if expected.layers.iter().any(|l| !actual.layers.contains(&l.name)) {
+        issues.push("layers".into());
+    }
+    if expected.app_ids.iter().any(|a| !actual.app_ids.contains(&a.name)) {
+        issues.push("appids".into());
+    }
+    if expected.dim_styles.iter().any(|s| !actual.dim_styles.contains(&s.name)) {
+        issues.push("dim_styles".into());
+    }
+    let mut blocks = 0usize;
+    let mut xrefs = 0usize;
+    for br in expected.block_records.iter() {
+        let Some(saved) = actual.block_records.get(&br.name) else {
+            blocks += 1;
+            continue;
+        };
+        if br.xref_path != saved.xref_path
+            || br.flags.is_xref != saved.flags.is_xref
+            || br.flags.is_xref_overlay != saved.flags.is_xref_overlay
+        {
+            xrefs += 1;
+        }
+    }
+    let mut changed = 0usize;
+    let mut xdata = 0usize;
+    let mut dstyle = 0usize;
+    for e in expected.entities() {
+        let Some(saved) = actual.get_entity(e.common().handle) else {
+            changed += 1;
+            continue;
+        };
+        if crate::dxftype_name(e) != crate::dxftype_name(saved)
+            || e.common().layer != saved.common().layer
+        {
+            changed += 1;
+        }
+        let data = &e.common().extended_data;
+        let dest = &saved.common().extended_data;
+        if data.records().iter().any(|r| dest.get_record(&r.application_name) != Some(r)) {
+            xdata += 1;
+        }
+        if let (EntityType::Dimension(a), EntityType::Dimension(b)) = (e, saved) {
+            if a.base().style_name != b.base().style_name
+                || crate::dimensions_scale::resolve_dim_style_overrides(expected, a)
+                    != crate::dimensions_scale::resolve_dim_style_overrides(actual, b)
+            {
+                dstyle += 1;
+            }
+        }
+    }
+    for (name, count) in [
+        ("blocks", blocks), ("xrefs", xrefs), ("entities", changed),
+        ("xdata", xdata), ("dstyle", dstyle),
+    ] {
+        if count > 0 {
+            issues.push(format!("{name}({count})"));
+        }
+    }
+    issues
+}
+
+/// Verify all three generated entities and the layout where they were written.
+fn verify_review_entities(
+    expected: &CadDocument,
+    reread: &CadDocument,
+    handles: &[acadrust::Handle],
+    layer: &str,
+    layout: &str,
+) -> Result<(), String> {
+    let layouts = crate::collect_layouts(reread);
+    let Some((_, record)) = layouts.iter().find(|(name, _)| name.eq_ignore_ascii_case(layout)) else {
+        return Err("Annotated layout missing on readback".into());
+    };
+    if !reread.layers.contains(layer) {
+        return Err("Review layer missing on readback".into());
+    }
+    let close = |a: f64, b: f64| (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0);
+    let near = |a: Vector3, b: Vector3| close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z);
+    for &handle in handles {
+        let Some(entity) = reread.get_entity(handle) else {
+            return Err("Review entity missing on readback".into());
+        };
+        let valid = match (expected.get_entity(handle), entity) {
+            (Some(EntityType::Text(a)), EntityType::Text(b)) => {
+                a.value == b.value && near(a.insertion_point, b.insertion_point) && close(a.height, b.height)
+            }
+            (Some(EntityType::Line(a)), EntityType::Line(b)) => near(a.start, b.start) && near(a.end, b.end),
+            (Some(EntityType::LwPolyline(a)), EntityType::LwPolyline(b)) => {
+                a.is_closed == b.is_closed && a.vertices.len() == b.vertices.len()
+                    && a.vertices.iter().zip(&b.vertices).all(|(p, q)| {
+                        close(p.location.x, q.location.x) && close(p.location.y, q.location.y) && close(p.bulge, q.bulge)
+                    })
+            }
+            _ => false,
+        };
+        if !valid || entity.common().layer != layer || entity.common().owner_handle != *record {
+            return Err(format!("Review entity readback mismatch at handle {handle}"));
+        }
+    }
+    Ok(())
+}
+
+fn publish_annotation(
+    source: &Path,
+    version: crate::cache_version::FileVersion,
+    target: &Path,
+    is_dwg: bool,
+    write: impl FnOnce(&mut std::io::BufWriter<&mut fs::File>) -> Result<(), String>,
+    verify: impl FnOnce(&CadDocument) -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::cache_version::{check_cancelled, FileVersion};
+    use std::io::Write;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("Annotation directory: {e}"))?;
+    check_cancelled()?;
+    let mut tmp = tempfile::Builder::new().prefix(".cad-review-")
+        .suffix(if is_dwg { ".dwg" } else { ".dxf" }).tempfile_in(parent)
+        .map_err(|e| format!("Annotation temporary file: {e}"))?;
+    {
+        let mut writer = std::io::BufWriter::new(tmp.as_file_mut());
+        write(&mut writer)?;
+        writer.flush().map_err(|e| format!("Annotation flush: {e}"))?;
+    }
+    check_cancelled()?;
+    tmp.as_file().sync_all().map_err(|e| format!("Annotation sync: {e}"))?;
+    let path = tmp.into_temp_path();
+    {
+        let (reread, probe) = crate::load_cad_doc(&path)
+            .map_err(|e| format!("Annotation readback failed: {e}"))?;
+        if probe.recovered_errors > 0 || probe.skipped_records > 0 || probe.invalid_entities > 0 {
+            return Err(format!(
+                "Annotation readback failed (recovered={}, skipped={}, invalid={})",
+                probe.recovered_errors, probe.skipped_records, probe.invalid_entities
+            ));
+        }
+        verify(&reread)?;
+    }
+    check_cancelled()?;
+    if !version.same_content(FileVersion::read(source, None)?) || same_target_path(source, target) {
+        return Err("InputChanged: original drawing changed during annotation".into());
+    }
+    check_cancelled()?;
+    path.persist(target).map_err(|e| format!("Annotation replace failed: {}", e.error))
+}
+
 pub fn annotate_review_dxf_rs(
     input_path: &str,
     out_dxf_path: &str,
@@ -1159,6 +1324,7 @@ pub fn annotate_review_dxf_with_full_opts(
         .map(|s| s.eq_ignore_ascii_case("dwg"))
         .unwrap_or(false);
 
+    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
     let (doc_arc, probe, _) = load_cached_doc(in_p)?;
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
     let mut doc = (*doc_arc).clone();
@@ -1291,25 +1457,18 @@ pub fn annotate_review_dxf_with_full_opts(
 
     stagger_overlapping_callouts(&mut placements, robust_bbox);
     let text_style = pick_text_style(&doc);
+    let mut review_handles = Vec::new();
     for p in &placements {
-        add_revcloud_callout(&mut doc, &raw_layout, &target_layer, &text_style, robust_bbox, p)?;
+        crate::cache_version::check_cancelled()?;
+        review_handles.extend(add_revcloud_callout(
+            &mut doc, &raw_layout, &target_layer, &text_style, robust_bbox, p,
+        )?);
     }
 
-    if let Some(parent) = out_p.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create output directory: {e}"))?;
-        }
-    }
-
-    let mut degraded = false;
     let mut degraded_reasons: Vec<String> = Vec::new();
     crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
-    if !degraded_reasons.is_empty() {
-        degraded = true;
-    }
 
-    let (omitted_arch_records, write_warnings) = if is_dwg_out {
+    let (omitted_arch_records, mut write_warnings) = if is_dwg_out {
         let has_non_ascii_note = !target_layer.is_ascii()
             || placements.iter().any(|p| !p.message.is_ascii());
         let needs_version_upgrade = doc.version == DxfVersion::Unknown
@@ -1348,21 +1507,7 @@ pub fn annotate_review_dxf_with_full_opts(
             (0, Vec::new())
         };
         if !loss_reasons.is_empty() {
-            degraded = true;
             degraded_reasons.extend(loss_reasons);
-        }
-        if let Err(e) = DwgWriter::write_to_file(out_p, &doc) {
-            let _ = fs::remove_file(out_p);
-            if !allow_lossy_dwg {
-                return Err(format!(
-                    "LOSSY_DWG_WRITE_REFUSED: native lossless DWG write failed for '{}' ({orig_version:?}: {e}). Write to a .dxf output path instead or pass --allow-lossy-dwg.",
-                    out_p.display()
-                ));
-            }
-            return Err(format!(
-                "Failed to write annotated DWG '{}': {e}",
-                out_p.display()
-            ));
         }
         (omitted_cnt, warnings)
     } else {
@@ -1380,14 +1525,64 @@ pub fn annotate_review_dxf_with_full_opts(
                 omitted_count - 20
             ));
         }
-        if let Err(e) = writer.write_to_file(out_p) {
-            let _ = fs::remove_file(out_p);
-            return Err(format!("Failed to write annotated DXF '{}': {e}", out_p.display()));
-        }
         (omitted_count, warnings)
     };
 
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(Path::new(input_path)));
+    if !is_dwg_out && doc.version != orig_version {
+        write_warnings.push(format!("dxf_version_upgrade({orig_version:?}->{:?})", doc.version));
+    }
+    if !is_dwg_out && omitted_arch_records > 0 {
+        degraded_reasons.push(format!("dxf_omitted_custom_records({omitted_arch_records})"));
+    }
+    if is_dwg_out {
+        let diagnostics = DwgWriter::write_diagnostics(&doc);
+        if !diagnostics.is_empty() {
+            degraded_reasons.push(format!("dwg_write_diagnostics({})", diagnostics.len()));
+            write_warnings.extend(diagnostics.iter().take(20)
+                .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)));
+        }
+    }
+    let target_layout = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(in_p))
+        .decode_text(&raw_layout, "");
+    publish_annotation(in_p, source_version, out_p, is_dwg_out, |file| {
+        if is_dwg_out {
+            DwgWriter::write_to_writer(file, &doc).map_err(|e| format!("DWG writer: {e}"))
+        } else {
+            DxfWriter::new(&doc).write_to_writer(file).map_err(|e| format!("DXF writer: {e}"))
+        }
+    }, |reread| {
+        verify_review_entities(&doc, reread, &review_handles, &target_layer, &raw_layout)?;
+        if !xref_status.is_empty() {
+            let saved_refs = crate::fidelity_ext::collect_xref_status_rs(reread, out_p);
+            let changed_refs = xref_status.iter().filter(|a| {
+                !saved_refs.iter().any(|b| {
+                    a.block_name == b.block_name && a.resolved_path == b.resolved_path
+                        && a.blocked_by_sandbox == b.blocked_by_sandbox
+                })
+            }).count();
+            if changed_refs > 0 {
+                degraded_reasons.push(format!("writeback_xref_resolution_changed({changed_refs})"));
+            }
+        }
+        let issues = writeback_differences(&doc, reread);
+        if !issues.is_empty() {
+            if is_dwg_out && !allow_lossy_dwg {
+                return Err(format!("Readback would lose {}", issues.join(", ")));
+            }
+            degraded_reasons.push("writeback_metadata_changed".into());
+            write_warnings.extend(issues);
+        }
+        Ok(())
+    }).map_err(|e| {
+        if is_dwg_out && !allow_lossy_dwg && (e.starts_with("DWG writer")
+            || e.starts_with("Readback") || e.starts_with("Review ")
+            || e.starts_with("Annotated layout") || e.starts_with("Annotation readback"))
+        {
+            format!("LOSSY_DWG_WRITE_REFUSED: {e}")
+        } else {
+            e
+        }
+    })?;
     Ok(AnnotateReviewOutcome {
         ok: true,
         input_path: input_path.to_string(),
@@ -1395,10 +1590,10 @@ pub fn annotate_review_dxf_with_full_opts(
         layer: target_layer,
         annotations_added: placements.len(),
         audit_anomalies_added,
-        target_layout: decode_ctx.decode_text(&raw_layout, ""),
+        target_layout,
         omitted_arch_records,
         write_warnings,
-        degraded,
+        degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
     })
 }
@@ -1565,6 +1760,118 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.code == "MISSING_DESIGN_NOTES" && f.severity == "info"));
+    }
+
+    #[test]
+    fn writeback_rejects_incomplete_data_cancel_and_input_change_without_publishing() {
+        use crate::cache_version::FileVersion;
+        use std::io::Write;
+        use std::sync::{atomic::AtomicBool, Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("source.dxf");
+        let output = dir.path().join("previous.dxf");
+        let doc = CadDocument::new();
+        DxfWriter::new(&doc).write_to_file(&input).unwrap();
+        fs::write(&output, b"existing").unwrap();
+        let original = fs::read(&input).unwrap();
+        let version = FileVersion::read(&input, None).unwrap();
+
+        for mode in ["partial", "invalid", "mismatch", "cancelled", "revised"] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let result = crate::mcp_stdio::with_request(Some(cancel.clone()), || {
+                publish_annotation(&input, version, &output, false, |writer| {
+                    if mode == "partial" || mode == "invalid" {
+                        writer.write_all(b"broken").unwrap();
+                        if mode == "partial" {
+                            return Err("interrupted write".into());
+                        }
+                        return Ok(());
+                    }
+                    DxfWriter::new(&doc).write_to_writer(writer).map_err(|e| e.to_string())
+                }, |_| {
+                    match mode {
+                        "mismatch" => return Err("readback mismatch".into()),
+                        "cancelled" => cancel.store(true, Ordering::Release),
+                        "revised" => fs::write(&input, b"updated externally").unwrap(),
+                        _ => panic!("unreadable data reached verification"),
+                    }
+                    Ok(())
+                })
+            });
+            let message = result.unwrap_err();
+            if mode == "cancelled" {
+                assert!(message.starts_with("Cancelled"));
+            }
+            if mode == "revised" {
+                assert!(message.starts_with("InputChanged"));
+            } else {
+                assert_eq!(fs::read(&input).unwrap(), original);
+            }
+            assert_eq!(fs::read(&output).unwrap(), b"existing");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn writeback_reports_xdata_dstyle_units_and_blocks() {
+        use acadrust::entities::{Dimension, DimensionAligned};
+        use acadrust::tables::{AppId, BlockRecord};
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let mut expected = CadDocument::new();
+        let mut dim = DimensionAligned::default();
+        let mut data = ExtendedDataRecord::new("ACAD");
+        for value in [
+            XDataValue::String("DSTYLE".into()),
+            XDataValue::ControlString("{".into()),
+            XDataValue::Integer16(144),
+            XDataValue::Real(27.0),
+            XDataValue::ControlString("}".into()),
+        ] {
+            data.add_value(value);
+        }
+        dim.base.common.extended_data.add_record(data);
+        let handle = expected.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim)))).unwrap();
+        let mut actual = expected.clone();
+        assert!(writeback_differences(&expected, &actual).is_empty());
+        actual.get_entity_mut(handle).unwrap().common_mut().extended_data.remove_record("ACAD");
+        expected.app_ids.add(AppId::new("REVIEW_METADATA")).unwrap();
+        expected.block_records.add(BlockRecord::new("NESTED")).unwrap();
+        expected.header.insertion_units = actual.header.insertion_units + 1;
+        let issues = writeback_differences(&expected, &actual);
+        for tag in ["insertion_units", "appids", "blocks(1)", "xdata(1)", "dstyle(1)"] {
+            assert!(issues.iter().any(|s| s == tag), "{issues:?}");
+        }
+    }
+
+    #[test]
+    fn writeback_dwg_lossy_opt_in_and_repeated_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("legacy.dwg");
+        let output = dir.path().join("review.dwg");
+        let second = dir.path().join("second.dxf");
+        let mut doc = CadDocument::with_version(DxfVersion::AC1018);
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 15., 0.))).unwrap();
+        DwgWriter::write_to_file(&input, &doc).unwrap();
+        let old = fs::read(&input).unwrap();
+        fs::write(&output, b"previous result").unwrap();
+        let notes = [ReviewAnnotation {
+            x: 1., y: 2., message: "复核".into(), radius: None, severity: None,
+        }];
+        let save = |source: &Path, target: &Path, lossy| {
+            annotate_review_dxf_with_full_opts(
+                source.to_str().unwrap(), target.to_str().unwrap(), &notes, false,
+                None, "Model", false, lossy,
+            )
+        };
+        assert!(save(&input, &output, false).unwrap_err().contains("LOSSY_DWG_WRITE_REFUSED"));
+        assert_eq!(fs::read(&output).unwrap(), b"previous result");
+        let report = save(&input, &output, true).unwrap();
+        assert!(report.degraded && report.degraded_reasons.iter().any(|s| s.contains("dwg_version_upgrade")));
+        save(&output, &second, false).unwrap();
+        let reread = DxfReader::from_file(&second).unwrap().read().unwrap();
+        assert_eq!(reread.entities().filter(|e| matches!(e, EntityType::Text(t) if t.value == "复核")).count(), 2);
+        assert_eq!(fs::read(&input).unwrap(), old);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]

@@ -34,7 +34,23 @@ pub(crate) struct MergedTableLayout {
     owner: Vec<Vec<usize>>, // usize::MAX = unmerged
 }
 
+pub(crate) const MAX_TABLE_LAYOUT_CELLS: usize = 2_000_000;
+
 impl MergedTableLayout {
+    /// Use the span for the anchor and preserve any distinct text stored in covered cells.
+    pub(crate) fn cell_bounds(&self, r: usize, c: usize, project: impl Fn(f64, f64) -> (f64, f64)) -> [f64; 4] {
+        let (left, top, right, bottom) = self.anchor_rect(r, c)
+            .unwrap_or_else(|| (self.xs[c], self.ys[r], self.xs[c + 1], self.ys[r + 1]));
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+            let (x, y) = self.to_world(x, y);
+            let (x, y) = project(x, y);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        b
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_table(tb: &Table) -> Option<Self> {
         Self::from_table_with_doc(None, tb)
     }
@@ -116,7 +132,6 @@ impl MergedTableLayout {
         }
 
         // Guard against hostile sparse ACAD_TABLE claiming e.g. 10_000 x 10_000 cells (800 MiB+ OOM).
-        const MAX_TABLE_LAYOUT_CELLS: usize = 2_000_000;
         if n_rows.saturating_mul(n_cols) > MAX_TABLE_LAYOUT_CELLS {
             return None;
         }
@@ -404,39 +419,6 @@ pub(crate) fn fit_table_cell_lines(
     let fit_w = ((cw * 0.90) / (max_line_units * char_unit).max(1e-6)).min(1.0);
     eff_ch = (eff_ch * fit_w).max(min_ch * 0.8);
     (eff_ch, wrapped)
-}
-
-/// Extract leading/dominant inline MTEXT `\C<aci>;` color override if present
-/// (e.g. `\C0;` ByBlock or `\C256;` ByLayer overriding an entity-level red color).
-pub(crate) fn extract_mtext_inline_aci(raw: &str) -> Option<i16> {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut found: Option<i16> = None;
-    let mut c_count = 0usize;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'\\' && bytes[i + 1] == b'C' {
-            if let Some(semi) = raw[i + 2..].find(';') {
-                let tok = &raw[i + 2..i + 2 + semi];
-                if let Ok(aci) = tok.parse::<i16>() {
-                    if (0..=256).contains(&aci) {
-                        // Prefer ByLayer(256)/ByBlock(0)/ACI 7 body color if present near the start,
-                        // or the first leading \C code before substantial plain text.
-                        if found.is_none() || aci == 256 || aci == 0 {
-                            found = Some(aci);
-                        }
-                        c_count += 1;
-                        if c_count >= 3 {
-                            break;
-                        }
-                    }
-                }
-                i += 2 + semi + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    found
 }
 
 // ============================================================================

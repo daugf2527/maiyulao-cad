@@ -6,6 +6,8 @@
 
 pub mod advanced_tables;
 pub mod batch_frames;
+mod cache_version;
+mod memory_budget;
 pub mod cad_protocol;
 pub mod cad_trace;
 #[cfg(feature = "cli")]
@@ -90,7 +92,7 @@ pub(crate) use dimensions_scale::*;
 pub use dimensions_scale::{DimBoundTarget, DimItem, DimScaleSample, NativeTableItem, DesignNoteBlock, TitleCandidate, CalibratedScale, OtherLayoutHint, RejectedTitleField, TitleBlockInfo, VerticalLabelItem, CalloutClusterItem, TextRowItem, GridCellItem, GridTableItem, UnitMismatchWarning, detect_unit_mismatch_from_texts, ScaleZoneRow, detect_unit_mismatch_for_doc, DynamicFieldItem, PaperLayoutSummary, InspectOutput, BlockStatRow, LayerStatRow, StatsOutput, rule_telemetry};
 pub(crate) mod inspect_engine;
 pub(crate) use inspect_engine::*;
-pub use inspect_engine::{inspect_impl, inspect_impl_with_opts, inspect_doc_rs, inspect_doc_rs_with_opts, truncate_json_array, cap_text_rows_byte_budget, format_inspect_obj_value, attach_frames_to_inspect_obj, apply_inspect_token_budget};
+pub use inspect_engine::{inspect_for_output, inspect_impl, inspect_impl_with_opts, inspect_doc_rs, inspect_doc_rs_with_opts, truncate_json_array, cap_text_rows_byte_budget, format_inspect_obj_value, attach_frames_to_inspect_obj, apply_inspect_token_budget};
 pub(crate) mod titleblock_tables;
 pub(crate) use titleblock_tables::*;
 pub(crate) mod measure_search;

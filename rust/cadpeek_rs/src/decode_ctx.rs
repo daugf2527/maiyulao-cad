@@ -246,6 +246,16 @@ impl DocDecodeCtx {
         if raw.is_empty() {
             return String::new();
         }
+        Self::plain_mtext(&self.decode_mtext_spans(raw, font_name))
+    }
+
+    /// Keep acadrust's paragraph and span properties while resolving the same
+    /// legacy glyphs and engineering symbols used by inspect and query.
+    pub(crate) fn decode_mtext_spans(
+        &self,
+        raw: &str,
+        font_name: &str,
+    ) -> acadrust::entities::mtext_format::MTextDocument {
         use acadrust::entities::mtext_format::{parse_mtext, StackingType};
         let (with_rebar, inferred_by_name) =
             apply_private_pua_decoder(raw, font_name, Some(&self.shx_registry));
@@ -255,12 +265,13 @@ impl DocDecodeCtx {
         }
 
         let pre = preprocess_mtext_for_acadrust(&with_rebar, self.legacy_encoding);
-        let doc = parse_mtext(&pre, false);
+        let mut doc = parse_mtext(&pre, false);
 
-        let mut lines: Vec<String> = Vec::with_capacity(doc.paragraphs.len());
-        for para in &doc.paragraphs {
-            let mut line_buf = String::new();
-            for span in &para.spans {
+        for para in &mut doc.paragraphs {
+            let mut previous_digit = false;
+            for span in &mut para.spans {
+                let font_name = span.properties.font.as_ref()
+                    .map(|f| f.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(font_name);
                 if let Some(ref st) = span.stacking {
                     let nt_raw = self.decode_text(&st.numerator, font_name);
                     let dt_raw = self.decode_text(&st.denominator, font_name);
@@ -286,16 +297,7 @@ impl DocDecodeCtx {
                                 format!("{nt}/{dt}")
                             }
                         }
-                        StackingType::Diagonal => {
-                            if dt.is_empty() {
-                                nt.to_string()
-                            } else if nt.is_empty() {
-                                dt.to_string()
-                            } else {
-                                format!("{nt}/{dt}")
-                            }
-                        }
-                        StackingType::Horizontal => {
+                        StackingType::Diagonal | StackingType::Horizontal => {
                             if dt.is_empty() {
                                 nt.to_string()
                             } else if nt.is_empty() {
@@ -314,29 +316,26 @@ impl DocDecodeCtx {
                             }
                         }
                     };
-                    if line_buf
-                        .chars()
-                        .last()
-                        .is_some_and(|ch| ch.is_ascii_digit())
-                        && cleaned
-                            .chars()
-                            .next()
-                            .is_some_and(|ch| ch.is_ascii_digit())
-                    {
-                        line_buf.push(' ');
-                    }
-                    line_buf.push_str(&cleaned);
+                    span.text = if previous_digit && cleaned.starts_with(|c: char| c.is_ascii_digit()) {
+                        format!(" {cleaned}")
+                    } else {
+                        cleaned
+                    };
                 } else {
-                    let decoded_span = self.decode_text(&span.text, font_name);
-                    for ch in decoded_span.chars() {
-                        if ch == '\u{00A0}' || ch == '\t' {
-                            line_buf.push(' ');
-                        } else {
-                            line_buf.push(ch);
-                        }
-                    }
+                    span.text = self.decode_text(&span.text, font_name).replace(['\u{00A0}', '\t'], " ");
+                }
+                if let Some(ch) = span.text.chars().next_back() {
+                    previous_digit = ch.is_ascii_digit();
                 }
             }
+        }
+        doc
+    }
+
+    pub(crate) fn plain_mtext(doc: &acadrust::entities::mtext_format::MTextDocument) -> String {
+        let mut lines: Vec<String> = Vec::with_capacity(doc.paragraphs.len());
+        for para in &doc.paragraphs {
+            let line_buf: String = para.spans.iter().map(|s| s.text.as_str()).collect();
             for sub in line_buf.replace('\r', "").split('\n') {
                 let mut collapsed = String::with_capacity(sub.len());
                 let mut prev_ws = true;

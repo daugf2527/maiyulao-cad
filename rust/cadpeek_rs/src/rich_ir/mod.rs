@@ -15,6 +15,7 @@ pub mod explode_bridge;
 pub mod linetype;
 pub mod normalize;
 pub mod raster_vpclip;
+pub(crate) mod text_layout;
 
 use acadrust::objects::{ObjectType, SortEntitiesTable};
 use acadrust::{CadDocument, EntityType, Handle};
@@ -22,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
+pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
 
 // ============================================================================
 // 1. SORTENTSTABLE (DRAWORDER) Index
@@ -670,6 +672,14 @@ pub struct RichSceneIR {
 }
 
 impl RichSceneIR {
+    /// Never publish a partial drawing after a single MTEXT exceeded the layout budget.
+    pub(crate) fn check_text_layout(&self) -> Result<(), String> {
+        if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
+            return Err("ResourceLimit: MTEXT exceeds the styled text run limit".to_owned());
+        }
+        crate::cache_version::check_cancelled()
+    }
+
     /// Project this [`RichSceneIR`] into the shared [`cad_kernel::CanonicalScene`] contract
     /// (deduplicated visual styles, exact polygonal/inverted clip regions, and R*-Tree).
     pub fn to_canonical_scene(&self) -> cad_kernel::CanonicalScene {
