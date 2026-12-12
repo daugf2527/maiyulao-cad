@@ -211,15 +211,28 @@ extern "C" {
     fn malloc_trim(pad: usize) -> i32;
 }
 
+static CUSTOM_HEAP_COLLECTOR: OnceLock<fn()> = OnceLock::new();
+
+/// Register a process-level allocator purge callback (e.g. `mi_collect(true)` in the
+/// standalone CLI/MCP binary which installs `mimalloc` as `#[global_allocator]`).
+pub fn register_heap_collector(f: fn()) {
+    let _ = CUSTOM_HEAP_COLLECTOR.set(f);
+}
+
 pub fn maybe_trim_heap(entities: usize) {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if entities > 50_000 {
-        unsafe {
-            malloc_trim(0);
-        }
+    if entities <= 50_000 {
+        return;
     }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    let _ = entities;
+    // If the binary installed mimalloc, trigger `mi_collect(true)` to return unused OS pages.
+    if let Some(collect) = CUSTOM_HEAP_COLLECTOR.get() {
+        collect();
+        return;
+    }
+    // Fallback for glibc-backed builds (e.g. PyO3 cdylib on Linux GNU).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0);
+    }
 }
 
 // ---------------------------------------------------------------------------

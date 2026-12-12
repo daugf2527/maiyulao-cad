@@ -2891,6 +2891,25 @@ fn process_single_catalog_file(
 
 /// Discover all `.dwg`/`.dxf` drawings in `input_dir`, inspect them in parallel with `rayon`,
 /// and write `catalog.json`, UTF-8 BOM `catalog_summary.csv`, and `catalog_search.jsonl` into `out_dir`.
+/// Dedicated bounded Rayon pool for outer multi-file batch jobs.
+/// Isolates outer file-level parallelism (<= 4 workers) from inner `acadrust` / `i_overlay`
+/// global-pool parallelism so work-stealing never stacks many half-decoded mega drawings in RAM.
+fn batch_rayon_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let threads = cores.div_ceil(2).clamp(2, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("cadpeek-batch-{i}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 pub fn batch_catalog_rs(
     input_dir: &str,
     out_dir: &str,
@@ -2912,16 +2931,30 @@ pub fn batch_catalog_rs(
             .unwrap_or(false)
     });
 
-    // Small/medium drawings run in parallel across rayon workers; mega drawings (>=10 MB)
-    // run sequentially so at most one mega CadDocument is decoded in RAM at a time
-    // (acadrust still parallelizes DWG object decoding internally).
-    let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = small_files
-        .par_iter()
-        .enumerate()
-        .map(|(idx, (rel, path))| {
-            process_single_catalog_file(idx, rel, path, layout_arg, auto_rotate)
-        })
-        .collect();
+    // Propagate parent thread-local RulePack & external-xref setting into Rayon workers.
+    let inherited_pack = crate::v7_bridge::snapshot_active_rule_pack();
+    let inherited_allow_ext = crate::fidelity_ext::allow_external_xrefs_enabled();
+
+    // Small/medium drawings run in a bounded pool; mega drawings (>=10 MB) run sequentially so
+    // at most one mega CadDocument is decoded in RAM at a time.
+    let run_small = || -> Vec<(CatalogEntry, CatalogSearchRecord)> {
+        small_files
+            .par_iter()
+            .enumerate()
+            .map(|(idx, (rel, path))| {
+                let _rp_guard =
+                    crate::v7_bridge::enter_active_rule_pack_opt(inherited_pack.as_ref());
+                let _xr_guard =
+                    crate::fidelity_ext::enter_allow_external_xrefs(inherited_allow_ext);
+                process_single_catalog_file(idx, rel, path, layout_arg, auto_rotate)
+            })
+            .collect()
+    };
+    let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = if let Some(pool) = batch_rayon_pool() {
+        pool.install(run_small)
+    } else {
+        run_small()
+    };
     for (offset, (rel, path)) in mega_files.iter().enumerate() {
         pairs.push(process_single_catalog_file(
             pairs.len() + offset,
@@ -3291,22 +3324,53 @@ pub fn search_dir_or_catalog_rs(
         });
     }
     let total_drawings_searched = files.len();
-    let per_file_outcomes: Vec<(String, PathBuf, crate::SearchOutput)> = files
-        .par_iter()
-        .filter_map(|(rel_path, p)| {
-            let p_str = p.to_string_lossy();
-            let res = panic::catch_unwind(AssertUnwindSafe(|| {
-                search_file_rs(&p_str, q_trimmed, is_regex, layout_arg, auto_rotate, 32)
-            }))
-            .ok()?
-            .ok()?;
-            if res.hits.is_empty() {
-                None
-            } else {
-                Some((rel_path.clone(), p.clone(), res))
-            }
-        })
-        .collect();
+    const MEGA_FILE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024;
+    let (mega_files, small_files): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, p)| {
+        fs::metadata(p)
+            .map(|m| m.len() >= MEGA_FILE_THRESHOLD_BYTES)
+            .unwrap_or(false)
+    });
+    let inherited_pack = crate::v7_bridge::snapshot_active_rule_pack();
+    let inherited_allow_ext = crate::fidelity_ext::allow_external_xrefs_enabled();
+
+    let search_one = |(rel_path, p): &(String, PathBuf)| -> Option<(String, PathBuf, crate::SearchOutput)> {
+        let p_str = p.to_string_lossy();
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            search_file_rs(&p_str, q_trimmed, is_regex, layout_arg, auto_rotate, 32)
+        }))
+        .ok()?
+        .ok()?;
+        if res.hits.is_empty() {
+            None
+        } else {
+            Some((rel_path.clone(), p.clone(), res))
+        }
+    };
+
+    let run_small = || -> Vec<(String, PathBuf, crate::SearchOutput)> {
+        small_files
+            .par_iter()
+            .filter_map(|item| {
+                let _rp_guard =
+                    crate::v7_bridge::enter_active_rule_pack_opt(inherited_pack.as_ref());
+                let _xr_guard =
+                    crate::fidelity_ext::enter_allow_external_xrefs(inherited_allow_ext);
+                search_one(item)
+            })
+            .collect()
+    };
+    let mut per_file_outcomes: Vec<(String, PathBuf, crate::SearchOutput)> =
+        if let Some(pool) = batch_rayon_pool() {
+            pool.install(run_small)
+        } else {
+            run_small()
+        };
+    // Process mega drawings (>= 10 MB) sequentially so peak memory stays bounded to one mega doc.
+    for item in &mega_files {
+        if let Some(hit) = search_one(item) {
+            per_file_outcomes.push(hit);
+        }
+    }
 
     let mut total_hits = 0usize;
     let mut results: Vec<CatalogSearchHit> = Vec::with_capacity(per_file_outcomes.len());

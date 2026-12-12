@@ -394,16 +394,29 @@ fn collect_dst_metadata(
 }
 
 fn load_cad_document(path: &Path) -> Result<CadDocument, ProjectGraphError> {
+    const MAX_PROJECT_CAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
+    let file_len = std::fs::metadata(path)
+        .map_err(ProjectGraphError::Io)?
+        .len();
+    if file_len > MAX_PROJECT_CAD_FILE_BYTES {
+        return Err(ProjectGraphError::CadParse {
+            path: path.to_path_buf(),
+            message: format!("file exceeds 512 MiB safety limit ({file_len} bytes)"),
+        });
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "dwg" {
-        let mut reader = DwgReader::from_file_with_options(path, DwgReadOptions::failsafe())
-            .map_err(|e| ProjectGraphError::CadParse {
-                path: path.to_path_buf(),
-                message: e.to_string(),
+        let opts = DwgReadOptions::failsafe().with_max_decompressed_bytes(512 * 1024 * 1024);
+        let mut reader =
+            DwgReader::from_file_with_options(path, opts).map_err(|e| {
+                ProjectGraphError::CadParse {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                }
             })?;
         reader.read().map_err(|e| ProjectGraphError::CadParse {
             path: path.to_path_buf(),

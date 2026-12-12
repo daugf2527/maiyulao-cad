@@ -78,7 +78,7 @@ pub const BUILD_ID: &str = env!("CADPEEK_BUILD_ID");
 pub(crate) mod doc_loader;
 pub(crate) mod text_decode;
 pub(crate) use text_decode::*;
-pub use text_decode::{MAX_MINSERT_GRID, DrawingScaleContext, maybe_trim_heap, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs, decode_cad_text_rs, strip_mtext_formatting, strip_mtext_formatting_with_font, MAX_SAFE_COORD, DEFAULT_MAX_OLE_BYTES};
+pub use text_decode::{MAX_MINSERT_GRID, DrawingScaleContext, register_heap_collector, maybe_trim_heap, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs, decode_cad_text_rs, strip_mtext_formatting, strip_mtext_formatting_with_font, MAX_SAFE_COORD, DEFAULT_MAX_OLE_BYTES};
 pub(crate) use doc_loader::*;
 pub use doc_loader::{ProbeInfo, DEFAULT_MAX_EXPANDED_ENTITIES, estimate_expanded_entities, check_expansion_budget, check_ole_budget, load_cad_doc, CachedCadDoc, clear_cad_doc_cache, load_cad_doc_cached_with_hit, load_cad_doc_cached, entity_is_visible, entity_aci_rs, rot_xy};
 pub(crate) mod geometry_core;

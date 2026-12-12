@@ -530,6 +530,20 @@ enum OcrRpcResultField {
     Wrapped { texts: Vec<RecoveredVirtualText> },
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: Sending SIGKILL (9) to the negative PID targets only the child's
+        // dedicated process group created via `CommandExt::process_group(0)`.
+        unsafe {
+            let _ = kill(-(pid as i32), 9);
+        }
+    }
+}
+
 struct ChildGuard(Option<std::process::Child>);
 
 impl ChildGuard {
@@ -547,6 +561,8 @@ impl ChildGuard {
 
     fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.0.take() {
+            #[cfg(unix)]
+            kill_process_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -560,6 +576,8 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            #[cfg(unix)]
+            kill_process_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -610,14 +628,17 @@ impl StrokeOcrSidecarClient {
             return Ok(Vec::new());
         }
 
-        let mut child = ChildGuard::new(
-            Command::new(&self.command)
-                .args(&self.args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?,
-        );
+        let mut cmd = Command::new(&self.command);
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = ChildGuard::new(cmd.spawn()?);
 
         let req = OcrRpcRequest {
             jsonrpc: "2.0",
@@ -628,12 +649,7 @@ impl StrokeOcrSidecarClient {
         let payload = serde_json::to_string(&req)
             .map_err(|e| StrokeOcrError::Protocol(format!("serialize request failed: {e}")))?;
 
-        if let Some(mut stdin) = child.inner_mut().stdin.take() {
-            stdin.write_all(payload.as_bytes())?;
-            stdin.write_all(b"\n")?;
-            stdin.flush()?;
-        }
-
+        let stdin_pipe = child.inner_mut().stdin.take();
         let stdout = child
             .inner_mut()
             .stdout
@@ -645,6 +661,9 @@ impl StrokeOcrSidecarClient {
             .take()
             .ok_or_else(|| StrokeOcrError::Protocol("missing child stderr".to_string()))?;
 
+        // Start timeout budget & spawn stdout/stderr readers BEFORE writing stdin so a
+        // >64KB payload can never deadlock on full OS pipe buffers.
+        let deadline = Instant::now() + self.timeout;
         const MAX_SIDECAR_IO_BYTES: u64 = 4 * 1024 * 1024;
         let (tx_out, rx_out) = mpsc::channel();
         let out_handle = thread::spawn(move || {
@@ -662,13 +681,27 @@ impl StrokeOcrSidecarClient {
             let _ = tx_err.send(buf);
         });
 
-        let deadline = Instant::now() + self.timeout;
-        let line_result = match rx_out.recv_timeout(self.timeout) {
+        let (tx_in, rx_in) = mpsc::channel();
+        let in_handle = thread::spawn(move || {
+            let res = if let Some(mut stdin) = stdin_pipe {
+                stdin
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| stdin.write_all(b"\n"))
+                    .and_then(|_| stdin.flush())
+            } else {
+                Ok(())
+            };
+            let _ = tx_in.send(res);
+        });
+
+        let wait_out = deadline.saturating_duration_since(Instant::now());
+        let line_result = match rx_out.recv_timeout(wait_out) {
             Ok(res) => res,
             Err(_) => {
                 child.kill_and_wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                // Do not block forever on `.join()` in case a grandchild escaped with an inherited pipe.
+                let _ = rx_in.recv_timeout(Duration::from_millis(50));
+                let _ = rx_err.recv_timeout(Duration::from_millis(50));
                 return Err(StrokeOcrError::Timeout(self.timeout));
             }
         };
@@ -681,16 +714,19 @@ impl StrokeOcrSidecarClient {
             }
             if Instant::now() >= deadline {
                 child.kill_and_wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                let _ = rx_in.recv_timeout(Duration::from_millis(50));
+                let _ = rx_err.recv_timeout(Duration::from_millis(50));
                 return Err(StrokeOcrError::Timeout(self.timeout));
             }
             thread::sleep(Duration::from_millis(5));
         };
 
+        let _ = in_handle.join();
         let _ = out_handle.join();
+        let stderr_text = rx_err
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_or_default();
         let _ = err_handle.join();
-        let stderr_text = rx_err.recv_timeout(Duration::from_millis(100)).unwrap_or_default();
 
         if !status.success() {
             return Err(StrokeOcrError::NonZeroExit {

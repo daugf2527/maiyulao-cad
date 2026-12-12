@@ -121,12 +121,13 @@ fn stats_file(
 }
 
 #[pyfunction]
-fn clear_cache() {
-    clear_cad_doc_cache();
-    render::clear_rust_doc_cache();
-    render::clear_font_caches();
-    pdf_export::clear_krilla_font_cache();
-    scene_ir::clear_scene_cache();
+fn clear_cache(py: Python<'_>) {
+    // Release Python GIL before acquiring global cache mutexes and trimming allocator arenas.
+    py.allow_threads(|| {
+        clear_cad_doc_cache();
+        render::clear_font_caches();
+        scene_ir::clear_scene_cache();
+    });
 }
 
 #[pyfunction]

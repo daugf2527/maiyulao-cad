@@ -422,11 +422,24 @@ fn load_standards_from_file_inner(
         return load_standards_from_toml_file_inner(path, sandbox_root, visited, depth);
     }
 
+    const MAX_STANDARDS_CAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
+    let file_len = std::fs::metadata(path).map_err(StandardsError::Io)?.len();
+    if file_len > MAX_STANDARDS_CAD_FILE_BYTES {
+        return Err(StandardsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "standards file '{}' exceeds 512 MiB safety limit ({file_len} bytes)",
+                path.display()
+            ),
+        )));
+    }
+
     let header_bytes = read_prefix_bytes(path, 32)?;
     let is_dwg_binary = header_bytes.starts_with(b"AC10");
 
     let doc = if is_dwg_binary {
-        let mut reader = DwgReader::from_file_with_options(path, DwgReadOptions::failsafe())?;
+        let opts = DwgReadOptions::failsafe().with_max_decompressed_bytes(512 * 1024 * 1024);
+        let mut reader = DwgReader::from_file_with_options(path, opts)?;
         reader.read()?
     } else {
         let config = DxfReaderConfiguration {

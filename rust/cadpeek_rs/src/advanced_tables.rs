@@ -2020,8 +2020,12 @@ fn parse_docx_zip(zip_bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
                 }
                 "tc" if tbl_depth == 1 && in_tc => {
                     in_tc = false;
-                    let norm = cur_cell.split_whitespace().collect::<Vec<_>>().join(" ");
-                    cur_row.push(norm);
+                    // Guard against hostile DOCX rows with thousands of <w:tc/> causing OOM on rectangular pad.
+                    const MAX_DOCX_COLS: usize = 512;
+                    if cur_row.len() < MAX_DOCX_COLS {
+                        let norm = cur_cell.split_whitespace().collect::<Vec<_>>().join(" ");
+                        cur_row.push(norm);
+                    }
                 }
                 "tr" if tbl_depth == 1 => {
                     if cur_row.iter().any(|c| !c.is_empty()) && cur_rows.len() < MAX_XLSX_ROWS {

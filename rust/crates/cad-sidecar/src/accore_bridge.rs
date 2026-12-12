@@ -384,6 +384,20 @@ pub fn build_accore_invocation(
     })
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: Sending SIGKILL (9) to the negative PID targets only the child's
+        // dedicated process group created via `CommandExt::process_group(0)`.
+        unsafe {
+            let _ = kill(-(pid as i32), 9);
+        }
+    }
+}
+
 struct AccoreChildGuard(Option<std::process::Child>);
 
 impl AccoreChildGuard {
@@ -401,6 +415,8 @@ impl AccoreChildGuard {
 
     fn kill_and_wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let mut child = self.0.take().expect("child guard already consumed");
+        #[cfg(unix)]
+        kill_process_group(child.id());
         let _ = child.kill();
         child.wait()
     }
@@ -413,6 +429,8 @@ impl AccoreChildGuard {
 impl Drop for AccoreChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
+            #[cfg(unix)]
+            kill_process_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -425,32 +443,37 @@ pub fn execute_accore_invocation(
     invocation: &AccoreInvocation,
     timeout: Duration,
 ) -> Result<AccoreExecutionResult, AccoreBridgeError> {
-    let mut child = AccoreChildGuard::new(
-        Command::new(&invocation.program)
-            .args(&invocation.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
+    let mut cmd = Command::new(&invocation.program);
+    cmd.args(&invocation.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = AccoreChildGuard::new(cmd.spawn()?);
 
     let stdout_pipe = child.inner_mut().stdout.take();
     let stderr_pipe = child.inner_mut().stderr.take();
 
     const MAX_CHILD_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
-    let out_thread = thread::spawn(move || {
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let _out_thread = thread::spawn(move || {
         let mut s = String::new();
         if let Some(p) = stdout_pipe {
             let _ = p.take(MAX_CHILD_OUTPUT_BYTES).read_to_string(&mut s);
         }
-        s
+        let _ = tx_out.send(s);
     });
-    let err_thread = thread::spawn(move || {
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+    let _err_thread = thread::spawn(move || {
         let mut s = String::new();
         if let Some(p) = stderr_pipe {
             let _ = p.take(MAX_CHILD_OUTPUT_BYTES).read_to_string(&mut s);
         }
-        s
+        let _ = tx_err.send(s);
     });
 
     let deadline = Instant::now() + timeout;
@@ -467,12 +490,19 @@ pub fn execute_accore_invocation(
         thread::sleep(Duration::from_millis(10));
     };
 
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-
     if timed_out {
+        // Bounded drain: never hang indefinitely on `.join()` if a grandchild inherited a pipe.
+        let _ = rx_out.recv_timeout(Duration::from_millis(50));
+        let _ = rx_err.recv_timeout(Duration::from_millis(50));
         return Err(AccoreBridgeError::Timeout(timeout));
     }
+
+    let stdout = rx_out
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
+    let stderr = rx_err
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default();
 
     let dump_json = if invocation.expected_output_json.is_file() {
         let raw = std::fs::read_to_string(&invocation.expected_output_json)?;

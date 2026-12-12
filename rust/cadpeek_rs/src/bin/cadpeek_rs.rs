@@ -52,6 +52,17 @@ use clap::{Args, Parser, Subcommand};
 #[cfg(not(any(target_os = "android", target_vendor = "win7")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(not(any(target_os = "android", target_vendor = "win7")))]
+fn purge_mimalloc_heap() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect(true)` is thread-safe and linked via `GLOBAL: mimalloc::MiMalloc`.
+    unsafe {
+        mi_collect(true);
+    }
+}
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -2580,6 +2591,8 @@ fn run() -> Result<(), String> {
             e.exit();
         }
     };
+    #[cfg(not(any(target_os = "android", target_vendor = "win7")))]
+    _rust_core::register_heap_collector(purge_mimalloc_heap);
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }

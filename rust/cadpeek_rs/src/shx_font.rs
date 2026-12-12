@@ -168,8 +168,20 @@ impl ShxFont {
         }
     }
 
+    /// Hard per-file byte limit (32 MiB) when loading untrusted `.shx` files from disk.
+    const MAX_SHX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
     /// Load and parse an AutoCAD `.shx` file from disk.
     pub fn from_file(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("Failed to stat SHX file '{}': {e}", path.display()))?;
+        if meta.len() > Self::MAX_SHX_FILE_BYTES {
+            return Err(format!(
+                "SHX file '{}' exceeds 32 MiB safety limit ({} bytes)",
+                path.display(),
+                meta.len()
+            ));
+        }
         let bytes = fs::read(path)
             .map_err(|e| format!("Failed to read SHX file '{}': {e}", path.display()))?;
         let name = path
@@ -1039,6 +1051,11 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
     let mut is_extended = false;
     let mut vertical_dual_mode = false;
 
+    // Cap total copied BigFont glyph bytes (32 MiB) to stop overlapping-offset OOM bombs
+    // (a 580 KB file declaring 65535 entries pointing to the same 65535-byte slice -> 4.29 GiB).
+    const MAX_BIGFONT_TOTAL_GLYPH_BYTES: usize = 32 * 1024 * 1024;
+    let mut total_glyph_bytes = 0usize;
+
     for (code, len, abs_offset) in items {
         let end = abs_offset.saturating_add(len);
         if end > full_bytes.len() || len == 0 {
@@ -1072,6 +1089,12 @@ fn parse_bigfont_body(name: String, full_bytes: &[u8], body_offset: usize) -> Re
                 }
             }
             continue;
+        }
+        total_glyph_bytes = total_glyph_bytes.saturating_add(raw.len());
+        if total_glyph_bytes > MAX_BIGFONT_TOTAL_GLYPH_BYTES {
+            return Err(format!(
+                "BigFont '{name}' glyph payload exceeds 32 MiB safety budget (overlapping-offset bomb guard)"
+            ));
         }
         glyphs.insert(code, raw.to_vec());
     }
@@ -1196,19 +1219,33 @@ impl ShxFontRegistry {
     /// Return a cached snapshot of the process SHX font registry (automatically refreshed when
     /// `CADPEEK_SHX_DIR` changes so runtime test fixtures are picked up immediately).
     pub fn global_snapshot() -> Arc<Self> {
-        static CACHE: OnceLock<Mutex<(String, Arc<ShxFontRegistry>)>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<Option<(String, Arc<ShxFontRegistry>)>>> = OnceLock::new();
         let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
-        let lock = CACHE.get_or_init(|| {
-            Mutex::new((env_key.clone(), Arc::new(ShxFontRegistry::new())))
-        });
-        if let Ok(mut guard) = lock.lock() {
-            if guard.0 != env_key {
-                guard.0 = env_key;
-                guard.1 = Arc::new(ShxFontRegistry::new());
+        let lock = CACHE.get_or_init(|| Mutex::new(None));
+        {
+            let guard = lock.lock().unwrap_or_else(|e| {
+                let mut g = e.into_inner();
+                *g = None;
+                g
+            });
+            if let Some((ref k, ref reg)) = *guard {
+                if k == &env_key {
+                    return Arc::clone(reg);
+                }
             }
-            return Arc::clone(&guard.1);
         }
-        Arc::new(ShxFontRegistry::new())
+        // Scan disk & parse .shx files OUTSIDE the global mutex to avoid blocking concurrent threads.
+        let built = Arc::new(ShxFontRegistry::new());
+        let old = {
+            let mut guard = lock.lock().unwrap_or_else(|e| {
+                let mut g = e.into_inner();
+                *g = None;
+                g
+            });
+            guard.replace((env_key, Arc::clone(&built)))
+        };
+        drop(old);
+        built
     }
 
     /// Build or reuse a registry that automatically discovers `.shx` files bundled in

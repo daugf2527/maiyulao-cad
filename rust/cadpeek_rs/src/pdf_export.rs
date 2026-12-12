@@ -50,30 +50,58 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-static KRILLA_FONT_CACHE: OnceLock<Mutex<HashMap<String, KrillaFont>>> = OnceLock::new();
+const MAX_KRILLA_FONT_CACHE_ENTRIES: usize = 8;
+
+static KRILLA_FONT_CACHE: OnceLock<Mutex<Vec<(String, KrillaFont)>>> = OnceLock::new();
+
+fn lock_krilla_cache(m: &Mutex<Vec<(String, KrillaFont)>>) -> std::sync::MutexGuard<'_, Vec<(String, KrillaFont)>> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.clear();
+        g
+    })
+}
 
 pub fn clear_krilla_font_cache() {
-    if let Some(m) = KRILLA_FONT_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            g.clear();
-        }
-    }
+    let dropped = if let Some(m) = KRILLA_FONT_CACHE.get() {
+        let mut g = lock_krilla_cache(m);
+        std::mem::take(&mut *g)
+    } else {
+        Vec::new()
+    };
+    drop(dropped);
 }
 
 pub(crate) fn load_krilla_font(custom_path: Option<&str>) -> Option<KrillaFont> {
     let key = font_cache_key(custom_path);
-    let cache = KRILLA_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some(f) = g.get(&key) {
-            return Some(f.clone());
+    let cache = KRILLA_FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut g = lock_krilla_cache(cache);
+        if let Some(pos) = g.iter().position(|(k, _)| k == &key) {
+            let entry = g.remove(pos);
+            let out = entry.1.clone();
+            g.push(entry);
+            return Some(out);
         }
     }
     let (bytes, idx) = load_font_bytes(custom_path)?;
-    let font = KrillaFont::new(bytes.clone().into(), idx)
-        .or_else(|| KrillaFont::new(bytes.into(), 0))?;
-    if let Ok(mut g) = cache.lock() {
-        g.insert(key, font.clone());
-    }
+    // Convert once to `krilla::Data` (Arc-backed) so fallback index 0 is O(1) zero-copy.
+    let shared: krilla::Data = bytes.into();
+    let font = KrillaFont::new(shared.clone(), idx)
+        .or_else(|| KrillaFont::new(shared, 0))?;
+    let evicted = {
+        let mut g = lock_krilla_cache(cache);
+        let mut ev = Vec::new();
+        if let Some(pos) = g.iter().position(|(k, _)| k == &key) {
+            ev.push(g.remove(pos));
+        }
+        while g.len() >= MAX_KRILLA_FONT_CACHE_ENTRIES {
+            ev.push(g.remove(0));
+        }
+        g.push((key, font.clone()));
+        ev
+    };
+    drop(evicted);
     Some(font)
 }
 

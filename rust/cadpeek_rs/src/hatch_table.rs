@@ -115,6 +115,11 @@ impl MergedTableLayout {
             ys.push(ys[ys.len() - 1] + row_sign * rh);
         }
 
+        // Guard against hostile sparse ACAD_TABLE claiming e.g. 10_000 x 10_000 cells (800 MiB+ OOM).
+        const MAX_TABLE_LAYOUT_CELLS: usize = 2_000_000;
+        if n_rows.saturating_mul(n_cols) > MAX_TABLE_LAYOUT_CELLS {
+            return None;
+        }
         let mut ranges: Vec<MergeRect> = Vec::new();
         let mut owner = vec![vec![usize::MAX; n_cols]; n_rows];
 
@@ -592,9 +597,11 @@ pub(crate) fn generate_hatch_pattern_segments(
 
     // Screen-space spacing & density preflight: stride overly dense families before calling
     // upstream `explode()`, and drop sub-pixel families (< 0.45 px) cleanly.
+    const MAX_HATCH_PATTERN_FAMILIES: usize = 64;
     let diag = bw.hypot(bh);
-    let mut kept_lines = Vec::with_capacity(lines.len());
-    for mut pl in lines {
+    let mut kept_lines = Vec::with_capacity(lines.len().min(MAX_HATCH_PATTERN_FAMILIES));
+    let mut est_total_lines = 0.0f64;
+    for mut pl in lines.into_iter().take(MAX_HATCH_PATTERN_FAMILIES) {
         let dir_x = pl.angle.cos();
         let dir_y = pl.angle.sin();
         let step_perp = (pl.offset.x * -dir_y + pl.offset.y * dir_x).abs();
@@ -614,12 +621,18 @@ pub(crate) fn generate_hatch_pattern_segments(
         if est_lines > 600.0 {
             stride *= (est_lines / 220.0).ceil().max(1.0);
         }
+        let final_est = (diag / (step_perp * stride)).ceil();
+        if est_total_lines + final_est > (max_segs as f64).max(1000.0) * 1.5 {
+            let rem_budget = ((max_segs as f64).max(1000.0) * 1.5 - est_total_lines).max(16.0);
+            stride *= (final_est / rem_budget).ceil().max(1.0);
+        }
+        est_total_lines += (diag / (step_perp * stride)).ceil();
         if stride > 1.0 {
             pl.offset = Vector2::new(pl.offset.x * stride, pl.offset.y * stride);
         }
         // Collapse sub-pixel dash cycles into continuous lines so upstream explode never emits DoS dots
         let period: f64 = pl.dash_lengths.iter().map(|d| d.abs()).sum();
-        if !pl.dash_lengths.is_empty() && (period <= 1e-9 || diag / period > 400.0) {
+        if !pl.dash_lengths.is_empty() && (period <= 1e-9 || diag / period > 400.0 || pl.dash_lengths.len() > 32) {
             pl.dash_lengths.clear();
         }
         kept_lines.push(pl);

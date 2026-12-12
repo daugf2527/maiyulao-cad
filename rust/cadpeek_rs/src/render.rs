@@ -28,7 +28,7 @@ use tiny_skia::{
 // ---------------------------------------------------------------------------
 // Global CJK Font cache + SHX Registry cache + CadDocument cache wrapper
 // ---------------------------------------------------------------------------
-static FONT_CACHE: OnceLock<Mutex<HashMap<String, (Arc<Font>, String)>>> = OnceLock::new();
+static FONT_CACHE: OnceLock<Mutex<Vec<(String, Arc<Font>, String)>>> = OnceLock::new();
 static FC_MATCH_ZH_CACHE: OnceLock<Option<String>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
@@ -112,8 +112,19 @@ pub(crate) fn font_cache_key(font_path: Option<&str>) -> String {
     let env_b = std::env::var("CADPEEK_CJK_FONT").unwrap_or_default();
     format!("{}|{}|{}", font_path.unwrap_or("__default__"), env_a, env_b)
 }
-static SHX_REGISTRY_CACHE: OnceLock<Mutex<HashMap<String, Arc<crate::shx_font::ShxFontRegistry>>>> =
+const MAX_FONT_CACHE_ENTRIES: usize = 8;
+const MAX_SHX_CACHE_ENTRIES: usize = 8;
+
+static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<crate::shx_font::ShxFontRegistry>)>>> =
     OnceLock::new();
+
+fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.clear();
+        g
+    })
+}
 
 pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_font::ShxFontRegistry> {
     let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
@@ -121,19 +132,33 @@ pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_fo
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cache_key = format!("{env_key}|{extra_key}");
-    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(reg) = guard.get(&cache_key) {
-            return Arc::clone(reg);
+    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut guard = lock_vec_cache(map);
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            let entry = guard.remove(pos);
+            let out = Arc::clone(&entry.1);
+            guard.push(entry);
+            return out;
         }
     }
     let reg = Arc::new(match extra_dir {
         Some(dir) => crate::shx_font::ShxFontRegistry::with_dirs([dir]),
         None => crate::shx_font::ShxFontRegistry::new(),
     });
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(cache_key, Arc::clone(&reg));
-    }
+    let evicted = {
+        let mut guard = lock_vec_cache(map);
+        let mut ev = Vec::new();
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
+            ev.push(guard.remove(pos));
+        }
+        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
+            ev.push(guard.remove(0));
+        }
+        guard.push((cache_key, Arc::clone(&reg)));
+        ev
+    };
+    drop(evicted);
     reg
 }
 
@@ -153,16 +178,19 @@ pub fn clear_rust_doc_cache() {
 }
 
 pub fn clear_font_caches() {
+    let mut dropped_fonts = Vec::new();
     if let Some(m) = FONT_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            g.clear();
-        }
+        let mut g = lock_vec_cache(m);
+        dropped_fonts = std::mem::take(&mut *g);
     }
+    let mut dropped_shx = Vec::new();
     if let Some(m) = SHX_REGISTRY_CACHE.get() {
-        if let Ok(mut g) = m.lock() {
-            g.clear();
-        }
+        let mut g = lock_vec_cache(m);
+        dropped_shx = std::mem::take(&mut *g);
     }
+    drop(dropped_fonts);
+    drop(dropped_shx);
+    crate::pdf_export::clear_krilla_font_cache();
 }
 
 pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
@@ -173,10 +201,14 @@ pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool
 
 pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
     let key = font_cache_key(font_path);
-    let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some((f, src)) = g.get(&key) {
-            return Some((Arc::clone(f), src.clone()));
+    let cache = FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut g = lock_vec_cache(cache);
+        if let Some(pos) = g.iter().position(|(k, _, _)| k == &key) {
+            let entry = g.remove(pos);
+            let out = (Arc::clone(&entry.1), entry.2.clone());
+            g.push(entry);
+            return Some(out);
         }
     }
     let (bytes, idx, src) = load_font_bytes_with_source(font_path)?;
@@ -202,9 +234,19 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
     })
     .ok()?;
     let arc = Arc::new(font);
-    if let Ok(mut g) = cache.lock() {
-        g.insert(key, (Arc::clone(&arc), src.clone()));
-    }
+    let evicted = {
+        let mut g = lock_vec_cache(cache);
+        let mut ev = Vec::new();
+        if let Some(pos) = g.iter().position(|(k, _, _)| k == &key) {
+            ev.push(g.remove(pos));
+        }
+        while g.len() >= MAX_FONT_CACHE_ENTRIES {
+            ev.push(g.remove(0));
+        }
+        g.push((key, Arc::clone(&arc), src.clone()));
+        ev
+    };
+    drop(evicted);
     Some((arc, src))
 }
 
@@ -324,14 +366,41 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
 fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
     FC_MATCH_ZH_CACHE
         .get_or_init(|| {
-            let out = std::process::Command::new("fc-match")
+            use std::io::Read;
+            use std::process::Stdio;
+            use std::time::{Duration, Instant};
+
+            let mut child = std::process::Command::new("fc-match")
                 .args(["-f", "%{file}\n", ":lang=zh"])
-                .output()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
                 .ok()?;
-            if !out.status.success() {
+            let mut stdout = child.stdout.take()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = stdout.by_ref().take(4096).read_to_string(&mut buf);
+                let _ = tx.send(buf);
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let status = loop {
+                if let Ok(Some(st)) = child.try_wait() {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            if !status.success() {
                 return None;
             }
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let raw = rx.recv_timeout(Duration::from_millis(200)).ok()?;
+            let p = raw.trim().to_string();
             (!p.is_empty() && Path::new(&p).is_file()).then_some(p)
         })
         .clone()
@@ -1429,9 +1498,20 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) text_drawn: usize,
 }
 
+const MAX_RASTER_CLIP_MASK_SLOTS: usize = 8;
+
+enum CachedClipMask {
+    /// Clip region lies completely outside viewport -> skip primitive without allocating a Mask.
+    Empty,
+    /// Unclipped (e.g. inverted hole completely outside viewport, or degenerate <3-vertex polygon).
+    Unclipped,
+    /// Active tiny-skia clip mask + tight pixel bounding box.
+    Masked(Mask, (f32, f32, f32, f32)),
+}
+
 struct RasterEmitter<'a, 'b> {
     canvas: RasterCanvas<'a, 'b, Viewport>,
-    clip_masks: Vec<Option<(Mask, (f32, f32, f32, f32))>>,
+    clip_lru: Vec<(u32, CachedClipMask)>,
 }
 
 /// Expand `\t` to 4-column tab stops and strip `\r` on a single line before passing
@@ -2559,104 +2639,6 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
         glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
         dense_labels: bool,
     ) -> Self {
-        // Precompute cached tiny-skia clip masks for every `ClipRegion` (respecting parent_clip nesting)
-        let mut clip_masks: Vec<Option<(Mask, (f32, f32, f32, f32))>> =
-            Vec::with_capacity(ir.clips.len());
-        let pw = vp.width as f32;
-        let ph = vp.height as f32;
-        let clip_rect = vp.clip_rect();
-        for reg in &ir.clips {
-            let built = if reg.polygon_world.len() >= 3 {
-                let raw_ring: Vec<(f64, f64)> = reg
-                    .polygon_world
-                    .iter()
-                    .map(|p| vp.to_px_f64(p[0], p[1]))
-                    .collect();
-                let clipped = clip_polygon_f64(&raw_ring, clip_rect);
-                if clipped.len() < 3 {
-                    // Completely outside viewport -> empty mask
-                    Mask::new(vp.width, vp.height).map(|m| (m, (0.0, 0.0, 0.0, 0.0)))
-                } else {
-                    let mut pb = PathBuilder::new();
-                    let (x0, y0) = (clipped[0].0 as f32, clipped[0].1 as f32);
-                    pb.move_to(x0, y0);
-                    let (mut bx0, mut by0, mut bx1, mut by1) = (x0, y0, x0, y0);
-                    for &(cx, cy) in &clipped[1..] {
-                        let (px, py) = (cx as f32, cy as f32);
-                        pb.line_to(px, py);
-                        bx0 = bx0.min(px);
-                        by0 = by0.min(py);
-                        bx1 = bx1.max(px);
-                        by1 = by1.max(py);
-                    }
-                    pb.close();
-                    if bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph {
-                        if reg.inverted {
-                            // Inverted hole lies completely outside viewport -> keep entire viewport
-                            Mask::new(vp.width, vp.height).map(|mut m| {
-                                m.invert();
-                                let mut rect = (0.0, 0.0, pw, ph);
-                                if let Some(pid) = reg.parent_clip {
-                                    if let Some(Some((ref outer, orect))) =
-                                        clip_masks.get(pid as usize)
-                                    {
-                                        for (dst, &o) in
-                                            m.data_mut().iter_mut().zip(outer.data().iter())
-                                        {
-                                            *dst = ((*dst as u16 * o as u16) / 255) as u8;
-                                        }
-                                        rect = *orect;
-                                    }
-                                }
-                                (m, rect)
-                            })
-                        } else {
-                            // Non-inverted clip lies completely outside viewport -> empty mask
-                            Mask::new(vp.width, vp.height).map(|m| (m, (0.0, 0.0, 0.0, 0.0)))
-                        }
-                    } else if let (Some(cpath), Some(mut mask)) =
-                        (pb.finish(), Mask::new(vp.width, vp.height))
-                    {
-                        let aa = reg.polygon_world.len() != 4;
-                        mask.fill_path(&cpath, FillRule::Winding, aa, Transform::identity());
-                        if reg.inverted {
-                            mask.invert();
-                        }
-                        // For inverted XCLIP, visible region is the whole viewport minus the inner hole.
-                        let mut rect = if reg.inverted {
-                            (0.0, 0.0, pw, ph)
-                        } else {
-                            (
-                                bx0.clamp(0.0, pw),
-                                by0.clamp(0.0, ph),
-                                bx1.clamp(0.0, pw),
-                                by1.clamp(0.0, ph),
-                            )
-                        };
-                        if let Some(pid) = reg.parent_clip {
-                            if let Some(Some((ref outer, orect))) = clip_masks.get(pid as usize) {
-                                for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
-                                    *m = ((*m as u16 * o as u16) / 255) as u8;
-                                }
-                                rect = (
-                                    rect.0.max(orect.0),
-                                    rect.1.max(orect.1),
-                                    rect.2.min(orect.2),
-                                    rect.3.min(orect.3),
-                                );
-                            }
-                        }
-                        Some((mask, rect))
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            clip_masks.push(built);
-        }
-
         let label_occ = if dense_labels {
             let gw = ((vp.width as usize) + 3) / 4;
             let gh = ((vp.height as usize) + 3) / 4;
@@ -2691,18 +2673,133 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 drawn: 0,
                 text_drawn: 0,
             },
-            clip_masks,
+            clip_lru: Vec::with_capacity(MAX_RASTER_CLIP_MASK_SLOTS),
         }
+    }
+
+    fn build_clip_mask_for(&self, clip_id: u32, depth: usize) -> CachedClipMask {
+        if depth > 16 {
+            return CachedClipMask::Unclipped;
+        }
+        let Some(reg) = self.canvas.ir.clips.get(clip_id as usize) else {
+            return CachedClipMask::Unclipped;
+        };
+        if reg.polygon_world.len() < 3 {
+            return CachedClipMask::Unclipped;
+        }
+        let vp = self.canvas.proj;
+        let pw = vp.width as f32;
+        let ph = vp.height as f32;
+        let clip_rect = vp.clip_rect();
+
+        let parent_state = reg
+            .parent_clip
+            .map(|pid| self.build_clip_mask_for(pid, depth + 1));
+        if matches!(parent_state, Some(CachedClipMask::Empty)) {
+            return CachedClipMask::Empty;
+        }
+
+        let raw_ring: Vec<(f64, f64)> = reg
+            .polygon_world
+            .iter()
+            .map(|p| vp.to_px_f64(p[0], p[1]))
+            .collect();
+        let clipped = clip_polygon_f64(&raw_ring, clip_rect);
+        if clipped.len() < 3 {
+            return if reg.inverted {
+                parent_state.unwrap_or(CachedClipMask::Unclipped)
+            } else {
+                CachedClipMask::Empty
+            };
+        }
+
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = (clipped[0].0 as f32, clipped[0].1 as f32);
+        pb.move_to(x0, y0);
+        let (mut bx0, mut by0, mut bx1, mut by1) = (x0, y0, x0, y0);
+        for &(cx, cy) in &clipped[1..] {
+            let (px, py) = (cx as f32, cy as f32);
+            pb.line_to(px, py);
+            bx0 = bx0.min(px);
+            by0 = by0.min(py);
+            bx1 = bx1.max(px);
+            by1 = by1.max(py);
+        }
+        pb.close();
+
+        if bx1 < 0.0 || bx0 > pw || by1 < 0.0 || by0 > ph {
+            return if reg.inverted {
+                parent_state.unwrap_or(CachedClipMask::Unclipped)
+            } else {
+                CachedClipMask::Empty
+            };
+        }
+
+        let (Some(cpath), Some(mut mask)) = (pb.finish(), Mask::new(vp.width, vp.height)) else {
+            return CachedClipMask::Unclipped;
+        };
+        let aa = reg.polygon_world.len() != 4;
+        mask.fill_path(&cpath, FillRule::Winding, aa, Transform::identity());
+        if reg.inverted {
+            mask.invert();
+        }
+        let mut rect = if reg.inverted {
+            (0.0, 0.0, pw, ph)
+        } else {
+            (
+                bx0.clamp(0.0, pw),
+                by0.clamp(0.0, ph),
+                bx1.clamp(0.0, pw),
+                by1.clamp(0.0, ph),
+            )
+        };
+        if let Some(CachedClipMask::Masked(ref outer, orect)) = parent_state {
+            for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
+                *m = ((*m as u16 * o as u16) / 255) as u8;
+            }
+            rect = (
+                rect.0.max(orect.0),
+                rect.1.max(orect.1),
+                rect.2.min(orect.2),
+                rect.3.min(orect.3),
+            );
+            if rect.2 <= rect.0 || rect.3 <= rect.1 {
+                return CachedClipMask::Empty;
+            }
+        }
+        CachedClipMask::Masked(mask, rect)
+    }
+
+    fn resolve_clip_idx(&mut self, clip_id: u32) -> usize {
+        if let Some(pos) = self.clip_lru.iter().position(|(id, _)| *id == clip_id) {
+            if pos + 1 != self.clip_lru.len() {
+                let entry = self.clip_lru.remove(pos);
+                self.clip_lru.push(entry);
+            }
+            return self.clip_lru.len() - 1;
+        }
+        let built = self.build_clip_mask_for(clip_id, 0);
+        if self.clip_lru.len() >= MAX_RASTER_CLIP_MASK_SLOTS {
+            self.clip_lru.remove(0);
+        }
+        self.clip_lru.push((clip_id, built));
+        self.clip_lru.len() - 1
     }
 
     fn emit_all(&mut self) {
         for prim in &self.canvas.ir.primitives {
-            let clip_entry = prim
-                .clip_id()
-                .and_then(|id| self.clip_masks.get(id as usize).and_then(|o| o.as_ref()));
-            let clip_mask = clip_entry.map(|(m, _)| m);
-            let clip_rect = clip_entry.map(|(_, r)| *r);
-            self.canvas.emit_primitive(prim, clip_mask, clip_rect);
+            if let Some(id) = prim.clip_id() {
+                let idx = self.resolve_clip_idx(id);
+                match &self.clip_lru[idx].1 {
+                    CachedClipMask::Empty => continue,
+                    CachedClipMask::Unclipped => self.canvas.emit_primitive(prim, None, None),
+                    CachedClipMask::Masked(m, r) => {
+                        self.canvas.emit_primitive(prim, Some(m), Some(*r));
+                    }
+                }
+            } else {
+                self.canvas.emit_primitive(prim, None, None);
+            }
         }
     }
 

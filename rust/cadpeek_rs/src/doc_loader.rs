@@ -551,6 +551,78 @@ impl DocLruCache {
         self.entries.iter().fold(0usize, |acc, e| acc.saturating_add(e.est_bytes))
     }
 
+    fn probe_stat_or_cas_candidate(
+        &mut self,
+        raw_path: &str,
+        canon_path: &str,
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime_ns: u128,
+    ) -> (Option<Arc<CachedCadDoc>>, Option<[u64; 2]>, Option<DocCacheEntry>) {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.canon_path == canon_path || e.raw_path == raw_path)
+        else {
+            return (None, None, None);
+        };
+        let stat_hit = {
+            let e = &self.entries[idx];
+            e.dev == dev && e.ino == ino && e.size == size && e.mtime_ns == mtime_ns
+        };
+        if stat_hit {
+            let entry = self.entries.remove(idx);
+            let out = Arc::clone(&entry.cached);
+            self.entries.push(entry);
+            return (Some(out), None, None);
+        }
+        // Size matches and we have a cached 128-bit CAS hash -> return expected hash so caller
+        // hashes up to 64 MiB on disk OUTSIDE the global Mutex!
+        if self.entries[idx].size == size {
+            if let Some(cached_h) = self.entries[idx].content_hash {
+                return (None, Some(cached_h), None);
+            }
+        }
+        // Stale entry -> return it so the heavy `Arc<CachedCadDoc>` is dropped OUTSIDE the lock.
+        let stale = self.entries.remove(idx);
+        (None, None, Some(stale))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_cas_hit(
+        &mut self,
+        raw_path: &str,
+        canon_path: &str,
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime_ns: u128,
+        cur_hash: Option<[u64; 2]>,
+    ) -> (Option<Arc<CachedCadDoc>>, Option<DocCacheEntry>) {
+        let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.canon_path == canon_path || e.raw_path == raw_path)
+        else {
+            return (None, None);
+        };
+        if self.entries[idx].size == size
+            && cur_hash.is_some()
+            && self.entries[idx].content_hash == cur_hash
+        {
+            let mut entry = self.entries.remove(idx);
+            entry.dev = dev;
+            entry.ino = ino;
+            entry.mtime_ns = mtime_ns;
+            let out = Arc::clone(&entry.cached);
+            self.entries.push(entry);
+            return (Some(out), None);
+        }
+        (None, Some(self.entries.remove(idx)))
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_matching(
         &mut self,
@@ -562,39 +634,17 @@ impl DocLruCache {
         mtime_ns: u128,
         probe_cas_hash: impl FnOnce() -> Option<[u64; 2]>,
     ) -> Option<Arc<CachedCadDoc>> {
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| e.canon_path == canon_path || e.raw_path == path_str)?;
-        // Level-1 stat fast-path: identical (dev, ino, size, mtime_ns) -> 0-I/O hit
-        let stat_hit = {
-            let e = &self.entries[idx];
-            e.dev == dev && e.ino == ino && e.size == size && e.mtime_ns == mtime_ns
-        };
-        if stat_hit {
-            let entry = self.entries.remove(idx);
-            let out = Arc::clone(&entry.cached);
-            self.entries.push(entry);
-            return Some(out);
+        let (fast, cas_cand, _stale) =
+            self.probe_stat_or_cas_candidate(path_str, canon_path, dev, ino, size, mtime_ns);
+        if fast.is_some() {
+            return fast;
         }
-        // Level-2 full-file CAS verification: if size matches and every byte matches the full
-        // 128-bit content hash (zero sampling blind spots), refresh metadata and keep cache hot.
-        if self.entries[idx].size == size {
-            if let Some(cached_h) = self.entries[idx].content_hash {
-                if let Some(cur_h) = probe_cas_hash() {
-                    if cur_h == cached_h {
-                        let mut entry = self.entries.remove(idx);
-                        entry.dev = dev;
-                        entry.ino = ino;
-                        entry.mtime_ns = mtime_ns;
-                        let out = Arc::clone(&entry.cached);
-                        self.entries.push(entry);
-                        return Some(out);
-                    }
-                }
-            }
+        if cas_cand.is_some() {
+            let cur_h = probe_cas_hash();
+            let (hit, _stale2) =
+                self.verify_cas_hit(path_str, canon_path, dev, ino, size, mtime_ns, cur_h);
+            return hit;
         }
-        self.entries.remove(idx);
         None
     }
 
@@ -629,6 +679,35 @@ impl DocLruCache {
 
 pub(crate) static CORE_DOC_CACHE: OnceLock<Mutex<DocLruCache>> = OnceLock::new();
 
+static DOC_INFLIGHT_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn lock_doc_cache(m: &Mutex<DocLruCache>) -> std::sync::MutexGuard<'_, DocLruCache> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.entries.clear();
+        g
+    })
+}
+
+fn acquire_doc_singleflight(key: &str) -> Arc<Mutex<()>> {
+    let map = DOC_INFLIGHT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| {
+        let mut inner = e.into_inner();
+        inner.clear();
+        inner
+    });
+    if g.len() > 64 {
+        g.retain(|_, w| w.strong_count() > 0);
+    }
+    if let Some(arc) = g.get(key).and_then(|w| w.upgrade()) {
+        return arc;
+    }
+    let arc = Arc::new(Mutex::new(()));
+    g.insert(key.to_string(), Arc::downgrade(&arc));
+    arc
+}
+
 #[cfg(test)]
 pub(crate) fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
     let canon = fs::canonicalize(path_str)
@@ -636,12 +715,11 @@ pub(crate) fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
         .unwrap_or_else(|_| path_str.to_string());
     CORE_DOC_CACHE
         .get()
-        .and_then(|m| {
-            m.lock().ok().map(|g| {
-                g.entries
-                    .iter()
-                    .any(|e| e.raw_path == path_str || e.canon_path == canon)
-            })
+        .map(|m| {
+            let g = lock_doc_cache(m);
+            g.entries
+                .iter()
+                .any(|e| e.raw_path == path_str || e.canon_path == canon)
         })
         .unwrap_or(false)
 }
@@ -649,7 +727,10 @@ pub(crate) fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
 pub fn clear_cad_doc_cache() {
     let evicted = CORE_DOC_CACHE
         .get()
-        .and_then(|m| m.lock().ok().map(|mut g| std::mem::take(&mut g.entries)))
+        .map(|m| {
+            let mut g = lock_doc_cache(m);
+            std::mem::take(&mut g.entries)
+        })
         .unwrap_or_default();
     let large_evicted = evicted
         .iter()
@@ -658,6 +739,44 @@ pub fn clear_cad_doc_cache() {
     if large_evicted {
         maybe_trim_heap(60_000);
     }
+}
+
+fn try_lookup_doc_cache(
+    cell: &Mutex<DocLruCache>,
+    path: &Path,
+    path_str: &str,
+    canon_path: &str,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: u128,
+    computed_hash: &mut Option<[u64; 2]>,
+) -> Option<Arc<CachedCadDoc>> {
+    let (fast_hit, cas_candidate, stale_first) = {
+        let mut guard = lock_doc_cache(cell);
+        guard.probe_stat_or_cas_candidate(path_str, canon_path, dev, ino, size, mtime_ns)
+    };
+    drop(stale_first);
+    if let Some(hit) = fast_hit {
+        return Some(hit);
+    }
+    if cas_candidate.is_some() {
+        // Compute up to 64 MiB full-file CAS hash completely OUTSIDE the global cache mutex.
+        let cur_h = (*computed_hash).or_else(|| {
+            let h = compute_full_file_cas_hash(path, size);
+            *computed_hash = h;
+            h
+        });
+        let (cas_hit, stale_second) = {
+            let mut guard = lock_doc_cache(cell);
+            guard.verify_cas_hit(path_str, canon_path, dev, ino, size, mtime_ns, cur_h)
+        };
+        drop(stale_second);
+        if let Some(hit) = cas_hit {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>, bool), String> {
@@ -672,13 +791,37 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
     let cell = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
     let mut computed_hash: Option<[u64; 2]> = None;
     if budget_bytes > 0 {
-        if let Ok(mut guard) = cell.lock() {
-            if let Some(hit) = guard.get_matching(path_str, &canon_path, dev, ino, size, mtime_ns, || {
-                computed_hash = compute_full_file_cas_hash(path, size);
-                computed_hash
-            }) {
-                return Ok((hit, true));
-            }
+        if let Some(hit) = try_lookup_doc_cache(
+            cell,
+            path,
+            path_str,
+            &canon_path,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            &mut computed_hash,
+        ) {
+            return Ok((hit, true));
+        }
+    }
+
+    // Per-file singleflight guard prevents thundering-herd N-way duplicate decoding of a large DWG.
+    let sf_lock = acquire_doc_singleflight(&canon_path);
+    let _sf_guard = sf_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if budget_bytes > 0 {
+        if let Some(hit) = try_lookup_doc_cache(
+            cell,
+            path,
+            path_str,
+            &canon_path,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            &mut computed_hash,
+        ) {
+            return Ok((hit, true));
         }
     }
 
@@ -692,11 +835,10 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
         decode_ctx,
     });
     let evicted = if budget_bytes == 0 {
-        cell.lock()
-            .ok()
-            .map(|mut guard| std::mem::take(&mut guard.entries))
-            .unwrap_or_default()
-    } else if let Ok(mut guard) = cell.lock() {
+        let mut guard = lock_doc_cache(cell);
+        std::mem::take(&mut guard.entries)
+    } else {
+        let mut guard = lock_doc_cache(cell);
         guard.insert_with_budget(
             DocCacheEntry {
                 canon_path,
@@ -711,8 +853,6 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
             },
             budget_bytes,
         )
-    } else {
-        Vec::new()
     };
     let large_evicted = evicted
         .iter()

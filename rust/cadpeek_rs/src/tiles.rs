@@ -1442,6 +1442,10 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         } else {
             parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
         };
+        const MAX_TILE_CLIP_MASKS: usize = 16;
+        if self.clip_cache.len() >= MAX_TILE_CLIP_MASKS {
+            self.clip_cache.clear();
+        }
         self.clip_cache.insert(id, built);
     }
 
@@ -2500,6 +2504,10 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         .map_init(
             || HashMap::with_capacity(256),
             |glyph_cache, job| {
+                // Bound per-worker fontdue glyph cache so multi-core tiling of CJK sheets cannot bloat RAM.
+                if glyph_cache.len() > 2048 {
+                    glyph_cache.clear();
+                }
                 let mut pixmap = Pixmap::new(tile_size, tile_size)
                     .ok_or_else(|| "Failed to allocate tile Pixmap".to_string())?;
                 if !transparent_bg {

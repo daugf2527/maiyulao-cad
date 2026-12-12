@@ -1736,44 +1736,56 @@ pub fn export_svg_with_layers(
     } else {
         "#ffffff"
     };
-    let mut svg = String::with_capacity(4096 + emitter.elements_written * 64);
-    svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    let _ = writeln!(
-        svg,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">",
-        vp.width, vp.height, vp.width, vp.height
-    );
-    if !emitter.defs_buf.is_empty() {
-        svg.push_str("<defs>\n");
-        svg.push_str(&emitter.defs_buf);
-        svg.push_str("</defs>\n");
-    }
-    let _ = writeln!(
-        svg,
-        "<rect width=\"{}\" height=\"{}\" fill=\"{bg_hex}\"/>",
-        vp.width, vp.height
-    );
-    for layer_name in &emitter.layer_order {
-        if let Some(body) = emitter.layer_bufs.get(layer_name) {
-            if body.is_empty() {
-                continue;
-            }
-            let _ = writeln!(
-                svg,
-                "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
-                escape_xml(layer_name)
-            );
-            svg.push_str(body);
-            svg.push_str("</g>\n");
-        }
-    }
-    svg.push_str("</svg>\n");
-
     let out_path = Path::new(out_svg_path);
     ensure_parent_dir(out_path)?;
-    let byte_len = svg.len();
-    fs::write(out_path, svg.as_bytes())
-        .map_err(|e| format!("Failed to write SVG {}: {e}", out_path.display()))?;
+    // Stream layer buffers directly via BufWriter<File> to avoid doubling peak memory in a giant String.
+    let byte_len: usize = {
+        use std::io::{BufWriter, Write as IoWrite};
+        let file = fs::File::create(out_path)
+            .map_err(|e| format!("Failed to create SVG {}: {e}", out_path.display()))?;
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
+        let mut total_bytes = 0usize;
+        let mut write_chunk = |s: &str| -> Result<(), String> {
+            w.write_all(s.as_bytes())
+                .map_err(|e| format!("Failed to write SVG {}: {e}", out_path.display()))?;
+            total_bytes += s.len();
+            Ok(())
+        };
+        write_chunk("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
+        let header = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+            vp.width, vp.height, vp.width, vp.height
+        );
+        write_chunk(&header)?;
+        if !emitter.defs_buf.is_empty() {
+            write_chunk("<defs>\n")?;
+            write_chunk(&emitter.defs_buf)?;
+            write_chunk("</defs>\n")?;
+        }
+        let bg_rect = format!(
+            "<rect width=\"{}\" height=\"{}\" fill=\"{bg_hex}\"/>\n",
+            vp.width, vp.height
+        );
+        write_chunk(&bg_rect)?;
+        for layer_name in &emitter.layer_order {
+            if let Some(body) = emitter.layer_bufs.get(layer_name) {
+                if body.is_empty() {
+                    continue;
+                }
+                let open_g = format!(
+                    "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
+                    escape_xml(layer_name)
+                );
+                write_chunk(&open_g)?;
+                write_chunk(body)?;
+                write_chunk("</g>\n")?;
+            }
+        }
+        write_chunk("</svg>\n")?;
+        w.flush()
+            .map_err(|e| format!("Failed to flush SVG {}: {e}", out_path.display()))?;
+        total_bytes
+    };
 
     let degraded = !degraded_reasons.is_empty();
     Ok(SvgExportOutcome {

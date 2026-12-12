@@ -798,6 +798,10 @@ struct RichBuildCtx<'a> {
     raster_quads: usize,
     nonrect_vpclips: usize,
     depth_truncated_count: usize,
+    /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
+    hatch_segments_total: usize,
+    /// Cumulative decoded raster RGBA bytes cached in `raster_cache` (OOM cap).
+    raster_decoded_bytes: usize,
 }
 
 impl<'a> RichBuildCtx<'a> {
@@ -956,19 +960,31 @@ impl<'a> RichBuildCtx<'a> {
         clip_id: Option<u32>,
     ) {
         if self.decode_rasters {
+            const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
             let m6 = [mat.a, mat.b, mat.c, mat.d, mat.tx, mat.ty];
             if let Some(spec) =
                 raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, m6, alpha_u8)
             {
-                let decoded_opt = self
-                    .raster_cache
-                    .entry(spec.resolved_path.clone())
-                    .or_insert_with(|| {
-                        raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                            .ok()
-                            .map(Arc::new)
-                    })
-                    .clone();
+                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
+                    cached.clone()
+                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+                    self.raster_cache.insert(spec.resolved_path.clone(), None);
+                    None
+                } else {
+                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
+                        .ok()
+                        .map(Arc::new);
+                    if let Some(ref d) = loaded {
+                        let bytes = d
+                            .rgba_premul
+                            .len()
+                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
+                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
+                    }
+                    self.raster_cache
+                        .insert(spec.resolved_path.clone(), loaded.clone());
+                    loaded
+                };
                 if let Some(decoded) = decoded_opt {
                     self.raster_quads += 1;
                     self.primitives.push(RichPrimitive::RasterQuad {
@@ -2566,28 +2582,46 @@ impl<'a> RichBuildCtx<'a> {
                             } else {
                                 None
                             };
-                        if let Some(pat_segs) = generate_hatch_pattern_segments(
-                            h,
-                            (wcs_xmin, wcs_ymin, wcs_xmax, wcs_ymax),
-                            px_scale,
-                            3500,
-                        ) {
-                            let segments: Vec<([f64; 2], [f64; 2])> = pat_segs
-                                .into_iter()
-                                .map(|((x0, y0), (x1, y1))| {
-                                    let w0 = mat.apply(x0, y0);
-                                    let w1 = mat.apply(x1, y1);
-                                    ([w0.0, w0.1], [w1.0, w1.1])
-                                })
-                                .collect();
-                            if !segments.is_empty() {
-                                self.primitives.push(RichPrimitive::StrokeSegments {
-                                    segments,
+                        const MAX_TOTAL_HATCH_SEGMENTS: usize = 500_000;
+                        let rem_hatch_segs = MAX_TOTAL_HATCH_SEGMENTS
+                            .saturating_sub(self.hatch_segments_total)
+                            .min(3500);
+                        if rem_hatch_segs > 0 {
+                            if let Some(pat_segs) = generate_hatch_pattern_segments(
+                                h,
+                                (wcs_xmin, wcs_ymin, wcs_xmax, wcs_ymax),
+                                px_scale,
+                                rem_hatch_segs,
+                            ) {
+                                let segments: Vec<([f64; 2], [f64; 2])> = pat_segs
+                                    .into_iter()
+                                    .map(|((x0, y0), (x1, y1))| {
+                                        let w0 = mat.apply(x0, y0);
+                                        let w1 = mat.apply(x1, y1);
+                                        ([w0.0, w0.1], [w1.0, w1.1])
+                                    })
+                                    .collect();
+                                if !segments.is_empty() {
+                                    self.hatch_segments_total =
+                                        self.hatch_segments_total.saturating_add(segments.len());
+                                    self.primitives.push(RichPrimitive::StrokeSegments {
+                                        segments,
+                                        style: style_id,
+                                        width_mul: 0.62,
+                                        force_solid: true,
+                                        hatch_clip_loops: Some((loops, fill_rule)),
+                                        hatch_tiling,
+                                        clip_id,
+                                    });
+                                }
+                            } else {
+                                self.primitives.push(RichPrimitive::FilledContours {
+                                    contours: loops,
+                                    fill_rule: RichFillRule::EvenOdd,
+                                    use_fill_palette: false,
+                                    alpha_override: Some(36),
+                                    gradient: None,
                                     style: style_id,
-                                    width_mul: 0.62,
-                                    force_solid: true,
-                                    hatch_clip_loops: Some((loops, fill_rule)),
-                                    hatch_tiling,
                                     clip_id,
                                 });
                             }
@@ -4177,6 +4211,8 @@ pub fn build_rich_scene_ir_prepared<'a>(
         raster_quads: 0,
         nonrect_vpclips: 0,
         depth_truncated_count: 0,
+        hatch_segments_total: 0,
+        raster_decoded_bytes: 0,
     };
 
     let mut stack = Vec::with_capacity(16);

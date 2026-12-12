@@ -66,6 +66,17 @@ pub fn enter_active_rule_pack(pack: &RulePack) -> ActiveRulePackGuard {
     ActiveRulePackGuard { prev }
 }
 
+/// Snapshot the current thread-local [`RulePack`] so Rayon workers can inherit parent context.
+pub fn snapshot_active_rule_pack() -> Option<RulePack> {
+    ACTIVE_RULE_PACK.with(|slot| slot.borrow().clone())
+}
+
+/// Enter an optional thread-local [`RulePack`] scope (used by worker threads inheriting parent TLS).
+#[must_use]
+pub fn enter_active_rule_pack_opt(pack: Option<&RulePack>) -> Option<ActiveRulePackGuard> {
+    pack.map(enter_active_rule_pack)
+}
+
 /// Scope an active [`RulePack`] on the current thread so downstream domain modules
 /// (`domains/titleblock.rs`, `domains/aec_rooms.rs`, `domains/aec.rs`) consume
 /// `[titleblock_aliases]` and `[semantic_layers]` without mutating kernel signatures.

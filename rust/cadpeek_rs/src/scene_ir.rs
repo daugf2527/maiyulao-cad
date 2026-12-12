@@ -2024,11 +2024,28 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
         .cached_all_loops
         .get()
         .map_or(0, |c| c.rows.len());
+    let mut point_bytes = 0usize;
+    let mut string_bytes = 0usize;
+    for e in &scene.entities {
+        point_bytes = point_bytes.saturating_add(
+            e.points
+                .len()
+                .saturating_mul(std::mem::size_of::<[f64; 2]>()),
+        );
+        string_bytes = string_bytes
+            .saturating_add(e.handle_hex.len())
+            .saturating_add(e.etype.len())
+            .saturating_add(e.layer.len())
+            .saturating_add(e.space.len())
+            .saturating_add(e.text.as_ref().map_or(0, String::len));
+    }
     scene
         .entities
         .len()
-        .saturating_mul(256)
-        .saturating_add(scene.block_instances.len().saturating_mul(256))
+        .saturating_mul(std::mem::size_of::<SceneEntity>() + 96)
+        .saturating_add(point_bytes)
+        .saturating_add(string_bytes)
+        .saturating_add(scene.block_instances.len().saturating_mul(320))
         .saturating_add(loops_len.saturating_mul(512))
 }
 
@@ -2064,6 +2081,84 @@ impl SceneLruCache {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn probe_stat_or_cas_candidate(
+        &mut self,
+        key_path: &str,
+        layout: &str,
+        auto_rotate: bool,
+        xref_policy_tag: &str,
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime_ns: u128,
+    ) -> (Option<Arc<NormalizedScene>>, Option<[u64; 2]>, Option<CachedSceneSlot>) {
+        let Some(idx) = self.slots.iter().position(|s| {
+            s.path == key_path
+                && s.layout == layout
+                && s.auto_rotate == auto_rotate
+                && s.xref_policy_tag == xref_policy_tag
+        }) else {
+            return (None, None, None);
+        };
+        let stat_hit = {
+            let s = &self.slots[idx];
+            s.dev == dev && s.ino == ino && s.size == size && s.mtime_ns == mtime_ns
+        };
+        if stat_hit {
+            if let Some(slot) = self.slots.remove(idx) {
+                let scene = Arc::clone(&slot.scene);
+                self.slots.push_back(slot);
+                return (Some(scene), None, None);
+            }
+            return (None, None, None);
+        }
+        if self.slots[idx].size == size {
+            if let Some(cached_h) = self.slots[idx].content_hash {
+                return (None, Some(cached_h), None);
+            }
+        }
+        (None, None, self.slots.remove(idx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_cas_hit(
+        &mut self,
+        key_path: &str,
+        layout: &str,
+        auto_rotate: bool,
+        xref_policy_tag: &str,
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime_ns: u128,
+        cur_hash: Option<[u64; 2]>,
+    ) -> (Option<Arc<NormalizedScene>>, Option<CachedSceneSlot>) {
+        let Some(idx) = self.slots.iter().position(|s| {
+            s.path == key_path
+                && s.layout == layout
+                && s.auto_rotate == auto_rotate
+                && s.xref_policy_tag == xref_policy_tag
+        }) else {
+            return (None, None);
+        };
+        if self.slots[idx].size == size
+            && cur_hash.is_some()
+            && self.slots[idx].content_hash == cur_hash
+        {
+            if let Some(mut slot) = self.slots.remove(idx) {
+                slot.dev = dev;
+                slot.ino = ino;
+                slot.mtime_ns = mtime_ns;
+                let scene = Arc::clone(&slot.scene);
+                self.slots.push_back(slot);
+                return (Some(scene), None);
+            }
+        }
+        (None, self.slots.remove(idx))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn get_matching(
         &mut self,
         key_path: &str,
@@ -2076,40 +2171,34 @@ impl SceneLruCache {
         mtime_ns: u128,
         probe_cas_hash: impl FnOnce() -> Option<[u64; 2]>,
     ) -> Option<Arc<NormalizedScene>> {
-        let idx = self.slots.iter().position(|s| {
-            s.path == key_path
-                && s.layout == layout
-                && s.auto_rotate == auto_rotate
-                && s.xref_policy_tag == xref_policy_tag
-        })?;
-        // Level-1 stat fast-path
-        let stat_hit = {
-            let s = &self.slots[idx];
-            s.dev == dev && s.ino == ino && s.size == size && s.mtime_ns == mtime_ns
-        };
-        if stat_hit {
-            let slot = self.slots.remove(idx)?;
-            let scene = Arc::clone(&slot.scene);
-            self.slots.push_back(slot);
-            return Some(scene);
+        let (fast, cas_cand, _stale) = self.probe_stat_or_cas_candidate(
+            key_path,
+            layout,
+            auto_rotate,
+            xref_policy_tag,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+        );
+        if fast.is_some() {
+            return fast;
         }
-        // Level-2 full-file 128-bit CAS verification (zero sampling blind spots)
-        if self.slots[idx].size == size {
-            if let Some(cached_h) = self.slots[idx].content_hash {
-                if let Some(cur_h) = probe_cas_hash() {
-                    if cur_h == cached_h {
-                        let mut slot = self.slots.remove(idx)?;
-                        slot.dev = dev;
-                        slot.ino = ino;
-                        slot.mtime_ns = mtime_ns;
-                        let scene = Arc::clone(&slot.scene);
-                        self.slots.push_back(slot);
-                        return Some(scene);
-                    }
-                }
-            }
+        if cas_cand.is_some() {
+            let cur_h = probe_cas_hash();
+            let (hit, _stale2) = self.verify_cas_hit(
+                key_path,
+                layout,
+                auto_rotate,
+                xref_policy_tag,
+                dev,
+                ino,
+                size,
+                mtime_ns,
+                cur_h,
+            );
+            return hit;
         }
-        self.slots.remove(idx);
         None
     }
 
@@ -2152,11 +2241,42 @@ impl SceneLruCache {
 }
 
 static SCENE_CACHE: OnceLock<Mutex<SceneLruCache>> = OnceLock::new();
+static SCENE_INFLIGHT_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn lock_scene_cache(m: &Mutex<SceneLruCache>) -> std::sync::MutexGuard<'_, SceneLruCache> {
+    m.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.slots.clear();
+        g
+    })
+}
+
+fn acquire_scene_singleflight(key: &str) -> Arc<Mutex<()>> {
+    let map = SCENE_INFLIGHT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| {
+        let mut inner = e.into_inner();
+        inner.clear();
+        inner
+    });
+    if g.len() > 64 {
+        g.retain(|_, w| w.strong_count() > 0);
+    }
+    if let Some(arc) = g.get(key).and_then(|w| w.upgrade()) {
+        return arc;
+    }
+    let arc = Arc::new(Mutex::new(()));
+    g.insert(key.to_string(), Arc::downgrade(&arc));
+    arc
+}
 
 pub fn clear_scene_cache() {
     let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
         .get()
-        .and_then(|m| m.lock().ok().map(|mut g| g.slots.drain(..).collect()))
+        .map(|m| {
+            let mut g = lock_scene_cache(m);
+            g.slots.drain(..).collect()
+        })
         .unwrap_or_default();
     let large_evicted = evicted
         .iter()
@@ -2165,6 +2285,65 @@ pub fn clear_scene_cache() {
     if large_evicted {
         crate::maybe_trim_heap(60_000);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_lookup_scene_cache(
+    cache: &Mutex<SceneLruCache>,
+    path: &Path,
+    key_path: &str,
+    layout_key: &str,
+    auto_rotate: bool,
+    xref_policy_tag: &str,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: u128,
+    computed_hash: &mut Option<[u64; 2]>,
+) -> Option<Arc<NormalizedScene>> {
+    let (fast_hit, cas_candidate, stale_first) = {
+        let mut g = lock_scene_cache(cache);
+        g.probe_stat_or_cas_candidate(
+            key_path,
+            layout_key,
+            auto_rotate,
+            xref_policy_tag,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+        )
+    };
+    drop(stale_first);
+    if let Some(hit) = fast_hit {
+        return Some(hit);
+    }
+    if cas_candidate.is_some() {
+        let cur_h = (*computed_hash).or_else(|| {
+            let h = crate::compute_full_file_cas_hash(path, size);
+            *computed_hash = h;
+            h
+        });
+        let (cas_hit, stale_second) = {
+            let mut g = lock_scene_cache(cache);
+            g.verify_cas_hit(
+                key_path,
+                layout_key,
+                auto_rotate,
+                xref_policy_tag,
+                dev,
+                ino,
+                size,
+                mtime_ns,
+                cur_h,
+            )
+        };
+        drop(stale_second);
+        if let Some(hit) = cas_hit {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 /// Load (or hit the byte-budgeted [`SCENE_CACHE`]) and return an `Arc<NormalizedScene>`,
@@ -2195,23 +2374,41 @@ pub fn load_or_build_scene_with_rotate(
     let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
     let mut computed_hash: Option<[u64; 2]> = None;
     if budget_bytes > 0 {
-        if let Ok(mut g) = cache.lock() {
-            if let Some(hit) = g.get_matching(
-                &key_path,
-                &layout_key,
-                auto_rotate,
-                &xref_policy_tag,
-                dev,
-                ino,
-                size,
-                mtime_ns,
-                || {
-                    computed_hash = crate::compute_full_file_cas_hash(path, size);
-                    computed_hash
-                },
-            ) {
-                return Ok(hit);
-            }
+        if let Some(hit) = try_lookup_scene_cache(
+            cache,
+            path,
+            &key_path,
+            &layout_key,
+            auto_rotate,
+            &xref_policy_tag,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            &mut computed_hash,
+        ) {
+            return Ok(hit);
+        }
+    }
+
+    let sf_key = format!("{key_path}|{layout_key}|{auto_rotate}|{xref_policy_tag}");
+    let sf_lock = acquire_scene_singleflight(&sf_key);
+    let _sf_guard = sf_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if budget_bytes > 0 {
+        if let Some(hit) = try_lookup_scene_cache(
+            cache,
+            path,
+            &key_path,
+            &layout_key,
+            auto_rotate,
+            &xref_policy_tag,
+            dev,
+            ino,
+            size,
+            mtime_ns,
+            &mut computed_hash,
+        ) {
+            return Ok(hit);
         }
     }
 
@@ -2233,12 +2430,10 @@ pub fn load_or_build_scene_with_rotate(
     let arc_scene = Arc::new(scene);
 
     let evicted: Vec<CachedSceneSlot> = if budget_bytes == 0 {
-        cache
-            .lock()
-            .ok()
-            .map(|mut g| g.slots.drain(..).collect())
-            .unwrap_or_default()
-    } else if let Ok(mut g) = cache.lock() {
+        let mut g = lock_scene_cache(cache);
+        g.slots.drain(..).collect()
+    } else {
+        let mut g = lock_scene_cache(cache);
         g.insert_with_budget(
             CachedSceneSlot {
                 path: key_path,
@@ -2255,8 +2450,6 @@ pub fn load_or_build_scene_with_rotate(
             },
             budget_bytes,
         )
-    } else {
-        Vec::new()
     };
     let large_evicted = evicted
         .iter()
@@ -7111,7 +7304,7 @@ fn extract_cycles_from_open_segments_local(
         eps_len,
         eps_area,
         Some(noding_budget_ms()),
-        20_000_000,
+        1_500_000,
         None,
         false,
     )

@@ -22,6 +22,32 @@ use std::sync::Arc;
 
 static ALLOW_EXTERNAL_XREFS_CLI: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static ALLOW_EXTERNAL_XREFS_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scoped RAII guard for per-request `allow_external_xrefs` override (thread-isolated & panic-safe).
+pub struct ExternalXrefsGuard {
+    prev: bool,
+}
+
+impl Drop for ExternalXrefsGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        let _ = ALLOW_EXTERNAL_XREFS_TLS.try_with(|c| c.set(prev));
+    }
+}
+
+/// Enter a panic-safe, thread-isolated `allow_external_xrefs` scope (for MCP / concurrent requests).
+pub fn enter_allow_external_xrefs(allow: bool) -> ExternalXrefsGuard {
+    let prev = ALLOW_EXTERNAL_XREFS_TLS.with(|c| {
+        let old = c.get();
+        c.set(allow);
+        old
+    });
+    ExternalXrefsGuard { prev }
+}
+
 /// Set the process-level `--allow-external-xrefs` CLI override (default `false` -> `SameDirOrSubdir`).
 pub fn set_allow_external_xrefs(allow: bool) {
     ALLOW_EXTERNAL_XREFS_CLI.store(allow, Ordering::Relaxed);
@@ -29,6 +55,7 @@ pub fn set_allow_external_xrefs(allow: bool) {
 
 pub fn allow_external_xrefs_enabled() -> bool {
     ALLOW_EXTERNAL_XREFS_CLI.load(Ordering::Relaxed)
+        || ALLOW_EXTERNAL_XREFS_TLS.with(|c| c.get())
 }
 
 /// Default maximum recursion depth when resolving nested external references.

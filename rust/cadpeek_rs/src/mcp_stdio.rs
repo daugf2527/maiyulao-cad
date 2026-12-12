@@ -341,32 +341,195 @@ pub fn write_mcp_response<W: Write>(
         .map_err(|e| format!("MCP stdout flush failed: {e}"))
 }
 
-pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write>(
+struct McpToolJob {
+    id_key: String,
+    raw_msg: String,
+    framing: WireFraming,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct InFlightGuard<'a> {
+    map: &'a std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    >,
+    id_key: String,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&self.id_key);
+    }
+}
+
+fn canonical_json_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
+}
+
+fn mcp_worker_count() -> usize {
+    if let Ok(raw) = std::env::var("CADPEEK_MCP_WORKERS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            return n.clamp(1, 8);
+        }
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    cores.clamp(2, 4)
+}
+
+pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     profile: &str,
 ) -> Result<(), String> {
-    loop {
-        match read_next_mcp_message_ex(reader) {
-            Ok(None) => break,
-            Ok(Some((msg, framing))) => {
-                if let Some(resp) = handle_mcp_message_with_profile(&msg, profile) {
-                    write_mcp_response(writer, &resp, framing)?;
-                }
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let worker_count = mcp_worker_count();
+    let writer_lock = Mutex::new(writer);
+    let in_flight: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let write_failed = AtomicBool::new(false);
+    let first_write_err: Mutex<Option<String>> = Mutex::new(None);
+    let (job_tx, job_rx) = mpsc::sync_channel::<McpToolJob>(64);
+    let job_rx = Mutex::new(job_rx);
+
+    let record_write_err = |err: String| {
+        write_failed.store(true, Ordering::Release);
+        let mut g = first_write_err.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(err);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for wid in 0..worker_count {
+            let rx_ref = &job_rx;
+            let writer_ref = &writer_lock;
+            let in_flight_ref = &in_flight;
+            let wf_ref = &write_failed;
+            let err_ref = &first_write_err;
+            let _ = std::thread::Builder::new()
+                .name(format!("cadpeek-mcp-{wid}"))
+                .spawn_scoped(scope, move || loop {
+                    let job = {
+                        let rx = rx_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        rx.recv()
+                    };
+                    let Ok(job) = job else { break };
+                    let _guard = InFlightGuard {
+                        map: in_flight_ref,
+                        id_key: job.id_key,
+                    };
+                    if job.cancel_flag.load(Ordering::Acquire) || wf_ref.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let resp_opt = handle_mcp_message_with_profile(&job.raw_msg, profile);
+                    if job.cancel_flag.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if let Some(resp) = resp_opt {
+                        let mut w = writer_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(e) = write_mcp_response(*w, &resp, job.framing) {
+                            wf_ref.store(true, Ordering::Release);
+                            let mut eg = err_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if eg.is_none() {
+                                *eg = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+        }
+
+        loop {
+            if write_failed.load(Ordering::Acquire) {
+                break;
             }
-            Err(e) => {
-                let err = jsonrpc_error(Value::Null, e.code, &e.message);
-                write_mcp_response(writer, &err, e.framing)?;
-                if !e.recoverable {
-                    break;
+            match read_next_mcp_message_ex(reader) {
+                Ok(None) => break,
+                Ok(Some((msg, framing))) => {
+                    // Inspect method cheaply on the reader thread so control requests
+                    // (`ping`, `initialize`, `tools/list`, `notifications/cancelled`) are
+                    // handled immediately without ever waiting behind slow `tools/call` jobs.
+                    let parsed = serde_json::from_str::<Value>(&msg);
+                    let method = parsed
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("method"))
+                        .and_then(|m| m.as_str());
+
+                    if method == Some("notifications/cancelled") {
+                        if let Ok(ref v) = parsed {
+                            if let Some(req_id) = v.get("params").and_then(|p| p.get("requestId")) {
+                                let key = canonical_json_id_key(req_id);
+                                let g = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(flag) = g.get(&key) {
+                                    flag.store(true, Ordering::Release);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if method == Some("tools/call") {
+                        if let Ok(ref v) = parsed {
+                            if let Some(id_val) = v.get("id") {
+                                let id_key = canonical_json_id_key(id_val);
+                                let cancel_flag = Arc::new(AtomicBool::new(false));
+                                {
+                                    let mut g =
+                                        in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.insert(id_key.clone(), Arc::clone(&cancel_flag));
+                                }
+                                let job = McpToolJob {
+                                    id_key,
+                                    raw_msg: msg,
+                                    framing,
+                                    cancel_flag,
+                                };
+                                if job_tx.send(job).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Fast path: `initialize`, `ping`, `tools/list`, notifications, parse errors
+                    if let Some(resp) = handle_mcp_message_with_profile(&msg, profile) {
+                        let mut w = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(e) = write_mcp_response(*w, &resp, framing) {
+                            record_write_err(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let err = jsonrpc_error(Value::Null, e.code, &e.message);
+                    let mut w = writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(we) = write_mcp_response(*w, &err, e.framing) {
+                        record_write_err(we);
+                        break;
+                    }
+                    if !e.recoverable {
+                        break;
+                    }
                 }
             }
         }
+        // Close job channel so scoped workers drain in-flight requests and exit cleanly.
+        drop(job_tx);
+    });
+
+    if let Some(err) = first_write_err.into_inner().unwrap_or(None) {
+        return Err(err);
     }
     Ok(())
 }
 
-pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write>(
+pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(), String> {
@@ -376,9 +539,8 @@ pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write>(
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with the given tool profile.
 pub fn run_mcp_stdio_with_profile(profile: &str) -> Result<(), String> {
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
+    let mut writer = io::stdout();
     run_mcp_stdio_with_rw_profile(&mut reader, &mut writer, profile)
 }
 
@@ -577,10 +739,8 @@ fn handle_tools_call(id: Value, params: Option<&Value>) -> String {
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let allow_ext = opt_bool(args, "allow_external_xrefs", false);
-    if allow_ext {
-        crate::fidelity_ext::set_allow_external_xrefs(true);
-    }
-    let res = match name {
+    let _xref_guard = crate::fidelity_ext::enter_allow_external_xrefs(allow_ext);
+    match name {
         // 7 orthogonal core tools
         "cad_inspect" => tool_cad_inspect(args).map(|v| (v, None)),
         "cad_query" => tool_cad_query(args).map(|v| (v, None)),
@@ -606,11 +766,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), S
         "cad_tile" => tool_cad_tile(args).map(|v| (v, None)),
         "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
-    };
-    if allow_ext {
-        crate::fidelity_ext::set_allow_external_xrefs(false);
     }
-    res
 }
 
 // ---------------------------------------------------------------------------
@@ -3174,5 +3330,69 @@ mod tests {
             buf.len() <= MAX_MCP_HEADER_LINE_BYTES + 4,
             "bounded reader must cap heap allocation"
         );
+    }
+
+    #[test]
+    fn test_phase1_external_xrefs_raii_guard_resets_on_panic() {
+        assert!(!crate::fidelity_ext::allow_external_xrefs_enabled());
+        let panicked = std::panic::catch_unwind(|| {
+            let _g = crate::fidelity_ext::enter_allow_external_xrefs(true);
+            assert!(crate::fidelity_ext::allow_external_xrefs_enabled());
+            panic!("simulated tool panic");
+        });
+        assert!(panicked.is_err());
+        assert!(
+            !crate::fidelity_ext::allow_external_xrefs_enabled(),
+            "RAII guard must restore XREF sandbox after panic"
+        );
+    }
+
+    #[test]
+    fn test_phase1_shx_bigfont_overlapping_offset_bomb_rejected() {
+        // Construct a tiny (~560 KB) hostile BigFont SHX declaring 65,535 entries pointing
+        // to the same 65,535-byte slice (would allocate 4.29 GiB without total-byte cap).
+        let mut raw = b"AutoCAD-86 bigfont 1.0\r\n\x1a".to_vec();
+        let count: u16 = 2000;
+        let change_num: u16 = 0;
+        raw.extend_from_slice(&0u16.to_le_bytes()); // item_len
+        raw.extend_from_slice(&count.to_le_bytes());
+        raw.extend_from_slice(&change_num.to_le_bytes());
+        let data_offset = (raw.len() + (count as usize) * 8) as u32;
+        let entry_len: u16 = 32_768;
+        for code in 1..=count {
+            raw.extend_from_slice(&code.to_le_bytes());
+            raw.extend_from_slice(&entry_len.to_le_bytes());
+            raw.extend_from_slice(&data_offset.to_le_bytes());
+        }
+        raw.resize(data_offset as usize + entry_len as usize, 0x00);
+        let err = crate::shx_font::ShxFont::parse("bomb".to_string(), &raw)
+            .expect_err("overlapping BigFont bomb (>32 MiB) must be rejected cleanly");
+        assert!(err.contains("32 MiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_phase3_mcp_concurrent_stdio_and_cancelled_notification() {
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cad_inspect","arguments":{"file":"/nonexistent/cancel_me.dwg"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"client_cancelled"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
+            "\n",
+        );
+        let mut reader = io::Cursor::new(input.as_bytes());
+        let mut out_bytes: Vec<u8> = Vec::new();
+        run_mcp_stdio_with_rw(&mut reader, &mut out_bytes).expect("concurrent mcp loop ok");
+        let text = String::from_utf8(out_bytes).expect("utf8");
+        let ids: Vec<i64> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter_map(|v| v.get("id").and_then(Value::as_i64))
+            .collect();
+        assert!(ids.contains(&1), "ping 1 must succeed: {text}");
+        assert!(ids.contains(&3), "ping 3 must succeed: {text}");
     }
 }
