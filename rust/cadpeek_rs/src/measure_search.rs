@@ -466,7 +466,7 @@ pub fn stats_impl_with_all_opts(
         mut out_area_certainty,
         out_excluded_nonplot,
         mut out_net_area_m2,
-        out_net_area_m2_declared,
+        mut out_net_area_m2_declared,
         out_calibrated_scale,
         out_scale_source,
         out_m2_reason,
@@ -520,7 +520,28 @@ pub fn stats_impl_with_all_opts(
             None,
         )
     };
-    append_doc_degraded_reasons(&mut out_degraded_reasons, &probe, &stats_xref_status);
+    let mut out_header_insunits_area_m2 = if is_paperspace {
+        None
+    } else {
+        header_insunits_area_m2
+    };
+    let mut out_area_m2_confidence = if is_paperspace {
+        "unavailable".to_string()
+    } else {
+        area_m2_confidence
+    };
+    let mut out_scale_zones = if is_paperspace {
+        Vec::new()
+    } else {
+        scale_zones
+    };
+
+    crate::append_scene_doc_degraded_reasons(
+        &mut out_degraded_reasons,
+        &probe,
+        &stats_xref_status,
+        &scene.missing_xref_blocks,
+    );
     if !out_degraded_reasons.is_empty() {
         out_degraded = true;
     }
@@ -531,7 +552,6 @@ pub fn stats_impl_with_all_opts(
         out_net_area = None;
         out_closed_area = None;
         out_net_area_lb = None;
-        out_net_area_m2 = None;
         out_loops_incomplete = true;
         let doc_cap = if by_layer.is_empty() {
             crate::scene_ir::AreaCertainty::Unavailable
@@ -539,15 +559,22 @@ pub fn stats_impl_with_all_opts(
             crate::scene_ir::AreaCertainty::Partial
         };
         out_area_certainty = out_area_certainty.combine(doc_cap);
+    }
+    // Single invariant: whenever net area is unavailable/degraded, clear ALL derived area
+    // fields so no stale m2/header/scale-zone/per-layer area can leak to downstream consumers.
+    if out_net_area.is_none() {
+        out_closed_area = None;
+        out_net_area_m2 = None;
+        out_net_area_m2_declared = None;
+        out_header_insunits_area_m2 = None;
+        out_area_m2_confidence = "unavailable".to_string();
+        out_scale_zones.clear();
         for row in &mut by_layer {
             row.closed_area = None;
             row.area_certainty = out_area_certainty;
         }
     } else {
         for row in &mut by_layer {
-            if out_net_area.is_none() {
-                row.closed_area = None;
-            }
             row.area_certainty = out_area_certainty;
         }
     }
@@ -576,21 +603,9 @@ pub fn stats_impl_with_all_opts(
         area_certainty: out_area_certainty,
         excluded_nonplot_layers: out_excluded_nonplot,
         total_net_area_m2: out_net_area_m2,
-        header_insunits_area_m2: if is_paperspace {
-            None
-        } else {
-            header_insunits_area_m2
-        },
-        area_m2_confidence: if is_paperspace {
-            "unavailable".to_string()
-        } else {
-            area_m2_confidence
-        },
-        scale_zones: if is_paperspace {
-            Vec::new()
-        } else {
-            scale_zones
-        },
+        header_insunits_area_m2: out_header_insunits_area_m2,
+        area_m2_confidence: out_area_m2_confidence,
+        scale_zones: out_scale_zones,
         total_net_area_m2_declared: out_net_area_m2_declared,
         calibrated_scale: out_calibrated_scale,
         scale_source: out_scale_source,

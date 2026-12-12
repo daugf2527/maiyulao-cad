@@ -748,6 +748,107 @@ fn adaptive_arc_steps(sweep_abs: f64, _radius: f64) -> usize {
     ((sweep_abs / DTHETA).ceil() as usize).clamp(4, 128)
 }
 
+/// Exact geometric segment of a closed bulge polyline in scene coordinates so polygonal Boolean
+/// overlays refine bulge arcs to the exact same `AREA_REL_ERROR` bound as native `CIRCLE`/`ELLIPSE`.
+#[derive(Clone, Copy, Debug)]
+pub enum PolyCurveSeg {
+    Line([f64; 2], [f64; 2]),
+    Arc(crate::transform::ProjectedArc),
+}
+
+fn build_poly_curve_segments_ocs_world(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    elevation: f64,
+    mat: &SceneMat2D,
+) -> Option<Box<Vec<PolyCurveSeg>>> {
+    let n = raw_pts.len();
+    if !closed || n < 2 || !raw_pts.iter().any(|&(_, b)| b.abs() >= 1e-6) {
+        return None;
+    }
+    let planar = normal.x.abs() < 1e-6 && normal.y.abs() < 1e-6;
+    let ocs_mir = planar && normal.z < -0.999;
+    let project_pt = |x: f64, y: f64| -> (f64, f64) {
+        let (ox, oy) = if planar {
+            ocs_xy(normal.z, x, y)
+        } else {
+            crate::ocs_to_wcs_xy(normal, x, y, elevation)
+        };
+        mat.apply(ox, oy)
+    };
+    let mut segs = Vec::with_capacity(n);
+    for i in 0..n {
+        let ((x0, y0), b0) = raw_pts[i];
+        let ((x1, y1), _) = raw_pts[(i + 1) % n];
+        if b0.abs() < 1e-6 {
+            let w0 = project_pt(x0, y0);
+            let w1 = project_pt(x1, y1);
+            if (w1.0 - w0.0).hypot(w1.1 - w0.1) > 1e-12 {
+                segs.push(PolyCurveSeg::Line([w0.0, w0.1], [w1.0, w1.1]));
+            }
+            continue;
+        }
+        if planar {
+            let p0 = ocs_xy(normal.z, x0, y0);
+            let p1 = ocs_xy(normal.z, x1, y1);
+            let eff_b = effective_bulge(b0, ocs_mir);
+            let dx = p1.0 - p0.0;
+            let dy = p1.1 - p0.1;
+            let chord2 = dx * dx + dy * dy;
+            if chord2 < 1e-18 {
+                continue;
+            }
+            let b2 = eff_b * eff_b;
+            let half_cot = (1.0 - b2) / (4.0 * eff_b);
+            let cx = 0.5 * (p0.0 + p1.0) - half_cot * dy;
+            let cy = 0.5 * (p0.1 + p1.1) + half_cot * dx;
+            let r = chord2.sqrt() * (1.0 + b2) / (4.0 * eff_b.abs());
+            let start = (p0.1 - cy).atan2(p0.0 - cx);
+            let sweep = 4.0 * eff_b.atan();
+            let center = mat.apply(cx, cy);
+            let u = (mat.a * r, mat.c * r);
+            let v = (mat.b * r, mat.d * r);
+            segs.push(PolyCurveSeg::Arc(crate::transform::ProjectedArc {
+                center,
+                u,
+                v,
+                start,
+                sweep,
+            }));
+        } else {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let chord2 = dx * dx + dy * dy;
+            if chord2 < 1e-18 {
+                continue;
+            }
+            let b2 = b0 * b0;
+            let half_cot = (1.0 - b2) / (4.0 * b0);
+            let cx = 0.5 * (x0 + x1) - half_cot * dy;
+            let cy = 0.5 * (y0 + y1) + half_cot * dx;
+            let r = chord2.sqrt() * (1.0 + b2) / (4.0 * b0.abs());
+            let start = (y0 - cy).atan2(x0 - cx);
+            let sweep = 4.0 * b0.atan();
+            let center = project_pt(cx, cy);
+            let pu = project_pt(cx + r, cy);
+            let pv = project_pt(cx, cy + r);
+            segs.push(PolyCurveSeg::Arc(crate::transform::ProjectedArc {
+                center,
+                u: (pu.0 - center.0, pu.1 - center.1),
+                v: (pv.0 - center.0, pv.1 - center.1),
+                start,
+                sweep,
+            }));
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(Box::new(segs))
+    }
+}
+
 fn append_bulge_arc_world(pts: &mut Vec<[f64; 2]>, p0: (f64, f64), p1: (f64, f64), bulge: f64) {
     if bulge.abs() < 1e-6 {
         pts.push([p1.0, p1.1]);
@@ -1645,6 +1746,10 @@ pub struct SceneEntity {
     /// Source geometry in scene coordinates. Kept only for conics, not serialized.
     #[serde(skip)]
     pub projected_arc: Option<Box<crate::transform::ProjectedArc>>,
+    /// Exact line/arc segments for closed bulge polylines so Boolean unions refine bulge arcs
+    /// to the same `AREA_REL_ERROR` bound as native `CIRCLE`/`ELLIPSE`. Not serialized.
+    #[serde(skip)]
+    pub curve_segments: Option<Box<Vec<PolyCurveSeg>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1943,6 +2048,7 @@ pub struct NormalizedScene {
     pub cycle_refs_count: usize,
     pub invalid_entities_skipped: usize,
     pub missing_xrefs_count: usize,
+    pub missing_xref_blocks: Vec<String>,
     pub occluded_entities_count: usize,
     pub calibrated_scale: Option<crate::CalibratedScale>,
     spline_errors: Vec<String>,
@@ -2272,7 +2378,11 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
             + strings(&e.block_path) + strings(&e.insert_handle_path)
             + e.handle_hex.capacity() + e.etype.capacity() + e.layer.capacity() + e.space.capacity()
             + e.text.as_ref().map_or(0, String::capacity) + e.sub_id.as_ref().map_or(0, String::capacity)
-            + e.projected_arc.as_deref().map_or(0, std::mem::size_of_val);
+            + e.projected_arc.as_deref().map_or(0, std::mem::size_of_val)
+            + e.curve_segments.as_deref().map_or(0, |v| {
+                std::mem::size_of::<Vec<PolyCurveSeg>>()
+                    + v.capacity() * std::mem::size_of::<PolyCurveSeg>()
+            });
     }
     for b in &scene.block_instances {
         bytes += b.handle_hex.capacity() + b.block_name.capacity() + b.raw_block_name.capacity()
@@ -2847,6 +2957,7 @@ struct BuildCtx<'a> {
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
     missing_xrefs_count: usize,
+    missing_xref_blocks: Vec<String>,
     spline_errors: std::collections::BTreeSet<&'static str>,
     dim_samples: Vec<crate::DimScaleSample>,
 }
@@ -4177,6 +4288,8 @@ impl<'a> BuildCtx<'a> {
                     < 1e-6);
         let (pts, len, area, seg_curvatures) =
             tessellate_poly_ocs_world_with_curvatures(&raw, closed, lp.normal, lp.elevation, mat);
+        let curve_segments =
+            build_poly_curve_segments_ocs_world(&raw, closed, lp.normal, lp.elevation, mat);
         let bbox = if lp.normal.x.abs() < 1e-6 && lp.normal.y.abs() < 1e-6 {
             exact_bulge_poly_bbox_world(&raw, closed, lp.normal.z, mat)
                 .or_else(|| bbox_from_points(&pts))?
@@ -4200,6 +4313,7 @@ impl<'a> BuildCtx<'a> {
                 height: 0.0,
                 rotation_deg: 0.0,
                 seg_curvatures,
+                curve_segments,
                 ..Default::default()
             },
             clips,
@@ -4235,6 +4349,8 @@ impl<'a> BuildCtx<'a> {
                     < 1e-6);
         let (pts, len, area, seg_curvatures) =
             tessellate_poly_ocs_world_with_curvatures(&raw, closed, p2.normal, p2.elevation, mat);
+        let curve_segments =
+            build_poly_curve_segments_ocs_world(&raw, closed, p2.normal, p2.elevation, mat);
         let bbox = if p2.normal.x.abs() < 1e-6 && p2.normal.y.abs() < 1e-6 {
             exact_bulge_poly_bbox_world(&raw, closed, p2.normal.z, mat)
                 .or_else(|| bbox_from_points(&pts))?
@@ -4258,6 +4374,7 @@ impl<'a> BuildCtx<'a> {
                 height: 0.0,
                 rotation_deg: 0.0,
                 seg_curvatures,
+                curve_segments,
                 ..Default::default()
             },
             clips,
@@ -4546,6 +4663,10 @@ impl<'a> BuildCtx<'a> {
         let matched_xref = self.xrefs.get(&ins.block_name.to_ascii_lowercase()).copied();
         if (br.flags.is_xref || br.flags.is_xref_overlay) && matched_xref.is_none() {
             self.missing_xrefs_count += 1;
+            let bn = ins.block_name.to_ascii_lowercase();
+            if !self.missing_xref_blocks.contains(&bn) {
+                self.missing_xref_blocks.push(bn);
+            }
         }
 
         let (rows, cols, grid_truncated) = cad_kernel::minsert_grid_dims(ins, MAX_MINSERT_DIM);
@@ -4651,6 +4772,7 @@ impl<'a> BuildCtx<'a> {
                     cycle_refs_count: 0,
                     invalid_entities_skipped: 0,
                     missing_xrefs_count: 0,
+                    missing_xref_blocks: Vec::new(),
                     spline_errors: Default::default(),
                     dim_samples: Vec::new(),
                 };
@@ -4696,6 +4818,11 @@ impl<'a> BuildCtx<'a> {
                 self.cycle_refs_count += xctx.cycle_refs_count;
                 self.invalid_entities_skipped += xctx.invalid_entities_skipped;
                 self.missing_xrefs_count += xctx.missing_xrefs_count;
+                for bn in xctx.missing_xref_blocks {
+                    if !self.missing_xref_blocks.contains(&bn) {
+                        self.missing_xref_blocks.push(bn);
+                    }
+                }
                 self.spline_errors.extend(xctx.spline_errors);
                 self.dim_samples.extend(xctx.dim_samples);
                 self.decode_ctx.merge_telemetry_from(&xctx.decode_ctx);
@@ -5136,6 +5263,7 @@ fn build_scene_with_references(
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
         missing_xrefs_count: 0,
+        missing_xref_blocks: Vec::new(),
         spline_errors: Default::default(),
         dim_samples: Vec::new(),
     };
@@ -5301,6 +5429,7 @@ fn build_scene_with_references(
                                         sub.points = outer.clone();
                                         sub.seg_curvatures.clear();
                                         sub.projected_arc = None;
+                                        sub.curve_segments = None;
                                         ctx.entities.push(sub);
                                     }
                                 }
@@ -5319,6 +5448,7 @@ fn build_scene_with_references(
                                         sub.points = chain;
                                         sub.seg_curvatures.clear();
                                         sub.projected_arc = None;
+                                        sub.curve_segments = None;
                                         ctx.entities.push(sub);
                                     }
                                 }
@@ -5387,6 +5517,7 @@ fn build_scene_with_references(
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
+    let missing_xref_blocks = ctx.missing_xref_blocks;
     let spline_errors = ctx.spline_errors.into_iter().map(str::to_owned).collect();
     let dim_samples = ctx.dim_samples;
     let global_dim_ratios: Vec<f64> = dim_samples.iter().map(|s| s.dimlfac).collect();
@@ -5449,6 +5580,7 @@ fn build_scene_with_references(
         cycle_refs_count,
         invalid_entities_skipped,
         missing_xrefs_count,
+        missing_xref_blocks,
         spline_errors,
         occluded_entities_count,
         calibrated_scale,
@@ -6129,6 +6261,7 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
                 occluded_by_wipeout: src.occluded_by_wipeout,
                 seg_curvatures: Vec::new(),
                 projected_arc: None,
+                curve_segments: None,
             }
         };
         entities.push(row);
@@ -8962,6 +9095,7 @@ struct ContourNode {
     bbox: [f64; 4],
     area: f64,
     arc: Option<crate::transform::ProjectedArc>,
+    curve_segments: Option<Vec<PolyCurveSeg>>,
     is_curved: bool,
     is_convex: bool,
     convex_ccw: bool,
@@ -8999,6 +9133,7 @@ impl ContourNode {
             bbox,
             area,
             arc,
+            curve_segments: None,
             is_curved,
             is_convex,
             convex_ccw,
@@ -9009,6 +9144,15 @@ impl ContourNode {
     #[inline]
     fn with_curved(mut self, curved: bool) -> Self {
         self.is_curved |= curved;
+        self
+    }
+
+    #[inline]
+    fn with_curve_segments(mut self, segs: Option<Vec<PolyCurveSeg>>) -> Self {
+        if segs.is_some() {
+            self.is_curved = true;
+        }
+        self.curve_segments = segs;
         self
     }
 }
@@ -9396,10 +9540,16 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Vec<usi
     depths
 }
 
-/// Input points are already posed in the active space. Keep the source axes and whether
-/// the contour originates from curved geometry until Boolean union, where the scale,
-/// conflicting contours, and whether curve discretization was actually exercised are known.
-type AreaContour = (Vec<[f64; 2]>, Option<f64>, Option<crate::transform::ProjectedArc>, bool);
+/// Input points are already posed in the active space. Keep exact conic / bulge-polyline
+/// curve sources and whether the contour originates from curved geometry until Boolean union,
+/// where the scale, conflicting contours, and unified `AREA_REL_ERROR` discretization are known.
+type AreaContour = (
+    Vec<[f64; 2]>,
+    Option<f64>,
+    Option<crate::transform::ProjectedArc>,
+    Option<Vec<PolyCurveSeg>>,
+    bool,
+);
 
 const AREA_REL_ERROR: f64 = 8e-7;
 const MAX_OVERLAY_CONIC_POINTS: usize = 1_048_576;
@@ -9414,9 +9564,42 @@ fn overlay_conic(arc: &crate::transform::ProjectedArc, steps: usize) -> Vec<[f64
     arc.samples(steps, false).map(|(x, y)| [x, y]).collect()
 }
 
+fn poly_curve_arc_area(segs: &[PolyCurveSeg]) -> f64 {
+    segs.iter()
+        .filter_map(|seg| match seg {
+            PolyCurveSeg::Arc(a) => Some(0.5 * a.sweep.abs() * a.det().abs()),
+            PolyCurveSeg::Line(_, _) => None,
+        })
+        .sum()
+}
+
+fn overlay_poly_curve_segments(
+    segs: &[PolyCurveSeg],
+    full_circle_steps: usize,
+    point_budget: &mut usize,
+) -> Option<Vec<[f64; 2]>> {
+    let mut pts = Vec::with_capacity(segs.len() * 8);
+    for seg in segs {
+        match seg {
+            PolyCurveSeg::Line(p0, _) => {
+                *point_budget = point_budget.checked_sub(1)?;
+                pts.push(*p0);
+            }
+            PolyCurveSeg::Arc(arc) => {
+                let arc_steps =
+                    ((full_circle_steps as f64 * arc.sweep.abs() / TAU).ceil() as usize).max(4);
+                *point_budget = point_budget.checked_sub(arc_steps)?;
+                pts.extend(arc.samples(arc_steps, false).map(|(x, y)| [x, y]));
+            }
+        }
+    }
+    Some(pts)
+}
+
 /// Keep analytic areas for every disjoint component, regardless of hole count.
-/// Materialize higher resolution polygons only for the current union operation, and report
-/// `used_curve_discretization = true` whenever any curved contour enters polygonal Boolean overlay.
+/// Materialize higher resolution polygons uniformly for BOTH native conics (`CIRCLE`/`ELLIPSE`)
+/// AND bulge polylines (`LWPOLYLINE`/`POLYLINE2D`) only during polygonal Boolean overlay, and
+/// report `used_curve_discretization = true` whenever any curved contour enters Boolean overlay.
 fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize, bool)> {
     if nodes.is_empty() {
         return Some((0.0, 0, false));
@@ -9434,13 +9617,30 @@ fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize, bool)> {
             count += 1;
             continue;
         }
-        if group.iter().any(|&i| nodes[i].arc.is_some() || nodes[i].is_curved) {
+        if group
+            .iter()
+            .any(|&i| nodes[i].arc.is_some() || nodes[i].curve_segments.is_some() || nodes[i].is_curved)
+        {
             used_curve_discretization = true;
         }
         let max_area = group.iter().map(|&i| nodes[i].area).fold(0.0, f64::max);
-        let conic_area: f64 = group.iter().filter(|&&i| nodes[i].arc.is_some())
-            .map(|&i| nodes[i].area).sum();
-        let steps = overlay_steps(conic_area / max_area);
+        let conic_area: f64 = group
+            .iter()
+            .map(|&i| {
+                if nodes[i].arc.is_some() {
+                    nodes[i].area
+                } else if let Some(ref segs) = nodes[i].curve_segments {
+                    poly_curve_arc_area(segs).max(nodes[i].area)
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        let steps = overlay_steps(if max_area > 0.0 {
+            conic_area / max_area
+        } else {
+            1.0
+        });
         let mut point_budget = MAX_OVERLAY_CONIC_POINTS;
         let mut raw = Vec::with_capacity(group.len());
         for index in group {
@@ -9448,6 +9648,8 @@ fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize, bool)> {
             let mut pts = if let Some(arc) = &node.arc {
                 point_budget = point_budget.checked_sub(steps)?;
                 overlay_conic(arc, steps)
+            } else if let Some(ref segs) = node.curve_segments {
+                overlay_poly_curve_segments(segs, steps, &mut point_budget)?
             } else {
                 node.pts.clone()
             };
@@ -9474,7 +9676,7 @@ fn strictly_nested_net_and_gross_partitioned(
     }
     let mut valid_idx: Vec<usize> = Vec::with_capacity(contours.len());
     let mut bboxes: Vec<[f64; 4]> = Vec::with_capacity(contours.len());
-    for (i, (pts, _, arc, _)) in contours.iter().enumerate() {
+    for (i, (pts, _, arc, _, _)) in contours.iter().enumerate() {
         if pts.len() >= 3 {
             if let Some(bb) = arc.as_ref().and_then(|a| a.bbox())
                 .map(|(x, y, u, v)| [x, y, u, v]).or_else(|| bbox_from_points(pts)) {
@@ -9508,14 +9710,29 @@ fn strictly_nested_net_and_gross_partitioned(
         let comp_shifted: Vec<AreaContour> = comp
             .iter()
             .map(|&ci| {
-                let (ref pts, exact_a, mut arc, is_curved) = contours[valid_idx[ci]];
+                let (ref pts, exact_a, mut arc, ref segs_opt, is_curved) = contours[valid_idx[ci]];
                 if let Some(a) = &mut arc {
                     a.center.0 -= min_x;
                     a.center.1 -= min_y;
                 }
+                let shifted_segs = segs_opt.as_ref().map(|segs| {
+                    segs.iter()
+                        .map(|seg| match *seg {
+                            PolyCurveSeg::Line(p0, p1) => PolyCurveSeg::Line(
+                                [p0[0] - min_x, p0[1] - min_y],
+                                [p1[0] - min_x, p1[1] - min_y],
+                            ),
+                            PolyCurveSeg::Arc(mut a) => {
+                                a.center.0 -= min_x;
+                                a.center.1 -= min_y;
+                                PolyCurveSeg::Arc(a)
+                            }
+                        })
+                        .collect()
+                });
                 let shifted: Vec<[f64; 2]> =
                     pts.iter().map(|&[x, y]| [x - min_x, y - min_y]).collect();
-                (shifted, exact_a, arc, is_curved)
+                (shifted, exact_a, arc, shifted_segs, is_curved)
             })
             .collect();
         strictly_nested_net_and_gross_local(&comp_shifted, eps_len, eps_area)
@@ -9565,7 +9782,7 @@ pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> 
             ]
         };
         let is_curved = matches!(r.source.as_str(), "circle" | "ellipse" | "spline");
-        contours.push((pts, Some(r.area), None, is_curved));
+        contours.push((pts, Some(r.area), None, None, is_curved));
     }
     strictly_nested_net_and_gross_partitioned(&contours).0
 }
@@ -9581,7 +9798,7 @@ fn strictly_nested_net_and_gross_local(
     let dedup_eps = (eps_len * 10.0).max(f64::MIN_POSITIVE);
     let mut seen: HashSet<(u128, usize)> = HashSet::with_capacity(contours.len());
     let mut unique: Vec<ContourNode> = Vec::with_capacity(contours.len());
-    for (c, exact_opt, arc, is_curved) in contours {
+    for (c, exact_opt, arc, segs_opt, is_curved) in contours {
         if c.len() < 3 {
             continue;
         }
@@ -9599,9 +9816,12 @@ fn strictly_nested_net_and_gross_local(
         };
         let sig = canonical_contour_signature(c, dedup_eps);
         if seen.insert(sig) {
-            let node_curved = *is_curved || curved_analytic.is_some() || arc.is_some();
+            let node_curved =
+                *is_curved || curved_analytic.is_some() || arc.is_some() || segs_opt.is_some();
             unique.push(
-                ContourNode::new(c.clone(), bb, eff_area, *arc, eps_len).with_curved(node_curved),
+                ContourNode::new(c.clone(), bb, eff_area, *arc, eps_len)
+                    .with_curved(node_curved)
+                    .with_curve_segments(segs_opt.clone()),
             );
         }
     }
@@ -9668,6 +9888,7 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
         .map(|c| {
             (
                 c.iter().map(|&[x, y]| [x - ox, y - oy]).collect(),
+                None,
                 None,
                 None,
                 false,
@@ -9753,6 +9974,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
         exact_perim: Option<f64>,
         exact_bbox: Option<[f64; 4]>,
         arc: Option<crate::transform::ProjectedArc>,
+        curve_segments: Option<Vec<PolyCurveSeg>>,
         is_curved: bool,
     }
 
@@ -9894,6 +10116,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     let exact_bbox = is_analytic.then_some(ent.bbox);
                     let is_curved = matches!(ent.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
                         || ent.projected_arc.is_some()
+                        || ent.curve_segments.is_some()
                         || !ent.seg_curvatures.is_empty();
                     by_space
                         .entry(ent.space.clone())
@@ -9907,6 +10130,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             exact_perim,
                             exact_bbox,
                             arc: ent.projected_arc.as_deref().copied(),
+                            curve_segments: ent.curve_segments.as_deref().cloned(),
                             is_curved,
                         });
                 }
@@ -10259,11 +10483,23 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 if ci.src == "spline" || (ci.is_curved && exact_space_area.is_none()) {
                     used_curve_approx = true;
                 }
-                all_overlay_inputs.push((ci.pts.clone(), exact_space_area, ci.arc, ci.is_curved));
+                all_overlay_inputs.push((
+                    ci.pts.clone(),
+                    exact_space_area,
+                    ci.arc,
+                    ci.curve_segments.clone(),
+                    ci.is_curved,
+                ));
                 by_layer_inputs
                     .entry(ci.layer.to_ascii_lowercase())
                     .or_default()
-                    .push((ci.pts.clone(), exact_space_area, ci.arc, ci.is_curved));
+                    .push((
+                        ci.pts.clone(),
+                        exact_space_area,
+                        ci.arc,
+                        ci.curve_segments,
+                        ci.is_curved,
+                    ));
                 raw_loops.push(RawLoopWorld {
                     pts_world: ci.pts,
                     layer: ci.layer,
@@ -10297,11 +10533,11 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     }
                     let mut shape_net_area = contour_signed_area(outer_local).abs();
                     let ly_key = ci.layer.to_ascii_lowercase();
-                    all_overlay_inputs.push((outer_world.clone(), None, None, ci.is_curved));
+                    all_overlay_inputs.push((outer_world.clone(), None, None, None, ci.is_curved));
                     by_layer_inputs
                         .entry(ly_key.clone())
                         .or_default()
-                        .push((outer_world.clone(), None, None, ci.is_curved));
+                        .push((outer_world.clone(), None, None, None, ci.is_curved));
                     for hole_local in &shape[1..] {
                         if hole_local.len() >= 3 {
                             let ha = contour_signed_area(hole_local).abs();
@@ -10311,11 +10547,11 @@ fn compute_closed_loops_with_all_opts_budgeted(
                                     .iter()
                                     .map(|&[x, y]| [x + ci_ox, y + ci_oy])
                                     .collect();
-                                all_overlay_inputs.push((hole_world.clone(), None, None, ci.is_curved));
+                                all_overlay_inputs.push((hole_world.clone(), None, None, None, ci.is_curved));
                                 by_layer_inputs
                                     .entry(ly_key.clone())
                                     .or_default()
-                                    .push((hole_world, None, None, ci.is_curved));
+                                    .push((hole_world, None, None, None, ci.is_curved));
                             }
                         }
                     }
@@ -10357,11 +10593,11 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 let perim_space = cyc
                     .exact_perim
                     .unwrap_or_else(|| polyline_perimeter(&cyc_shifted, true));
-                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area, None, cyc_curved));
+                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area, None, None, cyc_curved));
                 by_layer_inputs
                     .entry(ly.to_ascii_lowercase())
                     .or_default()
-                    .push((pts_world.clone(), cyc.exact_area, None, cyc_curved));
+                    .push((pts_world.clone(), cyc.exact_area, None, None, cyc_curved));
                 raw_loops.push(RawLoopWorld {
                     pts_world,
                     layer: ly,
@@ -11441,6 +11677,7 @@ pub fn compute_paperspace_measure_breakdown(
         cycle_refs_count: scene_ps.cycle_refs_count,
         invalid_entities_skipped: scene_ps.invalid_entities_skipped,
         missing_xrefs_count: scene_ps.missing_xrefs_count,
+        missing_xref_blocks: scene_ps.missing_xref_blocks.clone(),
         spline_errors: scene_ps.spline_errors.clone(),
         occluded_entities_count: scene_ps.occluded_entities_count,
         calibrated_scale: None,
@@ -11902,10 +12139,11 @@ pub fn extract_closed_loops_rs_with_all_opts(
 
     let xref_status =
         crate::fidelity_ext::collect_xref_status_rs(&cached_doc.doc, Path::new(path));
-    crate::append_doc_degraded_reasons(
+    crate::append_scene_doc_degraded_reasons(
         &mut res.degraded_reasons,
         &cached_doc.probe,
         &xref_status,
+        &scene.missing_xref_blocks,
     );
     if !res.degraded_reasons.is_empty() {
         res.degraded = true;
@@ -11917,6 +12155,10 @@ pub fn extract_closed_loops_rs_with_all_opts(
         res.total_net_area = None;
         res.total_net_area_lower_bound = None;
         res.total_net_area_m2 = None;
+        res.total_net_area_m2_declared = None;
+        res.header_insunits_area_m2 = None;
+        res.area_m2_confidence = "unavailable".to_string();
+        res.scale_zones.clear();
         res.loops_incomplete = true;
         res.area_certainty = res.area_certainty.combine(if res.total == 0 {
             AreaCertainty::Unavailable
@@ -11980,10 +12222,11 @@ pub fn extract_closed_loops_rs_with_all_opts(
         res.paper = Some(bd.paper);
         res.viewports = Some(bd.viewports);
         res.model_visible_union = Some(bd.model_visible_union);
-        crate::append_doc_degraded_reasons(
+        crate::append_scene_doc_degraded_reasons(
             &mut res.degraded_reasons,
             &cached_doc.probe,
             &xref_status,
+            &scene.missing_xref_blocks,
         );
         if !res.degraded_reasons.is_empty() {
             res.degraded = true;
@@ -11994,6 +12237,11 @@ pub fn extract_closed_loops_rs_with_all_opts(
             }
             res.total_net_area = None;
             res.total_net_area_lower_bound = None;
+            res.total_net_area_m2 = None;
+            res.total_net_area_m2_declared = None;
+            res.header_insunits_area_m2 = None;
+            res.area_m2_confidence = "unavailable".to_string();
+            res.scale_zones.clear();
             res.loops_incomplete = true;
             res.area_certainty = res.area_certainty.combine(if res.total == 0 {
                 AreaCertainty::Unavailable

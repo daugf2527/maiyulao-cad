@@ -441,3 +441,114 @@ def test_p1_intersecting_circles_curve_boolean_reported_as_approximate(tmp_path:
     assert ms["total_net_area"] == pytest.approx(314.15926535, rel=1e-6)
     assert ms["area_certainty"] == "exact"
 
+
+def test_p1_geometric_equivalence_circle_vs_2_4_8_arc_bulge_polylines(tmp_path: Path) -> None:
+    """Identical intersecting circles (r=10, d=10) stored as native CIRCLE or 2/4/8-arc closed
+    bulge LWPOLYLINEs must converge to the analytic union (~505.481560857) within <1e-5 relative error."""
+    import math
+
+    exact_union = 2.0 * math.pi * 100.0 - (200.0 * math.pi / 3.0 - 50.0 * math.sqrt(3.0))
+
+    def _add_bulge_circle(msp, cx: float, cy: float, r: float, segments: int) -> None:
+        bulge = math.tan(math.pi / (2.0 * segments))
+        verts = []
+        for k in range(segments):
+            ang = 2.0 * math.pi * k / segments
+            verts.append((cx + r * math.cos(ang), cy + r * math.sin(ang), 0.0, 0.0, bulge))
+        msp.add_lwpolyline(verts, close=True)
+
+    areas: dict[str, float] = {}
+    for label, segs in [("circle", 0), ("bulge_2", 2), ("bulge_4", 4), ("bulge_8", 8)]:
+        p = tmp_path / f"pair_{label}.dxf"
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        if segs == 0:
+            msp.add_circle((0.0, 0.0), radius=10.0)
+            msp.add_circle((10.0, 0.0), radius=10.0)
+        else:
+            _add_bulge_circle(msp, 0.0, 0.0, 10.0, segs)
+            _add_bulge_circle(msp, 10.0, 0.0, 10.0, segs)
+        doc.saveas(str(p))
+
+        rc, js, _, err = _run_cli("measure", str(p), "--json")
+        assert rc == 0 and js is not None, err
+        assert js["area_certainty"] == "approximate", f"{label}: {js}"
+        area = js["total_net_area"]
+        assert area is not None
+        rel_err = abs(area - exact_union) / exact_union
+        assert rel_err < 1e-5, f"{label}: area={area}, exact={exact_union}, rel_err={rel_err:.6%}"
+        areas[label] = area
+
+    spread = max(areas.values()) - min(areas.values())
+    assert spread < 1e-3, f"geometric equivalence spread too wide across representations: {areas}"
+
+
+def test_p1_uninserted_sandbox_xref_does_not_degrade_area_and_inserted_clears_derived_fields(
+    tmp_path: Path,
+) -> None:
+    """1. An uninserted orphan XREF definition pointing outside the sandbox must NOT degrade
+       area measurements of the active layout (matching uninserted normal missing XREF behavior).
+       2. Once that sandbox-blocked XREF is actually inserted, measure/loops/audit degrade AND
+       clear ALL derived area fields including `header_insunits_area_m2`."""
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    outside = tmp_path / "outside_hole.dxf"
+    odoc = ezdxf.new("R2010")
+    odoc.modelspace().add_lwpolyline([(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)], close=True)
+    odoc.saveas(str(outside))
+
+    # Case A: Uninserted sandbox-blocked XREF definition only
+    uninserted_dxf = sub / "uninserted_sbx.dxf"
+    doc_a = ezdxf.new("R2010", setup=True)
+    doc_a.header["$INSUNITS"] = 6  # Meters
+    doc_a.modelspace().add_lwpolyline([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], close=True)
+    doc_a.add_xref_def(filename="../outside_hole.dxf", name="SBX_ORPHAN")
+    doc_a.saveas(str(uninserted_dxf))
+
+    rc_ma, ma, _, err_ma = _run_cli("measure", str(uninserted_dxf), "--json")
+    rc_la, la, _, err_la = _run_cli("measure", str(uninserted_dxf), "--loops", "--json")
+    rc_aa, aa, _, err_aa = _run_cli("audit", str(uninserted_dxf), "--json")
+    assert rc_ma == 0 and ma is not None, err_ma
+    assert rc_la == 0 and la is not None, err_la
+    assert rc_aa == 0 and aa is not None, err_aa
+    assert ma["degraded"] is False and ma["area_certainty"] == "exact"
+    assert ma["total_net_area"] == pytest.approx(100.0, abs=1e-4)
+    assert la["degraded"] is False and la["area_certainty"] == "exact"
+    assert la["total_net_area"] == pytest.approx(100.0, abs=1e-4)
+    assert aa["degraded"] is False and aa["area_certainty"] == "exact"
+    assert aa["total_net_area_cad"] == pytest.approx(100.0, abs=1e-4)
+
+    # Case B: Actually inserted sandbox-blocked XREF -> degrades AND clears ALL derived area fields
+    inserted_dxf = sub / "inserted_sbx.dxf"
+    doc_b = ezdxf.new("R2010", setup=True)
+    doc_b.header["$INSUNITS"] = 6  # Meters
+    doc_b.modelspace().add_lwpolyline([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], close=True)
+    doc_b.add_xref_def(filename="../outside_hole.dxf", name="SBX_ACTIVE")
+    doc_b.modelspace().add_blockref("SBX_ACTIVE", insert=(0.0, 0.0))
+    doc_b.saveas(str(inserted_dxf))
+
+    rc_mb, mb, _, err_mb = _run_cli("measure", str(inserted_dxf), "--json")
+    rc_lb, lb, _, err_lb = _run_cli("measure", str(inserted_dxf), "--loops", "--json")
+    rc_ab, ab, _, err_ab = _run_cli("audit", str(inserted_dxf), "--json")
+    assert rc_mb == 0 and mb is not None, err_mb
+    assert rc_lb == 0 and lb is not None, err_lb
+    assert rc_ab == 0 and ab is not None, err_ab
+
+    assert mb["degraded"] is True and mb["area_certainty"] == "partial"
+    assert mb["total_net_area"] is None
+    assert mb["total_closed_area"] is None
+    assert mb.get("total_net_area_m2") is None
+    assert mb.get("total_net_area_m2_declared") is None
+    assert mb.get("header_insunits_area_m2") is None, f"derived header_insunits_area_m2 leaked: {mb}"
+    assert mb.get("area_m2_confidence") == "unavailable"
+    assert not mb.get("scale_zones")
+    layer0 = next(r for r in mb["by_layer"] if r["layer"] == "0")
+    assert layer0["closed_area"] is None
+
+    assert lb["degraded"] is True and lb["area_certainty"] == "partial"
+    assert lb["total_net_area"] is None
+    assert lb.get("header_insunits_area_m2") is None
+    assert ab["degraded"] is True and ab["area_certainty"] == "partial"
+    assert ab["total_net_area_cad"] is None
+
+

@@ -263,6 +263,8 @@ pub struct AuditOutcome {
     pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paper_space_breakdown: Option<crate::scene_ir::PaperSpaceMeasureBreakdown>,
+    #[serde(skip)]
+    pub(crate) active_missing_xref_blocks: Vec<String>,
 }
 
 fn parse_first_number(s: &str) -> Option<f64> {
@@ -470,7 +472,12 @@ pub fn audit_impl_opts_with_gap_tol(
         layers,
     )?;
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, p);
-    crate::append_doc_degraded_reasons(&mut out.degraded_reasons, &probe, &xref_status);
+    crate::append_scene_doc_degraded_reasons(
+        &mut out.degraded_reasons,
+        &probe,
+        &xref_status,
+        &out.active_missing_xref_blocks,
+    );
     if !out.degraded_reasons.is_empty() {
         out.degraded = true;
     }
@@ -1335,6 +1342,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         insunits_name,
         unit_mismatch_warning,
         paper_space_breakdown,
+        active_missing_xref_blocks: scene.missing_xref_blocks.clone(),
     })
 }
 

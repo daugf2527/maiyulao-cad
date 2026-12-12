@@ -1589,9 +1589,42 @@ pub(crate) fn append_doc_degraded_reasons(
     }
 }
 
+/// Append document-level DWG failsafe-recovery and **active-scene** XREF sandbox-block
+/// degradation reasons. Uninserted orphan XREF definitions in `BLOCK_RECORD` that are never
+/// referenced by the active layout do NOT degrade area calculations for that layout.
+pub(crate) fn append_scene_doc_degraded_reasons(
+    reasons: &mut Vec<String>,
+    probe: &ProbeInfo,
+    xref_status: &[fidelity_ext::XrefStatusItem],
+    active_missing_xref_blocks: &[String],
+) {
+    let skipped_total = probe.skipped_records + probe.recovered_errors;
+    if skipped_total > 0 {
+        let tag = format!("dwg_skipped_unknown_objects({skipped_total})");
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    let blocked_active = xref_status
+        .iter()
+        .filter(|x| {
+            x.blocked_by_sandbox
+                && active_missing_xref_blocks
+                    .iter()
+                    .any(|b| b.eq_ignore_ascii_case(&x.block_name))
+        })
+        .count();
+    if blocked_active > 0 {
+        let tag = format!("xref_blocked_by_sandbox({blocked_active})");
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+}
+
 /// True when `reasons` contains a document/input completeness defect (skipped DWG records,
-/// sandbox-blocked XREFs, or missing XREFs) that prevents certifying closed-loop net areas
-/// as `exact` or `approximate`.
+/// active sandbox-blocked XREFs, or active missing XREFs) that prevents certifying closed-loop
+/// net areas as `exact` or `approximate`.
 pub(crate) fn has_doc_completeness_degradation(reasons: &[String]) -> bool {
     reasons.iter().any(|r| {
         r.starts_with("dwg_skipped_unknown_objects(")
