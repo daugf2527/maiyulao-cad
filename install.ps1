@@ -13,10 +13,18 @@ try {
 } catch {}
 
 $Repo = "daugf2527/maiyulao-cad"
-$FallbackVersion = "v11.0.0"
+$FallbackVersion = "v11.1.0"
 
 # Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
 $BuiltinSha256 = @{
+    "v11.1.0" = @{
+        "maiyulao-cad-v11.1.0-android-aarch64.tar.gz" = "b3ea6805f78948dba4cc6c40c62db54a6e7310264083775cf6adc56c004a0e2d"
+        "maiyulao-cad-v11.1.0-darwin-arm64.tar.gz" = "c2cb77959af6886a3b1e0d1365da588e7352b4f611186140f3b553e1b10c2eb4"
+        "maiyulao-cad-v11.1.0-darwin-x86_64.tar.gz" = "08f180d3034bf6964c0472e98a64cb51ae7ba7cd392fd707670ee1729a1410fb"
+        "maiyulao-cad-v11.1.0-linux-aarch64.tar.gz" = "cf095a0e3fbe61b21ab35e0e1384e73b484828929c98c6851c1517584f80487f"
+        "maiyulao-cad-v11.1.0-linux-x86_64.tar.gz" = "2867796cc28535ae89ece9fbf975c475862318fc29f90cfaf91288dcfb49b77a"
+        "maiyulao-cad-v11.1.0-windows-x86_64.zip" = "93341e4f2582a1387fb5f956eb569a86cd48147c48cddc305a01250fabb799b9"
+    }
     "v11.0.0" = @{
         "maiyulao-cad-v11.0.0-android-aarch64.tar.gz" = "866662aa06af781fe955644f60ed2365dea27a11338d50fc3d1590387552f20f"
         "maiyulao-cad-v11.0.0-darwin-arm64.tar.gz"    = "1bd8521f1d3a6844c96eb697a351ca37c7408346ae094e696c5ec720c129a6d0"
