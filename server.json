@@ -11,8 +11,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.0.0/maiyulao-cad-11.0.0.mcpb",
-      "fileSha256": "08cfc228fea85ec71400d197906d10b40e7a2bd2c0597d8c05f6ea5953ad6e49",
+      "identifier": "https://github.com/daugf2527/maiyulao-cad/releases/download/v11.1.0/maiyulao-cad-11.1.0.mcpb",
+      "fileSha256": "6abc665e19f241f0b9f578a0a7762ebfd78efaa4dcaef834cbe08e714aeef1ec",
       "transport": {
         "type": "stdio"
       }
