@@ -165,26 +165,9 @@ fn overlay_difference_area_and_pt(
     if raw_clips.is_empty() {
         return (poly_signed_area(subj_ccw).abs(), None);
     }
-    let clip_union = crate::scene_ir::union_polygons_i64(&raw_clips);
-    if clip_union.is_empty() {
-        return (poly_signed_area(subj_ccw).abs(), None);
-    }
-    let mut clip_oriented: Vec<Vec<[f64; 2]>> = Vec::new();
-    for sh in clip_union {
-        for (ri, ring) in sh.into_iter().enumerate() {
-            if ring.len() < 3 {
-                continue;
-            }
-            let mut r = ring;
-            let want_pos = ri == 0;
-            let sa = poly_signed_area(&r);
-            if (want_pos && sa < 0.0) || (!want_pos && sa > 0.0) {
-                r.reverse();
-            }
-            clip_oriented.push(r);
-        }
-    }
-    let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&subj, &clip_oriented)
+    // Single-pass `FloatOverlay` under `FillRule::NonZero` computes `subj \ (⋃ raw_clips)` directly
+    // (all clip rings are already CCW; no intermediate `union_polygons_i64` or re-orientation needed).
+    let shapes = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&subj, &raw_clips)
         .overlay(OverlayRule::Difference, FillRule::NonZero);
     let mut sum_net = 0.0_f64;
     let mut best_shell: Option<(f64, Vec<[f64; 2]>)> = None;

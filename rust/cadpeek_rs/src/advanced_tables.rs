@@ -8,7 +8,7 @@ use crate::{
     build_layer_states, entity_is_visible, ocs_xy, resolve_active_layout, rot_xy, GridTableItem,
     LayerState, NativeTableItem, TextItem,
 };
-use acadrust::entities::OleObjectType;
+use acadrust::entities::{OleObjectType, OlePresentation};
 use acadrust::{CadDocument, Entity, EntityType};
 use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, XlsOptions, Xlsb, Xlsx};
 use quick_xml::events::Event as XmlEvent;
@@ -877,7 +877,13 @@ fn collect_ole_tables_rec(
             let bb = ole.bounding_box();
             let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
             let layer = ole.common.layer.clone();
-            let src_app = fix_mojibake_cjk_latin1_with_ctx(&ole.source_application, decode_ctx);
+            let raw_payload_for_type = ole.encoded_payload();
+    let app_raw = if ole.source_application.trim().is_empty() {
+        acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
+    } else {
+        ole.source_application.clone()
+    };
+    let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, decode_ctx);
 
             if ole.ole_object_type == OleObjectType::Link {
                 out.push(unreadable_ole_item(layer, src_app, bbox));
@@ -1050,7 +1056,13 @@ pub(crate) fn ole_content_summary_and_hash_with_ctx(
             *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
-    let src_app = fix_mojibake_cjk_latin1_with_ctx(&ole.source_application, decode_ctx);
+    let raw_payload_for_type = ole.encoded_payload();
+    let app_raw = if ole.source_application.trim().is_empty() {
+        acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
+    } else {
+        ole.source_application.clone()
+    };
+    let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, decode_ctx);
     fnv_bytes_fn(&mut h, src_app.as_bytes());
     fnv_bytes_fn(&mut h, &[ole.ole_object_type as u8]);
     let raw_payload = ole.encoded_payload();
@@ -2052,106 +2064,72 @@ fn parse_docx_zip(zip_bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
     }
 }
 
+/// Wrap a headerless CF_DIB (`BITMAPINFOHEADER` + pixels) with a canonical 14-byte `BITMAPFILEHEADER`
+/// so standard BMP decoders (`image`) can decode it directly.
+fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let hdr_sz = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if hdr_sz < 40 || hdr_sz > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+    let palette_entries = if clr_used > 0 {
+        clr_used
+    } else if bit_count <= 8 {
+        1usize << bit_count
+    } else if compression == 3 && hdr_sz == 40 {
+        3 // BI_BITFIELDS 3 DWORD masks
+    } else {
+        0
+    };
+    let pixel_off = 14usize
+        .saturating_add(hdr_sz)
+        .saturating_add(palette_entries.saturating_mul(4));
+    let total_sz = 14usize.saturating_add(dib.len());
+    let mut bmp = Vec::with_capacity(total_sz);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(total_sz as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(pixel_off as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
 pub(crate) fn extract_ole_visual_fallback(
     ole: &acadrust::entities::Ole2Frame,
 ) -> Option<OleVisualPayload> {
     if ole.ole_object_type == OleObjectType::Link {
         return None;
     }
-    let raw_payload = ole.encoded_payload();
-    let payload = unwrap_ole_frame_payload(&raw_payload);
-    if !payload.starts_with(&CFB_MAGIC) {
-        return None;
-    }
-    let streams = parse_cfb_streams(payload)?;
-
-    // 1. Check Ole10Native embedded bitmap/raster (e.g. PBrush BMP / PNG / JPEG)
-    for (name, bytes) in &streams {
-        let lower = name.trim_start_matches(['\u{1}', '\u{2}', '\u{3}']).to_ascii_lowercase();
-        if lower.contains("ole10native") {
-            let search_lim = bytes.len().min(512);
-            for off in 0..search_lim {
-                let slice = &bytes[off..];
-                let looks_bmp = slice.len() > 26
-                    && slice[0] == b'B'
-                    && slice[1] == b'M'
-                    && u32::from_le_bytes([slice[2], slice[3], slice[4], slice[5]]) as usize
-                        <= slice.len() + 16;
-                let looks_png = slice.starts_with(&[0x89, b'P', b'N', b'G']);
-                let looks_jpg = slice.starts_with(&[0xFF, 0xD8, 0xFF]);
-                if looks_bmp || looks_png || looks_jpg {
-                    if let Ok(dec) =
-                        decode_raster_image_from_bytes(slice, PathBuf::from("ole10native.bmp"), None)
-                    {
-                        return Some(OleVisualPayload::Raster(dec));
-                    }
-                }
-            }
+    // Delegate CFB / frame-header / Ole10Native / OlePres000..2 / WMFC reassembly to upstream
+    // `acadrust::entities::Ole2Frame::presentation()`, while keeping our full GDI EMF/WMF text+color
+    // interpreter (`parse_emf_bytes` / `parse_wmf_bytes`).
+    match ole.presentation()? {
+        OlePresentation::Raster(bytes) => {
+            decode_raster_image_from_bytes(&bytes, PathBuf::from("ole_raster.bin"), None)
+                .ok()
+                .map(OleVisualPayload::Raster)
+        }
+        OlePresentation::Dib(dib) => {
+            let bmp = wrap_dib_as_bmp(&dib)?;
+            decode_raster_image_from_bytes(&bmp, PathBuf::from("olepres.bmp"), None)
+                .ok()
+                .map(OleVisualPayload::Raster)
+        }
+        OlePresentation::Emf(emf) => parse_emf_bytes(&emf).map(OleVisualPayload::Vector),
+        OlePresentation::Wmf(wmf) => {
+            let slice = if wmf.len() > 22 && wmf[0..4] == [0xD7, 0xCD, 0xC6, 0x9A] {
+                &wmf[22..]
+            } else {
+                &wmf[..]
+            };
+            parse_wmf_bytes(slice).map(OleVisualPayload::Vector)
         }
     }
-
-    // 2. Check `\u{2}OlePres000` (WMF / EMF / CF_DIB presentation stream)
-    // Note: Excel/Word embeds EMF chunks as META_ESCAPE (`WMFC`) records *inside* a complete WMF container.
-    // Always parse the outer WMF first (falling back to reassembled WMFC EMF if the WMF contains no GDI primitives),
-    // before scanning for standalone EMF headers—otherwise scanning `+102` matches only the first 8KB WMFC chunk!
-    for (name, pres) in &streams {
-        let clean = name.trim_start_matches(['\u{1}', '\u{2}', '\u{3}']).to_ascii_lowercase();
-        if !clean.starts_with("olepres") || pres.len() < 44 {
-            continue;
-        }
-        let scan_end = pres.len().min(256);
-        // Probe Aldus Placeable WMF header or standard WMF header (`01 00 09 00 00 03`)
-        for off in 0..scan_end.saturating_sub(18) {
-            if pres[off..off + 4] == [0xD7, 0xCD, 0xC6, 0x9A] && off + 28 <= pres.len() {
-                if let Some(vec_cmds) = parse_wmf_bytes(&pres[off + 22..]) {
-                    return Some(OleVisualPayload::Vector(vec_cmds));
-                }
-                if let Some(emf_bytes) = reassemble_wmf_wmfc(&pres[off + 22..]) {
-                    if let Some(vec_cmds) = parse_emf_bytes(&emf_bytes) {
-                        return Some(OleVisualPayload::Vector(vec_cmds));
-                    }
-                }
-            }
-            if pres[off..off + 6] == [0x01, 0x00, 0x09, 0x00, 0x00, 0x03] {
-                if let Some(vec_cmds) = parse_wmf_bytes(&pres[off..]) {
-                    return Some(OleVisualPayload::Vector(vec_cmds));
-                }
-                if let Some(emf_bytes) = reassemble_wmf_wmfc(&pres[off..]) {
-                    if let Some(vec_cmds) = parse_emf_bytes(&emf_bytes) {
-                        return Some(OleVisualPayload::Vector(vec_cmds));
-                    }
-                }
-            }
-        }
-        // Probe standalone EMF header signature (EMR_HEADER=1, nSize>=88, " EMF" at +40)
-        for off in 0..scan_end.saturating_sub(44) {
-            if pres[off..off + 4] == [0x01, 0x00, 0x00, 0x00]
-                && pres[off + 40..off + 44] == [0x20, 0x45, 0x4D, 0x46]
-            {
-                if let Some(vec_cmds) = parse_emf_bytes(&pres[off..]) {
-                    return Some(OleVisualPayload::Vector(vec_cmds));
-                }
-            }
-        }
-        // Probe raw DIB inside OlePres
-        for off in 0..scan_end.saturating_sub(40) {
-            let hdr_sz = u32::from_le_bytes([pres[off], pres[off + 1], pres[off + 2], pres[off + 3]]);
-            if hdr_sz == 40 {
-                let w = i32::from_le_bytes([pres[off + 4], pres[off + 5], pres[off + 6], pres[off + 7]]);
-                let h = i32::from_le_bytes([pres[off + 8], pres[off + 9], pres[off + 10], pres[off + 11]]);
-                if (1..=8192).contains(&w) && (1..=8192).contains(&h.abs()) {
-                    if let Ok(dec) = decode_raster_image_from_bytes(
-                        &pres[off..],
-                        PathBuf::from("olepres.bmp"),
-                        None,
-                    ) {
-                        return Some(OleVisualPayload::Raster(dec));
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 fn colorref_to_rgb(cr: u32) -> [u8; 3] {
@@ -2475,52 +2453,6 @@ fn parse_emf_bytes(data: &[u8]) -> Option<OleVectorCmds> {
     }
 
     finish_ole_vector_cmds(hdr_bounds, polylines, texts)
-}
-
-/// Reassemble multi-chunk `META_ESCAPE` (`0x0626`, MFCOMMENT `"WMFC"`) embedded EMF records from a WMF container.
-fn reassemble_wmf_wmfc(data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 18 {
-        return None;
-    }
-    let hdr_words = u16::from_le_bytes([data[2], data[3]]) as usize;
-    let mut off = hdr_words.saturating_mul(2);
-    if off < 18 || off > data.len() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for _ in 0..100_000 {
-        if off + 6 > data.len() {
-            break;
-        }
-        let words = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
-        let func = u16::from_le_bytes([data[off + 4], data[off + 5]]);
-        let rec_bytes = words.saturating_mul(2);
-        if func == 0x0000 || rec_bytes < 6 || off + rec_bytes > data.len() {
-            break;
-        }
-        if func == 0x0626 && rec_bytes >= 44 {
-            let esc = u16::from_le_bytes([data[off + 6], data[off + 7]]);
-            if esc == 0x000F && data.get(off + 10..off + 14) == Some(b"WMFC") {
-                let chunk_sz = u32::from_le_bytes([
-                    data[off + 36],
-                    data[off + 37],
-                    data[off + 38],
-                    data[off + 39],
-                ]) as usize;
-                let ds = off + 44;
-                let de = ds.saturating_add(chunk_sz).min(off + rec_bytes);
-                if ds < de && out.len().saturating_add(de - ds) <= 32 * 1024 * 1024 {
-                    out.extend_from_slice(&data[ds..de]);
-                }
-            }
-        }
-        off += rec_bytes;
-    }
-    if out.len() >= 88 && out.get(40..44) == Some(b" EMF") {
-        Some(out)
-    } else {
-        None
-    }
 }
 
 #[derive(Clone, Copy)]

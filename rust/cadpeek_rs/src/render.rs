@@ -796,6 +796,13 @@ pub(crate) trait PixelProjector {
         [-256.0, -256.0, w as f64 + 256.0, h as f64 + 256.0]
     }
 
+    #[inline]
+    fn extra_rot_rad(&self) -> f64 {
+        let (x0, y0) = self.to_px_f64(0.0, 0.0);
+        let (x1, y1) = self.to_px_f64(1.0, 0.0);
+        (-(y1 - y0)).atan2(x1 - x0)
+    }
+
     /// Screen-space text rotation (radians, clockwise in Y-down pixel space) for a world angle.
     fn screen_text_rot_rad(&self, world_rot_rad: f64) -> f64;
 }
@@ -1710,11 +1717,14 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         rgb: (u8, u8, u8),
         alpha: u8,
         rule: RichFillRule,
+        gradient: Option<&crate::rich_ir::GradientFillMeta>,
         clip_mask: Option<&Mask>,
     ) {
         let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
+        let (mut gx0, mut gy0, mut gx1, mut gy1) =
+            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
         for ring in contours {
             if ring.len() < 3 {
                 continue;
@@ -1728,9 +1738,21 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             if clipped.len() < 3 {
                 continue;
             }
-            pb.move_to(clipped[0].0 as f32, clipped[0].1 as f32);
+            let x0 = clipped[0].0 as f32;
+            let y0 = clipped[0].1 as f32;
+            gx0 = gx0.min(x0);
+            gy0 = gy0.min(y0);
+            gx1 = gx1.max(x0);
+            gy1 = gy1.max(y0);
+            pb.move_to(x0, y0);
             for &(px, py) in &clipped[1..] {
-                pb.line_to(px as f32, py as f32);
+                let fx = px as f32;
+                let fy = py as f32;
+                gx0 = gx0.min(fx);
+                gy0 = gy0.min(fy);
+                gx1 = gx1.max(fx);
+                gy1 = gy1.max(fy);
+                pb.line_to(fx, fy);
             }
             pb.close();
             any = true;
@@ -1740,8 +1762,42 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
             paint.anti_alias = true;
+            let mut used_grad = false;
+            if let Some(g) = gradient {
+                if gx0 < gx1 && gy0 < gy1 {
+                    let c0 = self.lut.resolve_fill_resolved(g.color0);
+                    let c1 = self.lut.resolve_fill_resolved(g.color1);
+                    let ang_px = -(g.angle_rad + self.proj.extra_rot_rad());
+                    let cx = (gx0 + gx1) * 0.5;
+                    let cy = (gy0 + gy1) * 0.5;
+                    let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
+                    let dx = (ang_px.cos() as f32) * half;
+                    let dy = (ang_px.sin() as f32) * half;
+                    if let Some(shader) = tiny_skia::LinearGradient::new(
+                        tiny_skia::Point::from_xy(cx - dx, cy - dy),
+                        tiny_skia::Point::from_xy(cx + dx, cy + dy),
+                        vec![
+                            tiny_skia::GradientStop::new(
+                                0.0,
+                                SkColor::from_rgba8(c0.0, c0.1, c0.2, alpha),
+                            ),
+                            tiny_skia::GradientStop::new(
+                                1.0,
+                                SkColor::from_rgba8(c1.0, c1.1, c1.2, alpha),
+                            ),
+                        ],
+                        tiny_skia::SpreadMode::Pad,
+                        Transform::identity(),
+                    ) {
+                        paint.shader = shader;
+                        used_grad = true;
+                    }
+                }
+            }
+            if !used_grad {
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+            }
             let sk_rule = match rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,
                 RichFillRule::Winding => FillRule::Winding,
@@ -2323,14 +2379,42 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 if r_px < 0.25 && self.transparent_bg {
                     return;
                 }
+                let rgb = self.lut.resolve_resolved(style.color);
+                let dash = self.resolve_dash(style, *force_solid, None);
+                let (cx_px, cy_px) = self.proj.to_px_f64(center[0], center[1]);
+                let cr = self.proj.clip_rect();
+                // Fast analytical 4-cubic-Bézier circle when cleanly inside viewport (avoids `#196` huge-path AA overflow).
+                if cx_px.is_finite()
+                    && cy_px.is_finite()
+                    && r_px.is_finite()
+                    && r_px >= 0.25
+                    && cx_px - r_px >= cr[0]
+                    && cx_px + r_px <= cr[2]
+                    && cy_px - r_px >= cr[1]
+                    && cy_px + r_px <= cr[3]
+                {
+                    if let Some(path) = PathBuilder::from_circle(cx_px as f32, cy_px as f32, r_px as f32) {
+                        let mut paint = Paint::default();
+                        paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, stroke_alpha));
+                        paint.anti_alias = true;
+                        let stroke = Stroke {
+                            width: (self.stroke_w * base_lw * *width_mul).max(self.min_stroke_w),
+                            line_cap: if dash.is_some() { LineCap::Butt } else { LineCap::Round },
+                            line_join: LineJoin::Round,
+                            dash,
+                            ..Stroke::default()
+                        };
+                        self.pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
+                        self.drawn += 1;
+                        return;
+                    }
+                }
                 let steps = ((r_px * TAU / 3.0).ceil() as usize).clamp(12, 72);
                 let mut pts = Vec::with_capacity(steps);
                 for s in 0..steps {
                     let a = TAU * (s as f64) / (steps as f64);
                     pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
                 }
-                let rgb = self.lut.resolve_resolved(style.color);
-                let dash = self.resolve_dash(style, *force_solid, None);
                 self.stroke_world_pts(
                     &pts,
                     true,
@@ -2375,6 +2459,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 fill_rule,
                 use_fill_palette,
                 alpha_override,
+                gradient,
                 ..
             } => {
                 let rgb = if *use_fill_palette {
@@ -2383,7 +2468,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     self.lut.resolve_resolved(style.color)
                 };
                 let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(contours, rgb, alpha, *fill_rule, clip_mask);
+                self.fill_contours(contours, rgb, alpha, *fill_rule, gradient.as_ref(), clip_mask);
             }
             RichPrimitive::WipeoutMask { polygon, .. } => {
                 if !self.transparent_bg {
@@ -2397,6 +2482,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                         bg_rgb,
                         255,
                         RichFillRule::EvenOdd,
+                        None,
                         clip_mask,
                     );
                 }

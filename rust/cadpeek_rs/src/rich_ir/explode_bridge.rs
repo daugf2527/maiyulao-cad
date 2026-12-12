@@ -102,7 +102,9 @@ pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
 }
 
 /// Synthesize primitive geometry (`Line`, `Solid`, `Arc`, `Text`, `MText`, etc.) for a block-less
-/// `Dimension` via `acadrust::EntityType::explode()`, capped at `MAX_DIM_EXPLODE_ENTITIES` (512).
+/// `Dimension` via `CadDocument::explode_entity()` using a lightweight scratch `CadDocument` seeded
+/// with the matching `DimStyle` (preserves `dimscale`/`dimtxt`/`dimasz`/`dimdec`/`dimpost`/`dimlfac`
+/// without mutating the shared cached `&CadDocument`), capped at `MAX_DIM_EXPLODE_ENTITIES` (512).
 pub fn explode_blockless_dimension(
     doc: &CadDocument,
     dim_ent: &EntityType,
@@ -110,7 +112,16 @@ pub fn explode_blockless_dimension(
     if !is_blockless_dimension(doc, dim_ent) {
         return Vec::new();
     }
-    match catch_unwind(AssertUnwindSafe(|| dim_ent.explode())) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if let EntityType::Dimension(d) = dim_ent {
+            if let Some(ds) = doc.dim_styles.get(&d.base().style_name) {
+                let mut mini = CadDocument::new();
+                let _ = mini.dim_styles.add(ds.clone());
+                return mini.explode_entity(dim_ent);
+            }
+        }
+        dim_ent.explode()
+    })) {
         Ok(mut parts) => {
             parts.truncate(MAX_DIM_EXPLODE_ENTITIES);
             parts
@@ -212,9 +223,18 @@ fn acis_placement_transform(ent: &EntityType) -> Option<Transform> {
 }
 
 /// Extract 2D/3D wireframe/boundary primitives from ACIS 3D entities (`Solid3D`, `Region`,
-/// `Surface`, `Body`) or `MLine` via `acadrust::EntityType::explode()`, wrapped in
-/// `std::panic::catch_unwind` and capped at `MAX_EXPLODE_PRIMITIVES = 10_000` for DoS safety.
+/// `Surface`, `Body`) or `MLine` via `acadrust`, wrapped in `std::panic::catch_unwind` and
+/// capped at `MAX_EXPLODE_PRIMITIVES = 10_000` for DoS safety.
 pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
+    explode_acis_or_mline_with_doc(None, ent)
+}
+
+/// Document-aware variant that calls `CadDocument::explode_entity()` for `MLine` (preserving
+/// `MLineStyle` element offsets, per-element colors, fill solids, and square/round end caps).
+pub fn explode_acis_or_mline_with_doc(
+    doc: Option<&CadDocument>,
+    ent: &EntityType,
+) -> Vec<EntityType> {
     if !matches!(
         ent,
         EntityType::Solid3D(_)
@@ -229,10 +249,23 @@ pub fn explode_acis_or_mline(ent: &EntityType) -> Vec<EntityType> {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut out: Vec<EntityType> = Vec::new();
         let acis_xf = acis_placement_transform(ent);
-        // Native `acadrust::EntityType::explode()` only reads ASCII `sat_data`; for modern
-        // binary SAB ACIS payloads (R2013/AC1027/R2018/AC1032 DWGs), bridge through
-        // `AcisData::parse()` (SabReader) + `SatWriter::write()` so the native exploder runs!
-        let mut top = ent.explode();
+        // For `MLine`, seed a lightweight scratch `CadDocument` with the referenced `MLineStyle`
+        // so `CadDocument::explode_entity()` preserves element offsets, colors, fills, and caps
+        // without mutating the shared `&CadDocument`.
+        let mut top = match (doc, ent) {
+            (Some(d), EntityType::MLine(ml)) => {
+                if let Some(style_obj) = ml.style_handle.and_then(|sh| d.objects.get(&sh)) {
+                    let mut mini = CadDocument::new();
+                    if let Some(sh) = ml.style_handle {
+                        mini.objects.insert(sh, style_obj.clone());
+                    }
+                    mini.explode_entity(ent)
+                } else {
+                    ent.explode()
+                }
+            }
+            _ => ent.explode(),
+        };
         if top.is_empty() {
             if let Some(sat_doc) = parse_entity_acis(ent) {
                 let sat_text = acadrust::SatWriter::write(&sat_doc);

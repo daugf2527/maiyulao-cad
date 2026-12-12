@@ -4,7 +4,9 @@
 //! - `lwpoly_var_width_quads`: tapered / thick `LwPolyline` segments (`start_width` / `end_width` / `constant_width`)
 
 use acadrust::entities::{Hatch, HatchPatternLine, Table};
+use acadrust::objects::{ObjectType, TableFlowDirection};
 use acadrust::types::Vector2;
+use acadrust::CadDocument;
 use std::f64::consts::PI;
 
 // ============================================================================
@@ -24,12 +26,20 @@ pub(crate) struct MergedTableLayout {
     pub(crate) n_cols: usize,
     pub(crate) xs: Vec<f64>,
     pub(crate) ys: Vec<f64>,
+    origin: (f64, f64),
+    ux: f64,
+    uy: f64,
+    pub(crate) rotation_rad: f64,
     ranges: Vec<MergeRect>,
     owner: Vec<Vec<usize>>, // usize::MAX = unmerged
 }
 
 impl MergedTableLayout {
     pub(crate) fn from_table(tb: &Table) -> Option<Self> {
+        Self::from_table_with_doc(None, tb)
+    }
+
+    pub(crate) fn from_table_with_doc(doc: Option<&CadDocument>, tb: &Table) -> Option<Self> {
         let n_rows = tb.rows.len();
         let max_row_cols = tb.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
         let n_cols = tb.columns.len().max(max_row_cols);
@@ -38,6 +48,36 @@ impl MergedTableLayout {
         }
         let ox = tb.insertion_point.x;
         let oy = tb.insertion_point.y;
+        // Resolve table horizontal direction (rotated tables) & flow direction (Down vs Up via entity or TableStyle).
+        let (ux, uy, rotation_rad) = {
+            let hx = tb.horizontal_direction.x;
+            let hy = tb.horizontal_direction.y;
+            let len = hx.hypot(hy);
+            if len.is_finite() && len > 1e-9 {
+                (hx / len, hy / len, (hy / len).atan2(hx / len))
+            } else {
+                (1.0, 0.0, 0.0)
+            }
+        };
+        let style_flow_up = doc
+            .and_then(|d| tb.table_style_handle.and_then(|h| d.objects.get(&h)))
+            .is_some_and(|obj| {
+                matches!(
+                    obj,
+                    ObjectType::TableStyle(st) if st.flow_direction == TableFlowDirection::Up
+                )
+            });
+        let flow_up = if tb
+            .legacy_style_override
+            .as_ref()
+            .is_some_and(|o| o.flow_direction.is_some())
+        {
+            tb.rows_flow_up()
+        } else {
+            tb.rows_flow_up() || style_flow_up
+        };
+        let row_sign = if flow_up { 1.0 } else { -1.0 };
+
         let avg_rh = tb
             .rows
             .iter()
@@ -72,7 +112,7 @@ impl MergedTableLayout {
             } else {
                 avg_rh
             };
-            ys.push(ys[ys.len() - 1] - rh);
+            ys.push(ys[ys.len() - 1] + row_sign * rh);
         }
 
         let mut ranges: Vec<MergeRect> = Vec::new();
@@ -125,9 +165,41 @@ impl MergedTableLayout {
             n_cols,
             xs,
             ys,
+            origin: (ox, oy),
+            ux,
+            uy,
+            rotation_rad,
             ranges,
             owner,
         })
+    }
+
+    /// Transform a table-aligned point `(ax, ay)` (relative to `origin` along `ux`/`uy`) into table WCS.
+    #[inline]
+    pub(crate) fn to_world(&self, ax: f64, ay: f64) -> (f64, f64) {
+        let lx = ax - self.origin.0;
+        let ly = ay - self.origin.1;
+        // Row axis is perpendicular CCW to `horizontal_direction`: `vx = -uy, vy = ux`.
+        (
+            self.origin.0 + lx * self.ux - ly * self.uy,
+            self.origin.1 + lx * self.uy + ly * self.ux,
+        )
+    }
+
+    /// Horizontal border segments in table WCS `((x0, y0), (x1, y1))`, honoring `horizontal_direction` & `rows_flow_up`.
+    pub(crate) fn horiz_segments_world(&self) -> Vec<((f64, f64), (f64, f64))> {
+        self.horiz_segments()
+            .into_iter()
+            .map(|(x0, x1, y)| (self.to_world(x0, y), self.to_world(x1, y)))
+            .collect()
+    }
+
+    /// Vertical border segments in table WCS `((x0, y0), (x1, y1))`, honoring `horizontal_direction` & `rows_flow_up`.
+    pub(crate) fn vert_segments_world(&self) -> Vec<((f64, f64), (f64, f64))> {
+        self.vert_segments()
+            .into_iter()
+            .map(|(x, y0, y1)| (self.to_world(x, y0), self.to_world(x, y1)))
+            .collect()
     }
 
     /// Horizontal border segments `(x0, x1, y)` skipping interior borders of merged cells.
@@ -493,7 +565,19 @@ pub(crate) fn generate_hatch_pattern_segments(
         if name == "SOLID" {
             return None;
         }
-        builtin_pat_lines(&name, h.pattern_scale, h.pattern_angle)
+        let mut synth = builtin_pat_lines(&name, h.pattern_scale, h.pattern_angle);
+        // Honor Hatch::pattern_origin() (`ACAD` XDATA 1010) on synthesized built-in patterns.
+        let pat_orig = h.pattern_origin();
+        if pat_orig.x.is_finite()
+            && pat_orig.y.is_finite()
+            && (pat_orig.x.abs() > 1e-12 || pat_orig.y.abs() > 1e-12)
+        {
+            for pl in &mut synth {
+                pl.base_point.x += pat_orig.x;
+                pl.base_point.y += pat_orig.y;
+            }
+        }
+        synth
     };
     if lines.is_empty() {
         return None;
@@ -796,6 +880,38 @@ mod tests {
             max_x > 12.0,
             "45-degree corner should miter sharply (x ≈ 12.41), got max_x={max_x}"
         );
+    }
+
+    #[test]
+    fn test_merged_table_layout_honors_rotation_and_table_style_flow_up() {
+        let mut doc = CadDocument::new();
+        let mut style = acadrust::objects::TableStyle::new("UP_STYLE");
+        style.flow_direction = TableFlowDirection::Up;
+        let style_h = acadrust::Handle::new(0x1234);
+        doc.objects.insert(style_h, ObjectType::TableStyle(Box::new(style)));
+
+        let mut tb = Table::default();
+        tb.insertion_point = acadrust::types::Vector3::new(10.0, 20.0, 0.0);
+        // 90-degree CCW table rotation: horizontal_direction = (0, 1)
+        tb.horizontal_direction = acadrust::types::Vector3::new(0.0, 1.0, 0.0);
+        tb.table_style_handle = Some(style_h);
+        let mut c0 = acadrust::entities::TableColumn::default();
+        c0.width = 50.0;
+        tb.columns = vec![c0];
+        let mut r0 = TableRow::default();
+        r0.height = 10.0;
+        r0.cells = vec![TableCell::default()];
+        tb.rows = vec![r0];
+
+        let layout = MergedTableLayout::from_table_with_doc(Some(&doc), &tb).expect("layout");
+        // Flow up: local ys[1] > ys[0] (20 -> 30)
+        assert!((layout.ys[1] - 30.0).abs() < 1e-6);
+        assert!((layout.rotation_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        // Rotated 90° CCW: local (+50, 0) maps to (10, 70), local (0, +10) maps to (0, 20)
+        let p_col = layout.to_world(60.0, 20.0);
+        assert!((p_col.0 - 10.0).abs() < 1e-6 && (p_col.1 - 70.0).abs() < 1e-6);
+        let p_row = layout.to_world(10.0, 30.0);
+        assert!((p_row.0 - 0.0).abs() < 1e-6 && (p_row.1 - 20.0).abs() < 1e-6);
     }
 
     #[test]

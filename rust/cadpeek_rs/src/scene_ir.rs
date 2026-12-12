@@ -25,6 +25,7 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
 use i_overlay::float::relate::{FloatPredicateOverlay, FloatRelate};
+#[cfg(test)]
 use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::string::clip::ClipRule;
@@ -5016,6 +5017,7 @@ pub fn polygons_intersect_i64(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
 
 /// Batch union/simplification of multiple polygons via `i_overlay 9.3`'s recommended
 /// `SimplifyShape::simplify_shape_as::<i64>` (official FAQ #2).
+#[cfg(test)]
 pub(crate) fn union_polygons_i64(polys: &[Vec<[f64; 2]>]) -> Vec<Vec<Vec<[f64; 2]>>> {
     if polys.is_empty() {
         return Vec::new();
@@ -10043,11 +10045,6 @@ fn compute_clipped_model_region(
     if local_clips.is_empty() {
         return empty_ok();
     }
-    let clip_union = union_polygons_i64(&local_clips);
-    if clip_union.is_empty() {
-        return empty_ok();
-    }
-    let clip_union_oriented = shapes_to_oriented_contours(&clip_union, 0.0, 0.0);
 
     let depths = compute_strict_containment_depths(&unique, eps_len);
     let max_depth = depths.iter().copied().max().unwrap_or(0);
@@ -10072,13 +10069,8 @@ fn compute_clipped_model_region(
                 pts
             })
             .collect();
-        let u_d_shapes = union_polygons_i64(&ccw_level);
-        if u_d_shapes.is_empty() {
-            continue;
-        }
-        let u_d_oriented = shapes_to_oriented_contours(&u_d_shapes, 0.0, 0.0);
         let clipped_shapes =
-            FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&u_d_oriented, &clip_union_oriented)
+            FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&ccw_level, &local_clips)
                 .overlay(OverlayRule::Intersect, FillRule::NonZero);
         if d == 0 {
             gross_shapes = clipped_shapes.clone();

@@ -2258,7 +2258,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MLine(ml) => {
-                let exploded = explode_bridge::explode_acis_or_mline(e);
+                let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
                 if !exploded.is_empty() {
                     for sub in &exploded {
                         self.visit_entity(
@@ -2343,6 +2343,18 @@ impl<'a> RichBuildCtx<'a> {
                 if self.subpixel_cull && h.paths.len() > 2048 {
                     return;
                 }
+                let polydisplay = if h.is_mpolygon {
+                    self.doc
+                        .drawing_variable("POLYDISPLAY")
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                } else {
+                    None
+                };
+                let (mp_dx, mp_dy) = if h.is_mpolygon {
+                    (h.mpolygon_x_direction.x, h.mpolygon_x_direction.y)
+                } else {
+                    (0.0, 0.0)
+                };
                 let mut wcs_xmin = f64::INFINITY;
                 let mut wcs_ymin = f64::INFINITY;
                 let mut wcs_xmax = f64::NEG_INFINITY;
@@ -2354,23 +2366,67 @@ impl<'a> RichBuildCtx<'a> {
                         let pts: Vec<[f64; 2]> = ring
                             .into_iter()
                             .map(|(ox, oy)| {
-                                wcs_xmin = wcs_xmin.min(ox);
-                                wcs_ymin = wcs_ymin.min(oy);
-                                wcs_xmax = wcs_xmax.max(ox);
-                                wcs_ymax = wcs_ymax.max(oy);
-                                let (wx, wy) = mat.apply(ox, oy);
+                                let tx = ox + mp_dx;
+                                let ty = oy + mp_dy;
+                                wcs_xmin = wcs_xmin.min(tx);
+                                wcs_ymin = wcs_ymin.min(ty);
+                                wcs_xmax = wcs_xmax.max(tx);
+                                wcs_ymax = wcs_ymax.max(ty);
+                                let (wx, wy) = mat.apply(tx, ty);
                                 [wx, wy]
                             })
                             .collect();
                         (pts.len() >= 3).then_some(pts)
                     })
                     .collect();
-                if !loops.is_empty() {
+                // For `MPOLYGON`, stroke boundary loops + `mpolygon_invalid_loops` unless `POLYDISPLAY == 1` (fill only).
+                if h.is_mpolygon && polydisplay != Some(1) {
+                    for ring in &loops {
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts: ring.clone(),
+                            closed: true,
+                            style: style_id,
+                            width_mul: 1.0,
+                            constant_width_world: 0.0,
+                            force_solid: false,
+                            explicit_dash_px: None,
+                            clip_id,
+                        });
+                    }
+                    if !h.mpolygon_invalid_loops.is_empty() {
+                        let mut inv_h = h.as_ref().clone();
+                        inv_h.paths = h.mpolygon_invalid_loops.clone();
+                        for ring in crate::hatch_boundary_loops_2d(&inv_h).into_iter().take(512) {
+                            let pts: Vec<[f64; 2]> = ring
+                                .into_iter()
+                                .map(|(ox, oy)| {
+                                    let (wx, wy) = mat.apply(ox + mp_dx, oy + mp_dy);
+                                    [wx, wy]
+                                })
+                                .collect();
+                            if pts.len() >= 2 {
+                                self.primitives.push(RichPrimitive::StrokePolyline {
+                                    pts,
+                                    closed: true,
+                                    style: style_id,
+                                    width_mul: 1.0,
+                                    constant_width_world: 0.0,
+                                    force_solid: false,
+                                    explicit_dash_px: None,
+                                    clip_id,
+                                });
+                            }
+                        }
+                    }
+                }
+                if !loops.is_empty() && !(h.is_mpolygon && polydisplay == Some(2)) {
                     let fill_rule = match h.style {
                         HatchStyleType::Ignore => RichFillRule::Winding,
                         _ => RichFillRule::EvenOdd,
                     };
-                    if h.is_solid || h.gradient_color.enabled {
+                    let mp_solid = h.is_mpolygon
+                        && (h.is_solid || h.pattern.name.trim().eq_ignore_ascii_case("SOLID"));
+                    if h.is_solid || mp_solid || h.gradient_color.enabled {
                         let mut gradient_meta: Option<GradientFillMeta> = None;
                         let fill_style =
                             if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
@@ -2408,6 +2464,21 @@ impl<'a> RichBuildCtx<'a> {
                                 self.styles.intern(StyleEntry {
                                     layer_name: eff_layer.clone(),
                                     color: gc0,
+                                    alpha: alpha_u8,
+                                    lineweight_mm_x100: lw_mm_x100,
+                                    linetype_name: "continuous".to_string(),
+                                    linetype_scale_x1000: 1000,
+                                })
+                            } else if h.is_mpolygon {
+                                let mp_col = resolve_entity_color(
+                                    h.mpolygon_hatch_color,
+                                    &eff_layer_lower,
+                                    self.layer_states,
+                                    parent_color,
+                                );
+                                self.styles.intern(StyleEntry {
+                                    layer_name: eff_layer.clone(),
+                                    color: mp_col,
                                     alpha: alpha_u8,
                                     lineweight_mm_x100: lw_mm_x100,
                                     linetype_name: "continuous".to_string(),
@@ -2763,11 +2834,11 @@ impl<'a> RichBuildCtx<'a> {
                         stack,
                     );
                     self.parent_alpha = prev_alpha;
-                } else if let Some(layout) = MergedTableLayout::from_table(tb) {
+                } else if let Some(layout) = MergedTableLayout::from_table_with_doc(Some(self.doc), tb) {
                     if !self.text_only {
-                        for (x0, x1, y) in layout.horiz_segments() {
-                            let w0 = mat.apply(x0, y);
-                            let w1 = mat.apply(x1, y);
+                        for ((x0, y0), (x1, y1)) in layout.horiz_segments_world() {
+                            let w0 = mat.apply(x0, y0);
+                            let w1 = mat.apply(x1, y1);
                             self.primitives.push(RichPrimitive::StrokePolyline {
                                 pts: vec![[w0.0, w0.1], [w1.0, w1.1]],
                                 closed: false,
@@ -2779,9 +2850,9 @@ impl<'a> RichBuildCtx<'a> {
                                 clip_id,
                             });
                         }
-                        for (x, y0, y1) in layout.vert_segments() {
-                            let w0 = mat.apply(x, y0);
-                            let w1 = mat.apply(x, y1);
+                        for ((x0, y0), (x1, y1)) in layout.vert_segments_world() {
+                            let w0 = mat.apply(x0, y0);
+                            let w1 = mat.apply(x1, y1);
                             self.primitives.push(RichPrimitive::StrokePolyline {
                                 pts: vec![[w0.0, w0.1], [w1.0, w1.1]],
                                 closed: false,
@@ -2795,6 +2866,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                     let base_ch = layout.base_text_height(tb);
+                    let tb_rot = effective_text_rot(layout.rotation_rad, tb.normal.z, &mat);
                     for (ri, row) in tb.rows.iter().enumerate() {
                         for (ci, cell) in row.cells.iter().enumerate() {
                             let Some((rx0, ry_top, rx1, ry_bot)) = layout.anchor_rect(ri, ci) else {
@@ -2817,16 +2889,18 @@ impl<'a> RichBuildCtx<'a> {
                                 } else {
                                     None
                                 };
-                                let center_w = mat.apply(cx, cy);
+                                let (tcx, tcy) = layout.to_world(cx, cy);
+                                let center_w = mat.apply(tcx, tcy);
                                 for (li, line) in wrapped.iter().enumerate() {
                                     let dy = ((n_l - 1.0) * 0.5 - (li as f64)) * line_step;
-                                    let (wx, wy) = mat.apply(cx, cy + dy);
+                                    let (tlx, tly) = layout.to_world(cx, cy + dy);
+                                    let (wx, wy) = mat.apply(tlx, tly);
                                     self.primitives.push(RichPrimitive::PositionedText {
                                         text: line.clone(),
                                         anchor_world: [wx, wy],
                                         height_world: eff_ch * mat_scale,
                                         width_factor: wf,
-                                        rotation_rad: 0.0,
+                                        rotation_rad: tb_rot,
                                         align_x: 0.5,
                                         align_y: 0.5,
                                         underlined: false,
@@ -3773,7 +3847,7 @@ impl<'a> RichBuildCtx<'a> {
             | EntityType::Region(_)
             | EntityType::Surface(_)
             | EntityType::Body(_) => {
-                let exploded = explode_bridge::explode_acis_or_mline(e);
+                let exploded = explode_bridge::explode_acis_or_mline_with_doc(Some(self.doc), e);
                 if exploded.is_empty() {
                     self.note_unsupported("3DSOLID");
                 } else {
