@@ -26,7 +26,7 @@ use rstar::{RTree, AABB};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -3211,6 +3211,164 @@ fn check_digest_match(
     Ok(())
 }
 
+/// Streaming reader wrapper that incrementally computes XXH3-128 and byte count over every byte
+/// consumed during scan, detecting in-place writes made to the same inode mid-scan.
+struct VerifyingStreamReader<R: std::io::Read> {
+    inner: R,
+    hasher: xxhash_rust::xxh3::Xxh3,
+    bytes: u64,
+}
+
+impl<R: std::io::Read> VerifyingStreamReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: xxhash_rust::xxh3::Xxh3::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish_checksum(&self) -> CatalogFileChecksum {
+        CatalogFileChecksum {
+            bytes: self.bytes,
+            xxh3_128: format!("{:032x}", self.hasher.digest128()),
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for VerifyingStreamReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes = self.bytes.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+/// Verified catalog JSONL source immune to both atomic replacement AND in-place overwrites.
+enum VerifiedCatalogSource {
+    /// Immutable in-memory snapshot verified once against `catalog.json` (used for <= 64 MiB).
+    Snapshot {
+        bytes: Vec<u8>,
+        _budget: crate::memory_budget::Reservation<'static>,
+    },
+    /// Streaming verified descriptor with post-scan XXH3-128 re-verification (used for > 64 MiB).
+    VerifiedStream {
+        file: File,
+        expected: CatalogFileChecksum,
+        generation_id: String,
+    },
+    /// Legacy standalone JSONL without a manifest.
+    UnverifiedFile(File),
+}
+
+const MAX_CATALOG_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn open_verified_catalog_source(catalog_dir: &Path) -> Result<VerifiedCatalogSource, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let manifest = load_catalog_manifest(catalog_dir)?;
+    let jsonl_path = catalog_dir.join("catalog_search.jsonl");
+    let mut jsonl_file = File::open(&jsonl_path).map_err(|e| {
+        if let Some(ref m) = manifest {
+            format!(
+                "CatalogIntegrityError: missing/unreadable catalog_search.jsonl required by catalog.json manifest (generation={}): {e}",
+                m.generation_id
+            )
+        } else {
+            format!("Catalog search index not found: {}", jsonl_path.display())
+        }
+    })?;
+    let Some(m) = manifest else {
+        return Ok(VerifiedCatalogSource::UnverifiedFile(jsonl_file));
+    };
+
+    let csv_path = catalog_dir.join("catalog_summary.csv");
+    if !csv_path.is_file() {
+        return Err(format!(
+            "CatalogIntegrityError: missing catalog_summary.csv required by catalog.json manifest (generation={})",
+            m.generation_id
+        ));
+    }
+
+    // Prefer an immutable in-memory verified snapshot when within budget (<= 64 MiB) so
+    // neither atomic rename NOR in-place writes to the same inode can mutate scanned bytes.
+    if m.catalog_search_jsonl.bytes <= MAX_CATALOG_SNAPSHOT_BYTES {
+        let cap = (m.catalog_search_jsonl.bytes as usize).saturating_add(1);
+        if let Ok(budget_guard) = crate::memory_budget::reserve("catalog search", cap) {
+            let mut bytes = Vec::with_capacity(m.catalog_search_jsonl.bytes as usize);
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = jsonl_file.read(&mut buf).map_err(|e| {
+                    format!("CatalogIntegrityError: failed reading catalog_search.jsonl: {e}")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > m.catalog_search_jsonl.bytes {
+                    return Err(format!(
+                        "CatalogIntegrityError: catalog_search.jsonl size exceeded catalog.json manifest \
+                         (generation={}; expected {} bytes, got >={} bytes) — possible concurrent write; rebuild catalog",
+                        m.generation_id, m.catalog_search_jsonl.bytes, total
+                    ));
+                }
+                hasher.update(&buf[..n]);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            let actual_jsonl = CatalogFileChecksum {
+                bytes: total,
+                xxh3_128: format!("{:032x}", hasher.digest128()),
+            };
+            check_digest_match(
+                "catalog_search.jsonl",
+                &m.generation_id,
+                &m.catalog_search_jsonl,
+                &actual_jsonl,
+            )?;
+            let actual_csv = checksum_file_xxh3(&csv_path)?;
+            check_digest_match(
+                "catalog_summary.csv",
+                &m.generation_id,
+                &m.catalog_summary_csv,
+                &actual_csv,
+            )?;
+            return Ok(VerifiedCatalogSource::Snapshot {
+                bytes,
+                _budget: budget_guard,
+            });
+        }
+    }
+
+    // Large catalog (> 64 MiB or tight budget): verify descriptor now AND re-verify every byte
+    // actually consumed during the streaming scan via `VerifyingStreamReader`.
+    let actual_jsonl = checksum_reader_xxh3(&mut jsonl_file, "catalog_search.jsonl")?;
+    check_digest_match(
+        "catalog_search.jsonl",
+        &m.generation_id,
+        &m.catalog_search_jsonl,
+        &actual_jsonl,
+    )?;
+    let actual_csv = checksum_file_xxh3(&csv_path)?;
+    check_digest_match(
+        "catalog_summary.csv",
+        &m.generation_id,
+        &m.catalog_summary_csv,
+        &actual_csv,
+    )?;
+    jsonl_file.seek(SeekFrom::Start(0)).map_err(|e| {
+        format!("CatalogIntegrityError: failed rewinding verified catalog_search.jsonl: {e}")
+    })?;
+    Ok(VerifiedCatalogSource::VerifiedStream {
+        file: jsonl_file,
+        expected: m.catalog_search_jsonl,
+        generation_id: m.generation_id,
+    })
+}
+
 /// Open `catalog_search.jsonl` inside `catalog_dir` and verify it (plus `catalog_summary.csv`)
 /// against `catalog.json`'s `manifest` on the **same open file descriptor**.
 ///
@@ -3369,140 +3527,175 @@ pub fn search_catalog_rs(
     };
 
     let cat_path = Path::new(catalog_dir);
-    let (jsonl_path, f) = if cat_path.is_file() {
+    let (jsonl_path, source) = if cat_path.is_file() {
         let f = File::open(cat_path)
             .map_err(|e| format!("Failed opening {}: {e}", cat_path.display()))?;
-        (cat_path.to_path_buf(), f)
+        (cat_path.to_path_buf(), VerifiedCatalogSource::UnverifiedFile(f))
     } else {
-        let (verified_file, _) = open_verified_catalog_jsonl(cat_path)?;
-        (cat_path.join("catalog_search.jsonl"), verified_file)
+        let src = open_verified_catalog_source(cat_path)?;
+        (cat_path.join("catalog_search.jsonl"), src)
     };
-    let reader = BufReader::new(f);
 
     let mut total_drawings_searched = 0usize;
     let mut total_hits = 0usize;
     let mut results: Vec<CatalogSearchHit> = Vec::new();
 
-    for line_res in reader.lines() {
-        let line = line_res.map_err(|e| format!("Failed reading catalog_search.jsonl: {e}"))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let rec: CatalogSearchRecord = serde_json::from_str(trimmed)
-            .map_err(|e| format!("Corrupt JSONL record in {}: {e}", jsonl_path.display()))?;
-        total_drawings_searched += 1;
-        if !rec.ok {
-            continue;
-        }
-
-        let mut matches: Vec<CatalogFieldMatch> = Vec::new();
-        let mut seen_snippets: HashSet<String> = HashSet::new();
-
-        // 1. Title block (highest relevance)
-        for (field, val) in &rec.title_block_fields {
-            if let Some((s, e)) = matcher.find_range(val) {
-                let snip = make_snippet(val, s, e, 160);
-                if seen_snippets.insert(format!("tb:{snip}")) {
-                    let bonus = if field == "drawing_no" || field == "drawing_title" {
-                        20
-                    } else {
-                        0
-                    };
-                    matches.push(CatalogFieldMatch {
-                        source: "title_block".to_string(),
-                        field: Some(field.clone()),
-                        snippet: snip,
-                        score: 100 + bonus,
-                    });
-                }
+    let mut scan_reader = |reader: &mut dyn std::io::BufRead| -> Result<(), String> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed reading catalog_search.jsonl: {e}"))?;
+            if n == 0 {
+                break;
             }
-        }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec: CatalogSearchRecord = serde_json::from_str(trimmed)
+                .map_err(|e| format!("Corrupt JSONL record in {}: {e}", jsonl_path.display()))?;
+            total_drawings_searched += 1;
+            if !rec.ok {
+                continue;
+            }
 
-        // 2. Tables (high relevance)
-        for tbl in &rec.tables {
-            if let Some(title) = &tbl.title {
-                if let Some((s, e)) = matcher.find_range(title) {
-                    let snip = make_snippet(title, s, e, 160);
-                    if seen_snippets.insert(format!("tbl:{snip}")) {
+            let mut matches: Vec<CatalogFieldMatch> = Vec::new();
+            let mut seen_snippets: HashSet<String> = HashSet::new();
+
+            // 1. Title block (highest relevance)
+            for (field, val) in &rec.title_block_fields {
+                if let Some((s, e)) = matcher.find_range(val) {
+                    let snip = make_snippet(val, s, e, 160);
+                    if seen_snippets.insert(format!("tb:{snip}")) {
+                        let bonus = if field == "drawing_no" || field == "drawing_title" {
+                            20
+                        } else {
+                            0
+                        };
                         matches.push(CatalogFieldMatch {
-                            source: "table".to_string(),
-                            field: Some("table_title".to_string()),
+                            source: "title_block".to_string(),
+                            field: Some(field.clone()),
                             snippet: snip,
-                            score: 90,
+                            score: 100 + bonus,
                         });
                     }
                 }
             }
-            for row in &tbl.rows {
-                if let Some((s, e)) = matcher.find_range(row) {
-                    let snip = make_snippet(row, s, e, 160);
-                    if seen_snippets.insert(format!("tbl:{snip}")) {
+
+            // 2. Tables (high relevance)
+            for tbl in &rec.tables {
+                if let Some(title) = &tbl.title {
+                    if let Some((s, e)) = matcher.find_range(title) {
+                        let snip = make_snippet(title, s, e, 160);
+                        if seen_snippets.insert(format!("tbl:{snip}")) {
+                            matches.push(CatalogFieldMatch {
+                                source: "table".to_string(),
+                                field: Some("table_title".to_string()),
+                                snippet: snip,
+                                score: 90,
+                            });
+                        }
+                    }
+                }
+                for row in &tbl.rows {
+                    if let Some((s, e)) = matcher.find_range(row) {
+                        let snip = make_snippet(row, s, e, 160);
+                        if seen_snippets.insert(format!("tbl:{snip}")) {
+                            matches.push(CatalogFieldMatch {
+                                source: "table".to_string(),
+                                field: tbl.title.clone(),
+                                snippet: snip,
+                                score: 75,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 3. Design notes (medium-high relevance)
+            for note in &rec.design_notes {
+                if let Some((s, e)) = matcher.find_range(note) {
+                    let snip = make_snippet(note, s, e, 160);
+                    if seen_snippets.insert(format!("dn:{snip}")) {
                         matches.push(CatalogFieldMatch {
-                            source: "table".to_string(),
-                            field: tbl.title.clone(),
+                            source: "design_note".to_string(),
+                            field: None,
                             snippet: snip,
-                            score: 75,
+                            score: 50,
                         });
                     }
                 }
             }
-        }
 
-        // 3. Design notes (medium-high relevance)
-        for note in &rec.design_notes {
-            if let Some((s, e)) = matcher.find_range(note) {
-                let snip = make_snippet(note, s, e, 160);
-                if seen_snippets.insert(format!("dn:{snip}")) {
-                    matches.push(CatalogFieldMatch {
-                        source: "design_note".to_string(),
-                        field: None,
-                        snippet: snip,
-                        score: 50,
-                    });
+            // 4. General texts
+            for txt in &rec.texts {
+                if let Some((s, e)) = matcher.find_range(txt) {
+                    let snip = make_snippet(txt, s, e, 160);
+                    if seen_snippets.insert(format!("tx:{snip}")) {
+                        matches.push(CatalogFieldMatch {
+                            source: "text".to_string(),
+                            field: None,
+                            snippet: snip,
+                            score: 25,
+                        });
+                    }
                 }
             }
-        }
 
-        // 4. General texts
-        for txt in &rec.texts {
-            if let Some((s, e)) = matcher.find_range(txt) {
-                let snip = make_snippet(txt, s, e, 160);
-                if seen_snippets.insert(format!("tx:{snip}")) {
-                    matches.push(CatalogFieldMatch {
-                        source: "text".to_string(),
-                        field: None,
-                        snippet: snip,
-                        score: 25,
-                    });
-                }
+            if matches.is_empty() {
+                continue;
             }
+
+            matches.sort_by(|a, b| b.score.cmp(&a.score));
+            let hit_count = matches.len();
+            total_hits += hit_count;
+            let top = &matches[0];
+            let best_score = top.score + (hit_count.min(20) as u32);
+            let best_source = top.source.clone();
+            let matched_snippet = top.snippet.clone();
+            matches.truncate(12);
+
+            results.push(CatalogSearchHit {
+                file: rec.file,
+                rel_path: rec.rel_path,
+                drawing_no: rec.drawing_no,
+                drawing_title: rec.drawing_title,
+                source: best_source,
+                score: best_score,
+                hit_count,
+                matched_snippet,
+                matches,
+            });
         }
+        Ok(())
+    };
 
-        if matches.is_empty() {
-            continue;
+    match source {
+        VerifiedCatalogSource::Snapshot { bytes, .. } => {
+            let mut reader = BufReader::new(std::io::Cursor::new(bytes));
+            scan_reader(&mut reader)?;
         }
-
-        matches.sort_by(|a, b| b.score.cmp(&a.score));
-        let hit_count = matches.len();
-        total_hits += hit_count;
-        let top = &matches[0];
-        let best_score = top.score + (hit_count.min(20) as u32);
-        let best_source = top.source.clone();
-        let matched_snippet = top.snippet.clone();
-        matches.truncate(12);
-
-        results.push(CatalogSearchHit {
-            file: rec.file,
-            rel_path: rec.rel_path,
-            drawing_no: rec.drawing_no,
-            drawing_title: rec.drawing_title,
-            source: best_source,
-            score: best_score,
-            hit_count,
-            matched_snippet,
-            matches,
-        });
+        VerifiedCatalogSource::VerifiedStream {
+            file,
+            expected,
+            generation_id,
+        } => {
+            let mut reader = BufReader::new(VerifyingStreamReader::new(file));
+            scan_reader(&mut reader)?;
+            let post_checksum = reader.into_inner().finish_checksum();
+            check_digest_match(
+                "catalog_search.jsonl",
+                &generation_id,
+                &expected,
+                &post_checksum,
+            )?;
+        }
+        VerifiedCatalogSource::UnverifiedFile(file) => {
+            let mut reader = BufReader::new(file);
+            scan_reader(&mut reader)?;
+        }
     }
 
     results.sort_by(|a, b| {
@@ -4289,6 +4482,59 @@ mod tests {
         // Any subsequent search opening the replaced path MUST fail integrity verification.
         let err = search_catalog_rs(out_dir.to_str().unwrap(), "UNVERIFIED_GEN2_ROGUE", false, 5)
             .expect_err("subsequent search must reject replaced unverified index");
+        assert!(err.contains("CatalogIntegrityError"), "got: {err}");
+    }
+
+    #[test]
+    fn test_catalog_verified_snapshot_immune_to_in_place_overwrite() {
+        use acadrust::entities::{EntityType, Text};
+        use acadrust::types::Vector3;
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("in");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        let dxf = in_dir.join("inplace.dxf");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("IMMUTABLE_SNAPSHOT_OK".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+        batch_catalog_rs(
+            in_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            true,
+            "auto",
+            true,
+            Some(10),
+        )
+        .unwrap();
+
+        // Acquire verified immutable snapshot source.
+        let src = open_verified_catalog_source(&out_dir).unwrap();
+        let VerifiedCatalogSource::Snapshot { bytes, .. } = src else {
+            panic!("expected Snapshot variant for small catalog");
+        };
+
+        // Mutate catalog_search.jsonl IN PLACE on the exact same inode (truncate + write).
+        let jsonl_path = out_dir.join("catalog_search.jsonl");
+        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(&jsonl_path).unwrap();
+        f.write_all(b"{\"ok\":true,\"file\":\"evil.dxf\",\"texts\":[\"INPLACE_ROGUE\"]}\n")
+            .unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        // Verified snapshot bytes MUST still contain the verified content, completely immune to in-place overwrite.
+        let snap_text = String::from_utf8_lossy(&bytes);
+        assert!(snap_text.contains("IMMUTABLE_SNAPSHOT_OK"), "snap={snap_text}");
+        assert!(!snap_text.contains("INPLACE_ROGUE"));
+
+        // Any subsequent search MUST detect the in-place overwrite and reject cleanly.
+        let err = search_catalog_rs(out_dir.to_str().unwrap(), "INPLACE_ROGUE", false, 5)
+            .expect_err("subsequent search must reject in-place mutated index");
         assert!(err.contains("CatalogIntegrityError"), "got: {err}");
     }
 }

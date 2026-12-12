@@ -79,24 +79,75 @@ fn configure_mimalloc_defaults() {
     }
 }
 
+fn linux_rlimit_as() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::getrlimit(rustix::process::Resource::As).current
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Compute the planned Rayon thread count without spawning any OS threads.
+fn planned_rayon_threads() -> usize {
+    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
+    if linux_rlimit_as().is_some_and(|bytes| bytes <= 768 * 1024 * 1024) {
+        1
+    } else {
+        cores.clamp(2, 4)
+    }
+}
+
 fn configure_global_rayon_pool() -> Result<(), String> {
     // Bound global Rayon threads (unless user explicitly set `RAYON_NUM_THREADS`) and
-    // give every worker an 8 MiB stack so deep CAD block hierarchies never overflow 2 MiB stacks
-    // or spawn 16–32 idle threads holding separate mimalloc thread-local segments.
-    let mut builder = rayon::ThreadPoolBuilder::new()
-        .stack_size(8 * 1024 * 1024)
-        .thread_name(|i| format!("cadpeek-rayon-{i}"));
-    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        let cores = std::thread::available_parallelism().map_or(2, usize::from);
-        let threads = cores.clamp(2, 4);
-        #[cfg(target_os = "linux")]
-        let threads = if rustix::process::getrlimit(rustix::process::Resource::As)
-            .current.is_some_and(|bytes| bytes <= 768 * 1024 * 1024) {
-            1
-        } else { threads };
-        builder = builder.num_threads(threads);
+    // give every worker an 8 MiB stack under normal limits so deep CAD block hierarchies
+    // never overflow 2 MiB stacks or spawn 16–32 idle threads holding separate mimalloc
+    // thread-local segments. Under tight Linux RLIMIT_AS caps, shrink thread count and
+    // stack reservation so thread creation does not exhaust virtual address space.
+    let rlimit_as = linux_rlimit_as();
+    let tight_as = rlimit_as.is_some_and(|bytes| bytes <= 768 * 1024 * 1024);
+    let very_tight_as = rlimit_as.is_some_and(|bytes| bytes <= 256 * 1024 * 1024);
+    let stack_bytes = if very_tight_as {
+        2 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
+
+    let build_with = |stack: Option<usize>, force_single: bool| {
+        let mut builder = rayon::ThreadPoolBuilder::new()
+            .thread_name(|i| format!("cadpeek-rayon-{i}"));
+        if let Some(sz) = stack {
+            builder = builder.stack_size(sz);
+        }
+        if force_single {
+            builder = builder.num_threads(1);
+        } else if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            builder = builder.num_threads(planned_rayon_threads());
+        }
+        builder.build_global()
+    };
+
+    if let Err(first_err) = build_with(Some(stack_bytes), false) {
+        // Under tight RLIMIT_AS, retry with 1 worker + OS default stack before giving up.
+        if tight_as {
+            if let Err(second_err) = build_with(None, true) {
+                return Err(format!(
+                    "ResourceLimitExceeded: Rayon worker thread initialization exceeded address-space budget: {second_err}"
+                ));
+            }
+        } else {
+            return Err(format!("Rayon initialization failed: {first_err}"));
+        }
     }
-    builder.build_global().map_err(|e| format!("Rayon initialization failed: {e}"))?;
     _rust_core::cad_trace!("runtime.rayon", "threads" => rayon::current_num_threads(),
         "explicit" => std::env::var_os("RAYON_NUM_THREADS").is_some());
     Ok(())
@@ -1816,7 +1867,7 @@ fn build_doctor_json() -> Value {
         "git_head": BUILD_GIT_HEAD,
         "src_hash": BUILD_SRC_HASH,
         "runtime": "pure-rust-standalone",
-        "rayon_threads": rayon::current_num_threads(),
+        "rayon_threads": planned_rayon_threads(),
         "allocator": allocator,
         "python_required": false,
         "oda_required": false,
@@ -2615,7 +2666,9 @@ fn run() -> Result<(), String> {
         configure_mimalloc_defaults();
         _rust_core::register_heap_collector(purge_mimalloc_heap);
     }
-    configure_global_rayon_pool()?;
+    if !matches!(cli.command, Commands::Doctor { .. } | Commands::Schema { .. }) {
+        configure_global_rayon_pool()?;
+    }
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }

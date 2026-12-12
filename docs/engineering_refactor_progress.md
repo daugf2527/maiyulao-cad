@@ -132,17 +132,19 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
 针对独立代码质量审查复现的 5 个缺陷、3 处内存/并发隐患、插件三维模型及上游最新 stable Rust 弃用编译错误，完成集中收敛修复：
 
 1. **P0 · 写回发布门禁集中化（`health_annotate.rs`）**：引入统一的 `enforce_writeback_publication_gate`，在 `publish_annotation` 替换目标文件之前集中对所有 `degraded_reasons` 与 `readback_issues` 做一次发布裁决。开启 `--strict-lossless` 时，跨目录写回导致相对 XREF 失效（`writeback_xref_resolution_changed`）及任意其他保真降级均在落盘前统一返回 `LOSSY_WRITE_REFUSED`，原目标文件零覆写；并新增取消写回不污染原目标的单测。
-2. **P0 · 统一面积确定性语义（`AreaCertainty`）与降级透传（`scene_ir.rs` / `dimensions_scale.rs` / `measure_search.rs` / `topology.rs` / `csv_export.rs`）**：
-   - 内核引入五态 `AreaCertainty`（`exact` / `approximate` / `partial` / `lower_bound` / `unavailable`），并统一透传至 `loops`、`stats`（顶层与每个 `by_layer` 行）、`audit` 与 `layers.csv`。
-   - 修正数学语义：总面积（gross）具备单调非负可加性，降级时可报 `total_gross_area_lower_bound`；但净面积（net）涉及孔洞扣减，漏掉损坏孔洞（如非单调节点样条）会导致**高估**净面积，绝不能当作下界。现降级时严格输出 `total_net_area = null`、`total_net_area_lower_bound = null`、`by_layer[*].closed_area = null`、`layers.csv` 对应单元格留空 `""`，杜绝损坏样条孔洞误报 `100.000`。
+2. **P0 · 统一面积确定性语义（`AreaCertainty`）、输入完整性与曲线布尔精度（`scene_ir.rs` / `dimensions_scale.rs` / `measure_search.rs` / `topology.rs` / `csv_export.rs`）**：
+   - 内核引入五态 `AreaCertainty`（`exact` / `approximate` / `partial` / `lower_bound` / `unavailable`）及单调格合并 `AreaCertainty::combine`（最弱支配），统一贯通所有 JSON 接口（`measure`、`measure --loops`、`audit`、`by_layer` 与 PaperSpace `paper`/`viewports`/`model_visible_union`），禁止输出层重新推导精度；`layers.csv` 保持 4 列向后兼容并在降级时留空 `""`（不区分 `exact` 与 `approximate`）。
+   - 输入完整性统一进内核：`NormalizedScene` 统计活跃外参块缺失数 `missing_xrefs_count`，连同场景截断、块深度截断、样条求值失败及文档级 `dwg_skipped_unknown_objects`/`xref_blocked_by_sandbox` 统一触发净面积降级（`total_net_area = null`、`total_net_area_lower_bound = null`、`by_layer[*].closed_area = null`、`layers.csv` 留空、`area_certainty = partial | unavailable`），杜绝普通外参缺失或损坏样条孔洞误报精确净面积。
+   - 计算精度由实际计算路径决定：`union_area_of_level` 跟踪实际进入多边形布尔运算的曲线轮廓（如两相交圆、椭圆、带 bulge 圆弧）以及样条/视口曲线裁剪/`gap_tol` 吸附，真实经过离散化近似的计算一律标记 `approximate`，仅纯直线多边形或孤立解析圆/椭圆标 `exact`。
 3. **P1 · 分页快照覆盖外参依赖（`fidelity_ext.rs` / `scene_ir.rs` / `cache_version.rs`）**：复用场景缓存的 `XrefDependencies` 生成统一 `snapshot_token`（覆盖主图版本、递归外参内容、缺失外参与激活的 `XrefSandboxPolicy`），并接入 `drawing_snapshot_version`。主图未变而仅编辑任一挂接外参时，CLI 与 MCP 携带旧 `snapshot_version` 翻页均明确拒绝并返回 `INPUT_CHANGED`。
-4. **P1 · 目录读取消除 TOCTOU 竞态与多字节校验值 panic（`batch_frames.rs`）**：
-   - 新增 `open_verified_catalog_jsonl`：一次打开 `catalog_search.jsonl` 文件描述符，在同一 fd 上完成 XXH3-128 校验、核验 `catalog_summary.csv` 后 `seek(0)` 直接交给 `search_catalog_rs` 扫描，消除“先验后重开”期间被并发原子替换的竞态。
+4. **P1/P2 · 目录读取消除原子替换与原地改写竞态 + 多字节校验值防 panic（`batch_frames.rs`）**：
+   - 新增 `open_verified_catalog_source`：`<= 64 MiB` 索引在预算保护下一次性读入并校验为不可变内存快照（彻底免疫原子替换与同 inode 原地改写）；`> 64 MiB` 索引经 `VerifyingStreamReader` 在扫描结束时复核实际读取字节的 XXH3-128，若扫描期间发生原地篡改立即丢弃结果并报 `CatalogIntegrityError`。
    - 新增 `validate_hex_digest` 校验 `xxh3_128` 必须为 32 位 ASCII 十六进制字符，并将错误摘要截断改为按字符边界切片（`chars().take(12)`），彻底根除损坏多字节 UTF-8 清单触发 Rust panic（退出码 101）。
-5. **内存/并发三处隐患收敛（`scene_ir.rs`）**：
+5. **内存/并发四处隐患收敛（`scene_ir.rs` / `bin/cadpeek_rs.rs`）**：
    - `canonical_scene()` 申请预算失败时返回诚实的空降级 `CanonicalScene`（含 `ResourceLimitExceeded`），不再回退到无预算完整构建 + `Lease::zero()`。
    - 为每个 `NormalizedScene` 增设单飞互斥锁（`loops_init_lock`、`canonical_init_lock`），合并并发线程对同一场景昂贵闭环/规范视图的重复计算与瞬时峰值分配。
    - 带 `layers`/`bbox`/`gap_tol` 等条件的局部闭环查询同样纳入工作区预算预留，超限时诚实降级为 `AreaCertainty::Unavailable`。
+   - `doctor`/`schema` 改为零开销 `planned_rayon_threads()` 不再隐式初始化 Rayon 线程池；低 `RLIMIT_AS`（`<= 256 MiB`）自动收缩 Rayon 栈并在超限时受控返回 `RESOURCE_LIMIT`（修复 GitHub Actions Release 构建 160 MiB `RLIMIT_AS` 实测失败）。
 6. **插件三维能力彻底拆解（`cad-enablers/src/enablers_impl.rs`）**：抽离共享 `build_enabler_output`，将 `recognition`（识别）、`semantics`（语义属性，如 Map 3D ObjectData）、`geometry`（原生/代理可测几何，`measurable`）拆分为三套独立字段；Map 3D 仅有 ObjectData 而无可用绘制图元时明确报告 `semantics.status="extracted"`、`geometry.status="none"`、`measurable=false`、`geometry_status="metadata_only"`，不再将属性解码与几何可用性混淆。
 7. **GitHub Actions CI 兼容修复（`memory_budget.rs` / `mcp_stdio/output.rs`）**：将 `AtomicUsize::fetch_update`（在最新 Rust stable 下被弃用并在 `warnings = "deny"` 下报错）替换为 MSRV 兼容的 `compare_exchange_weak` 循环。
 8. **测试范围诚实标注与新增反例回归**：明确 `tests/test_runtime_stress.py` 的 100 轮压测为顺序混合请求 + 间歇取消/并发写 + 周期性 RSS 采样（非全时硬实时峰值监控），并新增 `tests/test_review_hardening_regressions.py` 及 7 项 Rust 单测，逐一锁死上述全部 5 个审查反例、3 处并发/内存隐患、取消写回保护与三维插件能力模型。

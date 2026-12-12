@@ -474,6 +474,21 @@ pub fn audit_impl_opts_with_gap_tol(
     if !out.degraded_reasons.is_empty() {
         out.degraded = true;
     }
+    if crate::has_doc_completeness_degradation(&out.degraded_reasons) {
+        if let Some(g) = out.total_gross_area_cad.take() {
+            out.total_gross_area_cad_lower_bound = Some(g);
+        }
+        out.total_net_area_cad = None;
+        out.total_net_area_cad_lower_bound = None;
+        out.loops_incomplete = true;
+        out.noding_skipped = true;
+        let doc_cap = if out.closed_loops_count == 0 {
+            crate::scene_ir::AreaCertainty::Unavailable
+        } else {
+            crate::scene_ir::AreaCertainty::Partial
+        };
+        out.area_certainty = out.area_certainty.combine(doc_cap);
+    }
     Ok(out)
 }
 
@@ -1302,12 +1317,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         loops_incomplete,
         degraded,
         degraded_reasons,
-        area_certainty: if paper_space_breakdown.is_some() {
-            if loops_incomplete || total_net_area_cad.is_none() {
-                crate::scene_ir::AreaCertainty::Partial
-            } else {
-                crate::scene_ir::AreaCertainty::Exact
-            }
+        area_certainty: if let Some(ref ps) = paper_space_breakdown {
+            ps.combined_area_certainty
         } else {
             loop_summary.area_certainty
         },

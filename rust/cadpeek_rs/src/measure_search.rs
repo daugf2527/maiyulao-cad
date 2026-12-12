@@ -454,17 +454,18 @@ pub fn stats_impl_with_all_opts(
 
     let (
         out_linear_length,
-        out_closed_area,
-        out_net_area,
-        out_gross_area,
-        out_net_area_lb,
-        out_gross_area_lb,
+        mut out_closed_area,
+        mut out_net_area,
+        mut out_gross_area,
+        mut out_net_area_lb,
+        mut out_gross_area_lb,
         out_hatch_area,
-        out_loops_incomplete,
+        mut out_loops_incomplete,
         mut out_degraded,
         mut out_degraded_reasons,
+        mut out_area_certainty,
         out_excluded_nonplot,
-        out_net_area_m2,
+        mut out_net_area_m2,
         out_net_area_m2_declared,
         out_calibrated_scale,
         out_scale_source,
@@ -484,6 +485,7 @@ pub fn stats_impl_with_all_opts(
             bd.paper_loops_incomplete,
             bd.paper_degraded,
             bd.paper_degraded_reasons,
+            bd.combined_area_certainty,
             bd.paper_excluded_nonplot_layers,
             None,
             None,
@@ -506,6 +508,7 @@ pub fn stats_impl_with_all_opts(
             loop_summary.loops_incomplete,
             loop_summary.degraded,
             loop_summary.degraded_reasons,
+            loop_summary.area_certainty,
             loop_summary.excluded_nonplot_layers,
             total_net_area_m2,
             total_net_area_m2_declared,
@@ -520,6 +523,33 @@ pub fn stats_impl_with_all_opts(
     append_doc_degraded_reasons(&mut out_degraded_reasons, &probe, &stats_xref_status);
     if !out_degraded_reasons.is_empty() {
         out_degraded = true;
+    }
+    if crate::has_doc_completeness_degradation(&out_degraded_reasons) {
+        if let Some(g) = out_gross_area.take() {
+            out_gross_area_lb = Some(g);
+        }
+        out_net_area = None;
+        out_closed_area = None;
+        out_net_area_lb = None;
+        out_net_area_m2 = None;
+        out_loops_incomplete = true;
+        let doc_cap = if by_layer.is_empty() {
+            crate::scene_ir::AreaCertainty::Unavailable
+        } else {
+            crate::scene_ir::AreaCertainty::Partial
+        };
+        out_area_certainty = out_area_certainty.combine(doc_cap);
+        for row in &mut by_layer {
+            row.closed_area = None;
+            row.area_certainty = out_area_certainty;
+        }
+    } else {
+        for row in &mut by_layer {
+            if out_net_area.is_none() {
+                row.closed_area = None;
+            }
+            row.area_certainty = out_area_certainty;
+        }
     }
 
     Ok(StatsOutput {
@@ -543,15 +573,7 @@ pub fn stats_impl_with_all_opts(
         loops_incomplete: out_loops_incomplete,
         degraded: out_degraded,
         degraded_reasons: out_degraded_reasons,
-        area_certainty: if is_paperspace {
-            if out_loops_incomplete || out_net_area.is_none() {
-                crate::scene_ir::AreaCertainty::Partial
-            } else {
-                crate::scene_ir::AreaCertainty::Exact
-            }
-        } else {
-            loop_summary.area_certainty
-        },
+        area_certainty: out_area_certainty,
         excluded_nonplot_layers: out_excluded_nonplot,
         total_net_area_m2: out_net_area_m2,
         header_insunits_area_m2: if is_paperspace {

@@ -1589,6 +1589,17 @@ pub(crate) fn append_doc_degraded_reasons(
     }
 }
 
+/// True when `reasons` contains a document/input completeness defect (skipped DWG records,
+/// sandbox-blocked XREFs, or missing XREFs) that prevents certifying closed-loop net areas
+/// as `exact` or `approximate`.
+pub(crate) fn has_doc_completeness_degradation(reasons: &[String]) -> bool {
+    reasons.iter().any(|r| {
+        r.starts_with("dwg_skipped_unknown_objects(")
+            || r.starts_with("xref_blocked_by_sandbox(")
+            || r.starts_with("missing_xrefs(")
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_m_per_cad_with_vote(
     explicit_to_m: Option<f64>,

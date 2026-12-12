@@ -303,3 +303,141 @@ def test_p1_corrupt_multibyte_catalog_manifest_returns_clean_error_no_panic(tmp_
     combined = f"{out}\n{err}"
     assert "CatalogIntegrityError" in combined, combined
     assert "panicked at" not in combined, combined
+
+
+def test_p0_missing_xref_degrades_measure_loops_and_audit_consistently(tmp_path: Path) -> None:
+    """Host 10x10 outer rect (area 100) + XREF 6x6 inner hole (area 36):
+    - XREF missing -> measure/loops/audit ALL refuse to report 100 as exact (`total_net_area=None`, `partial`, `missing_xrefs(1)`)
+    - XREF present -> measure/loops/audit ALL report exact 64
+    - XREF removed again -> measure/loops/audit ALL degrade again consistently.
+    """
+    xref_path = tmp_path / "hole_ref.dxf"
+    host_path = tmp_path / "host_outer.dxf"
+    backup_xref = tmp_path / "hole_ref.dxf.bak"
+
+    xdoc = ezdxf.new("R2010")
+    xdoc.modelspace().add_lwpolyline(
+        [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)], close=True, dxfattribs={"layer": "0"}
+    )
+    xdoc.saveas(str(xref_path))
+
+    hdoc = ezdxf.new("R2010")
+    hdoc.modelspace().add_lwpolyline(
+        [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], close=True, dxfattribs={"layer": "0"}
+    )
+    hdoc.add_xref_def(filename="hole_ref.dxf", name="HOLE_REF")
+    hdoc.modelspace().add_blockref("HOLE_REF", insert=(0.0, 0.0))
+    hdoc.saveas(str(host_path))
+
+    def _assert_degraded_missing() -> None:
+        rc_m, m, _, err_m = _run_cli("measure", str(host_path), "--json")
+        rc_l, l, _, err_l = _run_cli("measure", str(host_path), "--loops", "--json")
+        rc_a, a, _, err_a = _run_cli("audit", str(host_path), "--json")
+        assert rc_m == 0 and m is not None, err_m
+        assert rc_l == 0 and l is not None, err_l
+        assert rc_a == 0 and a is not None, err_a
+        for label, payload, net_key in [
+            ("measure", m, "total_net_area"),
+            ("loops", l, "total_net_area"),
+            ("audit", a, "total_net_area_cad"),
+        ]:
+            assert payload["degraded"] is True, f"{label} must be degraded when XREF is missing: {payload}"
+            assert payload[net_key] is None, f"{label} must NOT report overestimated net area when XREF missing: {payload}"
+            assert payload["area_certainty"] == "partial", f"{label} certainty={payload['area_certainty']}"
+            assert any("missing_xrefs" in r for r in payload.get("degraded_reasons") or []), (
+                f"{label} missing degraded reason: {payload.get('degraded_reasons')}"
+            )
+        layer0 = next(r for r in m["by_layer"] if r["layer"] == "0")
+        assert layer0["closed_area"] is None
+        assert layer0["area_certainty"] == "partial"
+
+    def _assert_exact_64() -> None:
+        rc_m, m, _, err_m = _run_cli("measure", str(host_path), "--json")
+        rc_l, l, _, err_l = _run_cli("measure", str(host_path), "--loops", "--json")
+        rc_a, a, _, err_a = _run_cli("audit", str(host_path), "--json")
+        assert rc_m == 0 and m is not None, err_m
+        assert rc_l == 0 and l is not None, err_l
+        assert rc_a == 0 and a is not None, err_a
+        assert m["total_net_area"] == pytest.approx(64.0, abs=1e-4)
+        assert l["total_net_area"] == pytest.approx(64.0, abs=1e-4)
+        assert a["total_net_area_cad"] == pytest.approx(64.0, abs=1e-4)
+        assert m["area_certainty"] == "exact"
+        assert l["area_certainty"] == "exact"
+        assert a["area_certainty"] == "exact"
+        assert m["degraded"] is False and l["degraded"] is False and a["degraded"] is False
+
+    # 1. Remove XREF -> all 3 verbs degrade cleanly
+    xref_path.rename(backup_xref)
+    _assert_degraded_missing()
+
+    # 2. Restore XREF -> all 3 verbs return exact 64
+    backup_xref.rename(xref_path)
+    _assert_exact_64()
+
+    # 3. Remove XREF again -> all 3 verbs degrade cleanly again
+    xref_path.rename(backup_xref)
+    _assert_degraded_missing()
+
+
+def test_p1_paperspace_layout1_certainty_parity_across_measure_loops_audit(tmp_path: Path) -> None:
+    """Layout1 containing a spline hole must report identical `area_certainty == "approximate"`
+    across `measure`, `measure --loops`, and `audit` (no output-layer re-derivation)."""
+    dxf = tmp_path / "ps_spline_hole.dxf"
+    doc = ezdxf.new("R2010")
+    psp = doc.paperspace()
+    psp.add_lwpolyline([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], close=True, dxfattribs={"layer": "0"})
+    pts = [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0), (2.0, 2.0)]
+    knots = [0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]
+    psp.add_open_spline(control_points=pts, degree=1, knots=knots, dxfattribs={"layer": "0"})
+    doc.saveas(str(dxf))
+
+    rc_m, m, _, err_m = _run_cli("measure", str(dxf), "--layout", "Layout1", "--json")
+    rc_l, l, _, err_l = _run_cli("measure", str(dxf), "--layout", "Layout1", "--loops", "--json")
+    rc_a, a, _, err_a = _run_cli("audit", str(dxf), "--layout", "Layout1", "--json")
+    assert rc_m == 0 and m is not None, err_m
+    assert rc_l == 0 and l is not None, err_l
+    assert rc_a == 0 and a is not None, err_a
+
+    assert m["total_net_area"] == pytest.approx(64.0, abs=0.5)
+    assert l["total_net_area"] == pytest.approx(64.0, abs=0.5)
+    assert a["total_net_area_cad"] == pytest.approx(64.0, abs=0.5)
+    assert m["area_certainty"] == "approximate", m
+    assert l["area_certainty"] == "approximate", l
+    assert a["area_certainty"] == "approximate", a
+    assert m["paper"]["area_certainty"] == "approximate"
+    assert l["paper"]["area_certainty"] == "approximate"
+
+
+def test_p1_intersecting_circles_curve_boolean_reported_as_approximate(tmp_path: Path) -> None:
+    """Two radius-10 circles with center distance 10 undergo polygonal Boolean union;
+    even though error is tiny (~1.7e-4), kernel must report `area_certainty == "approximate"`, NOT `exact`.
+    A single isolated circle (analytic π r²) remains `exact`."""
+    pair_dxf = tmp_path / "intersecting_circles.dxf"
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_circle((0.0, 0.0), radius=10.0)
+    doc.modelspace().add_circle((10.0, 0.0), radius=10.0)
+    doc.saveas(str(pair_dxf))
+
+    rc_m, m, _, err_m = _run_cli("measure", str(pair_dxf), "--json")
+    rc_l, l, _, err_l = _run_cli("measure", str(pair_dxf), "--loops", "--json")
+    rc_a, a, _, err_a = _run_cli("audit", str(pair_dxf), "--json")
+    assert rc_m == 0 and m is not None, err_m
+    assert rc_l == 0 and l is not None, err_l
+    assert rc_a == 0 and a is not None, err_a
+
+    # Analytic union of two r=10 circles at d=10: 2*pi*100 - (200*pi/3 - 50*sqrt(3)) = 505.481560857...
+    assert m["total_net_area"] == pytest.approx(505.48156, abs=0.01)
+    assert m["area_certainty"] == "approximate", f"intersecting circles boolean must be approximate, got {m['area_certainty']}"
+    assert l["area_certainty"] == "approximate", f"loops intersecting circles must be approximate, got {l['area_certainty']}"
+    assert a["area_certainty"] == "approximate", f"audit intersecting circles must be approximate, got {a['area_certainty']}"
+
+    # Control: single isolated circle uses analytic π r² with zero discretization -> exact
+    single_dxf = tmp_path / "single_circle.dxf"
+    sdoc = ezdxf.new("R2010")
+    sdoc.modelspace().add_circle((0.0, 0.0), radius=10.0)
+    sdoc.saveas(str(single_dxf))
+    rc_s, ms, _, err_s = _run_cli("measure", str(single_dxf), "--json")
+    assert rc_s == 0 and ms is not None, err_s
+    assert ms["total_net_area"] == pytest.approx(314.15926535, rel=1e-6)
+    assert ms["area_certainty"] == "exact"
+

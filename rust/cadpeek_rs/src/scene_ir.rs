@@ -1737,6 +1737,8 @@ pub struct PaperNativeMeasure {
     pub total_net_area: Option<f64>,
     pub total_linear_length: f64,
     pub hatch_area: f64,
+    #[serde(default)]
+    pub area_certainty: AreaCertainty,
 }
 
 /// Real-world ModelSpace area visible through one viewport or the union of all viewports (always in Model units).
@@ -1751,6 +1753,8 @@ pub struct ViewportModelArea {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area_m2_unavailable_reason: Option<String>,
     pub scale_source: String,
+    #[serde(default)]
+    pub area_certainty: AreaCertainty,
 }
 
 /// Per-viewport measurement breakdown (`v5 §2.4`).
@@ -1785,10 +1789,13 @@ pub struct PaperSpaceMeasureBreakdown {
     pub paper_degraded_reasons: Vec<String>,
     #[serde(skip_serializing)]
     pub paper_excluded_nonplot_layers: Vec<ExcludedNonplotLayer>,
+    #[serde(skip_serializing)]
+    pub combined_area_certainty: AreaCertainty,
 }
 
 /// Unified kernel certainty state for closed-loop area quantities consumed identically by
-/// JSON (`measure`, `loops`, `audit`), per-layer summaries, and CSV exports.
+/// JSON (`measure`, `loops`, `audit`, per-layer summaries); `layers.csv` remains 4-column
+/// backward compatible and clears `closed_area` when degraded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AreaCertainty {
@@ -1798,6 +1805,29 @@ pub enum AreaCertainty {
     Partial,
     LowerBound,
     Unavailable,
+}
+
+impl AreaCertainty {
+    /// Monotone lattice meet: the weakest certainty state always dominates
+    /// (`Unavailable` > `Partial` > `LowerBound` > `Approximate` > `Exact`).
+    /// All output surfaces MUST combine kernel certainties through this single rule
+    /// rather than re-deriving certainty independently.
+    #[inline]
+    pub const fn combine(self, other: Self) -> Self {
+        use AreaCertainty::*;
+        match (self, other) {
+            (Unavailable, _) | (_, Unavailable) => Unavailable,
+            (Partial, _) | (_, Partial) => Partial,
+            (LowerBound, _) | (_, LowerBound) => LowerBound,
+            (Approximate, _) | (_, Approximate) => Approximate,
+            (Exact, Exact) => Exact,
+        }
+    }
+
+    #[inline]
+    pub const fn is_reliable(self) -> bool {
+        matches!(self, AreaCertainty::Exact | AreaCertainty::Approximate)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1912,6 +1942,7 @@ pub struct NormalizedScene {
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub invalid_entities_skipped: usize,
+    pub missing_xrefs_count: usize,
     pub occluded_entities_count: usize,
     pub calibrated_scale: Option<crate::CalibratedScale>,
     spline_errors: Vec<String>,
@@ -2815,6 +2846,7 @@ struct BuildCtx<'a> {
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
+    missing_xrefs_count: usize,
     spline_errors: std::collections::BTreeSet<&'static str>,
     dim_samples: Vec<crate::DimScaleSample>,
 }
@@ -4512,6 +4544,9 @@ impl<'a> BuildCtx<'a> {
         let br = cad_kernel::resolve_insert_block(self.doc, ins)?;
         let base_pt = (br.base_point.x, br.base_point.y);
         let matched_xref = self.xrefs.get(&ins.block_name.to_ascii_lowercase()).copied();
+        if (br.flags.is_xref || br.flags.is_xref_overlay) && matched_xref.is_none() {
+            self.missing_xrefs_count += 1;
+        }
 
         let (rows, cols, grid_truncated) = cad_kernel::minsert_grid_dims(ins, MAX_MINSERT_DIM);
         if grid_truncated {
@@ -4615,6 +4650,7 @@ impl<'a> BuildCtx<'a> {
                     depth_truncated_count: 0,
                     cycle_refs_count: 0,
                     invalid_entities_skipped: 0,
+                    missing_xrefs_count: 0,
                     spline_errors: Default::default(),
                     dim_samples: Vec::new(),
                 };
@@ -4659,6 +4695,7 @@ impl<'a> BuildCtx<'a> {
                 self.depth_truncated_count += xctx.depth_truncated_count;
                 self.cycle_refs_count += xctx.cycle_refs_count;
                 self.invalid_entities_skipped += xctx.invalid_entities_skipped;
+                self.missing_xrefs_count += xctx.missing_xrefs_count;
                 self.spline_errors.extend(xctx.spline_errors);
                 self.dim_samples.extend(xctx.dim_samples);
                 self.decode_ctx.merge_telemetry_from(&xctx.decode_ctx);
@@ -5098,6 +5135,7 @@ fn build_scene_with_references(
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
+        missing_xrefs_count: 0,
         spline_errors: Default::default(),
         dim_samples: Vec::new(),
     };
@@ -5348,6 +5386,7 @@ fn build_scene_with_references(
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
+    let missing_xrefs_count = ctx.missing_xrefs_count;
     let spline_errors = ctx.spline_errors.into_iter().map(str::to_owned).collect();
     let dim_samples = ctx.dim_samples;
     let global_dim_ratios: Vec<f64> = dim_samples.iter().map(|s| s.dimlfac).collect();
@@ -5409,6 +5448,7 @@ fn build_scene_with_references(
         depth_truncated_count,
         cycle_refs_count,
         invalid_entities_skipped,
+        missing_xrefs_count,
         spline_errors,
         occluded_entities_count,
         calibrated_scale,
@@ -6512,6 +6552,9 @@ struct OpenSeg {
     delta_area: f64,
     /// Exact arc length along `a -> b` (`None` or `<= 0.0` falls back to straight chord length).
     exact_len: f64,
+    /// True when this segment came from a discretized curve approximation (e.g. open SPLINE or
+    /// non-analytic ELLIPSE/ARC chord), so any cycle stitched from it is `Approximate`.
+    is_approx: bool,
 }
 
 impl OpenSeg {
@@ -6523,6 +6566,7 @@ impl OpenSeg {
             layer: layer.into(),
             delta_area: 0.0,
             exact_len: 0.0,
+            is_approx: false,
         }
     }
 }
@@ -7057,6 +7101,7 @@ fn node_open_segments_local_with_limits(
                     layer: seg.layer.clone(),
                     delta_area: seg.delta_area * dt,
                     exact_len: seg.exact_len * dt,
+                    is_approx: seg.is_approx,
                 });
             }
         }
@@ -8324,6 +8369,7 @@ fn snap_open_segments_with_tol_local(
                 layer: seg.layer.clone(),
                 delta_area: seg.delta_area,
                 exact_len: seg.exact_len,
+                is_approx: seg.is_approx,
             });
         }
     }
@@ -8916,6 +8962,7 @@ struct ContourNode {
     bbox: [f64; 4],
     area: f64,
     arc: Option<crate::transform::ProjectedArc>,
+    is_curved: bool,
     is_convex: bool,
     convex_ccw: bool,
     is_axis_aligned_rect: bool,
@@ -8946,15 +8993,23 @@ impl ContourNode {
                 ((x - bbox[0]).abs() <= corner_tol || (x - bbox[2]).abs() <= corner_tol)
                     && ((y - bbox[1]).abs() <= corner_tol || (y - bbox[3]).abs() <= corner_tol)
             });
+        let is_curved = arc.is_some();
         Self {
             pts,
             bbox,
             area,
             arc,
+            is_curved,
             is_convex,
             convex_ccw,
             is_axis_aligned_rect,
         }
+    }
+
+    #[inline]
+    fn with_curved(mut self, curved: bool) -> Self {
+        self.is_curved |= curved;
+        self
     }
 }
 
@@ -9341,9 +9396,10 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Vec<usi
     depths
 }
 
-/// Input points are already posed in the active space. Keep the source axes
-/// until Boolean union, where the scale and the conflicting contours are known.
-type AreaContour = (Vec<[f64; 2]>, Option<f64>, Option<crate::transform::ProjectedArc>);
+/// Input points are already posed in the active space. Keep the source axes and whether
+/// the contour originates from curved geometry until Boolean union, where the scale,
+/// conflicting contours, and whether curve discretization was actually exercised are known.
+type AreaContour = (Vec<[f64; 2]>, Option<f64>, Option<crate::transform::ProjectedArc>, bool);
 
 const AREA_REL_ERROR: f64 = 8e-7;
 const MAX_OVERLAY_CONIC_POINTS: usize = 1_048_576;
@@ -9359,22 +9415,27 @@ fn overlay_conic(arc: &crate::transform::ProjectedArc, steps: usize) -> Vec<[f64
 }
 
 /// Keep analytic areas for every disjoint component, regardless of hole count.
-/// Materialize higher resolution polygons only for the current union operation.
-fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize)> {
+/// Materialize higher resolution polygons only for the current union operation, and report
+/// `used_curve_discretization = true` whenever any curved contour enters polygonal Boolean overlay.
+fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize, bool)> {
     if nodes.is_empty() {
-        return Some((0.0, 0));
+        return Some((0.0, 0, false));
     }
     if nodes.len() == 1 {
-        return Some((nodes[0].area, 1));
+        return Some((nodes[0].area, 1, false));
     }
     let bboxes: Vec<_> = nodes.iter().map(|n| n.bbox).collect();
     let mut total = 0.0;
     let mut count = 0;
+    let mut used_curve_discretization = false;
     for group in partition_disjoint_bbox_components(&bboxes, 0.0) {
         if group.len() == 1 {
             total += nodes[group[0]].area;
             count += 1;
             continue;
+        }
+        if group.iter().any(|&i| nodes[i].arc.is_some() || nodes[i].is_curved) {
+            used_curve_discretization = true;
         }
         let max_area = group.iter().map(|&i| nodes[i].area).fold(0.0, f64::max);
         let conic_area: f64 = group.iter().filter(|&&i| nodes[i].arc.is_some())
@@ -9399,30 +9460,21 @@ fn union_area_of_level(nodes: &[&ContourNode]) -> Option<(f64, usize)> {
         total += area;
         count += shapes;
     }
-    Some((total, count))
+    Some((total, count, used_curve_discretization))
 }
 
-/// Compute `(net_area, gross_area, outer_shapes_count)` under the W4 T5 contract in local coordinates:
-/// 1. Deduplicate coincident contours by in-place canonical vertex-sequence congruence (`D_n` Booth + XXH3).
-/// 2. Compute longest-path strict-containment nesting depth `depth[i]` in the containment DAG.
-/// 3. `gross_area = Area(U_0)` = NonZero union of all top-level (`depth == 0`) regions.
-/// 4. `net_area = sum_{d >= 0} (-1)^d * Area(U_d)` where `U_d` is the NonZero union of all shapes at
-///    strict nesting depth `d`. Because `U_0 ⊇ U_1 ⊇ U_2 ⊇ ...`, strictly nested holes subtract by
-///    parity while partially overlapping contours (both at `depth = 0`) NEVER subtract each other.
-/// Compute true Even-Odd strictly-nested net area (CAD units²) across a subset of closed loop rows
-/// (used by multi-scale `scale_zones` so nested holes are subtracted rather than summed).
 /// Partition arbitrary world-coordinate contours into disjoint BBox connected components,
 /// shift each component independently to its own local origin with component-scaled tolerances,
-/// and sum `(net_area, gross_area, shapes_count)` so outlier flyspecks never degrade precision.
+/// and return `(net_area, gross_area, shapes_count, incomplete, used_curve_discretization)`.
 fn strictly_nested_net_and_gross_partitioned(
     contours: &[AreaContour],
-) -> (f64, f64, usize, bool) {
+) -> (f64, f64, usize, bool, bool) {
     if contours.is_empty() {
-        return (0.0, 0.0, 0, false);
+        return (0.0, 0.0, 0, false, false);
     }
     let mut valid_idx: Vec<usize> = Vec::with_capacity(contours.len());
     let mut bboxes: Vec<[f64; 4]> = Vec::with_capacity(contours.len());
-    for (i, (pts, _, arc)) in contours.iter().enumerate() {
+    for (i, (pts, _, arc, _)) in contours.iter().enumerate() {
         if pts.len() >= 3 {
             if let Some(bb) = arc.as_ref().and_then(|a| a.bbox())
                 .map(|(x, y, u, v)| [x, y, u, v]).or_else(|| bbox_from_points(pts)) {
@@ -9432,10 +9484,10 @@ fn strictly_nested_net_and_gross_partitioned(
         }
     }
     if valid_idx.is_empty() {
-        return (0.0, 0.0, 0, false);
+        return (0.0, 0.0, 0, false, false);
     }
     let comps = partition_disjoint_bbox_components(&bboxes, 1e-4);
-    let eval_comp = |comp: Vec<usize>| -> Option<(f64, f64, usize)> {
+    let eval_comp = |comp: Vec<usize>| -> Option<(f64, f64, usize, bool)> {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -9449,26 +9501,26 @@ fn strictly_nested_net_and_gross_partitioned(
         }
         let diag = (max_x - min_x).hypot(max_y - min_y);
         if !diag.is_finite() || diag <= 0.0 {
-            return Some((0.0, 0.0, 0));
+            return Some((0.0, 0.0, 0, false));
         }
         let eps_len = (diag * 1e-6).max(f64::EPSILON * diag * 1024.0);
         let eps_area = eps_len * eps_len;
         let comp_shifted: Vec<AreaContour> = comp
             .iter()
             .map(|&ci| {
-                let (ref pts, exact_a, mut arc) = contours[valid_idx[ci]];
+                let (ref pts, exact_a, mut arc, is_curved) = contours[valid_idx[ci]];
                 if let Some(a) = &mut arc {
                     a.center.0 -= min_x;
                     a.center.1 -= min_y;
                 }
                 let shifted: Vec<[f64; 2]> =
                     pts.iter().map(|&[x, y]| [x - min_x, y - min_y]).collect();
-                (shifted, exact_a, arc)
+                (shifted, exact_a, arc, is_curved)
             })
             .collect();
         strictly_nested_net_and_gross_local(&comp_shifted, eps_len, eps_area)
     };
-    let results: Vec<Option<(f64, f64, usize)>> = if comps.len() >= 2 && contours.len() >= 128 {
+    let results: Vec<Option<(f64, f64, usize, bool)>> = if comps.len() >= 2 && contours.len() >= 128 {
         comps.into_par_iter().map(eval_comp).collect()
     } else {
         comps.into_iter().map(eval_comp).collect()
@@ -9476,13 +9528,15 @@ fn strictly_nested_net_and_gross_partitioned(
     let mut total_net = 0.0_f64;
     let mut total_gross = 0.0_f64;
     let mut total_shapes = 0usize;
+    let mut used_curve_discretization = false;
     let incomplete = results.iter().any(Option::is_none);
-    for (net, gross, cnt) in results.into_iter().flatten() {
+    for (net, gross, cnt, curved_bool) in results.into_iter().flatten() {
         total_net += net;
         total_gross += gross;
         total_shapes += cnt;
+        used_curve_discretization |= curved_bool;
     }
-    (total_net, total_gross, total_shapes, incomplete)
+    (total_net, total_gross, total_shapes, incomplete, used_curve_discretization)
 }
 
 pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> f64 {
@@ -9510,7 +9564,8 @@ pub(crate) fn compute_net_area_for_closed_loop_rows(rows: &[&ClosedLoopRow]) -> 
                 [r.bbox[0], r.bbox[3]],
             ]
         };
-        contours.push((pts, Some(r.area), None));
+        let is_curved = matches!(r.source.as_str(), "circle" | "ellipse" | "spline");
+        contours.push((pts, Some(r.area), None, is_curved));
     }
     strictly_nested_net_and_gross_partitioned(&contours).0
 }
@@ -9519,14 +9574,14 @@ fn strictly_nested_net_and_gross_local(
     contours: &[AreaContour],
     eps_len: f64,
     eps_area: f64,
-) -> Option<(f64, f64, usize)> {
+) -> Option<(f64, f64, usize, bool)> {
     if contours.is_empty() {
-        return Some((0.0, 0.0, 0));
+        return Some((0.0, 0.0, 0, false));
     }
     let dedup_eps = (eps_len * 10.0).max(f64::MIN_POSITIVE);
     let mut seen: HashSet<(u128, usize)> = HashSet::with_capacity(contours.len());
     let mut unique: Vec<ContourNode> = Vec::with_capacity(contours.len());
-    for (c, exact_opt, arc) in contours {
+    for (c, exact_opt, arc, is_curved) in contours {
         if c.len() < 3 {
             continue;
         }
@@ -9544,17 +9599,14 @@ fn strictly_nested_net_and_gross_local(
         };
         let sig = canonical_contour_signature(c, dedup_eps);
         if seen.insert(sig) {
-            unique.push(ContourNode::new(
-                c.clone(),
-                bb,
-                eff_area,
-                *arc,
-                eps_len,
-            ));
+            let node_curved = *is_curved || curved_analytic.is_some() || arc.is_some();
+            unique.push(
+                ContourNode::new(c.clone(), bb, eff_area, *arc, eps_len).with_curved(node_curved),
+            );
         }
     }
     if unique.is_empty() {
-        return Some((0.0, 0.0, 0));
+        return Some((0.0, 0.0, 0, false));
     }
 
     let depths = compute_strict_containment_depths(&unique, eps_len);
@@ -9564,20 +9616,26 @@ fn strictly_nested_net_and_gross_local(
         by_depth[d].push(node);
     }
 
-    let (gross_area, outer_cnt) = union_area_of_level(&by_depth[0])?;
+    let (gross_area, outer_cnt, mut used_curve_discretization) = union_area_of_level(&by_depth[0])?;
     let mut net_area = gross_area;
     for (d, level) in by_depth.iter().enumerate().skip(1) {
         if level.is_empty() {
             continue;
         }
-        let (u_d, _) = union_area_of_level(level)?;
+        let (u_d, _, lvl_curved) = union_area_of_level(level)?;
+        used_curve_discretization |= lvl_curved;
         if d % 2 == 1 {
             net_area -= u_d;
         } else {
             net_area += u_d;
         }
     }
-    Some((net_area.max(0.0), gross_area.max(0.0), outer_cnt))
+    Some((
+        net_area.max(0.0),
+        gross_area.max(0.0),
+        outer_cnt,
+        used_curve_discretization,
+    ))
 }
 
 #[cfg(test)]
@@ -9612,10 +9670,11 @@ fn net_area_via_overlay(contours: &[Vec<[f64; 2]>]) -> (f64, usize) {
                 c.iter().map(|&[x, y]| [x - ox, y - oy]).collect(),
                 None,
                 None,
+                false,
             )
         })
         .collect();
-    let (net, _gross, cnt) = strictly_nested_net_and_gross_local(&shifted, eps_len, eps_area).unwrap();
+    let (net, _gross, cnt, _) = strictly_nested_net_and_gross_local(&shifted, eps_len, eps_area).unwrap();
     (net, cnt)
 }
 
@@ -9694,6 +9753,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
         exact_perim: Option<f64>,
         exact_bbox: Option<[f64; 4]>,
         arc: Option<crate::transform::ProjectedArc>,
+        is_curved: bool,
     }
 
     #[derive(Default)]
@@ -9832,6 +9892,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
                         .then_some(ent.length)
                         .filter(|l| l.is_finite() && *l > 0.0);
                     let exact_bbox = is_analytic.then_some(ent.bbox);
+                    let is_curved = matches!(ent.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
+                        || ent.projected_arc.is_some()
+                        || !ent.seg_curvatures.is_empty();
                     by_space
                         .entry(ent.space.clone())
                         .or_default()
@@ -9844,6 +9907,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             exact_perim,
                             exact_bbox,
                             arc: ent.projected_arc.as_deref().copied(),
+                            is_curved,
                         });
                 }
             }
@@ -9864,12 +9928,15 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             } else {
                                 (0.0, 0.0)
                             };
+                            let is_approx = ent.etype == "SPLINE"
+                                || (matches!(ent.etype.as_str(), "ARC" | "ELLIPSE") && !has_curvs);
                             bucket.open_segments.push(OpenSeg {
                                 a: (w[0][0], w[0][1]),
                                 b: (w[1][0], w[1][1]),
                                 layer: Arc::clone(&ent_layer_arc),
                                 delta_area,
                                 exact_len,
+                                is_approx,
                             });
                         }
                     }
@@ -9890,9 +9957,19 @@ fn compute_closed_loops_with_all_opts_budgeted(
     let mut gap_snapped_count = 0usize;
     let gap_tol_applied = gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0);
     let mut by_layer_net_area: HashMap<String, f64> = HashMap::new();
-    let mut any_incomplete = scene.truncated || !scene.spline_errors.is_empty();
-    let mut any_area_degraded = !scene.spline_errors.is_empty();
     let mut degraded_reasons = scene.spline_errors.clone();
+    if scene.missing_xrefs_count > 0 {
+        degraded_reasons.push(format!("missing_xrefs({})", scene.missing_xrefs_count));
+    }
+    if scene.truncated {
+        degraded_reasons.push("scene_entity_limit_truncated".to_string());
+    }
+    if scene.depth_truncated_count > 0 {
+        degraded_reasons.push(format!("block_depth_truncated({})", scene.depth_truncated_count));
+    }
+    let mut any_incomplete = !degraded_reasons.is_empty();
+    let mut any_area_degraded = any_incomplete;
+    let mut used_curve_approx = false;
 
     let mut text_hs: Vec<f64> = scene
         .entities
@@ -9977,6 +10054,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     stitched: Vec<StitchedCycleLocal>,
                     reasons: Vec<String>,
                     step_trunc: bool,
+                    used_approx: bool,
                 }
                 let run_cluster = |comp: Vec<usize>| -> ClusterStitchResult {
                     let mut min_x = f64::INFINITY;
@@ -10006,6 +10084,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             stitched: Vec::new(),
                             reasons: Vec::new(),
                             step_trunc: false,
+                            used_approx: false,
                         };
                     }
                     let open_eps_len =
@@ -10023,6 +10102,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             layer: s.layer.clone(),
                             delta_area: s.delta_area,
                             exact_len: s.exact_len,
+                            is_approx: s.is_approx,
                         })
                         .collect();
 
@@ -10034,6 +10114,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             stitched: Vec::new(),
                             reasons: Vec::new(),
                             step_trunc: false,
+                            used_approx: false,
                         };
                     }
 
@@ -10064,6 +10145,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     if let Some(reason) = noding_budget_err {
                         reasons.push(reason);
                     }
+                    let used_approx =
+                        !stitched_local.is_empty() && seg_slice.iter().any(|s| s.is_approx);
                     for cyc in &mut stitched_local {
                         for pt in &mut cyc.pts {
                             pt[0] += cluster_ox;
@@ -10076,6 +10159,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                         stitched: stitched_local,
                         reasons,
                         step_trunc,
+                        used_approx,
                     }
                 };
 
@@ -10090,6 +10174,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 for res in cluster_results {
                     open_segments_processed += res.processed;
                     gap_snapped_count += res.gap_snapped;
+                    used_curve_approx |= res.used_approx;
                     for reason in res.reasons {
                         any_incomplete = true;
                         any_area_degraded = true;
@@ -10171,11 +10256,14 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     .exact_perim
                     .map(|p| p * scale)
                     .unwrap_or_else(|| polyline_perimeter(&self_shifted, true));
-                all_overlay_inputs.push((ci.pts.clone(), exact_space_area, ci.arc));
+                if ci.src == "spline" || (ci.is_curved && exact_space_area.is_none()) {
+                    used_curve_approx = true;
+                }
+                all_overlay_inputs.push((ci.pts.clone(), exact_space_area, ci.arc, ci.is_curved));
                 by_layer_inputs
                     .entry(ci.layer.to_ascii_lowercase())
                     .or_default()
-                    .push((ci.pts.clone(), exact_space_area, ci.arc));
+                    .push((ci.pts.clone(), exact_space_area, ci.arc, ci.is_curved));
                 raw_loops.push(RawLoopWorld {
                     pts_world: ci.pts,
                     layer: ci.layer,
@@ -10187,6 +10275,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
             } else {
                 // Self-touching / self-intersecting contour (e.g. A04 keyhole):
                 // Preserve outer ring AND ALL intrinsic hole rings (`shape[1..]`).
+                if ci.is_curved {
+                    used_curve_approx = true;
+                }
                 for shape in shapes {
                     if shape.is_empty() || shape[0].len() < 3 {
                         continue;
@@ -10206,11 +10297,11 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     }
                     let mut shape_net_area = contour_signed_area(outer_local).abs();
                     let ly_key = ci.layer.to_ascii_lowercase();
-                    all_overlay_inputs.push((outer_world.clone(), None, None));
+                    all_overlay_inputs.push((outer_world.clone(), None, None, ci.is_curved));
                     by_layer_inputs
                         .entry(ly_key.clone())
                         .or_default()
-                        .push((outer_world.clone(), None, None));
+                        .push((outer_world.clone(), None, None, ci.is_curved));
                     for hole_local in &shape[1..] {
                         if hole_local.len() >= 3 {
                             let ha = contour_signed_area(hole_local).abs();
@@ -10220,11 +10311,11 @@ fn compute_closed_loops_with_all_opts_budgeted(
                                     .iter()
                                     .map(|&[x, y]| [x + ci_ox, y + ci_oy])
                                     .collect();
-                                all_overlay_inputs.push((hole_world.clone(), None, None));
+                                all_overlay_inputs.push((hole_world.clone(), None, None, ci.is_curved));
                                 by_layer_inputs
                                     .entry(ly_key.clone())
                                     .or_default()
-                                    .push((hole_world, None, None));
+                                    .push((hole_world, None, None, ci.is_curved));
                             }
                         }
                     }
@@ -10258,17 +10349,19 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     .iter()
                     .map(|&[x, y]| [x - bb_world[0], y - bb_world[1]])
                     .collect();
-                let area_space = cyc
+                let poly_a = contour_signed_area(&cyc_shifted).abs();
+                let cyc_curved = cyc
                     .exact_area
-                    .unwrap_or_else(|| contour_signed_area(&cyc_shifted).abs());
+                    .is_some_and(|ea| poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7);
+                let area_space = cyc.exact_area.unwrap_or(poly_a);
                 let perim_space = cyc
                     .exact_perim
                     .unwrap_or_else(|| polyline_perimeter(&cyc_shifted, true));
-                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area, None));
+                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area, None, cyc_curved));
                 by_layer_inputs
                     .entry(ly.to_ascii_lowercase())
                     .or_default()
-                    .push((pts_world.clone(), cyc.exact_area, None));
+                    .push((pts_world.clone(), cyc.exact_area, None, cyc_curved));
                 raw_loops.push(RawLoopWorld {
                     pts_world,
                     layer: ly,
@@ -10280,8 +10373,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
             }
         }
 
-        let (net_space, gross_space, shapes_cnt, mut incomplete) =
+        let (net_space, gross_space, shapes_cnt, mut incomplete, overlay_curved) =
             strictly_nested_net_and_gross_partitioned(&all_overlay_inputs);
+        used_curve_approx |= overlay_curved;
         let world_net = net_space * inv_scale2;
         if world_net > 0.0 {
             total_net_area += world_net;
@@ -10302,23 +10396,27 @@ fn compute_closed_loops_with_all_opts_budgeted(
             let mut layer_entries: Vec<(String, Vec<AreaContour>)> =
                 by_layer_inputs.into_iter().collect();
             layer_entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let layer_nets: Vec<(String, f64, bool)> = layer_entries
+            let layer_nets: Vec<(String, f64, bool, bool)> = layer_entries
                 .into_par_iter()
                 .map(|(ly_key, ly_contours)| {
-                    let (ly_net, _, _, partial) = strictly_nested_net_and_gross_partitioned(&ly_contours);
-                    (ly_key, ly_net * inv_scale2, partial)
+                    let (ly_net, _, _, partial, ly_curved) =
+                        strictly_nested_net_and_gross_partitioned(&ly_contours);
+                    (ly_key, ly_net * inv_scale2, partial, ly_curved)
                 })
                 .collect();
-            for (ly_key, world_ly, partial) in layer_nets {
+            for (ly_key, world_ly, partial, ly_curved) in layer_nets {
                 incomplete |= partial;
+                used_curve_approx |= ly_curved;
                 if world_ly > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
                 }
             }
         } else {
             for (ly_key, ly_contours) in by_layer_inputs {
-                let (ly_net, _, _, partial) = strictly_nested_net_and_gross_partitioned(&ly_contours);
+                let (ly_net, _, _, partial, ly_curved) =
+                    strictly_nested_net_and_gross_partitioned(&ly_contours);
                 incomplete |= partial;
+                used_curve_approx |= ly_curved;
                 let world_ly = ly_net * inv_scale2;
                 if world_ly > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_ly;
@@ -10410,6 +10508,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
     //   inner loop can OVERESTIMATE net area, so observed partial net area is NEVER a valid lower
     //   bound (`total_net_area_lower_bound = None`), and per-layer net areas are cleared so JSON
     //   and CSV exports never surface misleading partial areas as verified layer quantities.
+    if gap_snapped_count > 0 {
+        used_curve_approx = true;
+    }
     let (out_net, out_gross, out_net_lb, out_gross_lb, area_certainty) = if any_area_degraded {
         by_layer_net_area.clear();
         let certainty = if rows.is_empty() {
@@ -10419,7 +10520,6 @@ fn compute_closed_loops_with_all_opts_budgeted(
         };
         (None, None, None, Some(total_gross_area), certainty)
     } else {
-        let used_curve_approx = rows.iter().any(|r| r.source == "spline");
         let certainty = if used_curve_approx {
             AreaCertainty::Approximate
         } else {
@@ -10868,6 +10968,7 @@ fn shapes_to_oriented_contours(shapes: &[Vec<Vec<[f64; 2]>>], dx: f64, dy: f64) 
 struct ClippedModelRegion {
     gross_area: Option<f64>,
     net_area: Option<f64>,
+    area_certainty: AreaCertainty,
     gross_contours_world: Vec<Vec<[f64; 2]>>,
     net_contours_world: Vec<Vec<[f64; 2]>>,
     degraded_reasons: Vec<String>,
@@ -10876,7 +10977,7 @@ struct ClippedModelRegion {
 /// Extract closed contours + noded open cycles from `model_scene` (excluding `frozen_layers` and
 /// optionally non-plotting layers), compute their strict-containment nesting depths, and intersect
 /// each depth level `U_d` with the NonZero union of `clip_polys_model` via `i_overlay`
-/// (`OverlayRule::Intersect`), returning both exact areas and oriented world-space contours.
+/// (`OverlayRule::Intersect`), returning both areas, exact/approximate certainty, and oriented world-space contours.
 fn compute_clipped_model_region(
     model_scene: &NormalizedScene,
     layers_filter: &[String],
@@ -10884,9 +10985,38 @@ fn compute_clipped_model_region(
     clip_polys_model: &[Vec<[f64; 2]>],
     include_nonplot_layers: bool,
 ) -> ClippedModelRegion {
+    let mut input_degraded: Vec<String> = model_scene.spline_errors.clone();
+    if model_scene.missing_xrefs_count > 0 {
+        input_degraded.push(format!("missing_xrefs({})", model_scene.missing_xrefs_count));
+    }
+    if model_scene.truncated {
+        input_degraded.push("scene_entity_limit_truncated".to_string());
+    }
+    if model_scene.depth_truncated_count > 0 {
+        input_degraded.push(format!(
+            "block_depth_truncated({})",
+            model_scene.depth_truncated_count
+        ));
+    }
+    if !input_degraded.is_empty() {
+        return ClippedModelRegion {
+            gross_area: None,
+            net_area: None,
+            area_certainty: if model_scene.entities.is_empty() {
+                AreaCertainty::Unavailable
+            } else {
+                AreaCertainty::Partial
+            },
+            gross_contours_world: Vec::new(),
+            net_contours_world: Vec::new(),
+            degraded_reasons: input_degraded,
+        };
+    }
+
     let empty_ok = || ClippedModelRegion {
         gross_area: Some(0.0),
         net_area: Some(0.0),
+        area_certainty: AreaCertainty::Exact,
         gross_contours_world: Vec::new(),
         net_contours_world: Vec::new(),
         degraded_reasons: Vec::new(),
@@ -10901,6 +11031,7 @@ fn compute_clipped_model_region(
 
     let mut closed_contours: Vec<(Vec<[f64; 2]>, Option<f64>)> = Vec::new();
     let mut open_segments: Vec<OpenSeg> = Vec::new();
+    let mut used_curve_approx = false;
     for ent in &model_scene.entities {
         let ly_lower = ent.layer.to_ascii_lowercase();
         if frozen_layers.contains(&ly_lower) {
@@ -10921,6 +11052,12 @@ fn compute_clipped_model_region(
             && !model_scene.layers.is_plottable(&ent.layer)
         {
             continue;
+        }
+        if matches!(ent.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE" | "ARC")
+            || ent.projected_arc.is_some()
+            || !ent.seg_curvatures.is_empty()
+        {
+            used_curve_approx = true;
         }
         if ent.closed && ent.points.len() >= 3 {
             let is_analytic = matches!(
@@ -10945,12 +11082,15 @@ fn compute_clipped_model_region(
                     } else {
                         (0.0, 0.0)
                     };
+                    let is_approx = ent.etype == "SPLINE"
+                        || (matches!(ent.etype.as_str(), "ARC" | "ELLIPSE") && !has_curvs);
                     open_segments.push(OpenSeg {
                         a: (w[0][0], w[0][1]),
                         b: (w[1][0], w[1][1]),
                         layer: Arc::from(ent.layer.as_str()),
                         delta_area,
                         exact_len,
+                        is_approx,
                     });
                 }
             }
@@ -11035,6 +11175,7 @@ fn compute_clipped_model_region(
             layer: s.layer,
             delta_area: s.delta_area,
             exact_len: s.exact_len,
+            is_approx: s.is_approx,
         })
         .collect();
     let (stitched_local, step_trunc, budget_err) =
@@ -11050,6 +11191,11 @@ fn compute_clipped_model_region(
         return ClippedModelRegion {
             gross_area: None,
             net_area: None,
+            area_certainty: if closed_contours.is_empty() {
+                AreaCertainty::Unavailable
+            } else {
+                AreaCertainty::Partial
+            },
             gross_contours_world: Vec::new(),
             net_contours_world: Vec::new(),
             degraded_reasons,
@@ -11186,6 +11332,11 @@ fn compute_clipped_model_region(
     ClippedModelRegion {
         gross_area: Some(gross_area),
         net_area: Some(net_area),
+        area_certainty: if used_curve_approx {
+            AreaCertainty::Approximate
+        } else {
+            AreaCertainty::Exact
+        },
         gross_contours_world,
         net_contours_world,
         degraded_reasons: Vec::new(),
@@ -11289,6 +11440,7 @@ pub fn compute_paperspace_measure_breakdown(
         depth_truncated_count: scene_ps.depth_truncated_count,
         cycle_refs_count: scene_ps.cycle_refs_count,
         invalid_entities_skipped: scene_ps.invalid_entities_skipped,
+        missing_xrefs_count: scene_ps.missing_xrefs_count,
         spline_errors: scene_ps.spline_errors.clone(),
         occluded_entities_count: scene_ps.occluded_entities_count,
         calibrated_scale: None,
@@ -11317,10 +11469,22 @@ pub fn compute_paperspace_measure_breakdown(
             .map(|a| crate::round_sig12(a * area_scale)),
         total_linear_length: crate::round_sig12(paper_linear_length * s_mult),
         hatch_area: crate::round_sig12(paper_summary.hatch_area * area_scale),
+        area_certainty: paper_summary.area_certainty,
     };
 
     // 2. ModelSpace scene & W2 unit chain for real-world ModelSpace area inside viewports.
-    let model_scene = build_normalized_scene_with_opts(doc, None, "Model", false, &[])?;
+    let parent_path_opt = (!scene_ps.path.is_empty()).then(|| Path::new(scene_ps.path.as_str()));
+    let model_xrefs = parent_path_opt
+        .map(|pp| crate::fidelity_ext::resolve_xrefs_rs(doc, pp, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH))
+        .unwrap_or_default();
+    let model_scene = build_scene_with_references(
+        doc,
+        parent_path_opt,
+        "Model",
+        false,
+        &default_shx_dirs(),
+        &model_xrefs,
+    )?;
     let model_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         model_units.insunits_code,
         model_scene.entities.iter().filter_map(|e| e.text.as_deref()),
@@ -11396,6 +11560,7 @@ pub fn compute_paperspace_measure_breakdown(
             include_nonplot_layers,
         );
         let (vp_gross_raw, vp_net_raw) = (vp_region.gross_area, vp_region.net_area);
+        let vp_certainty = vp_region.area_certainty;
         if vp_gross_raw.is_none() || vp_net_raw.is_none() {
             any_vp_noding_degraded = true;
         }
@@ -11454,6 +11619,7 @@ pub fn compute_paperspace_measure_breakdown(
                 total_net_area_m2: vp_m2,
                 area_m2_unavailable_reason: vp_m2_reason,
                 scale_source: model_scale_source.clone(),
+                area_certainty: vp_certainty,
             },
             paper_projected_gross_area: paper_proj_gross,
             paper_projected_net_area: paper_proj_net,
@@ -11463,10 +11629,13 @@ pub fn compute_paperspace_measure_breakdown(
     }
 
     // 3. `model_visible_union`: union of all active viewport clip windows in ModelSpace (zero double-counting).
-    let (union_gross_raw, union_net_raw) = if vp_clip_polys_with_frozen.is_empty() {
-        (Some(0.0), Some(0.0))
+    let (union_gross_raw, union_net_raw, union_certainty) = if vp_clip_polys_with_frozen.is_empty() {
+        (Some(0.0), Some(0.0), AreaCertainty::Exact)
     } else if any_vp_noding_degraded {
-        (None, None)
+        let worst_vp = viewport_entries
+            .iter()
+            .fold(AreaCertainty::Exact, |acc, vp| acc.combine(vp.model.area_certainty));
+        (None, None, worst_vp.combine(AreaCertainty::Partial))
     } else {
         let same_frozen = vp_clip_polys_with_frozen
             .windows(2)
@@ -11483,7 +11652,7 @@ pub fn compute_paperspace_measure_breakdown(
                 &clips,
                 include_nonplot_layers,
             );
-            (reg.gross_area, reg.net_area)
+            (reg.gross_area, reg.net_area, reg.area_certainty)
         } else {
             // Heterogeneous VPLAYER freezes across viewports: union the already-clipped
             // oriented world contours across all viewports using a shared local centroid,
@@ -11517,9 +11686,13 @@ pub fn compute_paperspace_measure_breakdown(
                     .overlay(OverlayRule::Subject, FillRule::NonZero);
                 shapes_net_area_local(&shapes).max(0.0)
             };
+            let worst_vp = viewport_entries
+                .iter()
+                .fold(AreaCertainty::Exact, |acc, vp| acc.combine(vp.model.area_certainty));
             (
                 Some(union_oriented_area(&vp_gross_contours_world)),
                 Some(union_oriented_area(&vp_net_contours_world)),
+                worst_vp,
             )
         }
     };
@@ -11558,6 +11731,13 @@ pub fn compute_paperspace_measure_breakdown(
     let combined_loops_incomplete = paper_summary.loops_incomplete || any_vp_noding_degraded;
     let combined_degraded =
         paper_summary.degraded || combined_loops_incomplete || !combined_degraded_reasons.is_empty();
+    let mut combined_area_certainty = paper_summary.area_certainty;
+    for vp in &viewport_entries {
+        combined_area_certainty = combined_area_certainty.combine(vp.model.area_certainty);
+    }
+    if !viewport_entries.is_empty() {
+        combined_area_certainty = combined_area_certainty.combine(union_certainty);
+    }
 
     Ok(PaperSpaceMeasureBreakdown {
         paper: paper_block,
@@ -11570,12 +11750,14 @@ pub fn compute_paperspace_measure_breakdown(
             total_net_area_m2: union_m2,
             area_m2_unavailable_reason: union_m2_reason,
             scale_source: model_scale_source,
+            area_certainty: union_certainty,
         },
         paper_rows: paper_summary.rows,
         paper_loops_incomplete: combined_loops_incomplete,
         paper_degraded: combined_degraded,
         paper_degraded_reasons: combined_degraded_reasons,
         paper_excluded_nonplot_layers: paper_summary.excluded_nonplot_layers,
+        combined_area_certainty,
     })
 }
 
@@ -11728,6 +11910,20 @@ pub fn extract_closed_loops_rs_with_all_opts(
     if !res.degraded_reasons.is_empty() {
         res.degraded = true;
     }
+    if crate::has_doc_completeness_degradation(&res.degraded_reasons) {
+        if let Some(g) = res.total_gross_area.take() {
+            res.total_gross_area_lower_bound = Some(g);
+        }
+        res.total_net_area = None;
+        res.total_net_area_lower_bound = None;
+        res.total_net_area_m2 = None;
+        res.loops_incomplete = true;
+        res.area_certainty = res.area_certainty.combine(if res.total == 0 {
+            AreaCertainty::Unavailable
+        } else {
+            AreaCertainty::Partial
+        });
+    }
 
     if is_paperspace {
         let bd = compute_paperspace_measure_breakdown(
@@ -11766,6 +11962,7 @@ pub fn extract_closed_loops_rs_with_all_opts(
         res.loops_incomplete = bd.paper_loops_incomplete;
         res.degraded = bd.paper_degraded;
         res.degraded_reasons = bd.paper_degraded_reasons;
+        res.area_certainty = bd.combined_area_certainty;
         res.excluded_nonplot_layers = bd.paper_excluded_nonplot_layers;
         res.total_gross_area = bd.paper.total_gross_area;
         res.total_net_area = bd.paper.total_net_area;
@@ -11790,6 +11987,19 @@ pub fn extract_closed_loops_rs_with_all_opts(
         );
         if !res.degraded_reasons.is_empty() {
             res.degraded = true;
+        }
+        if crate::has_doc_completeness_degradation(&res.degraded_reasons) {
+            if let Some(g) = res.total_gross_area.take() {
+                res.total_gross_area_lower_bound = Some(g);
+            }
+            res.total_net_area = None;
+            res.total_net_area_lower_bound = None;
+            res.loops_incomplete = true;
+            res.area_certainty = res.area_certainty.combine(if res.total == 0 {
+                AreaCertainty::Unavailable
+            } else {
+                AreaCertainty::Partial
+            });
         }
         return Ok(res);
     }
