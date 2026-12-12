@@ -1777,7 +1777,9 @@ pub fn extract_pslg_title_block(
         })
         .collect();
     let seg_tree = RTree::bulk_load(seg_rects);
+    const MAX_CLUSTER_SEGS: usize = 1_200;
     let mut parent: Vec<usize> = (0..ng).collect();
+    let mut comp_size: Vec<usize> = vec![1; ng];
     let find_root = |parent: &mut Vec<usize>, mut x: usize| -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
@@ -1786,25 +1788,44 @@ pub fn extract_pslg_title_block(
         x
     };
     for (i, &(a, b)) in grid_segs.iter().enumerate() {
+        let mut ri = find_root(&mut parent, i);
+        // Any component already exceeding MAX_CLUSTER_SEGS will be discarded below; skip its
+        // R-Tree scan immediately. Because the scan checks all `j != i`, any still-small vertex
+        // touching an oversized component merges into it and breaks on its first oversized hit.
+        if comp_size[ri] > MAX_CLUSTER_SEGS {
+            continue;
+        }
         let env = AABB::from_corners(
             [a.0.min(b.0) - join_tol, a.1.min(b.1) - join_tol],
             [a.0.max(b.0) + join_tol, a.1.max(b.1) + join_tol],
         );
         for cand in seg_tree.locate_in_envelope_intersecting(env) {
             let j = cand.data;
-            if j <= i {
+            if j == i {
                 continue;
             }
-            let ri = find_root(&mut parent, i);
             let rj = find_root(&mut parent, j);
             if ri != rj {
-                parent[rj] = ri;
+                if comp_size[ri] < comp_size[rj] {
+                    parent[ri] = rj;
+                    comp_size[rj] += comp_size[ri];
+                    ri = rj;
+                } else {
+                    parent[rj] = ri;
+                    comp_size[ri] += comp_size[rj];
+                }
+                if comp_size[ri] > MAX_CLUSTER_SEGS {
+                    break;
+                }
             }
         }
     }
     let mut comp_map: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..ng {
         let r = find_root(&mut parent, i);
+        if comp_size[r] > MAX_CLUSTER_SEGS {
+            continue;
+        }
         comp_map.entry(r).or_default().push(i);
     }
 
@@ -1816,7 +1837,7 @@ pub fn extract_pslg_title_block(
     }
     let mut clusters: Vec<ClusterCand> = Vec::new();
     for (_r, idxs) in comp_map {
-        if idxs.len() < 2 || idxs.len() > 1_200 {
+        if idxs.len() < 2 || idxs.len() > MAX_CLUSTER_SEGS {
             continue;
         }
         let mut cx0 = f64::INFINITY;

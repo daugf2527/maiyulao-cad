@@ -22,6 +22,7 @@ use acadrust::objects::{Dictionary, ObjectType, SpatialFilter};
 use acadrust::{CadDocument, EntityType, Handle};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::core::solver::{Precision, Solver, Strategy};
 use i_overlay::float::clip::FloatClip;
 use i_overlay::float::overlay::FloatOverlay;
 use i_overlay::float::relate::{FloatPredicateOverlay, FloatRelate};
@@ -1071,12 +1072,7 @@ fn compute_hatch_area_by_style(
                         return None;
                     }
                     let bb = bbox_from_points(&pts)?;
-                    Some(ContourNode {
-                        pts,
-                        bbox: bb,
-                        area: a,
-                        is_curved_exact: false,
-                    })
+                    Some(ContourNode::new(pts, bb, a, false, eps_len))
                 })
                 .collect();
             if nodes.is_empty() {
@@ -9005,20 +9001,172 @@ fn partition_disjoint_bbox_components(bboxes: &[[f64; 4]], pad_rel: f64) -> Vec<
         })
         .collect();
 
-    if n >= 256 {
-        let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = expanded
-            .iter()
-            .enumerate()
-            .map(|(i, b)| GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i))
-            .collect();
-        let tree = RTree::bulk_load(items);
-        for (idx, cur) in expanded.iter().enumerate() {
-            let env = AABB::from_corners([cur[0], cur[1]], [cur[2], cur[3]]);
-            for cand in tree.locate_in_envelope_intersecting(env) {
-                let j = cand.data;
-                if j > idx {
-                    union(&mut parent, idx, j);
+    if n >= 64 {
+        // Exact worst-case O(N log N) 2D rectangle connected components via X-sweep + lazy-merge
+        // coordinate-compressed Y-segment-tree (immune to O(N^2) R-Tree cliques when giant borders
+        // or dense hatches overlap thousands of inner boxes).
+        let mut ys: Vec<f64> = Vec::with_capacity(n * 2);
+        for b in &expanded {
+            ys.push(b[1]);
+            ys.push(b[3]);
+        }
+        ys.sort_by(f64::total_cmp);
+        ys.dedup();
+        let m = ys.len();
+        if m > 0 {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| {
+                expanded[a][0]
+                    .total_cmp(&expanded[b][0])
+                    .then_with(|| a.cmp(&b))
+            });
+
+            #[derive(Clone, Copy)]
+            struct SegNode {
+                cover_x1: f64,
+                cover_id: usize,
+                merged_x1: f64,
+                merged_id: usize,
+                dirty: bool,
+            }
+            impl SegNode {
+                const EMPTY: Self = Self {
+                    cover_x1: f64::NEG_INFINITY,
+                    cover_id: 0,
+                    merged_x1: f64::NEG_INFINITY,
+                    merged_id: 0,
+                    dirty: false,
+                };
+            }
+
+            let mut seg = vec![SegNode::EMPTY; 4 * m + 4];
+
+            fn collect_and_merge_dirty(
+                u: usize,
+                nl: usize,
+                nr: usize,
+                cur_id: usize,
+                cur_x0: f64,
+                seg: &mut [SegNode],
+                parent: &mut [usize],
+                union_fn: &impl Fn(&mut [usize], usize, usize),
+            ) -> (f64, usize) {
+                let mut best = (f64::NEG_INFINITY, 0usize);
+                let node = seg[u];
+                if node.cover_x1 >= cur_x0 {
+                    union_fn(parent, cur_id, node.cover_id);
+                    if node.cover_x1 > best.0 {
+                        best = (node.cover_x1, node.cover_id);
+                    }
                 }
+                if node.merged_x1 >= cur_x0 {
+                    union_fn(parent, cur_id, node.merged_id);
+                    if node.merged_x1 > best.0 {
+                        best = (node.merged_x1, node.merged_id);
+                    }
+                }
+                if nl < nr {
+                    let mid = (nl + nr) >> 1;
+                    for (c, cl, cr) in [(u << 1, nl, mid), ((u << 1) | 1, mid + 1, nr)] {
+                        if seg[c].dirty {
+                            let cb = collect_and_merge_dirty(
+                                c, cl, cr, cur_id, cur_x0, seg, parent, union_fn,
+                            );
+                            if cb.0 > best.0 {
+                                best = cb;
+                            }
+                        } else if seg[c].merged_x1 >= cur_x0 {
+                            union_fn(parent, cur_id, seg[c].merged_id);
+                            if seg[c].merged_x1 > best.0 {
+                                best = (seg[c].merged_x1, seg[c].merged_id);
+                            }
+                        }
+                    }
+                }
+                seg[u].merged_x1 = best.0;
+                seg[u].merged_id = best.1;
+                seg[u].dirty = false;
+                best
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            fn insert_and_union(
+                u: usize,
+                nl: usize,
+                nr: usize,
+                ql: usize,
+                qr: usize,
+                cur_id: usize,
+                cur_x0: f64,
+                cur_x1: f64,
+                seg: &mut [SegNode],
+                parent: &mut [usize],
+                union_fn: &impl Fn(&mut [usize], usize, usize),
+            ) {
+                if seg[u].cover_x1 >= cur_x0 {
+                    union_fn(parent, cur_id, seg[u].cover_id);
+                }
+                if ql <= nl && nr <= qr {
+                    if seg[u].merged_x1 >= cur_x0 {
+                        union_fn(parent, cur_id, seg[u].merged_id);
+                    }
+                    if seg[u].dirty {
+                        let _ = collect_and_merge_dirty(
+                            u, nl, nr, cur_id, cur_x0, seg, parent, union_fn,
+                        );
+                    }
+                    if cur_x1 > seg[u].cover_x1 {
+                        seg[u].cover_x1 = cur_x1;
+                        seg[u].cover_id = cur_id;
+                    }
+                    if cur_x1 > seg[u].merged_x1 {
+                        seg[u].merged_x1 = cur_x1;
+                        seg[u].merged_id = cur_id;
+                    }
+                    return;
+                }
+                let mid = (nl + nr) >> 1;
+                if ql <= mid {
+                    insert_and_union(
+                        u << 1, nl, mid, ql, qr, cur_id, cur_x0, cur_x1, seg, parent, union_fn,
+                    );
+                }
+                if qr > mid {
+                    insert_and_union(
+                        (u << 1) | 1,
+                        mid + 1,
+                        nr,
+                        ql,
+                        qr,
+                        cur_id,
+                        cur_x0,
+                        cur_x1,
+                        seg,
+                        parent,
+                        union_fn,
+                    );
+                }
+                seg[u].dirty = true;
+            }
+
+            let y_max = m - 1;
+            for idx in order {
+                let cur = expanded[idx];
+                let ql = ys.binary_search_by(|v| v.total_cmp(&cur[1])).unwrap_or(0);
+                let qr = ys.binary_search_by(|v| v.total_cmp(&cur[3])).unwrap_or(y_max);
+                insert_and_union(
+                    1,
+                    0,
+                    y_max,
+                    ql,
+                    qr,
+                    idx,
+                    cur[0],
+                    cur[2],
+                    &mut seg,
+                    &mut parent,
+                    &union,
+                );
             }
         }
     } else {
@@ -9118,6 +9266,201 @@ struct ContourNode {
     bbox: [f64; 4],
     area: f64,
     is_curved_exact: bool,
+    is_convex: bool,
+    convex_ccw: bool,
+    is_axis_aligned_rect: bool,
+}
+
+impl ContourNode {
+    fn new(
+        pts: Vec<[f64; 2]>,
+        bbox: [f64; 4],
+        area: f64,
+        is_curved_exact: bool,
+        eps: f64,
+    ) -> Self {
+        let is_convex = is_strictly_convex_simple_polygon(&pts);
+        let convex_ccw = if is_convex && pts.len() >= 3 {
+            let (p0, p1, p2) = (pts[0], pts[1], pts[2]);
+            (p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0]) > 0.0
+        } else {
+            false
+        };
+        let b_area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]);
+        let corner_tol = (eps * 1e-3).max(1e-12);
+        let is_axis_aligned_rect = is_convex
+            && pts.len() == 4
+            && b_area > 0.0
+            && (area - b_area).abs() <= b_area * 1e-9
+            && pts.iter().all(|&[x, y]| {
+                ((x - bbox[0]).abs() <= corner_tol || (x - bbox[2]).abs() <= corner_tol)
+                    && ((y - bbox[1]).abs() <= corner_tol || (y - bbox[3]).abs() <= corner_tol)
+            });
+        Self {
+            pts,
+            bbox,
+            area,
+            is_curved_exact,
+            is_convex,
+            convex_ccw,
+            is_axis_aligned_rect,
+        }
+    }
+}
+
+/// Single-threaded `i_overlay` solver for small 2-polygon predicates called inside outer Rayon
+/// loops, avoiding nested Rayon `par_sort` futex contention.
+const SINGLE_THREAD_OVERLAY_SOLVER: Solver = Solver {
+    strategy: Strategy::Auto,
+    precision: Precision::HIGH,
+    multithreading: None,
+};
+
+type EdgeRTree = RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>;
+
+fn build_polygon_edge_rtree(pts: &[[f64; 2]]) -> EdgeRTree {
+    let n = pts.len();
+    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = (0..n)
+        .map(|i| {
+            let a = pts[i];
+            let b = pts[if i + 1 == n { 0 } else { i + 1 }];
+            GeomWithData::new(
+                Rectangle::from_corners(
+                    [a[0].min(b[0]), a[1].min(b[1])],
+                    [a[0].max(b[0]), a[1].max(b[1])],
+                ),
+                i,
+            )
+        })
+        .collect();
+    RTree::bulk_load(items)
+}
+
+#[inline]
+fn segment_intersects_aabb(
+    a: [f64; 2],
+    b: [f64; 2],
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> bool {
+    if a[0].max(b[0]) < min_x
+        || a[0].min(b[0]) > max_x
+        || a[1].max(b[1]) < min_y
+        || a[1].min(b[1]) > max_y
+    {
+        return false;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    if dx == 0.0 {
+        if a[0] < min_x || a[0] > max_x {
+            return false;
+        }
+    } else {
+        let inv = 1.0 / dx;
+        let mut tx0 = (min_x - a[0]) * inv;
+        let mut tx1 = (max_x - a[0]) * inv;
+        if tx0 > tx1 {
+            std::mem::swap(&mut tx0, &mut tx1);
+        }
+        t0 = t0.max(tx0);
+        t1 = t1.min(tx1);
+        if t0 > t1 {
+            return false;
+        }
+    }
+    if dy == 0.0 {
+        if a[1] < min_y || a[1] > max_y {
+            return false;
+        }
+    } else {
+        let inv = 1.0 / dy;
+        let mut ty0 = (min_y - a[1]) * inv;
+        let mut ty1 = (max_y - a[1]) * inv;
+        if ty0 > ty1 {
+            std::mem::swap(&mut ty0, &mut ty1);
+        }
+        t0 = t0.max(ty0);
+        t1 = t1.min(ty1);
+        if t0 > t1 {
+            return false;
+        }
+    }
+    t0 <= t1
+}
+
+#[inline]
+fn point_in_polygon_fast(
+    p: [f64; 2],
+    outer: &ContourNode,
+    edge_tree: Option<&EdgeRTree>,
+) -> bool {
+    let Some(tree) = edge_tree else {
+        return point_in_polygon(p[0], p[1], &outer.pts);
+    };
+    let px = p[0];
+    let py = p[1];
+    if px < outer.bbox[0] || px > outer.bbox[2] || py < outer.bbox[1] || py > outer.bbox[3] {
+        return false;
+    }
+    let n = outer.pts.len();
+    let env = AABB::from_corners([px, py], [outer.bbox[2], py]);
+    let mut inside = false;
+    for cand in tree.locate_in_envelope_intersecting(env) {
+        let idx = cand.data;
+        let a = outer.pts[idx];
+        let b = outer.pts[if idx + 1 == n { 0 } else { idx + 1 }];
+        if (a[1] > py) != (b[1] > py) {
+            let x_int = (b[0] - a[0]) * (py - a[1]) / (b[1] - a[1]) + a[0];
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+#[inline]
+fn point_in_or_on_polygon_fast(
+    p: [f64; 2],
+    outer: &ContourNode,
+    eps: f64,
+    edge_tree: Option<&EdgeRTree>,
+) -> bool {
+    let Some(tree) = edge_tree else {
+        return point_in_or_on_polygon(p, &outer.pts, eps);
+    };
+    let px = p[0];
+    let py = p[1];
+    if px < outer.bbox[0] - eps
+        || px > outer.bbox[2] + eps
+        || py < outer.bbox[1] - eps
+        || py > outer.bbox[3] + eps
+    {
+        return false;
+    }
+    let n = outer.pts.len();
+    let env = AABB::from_corners([px - eps, py - eps], [outer.bbox[2] + eps, py + eps]);
+    let mut inside = false;
+    for cand in tree.locate_in_envelope_intersecting(env) {
+        let idx = cand.data;
+        let a = outer.pts[idx];
+        let b = outer.pts[if idx + 1 == n { 0 } else { idx + 1 }];
+        if point_on_segment(px, py, a, b, eps) {
+            return true;
+        }
+        if (a[1] > py) != (b[1] > py) {
+            let x_int = (b[0] - a[0]) * (py - a[1]) / (b[1] - a[1]) + a[0];
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    inside
 }
 
 /// True iff point `p` lies strictly inside `poly` OR within `eps` of its boundary (single pass).
@@ -9145,37 +9488,123 @@ fn point_in_or_on_polygon(p: [f64; 2], poly: &[[f64; 2]], eps: f64) -> bool {
     inside
 }
 
+#[inline]
+fn point_in_strict_convex_halfspaces(p: [f64; 2], outer: &ContourNode) -> bool {
+    let n = outer.pts.len();
+    let mut a = outer.pts[n - 1];
+    for &b in &outer.pts {
+        let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+        if outer.convex_ccw {
+            if cross < 0.0 {
+                return false;
+            }
+        } else if cross > 0.0 {
+            return false;
+        }
+        a = b;
+    }
+    true
+}
+
 /// True iff `inner` is strictly contained within `outer` (allowing shared/touching boundaries
-/// inward, NEVER partial overlap sticking outside `outer`), powered by `i_overlay 9.3`'s
-/// exact O((n+m) log(n+m)) `FloatPredicateOverlay::<[f64; 2], i64>::within()`.
-fn polygon_strictly_contained_in(inner: &ContourNode, outer: &ContourNode, eps: f64) -> bool {
+/// inward, NEVER partial overlap sticking outside `outer`). Uses O(1) axis-aligned rect,
+/// exact Jordan Curve Theorem zero-edge-intersection, and exact convex half-space certificates
+/// before falling back to single-threaded `i_overlay 9.3` `FloatPredicateOverlay::within()`.
+fn polygon_strictly_contained_in_with_tree(
+    inner: &ContourNode,
+    outer: &ContourNode,
+    eps: f64,
+    outer_edge_tree: Option<&EdgeRTree>,
+) -> bool {
     if outer.area <= inner.area * (1.0 + 1e-6) {
         return false;
     }
     if !bbox_contained_in(inner.bbox, outer.bbox, eps) {
         return false;
     }
-    // Fast O(n) single-vertex rejection before allocating a sweep-line FloatPredicateOverlay.
-    if let Some(&p0) = inner.pts.first() {
-        if !point_in_or_on_polygon(p0, &outer.pts, eps) {
-            return false;
-        }
+    // Certificate 1 (O(1)): exact axis-aligned rectangle outer containing inner's bbox strictly.
+    if outer.is_axis_aligned_rect
+        && inner.bbox[0] >= outer.bbox[0]
+        && inner.bbox[1] >= outer.bbox[1]
+        && inner.bbox[2] <= outer.bbox[2]
+        && inner.bbox[3] <= outer.bbox[3]
+    {
+        return true;
     }
-    let mut rel = FloatPredicateOverlay::<[f64; 2], i64>::from_subj_and_clip(&inner.pts, &outer.pts);
+    // Certificate 2 (Jordan Curve Theorem — works for ANY arbitrarily complex concave outer):
+    // If NO edge of `outer` intersects `inner.bbox ± eps`, then `inner` is completely disjoint
+    // from `∂outer`, so even-odd parity is constant across `inner` -> 1 point test is 100% exact!
+    let min_x = inner.bbox[0] - eps;
+    let min_y = inner.bbox[1] - eps;
+    let max_x = inner.bbox[2] + eps;
+    let max_y = inner.bbox[3] + eps;
+    let boundary_near = if let Some(tree) = outer_edge_tree {
+        let env = AABB::from_corners([min_x, min_y], [max_x, max_y]);
+        let n = outer.pts.len();
+        tree.locate_in_envelope_intersecting(env).any(|cand| {
+            let idx = cand.data;
+            let a = outer.pts[idx];
+            let b = outer.pts[if idx + 1 == n { 0 } else { idx + 1 }];
+            segment_intersects_aabb(a, b, min_x, min_y, max_x, max_y)
+        })
+    } else {
+        let n = outer.pts.len();
+        let mut a = outer.pts[n - 1];
+        let mut hit = false;
+        for &b in &outer.pts {
+            if segment_intersects_aabb(a, b, min_x, min_y, max_x, max_y) {
+                hit = true;
+                break;
+            }
+            a = b;
+        }
+        hit
+    };
+    if !boundary_near {
+        return inner
+            .pts
+            .first()
+            .is_some_and(|&p0| point_in_polygon_fast(p0, outer, outer_edge_tree));
+    }
+
+    // Boundary-touching/crossing candidate: fast exact all-vertex rejection before allocating
+    // a sweep-line `FloatPredicateOverlay`.
+    if inner
+        .pts
+        .iter()
+        .any(|&p| !point_in_or_on_polygon_fast(p, outer, eps, outer_edge_tree))
+    {
+        return false;
+    }
+    // Certificate 3 (Convexity): if `outer` is strictly convex and every vertex of `inner`
+    // lies in all inward half-spaces of `outer`, then by convexity the entire `inner` lies in `outer`.
+    if outer.is_convex
+        && inner
+            .pts
+            .iter()
+            .all(|&p| point_in_strict_convex_halfspaces(p, outer))
+    {
+        return true;
+    }
+
+    let mut rel = FloatPredicateOverlay::<[f64; 2], i64>::from_subj_and_clip_custom(
+        &inner.pts,
+        &outer.pts,
+        FillRule::EvenOdd,
+        SINGLE_THREAD_OVERLAY_SOLVER,
+    );
     if rel.within() {
         return true;
     }
     // CAD arc/chord drafting rounding can leave a microscopic sliver (e.g. 1e-7) of an inner hole
     // outside a shared curved boundary; accept containment iff `Area(inner \ outer) <= 1e-4 * inner.area`
-    // AND no vertex of `inner` lies strictly outside `outer` by more than `eps`.
-    if inner
-        .pts
-        .iter()
-        .any(|&p| !point_in_or_on_polygon(p, &outer.pts, eps))
-    {
-        return false;
-    }
-    let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(&inner.pts, &outer.pts);
+    // (all vertices were already verified within `eps` of `outer` above).
+    let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip_custom(
+        &inner.pts,
+        &outer.pts,
+        Default::default(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+    );
     let diff_shapes = ov.overlay(OverlayRule::Difference, FillRule::EvenOdd);
     let mut outside_area = 0.0_f64;
     for shape in diff_shapes {
@@ -9212,6 +9641,9 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Vec<usi
         .collect();
     let tree = RTree::bulk_load(items);
 
+    // Lazy per-outer-node edge R*-Trees (built on demand only when a polygon with >= 16 vertices
+    // is actually queried as a candidate parent).
+    let mut outer_edge_trees: Vec<Option<EdgeRTree>> = vec![None; k];
     let mut depths = vec![0usize; k];
     let mut cands: Vec<usize> = Vec::new();
     for &i in &order {
@@ -9239,7 +9671,18 @@ fn compute_strict_containment_depths(nodes: &[ContourNode], eps: f64) -> Vec<usi
             });
         }
         for &j in &cands {
-            if polygon_strictly_contained_in(&nodes[i], &nodes[j], eps) {
+            if !nodes[j].is_axis_aligned_rect
+                && nodes[j].pts.len() >= 16
+                && outer_edge_trees[j].is_none()
+            {
+                outer_edge_trees[j] = Some(build_polygon_edge_rtree(&nodes[j].pts));
+            }
+            if polygon_strictly_contained_in_with_tree(
+                &nodes[i],
+                &nodes[j],
+                eps,
+                outer_edge_trees[j].as_ref(),
+            ) {
                 depths[i] = depths[j] + 1;
                 break;
             }
@@ -9432,12 +9875,13 @@ fn strictly_nested_net_and_gross_local(
         };
         let sig = canonical_contour_signature(c, dedup_eps);
         if seen.insert(sig) {
-            unique.push(ContourNode {
-                pts: c.clone(),
-                bbox: bb,
-                area: eff_area,
-                is_curved_exact: curved_analytic.is_some(),
-            });
+            unique.push(ContourNode::new(
+                c.clone(),
+                bb,
+                eff_area,
+                curved_analytic.is_some(),
+                eps_len,
+            ));
         }
     }
     if unique.is_empty() {
@@ -9677,6 +10121,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                 if ent.points.len() >= 2 {
                     let bucket = by_space.entry(ent.space.clone()).or_default();
                     let has_curvs = ent.seg_curvatures.len() == ent.points.len() - 1;
+                    let ent_layer_arc: Arc<str> = Arc::from(ent.layer.as_str());
                     for (seg_idx, w) in ent.points.windows(2).enumerate() {
                         if w[0][0].is_finite()
                             && w[0][1].is_finite()
@@ -9692,7 +10137,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                             bucket.open_segments.push(OpenSeg {
                                 a: (w[0][0], w[0][1]),
                                 b: (w[1][0], w[1][1]),
-                                layer: Arc::from(ent.layer.as_str()),
+                                layer: Arc::clone(&ent_layer_arc),
                                 delta_area,
                                 exact_len,
                             });
@@ -10907,12 +11352,13 @@ fn compute_clipped_model_region(
         };
         let sig = canonical_contour_signature(&c, dedup_eps);
         if seen.insert(sig) {
-            unique.push(ContourNode {
-                pts: c,
-                bbox: bb,
-                area: eff_area,
-                is_curved_exact: curved_analytic.is_some(),
-            });
+            unique.push(ContourNode::new(
+                c,
+                bb,
+                eff_area,
+                curved_analytic.is_some(),
+                eps_len,
+            ));
         }
     }
     if unique.is_empty() {
@@ -12641,5 +13087,158 @@ mod tests {
             (cov_len - 6.0).abs() < 1e-3,
             "overlapping WIPEOUTs must cover full open segment length 6.0, got {cov_len}"
         );
+    }
+
+    #[test]
+    fn test_partition_disjoint_bbox_components_exact_vs_bruteforce() {
+        // Deterministic LCG PRNG for reproducible fuzz equivalence against O(N^2) brute force
+        // across random, clustered, nested-frame, touching-edge, and zero-area bounding boxes.
+        struct Lcg(u64);
+        impl Lcg {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn next_f64(&mut self) -> f64 {
+                ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+            }
+        }
+        let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
+
+        let brute = |bboxes: &[[f64; 4]], pad_rel: f64| -> Vec<Vec<usize>> {
+            let n = bboxes.len();
+            let exp: Vec<[f64; 4]> = bboxes
+                .iter()
+                .map(|b| {
+                    let d = (b[2] - b[0]).hypot(b[3] - b[1]);
+                    let p = (d * pad_rel).max(1e-9);
+                    [b[0] - p, b[1] - p, b[2] + p, b[3] + p]
+                })
+                .collect();
+            let mut par: Vec<usize> = (0..n).collect();
+            fn find(par: &mut [usize], mut x: usize) -> usize {
+                while par[x] != x {
+                    par[x] = par[par[x]];
+                    x = par[x];
+                }
+                x
+            }
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if exp[i][0] <= exp[j][2]
+                        && exp[j][0] <= exp[i][2]
+                        && exp[i][1] <= exp[j][3]
+                        && exp[j][1] <= exp[i][3]
+                    {
+                        let ri = find(&mut par, i);
+                        let rj = find(&mut par, j);
+                        if ri != rj {
+                            if ri < rj {
+                                par[rj] = ri;
+                            } else {
+                                par[ri] = rj;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut groups: std::collections::BTreeMap<usize, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for i in 0..n {
+                groups.entry(find(&mut par, i)).or_default().push(i);
+            }
+            groups.into_values().collect()
+        };
+
+        for case in 0..80 {
+            let n = 64 + (rng.next_u64() as usize % 160);
+            let mut boxes = Vec::with_capacity(n);
+            for k in 0..n {
+                let mode = case % 4;
+                let (x0, y0, w, h) = if mode == 0 {
+                    // Sparse scattered boxes with occasional bridges
+                    (rng.next_f64() * 100.0, rng.next_f64() * 100.0, rng.next_f64() * 8.0, rng.next_f64() * 8.0)
+                } else if mode == 1 {
+                    // Adversarial 3-level nested frames + disjoint islands
+                    if k % 25 == 0 {
+                        (rng.next_f64() * 20.0, rng.next_f64() * 20.0, 30.0 + rng.next_f64() * 30.0, 30.0 + rng.next_f64() * 30.0)
+                    } else {
+                        (rng.next_f64() * 80.0, rng.next_f64() * 80.0, rng.next_f64() * 4.0, rng.next_f64() * 4.0)
+                    }
+                } else if mode == 2 {
+                    // Quantized integer grid with exact touching edges & zero-height segments
+                    let gx = (rng.next_u64() % 20) as f64;
+                    let gy = (rng.next_u64() % 20) as f64;
+                    let gw = (rng.next_u64() % 4) as f64;
+                    let gh = (rng.next_u64() % 4) as f64;
+                    (gx, gy, gw, gh)
+                } else {
+                    // Dense clique + far outlier
+                    if k == 0 {
+                        (1e6, 1e6, 5.0, 5.0)
+                    } else {
+                        (rng.next_f64() * 5.0, rng.next_f64() * 5.0, 2.0 + rng.next_f64() * 5.0, 2.0 + rng.next_f64() * 5.0)
+                    }
+                };
+                boxes.push([x0, y0, x0 + w, y0 + h]);
+            }
+            let got = partition_disjoint_bbox_components(&boxes, 1e-4);
+            let exp = brute(&boxes, 1e-4);
+            assert_eq!(got, exp, "bbox partition mismatch on fuzz case {case} (n={n})");
+        }
+    }
+
+    #[test]
+    fn test_strict_containment_depths_concave_c_shape_and_nested_rects() {
+        // Large concave C-shaped polygon with >= 16 vertices (exercises lazy edge R*-Tree + Jordan Curve certificate)
+        let mut c_poly: Vec<[f64; 2]> = Vec::new();
+        // Bottom edge y=0, x=0..100 (5 subdivisions)
+        for k in 0..=4 {
+            c_poly.push([k as f64 * 25.0, 0.0]);
+        }
+        // Right lower stub x=100, y=0..20
+        c_poly.push([100.0, 20.0]);
+        // Inner bay bottom y=20, x=100..20 (4 subdivisions)
+        for k in (1..=3).rev() {
+            c_poly.push([k as f64 * 25.0, 20.0]);
+        }
+        c_poly.push([20.0, 20.0]);
+        // Inner bay left x=20, y=20..80 (3 subdivisions)
+        c_poly.push([20.0, 40.0]);
+        c_poly.push([20.0, 60.0]);
+        c_poly.push([20.0, 80.0]);
+        // Inner bay top y=80, x=20..100
+        for k in 1..=4 {
+            c_poly.push([k as f64 * 25.0, 80.0]);
+        }
+        // Right upper stub x=100, y=80..100
+        c_poly.push([100.0, 100.0]);
+        // Top edge y=100, x=100..0
+        for k in (0..4).rev() {
+            c_poly.push([k as f64 * 25.0, 100.0]);
+        }
+        // Left edge x=0, y=100..0
+        c_poly.push([0.0, 50.0]);
+        assert!(c_poly.len() >= 16);
+
+        let make = |pts: Vec<[f64; 2]>| {
+            let bb = bbox_from_points(&pts).unwrap();
+            let a = contour_signed_area(&pts).abs();
+            ContourNode::new(pts, bb, a, false, 1e-4)
+        };
+
+        let outer_c = make(c_poly);
+        // Inside the left vertical arm of the C (x in [4, 16], y in [30, 70]) -> depth 1
+        let inside_arm = make(vec![[4.0, 30.0], [16.0, 30.0], [16.0, 70.0], [4.0, 70.0]]);
+        // Inside the nested arm box -> depth 2 (exercises O(1) axis-aligned rect certificate!)
+        let inside_nested = make(vec![[6.0, 40.0], [14.0, 40.0], [14.0, 60.0], [6.0, 60.0]]);
+        // Sitting inside the empty bay of the C (x in [40, 80], y in [30, 70]): inside bbox, OUTSIDE C! -> depth 0
+        let in_bay = make(vec![[40.0, 30.0], [80.0, 30.0], [80.0, 70.0], [40.0, 70.0]]);
+        // Straddling the inner bay edge (x in [10, 30], y in [40, 60]): overlaps boundary -> depth 0
+        let straddling = make(vec![[10.0, 40.0], [30.0, 40.0], [30.0, 60.0], [10.0, 60.0]]);
+
+        let nodes = vec![outer_c, inside_arm, inside_nested, in_bay, straddling];
+        let depths = compute_strict_containment_depths(&nodes, 1e-4);
+        assert_eq!(depths, vec![0, 1, 2, 0, 0]);
     }
 }
