@@ -6,7 +6,7 @@ license = "MIT"
 description = "AutoCAD native engine enablers on top of acadrust (dynamic blocks, annotative scales, DIESEL fields, smart count, DB audit, underlays/GIS, vertical AEC/Civil3D/Map3D classes)"
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a" }
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484" }
 cad-kernel = { path = "../cad-kernel" }
 cad-plugin-api = { path = "../cad-plugin-api" }
 encoding_rs = "0.8"

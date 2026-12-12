@@ -6,7 +6,7 @@ license = "MIT"
 description = "Pure domain-agnostic CAD geometry, SE(3) transforms, analytic curves, unit dimensional analysis, canonical scene IR, and single authoritative INSERT/MINSERT block expander"
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a" }
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484" }
 regex = "1"
 rstar = "0.14"
 serde = { version = "1", features = ["derive"] }

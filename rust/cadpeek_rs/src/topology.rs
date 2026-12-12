@@ -2,7 +2,7 @@
 //!
 //! Powered by:
 //! - `rstar 0.14` R*-tree spatial index (leader→entity binding, 3-tier diff matching)
-//! - Planar half-edge minimal-cycle face extractor + `i_overlay 9.2` exact integer-snapped
+//! - Planar half-edge minimal-cycle face extractor + `i_overlay 9.3` exact integer-snapped
 //!   boolean polygon overlay (NO 8,000-segment Shapely cap!)
 //! - `krilla 0.8` + `tiny-skia 0.11` for batch frame exports and redline diff PDFs/JPEGs
 

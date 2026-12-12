@@ -1761,7 +1761,7 @@ fn build_doctor_json() -> Value {
             "parser": "acadrust 0.6.9",
             "rasterizer": "tiny-skia 0.11 + fontdue 0.9",
             "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
-            "topology": "i_overlay 9.2 + planar half-edge",
+            "topology": "i_overlay 9.3 + planar half-edge",
             "spatial_index": "rstar 0.14",
             "ctb_parser": "native flate2",
             "cad_plugin_api": "11.1.0 (epistemic elicitation + .maiyulao-context.toml + CommandSpec)",
@@ -2597,7 +2597,7 @@ fn run() -> Result<(), String> {
                 println!("Parser      : acadrust 0.6.9 (native binary DWG AC1009..AC1032 + DXF)");
                 println!("Rasterizer  : tiny-skia 0.11 + fontdue 0.9 (PaperSpace VIEWPORT + CTB + Grid)");
                 println!("Vector PDF  : krilla 0.8 (multi-page + CJK font subsetting + searchable text)");
-                println!("Topology    : i_overlay 9.2 + rstar 0.14 (unbounded segment stitching)");
+                println!("Topology    : i_overlay 9.3 + rstar 0.14 (unbounded segment stitching)");
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
             }
         }

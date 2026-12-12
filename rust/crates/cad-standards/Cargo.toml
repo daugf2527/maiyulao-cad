@@ -6,7 +6,7 @@ license = "MIT"
 description = "Zero-code AutoCAD standards ingestion & compliance engine (.dws/.dwt/.toml CHECKSTANDARDS, .dst sheet sets, .las layer states)"
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "2c0286c12fb49348fd181f01fdde50896a088b2a" }
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484" }
 encoding_rs = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

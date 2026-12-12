@@ -103,20 +103,28 @@ pub(crate) fn resolve_dim_style_overrides(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16) {
+    use acadrust::tables::DimStyle;
     use acadrust::xdata::XDataValue;
     let base = d.base();
     let style = doc.dim_styles.get(&base.style_name);
-    let mut dimlfac_xdata: Option<f64> = None;
-    let mut dimpost_xdata: Option<String> = None;
-    let mut dimlunit_xdata: Option<i16> = None;
 
-    if let Some(rec) = base
-        .common
-        .extended_data
-        .records()
-        .iter()
-        .find(|r| r.application_name.eq_ignore_ascii_case("ACAD"))
-    {
+    // Delegate numeric/integer `ACAD`/`DSTYLE` overrides (`DIMLFAC` 144, `DIMLUNIT` 277, `DIMSCALE` 40,
+    // `DIMDEC` 271, etc.) to official `acadrust::tables::DimStyle::with_overrides()` (PR #1177).
+    let base_style = style.cloned().unwrap_or_else(|| {
+        let mut s = DimStyle::standard();
+        if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
+            s.dimlfac = doc.header.dim_linear_scale;
+        }
+        s
+    });
+    let eff_style = base_style
+        .with_overrides(&base.common.extended_data)
+        .unwrap_or(base_style);
+
+    // Upstream `DimStyle::with_overrides` models numeric/integer codes and skips string code 3 (`DIMPOST`),
+    // so read only code 3 (`DIMPOST`) string overrides here.
+    let mut dimpost_xdata: Option<String> = None;
+    if let Some(rec) = base.common.extended_data.get_record("ACAD") {
         let mut in_dstyle = false;
         let vals = &rec.values;
         for i in 0..vals.len() {
@@ -127,41 +135,19 @@ pub(crate) fn resolve_dim_style_overrides(
             if !in_dstyle {
                 continue;
             }
-            match vals[i] {
-                XDataValue::Integer16(144) => {
-                    if let Some(next) = vals.get(i + 1) {
-                        let v = match next {
-                            XDataValue::Real(f)
-                            | XDataValue::Distance(f)
-                            | XDataValue::ScaleFactor(f) => Some(*f),
-                            _ => None,
-                        };
-                        if let Some(f) = v.filter(|x| x.is_finite() && *x > 0.0) {
-                            dimlfac_xdata = Some(f);
-                        }
-                    }
+            if matches!(vals[i], XDataValue::ControlString(ref s) if s == "}") {
+                break;
+            }
+            if matches!(vals[i], XDataValue::Integer16(3)) {
+                if let Some(XDataValue::String(s)) = vals.get(i + 1) {
+                    dimpost_xdata = Some(s.clone());
                 }
-                XDataValue::Integer16(3) => {
-                    if let Some(XDataValue::String(s)) = vals.get(i + 1) {
-                        dimpost_xdata = Some(s.clone());
-                    }
-                }
-                XDataValue::Integer16(277) => {
-                    if let Some(XDataValue::Integer16(u)) = vals.get(i + 1) {
-                        dimlunit_xdata = Some(*u);
-                    }
-                }
-                _ => {}
             }
         }
     }
 
-    let dimlfac = dimlfac_xdata.or_else(|| {
-        let f = style
-            .map(|s| s.dimlfac)
-            .unwrap_or(doc.header.dim_linear_scale);
-        (f.is_finite() && f > 0.0).then_some(f)
-    });
+    let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
+        .then_some(eff_style.dimlfac);
     let dimpost = if let Some(xd) = dimpost_xdata {
         if xd.trim() == "." {
             String::new()
@@ -190,9 +176,7 @@ pub(crate) fn resolve_dim_style_overrides(
             doc.header.dim_post.clone()
         }
     };
-    let dimlunit = dimlunit_xdata
-        .or_else(|| style.map(|s| s.dimlunit))
-        .unwrap_or(2);
+    let dimlunit = eff_style.dimlunit;
     (dimlfac, dimpost, dimlunit)
 }
 

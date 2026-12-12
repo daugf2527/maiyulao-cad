@@ -103,8 +103,9 @@ pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
 
 /// Synthesize primitive geometry (`Line`, `Solid`, `Arc`, `Text`, `MText`, etc.) for a block-less
 /// `Dimension` via `CadDocument::explode_entity()` using a lightweight scratch `CadDocument` seeded
-/// with the matching `DimStyle` (preserves `dimscale`/`dimtxt`/`dimasz`/`dimdec`/`dimpost`/`dimlfac`
-/// without mutating the shared cached `&CadDocument`), capped at `MAX_DIM_EXPLODE_ENTITIES` (512).
+/// with the matching `DimStyle` (preserves both named `DimStyle` AND per-entity `ACAD`/`DSTYLE`
+/// XData overrides via `acadrust #1177` without mutating the shared cached `&CadDocument`),
+/// capped at `MAX_DIM_EXPLODE_ENTITIES` (512).
 pub fn explode_blockless_dimension(
     doc: &CadDocument,
     dim_ent: &EntityType,
@@ -113,14 +114,13 @@ pub fn explode_blockless_dimension(
         return Vec::new();
     }
     match catch_unwind(AssertUnwindSafe(|| {
+        let mut mini = CadDocument::new();
         if let EntityType::Dimension(d) = dim_ent {
             if let Some(ds) = doc.dim_styles.get(&d.base().style_name) {
-                let mut mini = CadDocument::new();
                 let _ = mini.dim_styles.add(ds.clone());
-                return mini.explode_entity(dim_ent);
             }
         }
-        dim_ent.explode()
+        mini.explode_entity(dim_ent)
     })) {
         Ok(mut parts) => {
             parts.truncate(MAX_DIM_EXPLODE_ENTITIES);
@@ -1058,5 +1058,42 @@ mod tests {
         assert_eq!(&exported.glb[0..4], b"glTF", "GLB magic header must be 'glTF'");
         assert!(exported.report.triangle_count >= 12, "box must have >= 12 triangles");
         assert_eq!(exported.report.chord_tolerance, Some(0.05));
+    }
+
+    #[test]
+    fn test_explode_blockless_dimension_honors_dstyle_overrides_pr_1177() {
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let doc = CadDocument::new();
+        let mut dim = DimensionLinear::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(25.0, 0.0, 0.0),
+        );
+        dim.definition_point = Vector3::new(25.0, 10.0, 0.0);
+        dim.base.block_name = "*D_MISSING".to_string();
+        let mut rec = ExtendedDataRecord::new("ACAD");
+        rec.values = vec![
+            XDataValue::String("DSTYLE".to_string()),
+            XDataValue::ControlString("{".to_string()),
+            XDataValue::Integer16(144),
+            XDataValue::Real(1000.0),
+            XDataValue::Integer16(271),
+            XDataValue::Integer16(0),
+            XDataValue::ControlString("}".to_string()),
+        ];
+        dim.base.common.extended_data.add_record(rec);
+        let dim_ent = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+        let parts = explode_blockless_dimension(&doc, &dim_ent);
+        let text = parts
+            .iter()
+            .find_map(|p| match p {
+                EntityType::MText(m) => Some(m.value.clone()),
+                EntityType::Text(t) => Some(t.value.clone()),
+                _ => None,
+            })
+            .expect("exploded dimension must contain text");
+        assert!(
+            text.contains("25000"),
+            "acadrust #1177 DSTYLE DIMLFAC=1000 & DIMDEC=0 must render 25000, got '{text}'"
+        );
     }
 }
