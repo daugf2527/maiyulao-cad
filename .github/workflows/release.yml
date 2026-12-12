@@ -134,8 +134,16 @@ jobs:
           name: bin-windows-x86_64-win7
           path: maiyulao-cad-*.zip
 
-  build-macos:
-    name: Build macOS CLI & Wheels (arm64 + x86_64, macOS 11+ / Monterey 2021 / Ventura 2022)
+  build-macos-cli:
+    name: Build CLI (${{ matrix.asset_target }}, macOS 11+ / Monterey 2021 / Ventura 2022)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: aarch64-apple-darwin
+            asset_target: darwin-arm64
+          - rust_target: x86_64-apple-darwin
+            asset_target: darwin-x86_64
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -145,37 +153,55 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-      - name: Build macOS arm64 & x86_64 CLI binaries (MACOSX_DEPLOYMENT_TARGET=11.0)
+          key: macos-cli-${{ matrix.rust_target }}
+      - name: Build macOS CLI binary (MACOSX_DEPLOYMENT_TARGET=11.0)
         working-directory: rust/cadpeek_rs
         shell: bash
-        run: |
-          cargo build --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-apple-darwin
-          cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-apple-darwin
+        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.rust_target }}
       - name: Verify Mach-O minos <= 11.0 (covers macOS 11 Big Sur, 12 Monterey 2021, 13 Ventura 2022+)
         shell: bash
-        run: |
-          python3 scripts/ci/verify_platform_compat.py --macos-bin rust/cadpeek_rs/target/aarch64-apple-darwin/release/maiyulao-cad --max-minos 11.0
-          python3 scripts/ci/verify_platform_compat.py --macos-bin rust/cadpeek_rs/target/x86_64-apple-darwin/release/maiyulao-cad --max-minos 11.0
-      - name: Package macOS CLI archives
+        run: python3 scripts/ci/verify_platform_compat.py --macos-bin "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" --max-minos 11.0
+      - name: Package macOS CLI archive
         shell: bash
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          for pair in "aarch64-apple-darwin:darwin-arm64" "x86_64-apple-darwin:darwin-x86_64"; do
-            RUST_T="${pair%%:*}"
-            ASSET_T="${pair##*:}"
-            rm -rf dist_bin && mkdir -p dist_bin
-            cp "rust/cadpeek_rs/target/${RUST_T}/release/maiyulao-cad" dist_bin/
-            cp README.md README_ZH.md LICENSE dist_bin/
-            tar -czf "maiyulao-cad-${TAG}-${ASSET_T}.tar.gz" -C dist_bin .
-          done
+          rm -rf dist_bin && mkdir -p dist_bin
+          cp "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" dist_bin/
+          cp README.md README_ZH.md LICENSE dist_bin/
+          tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
       - uses: actions/upload-artifact@v4
         with:
-          name: bin-macos-all
+          name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*.tar.gz
+
+  build-macos-wheels:
+    name: Build Python Wheels (macos-15 / ${{ matrix.maturin_target }}, macOS 11+)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust_target: aarch64-apple-darwin
+            maturin_target: aarch64
+          - rust_target: x86_64-apple-darwin
+            maturin_target: x86_64
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          key: macos-wheel-${{ matrix.rust_target }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -183,17 +209,11 @@ jobs:
         env:
           PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
         with:
-          target: aarch64
-          args: --release --out dist -i python3.12
-      - uses: PyO3/maturin-action@v1
-        env:
-          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-        with:
-          target: x86_64
+          target: ${{ matrix.maturin_target }}
           args: --release --out dist -i python3.12
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-all
+          name: wheels-macos-${{ matrix.maturin_target }}
           path: dist/*.whl
 
   build-android:
@@ -292,7 +312,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-windows-win7, build-macos, build-android, build-wheels, build-sdist]
+    needs: [build-linux, build-windows, build-windows-win7, build-macos-cli, build-macos-wheels, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -312,7 +332,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-macos, build-wheels, build-sdist, publish-github-release]
+    needs: [build-macos-wheels, build-wheels, build-sdist, publish-github-release]
     if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     environment: pypi
