@@ -942,6 +942,7 @@ name = "maiyulao-cad"
 version = "11.1.0"
 dependencies = [
  "acadrust",
+ "base64",
  "cad-enablers",
  "cad-kernel",
  "cad-plugin-api",
@@ -954,12 +955,14 @@ dependencies = [
  "i_overlay",
  "image",
  "krilla",
+ "memchr",
  "mimalloc",
  "pyo3",
  "quick-xml",
  "rayon",
  "regex",
  "rstar",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sha2",
@@ -967,6 +970,7 @@ dependencies = [
  "tiny-skia",
  "ttf-parser",
  "xxhash-rust",
+ "yoke",
  "zip",
 ]
 

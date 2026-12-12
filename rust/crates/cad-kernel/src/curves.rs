@@ -144,64 +144,108 @@ fn eval_nurbs_3d_checked(
 
     let steps = (n_ctrl * 8).clamp(32, 4096);
     let mut out = Vec::with_capacity(steps + 1);
-    let has_w = weights.len() == n_ctrl;
-    let mut d = vec![[0.0_f64; 4]; deg + 1];
+    let is_rational = weights.len() == n_ctrl
+        && weights
+            .iter()
+            .any(|&w| w.is_finite() && w > 1e-12 && (w - 1.0).abs() > 1e-12);
+    let mut span = deg;
 
-    for step in 0..=steps {
-        let mut u = k0 + (k1 - k0) * (step as f64) / (steps as f64);
-        if step == steps {
-            u = k1;
-        }
-        let mut span = deg;
-        if step == steps {
-            // Find the last non-degenerate span ending at k1
-            span = n_ctrl - 1;
-            while span > deg && knots[span] >= k1 {
-                span -= 1;
-            }
-        } else {
-            for i in deg..n_ctrl {
-                if u >= knots[i] && u < knots[i + 1] {
-                    span = i;
-                    break;
+    if !is_rational {
+        // Non-rational B-spline fast path (99%+ of CAD splines): skip homogeneous weight `w`
+        // and 3 divisions per sample, advancing knot `span` monotonically in O(1) amortized.
+        let mut d3 = vec![[0.0_f64; 3]; deg + 1];
+        for step in 0..=steps {
+            let u = if step == steps {
+                k1
+            } else {
+                k0 + (k1 - k0) * (step as f64) / (steps as f64)
+            };
+            if step == steps {
+                span = n_ctrl - 1;
+                while span > deg && knots[span] >= k1 {
+                    span -= 1;
+                }
+            } else {
+                while span + 1 < n_ctrl && u >= knots[span + 1] {
+                    span += 1;
                 }
             }
-        }
-
-        for j in 0..=deg {
-            let idx = span - deg + j;
-            let cp = control_points[idx];
-            let w = if has_w && weights[idx].is_finite() && weights[idx] > 1e-12 {
-                weights[idx]
-            } else {
-                1.0
-            };
-            d[j] = [cp.x * w, cp.y * w, cp.z * w, w];
-        }
-        for r in 1..=deg {
-            for j in (r..=deg).rev() {
-                let i_k = span - deg + j;
-                let denom = knots[i_k + 1 + deg - r] - knots[i_k];
-                let alpha = if denom.abs() > 1e-12 {
-                    (u - knots[i_k]) / denom
-                } else {
-                    0.0
-                };
-                d[j][0] = (1.0 - alpha) * d[j - 1][0] + alpha * d[j][0];
-                d[j][1] = (1.0 - alpha) * d[j - 1][1] + alpha * d[j][1];
-                d[j][2] = (1.0 - alpha) * d[j - 1][2] + alpha * d[j][2];
-                d[j][3] = (1.0 - alpha) * d[j - 1][3] + alpha * d[j][3];
+            for j in 0..=deg {
+                let cp = control_points[span - deg + j];
+                d3[j] = [cp.x, cp.y, cp.z];
             }
-        }
-        let w_sum = d[deg][3];
-        if w_sum.abs() > 1e-12 {
-            let pt = Vector3::new(
-                d[deg][0] / w_sum,
-                d[deg][1] / w_sum,
-                d[deg][2] / w_sum,
-            );
+            for r in 1..=deg {
+                for j in (r..=deg).rev() {
+                    let i_k = span - deg + j;
+                    let denom = knots[i_k + 1 + deg - r] - knots[i_k];
+                    let alpha = if denom.abs() > 1e-12 {
+                        (u - knots[i_k]) / denom
+                    } else {
+                        0.0
+                    };
+                    let om = 1.0 - alpha;
+                    d3[j][0] = om * d3[j - 1][0] + alpha * d3[j][0];
+                    d3[j][1] = om * d3[j - 1][1] + alpha * d3[j][1];
+                    d3[j][2] = om * d3[j - 1][2] + alpha * d3[j][2];
+                }
+            }
+            let pt = Vector3::new(d3[deg][0], d3[deg][1], d3[deg][2]);
             if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
                 out.push(pt);
+            }
+        }
+    } else {
+        let mut d = vec![[0.0_f64; 4]; deg + 1];
+        for step in 0..=steps {
+            let u = if step == steps {
+                k1
+            } else {
+                k0 + (k1 - k0) * (step as f64) / (steps as f64)
+            };
+            if step == steps {
+                span = n_ctrl - 1;
+                while span > deg && knots[span] >= k1 {
+                    span -= 1;
+                }
+            } else {
+                while span + 1 < n_ctrl && u >= knots[span + 1] {
+                    span += 1;
+                }
+            }
+
+            for j in 0..=deg {
+                let idx = span - deg + j;
+                let cp = control_points[idx];
+                let w = if weights[idx].is_finite() && weights[idx] > 1e-12 {
+                    weights[idx]
+                } else {
+                    1.0
+                };
+                d[j] = [cp.x * w, cp.y * w, cp.z * w, w];
+            }
+            for r in 1..=deg {
+                for j in (r..=deg).rev() {
+                    let i_k = span - deg + j;
+                    let denom = knots[i_k + 1 + deg - r] - knots[i_k];
+                    let alpha = if denom.abs() > 1e-12 {
+                        (u - knots[i_k]) / denom
+                    } else {
+                        0.0
+                    };
+                    let om = 1.0 - alpha;
+                    d[j][0] = om * d[j - 1][0] + alpha * d[j][0];
+                    d[j][1] = om * d[j - 1][1] + alpha * d[j][1];
+                    d[j][2] = om * d[j - 1][2] + alpha * d[j][2];
+                    d[j][3] = om * d[j - 1][3] + alpha * d[j][3];
+                }
+            }
+            let w_sum = d[deg][3];
+            if w_sum.abs() > 1e-12 {
+                let inv_w = 1.0 / w_sum;
+                let pt = Vector3::new(d[deg][0] * inv_w, d[deg][1] * inv_w, d[deg][2] * inv_w);
+                if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                    out.push(pt);
+                }
             }
         }
     }
@@ -261,25 +305,12 @@ fn eval_cubic_fit_spline_3d(
     let zs: Vec<f64> = pts.iter().map(|p| p.z).collect();
 
     let (mx, my, mz) = if is_periodic && n >= 4 {
-        (
-            solve_periodic_second_derivs(&h, &xs),
-            solve_periodic_second_derivs(&h, &ys),
-            solve_periodic_second_derivs(&h, &zs),
-        )
+        solve_periodic_second_derivs_3d(&h, &xs, &ys, &zs)
     } else {
         // AutoCAD / BricsCAD standard fit-point cubic spline: chord-length Natural C² (M_0 = M_{n-1} = 0),
         // or Clamped when explicit non-zero start/end tangents are supplied.
-        let sx = start_tangent.map(|t| t.x);
-        let sy = start_tangent.map(|t| t.y);
-        let sz = start_tangent.map(|t| t.z);
-        let ex = end_tangent.map(|t| t.x);
-        let ey = end_tangent.map(|t| t.y);
-        let ez = end_tangent.map(|t| t.z);
-        (
-            solve_clamped_or_natural_second_derivs(&h, &xs, sx, ex),
-            solve_clamped_or_natural_second_derivs(&h, &ys, sy, ey),
-            solve_clamped_or_natural_second_derivs(&h, &zs, sz, ez),
-        )
+        // Factorize the shared tridiagonal `(h)` matrix ONCE for all 3 coordinates!
+        solve_clamped_or_natural_second_derivs_3d(&h, &xs, &ys, &zs, start_tangent, end_tangent)
     };
 
     // Sample each cubic Hermite-M segment smoothly (more subdivisions for fewer spans to ensure high accuracy).
@@ -317,125 +348,187 @@ fn eval_cubic_fit_spline_3d(
     out
 }
 
-/// Solve Clamped (where tangent is provided) or Natural ($M = 0$) $C^2$ cubic spline.
-fn solve_clamped_or_natural_second_derivs(
+/// Factorize a tridiagonal matrix `(a, b, c)` ONCE via Thomas LU (`cp`, `inv_denom`) and solve
+/// multiple RHS vectors in O(n) each with zero redundant divisions.
+struct ThomasFactor {
+    a: Vec<f64>,
+    cp: Vec<f64>,
+    inv_denom: Vec<f64>,
+}
+
+impl ThomasFactor {
+    fn new(a: &[f64], b: &[f64], c: &[f64]) -> Self {
+        let n = b.len();
+        let mut cp = vec![0.0; n];
+        let mut inv_denom = vec![0.0; n];
+        if n > 0 {
+            let denom0 = if b[0].abs() > 1e-15 { b[0] } else { 1e-15 };
+            inv_denom[0] = 1.0 / denom0;
+            cp[0] = c[0] * inv_denom[0];
+            for i in 1..n {
+                let mut denom = b[i] - a[i] * cp[i - 1];
+                if denom.abs() <= 1e-15 {
+                    denom = if denom >= 0.0 { 1e-15 } else { -1e-15 };
+                }
+                inv_denom[i] = 1.0 / denom;
+                cp[i] = c[i] * inv_denom[i];
+            }
+        }
+        Self {
+            a: a.to_vec(),
+            cp,
+            inv_denom,
+        }
+    }
+
+    fn solve(&self, d: &[f64]) -> Vec<f64> {
+        let n = self.cp.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut x = vec![0.0; n];
+        x[0] = d[0] * self.inv_denom[0];
+        for i in 1..n {
+            x[i] = (d[i] - self.a[i] * x[i - 1]) * self.inv_denom[i];
+        }
+        for i in (0..(n - 1)).rev() {
+            x[i] -= self.cp[i] * x[i + 1];
+        }
+        x
+    }
+}
+
+/// Solve Natural/Clamped $C^2$ cubic spline second derivatives for `(X, Y, Z)` simultaneously
+/// using a single shared Thomas LU factorization.
+fn solve_clamped_or_natural_second_derivs_3d(
     h: &[f64],
-    y: &[f64],
-    dy0: Option<f64>,
-    dyn_: Option<f64>,
-) -> Vec<f64> {
-    let n = y.len();
+    xs: &[f64],
+    ys: &[f64],
+    zs: &[f64],
+    start_t: Option<Vector3>,
+    end_t: Option<Vector3>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = xs.len();
+    if n < 3 {
+        return (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    }
     let mut a = vec![0.0; n];
     let mut b = vec![0.0; n];
     let mut c = vec![0.0; n];
-    let mut rhs = vec![0.0; n];
+    let mut rx = vec![0.0; n];
+    let mut ry = vec![0.0; n];
+    let mut rz = vec![0.0; n];
 
-    if let Some(t0) = dy0 {
+    if let Some(t0) = start_t {
         b[0] = 2.0 * h[0];
         c[0] = h[0];
-        rhs[0] = 6.0 * ((y[1] - y[0]) / h[0] - t0);
+        let inv_h0 = 1.0 / h[0];
+        rx[0] = 6.0 * ((xs[1] - xs[0]) * inv_h0 - t0.x);
+        ry[0] = 6.0 * ((ys[1] - ys[0]) * inv_h0 - t0.y);
+        rz[0] = 6.0 * ((zs[1] - zs[0]) * inv_h0 - t0.z);
     } else {
         b[0] = 1.0;
     }
 
     for i in 1..(n - 1) {
-        a[i] = h[i - 1];
-        b[i] = 2.0 * (h[i - 1] + h[i]);
-        c[i] = h[i];
-        rhs[i] = 6.0 * ((y[i + 1] - y[i]) / h[i] - (y[i] - y[i - 1]) / h[i - 1]);
+        let hm = h[i - 1];
+        let hi = h[i];
+        let inv_hm = 1.0 / hm;
+        let inv_hi = 1.0 / hi;
+        a[i] = hm;
+        b[i] = 2.0 * (hm + hi);
+        c[i] = hi;
+        rx[i] = 6.0 * ((xs[i + 1] - xs[i]) * inv_hi - (xs[i] - xs[i - 1]) * inv_hm);
+        ry[i] = 6.0 * ((ys[i + 1] - ys[i]) * inv_hi - (ys[i] - ys[i - 1]) * inv_hm);
+        rz[i] = 6.0 * ((zs[i + 1] - zs[i]) * inv_hi - (zs[i] - zs[i - 1]) * inv_hm);
     }
 
-    if let Some(tn) = dyn_ {
-        a[n - 1] = h[n - 2];
-        b[n - 1] = 2.0 * h[n - 2];
-        rhs[n - 1] = 6.0 * (tn - (y[n - 1] - y[n - 2]) / h[n - 2]);
+    if let Some(tn) = end_t {
+        let hl = h[n - 2];
+        let inv_hl = 1.0 / hl;
+        a[n - 1] = hl;
+        b[n - 1] = 2.0 * hl;
+        rx[n - 1] = 6.0 * (tn.x - (xs[n - 1] - xs[n - 2]) * inv_hl);
+        ry[n - 1] = 6.0 * (tn.y - (ys[n - 1] - ys[n - 2]) * inv_hl);
+        rz[n - 1] = 6.0 * (tn.z - (zs[n - 1] - zs[n - 2]) * inv_hl);
     } else {
         b[n - 1] = 1.0;
     }
 
-    thomas_solve(&a, &b, &c, &rhs)
+    let fac = ThomasFactor::new(&a, &b, &c);
+    (fac.solve(&rx), fac.solve(&ry), fac.solve(&rz))
 }
 
-/// Solve Periodic $C^2$ cubic spline ($y[n-1] == y[0]$, $M[n-1] == M[0]$) via Sherman-Morrison.
-fn solve_periodic_second_derivs(h: &[f64], y: &[f64]) -> Vec<f64> {
-    let n = y.len();
-    let m = n - 1; // unknowns M[0..m], with M[m] = M[0]
+/// Solve Periodic $C^2$ cubic spline for `(X, Y, Z)` simultaneously via Sherman-Morrison
+/// using a single shared Thomas LU factorization & shared `z_sol`.
+fn solve_periodic_second_derivs_3d(
+    h: &[f64],
+    xs: &[f64],
+    ys: &[f64],
+    zs: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = xs.len();
+    let m = n - 1;
     if m < 3 {
-        return vec![0.0; n];
+        return (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     }
     let mut a = vec![0.0; m];
     let mut b = vec![0.0; m];
     let mut c = vec![0.0; m];
-    let mut rhs = vec![0.0; m];
+    let mut rx = vec![0.0; m];
+    let mut ry = vec![0.0; m];
+    let mut rz = vec![0.0; m];
     for i in 0..m {
         let prev = if i == 0 { m - 1 } else { i - 1 };
         let next = (i + 1) % m;
-        a[i] = h[prev];
-        b[i] = 2.0 * (h[prev] + h[i]);
-        c[i] = h[i];
-        rhs[i] = 6.0 * ((y[next] - y[i]) / h[i] - (y[i] - y[prev]) / h[prev]);
+        let hp = h[prev];
+        let hi = h[i];
+        let inv_hp = 1.0 / hp;
+        let inv_hi = 1.0 / hi;
+        a[i] = hp;
+        b[i] = 2.0 * (hp + hi);
+        c[i] = hi;
+        rx[i] = 6.0 * ((xs[next] - xs[i]) * inv_hi - (xs[i] - xs[prev]) * inv_hp);
+        ry[i] = 6.0 * ((ys[next] - ys[i]) * inv_hi - (ys[i] - ys[prev]) * inv_hp);
+        rz[i] = 6.0 * ((zs[next] - zs[i]) * inv_hi - (zs[i] - zs[prev]) * inv_hp);
     }
 
-    // Cyclic corners: alpha = c[m-1] (top-right / bottom-left coupling), beta = a[0]
     let alpha = c[m - 1];
     let beta = a[0];
     let gamma = -b[0];
     if gamma.abs() < 1e-12 {
-        return vec![0.0; n];
+        return (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     }
-    let mut b_mod = b.clone();
+    let mut b_mod = b;
     b_mod[0] -= gamma;
     b_mod[m - 1] -= alpha * beta / gamma;
     a[0] = 0.0;
     c[m - 1] = 0.0;
 
-    let x_sol = thomas_solve(&a, &b_mod, &c, &rhs);
+    let fac = ThomasFactor::new(&a, &b_mod, &c);
     let mut u = vec![0.0; m];
     u[0] = gamma;
     u[m - 1] = alpha;
-    let z_sol = thomas_solve(&a, &b_mod, &c, &u);
-
-    let v_dot_x = x_sol[0] + (beta / gamma) * x_sol[m - 1];
+    let z_sol = fac.solve(&u);
     let v_dot_z = z_sol[0] + (beta / gamma) * z_sol[m - 1];
-    let factor = if (1.0 + v_dot_z).abs() > 1e-12 {
-        v_dot_x / (1.0 + v_dot_z)
+    let inv_denom = if (1.0 + v_dot_z).abs() > 1e-12 {
+        1.0 / (1.0 + v_dot_z)
     } else {
         0.0
     };
 
-    let mut out = vec![0.0; n];
-    for i in 0..m {
-        out[i] = x_sol[i] - factor * z_sol[i];
-    }
-    out[m] = out[0];
-    out
-}
-
-/// Standard $O(n)$ Thomas tridiagonal linear solver (`a[i]*x[i-1] + b[i]*x[i] + c[i]*x[i+1] = d[i]`).
-fn thomas_solve(a: &[f64], b: &[f64], c: &[f64], d: &[f64]) -> Vec<f64> {
-    let n = b.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut cp = vec![0.0; n];
-    let mut dp = vec![0.0; n];
-    let denom0 = if b[0].abs() > 1e-15 { b[0] } else { 1e-15 };
-    cp[0] = c[0] / denom0;
-    dp[0] = d[0] / denom0;
-    for i in 1..n {
-        let mut denom = b[i] - a[i] * cp[i - 1];
-        if denom.abs() <= 1e-15 {
-            denom = if denom >= 0.0 { 1e-15 } else { -1e-15 };
+    let finish = |rhs: &[f64]| -> Vec<f64> {
+        let x_sol = fac.solve(rhs);
+        let v_dot_x = x_sol[0] + (beta / gamma) * x_sol[m - 1];
+        let factor = v_dot_x * inv_denom;
+        let mut out = vec![0.0; n];
+        for i in 0..m {
+            out[i] = x_sol[i] - factor * z_sol[i];
         }
-        cp[i] = c[i] / denom;
-        dp[i] = (d[i] - a[i] * dp[i - 1]) / denom;
-    }
-    let mut x = vec![0.0; n];
-    x[n - 1] = dp[n - 1];
-    for i in (0..(n - 1)).rev() {
-        x[i] = dp[i] - cp[i] * x[i + 1];
-    }
-    x
+        out[m] = out[0];
+        out
+    };
+    (finish(&rx), finish(&ry), finish(&rz))
 }
 
 /// Append tessellated 2D arc vertices from `p0` to `p1` with DXF `bulge = tan(theta / 4)`.
@@ -446,32 +539,29 @@ pub fn append_bulge_arc_pts(pts: &mut Vec<[f64; 2]>, p0: [f64; 2], p1: [f64; 2],
     }
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
-    let chord = dx.hypot(dy);
-    if chord < 1e-9 {
+    let chord2 = dx * dx + dy * dy;
+    if chord2 < 1e-18 {
         pts.push(p1);
         return;
     }
+    let b2 = bulge * bulge;
+    // Universal-tangent identity: `cot(theta/2) = (1 - b^2) / (2 b)`.
+    let half_cot = (1.0 - b2) / (4.0 * bulge);
+    let cx = 0.5 * (p0[0] + p1[0]) - half_cot * dy;
+    let cy = 0.5 * (p0[1] + p1[1]) + half_cot * dx;
     let theta = 4.0 * bulge.atan();
-    let half = 0.5 * theta;
-    let sin_h = half.sin();
-    if sin_h.abs() < 1e-9 {
-        pts.push(p1);
-        return;
-    }
-    let r = (chord / (2.0 * sin_h)).abs();
-    let d_perp = r * half.cos() * if bulge >= 0.0 { 1.0 } else { -1.0 };
-    let mx = 0.5 * (p0[0] + p1[0]);
-    let my = 0.5 * (p0[1] + p1[1]);
-    let nx = -dy / chord;
-    let ny = dx / chord;
-    let cx = mx + nx * d_perp;
-    let cy = my + ny * d_perp;
-    let a0 = (p0[1] - cy).atan2(p0[0] - cx);
     let steps = ((theta.abs() / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 36);
-    for s in 1..=steps {
-        let a = a0 + theta * (s as f64) / (steps as f64);
-        pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+    let (sd, cd) = (theta / (steps as f64)).sin_cos();
+    let mut rx = p0[0] - cx;
+    let mut ry = p0[1] - cy;
+    for _ in 1..steps {
+        let nx = rx * cd - ry * sd;
+        let ny = rx * sd + ry * cd;
+        rx = nx;
+        ry = ny;
+        pts.push([cx + rx, cy + ry]);
     }
+    pts.push(p1);
 }
 
 /// Tessellate an OCS polyline with DXF `bulge` arcs and map to 2D WCS via AutoCAD Arbitrary Axis Algorithm.

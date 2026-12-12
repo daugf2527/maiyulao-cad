@@ -124,35 +124,11 @@ impl Mat4 {
         if !len_sq.is_finite() || len_sq <= 1e-24 {
             return Self::IDENTITY;
         }
-        let inv = 1.0 / len_sq.sqrt();
-        let (azx, azy, azz) = (nx * inv, ny * inv, nz * inv);
-        const THRESH: f64 = 1.0 / 64.0;
-        let (ax0, ay0, az0) = if azx.abs() < THRESH && azy.abs() < THRESH {
-            // Wy (0, 1, 0) x N = (azz, 0, -azx)
-            (azz, 0.0, -azx)
-        } else {
-            // Wz (0, 0, 1) x N = (-azy, azx, 0)
-            (-azy, azx, 0.0)
-        };
-        let alen = (ax0 * ax0 + ay0 * ay0 + az0 * az0).sqrt();
-        if !alen.is_finite() || alen <= 1e-15 {
-            return Self::IDENTITY;
-        }
-        let (axx, axy, axz) = (ax0 / alen, ay0 / alen, az0 / alen);
-        // Ay = N x Ax
-        let ay0x = azy * axz - azz * axy;
-        let ay0y = azz * axx - azx * axz;
-        let ay0z = azx * axy - azy * axx;
-        let aylen = (ay0x * ay0x + ay0y * ay0y + ay0z * ay0z).sqrt();
-        let (ayx, ayy, ayz) = if aylen.is_finite() && aylen > 1e-15 {
-            (ay0x / aylen, ay0y / aylen, ay0z / aylen)
-        } else {
-            (0.0, 1.0, 0.0)
-        };
+        let m = acadrust::types::Matrix3::arbitrary_axis(normal).m;
         Self([
-            axx, ayx, azx, 0.0, //
-            axy, ayy, azy, 0.0, //
-            axz, ayz, azz, 0.0, //
+            m[0][0], m[0][1], m[0][2], 0.0, //
+            m[1][0], m[1][1], m[1][2], 0.0, //
+            m[2][0], m[2][1], m[2][2], 0.0, //
             0.0, 0.0, 0.0, 1.0,
         ])
     }
@@ -168,27 +144,44 @@ impl Mat4 {
         col_idx: u16,
         xref_insbase: Option<Vector3>,
     ) -> Self {
-        let m_ocs = Self::from_ocs_arbitrary_axis(ins.normal);
-        let t_ins = Self::translation(ins.insert_point.x, ins.insert_point.y, ins.insert_point.z);
-        let r_ins = Self::rotation_z(ins.rotation);
-        let t_grid = Self::translation(
-            (col_idx as f64) * ins.column_spacing,
-            (row_idx as f64) * ins.row_spacing,
-            0.0,
-        );
-        let s_ins = Self::scale(ins.x_scale(), ins.y_scale(), ins.z_scale());
+        let sx = ins.x_scale();
+        let sy = ins.y_scale();
+        let sz = ins.z_scale();
         let xb = xref_insbase.unwrap_or(Vector3::ZERO);
-        let t_base = Self::translation(
-            -(block_base_point.x + xb.x),
-            -(block_base_point.y + xb.y),
-            -(block_base_point.z + xb.z),
-        );
-        m_ocs
-            .mul(&t_ins)
-            .mul(&r_ins)
-            .mul(&t_grid)
-            .mul(&s_ins)
-            .mul(&t_base)
+        let bx = block_base_point.x + xb.x;
+        let by = block_base_point.y + xb.y;
+        let bz = block_base_point.z + xb.z;
+        let ox = (col_idx as f64) * ins.column_spacing - sx * bx;
+        let oy = (row_idx as f64) * ins.row_spacing - sy * by;
+        let oz = -sz * bz;
+        let (s, c) = if ins.rotation == 0.0 {
+            (0.0, 1.0)
+        } else {
+            ins.rotation.sin_cos()
+        };
+        let inner = Self([
+            c * sx,
+            -s * sy,
+            0.0,
+            ins.insert_point.x + c * ox - s * oy,
+            s * sx,
+            c * sy,
+            0.0,
+            ins.insert_point.y + s * ox + c * oy,
+            0.0,
+            0.0,
+            sz,
+            ins.insert_point.z + oz,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ]);
+        let n = ins.normal;
+        if n.x.abs() < 1e-12 && n.y.abs() < 1e-12 && n.z >= -0.5 {
+            return inner;
+        }
+        Self::from_ocs_arbitrary_axis(n).mul(&inner)
     }
 
     /// Compose `self * M_local(r, c)` for descending into a block or XREF instance.

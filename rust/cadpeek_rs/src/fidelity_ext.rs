@@ -1110,18 +1110,15 @@ fn extract_from_dxf_codes(
 
 fn arbitrary_axis_basis(normal: Vector3) -> (Vector3, Vector3) {
     let n = if normal.length_squared() > 1e-18 {
-        normal.normalize()
+        normal
     } else {
         Vector3::UNIT_Z
     };
-    let ref_axis = if n.x.abs() < (1.0 / 64.0) && n.y.abs() < (1.0 / 64.0) {
-        Vector3::UNIT_Y
-    } else {
-        Vector3::UNIT_Z
-    };
-    let u = ref_axis.cross(&n).normalize();
-    let v = n.cross(&u).normalize();
-    (u, v)
+    let m = acadrust::types::Matrix3::arbitrary_axis(n).m;
+    (
+        Vector3::new(m[0][0], m[1][0], m[2][0]),
+        Vector3::new(m[0][1], m[1][1], m[2][1]),
+    )
 }
 
 fn apply_xform_stack(stack: &[[f64; 16]], p: Vector3) -> (f64, f64) {

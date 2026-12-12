@@ -1513,28 +1513,58 @@ pub fn extract_virtual_rooms_from_doc(
 
     // T-junction corner doorway bridging: free wall track end facing a perpendicular wall
     // across a doorway gap corroborated by a door arc or opening block.
+    // Reuse `seg_tree` (already built at O(N log N)) instead of O(T * |confirmed_indices|) linear scans!
     let mut t_junction_bridges: Vec<(usize, f64, f64)> = Vec::new();
+    let conn_tol = jamb_snap * 1.5;
     for (ti, tr) in tracks.iter().enumerate() {
         for &(t_lo, t_hi, p_lo, p_hi) in &tr.spans {
             for (end_pt, dir_sign) in [(p_lo, -1.0_f64), (p_hi, 1.0_f64)] {
                 let ray_dir = [tr.u[0] * dir_sign, tr.u[1] * dir_sign];
                 // Skip if end_pt already touches another confirmed wall (perpendicular wall)
-                let already_connected = confirmed_indices.iter().any(|&ci| {
-                    let cs = &cand_segs[ci];
-                    if let Some((cu, _, _)) = seg_dirs[ci] {
-                        (cu[0] * tr.u[0] + cu[1] * tr.u[1]).abs() < 0.3
-                            && dist_pt_seg(end_pt, cs.a, cs.b) <= jamb_snap * 1.5
-                    } else {
-                        false
-                    }
-                });
+                let conn_env = AABB::from_corners(
+                    [end_pt[0] - conn_tol, end_pt[1] - conn_tol],
+                    [end_pt[0] + conn_tol, end_pt[1] + conn_tol],
+                );
+                let already_connected = seg_tree
+                    .locate_in_envelope_intersecting(conn_env)
+                    .any(|nb| {
+                        let ci = nb.data;
+                        if !confirmed_wall[ci] {
+                            return false;
+                        }
+                        let cs = &cand_segs[ci];
+                        if let Some((cu, _, _)) = seg_dirs[ci] {
+                            (cu[0] * tr.u[0] + cu[1] * tr.u[1]).abs() < 0.3
+                                && dist_pt_seg(end_pt, cs.a, cs.b) <= conn_tol
+                        } else {
+                            false
+                        }
+                    });
                 if already_connected {
                     continue;
                 }
                 let _ = (t_lo, t_hi);
                 // Cast ray along ray_dir in [g_min, g_max] to find nearest perpendicular confirmed wall
+                // bounded by the ray segment AABB `[end_pt + g_min*ray_dir, end_pt + g_max*ray_dir]`.
+                let r0 = [
+                    end_pt[0] + ray_dir[0] * g_min,
+                    end_pt[1] + ray_dir[1] * g_min,
+                ];
+                let r1 = [
+                    end_pt[0] + ray_dir[0] * g_max,
+                    end_pt[1] + ray_dir[1] * g_max,
+                ];
+                let ray_pad = (g_max * 0.05).max(conn_tol * 2.0);
+                let ray_env = AABB::from_corners(
+                    [r0[0].min(r1[0]) - ray_pad, r0[1].min(r1[1]) - ray_pad],
+                    [r0[0].max(r1[0]) + ray_pad, r0[1].max(r1[1]) + ray_pad],
+                );
                 let mut best_hit: Option<(f64, [f64; 2])> = None;
-                for &ci in &confirmed_indices {
+                for nb in seg_tree.locate_in_envelope_intersecting(ray_env) {
+                    let ci = nb.data;
+                    if !confirmed_wall[ci] {
+                        continue;
+                    }
                     let Some((cu, _, _)) = seg_dirs[ci] else {
                         continue;
                     };
@@ -1715,16 +1745,28 @@ pub fn extract_virtual_rooms_from_doc(
         });
     }
 
-    // Build strict geometric containment hierarchy across ALL positive-area candidate faces.
+    // Build strict geometric containment hierarchy across ALL positive-area candidate faces
+    // in O(F log F + E) via R*-Tree + sparse transitive reduction (replaces O(F^2) matrix + O(F^3) loop!).
     let nf = cand_faces.len();
-    let mut contains: Vec<Vec<bool>> = vec![vec![false; nf]; nf];
-    for f in 0..nf {
-        let f_bb = cand_faces[f].bb;
-        for c in 0..nf {
-            if c == f || cand_faces[c].gross_area >= cand_faces[f].gross_area - min_island_area_cad * 0.1 {
+    let face_tree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = (0..nf)
+        .map(|i| {
+            let b = cand_faces[i].bb;
+            GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i)
+        })
+        .collect();
+    let face_tree = RTree::bulk_load(face_tree_items);
+    let mut ancestors: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    for c in 0..nf {
+        let c_bb = cand_faces[c].bb;
+        let c_pt = cand_faces[c].interior_pt;
+        let area_thresh = cand_faces[c].gross_area + min_island_area_cad * 0.1;
+        let env = AABB::from_corners([c_pt[0] - snap_tol, c_pt[1] - snap_tol], [c_pt[0] + snap_tol, c_pt[1] + snap_tol]);
+        for nb in face_tree.locate_in_envelope_intersecting(env) {
+            let f = nb.data;
+            if f == c || cand_faces[f].gross_area <= area_thresh {
                 continue;
             }
-            let c_bb = cand_faces[c].bb;
+            let f_bb = cand_faces[f].bb;
             if c_bb[0] < f_bb[0] - snap_tol
                 || c_bb[2] > f_bb[2] + snap_tol
                 || c_bb[1] < f_bb[1] - snap_tol
@@ -1732,23 +1774,29 @@ pub fn extract_virtual_rooms_from_doc(
             {
                 continue;
             }
-            if point_in_poly(cand_faces[c].interior_pt, &cand_faces[f].pts) {
-                contains[f][c] = true;
+            if point_in_poly(c_pt, &cand_faces[f].pts) {
+                ancestors[c].push(f);
             }
         }
     }
-
     let mut direct_children: Vec<Vec<usize>> = vec![Vec::new(); nf];
-    for f in 0..nf {
-        for c in 0..nf {
-            if !contains[f][c] {
-                continue;
-            }
-            let has_mid = (0..nf).any(|m| m != f && m != c && contains[f][m] && contains[m][c]);
+    for c in 0..nf {
+        if ancestors[c].is_empty() {
+            continue;
+        }
+        // In a strict containment DAG, `f` is a direct parent of `c` iff no other ancestor `m` of `c`
+        // has `f` among `ancestors[m]`. Since nesting depth <= ~10, `ancestors[c]` is tiny!
+        for &f in &ancestors[c] {
+            let has_mid = ancestors[c]
+                .iter()
+                .any(|&m| m != f && ancestors[m].contains(&f));
             if !has_mid {
                 direct_children[f].push(c);
             }
         }
+    }
+    for kids in &mut direct_children {
+        kids.sort_unstable();
     }
 
     let strip_margin = (w_min * 0.12).max(5.0 * mm_to_unit);
@@ -1760,6 +1808,52 @@ pub fn extract_virtual_rooms_from_doc(
             (poly_bbox(&p), p)
         })
         .collect();
+    let strip_tree = RTree::bulk_load(
+        strip_polys
+            .iter()
+            .enumerate()
+            .map(|(i, (sbb, _))| {
+                GeomWithData::new(Rectangle::from_corners([sbb[0], sbb[1]], [sbb[2], sbb[3]]), i)
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    // Precompute island area, bbox, and interior point ONCE outside the room loop + index in R*-Tree.
+    struct PrecompIsland<'a> {
+        poly: &'a Vec<[f64; 2]>,
+        area: f64,
+        bb: [f64; 4],
+        ic: [f64; 2],
+    }
+    let precomp_islands: Vec<PrecompIsland<'_>> = island_polys
+        .iter()
+        .filter_map(|(ipoly, _)| {
+            let iarea = poly_signed_area(ipoly).abs();
+            if iarea < min_island_area_cad {
+                return None;
+            }
+            let ibb = poly_bbox(ipoly);
+            let ic = poly_interior_point(ipoly);
+            Some(PrecompIsland {
+                poly: ipoly,
+                area: iarea,
+                bb: ibb,
+                ic,
+            })
+        })
+        .collect();
+    let island_tree = RTree::bulk_load(
+        precomp_islands
+            .iter()
+            .enumerate()
+            .map(|(i, isl)| {
+                GeomWithData::new(
+                    Rectangle::from_corners([isl.bb[0], isl.bb[1]], [isl.bb[2], isl.bb[3]]),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
 
     struct KeptRoom {
         pts: Vec<[f64; 2]>,
@@ -1784,26 +1878,27 @@ pub fn extract_virtual_rooms_from_doc(
             .iter()
             .map(|&ci| cand_faces[ci].pts.clone())
             .collect();
-        let overlapping_strips: Vec<Vec<[f64; 2]>> = strip_polys
-            .iter()
-            .filter(|(sbb, _)| {
-                sbb[2] >= bb[0] - snap_tol
-                    && sbb[0] <= bb[2] + snap_tol
-                    && sbb[3] >= bb[1] - snap_tol
-                    && sbb[1] <= bb[3] + snap_tol
-            })
-            .map(|(_, sp)| sp.clone())
+        let f_env = AABB::from_corners([bb[0] - snap_tol, bb[1] - snap_tol], [bb[2] + snap_tol, bb[3] + snap_tol]);
+        let overlapping_strips: Vec<Vec<[f64; 2]>> = strip_tree
+            .locate_in_envelope_intersecting(f_env)
+            .map(|nb| strip_polys[nb.data].1.clone())
             .collect();
 
         // Find strictly enclosed interior column/shaft islands NOT already inside a direct child face
         let mut enclosed_islands: Vec<Vec<[f64; 2]>> = Vec::new();
         let mut seen_island_keys: HashSet<(i64, i64, i64)> = HashSet::new();
-        for (ipoly, _is_col) in &island_polys {
-            let iarea = poly_signed_area(ipoly).abs();
-            if iarea >= cf.gross_area * 0.35 || iarea < min_island_area_cad {
+        let mut island_cands: Vec<usize> = island_tree
+            .locate_in_envelope_intersecting(f_env)
+            .map(|nb| nb.data)
+            .collect();
+        island_cands.sort_unstable();
+        for ii in island_cands {
+            let isl = &precomp_islands[ii];
+            let iarea = isl.area;
+            if iarea >= cf.gross_area * 0.35 {
                 continue;
             }
-            let ibb = poly_bbox(ipoly);
+            let ibb = isl.bb;
             if ibb[0] < bb[0] - snap_tol
                 || ibb[2] > bb[2] + snap_tol
                 || ibb[1] < bb[1] - snap_tol
@@ -1811,13 +1906,14 @@ pub fn extract_virtual_rooms_from_doc(
             {
                 continue;
             }
-            let ic = poly_interior_point(ipoly);
+            let ic = isl.ic;
             if !point_in_poly(ic, &cf.pts) {
                 continue;
             }
             if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
                 continue;
             }
+            let ipoly = isl.poly;
             let key = (
                 (ic[0] / snap_tol.max(1e-3)).round() as i64,
                 (ic[1] / snap_tol.max(1e-3)).round() as i64,

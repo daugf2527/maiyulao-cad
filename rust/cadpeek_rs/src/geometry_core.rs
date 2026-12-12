@@ -1613,7 +1613,7 @@ pub(crate) fn insert_xclip_box_wcs(
             if ins.common.xdictionary_handle.is_none() {
                 return None;
             }
-            crate::scene_ir::build_xclip_index(doc).clip_box_wcs(ins, (bp.x, bp.y))
+            crate::scene_ir::XClipIndex::clip_box_wcs_single(doc, ins, (bp.x, bp.y))
         }
     }?;
     Some((arr[0], arr[1], arr[2], arr[3]))

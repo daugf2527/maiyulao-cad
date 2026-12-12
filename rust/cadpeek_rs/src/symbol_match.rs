@@ -109,15 +109,20 @@ impl Sim2D {
         let vy = p1m[1] - p0m[1];
         let wx = q1[0] - q0[0];
         let wy = q1[1] - q0[1];
-        let lv = vx.hypot(vy);
-        let lw = wx.hypot(wy);
-        if lv < 1e-9 || lw < 1e-9 {
+        let lv2 = vx * vx + vy * vy;
+        let lw2 = wx * wx + wy * wy;
+        if lv2 < 1e-18 || lw2 < 1e-18 {
             return None;
         }
+        let lv = lv2.sqrt();
+        let lw = lw2.sqrt();
         let scale = lw / lv;
-        let rot_rad = wy.atan2(wx) - vy.atan2(vx);
-        let cos_t = rot_rad.cos();
-        let sin_t = rot_rad.sin();
+        // Exact algebraic complex division `(wx + i*wy) / (vx + i*vy)` normalized:
+        // replaces 2x `atan2` + `cos` + `sin` with 4 muls + 1 div + optional `atan2`.
+        let inv_prod = 1.0 / (lv * lw);
+        let cos_t = ((vx * wx + vy * wy) * inv_prod).clamp(-1.0, 1.0);
+        let sin_t = ((vx * wy - vy * wx) * inv_prod).clamp(-1.0, 1.0);
+        let rot_rad = sin_t.atan2(cos_t);
         let tx = q0[0] - scale * (cos_t * p0m[0] - sin_t * p0m[1]);
         let ty = q0[1] - scale * (sin_t * p0m[0] + cos_t * p0m[1]);
         Some(Self {
@@ -151,8 +156,18 @@ fn point_to_segment_dist_sq(p: [f64; 2], s: &Seg2) -> f64 {
 }
 
 #[inline]
-fn point_to_circle_dist(p: [f64; 2], c: &Circ2) -> f64 {
-    ((p[0] - c.c[0]).hypot(p[1] - c.c[1]) - c.r).abs()
+fn point_near_circle(p: [f64; 2], c: &Circ2, tol: f64) -> bool {
+    // Squared annulus rejection avoids `hypot`/`sqrt` for 99% of non-matching circles:
+    // `|d - r| <= tol` iff `max(0, r - tol)^2 <= d^2 <= (r + tol)^2`.
+    let dx = p[0] - c.c[0];
+    let dy = p[1] - c.c[1];
+    let d2 = dx * dx + dy * dy;
+    let r_hi = c.r + tol;
+    if d2 > r_hi * r_hi {
+        return false;
+    }
+    let r_lo = (c.r - tol).max(0.0);
+    d2 >= r_lo * r_lo
 }
 
 fn push_seg(out: &mut Vec<Seg2>, a: [f64; 2], b: [f64; 2]) {
@@ -677,8 +692,12 @@ pub fn match_symbol_in_ir(
             continue;
         }
 
-        // 1. Forward recall: template -> drawing
+        // 1. Forward recall: template -> drawing (branch-and-bound early stop)
+        let n_fwd = mapped_samples.len();
+        let min_fwd_hits = ((min_score * 0.85) * (n_fwd as f64)).ceil() as usize;
+        let max_fwd_misses = n_fwd.saturating_sub(min_fwd_hits);
         let mut hit_fwd = 0usize;
+        let mut miss_fwd = 0usize;
         for &wp in &mapped_samples {
             let hit_s = local_seg_idxs
                 .iter()
@@ -686,12 +705,17 @@ pub fn match_symbol_in_ir(
             let hit_c = !hit_s
                 && local_circ_idxs
                     .iter()
-                    .any(|&i| point_to_circle_dist(wp, &all_circs[i]) <= tol);
+                    .any(|&i| point_near_circle(wp, &all_circs[i], tol));
             if hit_s || hit_c {
                 hit_fwd += 1;
+            } else {
+                miss_fwd += 1;
+                if miss_fwd > max_fwd_misses {
+                    break;
+                }
             }
         }
-        let forward_recall = (hit_fwd as f64) / (mapped_samples.len() as f64);
+        let forward_recall = (hit_fwd as f64) / (n_fwd as f64);
         if forward_recall < min_score * 0.85 {
             continue;
         }
@@ -746,7 +770,12 @@ pub fn match_symbol_in_ir(
         let local_precision = if d_samples.is_empty() {
             1.0
         } else {
+            let n_rev = d_samples.len();
+            let req_prec = ((min_score - 0.70 * forward_recall) / 0.30).clamp(0.0, 1.0);
+            let min_rev_hits = (req_prec * (n_rev as f64)).floor() as usize;
+            let max_rev_misses = n_rev.saturating_sub(min_rev_hits);
             let mut hit_rev = 0usize;
+            let mut miss_rev = 0usize;
             for &dp in &d_samples {
                 let hs = mapped_segs
                     .iter()
@@ -754,12 +783,17 @@ pub fn match_symbol_in_ir(
                 let hc = !hs
                     && mapped_circs
                         .iter()
-                        .any(|mc| point_to_circle_dist(dp, mc) <= tol);
+                        .any(|mc| point_near_circle(dp, mc, tol));
                 if hs || hc {
                     hit_rev += 1;
+                } else {
+                    miss_rev += 1;
+                    if miss_rev > max_rev_misses {
+                        break;
+                    }
                 }
             }
-            (hit_rev as f64) / (d_samples.len() as f64)
+            (hit_rev as f64) / (n_rev as f64)
         };
 
         let score = 0.70 * forward_recall + 0.30 * local_precision;

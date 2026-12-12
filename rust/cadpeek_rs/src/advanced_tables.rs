@@ -1043,51 +1043,44 @@ pub fn extract_spreadsheet_from_bytes(
         .map(|(kind, sheet_name, grid, _)| (kind, sheet_name, grid))
 }
 
-/// Extract compact content summary + 64-bit FNV-1a fingerprint from an `Ole2Frame`
+/// Extract compact content summary + 64-bit XXH3 fingerprint from an `Ole2Frame`
 /// so revision `diff` detects internal Excel/bitmap payload changes even when bbox stays unchanged.
 pub(crate) fn ole_content_summary_and_hash_with_ctx(
     ole: &acadrust::entities::Ole2Frame,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> (String, u64) {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let fnv_bytes_fn = |acc: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *acc ^= b as u64;
-            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    let raw_payload_for_type = ole.encoded_payload();
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let raw_payload = ole.encoded_payload();
     let app_raw = if ole.source_application.trim().is_empty() {
-        acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
+        acadrust::entities::ole_user_type(&raw_payload).unwrap_or_default()
     } else {
         ole.source_application.clone()
     };
     let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, decode_ctx);
-    fnv_bytes_fn(&mut h, src_app.as_bytes());
-    fnv_bytes_fn(&mut h, &[ole.ole_object_type as u8]);
-    let raw_payload = ole.encoded_payload();
-    fnv_bytes_fn(&mut h, &raw_payload);
+    hasher.update(src_app.as_bytes());
+    hasher.update(&[ole.ole_object_type as u8]);
+    hasher.update(&raw_payload);
     if let Some((grid, _merges)) = extract_primary_ole_grid_with_merges_with_ctx(ole, decode_ctx) {
         let mut cells: Vec<String> = Vec::new();
         for row in &grid {
             for c in row {
                 let t = c.trim();
-                fnv_bytes_fn(&mut h, t.as_bytes());
-                fnv_bytes_fn(&mut h, b"\x1f");
+                hasher.update(t.as_bytes());
+                hasher.update(b"\x1f");
                 if !t.is_empty() && cells.len() < 12 {
                     cells.push(t.to_string());
                 }
             }
-            fnv_bytes_fn(&mut h, b"\n");
+            hasher.update(b"\n");
         }
         let summary = if cells.is_empty() {
             format!("OLE:{src_app}")
         } else {
             format!("OLE:{src_app}:{}", cells.join("|"))
         };
-        (summary, h)
+        (summary, hasher.digest())
     } else {
-        (format!("OLE:{src_app}:{}B", raw_payload.len()), h)
+        (format!("OLE:{src_app}:{}B", raw_payload.len()), hasher.digest())
     }
 }
 
@@ -1384,12 +1377,14 @@ fn normalize_minimal_ooxml_zip(zip_bytes: &[u8], pf: &ZipPreflight) -> Option<Ve
                 .and_then(|s| s.strip_suffix(".xml"))
                 .unwrap_or("Sheet");
             let target = path.strip_prefix("xl/").unwrap_or(path.as_str());
+            let stem_esc = quick_xml::escape::escape(stem);
+            let target_esc = quick_xml::escape::escape(target);
             wb.push_str(&format!(
-                r#"<sheet name="{stem}" sheetId="{}" r:id="{rid}"/>"#,
+                r#"<sheet name="{stem_esc}" sheetId="{}" r:id="{rid}"/>"#,
                 idx + 1
             ));
             rels.push_str(&format!(
-                r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/>"#
+                r#"<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target_esc}"/>"#
             ));
         }
         wb.push_str("</sheets></workbook>");

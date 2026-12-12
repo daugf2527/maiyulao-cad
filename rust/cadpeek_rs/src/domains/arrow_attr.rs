@@ -1116,23 +1116,32 @@ pub fn extract_arrow_attributions_from_doc(
                         }
 
                         // Angle between shelf (pointing away from elbow) and leg (pointing to tip):
-                        // must be non-collinear (12..168 deg), typical leaders are 100..165 deg or 20..85 deg.
+                        // must be non-collinear (12..168 deg), compared via exact cosine bounds (0 `acos`).
+                        const COS_12: f64 = 0.978_147_600_733_805_7; // cos(12°)
+                        const COS_89: f64 = 0.017_452_406_437_283_51; // cos(89°)
+                        const COS_10: f64 = 0.984_807_753_012_208; // cos(10°)
+                        const COS_65: f64 = 0.422_618_261_740_699_44; // cos(65°)
+                        const COS_15: f64 = 0.965_925_826_289_068_3; // cos(15°)
+                        const COS_100: f64 = -0.173_648_177_666_930_33; // cos(100°)
                         let svx = (other_shelf_end[0] - elbow[0]) / slen;
                         let svy = (other_shelf_end[1] - elbow[1]) / slen;
                         let lvx = ldx / llen;
                         let lvy = ldy / llen;
-                        let cos_ang = (svx * lvx + svy * lvy).clamp(-1.0, 1.0);
-                        let ang_deg = cos_ang.acos().to_degrees();
-                        if !(12.0..=168.0).contains(&ang_deg) {
+                        let cos_ang = svx * lvx + svy * lvy;
+                        if cos_ang.abs() > COS_12 {
                             continue;
                         }
+                        let ang_deg = cos_ang.clamp(-1.0, 1.0).acos().to_degrees();
 
                         // Optional SOLID arrowhead refinement near `tip`.
                         let mut matched_solid: Option<&str> = None;
                         for sh in &solid_heads {
-                            let dt = (sh.tip[0] - tip[0]).hypot(sh.tip[1] - tip[1]);
-                            let dbm = (sh.base_mid[0] - tip[0]).hypot(sh.base_mid[1] - tip[1]);
-                            if dt.min(dbm) <= (sh.length * 1.2).max(h * 1.5) {
+                            let max_r = (sh.length * 1.2).max(h * 1.5);
+                            let max_r2 = max_r * max_r;
+                            let dt2 = (sh.tip[0] - tip[0]).powi(2) + (sh.tip[1] - tip[1]).powi(2);
+                            let dbm2 =
+                                (sh.base_mid[0] - tip[0]).powi(2) + (sh.base_mid[1] - tip[1]).powi(2);
+                            if dt2.min(dbm2) <= max_r2 {
                                 tip = sh.tip;
                                 matched_solid = Some(sh.handle.as_str());
                                 break;
@@ -1171,10 +1180,9 @@ pub fn extract_arrow_attributions_from_doc(
                                 continue;
                             }
                             let bdir = [(far_pt[0] - tip[0]) / blen, (far_pt[1] - tip[1]) / blen];
-                            let dot_back = (bdir[0] * back_dir[0] + bdir[1] * back_dir[1]).clamp(-1.0, 1.0);
-                            let back_ang = dot_back.acos().to_degrees();
-                            if back_ang < 89.0 {
-                                barb_cands.push((bi, blen, bdir, far_pt, back_ang));
+                            let dot_back = bdir[0] * back_dir[0] + bdir[1] * back_dir[1];
+                            if dot_back > COS_89 {
+                                barb_cands.push((bi, blen, bdir, far_pt, dot_back));
                             }
                         }
 
@@ -1183,8 +1191,8 @@ pub fn extract_arrow_attributions_from_doc(
                         // 2) symmetric 2-line '>' chevron pairs whose bisector points within 65 deg of -leg_dir
                         let mut barb_indices: HashSet<usize> = HashSet::new();
                         let mut has_symmetric_barbs = false;
-                        for &(bi, _, _, _, back_ang) in &barb_cands {
-                            if (10.0..=65.0).contains(&back_ang) {
+                        for &(bi, _, _, _, dot_back) in &barb_cands {
+                            if dot_back >= COS_65 && dot_back <= COS_10 {
                                 barb_indices.insert(bi);
                             }
                         }
@@ -1195,11 +1203,8 @@ pub fn extract_arrow_attributions_from_doc(
                                 if len_ratio < 0.6 {
                                     continue;
                                 }
-                                let pair_ang = (dir1[0] * dir2[0] + dir1[1] * dir2[1])
-                                    .clamp(-1.0, 1.0)
-                                    .acos()
-                                    .to_degrees();
-                                if !(15.0..=100.0).contains(&pair_ang) {
+                                let pair_dot = dir1[0] * dir2[0] + dir1[1] * dir2[1];
+                                if !(COS_100..=COS_15).contains(&pair_dot) {
                                     continue;
                                 }
                                 let bx = dir1[0] + dir2[0];
@@ -1208,11 +1213,8 @@ pub fn extract_arrow_attributions_from_doc(
                                 if bl <= 1e-6 {
                                     continue;
                                 }
-                                let bis_ang = ((bx / bl) * back_dir[0] + (by / bl) * back_dir[1])
-                                    .clamp(-1.0, 1.0)
-                                    .acos()
-                                    .to_degrees();
-                                if bis_ang <= 65.0 {
+                                let bis_dot = (bx / bl) * back_dir[0] + (by / bl) * back_dir[1];
+                                if bis_dot >= COS_65 {
                                     // Verify far ends aren't connected to unrelated long structural geometry
                                     let far_is_free_or_closed_tri = |far_p: [f64; 2], other_far: [f64; 2], self_i: usize| -> bool {
                                         let fenv = AABB::from_corners(

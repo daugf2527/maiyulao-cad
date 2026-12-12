@@ -457,13 +457,9 @@ fn normalize_sheet_no(raw: &str) -> String {
 }
 
 fn strip_mtext_formatting(raw: &str) -> String {
-    static RE_INLINE_CODE: OnceLock<Regex> = OnceLock::new();
-    let re = RE_INLINE_CODE
-        .get_or_init(|| Regex::new(r"\\[fFHWCQATp][^;]*;").expect("valid regex"));
-    let s = raw.replace("\\P", "\n").replace("\\p", "\n");
-    let s = re.replace_all(&s, "");
-    s.replace(['{', '}'], "")
-        .replace("\\~", " ")
+    acadrust::entities::mtext_format::parse_mtext(raw, false)
+        .to_plain_text()
+        .replace('\u{00A0}', " ")
         .trim()
         .to_string()
 }

@@ -1210,13 +1210,33 @@ fn collect_raw_frame_candidates(
             .filter(|&(_, ya, yb, _)| (yb - ya) >= min_side * 0.85)
             .collect();
         h_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
-        v_lines.sort_by(|a, b| (b.2 - b.1).total_cmp(&(a.2 - a.1)));
+        // Sort vertical lines by `vx` ascending so `has_l` / `has_r` use O(log V) binary search
+        // instead of O(V) linear scans inside the O(H^2) pair loop!
+        v_lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let has_v_covering = |x_target: f64, ymin: f64, ymax: f64, tol: f64| -> bool {
+            let lo = v_lines.partition_point(|v| v.0 < x_target - tol);
+            for &(vx, vy0, vy1, _) in &v_lines[lo..] {
+                if vx > x_target + tol {
+                    break;
+                }
+                if vy0 <= ymin + tol && vy1 >= ymax - tol {
+                    return true;
+                }
+            }
+            false
+        };
         for i in 0..h_lines.len() {
+            let (y1, x1a, x1b, ref ly1) = h_lines[i];
+            let w1 = x1b - x1a;
+            let min_w2 = w1 * 0.95;
             for j in (i + 1)..h_lines.len() {
-                let (y1, x1a, x1b, ref ly1) = h_lines[i];
                 let (y2, x2a, x2b, _) = h_lines[j];
-                let w1 = x1b - x1a;
                 let w2 = x2b - x2a;
+                // Since `h_lines` is sorted by width descending and `|x1a-x2a| <= 0.025*w1 && |x1b-x2b| <= 0.025*w1`
+                // implies `w2 >= 0.95 * w1`, we can safely `break` as soon as `w2 < 0.95 * w1`!
+                if w2 < min_w2 {
+                    break;
+                }
                 let tol = w1.max(w2) * 0.025;
                 if (x1a - x2a).abs() <= tol && (x1b - x2b).abs() <= tol {
                     let ymin = y1.min(y2);
@@ -1232,17 +1252,7 @@ fn collect_raw_frame_candidates(
                     }
                     let xmin = 0.5 * (x1a + x2a);
                     let xmax = 0.5 * (x1b + x2b);
-                    let has_l = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
-                        (vx - xmin).abs() <= tol
-                            && vy0 <= ymin + tol
-                            && vy1 >= ymax - tol
-                    });
-                    let has_r = v_lines.iter().any(|&(vx, vy0, vy1, _)| {
-                        (vx - xmax).abs() <= tol
-                            && vy0 <= ymin + tol
-                            && vy1 >= ymax - tol
-                    });
-                    if has_l && has_r {
+                    if has_v_covering(xmin, ymin, ymax, tol) && has_v_covering(xmax, ymin, ymax, tol) {
                         raw_cands.push(FrameCandidate {
                             bbox: (xmin, ymin, xmax, ymax),
                             source: "line_rect".to_string(),

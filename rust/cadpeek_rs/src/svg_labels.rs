@@ -267,7 +267,13 @@ impl SvgViewport {
 
 /// Escapes XML 1.0 special characters and strips invalid control characters.
 pub fn escape_xml(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    if !s
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),

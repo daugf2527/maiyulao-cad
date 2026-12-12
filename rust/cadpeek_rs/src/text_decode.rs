@@ -480,27 +480,46 @@ pub(crate) enum DwgPercentCodePage {
 }
 
 pub(crate) fn resolve_dwg_percent_code_page(code_page: &str) -> DwgPercentCodePage {
-    let norm = code_page
-        .trim()
-        .to_ascii_uppercase()
-        .replace('-', "_");
-    match norm.as_str() {
-        "ANSI_936" | "CP936" | "GB2312" | "GBK" | "GB18030" | "DOS936"
-        | "ANSI_932" | "CP932" | "SHIFT_JIS" | "SJIS" | "DOS932"
-        | "ANSI_949" | "CP949" | "EUC_KR" | "KS_C_5601" | "JOHAB"
-        | "ANSI_950" | "CP950" | "BIG5" => DwgPercentCodePage::MultiByte,
-        "ANSI_1250" | "CP1250" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1250),
-        "ANSI_1251" | "CP1251" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1251),
-        "ANSI_1253" | "CP1253" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1253),
-        "ANSI_1254" | "CP1254" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1254),
-        "ANSI_1255" | "CP1255" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1255),
-        "ANSI_1256" | "CP1256" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1256),
-        "ANSI_1257" | "CP1257" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1257),
-        "ANSI_1258" | "CP1258" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1258),
-        "ANSI_874" | "CP874" => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_874),
-        // AutoCAD default Western code page (ANSI_1252 / empty / ISO8859-1 / UTF-8)
-        _ => DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1252),
+    let trimmed = code_page.trim();
+    if trimmed.is_empty() {
+        return DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1252);
     }
+    // Delegate DXF `$DWGCODEPAGE` resolution to `acadrust::io::dxf::code_page`, then fall back to
+    // WHATWG `encoding_rs::Encoding::for_label` for aliases like `CP936`/`GBK`/`Shift_JIS`/`CP1250`.
+    if let Some(legacy) = acadrust::io::dxf::code_page::try_encoding_from_code_page(trimmed) {
+        return match legacy {
+            acadrust::io::dxf::code_page::LegacyEncoding::Whatwg(e)
+            | acadrust::io::dxf::code_page::LegacyEncoding::WhatwgExact(e) => {
+                if e.is_single_byte() {
+                    DwgPercentCodePage::SingleByte(e)
+                } else {
+                    DwgPercentCodePage::MultiByte
+                }
+            }
+            acadrust::io::dxf::code_page::LegacyEncoding::Johab => DwgPercentCodePage::MultiByte,
+            acadrust::io::dxf::code_page::LegacyEncoding::Oem(_) => {
+                DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1252)
+            }
+        };
+    }
+    if trimmed.eq_ignore_ascii_case("dos936") || trimmed.eq_ignore_ascii_case("ks_c_5601") {
+        return DwgPercentCodePage::MultiByte;
+    }
+    let normalized = trimmed.replace('_', "-");
+    if let Some(enc) = encoding_rs::Encoding::for_label(normalized.as_bytes())
+        .or_else(|| encoding_rs::Encoding::for_label(trimmed.as_bytes()))
+    {
+        if std::ptr::eq(enc, encoding_rs::UTF_8) {
+            return DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1252);
+        }
+        return if enc.is_single_byte() {
+            DwgPercentCodePage::SingleByte(enc)
+        } else {
+            DwgPercentCodePage::MultiByte
+        };
+    }
+    // AutoCAD default Western code page (ANSI_1252 / empty / ISO8859-1 / UTF-8)
+    DwgPercentCodePage::SingleByte(encoding_rs::WINDOWS_1252)
 }
 
 /// Standard AutoCAD DXF `%%nnn` decimal codepoint decoder (1–3 digits) honoring `$DWGCODEPAGE`.

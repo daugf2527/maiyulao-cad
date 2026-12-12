@@ -880,10 +880,9 @@ pub fn extract_document_upstream_metadata(doc: &CadDocument) -> DocumentUpstream
         _ => (false, None, 0),
     };
 
-    let file_dependencies: Vec<FileDependencySummary> = doc
+    let mut file_dependencies: Vec<FileDependencySummary> = doc
         .file_dependencies
         .iter()
-        .take(64)
         .map(|fd| FileDependencySummary {
             feature: fd.feature.clone(),
             file_name: fd.file_name.clone(),
@@ -892,6 +891,13 @@ pub fn extract_document_upstream_metadata(doc: &CadDocument) -> DocumentUpstream
             reference_count: fd.reference_count,
         })
         .collect();
+    file_dependencies.sort_by(|a, b| {
+        a.feature
+            .cmp(&b.feature)
+            .then_with(|| a.file_name.cmp(&b.file_name))
+            .then_with(|| a.found_path.cmp(&b.found_path))
+    });
+    file_dependencies.truncate(64);
 
     let mut group_names: Vec<String> = doc
         .groups()
@@ -915,13 +921,11 @@ pub fn extract_document_upstream_metadata(doc: &CadDocument) -> DocumentUpstream
         if let ObjectType::Associative(assoc) = obj {
             match &assoc.data {
                 acadrust::objects::AssociativeData::Variable(v) => {
-                    if associative_variables.len() < 64 {
-                        associative_variables.push(AssocVariableSummary {
-                            name: v.name.clone(),
-                            expression: v.expression.clone(),
-                            cached_value: v.cached_value.clone(),
-                        });
-                    }
+                    associative_variables.push(AssocVariableSummary {
+                        name: v.name.clone(),
+                        expression: v.expression.clone(),
+                        cached_value: v.cached_value.clone(),
+                    });
                 }
                 acadrust::objects::AssociativeData::ConstraintGroup(_) => {
                     associative_constraint_groups_count += 1;
@@ -930,7 +934,13 @@ pub fn extract_document_upstream_metadata(doc: &CadDocument) -> DocumentUpstream
             }
         }
     }
-    associative_variables.sort_by(|a, b| a.name.cmp(&b.name));
+    associative_variables.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.expression.cmp(&b.expression))
+            .then_with(|| a.cached_value.cmp(&b.cached_value))
+    });
+    associative_variables.truncate(64);
 
     let mut solid_history_count = 0usize;
     for ent in doc.entities() {

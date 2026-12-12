@@ -49,7 +49,7 @@ use std::f64::consts::TAU;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_KRILLA_FONT_CACHE_ENTRIES: usize = 4;
 
@@ -932,33 +932,35 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             return;
         };
 
-        // Fast zero-reencode `/DCTDecode` passthrough for opaque JPEG rasters (avoids Flate RGB + `/SMask`).
-        let kimg = if spec.alpha == 255 {
-            decoded
-                .raw_jpeg
-                .as_ref()
-                .and_then(|raw| KrillaImage::from_jpeg(krilla::Data::from(raw.to_vec()), true).ok())
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            // Un-premultiply RGBA8 and fold spec.alpha for krilla::Image::from_rgba8
-            let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
-            let alpha_mul = spec.alpha as u32;
-            for px in decoded.rgba_premul.chunks_exact(4) {
-                let pa = px[3] as u32;
-                if pa == 0 {
-                    straight.extend_from_slice(&[0, 0, 0, 0]);
-                } else {
-                    let r = ((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8;
-                    let g = ((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8;
-                    let b = ((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8;
-                    let eff_a = ((pa * alpha_mul) / 255).min(255) as u8;
-                    straight.extend_from_slice(&[r, g, b, eff_a]);
+        // Fast zero-reencode `/DCTDecode` passthrough for ALL JPEG rasters (including faded rasters
+        // via PDF graphics-state `/ca` opacity, avoiding Flate RGB re-encode + `/SMask`).
+        let mut used_jpeg_passthrough = false;
+        let kimg = decoded
+            .raw_jpeg
+            .as_ref()
+            .and_then(|raw| KrillaImage::from_jpeg(krilla::Data::from(Arc::clone(raw)), true).ok())
+            .map(|img| {
+                used_jpeg_passthrough = true;
+                img
+            })
+            .unwrap_or_else(|| {
+                // Un-premultiply RGBA8 and fold spec.alpha for krilla::Image::from_rgba8
+                let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
+                let alpha_mul = spec.alpha as u32;
+                for px in decoded.rgba_premul.chunks_exact(4) {
+                    let pa = px[3] as u32;
+                    if pa == 0 {
+                        straight.extend_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let r = ((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                        let g = ((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                        let b = ((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                        let eff_a = ((pa * alpha_mul) / 255).min(255) as u8;
+                        straight.extend_from_slice(&[r, g, b, eff_a]);
+                    }
                 }
-            }
-            KrillaImage::from_rgba8(straight, decoded.width, decoded.height)
-        });
+                KrillaImage::from_rgba8(straight, decoded.width, decoded.height)
+            });
 
         let mut pushed_local_clip = false;
         if let Some(ref poly) = spec.clip_polygon {
@@ -978,10 +980,19 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             }
         }
 
+        let pushed_opacity = used_jpeg_passthrough && spec.alpha < 255;
+        if pushed_opacity {
+            let op = NormalizedF32::new((spec.alpha as f32 / 255.0).clamp(0.0, 1.0))
+                .unwrap_or(NormalizedF32::ONE);
+            self.surface.push_opacity(op);
+        }
         self.surface
             .push_transform(&Transform::from_row(a, ky, kx, d, tl_px, tl_py));
         self.surface.draw_image(kimg, size);
         self.surface.pop();
+        if pushed_opacity {
+            self.surface.pop();
+        }
         if pushed_local_clip {
             self.surface.pop();
         }
@@ -2056,17 +2067,17 @@ fn encode_pdf_utf16be_hex(s: &str) -> String {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    if needle.is_empty() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 fn find_subslice_rev(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
+    if needle.is_empty() {
         return None;
     }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
+    memchr::memmem::rfind(haystack, needle)
 }
 
 fn parse_u32_after(haystack: &[u8], key: &[u8]) -> Option<u32> {

@@ -38,7 +38,7 @@ pub struct DecodedRasterImage {
     /// Premultiplied RGBA8 pixels (top-down row-major) ready for `tiny_skia::Pixmap::from_vec` / `PixmapRef::from_bytes`.
     pub rgba_premul: Vec<u8>,
     /// Original JPEG bytes when source was JPEG (enables zero-reencode `/DCTDecode` PDF passthrough in `krilla`).
-    pub raw_jpeg: Option<Arc<[u8]>>,
+    pub raw_jpeg: Option<Arc<Vec<u8>>>,
     pub source_path: PathBuf,
 }
 
@@ -427,7 +427,7 @@ pub fn decode_raster_image_from_bytes(
     }
 
     let raw_jpeg = if format == ImageFormat::Jpeg {
-        Some(Arc::<[u8]>::from(bytes))
+        Some(Arc::new(bytes.to_vec()))
     } else {
         None
     };

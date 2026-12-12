@@ -995,14 +995,19 @@ impl AxisGrid {
         if axes.is_empty() {
             return None;
         }
-        // Check exact snap to nearest axis first
-        if let Some(nearest) = axes
-            .iter()
-            .min_by(|a, b| (a.coord - val).abs().total_cmp(&(b.coord - val).abs()))
-        {
-            if (val - nearest.coord).abs() <= snap_tol {
-                return Some((nearest.label.clone(), nearest.label.clone(), 0.0));
-            }
+        // `axes` is sorted ascending by `coord` -> O(log A) binary search for both snap and interval.
+        let pos = axes.partition_point(|a| a.coord < val);
+        let nearest = if pos == 0 {
+            &axes[0]
+        } else if pos >= axes.len() {
+            &axes[axes.len() - 1]
+        } else if (val - axes[pos - 1].coord).abs() <= (axes[pos].coord - val).abs() {
+            &axes[pos - 1]
+        } else {
+            &axes[pos]
+        };
+        if (val - nearest.coord).abs() <= snap_tol {
+            return Some((nearest.label.clone(), nearest.label.clone(), 0.0));
         }
         if val < axes[0].coord {
             return Some((
@@ -1019,16 +1024,14 @@ impl AxisGrid {
                 r2(val - last.coord),
             ));
         }
-        for win in axes.windows(2) {
-            if val >= win[0].coord && val <= win[1].coord {
-                return Some((
-                    format!("{}-{}", win[0].label, win[1].label),
-                    win[0].label.clone(),
-                    r2(val - win[0].coord),
-                ));
-            }
-        }
-        None
+        let i = pos.saturating_sub(1).min(axes.len().saturating_sub(2));
+        let lo = &axes[i];
+        let hi = &axes[i + 1];
+        Some((
+            format!("{}-{}", lo.label, hi.label),
+            lo.label.clone(),
+            r2(val - lo.coord),
+        ))
     }
 
     /// Locate any CAD `(x, y)` point on the extracted structural grid.

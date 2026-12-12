@@ -77,47 +77,161 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         return (None, None, false);
     }
 
-    // 1. CRS Name (compiled once via OnceLock)
-    static CRS_NAME_RES: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
-    let crs_name_res = CRS_NAME_RES.get_or_init(|| {
-        [
-            r#"(?i)<(?:Projected|Geographic)CoordinateSystem[^>]*\bid="([^"]+)""#,
-            r#"(?i)<(?:Projected|Geographic)CRS[^>]*\bid="([^"]+)""#,
-            r#"(?i)<Name>\s*([^<\r\n]+?)\s*</Name>"#,
-            r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#,
-        ]
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
-    });
-    let crs_name = crs_name_res.iter().find_map(|re| {
-        re.captures(trimmed)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
-
-    // 2. EPSG Code (prioritize CoordinateSystem alias / AuthorityCode over Datum/Ellipsoid aliases)
+    let mut crs_name: Option<String> = None;
     let mut epsg: Option<u32> = None;
+    let mut saw_geo_tag = false;
+    let mut saw_proj_tag = false;
 
-    static PRIORITY_EPSG_RES: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
-    let priority_res = PRIORITY_EPSG_RES.get_or_init(|| {
-        [
-            r#"(?i)<Alias[^>]*\bid="([0-9]{4,5})"[^>]*\btype="CoordinateSystem""#,
-            r#"(?i)<Alias[^>]*\btype="CoordinateSystem"[^>]*\bid="([0-9]{4,5})""#,
-            r#"(?i)<AuthorityCode>\s*([0-9]{4,5})\s*</AuthorityCode>"#,
-            r#"(?i)<(?:Projected|Geographic)CRS[^>]*>[\s\S]{0,400}?([0-9]{4,5})"#,
-        ]
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
-    });
-    for re in priority_res {
-        if let Some(cap) = re.captures(trimmed) {
-            if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                epsg = Some(code);
-                break;
+    // 1. Structured XML parsing via `quick_xml` for MapGuide / GML CRS definitions
+    if trimmed.contains('<') {
+        use quick_xml::events::Event;
+        let mut reader = quick_xml::Reader::from_str(trimmed);
+        reader.config_mut().trim_text(true);
+        let mut fallback_name: Option<String> = None;
+        let mut in_name = false;
+        let mut in_authority_code = false;
+        let mut in_crs_element = false;
+        let mut crs_epsg_fallback: Option<u32> = None;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                    let local_name = e.local_name();
+                    let local: &str = local_name.as_ref();
+                    if local.eq_ignore_ascii_case("ProjectedCoordinateSystem")
+                        || local.eq_ignore_ascii_case("ProjectedCRS")
+                    {
+                        saw_proj_tag = true;
+                        in_crs_element = true;
+                        if crs_name.is_none() {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref().eq_ignore_ascii_case("id") {
+                                    if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
+                                        let s = v.trim();
+                                        if !s.is_empty() {
+                                            crs_name = Some(s.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if local.eq_ignore_ascii_case("GeographicCoordinateSystem")
+                        || local.eq_ignore_ascii_case("GeographicCRS")
+                    {
+                        saw_geo_tag = true;
+                        in_crs_element = true;
+                        if crs_name.is_none() {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref().eq_ignore_ascii_case("id") {
+                                    if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
+                                        let s = v.trim();
+                                        if !s.is_empty() {
+                                            crs_name = Some(s.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if local.eq_ignore_ascii_case("Alias") && epsg.is_none() {
+                        let mut alias_id: Option<u32> = None;
+                        let mut is_cs_type = false;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref().eq_ignore_ascii_case("id") {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
+                                    let s = v.trim();
+                                    if (4..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
+                                        alias_id = s.parse::<u32>().ok();
+                                    }
+                                }
+                            } else if attr.key.as_ref().eq_ignore_ascii_case("type") {
+                                if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
+                                    if v.trim().eq_ignore_ascii_case("CoordinateSystem") {
+                                        is_cs_type = true;
+                                    }
+                                }
+                            }
+                        }
+                        if is_cs_type {
+                            if let Some(code) = alias_id {
+                                epsg = Some(code);
+                            }
+                        }
+                    } else if local.eq_ignore_ascii_case("Name") {
+                        in_name = true;
+                    } else if local.eq_ignore_ascii_case("AuthorityCode") {
+                        in_authority_code = true;
+                    }
+                }
+                Ok(Event::Text(ref e)) => {
+                    let txt = e.xml10_content();
+                    let s = txt.trim();
+                    if in_name && fallback_name.is_none() && !s.is_empty() {
+                        fallback_name = Some(s.to_string());
+                    }
+                    if in_authority_code && epsg.is_none() {
+                        if (4..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
+                            epsg = s.parse::<u32>().ok();
+                        }
+                    }
+                    if in_crs_element && crs_epsg_fallback.is_none() {
+                        // Extract 4-5 digit EPSG code inside CRS element text (e.g., urn:ogc:def:crs:EPSG::3857)
+                        let bytes = s.as_bytes();
+                        let mut i = 0;
+                        while i < bytes.len() {
+                            if bytes[i].is_ascii_digit() {
+                                let start = i;
+                                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                                    i += 1;
+                                }
+                                if (4..=5).contains(&(i - start)) {
+                                    if let Ok(code) = s[start..i].parse::<u32>() {
+                                        crs_epsg_fallback = Some(code);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                Ok(Event::End(ref e)) => {
+                    let local_name = e.local_name();
+                    let local: &str = local_name.as_ref();
+                    if local.eq_ignore_ascii_case("Name") {
+                        in_name = false;
+                    } else if local.eq_ignore_ascii_case("AuthorityCode") {
+                        in_authority_code = false;
+                    } else if local.eq_ignore_ascii_case("ProjectedCoordinateSystem")
+                        || local.eq_ignore_ascii_case("ProjectedCRS")
+                        || local.eq_ignore_ascii_case("GeographicCoordinateSystem")
+                        || local.eq_ignore_ascii_case("GeographicCRS")
+                    {
+                        in_crs_element = false;
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
             }
+        }
+        if crs_name.is_none() {
+            crs_name = fallback_name;
+        }
+        if epsg.is_none() {
+            epsg = crs_epsg_fallback;
+        }
+    }
+
+    // 2. WKT CRS Name fallback (for non-XML WKT definitions)
+    if crs_name.is_none() {
+        static WKT_NAME_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+        if let Some(re) =
+            WKT_NAME_RE.get_or_init(|| Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
+        {
+            crs_name = re
+                .captures(trimmed)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().trim().to_string())
+                .filter(|s| !s.is_empty());
         }
     }
 
@@ -150,28 +264,44 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
     }
 
     let is_geo_deg = matches!(epsg, Some(4326 | 4490 | 4269 | 4258 | 4610 | 4214))
-        || (trimmed.contains("<GeographicCoordinateSystem")
-            && !trimmed.contains("<ProjectedCoordinateSystem"))
-        || (trimmed.contains("<GeographicCRS") && !trimmed.contains("<ProjectedCRS"))
+        || (saw_geo_tag && !saw_proj_tag)
         || (trimmed.starts_with("GEOGCS[") && !trimmed.contains("PROJCS["));
 
     (epsg, crs_name, is_geo_deg)
 }
 
 fn parse_georss_point(tag: &str) -> Option<(f64, f64)> {
-    static GEORSS_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-    let re = GEORSS_RE
-        .get_or_init(|| {
-            Regex::new(r"<georss:point>\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s*</georss:point>").ok()
-        })
-        .as_ref()?;
-    let cap = re.captures(tag)?;
-    let lat: f64 = cap.get(1)?.as_str().parse().ok()?;
-    let lon: f64 = cap.get(2)?.as_str().parse().ok()?;
-    if lat.is_finite() && lon.is_finite() && (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
-        Some((lon, lat))
-    } else {
-        None
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(tag);
+    reader.config_mut().trim_text(true);
+    let mut in_point = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                if e.name().as_ref().eq_ignore_ascii_case("georss:point") {
+                    in_point = true;
+                }
+            }
+            Ok(Event::Text(ref e)) if in_point => {
+                let txt = e.xml10_content();
+                let mut parts = txt.split_whitespace();
+                let lat: f64 = parts.next()?.parse().ok()?;
+                let lon: f64 = parts.next()?.parse().ok()?;
+                if lat.is_finite()
+                    && lon.is_finite()
+                    && (-90.0..=90.0).contains(&lat)
+                    && (-180.0..=180.0).contains(&lon)
+                {
+                    return Some((lon, lat));
+                }
+                return None;
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref().eq_ignore_ascii_case("georss:point") => {
+                in_point = false;
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
     }
 }
 

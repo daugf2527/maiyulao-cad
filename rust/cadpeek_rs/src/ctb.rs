@@ -40,7 +40,7 @@ fn verify_ctb_decompression_budget(raw: &[u8]) -> Result<(), String> {
         b"\x78\x01".as_slice(),
         b"\x78\xda".as_slice(),
     ] {
-        if let Some(pos) = raw.windows(2).position(|w| w == marker) {
+        if let Some(pos) = memchr::memmem::find(raw, marker) {
             if !offsets.contains(&pos) {
                 offsets.push(pos);
             }

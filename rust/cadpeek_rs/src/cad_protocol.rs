@@ -1987,25 +1987,41 @@ pub fn extract_pslg_title_block(
         return None;
     }
 
-    // Remove enclosing super-faces whose interior contains centroids of >= 2 smaller faces
+    // Remove enclosing super-faces whose interior contains centroids of >= 2 smaller faces (R*-Tree O(F log F))
     let n_raw = faces.len();
     let mut keep = vec![true; n_raw];
-    for i in 0..n_raw {
-        let mut inside_cnt = 0usize;
-        for j in 0..n_raw {
-            if i == j || faces[j].area >= faces[i].area * 0.95 {
-                continue;
-            }
-            let cx = 0.5 * (faces[j].bbox[0] + faces[j].bbox[2]);
-            let cy = 0.5 * (faces[j].bbox[1] + faces[j].bbox[3]);
-            if point_in_polygon(cx, cy, &faces[i].poly) {
-                inside_cnt += 1;
-                if inside_cnt >= 2 {
-                    keep[i] = false;
-                    break;
+    {
+        use rstar::primitives::{GeomWithData, Rectangle};
+        use rstar::{RTree, AABB};
+        let cent_tree = RTree::bulk_load(
+            faces
+                .iter()
+                .enumerate()
+                .map(|(j, f)| {
+                    GeomWithData::new([0.5 * (f.bbox[0] + f.bbox[2]), 0.5 * (f.bbox[1] + f.bbox[3])], j)
+                })
+                .collect::<Vec<_>>(),
+        );
+        for i in 0..n_raw {
+            let fi = &faces[i];
+            let env = AABB::from_corners([fi.bbox[0], fi.bbox[1]], [fi.bbox[2], fi.bbox[3]]);
+            let mut inside_cnt = 0usize;
+            for nb in cent_tree.locate_in_envelope_intersecting(env) {
+                let j = nb.data;
+                if i == j || faces[j].area >= fi.area * 0.95 {
+                    continue;
+                }
+                let c = *nb.geom();
+                if point_in_polygon(c[0], c[1], &fi.poly) {
+                    inside_cnt += 1;
+                    if inside_cnt >= 2 {
+                        keep[i] = false;
+                        break;
+                    }
                 }
             }
         }
+        let _ = Rectangle::from_corners([0.0_f64, 0.0], [0.0, 0.0]);
     }
     let mut faces: Vec<PslgFace> = faces
         .into_iter()
@@ -2017,29 +2033,55 @@ pub fn extract_pslg_title_block(
         return None;
     }
 
-    // Point-in-Polygon assignment of each TextItem to its smallest enclosing minimal 2-cell
-    for t in texts {
-        if t.text.trim().is_empty() || t.etype == "ACAD_TABLE_CELL" {
-            continue;
-        }
-        let mut best_face: Option<(usize, f64)> = None;
-        for (fi, f) in faces.iter().enumerate() {
-            let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(1e-5);
-            if t.cx < f.bbox[0] - eps
-                || t.cx > f.bbox[2] + eps
-                || t.cy < f.bbox[1] - eps
-                || t.cy > f.bbox[3] + eps
-            {
+    // Point-in-Polygon assignment of each TextItem to its smallest enclosing minimal 2-cell (R*-Tree O(T log F))
+    {
+        use rstar::primitives::{GeomWithData, Rectangle};
+        use rstar::{RTree, AABB};
+        let face_tree = RTree::bulk_load(
+            faces
+                .iter()
+                .enumerate()
+                .map(|(fi, f)| {
+                    let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(1e-5);
+                    GeomWithData::new(
+                        Rectangle::from_corners(
+                            [f.bbox[0] - eps, f.bbox[1] - eps],
+                            [f.bbox[2] + eps, f.bbox[3] + eps],
+                        ),
+                        fi,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        for t in texts {
+            if t.text.trim().is_empty() || t.etype == "ACAD_TABLE_CELL" {
                 continue;
             }
-            if point_in_polygon(t.cx, t.cy, &f.poly) || point_in_polygon(t.x, t.y, &f.poly) {
-                if best_face.is_none_or(|(_, a)| f.area < a) {
-                    best_face = Some((fi, f.area));
+            let env = AABB::from_corners(
+                [t.cx.min(t.x), t.cy.min(t.y)],
+                [t.cx.max(t.x), t.cy.max(t.y)],
+            );
+            let mut best_face: Option<(usize, f64)> = None;
+            for nb in face_tree.locate_in_envelope_intersecting(env) {
+                let fi = nb.data;
+                let f = &faces[fi];
+                let eps = ((f.bbox[2] - f.bbox[0]).min(f.bbox[3] - f.bbox[1]) * 0.05).max(1e-5);
+                if t.cx < f.bbox[0] - eps
+                    || t.cx > f.bbox[2] + eps
+                    || t.cy < f.bbox[1] - eps
+                    || t.cy > f.bbox[3] + eps
+                {
+                    continue;
+                }
+                if point_in_polygon(t.cx, t.cy, &f.poly) || point_in_polygon(t.x, t.y, &f.poly) {
+                    if best_face.is_none_or(|(_, a)| f.area < a) {
+                        best_face = Some((fi, f.area));
+                    }
                 }
             }
-        }
-        if let Some((fi, _)) = best_face {
-            faces[fi].texts.push(t.clone());
+            if let Some((fi, _)) = best_face {
+                faces[fi].texts.push(t.clone());
+            }
         }
     }
 
@@ -2083,23 +2125,56 @@ pub fn extract_pslg_title_block(
         f.full_text = f.lines.join("\n");
     }
 
-    // Build connected components of faces sharing an edge, and pick the title-block component
+    // Build connected components of faces sharing an edge via R*-Tree (O(F log F))
     let nf = faces.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nf];
-    for i in 0..nf {
-        for j in (i + 1)..nf {
+    {
+        use rstar::primitives::{GeomWithData, Rectangle};
+        use rstar::{RTree, AABB};
+        let adj_tree = RTree::bulk_load(
+            faces
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let a = f.bbox;
+                    let pad = ((a[2] - a[0]).max(a[3] - a[1]) * 0.04).max(snap_tol * 4.0);
+                    GeomWithData::new(
+                        Rectangle::from_corners([a[0] - pad, a[1] - pad], [a[2] + pad, a[3] + pad]),
+                        i,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        for i in 0..nf {
             let a = faces[i].bbox;
-            let b = faces[j].bbox;
-            let tol = ((a[2] - a[0]).max(a[3] - a[1]).max(b[2] - b[0]).max(b[3] - b[1]) * 0.04)
-                .max(snap_tol * 4.0);
-            let h_ov = a[2].min(b[2]) - a[0].max(b[0]);
-            let v_ov = a[3].min(b[3]) - a[1].max(b[1]);
-            let share_v = ((a[2] - b[0]).abs() <= tol || (b[2] - a[0]).abs() <= tol) && v_ov > tol;
-            let share_h = ((a[1] - b[3]).abs() <= tol || (b[1] - a[3]).abs() <= tol) && h_ov > tol;
-            if share_v || share_h {
-                adj[i].push(j);
-                adj[j].push(i);
+            let pad = ((a[2] - a[0]).max(a[3] - a[1]) * 0.04).max(snap_tol * 4.0);
+            let env = AABB::from_corners([a[0] - pad, a[1] - pad], [a[2] + pad, a[3] + pad]);
+            for nb in adj_tree.locate_in_envelope_intersecting(env) {
+                let j = nb.data;
+                if j <= i {
+                    continue;
+                }
+                let b = faces[j].bbox;
+                let tol = ((a[2] - a[0])
+                    .max(a[3] - a[1])
+                    .max(b[2] - b[0])
+                    .max(b[3] - b[1])
+                    * 0.04)
+                    .max(snap_tol * 4.0);
+                let h_ov = a[2].min(b[2]) - a[0].max(b[0]);
+                let v_ov = a[3].min(b[3]) - a[1].max(b[1]);
+                let share_v =
+                    ((a[2] - b[0]).abs() <= tol || (b[2] - a[0]).abs() <= tol) && v_ov > tol;
+                let share_h =
+                    ((a[1] - b[3]).abs() <= tol || (b[1] - a[3]).abs() <= tol) && h_ov > tol;
+                if share_v || share_h {
+                    adj[i].push(j);
+                    adj[j].push(i);
+                }
             }
+        }
+        for list in &mut adj {
+            list.sort_unstable();
         }
     }
 

@@ -1914,45 +1914,48 @@ pub fn extract_pmi_from_doc(
             }
         }
         if let Some(re) = chamfer_re {
-            let near_leader = !is_geom_bound
-                && leaders
-                    .iter()
-                    .any(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_txt_tol);
-            let is_standalone_chamfer = standalone_chamfer_re
-                .as_ref()
-                .map(|sr| sr.is_match(txt.trim()))
-                .unwrap_or(false);
-            let allow_c_prefix = *is_geom_bound || near_leader || is_standalone_chamfer;
-            for caps in re.captures_iter(txt) {
-                let Some(full_m) = caps.get(0) else {
-                    continue;
-                };
-                if !ascii_ident_bounds(txt, full_m.start(), full_m.end()) {
-                    continue;
-                }
-                let is_c_prefix = caps.get(1).is_some();
-                if is_c_prefix && !allow_c_prefix {
-                    continue;
-                }
-                let sz_opt = caps
-                    .get(1)
-                    .or_else(|| caps.get(2))
-                    .and_then(|m| m.as_str().parse::<f64>().ok())
-                    .filter(|v| {
-                        if is_c_prefix {
-                            *v > 0.0 && *v <= 12.0
-                        } else {
-                            *v > 0.0 && *v <= 100.0
-                        }
-                    });
-                if let Some(size_mm) = sz_opt {
-                    chamfers.push(ChamferCallout {
-                        raw_text: txt.clone(),
-                        size_mm,
-                        angle_deg: 45.0,
-                        xy: *xy,
-                        layer: layer.clone(),
-                    });
+            // Short-circuit regex before scanning `leaders` (99%+ of texts do not match chamfer syntax).
+            if re.is_match(txt) {
+                let near_leader = !is_geom_bound
+                    && leaders
+                        .iter()
+                        .any(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_txt_tol);
+                let is_standalone_chamfer = standalone_chamfer_re
+                    .as_ref()
+                    .map(|sr| sr.is_match(txt.trim()))
+                    .unwrap_or(false);
+                let allow_c_prefix = *is_geom_bound || near_leader || is_standalone_chamfer;
+                for caps in re.captures_iter(txt) {
+                    let Some(full_m) = caps.get(0) else {
+                        continue;
+                    };
+                    if !ascii_ident_bounds(txt, full_m.start(), full_m.end()) {
+                        continue;
+                    }
+                    let is_c_prefix = caps.get(1).is_some();
+                    if is_c_prefix && !allow_c_prefix {
+                        continue;
+                    }
+                    let sz_opt = caps
+                        .get(1)
+                        .or_else(|| caps.get(2))
+                        .and_then(|m| m.as_str().parse::<f64>().ok())
+                        .filter(|v| {
+                            if is_c_prefix {
+                                *v > 0.0 && *v <= 12.0
+                            } else {
+                                *v > 0.0 && *v <= 100.0
+                            }
+                        });
+                    if let Some(size_mm) = sz_opt {
+                        chamfers.push(ChamferCallout {
+                            raw_text: txt.clone(),
+                            size_mm,
+                            angle_deg: 45.0,
+                            xy: *xy,
+                            layer: layer.clone(),
+                        });
+                    }
                 }
             }
         }

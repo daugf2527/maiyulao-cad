@@ -517,12 +517,24 @@ pub(crate) fn extract_grid_tables_rs(
         out
     };
     let nearest_idx = |val: f64, edges: &[f64]| -> usize {
-        edges
-            .iter()
-            .enumerate()
-            .min_by(|a, b| (a.1 - val).abs().total_cmp(&(b.1 - val).abs()))
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        if edges.is_empty() {
+            return 0;
+        }
+        let descending = edges.len() >= 2 && edges[0] > edges[edges.len() - 1];
+        let pos = if descending {
+            edges.partition_point(|&e| e > val)
+        } else {
+            edges.partition_point(|&e| e < val)
+        };
+        if pos == 0 {
+            0
+        } else if pos >= edges.len() {
+            edges.len() - 1
+        } else if (val - edges[pos - 1]).abs() <= (edges[pos] - val).abs() {
+            pos - 1
+        } else {
+            pos
+        }
     };
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut tables_out = Vec::new();
@@ -614,19 +626,47 @@ pub(crate) fn extract_grid_tables_rs(
             .max(snap_tol * 2.0)
             .min((med_th * 0.8).max(s_min_dim * 0.25));
         let mut sub_parent: Vec<usize> = (0..surviving.len()).collect();
-        for a in 0..surviving.len() {
-            let (ax0, ay0, ax1, ay1) = cell_boxes[surviving[a]];
-            for b in (a + 1)..surviving.len() {
-                let (bx0, by0, bx1, by1) = cell_boxes[surviving[b]];
-                if ax0 - s_buf <= bx1
-                    && ax1 + s_buf >= bx0
-                    && ay0 - s_buf <= by1
-                    && ay1 + s_buf >= by0
-                {
+        if surviving.len() >= 32 {
+            let sub_tree = RTree::bulk_load(
+                surviving
+                    .iter()
+                    .enumerate()
+                    .map(|(a, &ci)| {
+                        let (x0, y0, x1, y1) = cell_boxes[ci];
+                        GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), a)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            for a in 0..surviving.len() {
+                let (ax0, ay0, ax1, ay1) = cell_boxes[surviving[a]];
+                let env = AABB::from_corners([ax0 - s_buf, ay0 - s_buf], [ax1 + s_buf, ay1 + s_buf]);
+                for nb in sub_tree.locate_in_envelope_intersecting(env) {
+                    let b = nb.data;
+                    if b <= a {
+                        continue;
+                    }
                     let ra = uf_find(&mut sub_parent, a);
                     let rb = uf_find(&mut sub_parent, b);
                     if ra != rb {
                         sub_parent[ra] = rb;
+                    }
+                }
+            }
+        } else {
+            for a in 0..surviving.len() {
+                let (ax0, ay0, ax1, ay1) = cell_boxes[surviving[a]];
+                for b in (a + 1)..surviving.len() {
+                    let (bx0, by0, bx1, by1) = cell_boxes[surviving[b]];
+                    if ax0 - s_buf <= bx1
+                        && ax1 + s_buf >= bx0
+                        && ay0 - s_buf <= by1
+                        && ay1 + s_buf >= by0
+                    {
+                        let ra = uf_find(&mut sub_parent, a);
+                        let rb = uf_find(&mut sub_parent, b);
+                        if ra != rb {
+                            sub_parent[ra] = rb;
+                        }
                     }
                 }
             }
@@ -642,6 +682,14 @@ pub(crate) fn extract_grid_tables_rs(
             }
         }
     }
+
+    let text_center_tree = RTree::bulk_load(
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| GeomWithData::new([t.cx, t.cy], i))
+            .collect::<Vec<_>>(),
+    );
 
     for comp in clean_comps {
         if comp.len() < 4 {
@@ -692,22 +740,41 @@ pub(crate) fn extract_grid_tables_rs(
             .clamp((med_th * 0.2).max(1e-5), (min_cw.min(min_ch) * 0.35).max(med_th * 1.5));
         let mut cell_txts: Vec<Vec<&TextItem>> = vec![Vec::new(); comp.len()];
         let mut unassigned_in_tbl: Vec<&TextItem> = Vec::new();
-        for t in texts {
-            if t.cx < tx0 - pad || t.cx > tx1 + pad || t.cy < ty0 - pad || t.cy > ty1 + pad {
-                continue;
-            }
+        let comp_cell_tree = RTree::bulk_load(
+            comp.iter()
+                .enumerate()
+                .map(|(li, &ci)| {
+                    let (x0, y0, x1, y1) = cell_boxes[ci];
+                    GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), li)
+                })
+                .collect::<Vec<_>>(),
+        );
+        let tbl_env = AABB::from_corners([tx0 - pad, ty0 - pad], [tx1 + pad, ty1 + pad]);
+        let mut tbl_text_ids: Vec<usize> = text_center_tree
+            .locate_in_envelope_intersecting(tbl_env)
+            .map(|nb| nb.data)
+            .collect();
+        tbl_text_ids.sort_unstable();
+        for ti in tbl_text_ids {
+            let t = &texts[ti];
             let mut chosen: Option<usize> = None;
-            for (li, &ci) in comp.iter().enumerate() {
-                let (x0, y0, x1, y1) = cell_boxes[ci];
-                if t.cx >= x0 && t.cx <= x1 && t.cy >= y0 && t.cy <= y1 {
+            let pt_env = AABB::from_corners([t.cx, t.cy], [t.cx, t.cy]);
+            for nb in comp_cell_tree.locate_in_envelope_intersecting(pt_env) {
+                let li = nb.data;
+                if chosen.is_none_or(|prev| li < prev) {
                     chosen = Some(li);
-                    break;
                 }
             }
             if chosen.is_none() {
                 let mut best_d = f64::INFINITY;
-                for (li, &ci) in comp.iter().enumerate() {
-                    let (x0, y0, x1, y1) = cell_boxes[ci];
+                let pad_env = AABB::from_corners([t.cx - pad, t.cy - pad], [t.cx + pad, t.cy + pad]);
+                let mut pad_cands: Vec<usize> = comp_cell_tree
+                    .locate_in_envelope_intersecting(pad_env)
+                    .map(|nb| nb.data)
+                    .collect();
+                pad_cands.sort_unstable();
+                for li in pad_cands {
+                    let (x0, y0, x1, y1) = cell_boxes[comp[li]];
                     if t.cx >= x0 - pad && t.cx <= x1 + pad && t.cy >= y0 - pad && t.cy <= y1 + pad {
                         let dx = (x0 - t.cx).max(0.0).max(t.cx - x1);
                         let dy = (y0 - t.cy).max(0.0).max(t.cy - y1);
@@ -1433,6 +1500,14 @@ pub(crate) fn score_title_block_candidate_unified(
     let h_top1 = distinct_hs.first().copied().unwrap_or(0.0);
     let h_top2 = distinct_hs.get(1).copied().unwrap_or(h_top1);
 
+    // Precompute whitespace-stripped text strings ONCE instead of inside every `(cell, line)` lookup.
+    let tb_compacts: Vec<(String, f64)> = tb_texts
+        .iter()
+        .filter_map(|t| {
+            let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
+            (!tc.is_empty()).then_some((tc, t.height.abs()))
+        })
+        .collect();
     let lookup_cell_height = |cell_txt: &str, hint_h: f64| -> f64 {
         let mut best_h = if hint_h.is_finite() && hint_h > 1e-6 {
             hint_h
@@ -1444,13 +1519,9 @@ pub(crate) fn score_title_block_candidate_unified(
             if line_compact.is_empty() {
                 continue;
             }
-            for t in &tb_texts {
-                let tc: String = t.text.chars().filter(|c| !c.is_whitespace()).collect();
-                if tc.is_empty() {
-                    continue;
-                }
-                if tc == line_compact || line_compact.contains(&tc) || tc.contains(&line_compact) {
-                    best_h = best_h.max(t.height.abs());
+            for (tc, th) in &tb_compacts {
+                if tc == &line_compact || line_compact.contains(tc.as_str()) || tc.contains(&line_compact) {
+                    best_h = best_h.max(*th);
                 }
             }
         }
@@ -2337,8 +2408,10 @@ pub(crate) fn extract_design_notes_rs(
         .collect();
     remaining.sort_by(|a, b| b.1.y.total_cmp(&a.1.y).then_with(|| a.1.x.total_cmp(&b.1.x)));
 
-    // Merge short horizontal continuations on the same baseline (e.g. "1." + body text)
+    // Merge short horizontal continuations on the same baseline (e.g. "1." + body text).
+    // Since `remaining` is sorted by Y descending, track `prefix_max_h` for O(T) early break!
     let mut rows: Vec<LineRow> = Vec::new();
+    let mut prefix_max_h = med_th;
     for (_idx, t) in remaining {
         let th = if t.height.is_finite() && t.height.abs() > 1e-6 {
             t.height.abs()
@@ -2350,12 +2423,21 @@ pub(crate) fn extract_design_notes_rs(
         let t_bb = t
             .visual_bbox
             .unwrap_or([t.x, t.y, t.x + est_w, t.y + th]);
-        if let Some(last) = rows.iter_mut().rev().find(|r| {
+        let max_y_gap = prefix_max_h.max(th) * 0.45;
+        let mut matched_idx: Option<usize> = None;
+        for (ri, r) in rows.iter().enumerate().rev() {
+            let dy = r.y - t.y;
+            if dy > max_y_gap {
+                break;
+            }
             let ref_h = r.h.max(th).max(med_th);
-            (r.y - t.y).abs() <= ref_h * 0.45
-                && t.x >= r.x
-                && (t.x - r.x_end) <= ref_h * 6.0
-        }) {
+            if dy.abs() <= ref_h * 0.45 && t.x >= r.x && (t.x - r.x_end) <= ref_h * 6.0 {
+                matched_idx = Some(ri);
+                break;
+            }
+        }
+        if let Some(ri) = matched_idx {
+            let last = &mut rows[ri];
             if !last.text.is_empty() {
                 last.text.push(' ');
             }
@@ -2368,6 +2450,7 @@ pub(crate) fn extract_design_notes_rs(
                 last.bbox[3].max(t_bb[3]),
             ];
         } else {
+            prefix_max_h = prefix_max_h.max(th);
             rows.push(LineRow {
                 x: t.x,
                 y: t.y,

@@ -6,8 +6,13 @@
 //! scanline rasterization. Also shares the backing `krilla::Data` (`Arc<[u8]>`) with
 //! vector PDF export so the raw font bytes are only read and stored once.
 
+use std::sync::Arc;
 use tiny_skia::{FillRule, Mask, PathBuilder, Transform};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use yoke::{Yoke, Yokeable};
+
+#[derive(Yokeable)]
+struct OwnedFace<'a>(Face<'a>);
 
 /// Rasterized / measured glyph bounding box & horizontal advance in pixels.
 ///
@@ -25,48 +30,52 @@ pub struct GlyphMetrics {
     pub advance_width: f32,
 }
 
-/// Zero-copy font handle backed by shared `Arc<[u8]>` (`krilla::Data`).
+/// Zero-copy font handle backed by shared `Arc<Vec<u8>>` with a once-parsed `ttf_parser::Face`.
 ///
-/// Constructing a `LazyFont` only validates the OpenType/TrueType header (~20 µs,
-/// 0 bytes of glyph outline heap). Individual glyphs are outlined and rasterized
-/// lazily on demand.
+/// Constructing a `LazyFont` parses the OpenType/TrueType/TTC directory table once (~20 µs,
+/// 0 bytes of glyph outline heap) and yokes the parsed `Face<'_>` directly to the backing
+/// `Arc<Vec<u8>>` via `yoke::Yoke`. Every subsequent `lookup_glyph_index`, `advance_width`,
+/// `metrics`, and `rasterize` call reads the pre-parsed tables in O(1) without re-parsing the
+/// font header, and `krilla_data()` shares the exact same `Arc<Vec<u8>>` with zero copy.
 pub struct LazyFont {
-    data: krilla::Data,
+    yoked: Yoke<OwnedFace<'static>, Arc<Vec<u8>>>,
     face_index: u32,
     units_per_em: f32,
 }
 
 impl LazyFont {
-    /// Parse a font face from shared `krilla::Data` at `face_index` (falls back to 0).
-    pub fn from_data(data: krilla::Data, face_index: u32) -> Option<Self> {
-        let (idx, upem) = match Face::parse(data.as_ref(), face_index) {
-            Ok(face) => (face_index, face.units_per_em()),
-            Err(_) if face_index != 0 => {
-                let face = Face::parse(data.as_ref(), 0).ok()?;
-                (0, face.units_per_em())
-            }
-            Err(_) => return None,
-        };
+    /// Construct from owned raw bytes, parsing the OpenType/TTC tables once.
+    pub fn from_bytes(bytes: Vec<u8>, face_index: u32) -> Option<Self> {
+        let cart = Arc::new(bytes);
+        let (yoked, idx): (Yoke<OwnedFace<'static>, Arc<Vec<u8>>>, u32) =
+            match Yoke::try_attach_to_cart(Arc::clone(&cart), |buf| {
+                Face::parse(buf.as_slice(), face_index).map(OwnedFace)
+            }) {
+                Ok(y) => (y, face_index),
+                Err(_) if face_index != 0 => {
+                    let y = Yoke::try_attach_to_cart(cart, |buf| {
+                        Face::parse(buf.as_slice(), 0).map(OwnedFace)
+                    })
+                    .ok()?;
+                    (y, 0)
+                }
+                Err(_) => return None,
+            };
+        let upem = yoked.get().0.units_per_em();
         if upem == 0 {
             return None;
         }
         Some(Self {
-            data,
+            yoked,
             face_index: idx,
             units_per_em: upem as f32,
         })
     }
 
-    /// Construct from owned raw bytes (zero-copy conversion into `krilla::Data`).
-    pub fn from_bytes(bytes: Vec<u8>, face_index: u32) -> Option<Self> {
-        let data: krilla::Data = bytes.into();
-        Self::from_data(data, face_index)
-    }
-
     /// Shared zero-copy backing bytes for `krilla::text::Font::new`.
     #[inline]
     pub fn krilla_data(&self) -> krilla::Data {
-        self.data.clone()
+        krilla::Data::from(Arc::clone(self.yoked.backing_cart()))
     }
 
     #[inline]
@@ -75,17 +84,14 @@ impl LazyFont {
     }
 
     #[inline]
-    fn parse_face(&self) -> Option<Face<'_>> {
-        Face::parse(self.data.as_ref(), self.face_index).ok()
+    fn face(&self) -> &Face<'_> {
+        &self.yoked.get().0
     }
 
     /// Look up the glyph index for `ch` (`0` means missing / `.notdef`).
     #[inline]
     pub fn lookup_glyph_index(&self, ch: char) -> u16 {
-        self.parse_face()
-            .and_then(|face| face.glyph_index(ch))
-            .map(|gid| gid.0)
-            .unwrap_or(0)
+        self.face().glyph_index(ch).map(|gid| gid.0).unwrap_or(0)
     }
 
     /// Fast O(1) horizontal advance width in pixels without computing glyph outlines.
@@ -95,9 +101,7 @@ impl LazyFont {
             return 0.0;
         }
         let px = px.clamp(0.5, 256.0);
-        let Some(face) = self.parse_face() else {
-            return 0.0;
-        };
+        let face = self.face();
         let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
         let scale = px / self.units_per_em;
         face.glyph_hor_advance(gid)
@@ -112,9 +116,7 @@ impl LazyFont {
             return GlyphMetrics::default();
         }
         let px = px.clamp(0.5, 256.0);
-        let Some(face) = self.parse_face() else {
-            return GlyphMetrics::default();
-        };
+        let face = self.face();
         let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
         let scale = px / self.units_per_em;
         let advance_width = face
@@ -150,9 +152,7 @@ impl LazyFont {
             return (GlyphMetrics::default(), Vec::new());
         }
         let px = px.clamp(0.5, 256.0);
-        let Some(face) = self.parse_face() else {
-            return (GlyphMetrics::default(), Vec::new());
-        };
+        let face = self.face();
         let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
         let scale = px / self.units_per_em;
         let advance_width = face
