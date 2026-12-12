@@ -176,10 +176,26 @@ pub struct CatalogEntry {
     pub keywords: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CatalogFileChecksum {
+    pub bytes: u64,
+    pub xxh3_128: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CatalogIntegrityManifest {
+    pub generation_id: String,
+    pub build_id: String,
+    pub catalog_search_jsonl: CatalogFileChecksum,
+    pub catalog_summary_csv: CatalogFileChecksum,
+}
+
 #[derive(Serialize, Clone)]
 struct CatalogIndexFile {
     ok: bool,
     generated_at_unix_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<CatalogIntegrityManifest>,
     input_dir: String,
     total_files: usize,
     succeeded: usize,
@@ -200,6 +216,10 @@ pub struct BatchCatalogOutcome {
     pub catalog_json_path: String,
     pub catalog_csv_path: String,
     pub catalog_jsonl_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<CatalogIntegrityManifest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_graph: Option<serde_json::Value>,
 }
@@ -2999,15 +3019,38 @@ fn catalog_impl(
     let catalog_csv_path = out_root.join("catalog_summary.csv");
     let catalog_jsonl_path = out_root.join("catalog_search.jsonl");
 
-    let unix_s = SystemTime::now()
+    let csv_tmp = NamedTempFile::new_in(out_root)
+        .map_err(|e| format!("Failed creating temp catalog_summary.csv: {e}"))?
+        .into_temp_path();
+    csv_export::write_catalog_csv(&csv_tmp, &entries)?;
+
+    let search_tmp_path = search_tmp.into_temp_path();
+    let jsonl_checksum = checksum_file_xxh3(&search_tmp_path)?;
+    let csv_checksum = checksum_file_xxh3(&csv_tmp)?;
+
+    let now_dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or_default();
+    let unix_s = now_dur.as_secs();
+    let generation_id = next_catalog_generation_id(
+        &jsonl_checksum.xxh3_128,
+        &csv_checksum.xxh3_128,
+        now_dur.as_nanos(),
+    );
+    let manifest = CatalogIntegrityManifest {
+        generation_id: generation_id.clone(),
+        build_id: crate::BUILD_ID.to_string(),
+        catalog_search_jsonl: jsonl_checksum,
+        catalog_summary_csv: csv_checksum,
+    };
+
+    let total_files = entries.len();
     let index_file = CatalogIndexFile {
         ok: true,
         generated_at_unix_s: unix_s,
+        manifest: Some(manifest.clone()),
         input_dir: input_dir.to_string(),
-        total_files: entries.len(),
+        total_files,
         succeeded,
         failed,
         elapsed_ms,
@@ -3021,11 +3064,6 @@ fn catalog_impl(
             .map_err(|e| format!("Failed writing catalog.json: {e}"))?;
         out.flush().map_err(|e| format!("Failed flushing catalog.json: {e}"))?;
     }
-    let csv_tmp = NamedTempFile::new_in(out_root)
-        .map_err(|e| format!("Failed creating temp catalog_summary.csv: {e}"))?
-        .into_temp_path();
-    csv_export::write_catalog_csv(&csv_tmp, &index_file.entries)?;
-    let total_files = index_file.total_files;
     drop(index_file);
     check_cancelled()?;
     let project_graph = with_graph.then(|| {
@@ -3033,14 +3071,15 @@ fn catalog_impl(
     });
 
     // Stage all output before publication. Serialize competing writers in this
-    // process and publish the manifest last. Each rename is individually atomic.
+    // process and publish the manifest (`catalog.json`) last. Each rename is individually atomic,
+    // and `manifest` checksums let readers detect any cross-process mix or partial replace.
     static PUBLISH: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
     let directory = out_root.canonicalize()
         .map_err(|e| format!("Failed resolving output dir {out_dir}: {e}"))?;
     let publish = PUBLISH.acquire(&directory.to_string_lossy());
     let _publication = wait_for_key(&publish)?;
     let outputs = [
-        (search_tmp.into_temp_path(), &catalog_jsonl_path),
+        (search_tmp_path, &catalog_jsonl_path),
         (csv_tmp, &catalog_csv_path),
         (json_tmp.into_temp_path(), &catalog_json_path),
     ];
@@ -3066,7 +3105,99 @@ fn catalog_impl(
         catalog_json_path: catalog_json_path.to_string_lossy().into_owned(),
         catalog_csv_path: catalog_csv_path.to_string_lossy().into_owned(),
         catalog_jsonl_path: catalog_jsonl_path.to_string_lossy().into_owned(),
+        generation_id,
+        manifest: Some(manifest),
     })
+}
+
+fn checksum_file_xxh3(path: &Path) -> Result<CatalogFileChecksum, String> {
+    use std::io::Read;
+    let mut f = File::open(path)
+        .map_err(|e| format!("CatalogIntegrityError: failed opening {}: {e}", path.display()))?;
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("CatalogIntegrityError: failed reading {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok(CatalogFileChecksum {
+        bytes: total,
+        xxh3_128: format!("{:032x}", hasher.digest128()),
+    })
+}
+
+fn next_catalog_generation_id(jsonl_hash: &str, csv_hash: &str, unix_ns: u128) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(jsonl_hash.as_bytes());
+    hasher.update(b":");
+    hasher.update(csv_hash.as_bytes());
+    hasher.update(&unix_ns.to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&seq.to_le_bytes());
+    format!("{:032x}", hasher.digest128())
+}
+
+/// Verify that `catalog.json`, `catalog_search.jsonl`, and `catalog_summary.csv` inside
+/// `catalog_dir` belong to the same generation when `catalog.json` carries a `manifest`.
+///
+/// Returns `Ok(None)` for standalone legacy `.jsonl` directories without `catalog.json` or
+/// without a `manifest` block, `Ok(Some(manifest))` when all three files match, or
+/// `Err("CatalogIntegrityError: ...")` on cross-process mix, truncation, or corruption.
+pub fn verify_catalog_integrity(
+    catalog_dir: &Path,
+) -> Result<Option<CatalogIntegrityManifest>, String> {
+    let manifest_path = catalog_dir.join("catalog.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct ManifestEnvelope {
+        #[serde(default)]
+        manifest: Option<CatalogIntegrityManifest>,
+    }
+    let f = File::open(&manifest_path)
+        .map_err(|e| format!("CatalogIntegrityError: failed opening catalog.json: {e}"))?;
+    let env: ManifestEnvelope = serde_json::from_reader(BufReader::new(f))
+        .map_err(|e| format!("CatalogIntegrityError: invalid catalog.json: {e}"))?;
+    let Some(manifest) = env.manifest else {
+        return Ok(None);
+    };
+    let checks = [
+        ("catalog_search.jsonl", &manifest.catalog_search_jsonl),
+        ("catalog_summary.csv", &manifest.catalog_summary_csv),
+    ];
+    for (name, expected) in checks {
+        let p = catalog_dir.join(name);
+        if !p.is_file() {
+            return Err(format!(
+                "CatalogIntegrityError: missing {name} required by catalog.json manifest (generation={})",
+                manifest.generation_id
+            ));
+        }
+        let actual = checksum_file_xxh3(&p)?;
+        if actual != *expected {
+            return Err(format!(
+                "CatalogIntegrityError: {name} checksum/size mismatch against catalog.json manifest \
+                 (generation={}; expected {} bytes/{}, got {} bytes/{}) — possible cross-process mix or partial write; rebuild catalog",
+                manifest.generation_id,
+                expected.bytes,
+                &expected.xxh3_128[..expected.xxh3_128.len().min(12)],
+                actual.bytes,
+                &actual.xxh3_128[..actual.xxh3_128.len().min(12)],
+            ));
+        }
+    }
+    Ok(Some(manifest))
 }
 
 // ===========================================================================
@@ -3164,6 +3295,7 @@ pub fn search_catalog_rs(
     let jsonl_path = if cat_path.is_file() {
         cat_path.to_path_buf()
     } else {
+        let _ = verify_catalog_integrity(cat_path)?;
         cat_path.join("catalog_search.jsonl")
     };
     if !jsonl_path.exists() {
@@ -3910,5 +4042,87 @@ mod tests {
         let sv_b = fr.sub_views.iter().find(|s| s.title.as_deref() == Some("键槽大样图")).expect("subview 键槽大样图");
         assert_eq!(sv_a.inferred_scale, Some(100.0));
         assert_eq!(sv_b.inferred_scale, Some(10.0));
+    }
+
+    #[test]
+    fn test_catalog_three_file_manifest_detects_cross_process_mix() {
+        use acadrust::entities::Text;
+        use acadrust::types::Vector3;
+        let root = std::env::temp_dir().join(format!(
+            "cadpeek_cat_manifest_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let in_dir = root.join("in");
+        let out_dir = root.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        let dxf = in_dir.join("sheet_a.dxf");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("PHASE6_MANIFEST_TOKEN".to_string(), Vector3::new(10.0, 20.0, 0.0))
+                .with_height(5.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+        let outcome = batch_catalog_rs(
+            in_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            true,
+            "auto",
+            true,
+            Some(10),
+        )
+        .expect("build catalog");
+        assert!(outcome.ok);
+        assert!(!outcome.generation_id.is_empty());
+        let manifest = outcome.manifest.expect("manifest returned");
+        assert_eq!(manifest.generation_id, outcome.generation_id);
+        assert_eq!(
+            verify_catalog_integrity(&out_dir).unwrap().as_ref(),
+            Some(&manifest)
+        );
+        let hits = search_catalog_rs(out_dir.to_str().unwrap(), "PHASE6_MANIFEST_TOKEN", false, 5)
+            .expect("search healthy catalog");
+        assert_eq!(hits.total_hits, 1);
+
+        // 1. Simulate cross-process equal-length overwrite of catalog_search.jsonl
+        let jsonl_p = out_dir.join("catalog_search.jsonl");
+        let orig_jsonl = fs::read(&jsonl_p).unwrap();
+        let mut tampered_jsonl = orig_jsonl.clone();
+        if let Some(pos) = tampered_jsonl
+            .windows(b"PHASE6".len())
+            .position(|w| w == b"PHASE6")
+        {
+            tampered_jsonl[pos..pos + 6].copy_from_slice(b"PHASE9");
+        }
+        fs::write(&jsonl_p, &tampered_jsonl).unwrap();
+        let err_j = search_catalog_rs(out_dir.to_str().unwrap(), "PHASE9", false, 5)
+            .expect_err("mixed jsonl must fail integrity check");
+        assert!(err_j.contains("CatalogIntegrityError"), "err={err_j}");
+        assert!(err_j.contains("catalog_search.jsonl"), "err={err_j}");
+        fs::write(&jsonl_p, &orig_jsonl).unwrap();
+
+        // 2. Simulate cross-process mix on catalog_summary.csv
+        let csv_p = out_dir.join("catalog_summary.csv");
+        let orig_csv = fs::read(&csv_p).unwrap();
+        let mut tampered_csv = orig_csv.clone();
+        tampered_csv.extend_from_slice(b"stale_row\r\n");
+        fs::write(&csv_p, &tampered_csv).unwrap();
+        let err_c = search_catalog_rs(out_dir.to_str().unwrap(), "PHASE6_MANIFEST_TOKEN", false, 5)
+            .expect_err("mixed csv must fail integrity check");
+        assert!(err_c.contains("CatalogIntegrityError"), "err={err_c}");
+        assert!(err_c.contains("catalog_summary.csv"), "err={err_c}");
+        fs::write(&csv_p, &orig_csv).unwrap();
+
+        // 3. Restored files pass cleanly again
+        let hits2 = search_catalog_rs(out_dir.to_str().unwrap(), "PHASE6_MANIFEST_TOKEN", false, 5)
+            .expect("restored catalog passes");
+        assert_eq!(hits2.total_hits, 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

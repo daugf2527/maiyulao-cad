@@ -9,3 +9,10 @@ JSONL、CSV、JSON 全部准备好并检查取消状态后，按上述顺序逐�
 ## 首轮验证
 
 Linux debug CLI，本次改动前后分别使用 `8dacd28f61fa1ffe` 和 `5eb273b7751d6a79` 构建。D01 通过，单图限制得到 1/1/1，递归目录得到 15 个文件、14 张图页与 1 个解析失败。另用 160 份长文本 DXF，在排序中间插入一个空文件和一份超过 10 MiB 的 DXF。两工作线程实测 162 条记录，161 成功、1 失败，8,694,670 字节 JSONL 以及 CSV 逐字节一致，主索引移除生成时间后和项目图摘要均一致。单轮峰值 RSS 从 92,096 KiB 到 85,460 KiB，耗时从 5.27 秒到 6.93 秒。此轮含大图且与编译并行，不能据此推断普遍加速。
+
+## 第六阶段 · 目录三文件代次与清单校验（2026-12-12）
+
+- `batch_frames.rs` 新增 `CatalogFileChecksum`（`bytes` + 流式 `xxh3_128`）与 `CatalogIntegrityManifest`（`generation_id`、`build_id`、`catalog_search_jsonl`、`catalog_summary_csv`）。
+- 写出顺序固定为：`catalog_search.jsonl` → `catalog_summary.csv` → 计算两文件 128 位 XXH3 校验与唯一 `generation_id` → 写入 `catalog.json`（含 `manifest`）→ 按 `jsonl -> csv -> json` 顺序原子 `persist`，同时在 `BatchCatalogOutcome` 返回 `generation_id` 与 `manifest`。
+- `search_catalog_rs`（经 `verify_catalog_integrity`）在读取含 `manifest` 的目录索引前强制核对 `catalog_search.jsonl` 与 `catalog_summary.csv` 的字节数与 `xxh3_128`，一旦检测到跨进程混写、部分替换或等长篡改立即返回 `CatalogIntegrityError`，兼容无 `catalog.json` 的独立 `.jsonl` 历史路径。
+- 验证：Rust 单测 `test_catalog_three_file_manifest_detects_cross_process_mix`（`batch_frames` 11/11）与 CLI 端到端测试 [tests/test_catalog_manifest_and_outputs_phase6.py](../tests/test_catalog_manifest_and_outputs_phase6.py)（2/2）覆盖健康搜索、等长改写 `catalog_search.jsonl` 拒绝、篡改 `catalog_summary.csv` 拒绝与恢复后通过。

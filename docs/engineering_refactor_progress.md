@@ -113,3 +113,15 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
 - **`doc_loader` 与 `v7_bridge` 领域解耦**：`doc_loader.rs` 改为通过 `DocProbeDomainHooks`（`lib.rs::ensure_domain_hooks_registered()` 注入）调用行业标记与类名识别，正式纳入 `verify_architecture_gates.py` 的 `PURE_KERNEL_NO_DOMAINS`；`v7_bridge.rs` 移除硬编码 `TCH_`/`AEC_`/`AECC_` 过滤改用 `default_enabler_registry().lookup`，纳入 `STRICT_ZERO_VENDOR_KERNEL`。
 - **`cad-enablers` 插件边界加固**：`EnablerRegistry` 新增 `lookup_all` 与 `matched_enabler_ids` 显式上报重叠优先级冲突与胜出者；`decode_document_custom_entities` 经上游 `CheckedProxyGraphics` 提取可用代理图元（显式剔除 `Extents` 占位外框），补齐 `source`/`geometry_status`/`usable_primitives`/`has_proxy_graphics`/`overlap_enablers`/`warnings` 与 `unmatched_total`/`unmatched_samples`，四个 enabler 在无原生图元且无代理图形时统一输出 `metadata_only` 警告；附加 Map 3D `ObjectData` 在重叠实体上不再静默丢弃。
 - **代理外框零面积守恒与重复逻辑收敛**：新增 Rust 单测与 `tests/test_enablers_and_decoupling_phase5.py` 验证仅 `Extents` 外框、闭合 AcGi `Polygon` 代理与 `TCH_WALL` 自定义实体在 `measure`/`loops`/`audit` 均不污染净面积；`AcadArchEnabler`/`Civil3dEnabler` 优先接入上游 `arch::kind_of`/`civil::kind_of`，收敛 `domains/tarch.rs` 与 `scene_ir.rs` 重复实现，记录 BigFont/NURBS/CSV 三项保留手写实现的上游缺口与替换条件，细节见[插件与复用](refactor_plugins_and_reuse.md)。
+
+## V06 第六阶段 · 输出一致性、目录清单校验与冻结候选全库重扫（2026-12-12）
+
+- **目录三文件代次与清单校验**：`batch_frames.rs` 在 `catalog.json` 中写入 `CatalogIntegrityManifest`（`generation_id`、`build_id`、`catalog_search.jsonl` 与 `catalog_summary.csv` 的字节数与 128 位 XXH3 校验），并在 `search_catalog_rs` 读取目录时强制校验，检出跨进程混写或等长篡改即报 `CatalogIntegrityError`（Rust `batch_frames` 11/11 + `tests/test_catalog_manifest_and_outputs_phase6.py` 2/2），详见[目录](refactor_catalog.md)。
+- **31 张分层图纸四通道输出对拍**：15 公开 + 8 跨行业 + 8 国内开发集，除 1 张零几何空图（`ACadSharp_geoloc.dwg`）按预期返回 PDF `EMPTY_DRAWING` 外，**30/30 非空图纸** PNG/SVG/PDF/Tiles 全部生成且 `inspect/png/svg/pdf` `bbox` 守恒一致，30/30 PDF 经 `pikepdf(attempt_recovery=False)` 严格检查 **0 语法警告**，详见[排版与 PDF](refactor_pdf.md)。
+- **冻结候选全库重扫**（构建 `21cc2b72304d-0fe48ab068f542ee`，独立进程 `inspect --json`，`RAYON_NUM_THREADS=1`，`RLIMIT_AS=3 GiB`，总耗时 344.68 s，SHA-256 去重后 1,872 份唯一内容零重复）：
+  - 跨行业：1,050/1,050 成功，0 崩溃 0 超时，降级 660，RSS P50=54.8 / P95=73.9 / P99=137.6 / Max=612.7 MiB（>256 MiB 5 张），缺 SHX 633（有文字 411 / 0 文字仅样式表 222）。
+  - 国内全部：822 份（820 成功、1 空文件、1 受控 `RESOURCE_LIMIT`——39.26 MiB 极大图触发 3 GiB `SHARED_LIVE` 工作区保护），0 崩溃 0 超时，降级 68，RSS P50=65.7 / P95=127.5 / P99=186.5 / Max=1,080.0 MiB（>256 MiB 6 张），缺 SHX 50（50/0）。
+  - ↳ 国内开发集（`dev_disjoint`）：572 份（570 成功、1 空文件、1 受控 `RESOURCE_LIMIT`），Max=1,080.0 MiB。
+  - ↳ 国内留出集（`holdout_disjoint`）：**250/250（100%）成功**，0 崩溃 0 超时，降级 20，RSS P50=63.8 / P95=99.3 / P99=121.4 / Max=291.3 MiB（>256 MiB 1 张），缺 SHX 17（17/0）。
+  - 合计（1,872 唯一内容）：**1,870 成功、1 空文件、1 受控 `RESOURCE_LIMIT`、0 崩溃、0 超时**，全库峰值 RSS 由 1,240.1 MiB 降至 **1,080.0 MiB**。
+- **保留待验边界（诚实标注）**：Release LTO `<= 23 MiB` 体积门禁、Windows/macOS 跨平台构建与进程树回收、PyO3 Release wheel 与 `npm pack` 跨平台测试需在推送分支后由 `.github/workflows/ci.yml` 与 `release.yml` 异步验收；外部 AutoCAD / Accore 渲染逐字对照与本地缺失 `shapely` 环境的 T5 第三方实图面积对照保留待验状态。

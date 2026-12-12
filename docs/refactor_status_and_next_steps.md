@@ -2,7 +2,7 @@
 
 2026-12-12 · 11.1.0 · Linux 本地调试构建
 
-**第一至第五阶段（远端整合与同版本基线、写回与数据保真、内存归因与并发压测、几何边界与分页版本检测、插件边界与上游复用）均已在本地分支 `refactor/phase1-integration-baseline` 完成提交与同版本验收（暂未推送）。** 详见[阶段总记录](engineering_refactor_progress.md)、[批注写回](refactor_writeback.md)、[运行时](refactor_runtime.md)、[几何](refactor_geometry.md)与[插件与复用](refactor_plugins_and_reuse.md)。下一步进入第六阶段（输出与跨平台发布验收）。
+**第一至第六阶段本地改造与冻结候选验收已全部完成（本地分支 `refactor/phase1-integration-baseline`，暂未推送）。** 详见[阶段总记录](engineering_refactor_progress.md)、[批注写回](refactor_writeback.md)、[运行时](refactor_runtime.md)、[几何](refactor_geometry.md)、[插件与复用](refactor_plugins_and_reuse.md)、[目录](refactor_catalog.md)与[排版与 PDF](refactor_pdf.md)。剩余仅需推送触发 GitHub Actions CI 完成 Release LTO 体积、Windows/macOS 跨平台与外部 CAD/Accore 待验项。
 
 ## 一、从输入到输出
 
@@ -26,13 +26,13 @@
 | A02 | 文档和场景共用版本复核、同键等待、清理代次，覆盖递归外参和缺失后补齐。三种配置各 10 次连续查询通过 | 并发保存、路径切换、多版本混读 |
 | A03、A04、R11 | MCP 分离控制与计算，子进程超时回收，Python 独立池、Node 异步接口；阶段三完成 `X01` 三方案取消实测（默认多工 104.2 ms vs 单工 3,857.6 ms、子进程 SIGKILL 7.6 ms）、72 次 1/2/4 线程矩阵、100 轮冷暖/清缓存/取消/断管/并发写混合压测（`tests/test_runtime_stress.py` 3/3） | Windows 进程树与跨平台 CI 实机验证待第六阶段 |
 | G10–G14 | 单位与开口、三维投影、样条、比对、裁剪和面积的 10 个反例通过；阶段四修复样条断点 PNG/PDF 渲染、DXF `ACDBASSOC*` 哨兵误杀、补齐断点样条/跨层曲线孔岛/镜像弯曲块/凹 L 形视口解析真值测试；公开 15 图三入口守恒 15/15、T5 解析 5/5（`3.12e-12`） | 本地 venv 缺 `shapely` 致 T5 独立实图面积对照暂记待补；各实例长尾误差待第六阶段扩样 |
-| B10–B12 | CLI/MCP 四布局各提取四次，目录按批写搜索记录；阶段四全链路落地 `query` `snapshot_version` 翻页版本检测（等长编辑 + 恢复 `mtime` 返回 `INPUT_CHANGED`），统一 `visit_text` 复用 `text_anchor_ocs` 修复 `BOTTOM_LEFT` 排序分歧；同版本公开 15 图 15/15、两库分层 24 图（108 页 1,879 条文字）24/24 一致 | 目录三文件代次/清单校验、字段依赖裁剪待第五/六阶段 |
-| B13 | MTEXT 复用上游样式段，色彩、字号和标签画布已核对，24 项专项 Rust 测试通过 | 位图仍过滤低于 1.5 像素的小字，BigFont、复杂文字和真实字形对照待第六阶段 |
+| B10–B12 | CLI/MCP 四布局各提取四次，目录按批写搜索记录；阶段四落地 `query` `snapshot_version` 翻页版本检测并修复 `BOTTOM_LEFT` 排序分歧（公开 15/15、分层 24/24）；阶段六为目录三文件补齐 `generation_id` + XXH3-128 清单校验防跨进程混用（`CatalogIntegrityError`） | 字段依赖裁剪与多进程锁文件跨平台验证待后续迭代 |
+| B13 | MTEXT 复用上游样式段，24 项专项 Rust 测试通过；阶段六完成 31 图 PNG/SVG/PDF/Tiles 四通道对拍（30/30 非空图 `bbox` 守恒、`pikepdf` 0 警告）及全库 1,872 图缺 SHX 口径拆解（683 报缺中 222 张 0 文字仅样式表声明，461 张含文字图已由 TTF/内置矢量替代绘制） | BigFont 原生字形逐字对照、外部 CAD 阅读器对照与 Windows 字体栈保留待验 |
 | R10 | 阶段三完成高峰图/小文件高膨胀图逐段 RSS 归因，升级 `Lease` 按最后 `Arc` 引用计费 + 空闲缓存无重入驱逐、延迟视图分配前预算、补齐 `diff`/`annotate`/`pdf` 预算并将 PDF OCG 校准为 `96×`（`H01` PDF 峰值 2,340.7 → 1,132.2 MiB，`X01` 1,961.4 → 637.8 MiB），三档限额 9/9 通过 | 工作区预估仍无法代替内核硬限，上游 `acadrust` 单次解析内存峰值优化留待上游协同 |
 | R12 | 同一慢图 5 视口、8 曲面，展开 40 次降至 8 次，单轮 39.15 秒降至 9.31 秒；阶段四定位 71k–88k 线段触及 `1.5M` 切分上限，修复降级消息并行竞态（确定性 `split_limit`）并修复 `Layout1` 顶层诚实透传 `loops_incomplete=true, degraded=true` | 三维 ACIS 曲面高重叠线框二维平面切分仍按预算诚实降级并给出安全下界 |
 | C10 | 阶段二完成 XDATA 1005 归因、`writeback_differences` 与 `--strict-lossless`；阶段五完成 `doc_loader`/`v7_bridge` 领域解耦并焊入 P2 架构门禁，`cad-enablers` 补齐重叠优先级、来源溯源、`metadata_only` 诊断、未匹配上报及代理外框零净面积验证（`tests/test_enablers_and_decoupling_phase5.py`） | 外部 CAD 验收待第六阶段 |
 | C11 | 共用类型映射、画布与统计和目录 CSV 写出；阶段五按锁定版 `acadrust` 收敛 `arch/civil::kind_of`、`is_tarch_class_name`、`unit_conversion_from_insunits`、`ocs_xy`，并记录 BigFont/NURBS/CSV 保留项的上游缺口与替换条件 | 孤立 CR、取消发布和跨平台兼容待第六阶段复核 |
-| V00 | 第一阶段本地同版本集成回归已完成（Rust 310/310、PyO3/pytest 289 passed / 1 skipped、Node 5/5、架构与版本门禁、定向 13/13、公开 `ci_gate.py` 全过），修复 4 处门禁/测试滞后 | Release LTO 体积、跨平台 CI（macOS/Windows）、独立实图真值与发布前全库复验待后续阶段完成 |
+| V00 / V06 | 第一至第六阶段本地同版本验收全部通过；冻结候选在 1,872 份唯一图纸（含跨行业 1,050、国内开发集 572、国内留出集 250）全库 `inspect` 实测 1,870 成功 / 1 空文件 / 1 受控 `RESOURCE_LIMIT` / 0 崩溃 / 0 超时，留出集 250/250 全过，峰值 RSS 降至 1,080.0 MiB | Release LTO（`<= 23 MiB`）、PyO3 Release wheel、npm、Windows/macOS 跨平台待推送触发 GitHub Actions 验收；外部 CAD/Accore 与 Shapely 第三方面积对照保留待验 |
 
 ## 三、实测说明
 
