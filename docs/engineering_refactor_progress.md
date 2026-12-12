@@ -94,3 +94,16 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
   - `writeback_differences` 增补图层属性（冻结/关闭/锁定/可打印/颜色/透明度）、非缓存数据库对象留存（检出 `sample_AC1014`/`AC1015` DWG 省略 `Dictionary`/`MultiLeaderStyle`/`TableStyle` 与 `new-office-layout-with-xref` DXF 省略 `Unknown(3364)`）、内联 `ATTRIB` 与 `object_xdata` 检查（放行图层 `AcCmTransparency` 的 `0 -> OPAQUE(0x020000FF)` 等价规范化）、以及 `xdata_dangling_handle_zeroed` / `xdata_live_handle_lost` 分类；DXF 接入 `proxy_format_substitutions()`，ASCII 批注保持 `< AC1021` 源版本不强制升级。
   - CLI / MCP / PyO3 / `command_spec` 统一新增 `--strict-lossless`（`strict_lossless`），任意格式路径检出损失均在落盘前返回 `LOSSY_WRITE_REFUSED` 且保持原目标完整。
 - **验收证据**：新增 4 项 Rust 单测（`health_annotate` 16/16）与 `tests/test_writeback_fidelity.py`（CLI / MCP / PyO3 + 15 张公开图 4 档矩阵与二次写回 + 并发同目标），细节见[批注写回](refactor_writeback.md)。
+
+## R10 / R11 第三阶段 · 内存归因、共享对象计费与并发压测（2026-12-12）
+
+- **高峰图与小文件高膨胀逐段归因**：定位矢量 PDF 导出在 `pdf_export/layers.rs::adapt_page` 解码 `lopdf` DOM 造成约 80–100× 瞬时膨胀（`H01` 2,340.7 MiB、`X01` 1,961.4 MiB），以及小文件高膨胀图 `H03`（7.99 MiB 在内存占 ~493 MiB）估重偏低。将 OCG 分配前预算校准为 `96×` 内容流大小后，`H01` PDF 峰值降至 **1,132.2 MiB（-51.6%，39.9s → 11.37s）**，`X01` 降至 **637.8 MiB（-67.5%，15.21s）**，均诚实退回平面矢量 PDF 并标记 `pdf_layers_unavailable`；`doc_loader::estimate_doc_bytes_for_doc` 升级为结构深度累加估算。
+- **共享对象最后引用计费与预算补齐**：`memory_budget.rs` 引入 `SHARED_LIVE` + 统一 `TOTAL_RESERVED` + 自有租约 `Lease`（仅在最后一份 `Arc` 引用释放时归还额度，阻塞时单次无重入驱逐空闲缓存重试）；`scene_ir.rs` 延迟视图改为 `LeasedAllLoops` / `LeasedCanonical` 并在分配前申请额度；补齐 `diff` 双图、`annotate` 克隆编码及 `pdf_export` 临时副本/校验/OCG 预算。
+- **解码取消实测与压测**：`X01` 实测 `MCP_WORKERS>=2`（默认多工）取消后小图等待 **104.2 ms**（相对单工 3,857.6 ms 快 37×），保留进程内多工以保热缓存，硬抢占走 CLI/Node 子进程（7.6 ms SIGKILL）。新增 `tests/test_runtime_stress.py` 覆盖三档 `RLIMIT_AS`（9/9）、1/2/4 线程矩阵（72/72）与 100 轮冷暖/清缓存/取消/断管/并发写混合压测，细节见[运行时](refactor_runtime.md)。
+
+## G14 / B12 第四阶段 · 几何边界精度、闭环透传与分页版本检测（2026-12-12）
+
+- **已知慢图（5 视口 8 曲面）修复**：定位 `loops_incomplete` 源于 8 个 3D 曲面展开 71,380–88,021 条高重叠线段触及 `max_total_splits = 1,500,000`；修复并行 `atomic_splits` 导致降级消息不确定的竞态（改为确定性 `split_limit`），并修复 `Layout1` 顶层未透传视口/并集 `loops_incomplete` 与 `degraded_reasons` 的缺陷。
+- **样条断点渲染与 DXF 预检修复**：`rich_ir/normalize.rs`（`Spline`/`Helix`）与 `explode_bridge.rs` 改用 `curves::trace_spline` 分支绘制，修复完整重节点处样条从 PNG/PDF 消失且零桥接线；`doc_loader.rs` 精准豁免 AutoCAD `ACDBASSOCPERSSUBENTMANAGER`（`10^9`）与 `ACDBASSOC*DEPENDENCY`（`i32::MAX`）合法哨兵，保留恶意计数炸弹拦截。
+- **翻页版本检测与 `BOTTOM_LEFT` 锚点收敛**：`query` CLI（`--snapshot-version`）与 MCP（`snapshot_version`）落地内容指纹校验，检出翻页中途等长编辑 + 恢复 `mtime` 并返回 `INPUT_CHANGED`；`scene_ir::visit_text` 统一复用 `text_decode::text_anchor_ocs`（升级 3D `ocs_to_wcs_xy`）消除 `Left+Bottom` 排序分歧。
+- **验证证据**：新增 `tests/test_geometry_and_pagination_phase4.py`（6/6，覆盖断点样条渲染、跨层 4 级曲线孔岛、镜像弯曲块雅可比、凹 L 形视口裁剪、翻页 `snapshot_version` 与 `BOTTOM_LEFT` 排序）；T5 解析真值 5/5（`3.12e-12`）+ 公开 15 图 15/15 + 分层 24 图（12 跨行业 + 12 国内，108 页 1,879 条文字）**24/24 一致**，细节见[几何](refactor_geometry.md)。

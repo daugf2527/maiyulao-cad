@@ -772,6 +772,7 @@ const QUERY_ARGS: &[ArgSpec] = &[
     ARG_WITH_AXES,
     flg("offset", "--offset", None, ArgType::Integer, false, Some("0"), &[], "Zero-based cursor offset for pagination"),
     flg("limit", "--limit", None, ArgType::Integer, false, Some("200"), &[], "Maximum items to return (0 = unlimited for geometry/instances)"),
+    flg("snapshot_version", "--snapshot-version", None, ArgType::String, false, None, &[], "Optional snapshot_version token from a previous page; fails with INPUT_CHANGED if the drawing changed between pages"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -934,7 +935,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         args: QUERY_ARGS,
         json_output_keys: &[
             "ok", "active_layout", "units", "total", "offset", "returned",
-            "truncated", "next_offset", "entities", "hits", "instances", "matches", "elicitation",
+            "truncated", "next_offset", "snapshot_version", "entities", "hits", "instances", "matches", "elicitation",
         ],
         examples: &[
             "maiyulao-cad query drawing.dwg --layer A-WALL --type LINE,ARC --json",

@@ -736,7 +736,7 @@ pub(crate) fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
     } else {
         t.insertion_point
     };
-    ocs_xy(t.normal.z, pt.x, pt.y)
+    crate::ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z)
 }
 
 pub(crate) fn map_unicode_superscript(s: &str) -> Option<String> {

@@ -84,6 +84,7 @@ pub(crate) use text_decode::*;
 pub use text_decode::{MAX_MINSERT_GRID, DrawingScaleContext, register_heap_collector, maybe_trim_heap, decode_cad_text_with_font_cp_rs, decode_cad_text_with_font_rs, decode_cad_text_rs, strip_mtext_formatting, strip_mtext_formatting_with_font, MAX_SAFE_COORD, DEFAULT_MAX_OLE_BYTES};
 pub(crate) use doc_loader::*;
 pub use doc_loader::{ProbeInfo, DEFAULT_MAX_EXPANDED_ENTITIES, estimate_expanded_entities, check_expansion_budget, check_ole_budget, load_cad_doc, CachedCadDoc, clear_cad_doc_cache, load_cad_doc_cached_with_hit, load_cad_doc_cached, entity_is_visible, entity_aci_rs, rot_xy};
+pub use cache_version::verify_file_snapshot_version;
 pub(crate) mod geometry_core;
 pub(crate) use geometry_core::*;
 pub use geometry_core::{ocs_xy, ocs_to_wcs_xy, dxftype_name, collect_layouts, layout_entities, list_target_layouts_for_all, list_target_layouts_for_all_file, resolve_active_layout, resolve_active_layout_with_reason, resolve_measure_layout_with_reason, detect_ucs_deg, eval_spline_2d, BBoxDict, LayoutSummary, TextItem};

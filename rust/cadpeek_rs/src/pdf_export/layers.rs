@@ -130,6 +130,13 @@ fn adapt_page(pdf: &mut Document, page: ObjectId, runs: &[usize], groups: &[Obje
         let stream = pdf.get_object(id)?.as_stream()?;
         data.extend(stream.get_plain_content()?);
     }
+    // `lopdf::content::Content::decode` expands uncompressed PDF command streams ~80-100x into
+    // `Operation` + `Vec<Object>` heap nodes; reserve before decoding so mega drawings degrade
+    // cleanly to flat PDF (or fail with ResourceLimitExceeded when layers are required).
+    let _dom_budget = crate::memory_budget::reserve(
+        "PDF OCG layer DOM",
+        data.len().saturating_mul(96),
+    )?;
     let mut content = Content::decode(&data)?;
     drop(data);
     let mut indices = runs.iter();

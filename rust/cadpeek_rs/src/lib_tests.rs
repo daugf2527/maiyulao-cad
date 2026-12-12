@@ -601,6 +601,7 @@ fn test_doc_cache_byte_budget_lru_eviction() {
                 doc: Arc::new(CadDocument::new()),
                 probe,
                 decode_ctx: decode_ctx::DocDecodeCtx::default_western(),
+                _mem_lease: Arc::new(crate::memory_budget::Lease::zero()),
             }),
         }
     };

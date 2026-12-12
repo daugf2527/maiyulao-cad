@@ -70,3 +70,43 @@ Node 曾出现子进程已退出、目标 Writable 在 final 阶段仍然阻塞�
 | 国内 | 41,163,072 | 0.5 ms | 2.811 s | 1,135.13 MiB | 131.04 MiB |
 
 控制通道及时响应仍不能保证工作线程立即可用。解码阶段的协作取消只能在可返回的检查点生效，进程峰值可能继续上涨。此测试无法定位各次内部分配的调用点，也不能外推 1,937 张图纸的尾延迟。
+
+## 阶段三 · 内存分配归因、共享计费、预算补齐与并发压测（2026-12-12）
+
+### 1. 高峰图与小文件高膨胀图逐段 RSS 归因
+
+在独立进程内按阶段实测匿名高峰样本（解析 `load_cad_doc` → 场景 `build_normalized_scene` → 闭环 `closed_loops_all` → 检查/JSON → 光栅 PNG → 矢量 PDF）：
+
+| 样本（匿名） | 源文件 | 实体数 | 解析 HWM | 场景 HWM | 闭环 RSS | PDF 原峰值 | PDF 96×预算后峰值 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| H01（国内最大） | 39.26 MiB | 489,829 | 1,020.2 MiB | 1,239.5 MiB | 871.0 MiB | 2,340.7 MiB (39.9s) | **1,132.2 MiB (11.37s)** |
+| H02（国内次大） | 23.10 MiB | 486,834 | 997.5 MiB | 1,250.1 MiB | 1,042.1 MiB | 2,667.0 MiB | 受预算保护降级 |
+| H03（小文件高膨胀） | 7.99 MiB | 4,447 | 618.8 MiB | Drop 后 126.1 MiB | — | — | 估重修正不再错误滞留 |
+| H06（原基线 591 MiB） | 1.89 MiB | — | 94.3 MiB | 111.8 MiB | — | 136.5 MiB | 136.5 MiB |
+| X01（跨行业最大） | 43.57 MiB | 199,627 | 610.1 MiB | 610.1 MiB | 771.3 MiB | 1,961.4 MiB | **637.8 MiB (15.21s)** |
+
+- **核心根因**：矢量 PDF 导出在 `pdf_export/layers.rs::adapt_page` 中调用 `lopdf::content::Content::decode(&data)` 将纯内容流展开约 80–100 倍为 `Operation` 堆结构，造成单页大图 +1.3 至 +1.7 GiB 峰值尖峰。以 `CADPEEK_PDF_OCG=0` 对照验证 `H01` 从 2,397.4 MiB 降至 1,120.0 MiB 后，将 `adapt_page` 分配前预算校准为 `data.len().saturating_mul(96)`，超限时诚实退回平面矢量 PDF 并标记 `degraded = true, degraded_reasons = ["pdf_layers_unavailable"]`；公开小图仍完整保留 OCG 结构化图层（`tests/test_pdf_layers.py` 4/4 通过）。
+- **小文件高膨胀修正**：`H03`（7.99 MiB，仅 4,447 实体）在 `acadrust::CadDocument` 内膨胀至 ~493 MiB，旧估重仅按 10×文件大小算 80 MiB 导致 `CORE_DOC_CACHE` 长期钉住。现升级 `doc_loader::estimate_doc_bytes_for_doc` 深度累加实体、Hatch 路径、多段线顶点、样条控制点/节点、`graphic_data`/`raw_dwg_data` 及非图形对象，并与 DWG 20× / DXF 10× 取较大值。
+
+### 2. 共享对象按最后引用计费与缺失预算补齐
+
+- `memory_budget.rs` 新增全局统一账本 `TOTAL_RESERVED` 与 `SHARED_LIVE` 及自有租约 `Lease`（`reserve_shared()`），由缓存条目与被借用 `Arc` 共同持有，**直到最后一个 `Arc` 引用释放时才归还额度**；当请求预算受 `SHARED_LIVE > 0` 阻塞时触发单次无重入 `evict_idle_caches_once()` 驱逐空闲缓存后重试。单测 `shared_lease_charges_until_final_arc_reference_drops`（3/3）验证了借用期间不提前退还、尾引用释放后立即可再借用。
+- `scene_ir.rs`：`NormalizedScene` 持有 `_mem_lease: Lease`，延迟视图包装为 `LeasedAllLoops` / `LeasedCanonical`，新增分配前申请额度的 `try_canonical_scene()` 与 `try_closed_loops_all()`。
+- 缺失预算补齐：`topology.rs::diff_impl_opts_with_theme`（双图对比预算）、`health_annotate.rs`（`(*doc_arc).clone()` 前克隆与编码预算）、`pdf_export.rs` / `publication.rs` / `layers.rs`（PDF 场景、校验与 OCG DOM 预算）。
+
+### 3. 解码取消三方案实测与架构决策
+
+在最大跨行业图 `X01`（43.57 MiB）上实测三种取消形态（冷读 150 ms 后取消，随即测 `ping` 与小图查询延迟）：
+
+| 方案 | `ping` 延迟 | 紧随小图查询 | 内存回收 | 决策结论 |
+|---|---:|---:|---|---|
+| MCP `WORKERS=1`（单工阻塞） | 0.6 ms | 3,857.6 ms | 等解码结束 | 仅单核退化场景 |
+| MCP `WORKERS>=2`（默认多工） | 0.8 ms | **104.2 ms**（快 37×） | 保留热缓存 | **保留默认进程内多工**：避免 500 MiB+ `CadDocument` IPC 反复序列化与丢失热缓存 |
+| 独立子进程 `SIGKILL` | — | **84.9 ms**（kill+reap 7.6 ms + CLI 77.4 ms） | 100% OS 立即回收 | 已有 CLI / Node 子进程路径提供硬抢占隔离，按需选用 |
+
+### 4. 三档限额、1/2/4 线程矩阵与 100 轮混合压测
+
+新增 [tests/test_runtime_stress.py](../tests/test_runtime_stress.py)（3/3 通过，总耗时 4.32 s）：
+- **三档 `RLIMIT_AS`（160 / 256 / 512 MiB × 3 轮）**：`doctor` 9/9 成功，`canteen.dwg` `inspect` 9/9 受控返回 `RESOURCE_LIMIT`，零信号崩溃。
+- **1/2/4 线程矩阵**：`RAYON_NUM_THREADS ∈ {1,2,4} × CADPEEK_MCP_WORKERS ∈ {1,2,4}` 共 9 组 × 8 请求 = 72/72 成功，ID 多重集一致，无死锁。
+- **100 轮混合压力**：冷暖交替 + `clear_caches` + 取消 + 断管（4 KiB 满缓冲不读超时退出）+ 同目标并发写回，验证退出码、文件完整性、线程/FD/子进程无泄漏且取消后无残留发布。

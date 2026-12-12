@@ -88,6 +88,10 @@ impl FileVersion {
         Self::read(path, Some(self)).is_ok_and(|v| self.same_content(v))
     }
 
+    pub(crate) fn token(self) -> String {
+        format!("{:032x}-{}", self.digest, self.stamp.size)
+    }
+
     #[cfg(test)]
     pub(crate) fn sample(digest: u128) -> Self {
         Self {
@@ -95,6 +99,23 @@ impl FileVersion {
             digest,
         }
     }
+}
+
+/// Compute (and optionally verify) a content-digest snapshot token for lossless cursor pagination.
+/// Rejects pagination across concurrent/interleaved edits to the underlying CAD file.
+pub fn verify_file_snapshot_version(
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let actual = FileVersion::read(path, None)?.token();
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if exp != actual {
+            return Err(format!(
+                "InputChanged: snapshot_version mismatch (expected {exp}, current {actual}); drawing changed during pagination, restart from offset 0"
+            ));
+        }
+    }
+    Ok(actual)
 }
 
 pub(crate) fn check_cancelled() -> Result<(), String> {

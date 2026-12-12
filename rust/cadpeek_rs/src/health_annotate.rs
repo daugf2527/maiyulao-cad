@@ -1637,6 +1637,10 @@ pub fn annotate_review_dxf_with_strict_opts(
 
     let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
     let (doc_arc, probe, _) = load_cached_doc(in_p)?;
+    let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
+        .saturating_mul(2);
+    let _annotate_budget =
+        crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
     let mut doc = (*doc_arc).clone();
     let orig_version = doc.version;

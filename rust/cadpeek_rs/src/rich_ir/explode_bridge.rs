@@ -525,8 +525,10 @@ fn project_vec3(cam: &OrthoCamera3D, v: Vector3) -> Option<[f64; 2]> {
     (px.is_finite() && py.is_finite()).then_some([px, py])
 }
 
-fn sample_spline_3d(sp: &Spline) -> Vec<Vector3> {
-    crate::curves::eval_spline_3d(sp)
+fn sample_spline_3d_parts(sp: &Spline) -> Vec<Vec<Vector3>> {
+    crate::curves::trace_spline(sp, |p| p)
+        .map(|trace| trace.parts.into_iter().map(|p| p.points).collect())
+        .unwrap_or_default()
 }
 
 fn project_ocs_bulge_poly(
@@ -667,16 +669,19 @@ pub fn project_exploded_entity_2d(
             }
         }
         EntityType::Spline(sp) => {
-            let pts3 = sample_spline_3d(sp);
-            let pts: Vec<[f64; 2]> = pts3
-                .into_iter()
-                .filter_map(|p| project_vec3(cam, p))
-                .collect();
-            if pts.len() >= 2 {
-                vec![(pts, sp.flags.closed)]
-            } else {
-                Vec::new()
+            let parts = sample_spline_3d_parts(sp);
+            let is_closed = sp.flags.closed && parts.len() == 1;
+            let mut out = Vec::with_capacity(parts.len());
+            for pts3 in parts {
+                let pts: Vec<[f64; 2]> = pts3
+                    .into_iter()
+                    .filter_map(|p| project_vec3(cam, p))
+                    .collect();
+                if pts.len() >= 2 {
+                    out.push((pts, is_closed));
+                }
             }
+            out
         }
         EntityType::Polyline(pl) => {
             let pts: Vec<[f64; 2]> = pl

@@ -39,3 +39,28 @@ cad-kernel 直接使用已锁定的 kurbo 0.13.1。acadrust 的分段 NURBS 接�
 误差预算针对同层圆锥曲线的并集。高偏心率椭圆的弧长使用数值积分，跨层嵌套、含 bulge 的多段线、非矩形视口剪裁仍依赖轮廓近似，尚未证明其统一误差上界。
 
 T5 的 quick 模式通过 5/5 解析算例，最大相对误差 3.12e-12。公开图纸的 measure、loops、audit 三条链 15/15 一致。本次 quick 跳过独立真值核对。
+
+## 阶段四 · 几何精度边界、闭环透传、样条断点渲染与分页版本检测（2026-12-12）
+
+### 1. 已知慢图（5 视口 8 曲面）`loops_incomplete` 根因与两项修复
+
+- **根因诊断**：该 5.62 MiB 样本在 `Model` 展开 8 个 3D ACIS 曲面后产生 71,380 条高重叠 2D 线框段（`Layout1` 5 视口合计 88,021 段），二维平面交点切分触发上限 `max_total_splits = 1,500,000` 并诚实降级为 `loop_noding_budget_exceeded` 与 `loop_cycle_step_limit_reached`（不伪造完整净面积，仅给出安全下界）。
+- **修复 1（确定性）**：`scene_ir.rs` 原降级消息读取并行 `atomic_splits.load()`，导致同图两次运行交替输出 `splits=1503467` 与 `splits=1503921`。现改为确定性输出 `split_limit={max_total_splits}`，同图连续运行 `degraded_reasons` 逐字节一致。
+- **修复 2（`Layout1` 降级透传）**：原 `PaperSpaceMeasureBreakdown` 未将各视口及 `model_visible_union` 的 `loops_incomplete` / `degraded_reasons` 聚合回顶层，导致 `Layout1` 误报 `loops_incomplete=false, degraded=false`。现已完整透传，复测 `Layout1` 诚实报告 `loops_incomplete=true, degraded=true, reasons=["non_plan_viewport", "loop_noding_budget_exceeded(n_segments=88021, split_limit=1500000)", "loop_cycle_step_limit_reached"]`。
+
+### 2. 样条断点渲染、曲线边界解析真值与 DXF 预检误杀修复
+
+- **样条断点渲染修复**：旧渲染路径 `rich_ir/normalize.rs`（`EntityType::Spline`、`EntityType::Helix`）与 `rich_ir/explode_bridge.rs` 调用 `eval_spline_2d/3d`，在完整重节点（multiplicity = degree + 1）处返回空点集，导致整条样条从 PNG/PDF 渲染中凭空消失。现统一改为调用 `crate::curves::trace_spline` 分支逐段输出，既完整绘制全部连续分支，又绝不在断点间隙绘制虚假桥接线。
+- **DXF `ACDBASSOC*` 预检误杀修复**：AutoCAD 导出的真实 DXF 中 `ACDBASSOCPERSSUBENTMANAGER` 用 group 90 = `1000000000` 表示持久子实体基址，`ACDBASSOC*DEPENDENCY` 用 group 90 = `2147483647`（`i32::MAX`）表示默认 `order` 哨兵（与 `acadrust-0.6.9` `associative.rs` 源码核实一致，且上游已对真正计数做 `min(100_000)` 封顶）。`doc_loader.rs::check_dxf_preflight_limits` 现精准豁免这两类合法哨兵，同时保留对 `ACDBASSOCNETWORK` 等恶意计数炸弹（如 `500_000_000`）的 `ResourceLimitExceeded` 拦截；原被误杀的真实 DXF 样本复测 `inspect`/`measure` 恢复正常通过。
+- **新增解析真值回归**（[tests/test_geometry_and_pagination_phase4.py](../tests/test_geometry_and_pagination_phase4.py)，6/6 通过）：
+  1. 断点样条：解析长度 `102.0`（相对误差 `< 1e-6`），PNG 像素采样证实左右两支均绘制且中段间隙 0 像素桥接，矢量 PDF 正常输出 `4` 图元。
+  2. 跨层 4 级嵌套曲线孔岛（同心圆 R=100/60/30/10 交替落于两层）：`measure`/`loops`/`audit` 三入口净面积与 `π(100² - 60² + 30² - 10²) = 7200π` 一致。
+  3. 镜像 + 非均匀缩放弯曲块 `INSERT`（`sx=-2, sy=3`）：验证面积按雅可比 `|det| = 6` 守恒且弧长符合椭圆积分真值。
+  4. 非矩形凹 L 形视口裁剪：验证裁剪后净面积精确等于 L 形区域 `300.0`（剔除凹口 `100.0`）。
+  5. 注：本地 `.venv` 暂未安装 `shapely`，故 T5 完整模式的第三方 Shapely 实图面积对照暂记为环境缺失待补；T5 quick 模式解析真值 5/5（最大相对误差 `3.12e-12`）+ 公开 15 图三入口守恒 15/15 全部通过。
+
+### 3. 文字分页版本变更检测与 `BOTTOM_LEFT` 锚点一致性修复
+
+- **翻页版本检测（`snapshot_version`）**：`cache_version.rs` 新增 `verify_file_snapshot_version`，所有单文件 `query` JSON 响应附带 `<32-hex-xxh3>-<bytes>` 内容指纹 `snapshot_version`，CLI `--snapshot-version` 与 MCP `snapshot_version`（同步注册于 `command_spec.rs`）在查询前后双重校验；即使翻页中途对文件做**等长原地改写并恢复原 `mtime`**，CLI 仍立即返回 `INPUT_CHANGED`、MCP 返回 `isError + InputChanged`。
+- **`BOTTOM_LEFT` 锚点漂移修复**：在 24 张分层真实图纸对拍中发现 `scene_ir.rs::visit_text` 对 `Left + Bottom` 文本手写了与 `text_decode.rs::text_anchor_ocs` 相反的对齐点选择分支，导致 1 张跨行业图排序出现分歧（23/24）。现 `visit_text` 统一复用 `crate::text_anchor_ocs`（并升级为完整 3D `ocs_to_wcs_xy`），消除重复逻辑并新增单元测试 `test_bottom_left_text_anchor_inspect_and_query_order_parity`。
+- **同版本复测**：公开 15 图门禁 **15/15（20/20 用例）通过**；两库按尺寸分箱中位抽样 **24 张真实图纸（12 跨行业 + 12 国内设计院，20 张触发多页翻页，合计 108 页、1,879 条文字）** 通过常驻 MCP + `snapshot_version` 逐页核对，与 `inspect.texts` **24/24 完全一致**。

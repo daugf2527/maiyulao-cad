@@ -277,12 +277,19 @@ pub(crate) fn check_dxf_preflight_limits(path: &Path) -> Result<(), String> {
                         }
                     }
                 }
-            } else if cur_kind.starts_with("ACDBASSOC") && code == 90 {
+            } else if cur_kind.starts_with("ACDBASSOC")
+                && cur_kind != "ACDBASSOCPERSSUBENTMANAGER"
+                && code == 90
+            {
                 // Guard against associative-network count bombs (e.g. 500M) without ever rejecting
-                // legitimate `ACAD_TABLE` / `TABLECONTENT` integer cell values (group 91/92).
+                // legitimate `ACAD_TABLE` / `TABLECONTENT` integer cell values (group 91/92),
+                // AutoCAD's `ACDBASSOCPERSSUBENTMANAGER` base subentity-ID sentinel (10^9), or
+                // `AcDbAssocDependency::order` default sentinel (`i32::MAX` = 2147483647).
                 const MAX_ASSOC_COUNT: i64 = 50_000_000;
                 if let Ok(cnt) = val.parse::<i64>() {
-                    if cnt > MAX_ASSOC_COUNT {
+                    let is_dep_order_sentinel =
+                        cur_kind.ends_with("DEPENDENCY") && cnt == i32::MAX as i64;
+                    if cnt > MAX_ASSOC_COUNT && !is_dep_order_sentinel {
                         return Err(format!(
                             "ResourceLimitExceeded: {cur_kind} declared count ({cnt}) exceeds safety limit ({MAX_ASSOC_COUNT})"
                         ));
@@ -467,6 +474,7 @@ pub struct CachedCadDoc {
     pub doc: Arc<CadDocument>,
     pub probe: ProbeInfo,
     pub decode_ctx: Arc<crate::decode_ctx::DocDecodeCtx>,
+    pub(crate) _mem_lease: Arc<crate::memory_budget::Lease>,
 }
 
 pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usize {
@@ -477,13 +485,68 @@ pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usiz
     mb.saturating_mul(1024 * 1024)
 }
 
-#[inline]
-pub(crate) fn estimate_doc_bytes(file_size_bytes: u64, entity_count: usize) -> usize {
+/// Structural resident-memory estimate for a loaded `CadDocument`.
+/// Accounts for dense hatches, polyline vertices, proxy/raw payloads, objects, and compressed DWG expansion.
+pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument) -> usize {
+    let is_dwg = doc.dwg_source_version.is_some();
     let by_file = usize::try_from(file_size_bytes)
         .unwrap_or(usize::MAX)
-        .saturating_mul(10);
-    let by_entities = entity_count.saturating_mul(std::mem::size_of::<EntityType>() + 128);
-    by_file.max(by_entities)
+        .saturating_mul(if is_dwg { 20 } else { 10 });
+    let mut structural = doc
+        .entities()
+        .count()
+        .saturating_mul(std::mem::size_of::<EntityType>() + 192)
+        .saturating_add(doc.objects.len().saturating_mul(512))
+        .saturating_add(doc.object_xdata.len().saturating_mul(160));
+    for e in doc.entities() {
+        if let Some(ref gd) = e.common().graphic_data {
+            structural = structural.saturating_add(gd.len());
+        }
+        match e {
+            EntityType::Hatch(h) => {
+                structural = structural.saturating_add(h.paths.len().saturating_mul(160));
+            }
+            EntityType::LwPolyline(lp) => {
+                structural = structural.saturating_add(lp.vertices.len().saturating_mul(40));
+            }
+            EntityType::Polyline2D(p) => {
+                structural = structural.saturating_add(p.vertices.len().saturating_mul(48));
+            }
+            EntityType::Polyline3D(p) => {
+                structural = structural.saturating_add(p.vertices.len().saturating_mul(48));
+            }
+            EntityType::Spline(sp) => {
+                structural = structural.saturating_add(
+                    sp.control_points
+                        .len()
+                        .saturating_add(sp.fit_points.len())
+                        .saturating_mul(32),
+                );
+            }
+            EntityType::Unknown(u) => {
+                structural = structural.saturating_add(u.raw_dwg_data.as_ref().map_or(0, Vec::len));
+            }
+            EntityType::Extended(ex) => {
+                if let acadrust::entities::ExtendedEntityData::Arch(a) = &ex.data {
+                    structural =
+                        structural.saturating_add(a.raw_dwg_data.as_ref().map_or(0, Vec::len));
+                }
+            }
+            _ => {}
+        }
+    }
+    for o in doc.objects.values() {
+        match o {
+            acadrust::objects::ObjectType::Unknown { raw_dwg_data, .. } => {
+                structural = structural.saturating_add(raw_dwg_data.as_ref().map_or(0, Vec::len));
+            }
+            acadrust::objects::ObjectType::Arch(a) => {
+                structural = structural.saturating_add(a.raw_dwg_data.as_ref().map_or(0, Vec::len));
+            }
+            _ => {}
+        }
+    }
+    by_file.max(structural)
 }
 
 use crate::cache_version::{FileVersion, KeyLocks, MAX_LOAD_ATTEMPTS};
@@ -641,9 +704,15 @@ pub(crate) fn load_versioned_doc(
             continue;
         }
         let (doc, probe) = loaded?;
-        let est_bytes = estimate_doc_bytes(probe.file_size_bytes, doc.entities().count());
+        let est_bytes = estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc);
+        let mem_lease = Arc::new(crate::memory_budget::reserve_shared("cached document", est_bytes)?);
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
-        let cached = Arc::new(CachedCadDoc { doc: Arc::new(doc), probe, decode_ctx });
+        let cached = Arc::new(CachedCadDoc {
+            doc: Arc::new(doc),
+            probe,
+            decode_ctx,
+            _mem_lease: mem_lease,
+        });
         let evicted = {
             let mut lru = lock_doc_cache(cache);
             if generation != lru.generation {

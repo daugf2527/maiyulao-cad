@@ -1613,6 +1613,10 @@ pub fn export_pdf_impl_with_layers(
     });
     let path = Path::new(path_str);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let _pdf_budget = crate::memory_budget::reserve(
+        "PDF scene & stream",
+        doc.entities().count().saturating_mul(768).max(4 << 20),
+    )?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);
@@ -1742,6 +1746,14 @@ pub fn export_pdf_frames(
 ) -> Result<PdfExportOutcome, String> {
     let path = Path::new(path_str);
     let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let _pdf_frames_budget = crate::memory_budget::reserve(
+        "PDF frames stream",
+        doc.entities()
+            .count()
+            .saturating_mul(768)
+            .saturating_add(frames.len().saturating_mul(2 << 20))
+            .max(4 << 20),
+    )?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     crate::append_doc_degraded_reasons(&mut degraded_reasons, &probe, &xref_status);

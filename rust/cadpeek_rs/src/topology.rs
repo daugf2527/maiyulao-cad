@@ -3195,7 +3195,20 @@ pub fn diff_impl_opts_with_theme(
     let pa_path = Path::new(path_a);
     let pb_path = Path::new(path_b);
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
+    let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
+    let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
     let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
+    let doc_b_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_b.file_size_bytes, &doc_b);
+    let _diff_workspace_guard = crate::memory_budget::reserve(
+        "diff dual-doc workspace",
+        doc_b_bytes.saturating_add(
+            doc_a
+                .entities()
+                .count()
+                .saturating_add(doc_b.entities().count())
+                .saturating_mul(256),
+        ),
+    )?;
     let mut diff_degraded_reasons: Vec<String> = Vec::new();
     let xref_a = crate::fidelity_ext::collect_xref_status_rs(&doc_a, pa_path);
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);

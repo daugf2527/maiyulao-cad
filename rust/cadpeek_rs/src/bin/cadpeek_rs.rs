@@ -665,6 +665,9 @@ AI AGENT NOTES:
         /// Maximum number of items to return (0 = unlimited for geometry/instances)
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        /// Optional snapshot_version token from a previous page; fails with INPUT_CHANGED if drawing changed between pages
+        #[arg(long)]
+        snapshot_version: Option<String>,
         /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
         #[arg(long)]
         context: Option<String>,
@@ -1560,6 +1563,11 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
             "UNSUPPORTED_FORMAT",
             "Supported CAD inputs are .dwg (AC1009-AC1032) and .dxf; tile formats are png or jpg.",
         )
+    } else if msg.contains("InputChanged") {
+        (
+            "INPUT_CHANGED",
+            "The source drawing changed during pagination or writeback; restart from offset 0 or retry.",
+        )
     } else if msg.contains("LOSSY_WRITE_REFUSED") {
         (
             "LOSSY_WRITE_REFUSED",
@@ -1702,9 +1710,16 @@ fn finalize_query_json(
     instances: bool,
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
-) {
+    snap_token: Option<&str>,
+) -> Result<(), String> {
     if Path::new(file).is_dir() {
-        return;
+        return Ok(());
+    }
+    if let Some(tok) = snap_token {
+        _rust_core::verify_file_snapshot_version(Path::new(file), Some(tok))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("snapshot_version".into(), json!(tok));
+        }
     }
     if let Ok(cached) = load_cad_doc_cached(file) {
         let snap = val.clone();
@@ -1724,6 +1739,7 @@ fn finalize_query_json(
             );
         }
     }
+    Ok(())
 }
 
 fn finalize_measure_json(
@@ -3043,10 +3059,19 @@ fn run() -> Result<(), String> {
             with_axes,
             offset,
             limit,
+            snapshot_version,
             context,
             save_context,
             json,
         } => {
+            let snap_token = if !Path::new(&file).is_dir() {
+                Some(_rust_core::verify_file_snapshot_version(
+                    Path::new(&file),
+                    snapshot_version.as_deref(),
+                )?)
+            } else {
+                None
+            };
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack(Path::new(&file), context.as_deref(), save_context)?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
@@ -3082,7 +3107,7 @@ fn run() -> Result<(), String> {
                     if with_axes {
                         attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                     }
-                    finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack);
+                    finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
                     print_json_pretty(&val)?;
                 } else {
                     execute_match_symbol_cmd(
@@ -3205,7 +3230,7 @@ fn run() -> Result<(), String> {
                         "entities": items,
                     });
                     if json {
-                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack);
+                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
                         print_json_pretty(&val)?;
                     } else {
                         println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), total);
@@ -3247,7 +3272,7 @@ fn run() -> Result<(), String> {
                         if with_axes {
                             attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                         }
-                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack);
+                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
                         print_json_pretty(&val)?;
                     } else {
                         println!(
@@ -3362,7 +3387,7 @@ fn run() -> Result<(), String> {
                     })
                 };
                 if json {
-                    finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack);
+                    finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snap_token.as_deref())?;
                     print_json_pretty(&val)?;
                 } else {
                     println!("Layout: all ({} layouts) | Matched: {}", layout_names.len(), total_matched);
@@ -3395,7 +3420,7 @@ fn run() -> Result<(), String> {
                         if with_axes {
                             attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                         }
-                        finalize_query_json(&mut val, &file, true, source_file.as_deref(), &pack);
+                        finalize_query_json(&mut val, &file, true, source_file.as_deref(), &pack, snap_token.as_deref())?;
                         print_json_pretty(&val)?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3432,7 +3457,7 @@ fn run() -> Result<(), String> {
                         if with_axes {
                             attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                         }
-                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack);
+                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
                         print_json_pretty(&val)?;
                     } else {
                         println!(

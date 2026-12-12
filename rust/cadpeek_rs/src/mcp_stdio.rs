@@ -1136,11 +1136,26 @@ fn tool_cad_query(args: &Value) -> Result<Value, String> {
                 .to_string(),
         );
     }
+    let snapshot_version = opt_str(args, "snapshot_version");
+    let snap_token = if !Path::new(file).is_dir() {
+        Some(crate::verify_file_snapshot_version(
+            Path::new(file),
+            snapshot_version,
+        )?)
+    } else {
+        None
+    };
     let mut val = if has_like {
         tool_cad_match_symbol(args)?
     } else {
         tool_cad_query_inner(args)?
     };
+    if let Some(ref tok) = snap_token {
+        crate::verify_file_snapshot_version(Path::new(file), Some(tok.as_str()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("snapshot_version".into(), json!(tok));
+        }
+    }
     if !Path::new(file).is_dir() {
         if with_axes {
             attach_axis_locations_to_json(&mut val, file, layout, !no_rotate)?;

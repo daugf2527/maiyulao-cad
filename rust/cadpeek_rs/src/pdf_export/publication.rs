@@ -16,6 +16,10 @@ pub(super) fn finish(
         .finish()
         .map_err(|e| format!("krilla PDF finalize failed: {e:?}"))?;
     check_cancelled()?;
+    let _pdf_verify_budget = crate::memory_budget::reserve(
+        "PDF finalize & verify",
+        raw.len().saturating_mul(6),
+    )?;
     let parsed = lopdf::Document::load_mem(&raw).map_err(|e| format!("Invalid PDF: {e}"))?;
     if page_count == 0 || parsed.get_pages().len() != page_count {
         return Err("PDF page count mismatch".to_owned());
@@ -24,11 +28,16 @@ pub(super) fn finish(
         let adapted = layers
             .adapt(parsed, cad)
             .map_err(|e| format!("PDF layers: {e}"))?;
+        let _reverify_budget = crate::memory_budget::reserve(
+            "PDF layered verify",
+            adapted.len().saturating_mul(4),
+        )?;
         let checked =
             lopdf::Document::load_mem(&adapted).map_err(|e| format!("Invalid layered PDF: {e}"))?;
         if checked.get_pages().len() != page_count {
             return Err("Layered PDF page count mismatch".to_owned());
         }
+        drop(checked);
         Ok(adapted)
     };
     let bytes = if layers.enabled() {

@@ -1,9 +1,16 @@
-//! Non-blocking admission estimates. Third-party allocations still need OS isolation
-//! for a hard bound. No caller waits for another worker to return its reservation.
+//! Non-blocking admission estimates for both transient work (`Reservation`) and
+//! reference-counted shared objects (`Lease`, released only when the last `Arc` drops).
+//! Third-party allocations still need OS isolation for a hard bound.
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const MIB: usize = 1 << 20;
-static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static TOTAL_RESERVED: AtomicUsize = AtomicUsize::new(0);
+static SHARED_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static EVICTING_CACHES: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Debug)]
 #[must_use]
@@ -18,11 +25,75 @@ impl Drop for Reservation<'_> {
     }
 }
 
+/// Owned memory lease attached to shared `Arc`-backed structures (`CachedCadDoc`,
+/// `NormalizedScene`, lazy views). Bytes remain charged until the final strong reference drops.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct Lease {
+    bytes: usize,
+}
+
+impl Lease {
+    #[inline]
+    pub(crate) const fn zero() -> Self {
+        Self { bytes: 0 }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            SHARED_LIVE.fetch_sub(self.bytes, Relaxed);
+            TOTAL_RESERVED.fetch_sub(self.bytes, Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn current_total_reserved() -> usize {
+    TOTAL_RESERVED.load(Relaxed)
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn current_shared_live() -> usize {
+    SHARED_LIVE.load(Relaxed)
+}
+
+#[cfg(test)]
 fn try_claim(counter: &AtomicUsize, bytes: usize, limit: usize) -> Result<Reservation<'_>, usize> {
     counter.fetch_update(Relaxed, Relaxed, |n| {
         n.checked_add(bytes).filter(|&v| v <= limit)
     })?;
     Ok(Reservation { counter, bytes })
+}
+
+fn try_claim_total(bytes: usize, limit: usize) -> Result<(), usize> {
+    TOTAL_RESERVED
+        .fetch_update(Relaxed, Relaxed, |n| {
+            n.checked_add(bytes).filter(|&v| v <= limit)
+        })
+        .map(|_| ())
+}
+
+fn evict_idle_caches_once() {
+    EVICTING_CACHES.with(|flag| {
+        if flag.get() {
+            return;
+        }
+        flag.set(true);
+        crate::scene_ir::clear_scene_cache();
+        crate::doc_loader::clear_cad_doc_cache();
+        crate::render::clear_font_caches();
+        flag.set(false);
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -86,14 +157,57 @@ fn available(configured: usize) -> usize {
     limit
 }
 
-pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
-    crate::cache_version::check_cancelled()?;
+fn effective_limit() -> usize {
     let limit = crate::parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048);
     #[cfg(target_os = "linux")]
     let limit = available(limit);
-    try_claim(&IN_FLIGHT, bytes, limit).map_err(|busy| {
-        format!("ResourceLimitExceeded: {stage} needs ~{bytes} bytes, {busy} reserved, {limit} available budget")
+    limit
+}
+
+fn claim_with_eviction(stage: &str, bytes: usize) -> Result<(), String> {
+    crate::cache_version::check_cancelled()?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    let limit = effective_limit();
+    if try_claim_total(bytes, limit).is_ok() {
+        return Ok(());
+    }
+    if SHARED_LIVE.load(Relaxed) > 0 {
+        evict_idle_caches_once();
+        let retry_limit = effective_limit();
+        if try_claim_total(bytes, retry_limit).is_ok() {
+            return Ok(());
+        }
+        let busy = TOTAL_RESERVED.load(Relaxed);
+        let shared = SHARED_LIVE.load(Relaxed);
+        return Err(format!(
+            "ResourceLimitExceeded: {stage} needs ~{bytes} bytes, {busy} reserved ({shared} shared live), {retry_limit} available budget"
+        ));
+    }
+    let busy = TOTAL_RESERVED.load(Relaxed);
+    Err(format!(
+        "ResourceLimitExceeded: {stage} needs ~{bytes} bytes, {busy} reserved, {limit} available budget"
+    ))
+}
+
+pub(crate) fn reserve(stage: &str, bytes: usize) -> Result<Reservation<'static>, String> {
+    claim_with_eviction(stage, bytes)?;
+    Ok(Reservation {
+        counter: &TOTAL_RESERVED,
+        bytes,
     })
+}
+
+/// Reserve working-set bytes for a shared `Arc`-owned object. Stays billed until the final
+/// reference drops the returned [`Lease`].
+pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, String> {
+    if bytes == 0 {
+        return Ok(Lease::zero());
+    }
+    claim_with_eviction(stage, bytes)?;
+    SHARED_LIVE.fetch_add(bytes, Relaxed);
+    Ok(Lease { bytes })
 }
 
 pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, String> {
@@ -136,6 +250,27 @@ mod tests {
         drop(guard);
         assert_eq!(count.load(Relaxed), 0);
     }
+
+    #[test]
+    fn shared_lease_charges_until_final_arc_reference_drops() {
+        let before_total = current_total_reserved();
+        let before_shared = current_shared_live();
+        let bytes = 4 * MIB;
+        let lease = reserve_shared("shared test object", bytes).unwrap();
+        assert_eq!(lease.bytes(), bytes);
+        let holder_a = std::sync::Arc::new(lease);
+        let holder_b = std::sync::Arc::clone(&holder_a);
+        assert!(current_shared_live() >= before_shared + bytes);
+        assert!(current_total_reserved() >= before_total + bytes);
+        // Dropping the first Arc (e.g., cache eviction) must NOT release the lease
+        drop(holder_a);
+        assert!(current_shared_live() >= before_shared + bytes);
+        // Dropping the final Arc releases both SHARED_LIVE and TOTAL_RESERVED
+        drop(holder_b);
+        assert_eq!(current_shared_live(), before_shared);
+        assert_eq!(current_total_reserved(), before_total);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn parent_cgroup_enforces_limit_for_unlimited_leaf() {

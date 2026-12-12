@@ -2243,25 +2243,26 @@ impl<'a> RichBuildCtx<'a> {
                 );
             }
             EntityType::Spline(sp) => {
-                let eval_pts = crate::eval_spline_2d(sp);
-                if eval_pts.len() >= 2 {
-                    let wpts: Vec<[f64; 2]> = eval_pts
-                        .into_iter()
-                        .map(|(x, y)| {
-                            let (wx, wy) = mat.apply(x, y);
-                            [wx, wy]
-                        })
-                        .collect();
-                    self.emit_polyline_with_linetype(
-                        wpts,
-                        false,
-                        style_id,
-                        &lt_name,
-                        c.linetype_scale,
-                        1.0,
-                        0.0,
-                        clip_id,
-                    );
+                if let Ok(trace) = crate::curves::trace_spline(sp, |p| {
+                    let (wx, wy) = mat.apply(p.x, p.y);
+                    acadrust::Vector3::new(wx, wy, p.z)
+                }) {
+                    for part in trace.parts {
+                        if part.points.len() >= 2 {
+                            let wpts: Vec<[f64; 2]> =
+                                part.points.into_iter().map(|p| [p.x, p.y]).collect();
+                            self.emit_polyline_with_linetype(
+                                wpts,
+                                false,
+                                style_id,
+                                &lt_name,
+                                c.linetype_scale,
+                                1.0,
+                                0.0,
+                                clip_id,
+                            );
+                        }
+                    }
                 }
             }
             EntityType::MLine(ml) => {
@@ -3916,26 +3917,30 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Helix(hx) => {
-                let eval_pts = crate::eval_spline_2d(&hx.spline);
-                if eval_pts.len() >= 2 {
-                    let wpts: Vec<[f64; 2]> = eval_pts
-                        .into_iter()
-                        .map(|(x, y)| {
-                            let (wx, wy) = mat.apply(x, y);
-                            [wx, wy]
-                        })
-                        .collect();
-                    self.emit_polyline_with_linetype(
-                        wpts,
-                        false,
-                        style_id,
-                        &lt_name,
-                        c.linetype_scale,
-                        1.0,
-                        0.0,
-                        clip_id,
-                    );
-                } else {
+                let mut emitted_any = false;
+                if let Ok(trace) = crate::curves::trace_spline(&hx.spline, |p| {
+                    let (wx, wy) = mat.apply(p.x, p.y);
+                    acadrust::Vector3::new(wx, wy, p.z)
+                }) {
+                    for part in trace.parts {
+                        if part.points.len() >= 2 {
+                            emitted_any = true;
+                            let wpts: Vec<[f64; 2]> =
+                                part.points.into_iter().map(|p| [p.x, p.y]).collect();
+                            self.emit_polyline_with_linetype(
+                                wpts,
+                                false,
+                                style_id,
+                                &lt_name,
+                                c.linetype_scale,
+                                1.0,
+                                0.0,
+                                clip_id,
+                            );
+                        }
+                    }
+                }
+                if !emitted_any {
                     for sub in e.explode().into_iter().take(4096) {
                         self.visit_entity(
                             &sub,

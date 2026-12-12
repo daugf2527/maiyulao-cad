@@ -1870,6 +1870,16 @@ pub struct CachedAllLoops {
     pub gap_snapped_count: usize,
 }
 
+struct LeasedAllLoops {
+    loops: CachedAllLoops,
+    _lease: crate::memory_budget::Lease,
+}
+
+struct LeasedCanonical {
+    view: cad_kernel::CanonicalScene,
+    _lease: crate::memory_budget::Lease,
+}
+
 pub struct NormalizedScene {
     pub path: String,
     pub active_layout: String,
@@ -1895,8 +1905,9 @@ pub struct NormalizedScene {
     spline_errors: Vec<String>,
     /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
-    cached_all_loops: OnceLock<CachedAllLoops>,
-    cached_canonical: OnceLock<cad_kernel::CanonicalScene>,
+    cached_all_loops: OnceLock<LeasedAllLoops>,
+    cached_canonical: OnceLock<LeasedCanonical>,
+    _mem_lease: crate::memory_budget::Lease,
 }
 
 impl NormalizedScene {
@@ -1969,18 +1980,77 @@ impl NormalizedScene {
         )
     }
 
+    fn estimate_canonical_pre_bytes(&self) -> usize {
+        self.entities
+            .len()
+            .saturating_mul(std::mem::size_of::<cad_kernel::CanonicalEntity>() + 128)
+            .saturating_add(self.layers.states.len().saturating_mul(96))
+    }
+
+    fn estimate_loops_pre_bytes(&self) -> usize {
+        let total_pts: usize = self.entities.iter().map(|e| e.points.len()).sum();
+        self.entities
+            .len()
+            .saturating_mul(256)
+            .saturating_add(total_pts.saturating_mul(32))
+    }
+
+    /// Fallibly materialize [`cad_kernel::CanonicalScene`], reserving working-set budget BEFORE allocation.
+    pub fn try_canonical_scene(&self) -> Result<&cad_kernel::CanonicalScene, String> {
+        if let Some(entry) = self.cached_canonical.get() {
+            return Ok(&entry.view);
+        }
+        let pre_bytes = self.estimate_canonical_pre_bytes();
+        let lease = crate::memory_budget::reserve_shared("scene canonical view", pre_bytes)?;
+        let view = self.to_canonical_scene();
+        let bytes = storage(&view.entities)
+            + view.entity_rtree.size() * 96
+            + storage(&view.visual_styles)
+            + view
+                .visual_styles
+                .iter()
+                .map(|v| v.layer_name.capacity() + v.linetype_name.capacity())
+                .sum::<usize>()
+            + view
+                .entities
+                .iter()
+                .map(|e| {
+                    e.etype.capacity()
+                        + e.layer.capacity()
+                        + e.text.as_ref().map_or(0, String::capacity)
+                        + strings(&e.block_path)
+                })
+                .sum::<usize>();
+        let settled = if self
+            .cached_canonical
+            .set(LeasedCanonical {
+                view,
+                _lease: lease,
+            })
+            .is_ok()
+        {
+            self.charge_lazy_view(bytes);
+            true
+        } else {
+            false
+        };
+        let _ = settled;
+        Ok(&self.cached_canonical.get().unwrap().view)
+    }
+
     /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached via `OnceLock`).
     pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
-        self.cached_canonical.get_or_init(|| {
-            let view = self.to_canonical_scene();
-            let bytes = storage(&view.entities) + view.entity_rtree.size() * 96
-                + storage(&view.visual_styles)
-                + view.visual_styles.iter().map(|v| v.layer_name.capacity() + v.linetype_name.capacity()).sum::<usize>()
-                + view.entities.iter().map(|e| e.etype.capacity() + e.layer.capacity()
-                    + e.text.as_ref().map_or(0, String::capacity) + strings(&e.block_path)).sum::<usize>();
-            self.charge_lazy_view(bytes);
-            view
-        })
+        if let Ok(v) = self.try_canonical_scene() {
+            return v;
+        }
+        // Fallback if budget was tight on infallible caller: keep empty/minimal view without panicking.
+        &self
+            .cached_canonical
+            .get_or_init(|| LeasedCanonical {
+                view: self.to_canonical_scene(),
+                _lease: crate::memory_budget::Lease::zero(),
+            })
+            .view
     }
     /// Return dimension protocol samples inside `bbox` (or all scene samples when `bbox` is `None`
     /// or no local dimensions fall inside `bbox`).
@@ -2021,17 +2091,69 @@ impl NormalizedScene {
             .unwrap_or(1.0)
     }
 
+    /// Fallibly compute full-layout closed loops, reserving working-set budget BEFORE allocation.
+    pub fn try_closed_loops_all(&self) -> Result<&CachedAllLoops, String> {
+        if let Some(entry) = self.cached_all_loops.get() {
+            return Ok(&entry.loops);
+        }
+        let pre_bytes = self.estimate_loops_pre_bytes();
+        let pre_guard = crate::memory_budget::reserve("scene closed loops", pre_bytes)?;
+        let loops = compute_closed_loops_for_entities(self, &[], None, false);
+        let bytes = storage(&loops.rows)
+            + strings(&loops.degraded_reasons)
+            + storage(&loops.excluded_nonplot_layers)
+            + loops
+                .rows
+                .iter()
+                .map(|r| {
+                    storage(&r.vertices)
+                        + strings(&r.contained_texts)
+                        + r.layer.capacity()
+                        + r.source.capacity()
+                })
+                .sum::<usize>();
+        drop(pre_guard);
+        let lease = crate::memory_budget::reserve_shared("cached closed loops", bytes)?;
+        if self
+            .cached_all_loops
+            .set(LeasedAllLoops {
+                loops,
+                _lease: lease,
+            })
+            .is_ok()
+        {
+            self.charge_lazy_view(bytes);
+        }
+        Ok(&self.cached_all_loops.get().unwrap().loops)
+    }
+
     /// Get or compute full-layout closed loops, net/gross/hatch area, and completion/degradation flags (cached via `OnceLock`).
     pub fn closed_loops_all(&self) -> &CachedAllLoops {
-        self.cached_all_loops.get_or_init(|| {
-            let loops = compute_closed_loops_for_entities(self, &[], None, false);
-            let bytes = storage(&loops.rows) + strings(&loops.degraded_reasons)
-                + storage(&loops.excluded_nonplot_layers)
-                + loops.rows.iter().map(|r| storage(&r.vertices) + strings(&r.contained_texts)
-                    + r.layer.capacity() + r.source.capacity()).sum::<usize>();
-            self.charge_lazy_view(bytes);
-            loops
-        })
+        match self.try_closed_loops_all() {
+            Ok(v) => v,
+            Err(reason) => {
+                &self
+                    .cached_all_loops
+                    .get_or_init(|| LeasedAllLoops {
+                        loops: CachedAllLoops {
+                            rows: Vec::new(),
+                            total_net_area: None,
+                            total_gross_area: None,
+                            total_net_area_lower_bound: Some(0.0),
+                            total_gross_area_lower_bound: Some(0.0),
+                            hatch_area: 0.0,
+                            loops_incomplete: true,
+                            degraded: true,
+                            degraded_reasons: vec![reason],
+                            excluded_nonplot_layers: Vec::new(),
+                            gap_tol_applied: None,
+                            gap_snapped_count: 0,
+                        },
+                        _lease: crate::memory_budget::Lease::zero(),
+                    })
+                    .loops
+            }
+        }
     }
 
     // The initializer runs only once. Do not touch other OnceLocks or drop a scene under the LRU lock.
@@ -2247,6 +2369,7 @@ pub fn load_or_build_scene_with_rotate(
         }
         scene.path = path_str.to_owned();
         let est_bytes = estimate_scene_bytes(&scene).saturating_add(deps.estimated_bytes());
+        scene._mem_lease = crate::memory_budget::reserve_shared("cached scene", est_bytes)?;
         let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty());
         let dependencies = Arc::new(deps);
         let scene = Arc::new(scene);
@@ -4020,24 +4143,7 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        let anchor = t.alignment_point.unwrap_or(t.insertion_point);
-        let pt = if anchor.x.abs() > 1e-9 || anchor.y.abs() > 1e-9 {
-            // Use insertion_point for Left/Baseline when alignment_point is unset or origin
-            if matches!(
-                t.horizontal_alignment,
-                acadrust::entities::TextHorizontalAlignment::Left
-            ) && matches!(
-                t.vertical_alignment,
-                acadrust::entities::TextVerticalAlignment::Baseline
-            ) {
-                t.insertion_point
-            } else {
-                anchor
-            }
-        } else {
-            t.insertion_point
-        };
-        let (ox, oy) = crate::ocs_to_wcs_xy(t.normal, pt.x, pt.y, pt.z);
+        let (ox, oy) = crate::text_anchor_ocs(t);
         let (wx, wy) = mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
@@ -5197,6 +5303,7 @@ fn build_scene_with_references(
         dim_samples,
         cached_all_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
+        _mem_lease: crate::memory_budget::Lease::zero(),
     })
 }
 
@@ -6728,11 +6835,10 @@ fn node_open_segments_local_with_limits(
             })
             .collect();
         if exceeded.load(Ordering::Relaxed) {
-            let cur_s = atomic_splits.load(Ordering::Relaxed);
             return (
                 segments.to_vec(),
                 Some(format!(
-                    "loop_noding_budget_exceeded(n_segments={n}, processed={n}, splits={cur_s})"
+                    "loop_noding_budget_exceeded(n_segments={n}, split_limit={max_total_splits})"
                 )),
             );
         }
@@ -10995,6 +11101,7 @@ pub fn compute_paperspace_measure_breakdown(
         dim_samples: Vec::new(),
         cached_all_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
+        _mem_lease: crate::memory_budget::Lease::zero(),
     };
     let paper_summary = compute_closed_loops_with_gap_tol_opts(
         &paper_scene_shim,
@@ -11237,6 +11344,25 @@ pub fn compute_paperspace_measure_breakdown(
         None
     };
 
+    let mut combined_degraded_reasons = paper_summary.degraded_reasons;
+    for vp in &viewport_entries {
+        for r in &vp.degraded_reasons {
+            if !combined_degraded_reasons.contains(r) {
+                combined_degraded_reasons.push(r.clone());
+            }
+        }
+    }
+    if any_vp_noding_degraded
+        && !combined_degraded_reasons
+            .iter()
+            .any(|r| r.contains("loop_noding_budget_exceeded") || r.contains("loop_cycle"))
+    {
+        combined_degraded_reasons.push("viewport_model_loops_incomplete".to_string());
+    }
+    let combined_loops_incomplete = paper_summary.loops_incomplete || any_vp_noding_degraded;
+    let combined_degraded =
+        paper_summary.degraded || combined_loops_incomplete || !combined_degraded_reasons.is_empty();
+
     Ok(PaperSpaceMeasureBreakdown {
         paper: paper_block,
         viewports: viewport_entries,
@@ -11250,9 +11376,9 @@ pub fn compute_paperspace_measure_breakdown(
             scale_source: model_scale_source,
         },
         paper_rows: paper_summary.rows,
-        paper_loops_incomplete: paper_summary.loops_incomplete,
-        paper_degraded: paper_summary.degraded,
-        paper_degraded_reasons: paper_summary.degraded_reasons,
+        paper_loops_incomplete: combined_loops_incomplete,
+        paper_degraded: combined_degraded,
+        paper_degraded_reasons: combined_degraded_reasons,
         paper_excluded_nonplot_layers: paper_summary.excluded_nonplot_layers,
     })
 }
