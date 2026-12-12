@@ -488,10 +488,7 @@ impl SemanticLayerRule {
             }
         }
         if let Some(ref pat) = self.layer_regex {
-            let Ok(re) = Regex::new(pat) else {
-                return false;
-            };
-            if !re.is_match(raw_layer) {
+            if !cached_regex_is_match(pat, raw_layer) {
                 return false;
             }
         }
@@ -520,10 +517,7 @@ impl SemanticLayerRule {
             let Some(lt) = linetype else {
                 return false;
             };
-            let Ok(re) = Regex::new(pat) else {
-                return false;
-            };
-            if !re.is_match(lt) {
+            if !cached_regex_is_match(pat, lt) {
                 return false;
             }
         }
@@ -531,15 +525,45 @@ impl SemanticLayerRule {
             let Some(bn) = block_name else {
                 return false;
             };
-            let Ok(re) = Regex::new(pat) else {
-                return false;
-            };
-            if !re.is_match(bn) {
+            if !cached_regex_is_match(pat, bn) {
                 return false;
             }
         }
         true
     }
+}
+
+fn cached_regex_is_match(pat: &str, haystack: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    if pat.len() > 2048 {
+        return false;
+    }
+    static RE_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
+    let lock = RE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let compiled = {
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(pat).cloned()
+    };
+    let re_opt = match compiled {
+        Some(v) => v,
+        None => {
+            let built = regex::RegexBuilder::new(pat)
+                .size_limit(2 * 1024 * 1024)
+                .dfa_size_limit(2 * 1024 * 1024)
+                .build()
+                .ok()
+                .map(Arc::new);
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= 256 {
+                g.clear();
+            }
+            g.insert(pat.to_string(), built.clone());
+            built
+        }
+    };
+    re_opt.is_some_and(|re| re.is_match(haystack))
 }
 
 /// Declarative compliance rule evaluated by domain standards checkers (`[[compliance_rules]]`).
@@ -878,6 +902,12 @@ pub fn save_or_merge_context_toml(
         )
     })?;
 
+    static CONTEXT_SAVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _ctx_guard = CONTEXT_SAVE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let target_path = dir_path.join(CONTEXT_FILE_NAME);
     let mut pack = if target_path.is_file() {
         RulePack::from_file(&target_path)?
@@ -898,6 +928,7 @@ pub fn save_or_merge_context_toml(
     let tmp_path = dir_path.join(tmp_name);
 
     fs::write(&tmp_path, serialized.as_bytes()).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
         format!(
             "Failed writing temporary context file '{}': {e}",
             tmp_path.display()

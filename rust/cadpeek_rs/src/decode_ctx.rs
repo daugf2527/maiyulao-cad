@@ -486,10 +486,20 @@ impl DocDecodeCtx {
 }
 
 fn resolve_field_handle_recursive(doc: &CadDocument, handle: Handle, depth: usize) -> String {
-    if depth > 8 || handle.is_null() {
+    let mut visited = std::collections::HashSet::new();
+    resolve_field_handle_recursive_inner(doc, handle, depth, &mut visited)
+}
+
+fn resolve_field_handle_recursive_inner(
+    doc: &CadDocument,
+    handle: Handle,
+    depth: usize,
+    visited: &mut std::collections::HashSet<Handle>,
+) -> String {
+    if depth > 8 || handle.is_null() || !visited.insert(handle) {
         return String::new();
     }
-    match doc.objects.get(&handle) {
+    let res = match doc.objects.get(&handle) {
         Some(ObjectType::Field(_)) | Some(ObjectType::FieldList(_)) => {
             crate::resolve_field_object_text(doc, handle, depth)
         }
@@ -499,18 +509,24 @@ fn resolve_field_handle_recursive(doc: &CadDocument, handle: Handle, depth: usiz
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
             {
-                return resolve_field_handle_recursive(doc, *fh, depth + 1);
-            }
-            for (_, fh) in &d.entries {
-                let piece = resolve_field_handle_recursive(doc, *fh, depth + 1);
-                if !piece.is_empty() {
-                    return piece;
+                resolve_field_handle_recursive_inner(doc, *fh, depth + 1, visited)
+            } else {
+                let mut found = String::new();
+                for (_, fh) in &d.entries {
+                    let piece =
+                        resolve_field_handle_recursive_inner(doc, *fh, depth + 1, visited);
+                    if !piece.is_empty() {
+                        found = piece;
+                        break;
+                    }
                 }
+                found
             }
-            String::new()
         }
         _ => String::new(),
-    }
+    };
+    visited.remove(&handle);
+    res
 }
 
 /// Normalize lowercase `\m+N` / `\u+` escapes to uppercase so `acadrust::io::dxf::code_page::decode_legacy_escapes_in`

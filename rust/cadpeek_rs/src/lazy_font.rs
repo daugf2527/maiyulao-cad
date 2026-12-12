@@ -1,0 +1,282 @@
+//! Zero-copy, on-demand OpenType/TrueType/TTC font loader & rasterizer.
+//!
+//! Replaces eager `fontdue::Font::from_bytes` (which expands all ~65,535 CJK glyph
+//! outlines upfront and inflates an 18.6 MiB `NotoSansCJK-Regular.ttc` to ~261 MiB
+//! RSS) with zero-copy `ttf-parser` table queries + on-demand `tiny-skia` analytical
+//! scanline rasterization. Also shares the backing `krilla::Data` (`Arc<[u8]>`) with
+//! vector PDF export so the raw font bytes are only read and stored once.
+
+use tiny_skia::{FillRule, Mask, PathBuilder, Transform};
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
+
+/// Rasterized / measured glyph bounding box & horizontal advance in pixels.
+///
+/// Sign conventions match `fontdue::Metrics`:
+/// - `xmin`: left edge relative to pen origin (pixels, X right)
+/// - `ymin`: bottom edge relative to baseline (pixels, Y UP; descenders are negative)
+/// - `width`, `height`: bitmap dimensions in pixels (bitmap row 0 is top `ymin + height`)
+/// - `advance_width`: horizontal pen advance in pixels
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlyphMetrics {
+    pub xmin: i32,
+    pub ymin: i32,
+    pub width: usize,
+    pub height: usize,
+    pub advance_width: f32,
+}
+
+/// Zero-copy font handle backed by shared `Arc<[u8]>` (`krilla::Data`).
+///
+/// Constructing a `LazyFont` only validates the OpenType/TrueType header (~20 µs,
+/// 0 bytes of glyph outline heap). Individual glyphs are outlined and rasterized
+/// lazily on demand.
+pub struct LazyFont {
+    data: krilla::Data,
+    face_index: u32,
+    units_per_em: f32,
+}
+
+impl LazyFont {
+    /// Parse a font face from shared `krilla::Data` at `face_index` (falls back to 0).
+    pub fn from_data(data: krilla::Data, face_index: u32) -> Option<Self> {
+        let (idx, upem) = match Face::parse(data.as_ref(), face_index) {
+            Ok(face) => (face_index, face.units_per_em()),
+            Err(_) if face_index != 0 => {
+                let face = Face::parse(data.as_ref(), 0).ok()?;
+                (0, face.units_per_em())
+            }
+            Err(_) => return None,
+        };
+        if upem == 0 {
+            return None;
+        }
+        Some(Self {
+            data,
+            face_index: idx,
+            units_per_em: upem as f32,
+        })
+    }
+
+    /// Construct from owned raw bytes (zero-copy conversion into `krilla::Data`).
+    pub fn from_bytes(bytes: Vec<u8>, face_index: u32) -> Option<Self> {
+        let data: krilla::Data = bytes.into();
+        Self::from_data(data, face_index)
+    }
+
+    /// Shared zero-copy backing bytes for `krilla::text::Font::new`.
+    #[inline]
+    pub fn krilla_data(&self) -> krilla::Data {
+        self.data.clone()
+    }
+
+    #[inline]
+    pub fn face_index(&self) -> u32 {
+        self.face_index
+    }
+
+    #[inline]
+    fn parse_face(&self) -> Option<Face<'_>> {
+        Face::parse(self.data.as_ref(), self.face_index).ok()
+    }
+
+    /// Look up the glyph index for `ch` (`0` means missing / `.notdef`).
+    #[inline]
+    pub fn lookup_glyph_index(&self, ch: char) -> u16 {
+        self.parse_face()
+            .and_then(|face| face.glyph_index(ch))
+            .map(|gid| gid.0)
+            .unwrap_or(0)
+    }
+
+    /// Fast O(1) horizontal advance width in pixels without computing glyph outlines.
+    #[inline]
+    pub fn advance_width(&self, ch: char, px: f32) -> f32 {
+        if !px.is_finite() || px <= 0.0 {
+            return 0.0;
+        }
+        let px = px.clamp(0.5, 256.0);
+        let Some(face) = self.parse_face() else {
+            return 0.0;
+        };
+        let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
+        let scale = px / self.units_per_em;
+        face.glyph_hor_advance(gid)
+            .map(|a| (a as f32) * scale)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+    }
+
+    /// Measure glyph advance & tight pixel bounding box without allocating a bitmap.
+    pub fn metrics(&self, ch: char, px: f32) -> GlyphMetrics {
+        if !px.is_finite() || px <= 0.0 {
+            return GlyphMetrics::default();
+        }
+        let px = px.clamp(0.5, 256.0);
+        let Some(face) = self.parse_face() else {
+            return GlyphMetrics::default();
+        };
+        let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
+        let scale = px / self.units_per_em;
+        let advance_width = face
+            .glyph_hor_advance(gid)
+            .map(|a| (a as f32) * scale)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        let Some(bb) = face.glyph_bounding_box(gid) else {
+            return GlyphMetrics {
+                advance_width,
+                ..GlyphMetrics::default()
+            };
+        };
+        let xmin = ((bb.x_min as f32) * scale).floor() as i32;
+        let ymin = ((bb.y_min as f32) * scale).floor() as i32;
+        let xmax = ((bb.x_max as f32) * scale).ceil() as i32;
+        let ymax = ((bb.y_max as f32) * scale).ceil() as i32;
+        let width = (xmax - xmin).clamp(0, 512) as usize;
+        let height = (ymax - ymin).clamp(0, 512) as usize;
+        GlyphMetrics {
+            xmin,
+            ymin,
+            width,
+            height,
+            advance_width,
+        }
+    }
+
+    /// Lazily outline & anti-alias rasterize a single glyph to an 8-bit alpha coverage bitmap.
+    pub fn rasterize(&self, ch: char, px: f32) -> (GlyphMetrics, Vec<u8>) {
+        if !px.is_finite() || px <= 0.0 {
+            return (GlyphMetrics::default(), Vec::new());
+        }
+        let px = px.clamp(0.5, 256.0);
+        let Some(face) = self.parse_face() else {
+            return (GlyphMetrics::default(), Vec::new());
+        };
+        let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
+        let scale = px / self.units_per_em;
+        let advance_width = face
+            .glyph_hor_advance(gid)
+            .map(|a| (a as f32) * scale)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+
+        let mut builder = ScaledPathBuilder {
+            pb: PathBuilder::new(),
+            scale,
+        };
+        if face.outline_glyph(gid, &mut builder).is_none() {
+            return (
+                GlyphMetrics {
+                    advance_width,
+                    ..GlyphMetrics::default()
+                },
+                Vec::new(),
+            );
+        }
+        let Some(path) = builder.pb.finish() else {
+            return (
+                GlyphMetrics {
+                    advance_width,
+                    ..GlyphMetrics::default()
+                },
+                Vec::new(),
+            );
+        };
+        let bounds = path.bounds();
+        if !bounds.left().is_finite()
+            || !bounds.right().is_finite()
+            || !bounds.top().is_finite()
+            || !bounds.bottom().is_finite()
+        {
+            return (
+                GlyphMetrics {
+                    advance_width,
+                    ..GlyphMetrics::default()
+                },
+                Vec::new(),
+            );
+        }
+        // `path` coordinates are scaled font units (Y-UP):
+        // `bounds.top()` is min Y (bottom of glyph), `bounds.bottom()` is max Y (top of glyph).
+        let xmin = bounds.left().floor() as i32;
+        let ymin = bounds.top().floor() as i32;
+        let xmax = bounds.right().ceil() as i32;
+        let ymax = bounds.bottom().ceil() as i32;
+        let w = (xmax - xmin).clamp(0, 512) as u32;
+        let h = (ymax - ymin).clamp(0, 512) as u32;
+        if w == 0 || h == 0 {
+            return (
+                GlyphMetrics {
+                    advance_width,
+                    ..GlyphMetrics::default()
+                },
+                Vec::new(),
+            );
+        }
+        let Some(mut mask) = Mask::new(w, h) else {
+            return (
+                GlyphMetrics {
+                    advance_width,
+                    ..GlyphMetrics::default()
+                },
+                Vec::new(),
+            );
+        };
+        // Map font Y-UP `(fx, fy)` -> bitmap Y-DOWN `(fx - xmin, ymax - fy)`.
+        let xf = Transform::from_row(1.0, 0.0, 0.0, -1.0, -(xmin as f32), ymax as f32);
+        mask.fill_path(&path, FillRule::Winding, true, xf);
+        let metrics = GlyphMetrics {
+            xmin,
+            ymin,
+            width: w as usize,
+            height: h as usize,
+            advance_width,
+        };
+        (metrics, mask.data().to_vec())
+    }
+}
+
+struct ScaledPathBuilder {
+    pb: PathBuilder,
+    scale: f32,
+}
+
+impl OutlineBuilder for ScaledPathBuilder {
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.pb.move_to(x * self.scale, y * self.scale);
+    }
+
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.pb.line_to(x * self.scale, y * self.scale);
+    }
+
+    #[inline]
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.pb.quad_to(
+            x1 * self.scale,
+            y1 * self.scale,
+            x * self.scale,
+            y * self.scale,
+        );
+    }
+
+    #[inline]
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.pb.cubic_to(
+            x1 * self.scale,
+            y1 * self.scale,
+            x2 * self.scale,
+            y2 * self.scale,
+            x * self.scale,
+            y * self.scale,
+        );
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        self.pb.close();
+    }
+}

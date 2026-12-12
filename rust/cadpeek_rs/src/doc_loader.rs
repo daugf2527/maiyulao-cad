@@ -506,7 +506,7 @@ pub(crate) fn compute_full_file_cas_hash(path: &Path, size: u64) -> Option<[u64;
         return None;
     }
     let mut f = fs::File::open(path).ok()?;
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 65536];
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     let mut total: u64 = 0;
     loop {

@@ -11,8 +11,32 @@ use acadrust::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::StandardsError;
+
+fn compile_bounded_rule_regex(pat: &str) -> Result<Arc<Regex>, String> {
+    if pat.len() > 2048 {
+        return Err("Regex pattern exceeds maximum length of 2048 bytes".to_string());
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, Result<Arc<Regex>, String>>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = lock.lock().unwrap_or_else(|e| e.into_inner()).get(pat).cloned() {
+        return cached;
+    }
+    let compiled = regex::RegexBuilder::new(pat)
+        .size_limit(2 * 1024 * 1024)
+        .dfa_size_limit(2 * 1024 * 1024)
+        .build()
+        .map(Arc::new)
+        .map_err(|e| e.to_string());
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= 256 {
+        g.clear();
+    }
+    g.insert(pat.to_string(), compiled.clone());
+    compiled
+}
 
 /// Canonical layer specification extracted from a `.dws` / `.dwt` standards file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1070,7 +1094,7 @@ fn evaluate_single_compliance_rule(
             }
         }
         if let Some(pat) = &rule.required_layer_regex {
-            let matched = Regex::new(pat).is_ok_and(|re| {
+            let matched = compile_bounded_rule_regex(pat).is_ok_and(|re| {
                 target_doc
                     .layers
                     .iter()
@@ -1117,7 +1141,7 @@ fn evaluate_single_compliance_rule(
     // Pure required_layer_regex rule without numeric/string metric threshold
     if let Some(pat) = &rule.required_layer_regex {
         if effective_min.is_none() && effective_max.is_none() && effective_equals.is_none() {
-            match Regex::new(pat) {
+            match compile_bounded_rule_regex(pat) {
                 Ok(re) => {
                     let matched_layer = target_doc
                         .layers

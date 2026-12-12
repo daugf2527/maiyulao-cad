@@ -62,9 +62,21 @@ impl SheetSetTree {
 }
 
 fn collect_subset_sheets<'a>(subset: &'a SubsetNode, out: &mut Vec<&'a SheetNode>) {
+    collect_subset_sheets_rec(subset, out, 0);
+}
+
+fn collect_subset_sheets_rec<'a>(
+    subset: &'a SubsetNode,
+    out: &mut Vec<&'a SheetNode>,
+    depth: usize,
+) {
+    const MAX_DST_DEPTH: usize = 64;
+    if depth >= MAX_DST_DEPTH {
+        return;
+    }
     out.extend(subset.sheets.iter());
     for child in &subset.subsets {
-        collect_subset_sheets(child, out);
+        collect_subset_sheets_rec(child, out, depth + 1);
     }
 }
 
@@ -126,13 +138,22 @@ pub fn sheet_set_database_to_tree(db: &SheetSetDatabase) -> SheetSetTree {
 }
 
 fn build_subset(db: &SheetSetDatabase, el: &Element) -> SubsetNode {
+    build_subset_rec(db, el, 0)
+}
+
+fn build_subset_rec(db: &SheetSetDatabase, el: &Element, depth: usize) -> SubsetNode {
+    const MAX_DST_DEPTH: usize = 64;
     let mut subsets = Vec::new();
     let mut sheets = Vec::new();
-    for child in &el.children {
-        match ComponentKind::of(child) {
-            Some(ComponentKind::Subset) => subsets.push(build_subset(db, child)),
-            Some(ComponentKind::Sheet) => sheets.push(build_sheet(db, child)),
-            _ => {}
+    if depth < MAX_DST_DEPTH {
+        for child in &el.children {
+            match ComponentKind::of(child) {
+                Some(ComponentKind::Subset) => {
+                    subsets.push(build_subset_rec(db, child, depth + 1))
+                }
+                Some(ComponentKind::Sheet) => sheets.push(build_sheet(db, child)),
+                _ => {}
+            }
         }
     }
     SubsetNode {

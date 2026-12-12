@@ -1380,9 +1380,10 @@ pub fn annotate_review_dxf_with_full_opts(
                 omitted_count - 20
             ));
         }
-        writer
-            .write_to_file(out_p)
-            .map_err(|e| format!("Failed to write annotated DXF '{}': {e}", out_p.display()))?;
+        if let Err(e) = writer.write_to_file(out_p) {
+            let _ = fs::remove_file(out_p);
+            return Err(format!("Failed to write annotated DXF '{}': {e}", out_p.display()));
+        }
         (omitted_count, warnings)
     };
 

@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_4, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 const MAX_SUBSHAPE_DEPTH: usize = 8;
 const ARC_CIRCLE_SPAN: f64 = PI / 18.0; // 10-degree tessellation step
@@ -1216,36 +1216,10 @@ impl ShxFontRegistry {
         (primary, big)
     }
 
-    /// Return a cached snapshot of the process SHX font registry (automatically refreshed when
-    /// `CADPEEK_SHX_DIR` changes so runtime test fixtures are picked up immediately).
+    /// Return a cached snapshot of the process SHX font registry, unified with
+    /// `render::SHX_REGISTRY_CACHE` so SHX font files are parsed and cached at most once.
     pub fn global_snapshot() -> Arc<Self> {
-        static CACHE: OnceLock<Mutex<Option<(String, Arc<ShxFontRegistry>)>>> = OnceLock::new();
-        let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
-        let lock = CACHE.get_or_init(|| Mutex::new(None));
-        {
-            let guard = lock.lock().unwrap_or_else(|e| {
-                let mut g = e.into_inner();
-                *g = None;
-                g
-            });
-            if let Some((ref k, ref reg)) = *guard {
-                if k == &env_key {
-                    return Arc::clone(reg);
-                }
-            }
-        }
-        // Scan disk & parse .shx files OUTSIDE the global mutex to avoid blocking concurrent threads.
-        let built = Arc::new(ShxFontRegistry::new());
-        let old = {
-            let mut guard = lock.lock().unwrap_or_else(|e| {
-                let mut g = e.into_inner();
-                *g = None;
-                g
-            });
-            guard.replace((env_key, Arc::clone(&built)))
-        };
-        drop(old);
-        built
+        crate::render::cached_shx_registry(None)
     }
 
     /// Build or reuse a registry that automatically discovers `.shx` files bundled in

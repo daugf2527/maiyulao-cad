@@ -2629,6 +2629,31 @@ pub fn truncate_json_array(val: Option<&mut serde_json::Value>, cap: usize) -> (
     }
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Zero-allocation serialized JSON byte length measurement (replaces `serde_json::to_string(v).len()`).
+#[inline]
+fn json_byte_len<T: serde::Serialize + ?Sized>(val: &T) -> usize {
+    let mut cw = CountingWriter(0);
+    if serde_json::to_writer(&mut cw, val).is_ok() {
+        cw.0
+    } else {
+        0
+    }
+}
+
 pub fn cap_text_rows_byte_budget(val: Option<&mut serde_json::Value>, max_bytes: usize) -> bool {
     let Some(serde_json::Value::Array(arr)) = val else {
         return false;
@@ -2636,14 +2661,14 @@ pub fn cap_text_rows_byte_budget(val: Option<&mut serde_json::Value>, max_bytes:
     if arr.is_empty() {
         return false;
     }
-    let current_bytes = serde_json::to_string(arr).map(|s| s.len()).unwrap_or(0);
+    let current_bytes = json_byte_len(arr);
     if current_bytes <= max_bytes {
         return false;
     }
     let mut kept = 0usize;
     let mut acc_bytes = 2usize;
     for item in arr.iter() {
-        let item_len = serde_json::to_string(item).map(|s| s.len() + 1).unwrap_or(64);
+        let item_len = json_byte_len(item).saturating_add(1);
         if kept > 0 && acc_bytes + item_len > max_bytes {
             break;
         }
@@ -2778,7 +2803,7 @@ pub fn apply_inspect_token_budget(
     }
     let max_bytes = budget_tokens.saturating_mul(4).max(1024);
     let cur_len = |m: &serde_json::Map<String, serde_json::Value>| -> usize {
-        serde_json::to_string(m).map(|s| s.len()).unwrap_or(0)
+        json_byte_len(m)
     };
     if cur_len(obj) <= max_bytes {
         return;

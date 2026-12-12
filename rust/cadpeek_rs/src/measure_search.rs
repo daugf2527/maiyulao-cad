@@ -739,9 +739,14 @@ pub fn search_inspect_output_filtered_paged(
         .map(|b| (b.width.max(b.height) * 0.08).max(1e-4))
         .unwrap_or(500.0);
     let re = if is_regex {
+        if pattern.len() > 2048 {
+            return Err("Regex pattern exceeds maximum length of 2048 bytes".to_string());
+        }
         Some(
             regex::RegexBuilder::new(pattern)
                 .case_insensitive(true)
+                .size_limit(2 * 1024 * 1024)
+                .dfa_size_limit(2 * 1024 * 1024)
                 .build()
                 .map_err(|e| format!("Invalid regex: {e}"))?,
         )

@@ -63,6 +63,43 @@ fn purge_mimalloc_heap() {
         mi_collect(true);
     }
 }
+
+#[cfg(not(any(target_os = "android", target_vendor = "win7")))]
+fn configure_mimalloc_defaults() {
+    extern "C" {
+        fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    }
+    // `mi_option_purge_delay = 15` in mimalloc v2/v3 `mi_option_e`.
+    // Setting default to `0` returns freed pages to the OS promptly while still respecting
+    // explicit user `MIMALLOC_PURGE_DELAY=...` environment overrides.
+    const MI_OPTION_PURGE_DELAY: i32 = 15;
+    // SAFETY: Called once at process startup before spawning worker threads.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
+    }
+}
+
+fn configure_global_rayon_pool() {
+    // Bound global Rayon threads (unless user explicitly set `RAYON_NUM_THREADS`) and
+    // give every worker an 8 MiB stack so deep CAD block hierarchies never overflow 2 MiB stacks
+    // or spawn 16–32 idle threads holding separate mimalloc thread-local segments.
+    if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .stack_size(8 * 1024 * 1024)
+            .thread_name(|i| format!("cadpeek-rayon-{i}"))
+            .build_global();
+        return;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let threads = cores.clamp(2, 4);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 * 1024 * 1024)
+        .thread_name(|i| format!("cadpeek-rayon-{i}"))
+        .build_global();
+}
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -1770,7 +1807,7 @@ fn build_doctor_json() -> Value {
         "oda_required": false,
         "engines": {
             "parser": "acadrust 0.6.9",
-            "rasterizer": "tiny-skia 0.11 + fontdue 0.9",
+            "rasterizer": "tiny-skia 0.11 + ttf-parser 0.25",
             "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
             "topology": "i_overlay 9.3 + planar half-edge",
             "spatial_index": "rstar 0.14",
@@ -2592,7 +2629,11 @@ fn run() -> Result<(), String> {
         }
     };
     #[cfg(not(any(target_os = "android", target_vendor = "win7")))]
-    _rust_core::register_heap_collector(purge_mimalloc_heap);
+    {
+        configure_mimalloc_defaults();
+        _rust_core::register_heap_collector(purge_mimalloc_heap);
+    }
+    configure_global_rayon_pool();
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }
@@ -2608,7 +2649,7 @@ fn run() -> Result<(), String> {
                 println!("Runtime     : Pure-Rust standalone (ZERO Python / ZERO ODA / ZERO PyMuPDF)");
                 println!("Allocator   : {}", allocator);
                 println!("Parser      : acadrust 0.6.9 (native binary DWG AC1009..AC1032 + DXF)");
-                println!("Rasterizer  : tiny-skia 0.11 + fontdue 0.9 (PaperSpace VIEWPORT + CTB + Grid)");
+                println!("Rasterizer  : tiny-skia 0.11 + ttf-parser 0.25 (PaperSpace VIEWPORT + CTB + Grid)");
                 println!("Vector PDF  : krilla 0.8 (multi-page + CJK font subsetting + searchable text)");
                 println!("Topology    : i_overlay 9.3 + rstar 0.14 (unbounded segment stitching)");
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
@@ -3154,7 +3195,8 @@ fn run() -> Result<(), String> {
                     // Unified NormalizedScene pipeline for ALL `query --text` calls (`P1-7`, `P1-10`, `BOMB-10`):
                     // identical `SceneEntityOut` schema with or without `--block`, honoring `--include-occluded`.
                     let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut all_items: Vec<Value> = Vec::new();
+                    let mut total = 0usize;
+                    let mut items: Vec<Value> = Vec::new();
                     for lay in &layout_names {
                         let bb = resolve_bbox_or_norm_opts(
                             &file,
@@ -3180,18 +3222,19 @@ fn run() -> Result<(), String> {
                             0,
                         )?;
                         for it in &res.entities {
-                            if let Ok(mut iv) = serde_json::to_value(it) {
-                                if let Some(im) = iv.as_object_mut() {
-                                    im.insert("layout".into(), json!(res.active_layout));
+                            let g_idx = total;
+                            total += 1;
+                            if g_idx >= offset && (eff_limit == 0 || items.len() < eff_limit) {
+                                if let Ok(mut iv) = serde_json::to_value(it) {
+                                    if let Some(im) = iv.as_object_mut() {
+                                        im.insert("layout".into(), json!(res.active_layout));
+                                    }
+                                    items.push(iv);
                                 }
-                                all_items.push(iv);
                             }
                         }
                     }
-                    let total = all_items.len();
                     let slice_start = offset.min(total);
-                    let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
-                    let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
                     let returned = items.len();
                     let truncated = slice_start + returned < total;
                     let next_offset = if truncated { Some(slice_start + returned) } else { None };
@@ -3273,7 +3316,8 @@ fn run() -> Result<(), String> {
                 let layout_names = list_target_layouts_for_all_file(&file)?;
                 let layers = parse_csv_list(&layer);
                 let etypes = parse_csv_list(&entity_type);
-                let mut all_items: Vec<Value> = Vec::new();
+                let mut total_matched = 0usize;
+                let mut merged_items: Vec<Value> = Vec::new();
                 for lay in &layout_names {
                     let bb = resolve_bbox_or_norm_opts(
                         &file,
@@ -3296,11 +3340,15 @@ fn run() -> Result<(), String> {
                             0,
                         )?;
                         for it in &res.instances {
-                            if let Ok(mut iv) = serde_json::to_value(it) {
-                                if let Some(im) = iv.as_object_mut() {
-                                    im.insert("layout".into(), json!(res.active_layout));
+                            let g_idx = total_matched;
+                            total_matched += 1;
+                            if g_idx >= offset && (limit == 0 || merged_items.len() < limit) {
+                                if let Ok(mut iv) = serde_json::to_value(it) {
+                                    if let Some(im) = iv.as_object_mut() {
+                                        im.insert("layout".into(), json!(res.active_layout));
+                                    }
+                                    merged_items.push(iv);
                                 }
-                                all_items.push(iv);
                             }
                         }
                     } else {
@@ -3319,20 +3367,20 @@ fn run() -> Result<(), String> {
                             0,
                         )?;
                         for it in &res.entities {
-                            if let Ok(mut iv) = serde_json::to_value(it) {
-                                if let Some(im) = iv.as_object_mut() {
-                                    im.insert("layout".into(), json!(res.active_layout));
+                            let g_idx = total_matched;
+                            total_matched += 1;
+                            if g_idx >= offset && (limit == 0 || merged_items.len() < limit) {
+                                if let Ok(mut iv) = serde_json::to_value(it) {
+                                    if let Some(im) = iv.as_object_mut() {
+                                        im.insert("layout".into(), json!(res.active_layout));
+                                    }
+                                    merged_items.push(iv);
                                 }
-                                all_items.push(iv);
                             }
                         }
                     }
                 }
-                let total_matched = all_items.len();
                 let slice_start = offset.min(total_matched);
-                let remain = total_matched - slice_start;
-                let cap = if limit == 0 { remain } else { limit.min(remain) };
-                let merged_items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
                 let returned = merged_items.len();
                 let truncated = slice_start + returned < total_matched;
                 let next_offset = if truncated { Some(slice_start + returned) } else { None };

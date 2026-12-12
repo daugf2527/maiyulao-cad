@@ -12,6 +12,7 @@
 
 pub mod accore_bridge;
 pub mod lisp_probe;
+mod process_tree;
 pub mod project_graph;
 pub mod stroke_ocr;
 

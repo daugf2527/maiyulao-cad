@@ -384,22 +384,43 @@ fn evaluate_single_field_handle(
     host: Handle,
     ctx: &dyn FieldContext,
 ) -> Option<String> {
-    if let Some(val) = fields::resolve_handle(doc, field_handle, host, ctx) {
-        return Some(val);
+    let mut visited = std::collections::HashSet::new();
+    evaluate_single_field_handle_rec(doc, field_handle, host, ctx, 0, &mut visited)
+}
+
+fn evaluate_single_field_handle_rec(
+    doc: &CadDocument,
+    field_handle: Handle,
+    host: Handle,
+    ctx: &dyn FieldContext,
+    depth: usize,
+    visited: &mut std::collections::HashSet<Handle>,
+) -> Option<String> {
+    const MAX_FIELD_DEPTH: usize = 16;
+    if depth >= MAX_FIELD_DEPTH || field_handle.is_null() || !visited.insert(field_handle) {
+        return None;
     }
-    if let Some(ObjectType::Field(f)) = doc.objects.get(&field_handle) {
+    let out = if let Some(val) = fields::resolve_handle(doc, field_handle, host, ctx) {
+        Some(val)
+    } else if let Some(ObjectType::Field(f)) = doc.objects.get(&field_handle) {
         if f.evaluator_id == "_text" && !f.child_fields.is_empty() {
             let mut out = f.code.clone();
             for (idx, child_h) in f.child_fields.iter().enumerate() {
-                if let Some(child_val) = evaluate_single_field_handle(doc, *child_h, host, ctx) {
+                if let Some(child_val) =
+                    evaluate_single_field_handle_rec(doc, *child_h, host, ctx, depth + 1, visited)
+                {
                     out = out.replace(&format!("%<\\_FldIdx {idx}>%"), &child_val);
                 }
             }
-            return Some(out);
+            Some(out)
+        } else {
+            fields::evaluate_code(doc, &f.code, &f.referenced_objects, Some(host), ctx)
         }
-        return fields::evaluate_code(doc, &f.code, &f.referenced_objects, Some(host), ctx);
-    }
-    None
+    } else {
+        None
+    };
+    visited.remove(&field_handle);
+    out
 }
 
 fn find_acad_field_handle_from_xdict(doc: &CadDocument, xdict_h: Handle) -> Option<Handle> {
@@ -665,10 +686,23 @@ fn collect_vba_modules(
     names_out: &mut Vec<String>,
     modules_out: &mut Vec<VbaModuleAudit>,
 ) {
+    collect_vba_modules_rec(storage, names_out, modules_out, 0);
+}
+
+fn collect_vba_modules_rec(
+    storage: &acadrust::compound_file::CompoundStorage,
+    names_out: &mut Vec<String>,
+    modules_out: &mut Vec<VbaModuleAudit>,
+    depth: usize,
+) {
+    const MAX_VBA_STORAGE_DEPTH: usize = 32;
+    if depth >= MAX_VBA_STORAGE_DEPTH {
+        return;
+    }
     for entry in &storage.entries {
         match entry {
             acadrust::compound_file::CompoundEntry::Storage(sub) => {
-                collect_vba_modules(sub, names_out, modules_out);
+                collect_vba_modules_rec(sub, names_out, modules_out, depth + 1);
             }
             acadrust::compound_file::CompoundEntry::Stream(stream) => match &stream.content {
                 acadrust::compound_file::CompoundStreamContent::VbaDirectory(dir) => {

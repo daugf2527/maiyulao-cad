@@ -119,20 +119,25 @@ fn norm_en(s: &str) -> String {
 /// True when the titleblock lexicon ablation switch is active
 /// (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`,
 /// or legacy alias `MAIYULAO_NO_TITLEBLOCK_LEXICON=1`).
+/// Cached once via `OnceLock` so cell-level loops avoid thousands of `getenv` calls and
+/// POSIX `environ` races under concurrent MCP / PyO3 threads.
 pub fn lexicon_ablation_enabled() -> bool {
-    for var in [
-        "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
-        "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
-        "MAIYULAO_NO_TITLEBLOCK_LEXICON",
-    ] {
-        if std::env::var(var)
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-            .unwrap_or(false)
-        {
-            return true;
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        for var in [
+            "MAIYULAO_DISABLE_DOMAIN_LEXICONS",
+            "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN",
+            "MAIYULAO_NO_TITLEBLOCK_LEXICON",
+        ] {
+            if std::env::var(var)
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false)
+            {
+                return true;
+            }
         }
-    }
-    false
+        false
+    })
 }
 
 fn norm_unicode_upper(s: &str) -> String {

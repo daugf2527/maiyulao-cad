@@ -6186,12 +6186,19 @@ pub fn query_scene_entities_in_scene_with_text_paged_opts(
     let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
     let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
     let compiled_re = match text_filter {
-        Some((pat, true)) => Some(
-            regex::RegexBuilder::new(pat)
-                .case_insensitive(true)
-                .build()
-                .map_err(|e| format!("Invalid regex '{pat}': {e}"))?,
-        ),
+        Some((pat, true)) => {
+            if pat.len() > 2048 {
+                return Err("Regex pattern exceeds maximum length of 2048 bytes".to_string());
+            }
+            Some(
+                regex::RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(2 * 1024 * 1024)
+                    .dfa_size_limit(2 * 1024 * 1024)
+                    .build()
+                    .map_err(|e| format!("Invalid regex '{pat}': {e}"))?,
+            )
+        }
         _ => None,
     };
     let needle_lower = match text_filter {
@@ -6704,7 +6711,7 @@ pub fn list_block_instances_rs(
 struct OpenSeg {
     a: (f64, f64),
     b: (f64, f64),
-    layer: String,
+    layer: Arc<str>,
     /// Exact Green's-theorem signed circular-segment area correction between directed edge `a -> b`
     /// and its straight chord `a -> b` (`0.0` for straight segments).
     delta_area: f64,
@@ -6714,15 +6721,107 @@ struct OpenSeg {
 
 impl OpenSeg {
     #[inline]
-    fn straight(a: (f64, f64), b: (f64, f64), layer: String) -> Self {
+    fn straight(a: (f64, f64), b: (f64, f64), layer: impl Into<Arc<str>>) -> Self {
         Self {
             a,
             b,
-            layer,
+            layer: layer.into(),
             delta_area: 0.0,
             exact_len: 0.0,
         }
     }
+}
+
+/// O(n) exact sufficient check for a strictly convex simple (non-self-intersecting) polygon.
+/// Guarantees `FloatOverlay(Subject, EvenOdd)` yields a single simple contour without needing
+/// to allocate or run a full sweep-line pass for triangles, rectangles, circles, or ellipses.
+#[inline]
+fn is_strictly_convex_simple_polygon(pts: &[[f64; 2]]) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut sign = 0i8;
+    let mut x_dir = 0i8;
+    let mut y_dir = 0i8;
+    let mut x_changes = 0u32;
+    let mut y_changes = 0u32;
+    let mut first_x_dir = 0i8;
+    let mut first_y_dir = 0i8;
+    for i in 0..n {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % n];
+        let p2 = pts[(i + 2) % n];
+        let dx1 = p1[0] - p0[0];
+        let dy1 = p1[1] - p0[1];
+        let dx2 = p2[0] - p1[0];
+        let dy2 = p2[1] - p1[1];
+        if !dx1.is_finite() || !dy1.is_finite() {
+            return false;
+        }
+        let cross = dx1 * dy2 - dy1 * dx2;
+        if !cross.is_finite() || cross == 0.0 {
+            return false;
+        }
+        let s = if cross > 0.0 { 1 } else { -1 };
+        if sign == 0 {
+            sign = s;
+        } else if sign != s {
+            return false;
+        }
+        if n > 4 {
+            let xd = if dx1 > 0.0 {
+                1
+            } else if dx1 < 0.0 {
+                -1
+            } else {
+                0
+            };
+            if xd != 0 {
+                if first_x_dir == 0 {
+                    first_x_dir = xd;
+                    x_dir = xd;
+                } else if xd != x_dir {
+                    x_changes += 1;
+                    x_dir = xd;
+                    if x_changes > 2 {
+                        return false;
+                    }
+                }
+            }
+            let yd = if dy1 > 0.0 {
+                1
+            } else if dy1 < 0.0 {
+                -1
+            } else {
+                0
+            };
+            if yd != 0 {
+                if first_y_dir == 0 {
+                    first_y_dir = yd;
+                    y_dir = yd;
+                } else if yd != y_dir {
+                    y_changes += 1;
+                    y_dir = yd;
+                    if y_changes > 2 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if n > 4 {
+        if first_x_dir != 0 && x_dir != first_x_dir {
+            x_changes += 1;
+        }
+        if first_y_dir != 0 && y_dir != first_y_dir {
+            y_changes += 1;
+        }
+        if x_changes > 2 || y_changes > 2 {
+            return false;
+        }
+    }
+    sign != 0
 }
 
 struct StitchedCycleLocal {
@@ -6845,8 +6944,14 @@ fn node_open_segments_local_with_limits(
     let mut splits: Vec<Vec<f64>> = vec![Vec::new(); n];
     let t_eps = 1e-6;
     let margin = snap_tol.max(eps_len);
+    let margin2 = margin * margin;
     let min_seg = (eps_len * 0.01).max(f64::MIN_POSITIVE);
     let min_seg2 = min_seg * min_seg;
+    // Precompute segment lengths once in O(n) instead of calling `hypot` millions of times inside the pair loop.
+    let seg_lens: Vec<f64> = segments
+        .iter()
+        .map(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1))
+        .collect();
 
     let proj_t = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| -> Option<f64> {
         let dx = b.0 - a.0;
@@ -6861,7 +6966,9 @@ fn node_open_segments_local_with_limits(
         }
         let px = a.0 + t * dx;
         let py = a.1 + t * dy;
-        if (p.0 - px).hypot(p.1 - py) <= margin {
+        let ex = p.0 - px;
+        let ey = p.1 - py;
+        if ex * ex + ey * ey <= margin2 {
             Some(t)
         } else {
             None
@@ -6881,7 +6988,7 @@ fn node_open_segments_local_with_limits(
         }
         let a = segments[i].a;
         let b = segments[i].b;
-        let l1 = (b.0 - a.0).hypot(b.1 - a.1);
+        let l1 = seg_lens[i];
         if l1 <= min_seg {
             continue;
         }
@@ -6905,7 +7012,7 @@ fn node_open_segments_local_with_limits(
             }
             let c = segments[j].a;
             let d = segments[j].b;
-            let l2 = (d.0 - c.0).hypot(d.1 - c.1);
+            let l2 = seg_lens[j];
             if l2 <= min_seg {
                 continue;
             }
@@ -7430,7 +7537,7 @@ fn extract_cycles_from_open_segments_local_with_limits(
             edge_meta.insert(
                 key,
                 EdgeCurveMeta {
-                    layer: seg.layer.clone(),
+                    layer: seg.layer.to_string(),
                     delta_area_uv: seg.delta_area * dir_sign,
                     exact_len: seg.exact_len,
                     has_curve: seg_is_curved,
@@ -9086,7 +9193,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                             bucket.open_segments.push(OpenSeg {
                                 a: (w[0][0], w[0][1]),
                                 b: (w[1][0], w[1][1]),
-                                layer: ent.layer.clone(),
+                                layer: Arc::from(ent.layer.as_str()),
                                 delta_area,
                                 exact_len,
                             });
@@ -9315,9 +9422,14 @@ pub(crate) fn compute_closed_loops_with_all_opts(
                 .iter()
                 .map(|&[x, y]| [x - ci_ox, y - ci_oy])
                 .collect();
-            let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj(&[self_shifted.clone()]);
-            let shapes = ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
-            let is_simple_single = shapes.len() == 1 && shapes[0].len() == 1;
+            let (shapes, is_simple_single) = if is_strictly_convex_simple_polygon(&self_shifted) {
+                (Vec::new(), true)
+            } else {
+                let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj(&[self_shifted.clone()]);
+                let sh = ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
+                let simple = sh.len() == 1 && sh[0].len() == 1;
+                (sh, simple)
+            };
 
             if is_simple_single {
                 // Keep exact unquantized vertices, analytic area, analytic perimeter & analytic bbox (A08!).
@@ -10059,7 +10171,7 @@ fn compute_clipped_model_region(
                     open_segments.push(OpenSeg {
                         a: (w[0][0], w[0][1]),
                         b: (w[1][0], w[1][1]),
-                        layer: ent.layer.clone(),
+                        layer: Arc::from(ent.layer.as_str()),
                         delta_area,
                         exact_len,
                     });
@@ -10171,6 +10283,10 @@ fn compute_clipped_model_region(
         Vec::with_capacity(closed_contours.len() + stitched_local.len());
     for (pts, exact_area) in closed_contours {
         let lp: Vec<[f64; 2]> = pts.into_iter().map(|[x, y]| [x - ox, y - oy]).collect();
+        if is_strictly_convex_simple_polygon(&lp) {
+            all_contours.push((lp, exact_area));
+            continue;
+        }
         let mut ov = FloatOverlay::<[f64; 2], i64>::from_subj(&[lp.clone()]);
         let shapes = ov.overlay(OverlayRule::Subject, FillRule::EvenOdd);
         if shapes.len() == 1 && shapes[0].len() == 1 {
@@ -11794,7 +11910,7 @@ mod tests {
         let rich_clip_out_cnt = rich
             .primitives
             .iter()
-            .filter(|p| matches!(p, crate::rich_ir::RichPrimitive::PositionedText { text, .. } if text == "CLIP_OUT"))
+            .filter(|p| matches!(p, crate::rich_ir::RichPrimitive::PositionedText(d) if d.text == "CLIP_OUT"))
             .count();
         assert_eq!(rich_clip_out_cnt, 4, "rich_ir must expand all 2x2 MINSERT cells");
 
@@ -11819,9 +11935,10 @@ mod tests {
             .primitives
             .iter()
             .filter_map(|p| match p {
-                crate::rich_ir::RichPrimitive::PositionedText { text, anchor_world, .. }
-                    if text == "CLIP_OUT" =>
+                crate::rich_ir::RichPrimitive::PositionedText(d)
+                    if d.text == "CLIP_OUT" =>
                 {
+                    let anchor_world = &d.anchor_world;
                     Some(((anchor_world[0] * 100.0).round() as i64, (anchor_world[1] * 100.0).round() as i64))
                 }
                 _ => None,

@@ -53,8 +53,9 @@ pub struct ActiveRulePackGuard {
 
 impl Drop for ActiveRulePackGuard {
     fn drop(&mut self) {
-        ACTIVE_RULE_PACK.with(|slot| {
-            *slot.borrow_mut() = self.prev.take();
+        let prev = self.prev.take();
+        let _ = ACTIVE_RULE_PACK.try_with(|slot| {
+            *slot.borrow_mut() = prev;
         });
     }
 }
@@ -1705,19 +1706,28 @@ pub fn stage_or_run_accore_plugin(
         drop(sandbox_temp);
         return Ok(out);
     }
-    let kept_dir = sandbox_temp.keep();
+    let keep_sandbox = std::env::var("MAIYULAO_KEEP_ACCORE_SANDBOX")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let sandbox_dir_str = if keep_sandbox {
+        sandbox_temp.keep().display().to_string()
+    } else {
+        let p = sandbox_temp.path().display().to_string();
+        drop(sandbox_temp);
+        p
+    };
     let staged = json!({
         "mode": "staged_dry_run",
         "plugin_kinds": kinds,
         "commands": commands,
-        "sandbox_dir": kept_dir.display().to_string(),
+        "sandbox_dir": sandbox_dir_str,
+        "sandbox_retained": keep_sandbox,
         "script_path": inv.script_path.display().to_string(),
         "sandbox_dwg": inv.sandbox_dwg.display().to_string(),
         "script_preview": inv.script_contents,
         "host_binary_configured": host_bin.is_some(),
-        "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe (and optional MAIYULAO_ACCORE_COMMANDS) to execute Windows .arx/.dll plugins headlessly",
+        "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe (and optional MAIYULAO_ACCORE_COMMANDS) to execute Windows .arx/.dll plugins headlessly; set MAIYULAO_KEEP_ACCORE_SANDBOX=1 to retain dry-run sandbox files on disk",
     });
-    // Keep staged sandbox files intact on disk so callers/CI can inspect or invoke them.
     Ok(staged)
 }
 

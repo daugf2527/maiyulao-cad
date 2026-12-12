@@ -198,11 +198,12 @@ fn extract_scene_geometry(
                     }
                 }
             }
-            RichPrimitive::StrokeSegments {
-                segments,
-                hatch_clip_loops,
-                ..
-            } => {
+            RichPrimitive::StrokeSegments(seg_data) => {
+                let crate::rich_ir::StrokeSegmentsData {
+                    segments,
+                    hatch_clip_loops,
+                    ..
+                } = seg_data.as_ref();
                 // Skip dense hatch pattern interiors; keep structural wireframes
                 if hatch_clip_loops.is_none() {
                     for &(a, b) in segments {

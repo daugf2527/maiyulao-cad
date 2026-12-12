@@ -403,6 +403,7 @@ pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
         }
     };
 
+    let mut spawned_workers = 0usize;
     std::thread::scope(|scope| {
         for wid in 0..worker_count {
             let rx_ref = &job_rx;
@@ -410,8 +411,9 @@ pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
             let in_flight_ref = &in_flight;
             let wf_ref = &write_failed;
             let err_ref = &first_write_err;
-            let _ = std::thread::Builder::new()
+            let res = std::thread::Builder::new()
                 .name(format!("cadpeek-mcp-{wid}"))
+                .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, move || loop {
                     let job = {
                         let rx = rx_ref.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,6 +443,14 @@ pub fn run_mcp_stdio_with_rw_profile<R: BufRead, W: Write + Send>(
                         }
                     }
                 });
+            if res.is_ok() {
+                spawned_workers += 1;
+            }
+        }
+        if spawned_workers == 0 {
+            record_write_err("Failed to spawn any MCP worker thread (OS resource limit)".to_string());
+            drop(job_tx);
+            return;
         }
 
         loop {
@@ -1369,7 +1379,8 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
         // identical `SceneEntityOut` element schema with or without `block`, honoring `include_occluded`.
         if layout.eq_ignore_ascii_case("all") {
             let layout_names = list_target_layouts_for_all_file(file)?;
-            let mut all_items = Vec::new();
+            let mut total = 0usize;
+            let mut items: Vec<Value> = Vec::new();
             for lay in &layout_names {
                 let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                     .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -1388,18 +1399,19 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                     0,
                 )?;
                 for it in &res.entities {
-                    if let Ok(mut iv) = serde_json::to_value(it) {
-                        if let Some(im) = iv.as_object_mut() {
-                            im.insert("layout".into(), json!(res.active_layout));
+                    let g_idx = total;
+                    total += 1;
+                    if g_idx >= offset && (eff_limit == 0 || items.len() < eff_limit) {
+                        if let Ok(mut iv) = serde_json::to_value(it) {
+                            if let Some(im) = iv.as_object_mut() {
+                                im.insert("layout".into(), json!(res.active_layout));
+                            }
+                            items.push(iv);
                         }
-                        all_items.push(iv);
                     }
                 }
             }
-            let total = all_items.len();
             let slice_start = offset.min(total);
-            let cap = if eff_limit == 0 { total - slice_start } else { eff_limit };
-            let items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
             let returned = items.len();
             let truncated = slice_start + returned < total;
             let next_offset = if truncated { Some(slice_start + returned) } else { None };
@@ -1453,7 +1465,8 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
 
     if layout.eq_ignore_ascii_case("all") {
         let layout_names = list_target_layouts_for_all_file(file)?;
-        let mut all_items = Vec::new();
+        let mut total_matched = 0usize;
+        let mut merged_items: Vec<Value> = Vec::new();
         for lay in &layout_names {
             let bbox = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -1469,11 +1482,15 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                     0,
                 )?;
                 for it in &res.instances {
-                    if let Ok(mut iv) = serde_json::to_value(it) {
-                        if let Some(im) = iv.as_object_mut() {
-                            im.insert("layout".into(), json!(res.active_layout));
+                    let g_idx = total_matched;
+                    total_matched += 1;
+                    if g_idx >= offset && (limit == 0 || merged_items.len() < limit) {
+                        if let Ok(mut iv) = serde_json::to_value(it) {
+                            if let Some(im) = iv.as_object_mut() {
+                                im.insert("layout".into(), json!(res.active_layout));
+                            }
+                            merged_items.push(iv);
                         }
-                        all_items.push(iv);
                     }
                 }
             } else {
@@ -1492,20 +1509,20 @@ fn tool_cad_query_inner(args: &Value) -> Result<Value, String> {
                     0,
                 )?;
                 for it in &res.entities {
-                    if let Ok(mut iv) = serde_json::to_value(it) {
-                        if let Some(im) = iv.as_object_mut() {
-                            im.insert("layout".into(), json!(res.active_layout));
+                    let g_idx = total_matched;
+                    total_matched += 1;
+                    if g_idx >= offset && (limit == 0 || merged_items.len() < limit) {
+                        if let Ok(mut iv) = serde_json::to_value(it) {
+                            if let Some(im) = iv.as_object_mut() {
+                                im.insert("layout".into(), json!(res.active_layout));
+                            }
+                            merged_items.push(iv);
                         }
-                        all_items.push(iv);
                     }
                 }
             }
         }
-        let total_matched = all_items.len();
         let slice_start = offset.min(total_matched);
-        let remain = total_matched - slice_start;
-        let cap = if limit == 0 { remain } else { limit.min(remain) };
-        let merged_items: Vec<Value> = all_items.into_iter().skip(slice_start).take(cap).collect();
         let returned = merged_items.len();
         let truncated = slice_start + returned < total_matched;
         let next_offset = if truncated { Some(slice_start + returned) } else { None };

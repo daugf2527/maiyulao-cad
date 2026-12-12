@@ -2552,7 +2552,7 @@ fn compute_block_hash_rec(
     if let Some(&cached) = cache.get(block_name) {
         return cached;
     }
-    if stack.iter().any(|s| s == block_name) {
+    if stack.len() >= crate::MAX_BLOCK_DEPTH || stack.iter().any(|s| s == block_name) {
         return FNV_OFFSET;
     }
     let Some(br) = doc.block_records.get(block_name) else {

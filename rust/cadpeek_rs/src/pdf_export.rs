@@ -10,8 +10,9 @@
 //! - Optional `.ctb` plot-style color & lineweight overrides + CAD coordinate ruler
 
 use crate::ctb::{parse_ctb_file, CtbMap};
+use crate::lazy_font::LazyFont;
 use crate::render::{
-    font_cache_key, load_cached_doc, load_font_bytes, load_font_with_source, merge_missing_glyphs,
+    font_cache_key, load_cached_doc, load_font_with_source, merge_missing_glyphs,
     resolve_linetype_dash_vector, scan_ir_missing_glyphs, scalloped_revcloud_pts,
     MissingGlyphsReport, PaletteLut, ThemeMode,
 };
@@ -50,7 +51,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-const MAX_KRILLA_FONT_CACHE_ENTRIES: usize = 8;
+const MAX_KRILLA_FONT_CACHE_ENTRIES: usize = 4;
 
 static KRILLA_FONT_CACHE: OnceLock<Mutex<Vec<(String, KrillaFont)>>> = OnceLock::new();
 
@@ -84,11 +85,12 @@ pub(crate) fn load_krilla_font(custom_path: Option<&str>) -> Option<KrillaFont> 
             return Some(out);
         }
     }
-    let (bytes, idx) = load_font_bytes(custom_path)?;
-    // Convert once to `krilla::Data` (Arc-backed) so fallback index 0 is O(1) zero-copy.
-    let shared: krilla::Data = bytes.into();
-    let font = KrillaFont::new(shared.clone(), idx)
-        .or_else(|| KrillaFont::new(shared, 0))?;
+    // Reuse the zero-copy `krilla::Data` (`Arc<[u8]>`) already cached in `LazyFont` so raw
+    // CJK `.ttc` bytes are read and stored at most once across PNG/tiles/SVG/PDF pipelines.
+    let (lazy_font, _) = load_font_with_source(custom_path)?;
+    let shared = lazy_font.krilla_data();
+    let idx = lazy_font.face_index();
+    let font = KrillaFont::new(shared.clone(), idx).or_else(|| KrillaFont::new(shared, 0))?;
     let evicted = {
         let mut g = lock_krilla_cache(cache);
         let mut ev = Vec::new();
@@ -277,7 +279,7 @@ struct PdfEmitter<'a, 'b> {
     vp: PdfViewport,
     surface: &'b mut Surface<'a>,
     font: Option<KrillaFont>,
-    font_metrics: Option<&'a fontdue::Font>,
+    font_metrics: Option<&'a LazyFont>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
@@ -300,7 +302,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         vp: PdfViewport,
         surface: &'b mut Surface<'a>,
         font: Option<KrillaFont>,
-        font_metrics: Option<&'a fontdue::Font>,
+        font_metrics: Option<&'a LazyFont>,
         base_lw: f32,
         layer_names: &'b mut Vec<String>,
         layer_map: &'b mut HashMap<String, usize>,
@@ -674,7 +676,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let mut w = 0.0_f32;
         if let Some(fm) = self.font_metrics {
             for ch in crate::render::expand_single_line_tabs(s, 512) {
-                let adv = fm.metrics(ch, font_pt).advance_width;
+                let adv = fm.advance_width(ch, font_pt);
                 if adv > 0.0 && adv.is_finite() {
                     w += adv;
                 } else if ch.is_ascii() {
@@ -1075,14 +1077,15 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         }
                     }
                 }
-                RichPrimitive::StrokeSegments {
-                    segments,
-                    width_mul,
-                    force_solid,
-                    hatch_clip_loops,
-                    hatch_tiling,
-                    ..
-                } => {
+                RichPrimitive::StrokeSegments(seg_data) => {
+                    let crate::rich_ir::StrokeSegmentsData {
+                        segments,
+                        width_mul,
+                        force_solid,
+                        hatch_clip_loops,
+                        hatch_tiling,
+                        ..
+                    } = seg_data.as_ref();
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     let w = (self.base_lw * base_lw_mul * *width_mul).max(0.15);
                     let clip_rect = self.vp.clip_rect();
@@ -1370,25 +1373,26 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         }
                     }
                 }
-                RichPrimitive::RasterQuad { spec, decoded, .. } => {
-                    self.emit_raster_quad(spec, decoded);
+                RichPrimitive::RasterQuad(rq) => {
+                    self.emit_raster_quad(&rq.spec, &rq.decoded);
                 }
                 RichPrimitive::PointMarker { pos, .. } => {
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     let (cx, cy) = self.vp.world_to_pt(pos[0], pos[1]);
                     self.emit_cached_point_marker(cx, cy, rgb_col, alpha_f);
                 }
-                RichPrimitive::PositionedText {
-                    text,
-                    anchor_world,
-                    height_world,
-                    width_factor,
-                    rotation_rad,
-                    align_x,
-                    align_y,
-                    underlined,
-                    ..
-                } => {
+                RichPrimitive::PositionedText(pt_data) => {
+                    let crate::rich_ir::PositionedTextData {
+                        text,
+                        anchor_world,
+                        height_world,
+                        width_factor,
+                        rotation_rad,
+                        align_x,
+                        align_y,
+                        underlined,
+                        ..
+                    } = pt_data.as_ref();
                     let rgb_col = self.lut.resolve_resolved(style.color);
                     self.draw_text_line(
                         text,
@@ -1495,7 +1499,7 @@ fn render_prepared_into_pdf_doc<'a>(
     ctb: Option<&CtbMap>,
     bbox_opt: Option<(f64, f64, f64, f64)>,
     font: Option<KrillaFont>,
-    font_scan: Option<(&fontdue::Font, &str)>,
+    font_scan: Option<(&LazyFont, &str)>,
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     layer_filter: Option<&std::collections::HashSet<String>>,
@@ -2126,44 +2130,72 @@ fn extract_obj_body<'a>(pdf: &'a [u8], off: usize) -> Option<&'a [u8]> {
     Some(&slice[body_start..body_start + end_kw])
 }
 
-/// Replace our off-canvas `-912345 -912345 m <x1> -912345 l` sentinel draws with true
-/// PDF Optional Content marked-content sequences (`/OC /OC<idx> BDC ... EMC`).
-fn rewrite_stream_with_ocg_markers(stream_bytes: &[u8], max_layers: usize) -> (Vec<u8>, bool) {
-    let text = String::from_utf8_lossy(stream_bytes);
-    if !text.contains("-912345 -912345 m") {
-        return (stream_bytes.to_vec(), false);
-    }
+/// Streaming 12-line sliding-window OCG marker rewriter: decompresses a page `/Contents`
+/// stream directly through a `BufReader` into a `ZlibEncoder` without ever materializing
+/// the full uncompressed stream, `Vec<&str>` line array, or rewritten `String` in RAM.
+fn rewrite_stream_with_ocg_markers_streaming(
+    raw_stream: &[u8],
+    is_flate: bool,
+    max_layers: usize,
+) -> Option<(Vec<u8>, bool)> {
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader};
 
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = String::with_capacity(stream_bytes.len() + 256);
+    let reader: Box<dyn Read> = if is_flate {
+        Box::new(ZlibDecoder::new(raw_stream))
+    } else {
+        Box::new(raw_stream)
+    };
+    let mut br = BufReader::with_capacity(32 * 1024, reader);
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(raw_stream.len().min(64 * 1024)), Compression::default());
+    let mut window: VecDeque<String> = VecDeque::with_capacity(14);
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut eof = false;
+
+    let refill = |br: &mut BufReader<Box<dyn Read>>,
+                      win: &mut VecDeque<String>,
+                      buf: &mut Vec<u8>,
+                      eof: &mut bool|
+     -> Result<(), ()> {
+        while win.len() < 13 && !*eof {
+            buf.clear();
+            let n = br.read_until(b'\n', buf).map_err(|_| ())?;
+            if n == 0 {
+                *eof = true;
+                break;
+            }
+            while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            win.push_back(String::from_utf8_lossy(buf).into_owned());
+        }
+        Ok(())
+    };
+
     let mut ocg_open = false;
     let mut touched = false;
-    let mut i = 0usize;
 
-    while i < lines.len() {
-        // Check if current line starts a sentinel draw block:
-        // krilla emits either a standalone line or `q ... -912345 -912345 m <x1> -912345 l S Q`
-        let line = lines[i];
-        let trimmed = line.trim();
+    loop {
+        refill(&mut br, &mut window, &mut raw_buf, &mut eof).ok()?;
+        if window.is_empty() {
+            break;
+        }
+        let trimmed = window[0].trim();
         let is_q_sentinel = (trimmed == "q" || trimmed.starts_with("q "))
-            && (0..=6).any(|k| {
-                lines
-                    .get(i + k)
-                    .is_some_and(|l| l.contains("-912345 -912345 m"))
-            });
+            && (0..=6).any(|k| window.get(k).is_some_and(|l| l.contains("-912345 -912345 m")));
         if is_q_sentinel || trimmed.contains("-912345 -912345 m") {
-            let mut end_idx = i;
+            let mut end_rel = 0usize;
             let mut sentinel_x1: Option<f64> = None;
-            let scan_limit = (i + 12).min(lines.len());
-            for j in i..scan_limit {
-                let lj = lines[j].trim();
+            let scan_limit = window.len().min(12);
+            for j in 0..scan_limit {
+                let lj = window[j].trim();
                 if let Some(pos) = lj.find("-912345 -912345 m") {
                     let after = &lj[pos + "-912345 -912345 m".len()..];
                     if let Some(tok) = after.split_whitespace().next() {
                         sentinel_x1 = tok.parse::<f64>().ok();
                     }
                 }
-                end_idx = j;
+                end_rel = j;
                 if is_q_sentinel && (lj == "Q" || lj.ends_with(" Q")) {
                     break;
                 }
@@ -2177,33 +2209,39 @@ fn rewrite_stream_with_ocg_markers(stream_bytes: &[u8], max_layers: usize) -> (V
                     let layer_idx = ((-912_345.0 - x1).round() as isize - 1).max(0) as usize;
                     if layer_idx < max_layers {
                         if ocg_open {
-                            out.push_str("EMC\n");
+                            enc.write_all(b"EMC\n").ok()?;
                         }
-                        out.push_str(&format!("/OC /OC{layer_idx} BDC\n"));
+                        enc.write_all(format!("/OC /OC{layer_idx} BDC\n").as_bytes())
+                            .ok()?;
                         ocg_open = true;
                     }
                 } else if x1 > -912_344.5 && ocg_open {
-                    out.push_str("EMC\n");
+                    enc.write_all(b"EMC\n").ok()?;
                     ocg_open = false;
                 }
-                i = end_idx + 1;
+                for _ in 0..=end_rel {
+                    let _ = window.pop_front();
+                }
                 continue;
             }
         }
-        out.push_str(line);
-        out.push('\n');
-        i += 1;
+        if let Some(line) = window.pop_front() {
+            enc.write_all(line.as_bytes()).ok()?;
+            enc.write_all(b"\n").ok()?;
+        }
     }
 
     if ocg_open {
-        out.push_str("EMC\n");
+        enc.write_all(b"EMC\n").ok()?;
     }
-    (out.into_bytes(), touched)
+    let compressed = enc.finish().ok()?;
+    Some((compressed, touched))
 }
 
-/// Append a standards-compliant PDF 1.5 incremental update adding `/OCProperties`, `/Type /OCG`
-/// layer objects, page `/Resources /Properties`, and per-layer `/OC /OCn BDC ... EMC` streams.
-fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
+/// Rebuild a compact single-xref PDF 1.5 adding `/OCProperties`, `/Type /OCG` layer objects,
+/// page `/Resources /Properties`, and streaming `/OC /OCn BDC ... EMC` page content streams.
+/// Eliminates the ~2x disk bloat and 9–16x RAM peak of PDF incremental-update patching.
+fn inject_pdf_ocg_layers(pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
     if layer_names.is_empty() {
         return pdf;
     }
@@ -2224,7 +2262,6 @@ fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
     let Some(root_id) = parse_u32_after(trailer_slice, b"/Root") else {
         return pdf;
     };
-    // Preserve base trailer `/ID [...]` and `/Info ...` entries per PDF 1.7 incremental update spec.
     let mut extra_trailer = String::new();
     if let Some(id_pos) = find_subslice(trailer_slice, b"/ID") {
         let rest = &trailer_slice[id_pos..];
@@ -2239,20 +2276,16 @@ fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
     }
 
     let xref_map = parse_xref_offsets(&pdf, prev_xref as usize);
-    let Some(&root_off) = xref_map.get(&root_id) else {
+    if !xref_map.contains_key(&root_id) || xref_map.is_empty() {
         return pdf;
-    };
-    let Some(root_body) = extract_obj_body(&pdf, root_off) else {
-        return pdf;
-    };
-    let root_body_vec = root_body.to_vec();
+    }
 
-    // Find all /Type/Page objects and collect their (resources_id, contents_id)
-    let mut page_res_ids: Vec<u32> = Vec::new();
-    let mut page_cnt_ids: Vec<u32> = Vec::new();
+    // Identify page /Resources and /Contents indirect object IDs.
+    let mut page_res_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut page_cnt_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut sorted_ids: Vec<u32> = xref_map.keys().copied().collect();
     sorted_ids.sort_unstable();
-    for oid in sorted_ids {
+    for &oid in &sorted_ids {
         let Some(&off) = xref_map.get(&oid) else {
             continue;
         };
@@ -2267,171 +2300,148 @@ fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
             continue;
         }
         if let Some(rid) = parse_u32_after(body, b"/Resources") {
-            if !page_res_ids.contains(&rid) {
-                page_res_ids.push(rid);
-            }
+            page_res_ids.insert(rid);
         }
         if let Some(cid) = parse_u32_after(body, b"/Contents") {
-            if !page_cnt_ids.contains(&cid) {
-                page_cnt_ids.push(cid);
-            }
+            page_cnt_ids.insert(cid);
         }
     }
 
-    // Prepare updated objects: (obj_id, raw_body_bytes)
-    let mut updates: Vec<(u32, Vec<u8>)> = Vec::new();
-
-    // 1. Allocate one /Type /OCG indirect object per CAD layer
+    // Pre-build OCG reference strings for Catalog and Page /Resources.
     let ocg_base_id = orig_size;
     let mut ocg_refs = String::new();
     let mut props_entries = String::new();
-    for (idx, name) in layer_names.iter().enumerate() {
+    for idx in 0..layer_names.len() {
         let oid = ocg_base_id + (idx as u32);
-        let hex_name = encode_pdf_utf16be_hex(name);
-        let ocg_dict = format!("<</Type/OCG/Name{hex_name}>>");
-        updates.push((oid, ocg_dict.into_bytes()));
         if !ocg_refs.is_empty() {
             ocg_refs.push(' ');
         }
         ocg_refs.push_str(&format!("{oid} 0 R"));
         props_entries.push_str(&format!("/OC{idx} {oid} 0 R"));
     }
-
-    // 2. Update Catalog (/Root) with /OCProperties
-    let Some(root_close) = find_subslice_rev(&root_body_vec, b">>") else {
-        return pdf;
-    };
     let oc_props = format!(
         "/OCProperties<</OCGs[{ocg_refs}]/D<</Name(CAD Layers)/BaseState/ON/Order[{ocg_refs}]/ON[{ocg_refs}]>>>>"
     );
-    let mut new_root = Vec::with_capacity(root_body_vec.len() + oc_props.len());
-    new_root.extend_from_slice(&root_body_vec[..root_close]);
-    new_root.extend_from_slice(oc_props.as_bytes());
-    new_root.extend_from_slice(&root_body_vec[root_close..]);
-    updates.push((root_id, new_root));
+    let prop_str = format!("/Properties<<{props_entries}>>");
 
-    // 3. Update each page's /Resources dict with /Properties << /OC0 .. >>
-    for rid in page_res_ids {
-        let Some(&roff) = xref_map.get(&rid) else {
-            continue;
-        };
-        let Some(rbody) = extract_obj_body(&pdf, roff) else {
-            continue;
-        };
-        let Some(rclose) = find_subslice_rev(rbody, b">>") else {
-            continue;
-        };
-        let prop_str = format!("/Properties<<{props_entries}>>");
-        let mut new_res = Vec::with_capacity(rbody.len() + prop_str.len());
-        new_res.extend_from_slice(&rbody[..rclose]);
-        new_res.extend_from_slice(prop_str.as_bytes());
-        new_res.extend_from_slice(&rbody[rclose..]);
-        updates.push((rid, new_res));
-    }
-
-    // 4. Rewrite each page's /Contents stream replacing sentinels with /OC /OCk BDC..EMC
-    for cid in page_cnt_ids {
-        let Some(&coff) = xref_map.get(&cid) else {
-            continue;
-        };
-        let Some(cbody) = extract_obj_body(&pdf, coff) else {
-            continue;
-        };
-        let Some(st_pos) = find_subslice(cbody, b"stream") else {
-            continue;
-        };
-        let mut data_start = st_pos + 6;
-        if cbody.get(data_start) == Some(&b'\r') {
-            data_start += 1;
-        }
-        if cbody.get(data_start) == Some(&b'\n') {
-            data_start += 1;
-        }
-        let Some(end_st) = find_subslice_rev(cbody, b"endstream") else {
-            continue;
-        };
-        if end_st <= data_start {
-            continue;
-        }
-        let mut raw_stream = &cbody[data_start..end_st];
-        while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
-            raw_stream = &raw_stream[..raw_stream.len() - 1];
-        }
-        let is_flate = find_subslice(&cbody[..st_pos], b"/FlateDecode").is_some();
-        let inflated = if is_flate {
-            let mut dec = ZlibDecoder::new(raw_stream);
-            let mut buf = Vec::new();
-            if dec.read_to_end(&mut buf).is_err() {
-                continue;
-            }
-            buf
-        } else {
-            raw_stream.to_vec()
-        };
-        let (rewritten, touched) = rewrite_stream_with_ocg_markers(&inflated, layer_names.len());
-        if !touched {
-            continue;
-        }
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-        if enc.write_all(&rewritten).is_err() {
-            continue;
-        }
-        let Ok(compressed) = enc.finish() else {
-            continue;
-        };
-        let mut new_cnt = Vec::with_capacity(compressed.len() + 64);
-        new_cnt.extend_from_slice(
-            format!("<</Length {}/Filter/FlateDecode>>\nstream\n", compressed.len()).as_bytes(),
-        );
-        new_cnt.extend_from_slice(&compressed);
-        new_cnt.extend_from_slice(b"\nendstream");
-        updates.push((cid, new_cnt));
-    }
-
-    // Ensure clean newline before incremental update
-    if !pdf.ends_with(b"\n") {
-        pdf.push(b'\n');
-    }
-
-    // Write all updated/new indirect objects and record exact offsets
-    updates.sort_by_key(|(id, _)| *id);
-    let mut written_offsets: Vec<(u32, usize)> = Vec::with_capacity(updates.len());
-    for (oid, body) in updates {
-        let off = pdf.len();
-        written_offsets.push((oid, off));
-        pdf.extend_from_slice(format!("{oid} 0 obj\n").as_bytes());
-        pdf.extend_from_slice(&body);
-        pdf.extend_from_slice(b"\nendobj\n");
-    }
-
-    // Write incremental xref table grouped into contiguous subsections
-    let new_xref_pos = pdf.len();
-    pdf.extend_from_slice(b"xref\n");
-    let mut idx = 0usize;
-    while idx < written_offsets.len() {
-        let start_id = written_offsets[idx].0;
-        let mut end_idx = idx + 1;
-        while end_idx < written_offsets.len()
-            && written_offsets[end_idx].0 == written_offsets[end_idx - 1].0 + 1
-        {
-            end_idx += 1;
-        }
-        let count = end_idx - idx;
-        pdf.extend_from_slice(format!("{start_id} {count}\n").as_bytes());
-        for &(_, off) in &written_offsets[idx..end_idx] {
-            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        idx = end_idx;
-    }
-
+    // Single compact output buffer (copy header + emit each object once, replacing only modified ones).
+    let header_end = sorted_ids
+        .first()
+        .and_then(|id| xref_map.get(id).copied())
+        .unwrap_or(0)
+        .min(pdf.len());
     let new_size = orig_size + (layer_names.len() as u32);
-    pdf.extend_from_slice(
+    let mut out = Vec::with_capacity(pdf.len() + layer_names.len() * 96 + 1024);
+    out.extend_from_slice(&pdf[..header_end]);
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+
+    let mut new_offsets: Vec<Option<usize>> = vec![None; new_size as usize];
+
+    for &oid in &sorted_ids {
+        let Some(&off) = xref_map.get(&oid) else {
+            continue;
+        };
+        let Some(body) = extract_obj_body(&pdf, off) else {
+            return pdf;
+        };
+        if (oid as usize) < new_offsets.len() {
+            new_offsets[oid as usize] = Some(out.len());
+        }
+        out.extend_from_slice(format!("{oid} 0 obj\n").as_bytes());
+        if oid == root_id {
+            if let Some(root_close) = find_subslice_rev(body, b">>") {
+                out.extend_from_slice(&body[..root_close]);
+                out.extend_from_slice(oc_props.as_bytes());
+                out.extend_from_slice(&body[root_close..]);
+            } else {
+                out.extend_from_slice(body);
+            }
+        } else if page_res_ids.contains(&oid) {
+            if let Some(rclose) = find_subslice_rev(body, b">>") {
+                out.extend_from_slice(&body[..rclose]);
+                out.extend_from_slice(prop_str.as_bytes());
+                out.extend_from_slice(&body[rclose..]);
+            } else {
+                out.extend_from_slice(body);
+            }
+        } else if page_cnt_ids.contains(&oid) {
+            let mut replaced = false;
+            if let (Some(st_pos), Some(end_st)) =
+                (find_subslice(body, b"stream"), find_subslice_rev(body, b"endstream"))
+            {
+                let mut data_start = st_pos + 6;
+                if body.get(data_start) == Some(&b'\r') {
+                    data_start += 1;
+                }
+                if body.get(data_start) == Some(&b'\n') {
+                    data_start += 1;
+                }
+                if end_st > data_start {
+                    let mut raw_stream = &body[data_start..end_st];
+                    while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
+                        raw_stream = &raw_stream[..raw_stream.len() - 1];
+                    }
+                    let is_flate = find_subslice(&body[..st_pos], b"/FlateDecode").is_some();
+                    if let Some((compressed, true)) = rewrite_stream_with_ocg_markers_streaming(
+                        raw_stream,
+                        is_flate,
+                        layer_names.len(),
+                    ) {
+                        out.extend_from_slice(
+                            format!(
+                                "<</Length {}/Filter/FlateDecode>>\nstream\n",
+                                compressed.len()
+                            )
+                            .as_bytes(),
+                        );
+                        out.extend_from_slice(&compressed);
+                        out.extend_from_slice(b"\nendstream");
+                        replaced = true;
+                    }
+                }
+            }
+            if !replaced {
+                out.extend_from_slice(body);
+            }
+        } else {
+            // Untouched object (fonts, images, Form XObjects, Page dicts): copy verbatim!
+            out.extend_from_slice(body);
+        }
+        out.extend_from_slice(b"\nendobj\n");
+    }
+
+    // Append new /Type /OCG indirect objects
+    for (idx, name) in layer_names.iter().enumerate() {
+        let oid = ocg_base_id + (idx as u32);
+        if (oid as usize) < new_offsets.len() {
+            new_offsets[oid as usize] = Some(out.len());
+        }
+        let hex_name = encode_pdf_utf16be_hex(name);
+        out.extend_from_slice(
+            format!("{oid} 0 obj\n<</Type/OCG/Name{hex_name}>>\nendobj\n").as_bytes(),
+        );
+    }
+
+    // Write single clean xref table (0..new_size) with zero dead duplicate streams.
+    let new_xref_pos = out.len();
+    out.extend_from_slice(format!("xref\n0 {new_size}\n").as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off_opt in new_offsets.iter().skip(1) {
+        if let Some(off) = off_opt {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        } else {
+            out.extend_from_slice(b"0000000000 65535 f \n");
+        }
+    }
+    out.extend_from_slice(
         format!(
-            "trailer\n<</Size {new_size}/Prev {prev_xref}/Root {root_id} 0 R{extra_trailer}>>\nstartxref\n{new_xref_pos}\n%%EOF\n"
+            "trailer\n<</Size {new_size}/Root {root_id} 0 R{extra_trailer}>>\nstartxref\n{new_xref_pos}\n%%EOF\n"
         )
         .as_bytes(),
     );
-    pdf
+    out
 }
 
 #[cfg(test)]
@@ -2480,7 +2490,8 @@ mod tests {
         assert!(find_subslice(&bytes, b"/OCProperties").is_some(), "missing /OCProperties");
         assert!(find_subslice(&bytes, b"/Type/OCG").is_some(), "missing /Type/OCG");
         assert!(find_subslice(&bytes, b"/Properties<<").is_some(), "missing /Properties");
-        assert!(find_subslice(&bytes, b"/Prev ").is_some(), "missing incremental /Prev");
+        assert!(find_subslice(&bytes, b"/Prev ").is_none(), "compact single-xref PDF must not keep dead incremental /Prev streams");
+        assert!(find_subslice(&bytes, b"startxref").is_some(), "missing startxref");
 
         let _ = fs::remove_file(&dxf_p);
         let _ = fs::remove_file(&pdf_p);

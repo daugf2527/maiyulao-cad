@@ -15,7 +15,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::rot_xy;
-use fontdue::{Font, Metrics};
+use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -722,7 +722,10 @@ pub fn export_labels_json_rs(
     };
 
     for prim in &ir.primitives {
-        let RichPrimitive::PositionedText {
+        let RichPrimitive::PositionedText(pt_data) = prim else {
+            continue;
+        };
+        let crate::rich_ir::PositionedTextData {
             text,
             anchor_world,
             height_world,
@@ -741,10 +744,7 @@ pub fn export_labels_json_rs(
             style,
             clip_id,
             ..
-        } = prim
-        else {
-            continue;
-        };
+        } = pt_data.as_ref();
         if !*is_label {
             continue;
         }
@@ -1529,14 +1529,15 @@ impl<'a> SvgEmitter<'a> {
                     self.layer_buf_mut(layer).push_str(&elem);
                     self.elements_written += 1;
                 }
-                RichPrimitive::StrokeSegments {
-                    segments,
-                    width_mul,
-                    force_solid,
-                    hatch_clip_loops,
-                    clip_id,
-                    ..
-                } => {
+                RichPrimitive::StrokeSegments(seg_data) => {
+                    let crate::rich_ir::StrokeSegmentsData {
+                        segments,
+                        width_mul,
+                        force_solid,
+                        hatch_clip_loops,
+                        clip_id,
+                        ..
+                    } = seg_data.as_ref();
                     let rgb = self.lut.resolve_resolved(style.color);
                     let dash = self.resolve_dash(style, *force_solid, None);
                     self.emit_segments(
@@ -1602,18 +1603,19 @@ impl<'a> SvgEmitter<'a> {
                         *clip_id,
                     );
                 }
-                RichPrimitive::PositionedText {
-                    text,
-                    anchor_world,
-                    height_world,
-                    rotation_rad,
-                    align_x,
-                    align_y,
-                    underlined,
-                    etype,
-                    clip_id,
-                    ..
-                } => {
+                RichPrimitive::PositionedText(pt_data) => {
+                    let crate::rich_ir::PositionedTextData {
+                        text,
+                        anchor_world,
+                        height_world,
+                        rotation_rad,
+                        align_x,
+                        align_y,
+                        underlined,
+                        etype,
+                        clip_id,
+                        ..
+                    } = pt_data.as_ref();
                     let rgb = self.lut.resolve_resolved(style.color);
                     self.emit_text(
                         layer,
@@ -1629,7 +1631,7 @@ impl<'a> SvgEmitter<'a> {
                         *clip_id,
                     );
                 }
-                RichPrimitive::RasterQuad { .. } => {}
+                RichPrimitive::RasterQuad(_) => {}
             }
         }
     }
@@ -1738,12 +1740,17 @@ pub fn export_svg_with_layers(
     };
     let out_path = Path::new(out_svg_path);
     ensure_parent_dir(out_path)?;
-    // Stream layer buffers directly via BufWriter<File> to avoid doubling peak memory in a giant String.
+    // Stream layer buffers via a same-directory temp file + atomic rename so mid-write
+    // ENOSPC/I/O failures never leave a truncated `.svg` at `out_path`.
     let byte_len: usize = {
         use std::io::{BufWriter, Write as IoWrite};
-        let file = fs::File::create(out_path)
-            .map_err(|e| format!("Failed to create SVG {}: {e}", out_path.display()))?;
-        let mut w = BufWriter::with_capacity(64 * 1024, file);
+        let parent_dir = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_file = tempfile::NamedTempFile::new_in(parent_dir)
+            .map_err(|e| format!("Failed to create temp SVG in {}: {e}", parent_dir.display()))?;
+        let mut w = BufWriter::with_capacity(64 * 1024, tmp_file.as_file());
         let mut total_bytes = 0usize;
         let mut write_chunk = |s: &str| -> Result<(), String> {
             w.write_all(s.as_bytes())
@@ -1784,6 +1791,10 @@ pub fn export_svg_with_layers(
         write_chunk("</svg>\n")?;
         w.flush()
             .map_err(|e| format!("Failed to flush SVG {}: {e}", out_path.display()))?;
+        drop(w);
+        tmp_file
+            .persist(out_path)
+            .map_err(|e| format!("Failed to finalize SVG {}: {}", out_path.display(), e.error))?;
         total_bytes
     };
 
@@ -2090,15 +2101,7 @@ mod tests {
         .unwrap();
 
         let (font_bytes, font_idx) = crate::render::load_font_bytes(None).expect("system CJK font");
-        let font = fontdue::Font::from_bytes(
-            font_bytes.as_slice(),
-            fontdue::FontSettings {
-                collection_index: font_idx,
-                scale: 40.0,
-                ..fontdue::FontSettings::default()
-            },
-        )
-        .unwrap();
+        let font = crate::lazy_font::LazyFont::from_bytes(font_bytes, font_idx).unwrap();
         let vp = SvgViewport::from_rendered(render_out.bbox, render_out.width, render_out.height, 0.0);
 
         let cjk_item = labels_out

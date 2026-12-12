@@ -199,7 +199,9 @@ impl StyleEntry {
 #[derive(Debug, Clone, Default)]
 pub struct StyleTable {
     entries: Vec<StyleEntry>,
-    index: HashMap<StyleEntry, StyleId>,
+    /// Hash buckets mapping `StyleEntry` hash -> indices into `entries`, avoiding both
+    /// duplicate `StyleEntry` storage and temporary `String` allocations on cache hit.
+    buckets: HashMap<u64, Vec<StyleId>>,
 }
 
 impl StyleTable {
@@ -207,13 +209,91 @@ impl StyleTable {
         Self::default()
     }
 
-    pub fn intern(&mut self, entry: StyleEntry) -> StyleId {
-        if let Some(&id) = self.index.get(&entry) {
-            return id;
+    #[inline]
+    fn hash_parts(
+        layer_name: &str,
+        color: ResolvedColor,
+        alpha: u8,
+        lineweight_mm_x100: Option<u16>,
+        linetype_name: &str,
+        linetype_scale_x1000: u32,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        layer_name.hash(&mut h);
+        color.hash(&mut h);
+        alpha.hash(&mut h);
+        lineweight_mm_x100.hash(&mut h);
+        linetype_name.hash(&mut h);
+        linetype_scale_x1000.hash(&mut h);
+        h.finish()
+    }
+
+    /// Zero-allocation style lookup/interning on cache hit (99%+ of CAD entities).
+    pub fn intern_ref(
+        &mut self,
+        layer_name: &str,
+        color: ResolvedColor,
+        alpha: u8,
+        lineweight_mm_x100: Option<u16>,
+        linetype_name: &str,
+        linetype_scale_x1000: u32,
+    ) -> StyleId {
+        let h = Self::hash_parts(
+            layer_name,
+            color,
+            alpha,
+            lineweight_mm_x100,
+            linetype_name,
+            linetype_scale_x1000,
+        );
+        if let Some(bucket) = self.buckets.get(&h) {
+            for &id in bucket {
+                if let Some(existing) = self.entries.get(id.0 as usize) {
+                    if existing.color == color
+                        && existing.alpha == alpha
+                        && existing.lineweight_mm_x100 == lineweight_mm_x100
+                        && existing.linetype_scale_x1000 == linetype_scale_x1000
+                        && existing.layer_name == layer_name
+                        && existing.linetype_name == linetype_name
+                    {
+                        return id;
+                    }
+                }
+            }
         }
         let id = StyleId(self.entries.len() as u32);
-        self.index.insert(entry.clone(), id);
+        self.entries.push(StyleEntry {
+            layer_name: layer_name.to_string(),
+            color,
+            alpha,
+            lineweight_mm_x100,
+            linetype_name: linetype_name.to_string(),
+            linetype_scale_x1000,
+        });
+        self.buckets.entry(h).or_default().push(id);
+        id
+    }
+
+    pub fn intern(&mut self, entry: StyleEntry) -> StyleId {
+        let h = Self::hash_parts(
+            &entry.layer_name,
+            entry.color,
+            entry.alpha,
+            entry.lineweight_mm_x100,
+            &entry.linetype_name,
+            entry.linetype_scale_x1000,
+        );
+        if let Some(bucket) = self.buckets.get(&h) {
+            for &id in bucket {
+                if self.entries.get(id.0 as usize) == Some(&entry) {
+                    return id;
+                }
+            }
+        }
+        let id = StyleId(self.entries.len() as u32);
         self.entries.push(entry);
+        self.buckets.entry(h).or_default().push(id);
         id
     }
 
@@ -288,6 +368,60 @@ pub struct GradientFillMeta {
     pub angle_rad: f64,
 }
 
+/// Boxed payload for [`RichPrimitive::StrokeSegments`] to keep the enum inline size compact.
+#[derive(Debug, Clone)]
+pub struct StrokeSegmentsData {
+    pub segments: Vec<([f64; 2], [f64; 2])>,
+    pub style: StyleId,
+    pub width_mul: f32,
+    pub force_solid: bool,
+    /// Optional HATCH boundary loops used to clip pattern strokes.
+    pub hatch_clip_loops: Option<(Vec<Vec<[f64; 2]>>, RichFillRule)>,
+    /// Optional analytical parallel line families for native PDF Tiling Pattern fills.
+    pub hatch_tiling: Option<Vec<HatchTilingLine>>,
+    pub clip_id: Option<u32>,
+}
+
+/// Boxed payload for [`RichPrimitive::RasterQuad`] to keep the enum inline size compact.
+#[derive(Debug, Clone)]
+pub struct RasterQuadData {
+    pub spec: raster_vpclip::RasterQuadSpec,
+    pub decoded: Arc<raster_vpclip::DecodedRasterImage>,
+    pub style: StyleId,
+    pub clip_id: Option<u32>,
+}
+
+/// Boxed payload for [`RichPrimitive::PositionedText`] to keep the enum inline size compact
+/// (prevents ~240 B text metadata from bloating every `StrokePolyline` / `Circle` in the scene).
+#[derive(Debug, Clone)]
+pub struct PositionedTextData {
+    pub text: String,
+    pub anchor_world: [f64; 2],
+    pub height_world: f64,
+    pub width_factor: f64,
+    /// World-space rotation angle in radians (via `effective_text_rot`).
+    pub rotation_rad: f64,
+    pub align_x: f32,
+    pub align_y: f32,
+    pub underlined: bool,
+    /// Resolved SHX/font file pair `(primary_font, big_font)` from active doc/XREF `TextStyle`.
+    pub primary_font: String,
+    pub big_font: String,
+    /// CAD entity kind (`"TEXT"`, `"MTEXT"`, `"ATTRIB"`, `"DIMENSION"`, `"TABLE"`, `"MULTILEADER"`, `"TOLERANCE"`, `"LINETYPE"`, `"PLACEHOLDER"`).
+    pub etype: &'static str,
+    pub handle: Option<String>,
+    /// True for real CAD annotations exported into `labels-json`; false for linetype/placeholder text.
+    pub is_label: bool,
+    /// Links wrapped lines of one `MText` or `Table` cell for unified `labels-json` bbox merging.
+    pub label_group: Option<u32>,
+    /// Full unsplit text on the first line of a multi-line `label_group` (for `labels-json`).
+    pub group_full_text: Option<String>,
+    /// Original entity anchor for `label_group` (for `labels-json` `world_xy`).
+    pub group_anchor_world: Option<[f64; 2]>,
+    pub style: StyleId,
+    pub clip_id: Option<u32>,
+}
+
 /// Unified, draw-order-sorted rendering primitive consumed by all downstream backends.
 /// Coordinates are stored in unrotated CAD WCS; backends apply `ir.ucs_deg` in their viewport projection.
 #[derive(Debug, Clone)]
@@ -307,17 +441,7 @@ pub enum RichPrimitive {
         clip_id: Option<u32>,
     },
     /// Batched line segments (3D mesh wireframes & clipped vector HATCH pattern lines).
-    StrokeSegments {
-        segments: Vec<([f64; 2], [f64; 2])>,
-        style: StyleId,
-        width_mul: f32,
-        force_solid: bool,
-        /// Optional HATCH boundary loops used to clip pattern strokes.
-        hatch_clip_loops: Option<(Vec<Vec<[f64; 2]>>, RichFillRule)>,
-        /// Optional analytical parallel line families for native PDF Tiling Pattern fills.
-        hatch_tiling: Option<Vec<HatchTilingLine>>,
-        clip_id: Option<u32>,
-    },
+    StrokeSegments(Box<StrokeSegmentsData>),
     FilledContours {
         contours: Vec<Vec<[f64; 2]>>,
         fill_rule: RichFillRule,
@@ -326,7 +450,7 @@ pub enum RichPrimitive {
         /// Optional explicit alpha (e.g. `Some(36)` for sub-pixel hatch wash). `None` uses `style.alpha`.
         alpha_override: Option<u8>,
         /// Optional 2-stop gradient metadata for CAD Gradient HATCH (`krilla::paint::LinearGradient`).
-        gradient: Option<GradientFillMeta>,
+        gradient: Option<Box<GradientFillMeta>>,
         style: StyleId,
         clip_id: Option<u32>,
     },
@@ -335,12 +459,7 @@ pub enum RichPrimitive {
         style: StyleId,
         clip_id: Option<u32>,
     },
-    RasterQuad {
-        spec: raster_vpclip::RasterQuadSpec,
-        decoded: Arc<raster_vpclip::DecodedRasterImage>,
-        style: StyleId,
-        clip_id: Option<u32>,
-    },
+    RasterQuad(Box<RasterQuadData>),
     /// Uniformly scaled CAD `CIRCLE` (non-complex linetype) so SVG/PDF can emit native vector circles
     /// and tiles can tessellate crisply at every zoom level.
     Circle {
@@ -357,33 +476,7 @@ pub enum RichPrimitive {
         style: StyleId,
         clip_id: Option<u32>,
     },
-    PositionedText {
-        text: String,
-        anchor_world: [f64; 2],
-        height_world: f64,
-        width_factor: f64,
-        /// World-space rotation angle in radians (via `effective_text_rot`).
-        rotation_rad: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
-        /// Resolved SHX/font file pair `(primary_font, big_font)` from active doc/XREF `TextStyle`.
-        primary_font: String,
-        big_font: String,
-        /// CAD entity kind (`"TEXT"`, `"MTEXT"`, `"ATTRIB"`, `"DIMENSION"`, `"TABLE"`, `"MULTILEADER"`, `"TOLERANCE"`, `"LINETYPE"`, `"PLACEHOLDER"`).
-        etype: &'static str,
-        handle: Option<String>,
-        /// True for real CAD annotations exported into `labels-json`; false for linetype/placeholder text.
-        is_label: bool,
-        /// Links wrapped lines of one `MText` or `Table` cell for unified `labels-json` bbox merging.
-        label_group: Option<u32>,
-        /// Full unsplit text on the first line of a multi-line `label_group` (for `labels-json`).
-        group_full_text: Option<String>,
-        /// Original entity anchor for `label_group` (for `labels-json` `world_xy`).
-        group_anchor_world: Option<[f64; 2]>,
-        style: StyleId,
-        clip_id: Option<u32>,
-    },
+    PositionedText(Box<PositionedTextData>),
 }
 
 impl RichPrimitive {
@@ -391,13 +484,13 @@ impl RichPrimitive {
     pub fn style_id(&self) -> StyleId {
         match self {
             Self::StrokePolyline { style, .. }
-            | Self::StrokeSegments { style, .. }
             | Self::FilledContours { style, .. }
             | Self::WipeoutMask { style, .. }
-            | Self::RasterQuad { style, .. }
             | Self::Circle { style, .. }
-            | Self::PointMarker { style, .. }
-            | Self::PositionedText { style, .. } => *style,
+            | Self::PointMarker { style, .. } => *style,
+            Self::StrokeSegments(d) => d.style,
+            Self::RasterQuad(d) => d.style,
+            Self::PositionedText(d) => d.style,
         }
     }
 
@@ -405,13 +498,13 @@ impl RichPrimitive {
     pub fn clip_id(&self) -> Option<u32> {
         match self {
             Self::StrokePolyline { clip_id, .. }
-            | Self::StrokeSegments { clip_id, .. }
             | Self::FilledContours { clip_id, .. }
             | Self::WipeoutMask { clip_id, .. }
-            | Self::RasterQuad { clip_id, .. }
             | Self::Circle { clip_id, .. }
-            | Self::PointMarker { clip_id, .. }
-            | Self::PositionedText { clip_id, .. } => *clip_id,
+            | Self::PointMarker { clip_id, .. } => *clip_id,
+            Self::StrokeSegments(d) => d.clip_id,
+            Self::RasterQuad(d) => d.clip_id,
+            Self::PositionedText(d) => d.clip_id,
         }
     }
 
@@ -435,19 +528,15 @@ impl RichPrimitive {
                     push(p[0], p[1]);
                 }
             }
-            Self::StrokeSegments {
-                segments,
-                hatch_clip_loops,
-                ..
-            } => {
-                if let Some((loops, _)) = hatch_clip_loops {
+            Self::StrokeSegments(d) => {
+                if let Some((loops, _)) = &d.hatch_clip_loops {
                     for ring in loops {
                         for p in ring {
                             push(p[0], p[1]);
                         }
                     }
                 } else {
-                    for (a, b) in segments {
+                    for (a, b) in &d.segments {
                         push(a[0], a[1]);
                         push(b[0], b[1]);
                     }
@@ -465,7 +554,8 @@ impl RichPrimitive {
                     push(p[0], p[1]);
                 }
             }
-            Self::RasterQuad { spec, .. } => {
+            Self::RasterQuad(d) => {
+                let spec = &d.spec;
                 let w = spec.pixel_size[0].max(1) as f64;
                 let h = spec.pixel_size[1].max(1) as f64;
                 let ox = spec.origin[0];
@@ -487,18 +577,14 @@ impl RichPrimitive {
             Self::PointMarker { pos, .. } => {
                 push(pos[0], pos[1]);
             }
-            Self::PositionedText {
-                text,
-                anchor_world,
-                height_world,
-                width_factor,
-                ..
-            } => {
-                let h = height_world.abs().max(1e-4);
-                let w = (text.chars().count().max(2) as f64) * h * width_factor.abs().clamp(0.4, 2.0);
+            Self::PositionedText(d) => {
+                let h = d.height_world.abs().max(1e-4);
+                let w = (d.text.chars().count().max(2) as f64)
+                    * h
+                    * d.width_factor.abs().clamp(0.4, 2.0);
                 let pad = w.max(h * 2.0);
-                push(anchor_world[0] - pad, anchor_world[1] - pad);
-                push(anchor_world[0] + pad, anchor_world[1] + pad);
+                push(d.anchor_world[0] - pad, d.anchor_world[1] - pad);
+                push(d.anchor_world[0] + pad, d.anchor_world[1] + pad);
             }
         }
         if x0 <= x1 && y0 <= y1 {
@@ -640,7 +726,7 @@ impl RichSceneIR {
                         0
                     },
                 ),
-                RichPrimitive::StrokeSegments { .. } => ("SEGMENTS", None, String::new(), 0),
+                RichPrimitive::StrokeSegments(_) => ("SEGMENTS", None, String::new(), 0),
                 RichPrimitive::FilledContours { .. } => (
                     "HATCH",
                     None,
@@ -653,7 +739,7 @@ impl RichSceneIR {
                     String::new(),
                     cad_kernel::canonical_scene::FLAG_CLOSED,
                 ),
-                RichPrimitive::RasterQuad { .. } => ("IMAGE", None, String::new(), 0),
+                RichPrimitive::RasterQuad(_) => ("IMAGE", None, String::new(), 0),
                 RichPrimitive::Circle { .. } => (
                     "CIRCLE",
                     None,
@@ -661,15 +747,10 @@ impl RichSceneIR {
                     cad_kernel::canonical_scene::FLAG_CLOSED,
                 ),
                 RichPrimitive::PointMarker { .. } => ("POINT", None, String::new(), 0),
-                RichPrimitive::PositionedText {
-                    text,
-                    etype,
-                    handle,
-                    ..
-                } => (
-                    *etype,
-                    Some(text.clone()),
-                    handle.clone().unwrap_or_default(),
+                RichPrimitive::PositionedText(d) => (
+                    d.etype,
+                    Some(d.text.clone()),
+                    d.handle.clone().unwrap_or_default(),
                     cad_kernel::canonical_scene::FLAG_IS_TEXT,
                 ),
             };
@@ -765,8 +846,17 @@ mod tests {
             "HATCH must draw first (underneath)"
         );
         assert!(
-            matches!(ir.primitives[1], RichPrimitive::PositionedText { .. }),
+            matches!(ir.primitives[1], RichPrimitive::PositionedText(_)),
             "TEXT must draw second (on top of solid HATCH)"
+        );
+    }
+
+    #[test]
+    fn test_rich_primitive_compact_size() {
+        let sz = std::mem::size_of::<RichPrimitive>();
+        assert!(
+            sz <= 80,
+            "RichPrimitive grew to {sz} bytes (> 80 B); box heavy variants to avoid scene RAM bloat"
         );
     }
 
@@ -812,6 +902,6 @@ mod tests {
         assert!(ir
             .primitives
             .iter()
-            .any(|p| matches!(p, RichPrimitive::PositionedText { text, .. } if text == "GAS")));
+            .any(|p| matches!(p, RichPrimitive::PositionedText(d) if d.text == "GAS")));
     }
 }

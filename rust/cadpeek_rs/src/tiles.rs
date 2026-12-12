@@ -16,7 +16,7 @@ use crate::rich_ir::{
 use crate::{is_finite_box, rot_xy};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
-use fontdue::Font;
+use crate::lazy_font::LazyFont as Font;
 use rayon::prelude::*;
 use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -77,18 +77,21 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         return (None, None, false);
     }
 
-    // 1. CRS Name
-    let crs_name = [
-        r#"(?i)<(?:Projected|Geographic)CoordinateSystem[^>]*\bid="([^"]+)""#,
-        r#"(?i)<(?:Projected|Geographic)CRS[^>]*\bid="([^"]+)""#,
-        r#"(?i)<Name>\s*([^<\r\n]+?)\s*</Name>"#,
-        r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#,
-    ]
-    .iter()
-    .find_map(|pat| {
-        Regex::new(pat)
-            .ok()
-            .and_then(|re| re.captures(trimmed))
+    // 1. CRS Name (compiled once via OnceLock)
+    static CRS_NAME_RES: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    let crs_name_res = CRS_NAME_RES.get_or_init(|| {
+        [
+            r#"(?i)<(?:Projected|Geographic)CoordinateSystem[^>]*\bid="([^"]+)""#,
+            r#"(?i)<(?:Projected|Geographic)CRS[^>]*\bid="([^"]+)""#,
+            r#"(?i)<Name>\s*([^<\r\n]+?)\s*</Name>"#,
+            r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#,
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    });
+    let crs_name = crs_name_res.iter().find_map(|re| {
+        re.captures(trimmed)
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().trim().to_string())
             .filter(|s| !s.is_empty())
@@ -97,26 +100,33 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
     // 2. EPSG Code (prioritize CoordinateSystem alias / AuthorityCode over Datum/Ellipsoid aliases)
     let mut epsg: Option<u32> = None;
 
-    let priority_patterns = [
-        r#"(?i)<Alias[^>]*\bid="([0-9]{4,5})"[^>]*\btype="CoordinateSystem""#,
-        r#"(?i)<Alias[^>]*\btype="CoordinateSystem"[^>]*\bid="([0-9]{4,5})""#,
-        r#"(?i)<AuthorityCode>\s*([0-9]{4,5})\s*</AuthorityCode>"#,
-        r#"(?i)<(?:Projected|Geographic)CRS[^>]*>[\s\S]{0,400}?([0-9]{4,5})"#,
-    ];
-    for pat in priority_patterns {
-        if let Ok(re) = Regex::new(pat) {
-            if let Some(cap) = re.captures(trimmed) {
-                if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    epsg = Some(code);
-                    break;
-                }
+    static PRIORITY_EPSG_RES: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    let priority_res = PRIORITY_EPSG_RES.get_or_init(|| {
+        [
+            r#"(?i)<Alias[^>]*\bid="([0-9]{4,5})"[^>]*\btype="CoordinateSystem""#,
+            r#"(?i)<Alias[^>]*\btype="CoordinateSystem"[^>]*\bid="([0-9]{4,5})""#,
+            r#"(?i)<AuthorityCode>\s*([0-9]{4,5})\s*</AuthorityCode>"#,
+            r#"(?i)<(?:Projected|Geographic)CRS[^>]*>[\s\S]{0,400}?([0-9]{4,5})"#,
+        ]
+        .iter()
+        .filter_map(|p| Regex::new(p).ok())
+        .collect()
+    });
+    for re in priority_res {
+        if let Some(cap) = re.captures(trimmed) {
+            if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+                epsg = Some(code);
+                break;
             }
         }
     }
 
     // WKT outer AUTHORITY["EPSG","xxxx"] (last match in WKT is the top-level CRS authority)
     if epsg.is_none() {
-        if let Ok(re) = Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"([0-9]{4,5})"\s*\]"#) {
+        static WKT_AUTH_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+        if let Some(re) = WKT_AUTH_RE
+            .get_or_init(|| Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"([0-9]{4,5})"\s*\]"#).ok())
+        {
             for cap in re.captures_iter(trimmed) {
                 if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
                     epsg = Some(code);
@@ -127,7 +137,10 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
 
     // Generic EPSG[^0-9]*([0-9]{4,5}) (bounded <=16 non-digit chars so MapGuide <Namespace>EPSG Code</Namespace> never bleeds into Datum/Ellipsoid)
     if epsg.is_none() {
-        if let Ok(re) = Regex::new(r"(?i)EPSG[^0-9A-Za-z<]{0,16}([0-9]{4,5})") {
+        static GENERIC_EPSG_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+        if let Some(re) =
+            GENERIC_EPSG_RE.get_or_init(|| Regex::new(r"(?i)EPSG[^0-9A-Za-z<]{0,16}([0-9]{4,5})").ok())
+        {
             if let Some(cap) = re.captures(trimmed) {
                 if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
                     epsg = Some(code);
@@ -146,7 +159,12 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
 }
 
 fn parse_georss_point(tag: &str) -> Option<(f64, f64)> {
-    let re = Regex::new(r"<georss:point>\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s*</georss:point>").ok()?;
+    static GEORSS_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    let re = GEORSS_RE
+        .get_or_init(|| {
+            Regex::new(r"<georss:point>\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s*</georss:point>").ok()
+        })
+        .as_ref()?;
     let cap = re.captures(tag)?;
     let lat: f64 = cap.get(1)?.as_str().parse().ok()?;
     let lon: f64 = cap.get(2)?.as_str().parse().ok()?;
@@ -1391,18 +1409,34 @@ struct TileEmitter<'a, 'b> {
 
 impl<'a, 'b> TileEmitter<'a, 'b> {
     fn ensure_clip_mask(&mut self, clip_id: Option<u32>) {
+        let mut visiting = HashSet::new();
+        self.ensure_clip_mask_rec(clip_id, 0, &mut visiting);
+    }
+
+    fn ensure_clip_mask_rec(
+        &mut self,
+        clip_id: Option<u32>,
+        depth: usize,
+        visiting: &mut HashSet<u32>,
+    ) {
+        const MAX_CLIP_DEPTH: usize = 16;
         let Some(id) = clip_id else {
             return;
         };
         if self.clip_cache.contains_key(&id) {
             return;
         }
+        if depth >= MAX_CLIP_DEPTH || !visiting.insert(id) {
+            self.clip_cache.insert(id, None);
+            return;
+        }
         let Some(reg) = self.canvas.ir.clips.get(id as usize) else {
+            visiting.remove(&id);
             self.clip_cache.insert(id, None);
             return;
         };
         let parent_id = reg.parent_clip;
-        self.ensure_clip_mask(parent_id);
+        self.ensure_clip_mask_rec(parent_id, depth + 1, visiting);
         let built = if reg.polygon_world.len() >= 3 {
             let (tw, th) = self.canvas.proj.dims();
             let raw: Vec<(f64, f64)> = reg
@@ -1444,8 +1478,10 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
         };
         const MAX_TILE_CLIP_MASKS: usize = 16;
         if self.clip_cache.len() >= MAX_TILE_CLIP_MASKS {
-            self.clip_cache.clear();
+            // Evict only non-ancestor entries so active recursion frames never lose parent masks.
+            self.clip_cache.retain(|k, _| visiting.contains(k));
         }
+        visiting.remove(&id);
         self.clip_cache.insert(id, built);
     }
 
@@ -1762,16 +1798,16 @@ fn collect_text_label_points_from_ir(
     let mut out = Vec::new();
     let mut seen_groups: HashSet<u32> = HashSet::new();
     for prim in &ir.primitives {
-        if let RichPrimitive::PositionedText {
-            text,
-            anchor_world,
-            is_label,
-            label_group,
-            group_full_text,
-            group_anchor_world,
-            ..
-        } = prim
-        {
+        if let RichPrimitive::PositionedText(pt_data) = prim {
+            let crate::rich_ir::PositionedTextData {
+                text,
+                anchor_world,
+                is_label,
+                label_group,
+                group_full_text,
+                group_anchor_world,
+                ..
+            } = pt_data.as_ref();
             if !*is_label {
                 continue;
             }
@@ -1902,11 +1938,66 @@ fn export_ir_to_geojson(
             .map(|s| s.layer_name.as_str())
             .unwrap_or("0")
     };
-    let mut features: Vec<serde_json::Value> = Vec::with_capacity(ir.primitives.len().min(4096));
+
+    // Zero-DOM streaming GeoJSON writer: serializes typed structs directly into a
+    // BufWriter<NamedTempFile> + atomic persist, eliminating 350 MB – 1.2 GB of
+    // intermediate `Vec<serde_json::Value>` DOM nodes on large drawings.
+    #[derive(Serialize)]
+    #[serde(tag = "type")]
+    enum GeoGeom<'a> {
+        Polygon { coordinates: &'a [Vec<[f64; 2]>] },
+        LineString { coordinates: &'a [[f64; 2]] },
+        MultiLineString { coordinates: &'a [[ [f64; 2]; 2 ]] },
+        Point { coordinates: [f64; 2] },
+    }
+    #[derive(Serialize)]
+    struct GeoProps<'a> {
+        layer: &'a str,
+        etype: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        closed: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        radius: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct GeoFeature<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        geometry: GeoGeom<'a>,
+        properties: GeoProps<'a>,
+    }
+
+    use std::io::{BufWriter, Write as IoWrite};
+    let parent_dir = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("mkdir {} failed: {e}", parent_dir.display()))?;
+    let tmp = tempfile::NamedTempFile::new_in(parent_dir)
+        .map_err(|e| format!("create temp features.geojson failed: {e}"))?;
+    let mut bw = BufWriter::with_capacity(64 * 1024, tmp.as_file());
+    let crs_mode = if mapper.is_some() { "WGS84" } else { "CAD_LOCAL" };
+    bw.write_all(format!("{{\"type\":\"FeatureCollection\",\"crs_mode\":\"{crs_mode}\",\"features\":[").as_bytes())
+        .map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
+
+    let mut count = 0usize;
     let mut seen_label_groups: HashSet<u32> = HashSet::new();
+    let mut write_feat = |count: &mut usize, feat: &GeoFeature<'_>| -> Result<(), String> {
+        if *count > 0 {
+            bw.write_all(b",")
+                .map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
+        }
+        serde_json::to_writer(&mut bw, feat)
+            .map_err(|e| format!("serialize features.geojson failed: {e}"))?;
+        *count += 1;
+        Ok(())
+    };
 
     for prim in &ir.primitives {
-        if features.len() >= MAX_GEOJSON_FEATURES {
+        if count >= MAX_GEOJSON_FEATURES {
             break;
         }
         match prim {
@@ -1928,17 +2019,32 @@ fn export_ir_to_geojson(
                             coords.push(first);
                         }
                     }
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "Polygon", "coordinates": [coords] },
-                        "properties": { "layer": layer, "etype": "LWPOLYLINE", "closed": true }
-                    }));
+                    let rings = [coords];
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::Polygon { coordinates: &rings },
+                        properties: GeoProps {
+                            layer,
+                            etype: "LWPOLYLINE",
+                            closed: Some(true),
+                            radius: None,
+                            text: None,
+                        },
+                    })?;
                 } else {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "LineString", "coordinates": coords },
-                        "properties": { "layer": layer, "etype": "POLYLINE", "closed": false }
-                    }));
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::LineString {
+                            coordinates: &coords,
+                        },
+                        properties: GeoProps {
+                            layer,
+                            etype: "POLYLINE",
+                            closed: Some(false),
+                            radius: None,
+                            text: None,
+                        },
+                    })?;
                 }
             }
             RichPrimitive::Circle {
@@ -1966,29 +2072,45 @@ fn export_ir_to_geojson(
                             ring.push(first);
                         }
                     }
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "Polygon", "coordinates": [ring] },
-                        "properties": { "layer": layer, "etype": "CIRCLE", "radius": r4(*radius) }
-                    }));
+                    let rings = [ring];
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::Polygon { coordinates: &rings },
+                        properties: GeoProps {
+                            layer,
+                            etype: "CIRCLE",
+                            closed: None,
+                            radius: Some(r4(*radius)),
+                            text: None,
+                        },
+                    })?;
                 }
             }
-            RichPrimitive::StrokeSegments {
-                segments, style, ..
-            } => {
+            RichPrimitive::StrokeSegments(seg_data) => {
+                let crate::rich_ir::StrokeSegmentsData {
+                    segments, style, ..
+                } = seg_data.as_ref();
                 let layer = layer_of(*style);
-                let mut lines: Vec<Vec<[f64; 2]>> = Vec::with_capacity(segments.len().min(512));
+                let mut lines: Vec<[[f64; 2]; 2]> = Vec::with_capacity(segments.len().min(512));
                 for &(p0, p1) in segments.iter().take(2048) {
                     if let (Some(a), Some(b)) = (to_xy(p0[0], p0[1]), to_xy(p1[0], p1[1])) {
-                        lines.push(vec![a, b]);
+                        lines.push([a, b]);
                     }
                 }
                 if !lines.is_empty() {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "MultiLineString", "coordinates": lines },
-                        "properties": { "layer": layer, "etype": "SEGMENTS" }
-                    }));
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::MultiLineString {
+                            coordinates: &lines,
+                        },
+                        properties: GeoProps {
+                            layer,
+                            etype: "SEGMENTS",
+                            closed: None,
+                            radius: None,
+                            text: None,
+                        },
+                    })?;
                 }
             }
             RichPrimitive::FilledContours {
@@ -2009,23 +2131,30 @@ fn export_ir_to_geojson(
                     }
                 }
                 if !rings.is_empty() {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "Polygon", "coordinates": rings },
-                        "properties": { "layer": layer, "etype": "HATCH" }
-                    }));
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::Polygon { coordinates: &rings },
+                        properties: GeoProps {
+                            layer,
+                            etype: "HATCH",
+                            closed: None,
+                            radius: None,
+                            text: None,
+                        },
+                    })?;
                 }
             }
-            RichPrimitive::PositionedText {
-                text,
-                anchor_world,
-                style,
-                is_label,
-                label_group,
-                group_full_text,
-                group_anchor_world,
-                ..
-            } => {
+            RichPrimitive::PositionedText(pt_data) => {
+                let crate::rich_ir::PositionedTextData {
+                    text,
+                    anchor_world,
+                    style,
+                    is_label,
+                    label_group,
+                    group_full_text,
+                    group_anchor_world,
+                    ..
+                } = pt_data.as_ref();
                 let layer = layer_of(*style);
                 if !*is_label {
                     continue;
@@ -2046,38 +2175,46 @@ fn export_ir_to_geojson(
                 }
                 let a = group_anchor_world.unwrap_or(*anchor_world);
                 if let Some(pt) = to_xy(a[0], a[1]) {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "Point", "coordinates": pt },
-                        "properties": { "layer": layer, "etype": "TEXT", "text": txt }
-                    }));
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::Point { coordinates: pt },
+                        properties: GeoProps {
+                            layer,
+                            etype: "TEXT",
+                            closed: None,
+                            radius: None,
+                            text: Some(&txt),
+                        },
+                    })?;
                 }
             }
             RichPrimitive::PointMarker { pos, style, .. } => {
                 let layer = layer_of(*style);
                 if let Some(pt) = to_xy(pos[0], pos[1]) {
-                    features.push(serde_json::json!({
-                        "type": "Feature",
-                        "geometry": { "type": "Point", "coordinates": pt },
-                        "properties": { "layer": layer, "etype": "POINT" }
-                    }));
+                    write_feat(&mut count, &GeoFeature {
+                        kind: "Feature",
+                        geometry: GeoGeom::Point { coordinates: pt },
+                        properties: GeoProps {
+                            layer,
+                            etype: "POINT",
+                            closed: None,
+                            radius: None,
+                            text: None,
+                        },
+                    })?;
                 }
             }
             _ => {}
         }
     }
 
-    let count = features.len();
-    let fc = serde_json::json!({
-        "type": "FeatureCollection",
-        "crs_mode": if mapper.is_some() { "WGS84" } else { "CAD_LOCAL" },
-        "feature_count": count,
-        "features": features,
-    });
-    let text = serde_json::to_string(&fc)
-        .map_err(|e| format!("serialize features.geojson failed: {e}"))?;
-    fs::write(out_path, text)
+    bw.write_all(format!("],\"feature_count\":{count}}}").as_bytes())
         .map_err(|e| format!("write {} failed: {e}", out_path.display()))?;
+    bw.flush()
+        .map_err(|e| format!("flush {} failed: {e}", out_path.display()))?;
+    drop(bw);
+    tmp.persist(out_path)
+        .map_err(|e| format!("finalize {} failed: {}", out_path.display(), e.error))?;
     Ok(count)
 }
 
@@ -2400,7 +2537,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         if !is_finite_box(ib) {
             continue;
         }
-        if matches!(prim, RichPrimitive::PositionedText { .. }) {
+        if matches!(prim, RichPrimitive::PositionedText(_)) {
             let tpad = if mapper.is_some() {
                 ((ib.2 - ib.0).abs().max((ib.3 - ib.1).abs()) * 0.25).max(1e-6)
             } else {
@@ -2502,15 +2639,32 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let results: Vec<Result<Option<(u32, u32, u32, (f64, f64, f64, f64))>, String>> = jobs
         .par_iter()
         .map_init(
-            || HashMap::with_capacity(256),
-            |glyph_cache, job| {
-                // Bound per-worker fontdue glyph cache so multi-core tiling of CJK sheets cannot bloat RAM.
-                if glyph_cache.len() > 2048 {
+            || {
+                (
+                    HashMap::with_capacity(256),
+                    Pixmap::new(tile_size, tile_size),
+                )
+            },
+            |(glyph_cache, pixmap_slot), job| {
+                const MAX_TILE_GLYPH_CACHE_BYTES: usize = 4 * 1024 * 1024;
+                // Bound per-worker glyph cache by both entry count and decoded bitmap bytes.
+                if glyph_cache.len() > 2048
+                    || glyph_cache
+                        .values()
+                        .map(|(_, b): &(_, Vec<u8>)| b.len() + 64)
+                        .sum::<usize>()
+                        > MAX_TILE_GLYPH_CACHE_BYTES
+                {
                     glyph_cache.clear();
                 }
-                let mut pixmap = Pixmap::new(tile_size, tile_size)
-                    .ok_or_else(|| "Failed to allocate tile Pixmap".to_string())?;
-                if !transparent_bg {
+                let mut pixmap = match pixmap_slot.take() {
+                    Some(p) => p,
+                    None => Pixmap::new(tile_size, tile_size)
+                        .ok_or_else(|| "Failed to allocate tile Pixmap".to_string())?,
+                };
+                if transparent_bg {
+                    pixmap.data_mut().fill(0);
+                } else {
                     let bg = if theme_mode == ThemeMode::Dark {
                         SkColor::from_rgba8(0, 0, 0, 255)
                     } else {
@@ -2613,53 +2767,73 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                     }
                 };
 
-                let mut emitter = TileEmitter {
-                    canvas: RasterCanvas {
-                        ir: &ir,
-                        proj: &proj,
-                        lut: &lut,
-                        shx_registry: &shx_registry,
-                        pixmap,
-                        font: font.as_ref(),
-                        glyph_cache,
-                        stroke_w: 1.0,
-                        min_stroke_w: 0.65,
-                        min_text_px_h: 2.2,
-                        max_text_px_h: 96.0,
-                        shx_stroke_mul: 0.85,
-                        transparent_bg,
-                        respect_stroke_alpha: true,
-                        label_occ: None,
-                        halo_rgb: (255, 255, 255),
-                        scratch_mask: None,
-                        drawn: 0,
-                        text_drawn: 0,
-                    },
-                    clip_cache: HashMap::new(),
-                };
-                for &idx in &job.indices {
-                    if let Some(prim) = ir.primitives.get(idx) {
-                        emitter.emit_primitive(prim);
+                let tile_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut emitter = TileEmitter {
+                        canvas: RasterCanvas {
+                            ir: &ir,
+                            proj: &proj,
+                            lut: &lut,
+                            shx_registry: &shx_registry,
+                            pixmap,
+                            font: font.as_ref(),
+                            glyph_cache,
+                            stroke_w: 1.0,
+                            min_stroke_w: 0.65,
+                            min_text_px_h: 2.2,
+                            max_text_px_h: 96.0,
+                            shx_stroke_mul: 0.85,
+                            transparent_bg,
+                            respect_stroke_alpha: true,
+                            label_occ: None,
+                            halo_rgb: (255, 255, 255),
+                            scratch_mask: None,
+                            drawn: 0,
+                            text_drawn: 0,
+                        },
+                        clip_cache: HashMap::new(),
+                    };
+                    for &idx in &job.indices {
+                        if let Some(prim) = ir.primitives.get(idx) {
+                            emitter.emit_primitive(prim);
+                        }
                     }
-                }
 
-                if emitter.canvas.drawn == 0
-                    || (transparent_bg
-                        && !emitter.canvas.pixmap.data().chunks_exact(4).any(|px| px[3] > 0))
-                {
-                    return Ok(None);
+                    let empty = emitter.canvas.drawn == 0
+                        || (transparent_bg
+                            && !emitter.canvas.pixmap.data().chunks_exact(4).any(|px| px[3] > 0));
+                    let encoded = if empty {
+                        Ok(None)
+                    } else {
+                        encode_tile_bytes(&emitter.canvas.pixmap, fmt).map(Some)
+                    };
+                    (encoded, emitter.canvas.pixmap)
+                }));
+                match tile_res {
+                    Ok((encoded, returned_pixmap)) => {
+                        *pixmap_slot = Some(returned_pixmap);
+                        match encoded? {
+                            None => Ok(None),
+                            Some(bytes) => {
+                                let tile_path = out_root
+                                    .join(job.z.to_string())
+                                    .join(job.tx.to_string())
+                                    .join(format!("{}.{fmt}", job.ty));
+                                fs::write(&tile_path, &bytes).map_err(|e| {
+                                    format!("write tile {} failed: {e}", tile_path.display())
+                                })?;
+                                Ok(Some((job.z, job.tx, job.ty, job.bounds)))
+                            }
+                        }
+                    }
+                    Err(_) => Err(format!(
+                        "internal panic rendering tile {}/{}/{}",
+                        job.z, job.tx, job.ty
+                    )),
                 }
-                let bytes = encode_tile_bytes(&emitter.canvas.pixmap, fmt)?;
-                let tile_path = out_root
-                    .join(job.z.to_string())
-                    .join(job.tx.to_string())
-                    .join(format!("{}.{fmt}", job.ty));
-                fs::write(&tile_path, &bytes)
-                    .map_err(|e| format!("write tile {} failed: {e}", tile_path.display()))?;
-                Ok(Some((job.z, job.tx, job.ty, job.bounds)))
             },
         )
         .collect();
+    rayon::broadcast(|_| crate::maybe_trim_heap(60_000));
 
     let mut generated_tiles = Vec::new();
     let mut skipped_after_render = 0usize;

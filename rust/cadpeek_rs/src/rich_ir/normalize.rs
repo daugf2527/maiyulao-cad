@@ -901,7 +901,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                     if !segs.is_empty() {
-                        self.primitives.push(RichPrimitive::StrokeSegments {
+                        self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
                             segments: segs,
                             style: style_id,
                             width_mul,
@@ -909,11 +909,11 @@ impl<'a> RichBuildCtx<'a> {
                             hatch_clip_loops: None,
                             hatch_tiling: None,
                             clip_id,
-                        });
+                        })));
                     }
                     for txt in expanded.texts {
                         self.complex_linetype_texts += 1;
-                        self.primitives.push(RichPrimitive::PositionedText {
+                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: txt.text,
                             anchor_world: txt.anchor,
                             height_world: txt.height,
@@ -932,7 +932,7 @@ impl<'a> RichBuildCtx<'a> {
                             group_anchor_world: None,
                             style: style_id,
                             clip_id,
-                        });
+                        })));
                     }
                     return;
                 }
@@ -987,12 +987,12 @@ impl<'a> RichBuildCtx<'a> {
                 };
                 if let Some(decoded) = decoded_opt {
                     self.raster_quads += 1;
-                    self.primitives.push(RichPrimitive::RasterQuad {
+                    self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
                         spec,
                         decoded,
                         style: style_id,
                         clip_id,
-                    });
+                    })));
                     return;
                 }
             }
@@ -1076,7 +1076,7 @@ impl<'a> RichBuildCtx<'a> {
                 .clamp(8.0, 14.0)
                 .min(sh * 0.35);
             let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
-            self.primitives.push(RichPrimitive::PositionedText {
+            self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                 text: label,
                 anchor_world: [cx, cy],
                 height_world: h_world,
@@ -1095,7 +1095,7 @@ impl<'a> RichBuildCtx<'a> {
                 group_anchor_world: None,
                 style: label_style,
                 clip_id,
-            });
+            })));
         }
     }
 
@@ -1144,12 +1144,12 @@ impl<'a> RichBuildCtx<'a> {
                             alpha: 255,
                         };
                         self.raster_quads += 1;
-                        self.primitives.push(RichPrimitive::RasterQuad {
+                        self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
                             spec,
                             decoded: Arc::new(dec),
                             style: style_id,
                             clip_id,
-                        });
+                        })));
                         return true;
                     }
                     // When raster decoding is disabled (e.g. geometry-only IR), outline OLE frame
@@ -1213,7 +1213,7 @@ impl<'a> RichBuildCtx<'a> {
                         let wp = map_pt(*anchor);
                         let h_world = ((src_h.abs() / sh) * h * mat_scale)
                             .clamp(h * 0.008 * mat_scale, h * 0.22 * mat_scale);
-                        self.primitives.push(RichPrimitive::PositionedText {
+                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: tclean.to_string(),
                             anchor_world: wp,
                             height_world: h_world,
@@ -1232,7 +1232,7 @@ impl<'a> RichBuildCtx<'a> {
                             group_anchor_world: None,
                             style: sid,
                             clip_id,
-                        });
+                        })));
                     }
                     return true;
                 }
@@ -1349,7 +1349,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             if !segs.is_empty() {
-                self.primitives.push(RichPrimitive::StrokeSegments {
+                self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
                     segments: segs,
                     style: grid_style,
                     width_mul: 0.65,
@@ -1357,7 +1357,7 @@ impl<'a> RichBuildCtx<'a> {
                     hatch_clip_loops: None,
                     hatch_tiling: None,
                     clip_id,
-                });
+                })));
             }
         }
 
@@ -1396,7 +1396,7 @@ impl<'a> RichBuildCtx<'a> {
                 let h_by_col = (cell_w * 0.88) / (vis_units * 0.78);
                 let eff_h = h_by_row.min(h_by_col).max(row_h * 0.22);
                 let (wx, wy) = mat.apply(cx, cy);
-                self.primitives.push(RichPrimitive::PositionedText {
+                self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                     text: txt,
                     anchor_world: [wx, wy],
                     height_world: eff_h * mat_scale,
@@ -1415,7 +1415,7 @@ impl<'a> RichBuildCtx<'a> {
                     group_anchor_world: None,
                     style: style_id,
                     clip_id,
-                });
+                })));
             }
         }
         true
@@ -1578,7 +1578,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let (wx, wy) = mat.apply(*tx, *ty);
                 let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
-                self.primitives.push(RichPrimitive::PositionedText {
+                self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                     text: trimmed.to_string(),
                     anchor_world: [wx, wy],
                     height_world: h,
@@ -1597,7 +1597,7 @@ impl<'a> RichBuildCtx<'a> {
                     group_anchor_world: None,
                     style: style_id,
                     clip_id,
-                });
+                })));
             }
             return true;
         }
@@ -1631,7 +1631,7 @@ impl<'a> RichBuildCtx<'a> {
                         .clamp(7.5, 13.0)
                         .min(sh * 0.38);
                     let h_world = (target_px as f64) / (self.px_per_unit.max(1e-9) * 1.28);
-                    self.primitives.push(RichPrimitive::PositionedText {
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: label,
                         anchor_world: [cx, cy],
                         height_world: h_world,
@@ -1650,7 +1650,7 @@ impl<'a> RichBuildCtx<'a> {
                         group_anchor_world: None,
                         style: label_style,
                         clip_id,
-                    });
+                    })));
                 }
             }
         }
@@ -1929,19 +1929,20 @@ impl<'a> RichBuildCtx<'a> {
         // scale only when `$PSLTSCALE == 0`); block `INSERT` matrix scale does NOT scale dashes.
         let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * self.vp_lt_scale)
             .clamp(1e-4, 1e6);
-        let style_entry = StyleEntry {
-            layer_name: eff_layer.clone(),
-            color: eff_color,
-            alpha: alpha_u8,
-            lineweight_mm_x100: lw_mm_x100,
-            linetype_name: lt_name.clone(),
-            linetype_scale_x1000: (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
-        };
-        let style_id = self.styles.intern(style_entry);
-        let handle_hex = if c.handle.is_null() {
-            None
-        } else {
-            Some(format!("{:X}", c.handle.value()))
+        let style_id = self.styles.intern_ref(
+            &eff_layer,
+            eff_color,
+            alpha_u8,
+            lw_mm_x100,
+            &lt_name,
+            (world_lt_scale * 1000.0).round().clamp(1.0, u32::MAX as f64) as u32,
+        );
+        let handle_hex = || -> Option<String> {
+            if c.handle.is_null() {
+                None
+            } else {
+                Some(format!("{:X}", c.handle.value()))
+            }
         };
 
         match e {
@@ -2353,7 +2354,7 @@ impl<'a> RichBuildCtx<'a> {
                             ([wa.0, wa.1], [wb.0, wb.1])
                         })
                         .collect();
-                    self.primitives.push(RichPrimitive::StrokeSegments {
+                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
                         segments,
                         style: style_id,
                         width_mul: 1.0,
@@ -2361,7 +2362,7 @@ impl<'a> RichBuildCtx<'a> {
                         hatch_clip_loops: None,
                         hatch_tiling: None,
                         clip_id,
-                    });
+                    })));
                 }
             }
             EntityType::Hatch(h) => {
@@ -2517,7 +2518,7 @@ impl<'a> RichBuildCtx<'a> {
                             fill_rule,
                             use_fill_palette: true,
                             alpha_override: None,
-                            gradient: gradient_meta,
+                            gradient: gradient_meta.map(Box::new),
                             style: fill_style,
                             clip_id,
                         });
@@ -2604,7 +2605,7 @@ impl<'a> RichBuildCtx<'a> {
                                 if !segments.is_empty() {
                                     self.hatch_segments_total =
                                         self.hatch_segments_total.saturating_add(segments.len());
-                                    self.primitives.push(RichPrimitive::StrokeSegments {
+                                    self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
                                         segments,
                                         style: style_id,
                                         width_mul: 0.62,
@@ -2612,7 +2613,7 @@ impl<'a> RichBuildCtx<'a> {
                                         hatch_clip_loops: Some((loops, fill_rule)),
                                         hatch_tiling,
                                         clip_id,
-                                    });
+                                    })));
                                 }
                             } else {
                                 self.primitives.push(RichPrimitive::FilledContours {
@@ -2754,7 +2755,7 @@ impl<'a> RichBuildCtx<'a> {
                 let txt = self.decode_ctx.strip_mtext(&ml.context.text_string, "");
                 if !txt.is_empty() {
                     let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
-                    self.primitives.push(RichPrimitive::PositionedText {
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
                         anchor_world: [wx, wy],
                         height_world: ml.context.text_height * mat_scale,
@@ -2766,14 +2767,14 @@ impl<'a> RichBuildCtx<'a> {
                         primary_font: String::new(),
                         big_font: String::new(),
                         etype: "MULTILEADER",
-                        handle: handle_hex,
+                        handle: handle_hex(),
                         is_label: true,
                         label_group: None,
                         group_full_text: None,
                         group_anchor_world: None,
                         style: style_id,
                         clip_id,
-                    });
+                    })));
                 }
             }
             EntityType::Dimension(d) => {
@@ -2823,7 +2824,7 @@ impl<'a> RichBuildCtx<'a> {
                             } else {
                                 2.5
                             };
-                            self.primitives.push(RichPrimitive::PositionedText {
+                            self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                                 text: shown,
                                 anchor_world: [wx, wy],
                                 height_world: dim_h * mat_scale,
@@ -2835,14 +2836,14 @@ impl<'a> RichBuildCtx<'a> {
                                 primary_font: String::new(),
                                 big_font: String::new(),
                                 etype: "DIMENSION",
-                                handle: handle_hex,
+                                handle: handle_hex(),
                                 is_label: true,
                                 label_group: None,
                                 group_full_text: None,
                                 group_anchor_world: None,
                                 style: style_id,
                                 clip_id,
-                            });
+                            })));
                         }
                     }
                 }
@@ -2938,7 +2939,7 @@ impl<'a> RichBuildCtx<'a> {
                                     let dy = ((n_l - 1.0) * 0.5 - (li as f64)) * line_step;
                                     let (tlx, tly) = layout.to_world(cx, cy + dy);
                                     let (wx, wy) = mat.apply(tlx, tly);
-                                    self.primitives.push(RichPrimitive::PositionedText {
+                                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                                         text: line.clone(),
                                         anchor_world: [wx, wy],
                                         height_world: eff_ch * mat_scale,
@@ -2950,7 +2951,7 @@ impl<'a> RichBuildCtx<'a> {
                                         primary_font: String::new(),
                                         big_font: String::new(),
                                         etype: "TABLE",
-                                        handle: handle_hex.clone(),
+                                        handle: handle_hex(),
                                         is_label: true,
                                         label_group: grp,
                                         group_full_text: if li == 0 && grp.is_some() {
@@ -2965,7 +2966,7 @@ impl<'a> RichBuildCtx<'a> {
                                         },
                                         style: style_id,
                                         clip_id,
-                                    });
+                                    })));
                                 }
                             }
                         }
@@ -3033,7 +3034,7 @@ impl<'a> RichBuildCtx<'a> {
                     let (wx, wy) = mat.apply(ox, oy);
                     let trot = effective_text_rot(t.rotation, t.normal.z, &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
-                    self.primitives.push(RichPrimitive::PositionedText {
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
                         anchor_world: [wx, wy],
                         height_world: eff_h_final * mat_scale,
@@ -3045,14 +3046,14 @@ impl<'a> RichBuildCtx<'a> {
                         primary_font: pf,
                         big_font: bf,
                         etype: "TEXT",
-                        handle: handle_hex,
+                        handle: handle_hex(),
                         is_label: true,
                         label_group: None,
                         group_full_text: None,
                         group_anchor_world: None,
                         style: style_id,
                         clip_id,
-                    });
+                    })));
                 }
             }
             EntityType::MText(m) => {
@@ -3144,7 +3145,7 @@ impl<'a> RichBuildCtx<'a> {
                     let lx = m.insertion_point.x - local_dy * sr;
                     let ly = m.insertion_point.y + local_dy * cr;
                     let (wx, wy) = mat.apply(lx, ly);
-                    self.primitives.push(RichPrimitive::PositionedText {
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: line.clone(),
                         anchor_world: [wx, wy],
                         height_world: h_world,
@@ -3156,7 +3157,7 @@ impl<'a> RichBuildCtx<'a> {
                         primary_font: pf.clone(),
                         big_font: bf.clone(),
                         etype: "MTEXT",
-                        handle: handle_hex.clone(),
+                        handle: handle_hex(),
                         is_label: true,
                         label_group: grp,
                         group_full_text: if li == 0 { full_text.clone() } else { None },
@@ -3167,7 +3168,7 @@ impl<'a> RichBuildCtx<'a> {
                         },
                         style: mtext_style,
                         clip_id,
-                    });
+                    })));
                 }
             }
             EntityType::AttributeEntity(att) => {
@@ -3215,7 +3216,7 @@ impl<'a> RichBuildCtx<'a> {
                     let (wx, wy) = mat.apply(ox, oy);
                     let arot = effective_text_rot(att.rotation, att.normal.z, &mat);
                     let (pf, bf) = self.style_font_pair(&att.text_style);
-                    self.primitives.push(RichPrimitive::PositionedText {
+                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
                         anchor_world: [wx, wy],
                         height_world: eff_h * mat_scale,
@@ -3227,14 +3228,14 @@ impl<'a> RichBuildCtx<'a> {
                         primary_font: pf,
                         big_font: bf,
                         etype: "ATTRIB",
-                        handle: handle_hex,
+                        handle: handle_hex(),
                         is_label: true,
                         label_group: None,
                         group_full_text: None,
                         group_anchor_world: None,
                         style: style_id,
                         clip_id,
-                    });
+                    })));
                 }
             }
             EntityType::AttributeDefinition(attdef) => {
@@ -3302,7 +3303,7 @@ impl<'a> RichBuildCtx<'a> {
                         let (wx, wy) = mat.apply(ox, oy);
                         let arot = effective_text_rot(attdef.rotation, attdef.normal.z, &mat);
                         let (pf, bf) = self.style_font_pair(&attdef.text_style);
-                        self.primitives.push(RichPrimitive::PositionedText {
+                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: txt,
                             anchor_world: [wx, wy],
                             height_world: eff_h * mat_scale,
@@ -3314,14 +3315,14 @@ impl<'a> RichBuildCtx<'a> {
                             primary_font: pf,
                             big_font: bf,
                             etype: "ATTDEF",
-                            handle: handle_hex,
+                            handle: handle_hex(),
                             is_label: true,
                             label_group: None,
                             group_full_text: None,
                             group_anchor_world: None,
                             style: style_id,
                             clip_id,
-                        });
+                        })));
                     }
                 }
             }
@@ -3413,7 +3414,7 @@ impl<'a> RichBuildCtx<'a> {
                                 ));
                             }
                             if !dividers.is_empty() {
-                                self.primitives.push(RichPrimitive::StrokeSegments {
+                                self.primitives.push(RichPrimitive::StrokeSegments(Box::new(crate::rich_ir::StrokeSegmentsData {
                                     segments: dividers,
                                     style: style_id,
                                     width_mul: 0.85,
@@ -3421,7 +3422,7 @@ impl<'a> RichBuildCtx<'a> {
                                     hatch_clip_loops: None,
                                     hatch_tiling: None,
                                     clip_id,
-                                });
+                                })));
                             }
                         }
 
@@ -3590,7 +3591,7 @@ impl<'a> RichBuildCtx<'a> {
                                 }
                             }
                             let anchor = local_to_world(cx, y_mid);
-                            self.primitives.push(RichPrimitive::PositionedText {
+                            self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                                 text: cell.clone(),
                                 anchor_world: anchor,
                                 height_world: text_h * mat_scale,
@@ -3603,7 +3604,7 @@ impl<'a> RichBuildCtx<'a> {
                                 big_font: String::new(),
                                 etype: "TOLERANCE",
                                 handle: if ri == 0 && ci == 0 {
-                                    handle_hex.clone()
+                                    handle_hex()
                                 } else {
                                     None
                                 },
@@ -3613,7 +3614,7 @@ impl<'a> RichBuildCtx<'a> {
                                 group_anchor_world: None,
                                 style: style_id,
                                 clip_id,
-                            });
+                            })));
                         }
                     }
                 } else {
@@ -3624,7 +3625,7 @@ impl<'a> RichBuildCtx<'a> {
                         .replace("%%V", " | ");
                     if !txt.trim().is_empty() {
                         let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
-                        self.primitives.push(RichPrimitive::PositionedText {
+                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: txt.trim().to_string(),
                             anchor_world: [wx, wy],
                             height_world: text_h * mat_scale,
@@ -3636,14 +3637,14 @@ impl<'a> RichBuildCtx<'a> {
                             primary_font: String::new(),
                             big_font: String::new(),
                             etype: "TOLERANCE",
-                            handle: handle_hex,
+                            handle: handle_hex(),
                             is_label: true,
                             label_group: None,
                             group_full_text: None,
                             group_anchor_world: None,
                             style: style_id,
                             clip_id,
-                        });
+                        })));
                     }
                 }
             }
@@ -3863,7 +3864,7 @@ impl<'a> RichBuildCtx<'a> {
                         } else {
                             Some(format!("{:X}", att.common.handle.value()))
                         };
-                        self.primitives.push(RichPrimitive::PositionedText {
+                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: txt,
                             anchor_world: [wx, wy],
                             height_world: eff_h * mat_scale,
@@ -3882,7 +3883,7 @@ impl<'a> RichBuildCtx<'a> {
                             group_anchor_world: None,
                             style: a_style,
                             clip_id,
-                        });
+                        })));
                     }
                 }
             }
@@ -4006,7 +4007,7 @@ impl<'a> RichBuildCtx<'a> {
                         clip_id,
                     );
                 } else {
-                    for sub in e.explode() {
+                    for sub in e.explode().into_iter().take(4096) {
                         self.visit_entity(
                             &sub,
                             mat,
@@ -4080,7 +4081,7 @@ impl<'a> RichBuildCtx<'a> {
                     if !shp.shape_name.trim().is_empty() {
                         let [wx, wy] = xf_shape(0.0, 0.0);
                         let (pf, bf) = self.style_font_pair(&shp.style_name);
-                        self.primitives.push(RichPrimitive::PositionedText {
+                        self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: shp.shape_name.trim().to_string(),
                             anchor_world: [wx, wy],
                             height_world: (sz * mat_scale * 0.7).max(0.1),
@@ -4092,14 +4093,14 @@ impl<'a> RichBuildCtx<'a> {
                             primary_font: pf,
                             big_font: bf,
                             etype: "SHAPE",
-                            handle: handle_hex,
+                            handle: handle_hex(),
                             is_label: true,
                             label_group: None,
                             group_full_text: None,
                             group_anchor_world: None,
                             style: style_id,
                             clip_id,
-                        });
+                        })));
                     }
                 }
             }

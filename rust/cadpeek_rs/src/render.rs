@@ -1,4 +1,4 @@
-//! Pure-Rust headless 2D CAD rasterizer (`tiny-skia` + `fontdue` + `jpeg-encoder`)
+//! Pure-Rust headless 2D CAD rasterizer (`tiny-skia` + zero-copy `ttf-parser` lazy glyph rasterizer)
 //! consuming the single unified `RichSceneIR` frontend (`rich_ir::normalize`).
 //!
 //! Zero C/C++ library dependencies -> 100% ABI-safe inside CPython alongside PyMuPDF/GEOS/NumPy.
@@ -13,7 +13,7 @@ use crate::rich_ir::{
 };
 use crate::{rot_xy, ProbeInfo};
 use acadrust::{CadDocument, Color, Handle};
-use fontdue::{Font, FontSettings, Metrics};
+use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::f64::consts::TAU;
@@ -29,7 +29,7 @@ use tiny_skia::{
 // Global CJK Font cache + SHX Registry cache + CadDocument cache wrapper
 // ---------------------------------------------------------------------------
 static FONT_CACHE: OnceLock<Mutex<Vec<(String, Arc<Font>, String)>>> = OnceLock::new();
-static FC_MATCH_ZH_CACHE: OnceLock<Option<String>> = OnceLock::new();
+static FC_MATCH_ZH_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct MissingGlyphsReport {
@@ -78,7 +78,8 @@ pub(crate) fn scan_ir_missing_glyphs(
     let mut total_missing = 0usize;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
-        if let RichPrimitive::PositionedText { text, .. } = prim {
+        if let RichPrimitive::PositionedText(d) = prim {
+            let text = &d.text;
             for ch in text.chars() {
                 if ch.is_whitespace() || ch.is_control() {
                     continue;
@@ -112,7 +113,7 @@ pub(crate) fn font_cache_key(font_path: Option<&str>) -> String {
     let env_b = std::env::var("CADPEEK_CJK_FONT").unwrap_or_default();
     format!("{}|{}|{}", font_path.unwrap_or("__default__"), env_a, env_b)
 }
-const MAX_FONT_CACHE_ENTRIES: usize = 8;
+const MAX_FONT_CACHE_ENTRIES: usize = 4;
 const MAX_SHX_CACHE_ENTRIES: usize = 8;
 
 static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<crate::shx_font::ShxFontRegistry>)>>> =
@@ -212,27 +213,7 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
         }
     }
     let (bytes, idx, src) = load_font_bytes_with_source(font_path)?;
-    let font = Font::from_bytes(
-        bytes.as_slice(),
-        FontSettings {
-            collection_index: idx,
-            scale: 40.0,
-            load_substitutions: false,
-            ..FontSettings::default()
-        },
-    )
-    .or_else(|_| {
-        Font::from_bytes(
-            bytes.as_slice(),
-            FontSettings {
-                collection_index: 0,
-                scale: 40.0,
-                load_substitutions: false,
-                ..FontSettings::default()
-            },
-        )
-    })
-    .ok()?;
+    let font = Font::from_bytes(bytes, idx)?;
     let arc = Arc::new(font);
     let evicted = {
         let mut g = lock_vec_cache(cache);
@@ -364,46 +345,48 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
 
 #[cfg(target_os = "linux")]
 fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    FC_MATCH_ZH_CACHE
-        .get_or_init(|| {
-            use std::io::Read;
-            use std::process::Stdio;
-            use std::time::{Duration, Instant};
+    let cell = FC_MATCH_ZH_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(cached) = cell.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(cached);
+    }
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
-            let mut child = std::process::Command::new("fc-match")
-                .args(["-f", "%{file}\n", ":lang=zh"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut stdout = child.stdout.take()?;
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = String::new();
-                let _ = stdout.by_ref().take(4096).read_to_string(&mut buf);
-                let _ = tx.send(buf);
-            });
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let status = loop {
-                if let Ok(Some(st)) = child.try_wait() {
-                    break st;
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            if !status.success() {
-                return None;
-            }
-            let raw = rx.recv_timeout(Duration::from_millis(200)).ok()?;
-            let p = raw.trim().to_string();
-            (!p.is_empty() && Path::new(&p).is_file()).then_some(p)
-        })
-        .clone()
+    let mut child = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}\n", ":lang=zh"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.by_ref().take(4096).read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if !status.success() {
+        return None;
+    }
+    let raw = rx.recv_timeout(Duration::from_millis(200)).ok()?;
+    let p = raw.trim().to_string();
+    let found = (!p.is_empty() && Path::new(&p).is_file()).then_some(p)?;
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
+    Some(found)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1540,7 +1523,8 @@ pub(crate) fn expand_single_line_tabs(text: &str, max_chars: usize) -> Vec<char>
     out
 }
 
-const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+const MAX_GLYPH_CACHE_ENTRIES: usize = 8_192;
+const MAX_GLYPH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compute the visual pixel bounds & render single-line styled text with `fontdue`.
 /// Unified `tiny-skia` stroke dash resolver shared by `render.rs` and `tiles.rs`,
@@ -1935,7 +1919,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             quality: FilterQuality::Bilinear,
         };
 
-        let local_mask: Option<Mask> = if let Some(ref poly) = spec.clip_polygon {
+        let used_scratch = if let Some(ref poly) = spec.clip_polygon {
             if poly.len() >= 3 {
                 let (mw, mh) = self.proj.dims();
                 let mut pb = PathBuilder::new();
@@ -1946,28 +1930,50 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     pb.line_to(px, py);
                 }
                 pb.close();
-                if let (Some(clip_path), Some(mut m)) = (pb.finish(), Mask::new(mw, mh)) {
-                    m.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
-                    if spec.clip_inverted {
-                        m.invert();
-                    }
-                    if let Some(outer) = outer_mask {
-                        for (a_b, &b_b) in m.data_mut().iter_mut().zip(outer.data().iter()) {
-                            *a_b = ((*a_b as u16 * b_b as u16) / 255) as u8;
+                if let Some(clip_path) = pb.finish() {
+                    let m = self
+                        .scratch_mask
+                        .as_mut()
+                        .filter(|existing| existing.width() == mw && existing.height() == mh);
+                    let m = match m {
+                        Some(existing) => {
+                            existing.data_mut().fill(0);
+                            Some(existing)
                         }
+                        None => {
+                            self.scratch_mask = Mask::new(mw, mh);
+                            self.scratch_mask.as_mut()
+                        }
+                    };
+                    if let Some(m) = m {
+                        m.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+                        if spec.clip_inverted {
+                            m.invert();
+                        }
+                        if let Some(outer) = outer_mask {
+                            for (a_b, &b_b) in m.data_mut().iter_mut().zip(outer.data().iter()) {
+                                *a_b = ((*a_b as u16 * b_b as u16) / 255) as u8;
+                            }
+                        }
+                        true
+                    } else {
+                        false
                     }
-                    Some(m)
                 } else {
-                    None
+                    false
                 }
             } else {
-                None
+                false
             }
         } else {
-            None
+            false
         };
 
-        let eff_mask = local_mask.as_ref().or(outer_mask);
+        let eff_mask = if used_scratch {
+            self.scratch_mask.as_ref()
+        } else {
+            outer_mask
+        };
         self.pixmap.draw_pixmap(0, 0, src_ref, &paint, xform, eff_mask);
         self.drawn += 1;
     }
@@ -2033,7 +2039,14 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         if chars.is_empty() {
             return;
         }
-        if self.glyph_cache.len() > MAX_GLYPH_CACHE_ENTRIES {
+        if self.glyph_cache.len() > MAX_GLYPH_CACHE_ENTRIES
+            || self
+                .glyph_cache
+                .values()
+                .map(|(_, b)| b.len() + 64)
+                .sum::<usize>()
+                > MAX_GLYPH_CACHE_BYTES
+        {
             self.glyph_cache.clear();
         }
         let mut is_multi_sp = vec![false; chars.len()];
@@ -2066,7 +2079,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             let adv = if let Some((m, _)) = self.glyph_cache.get(&(ch, quant_h)) {
                 m.advance_width
             } else {
-                font.metrics(ch, quant_h as f32).advance_width
+                font.advance_width(ch, quant_h as f32)
             };
             total_w += cad_adv(i, ch, adv);
         }
@@ -2505,13 +2518,14 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     clip_mask,
                 );
             }
-            RichPrimitive::StrokeSegments {
-                segments,
-                width_mul,
-                force_solid,
-                hatch_clip_loops,
-                ..
-            } => {
+            RichPrimitive::StrokeSegments(seg_data) => {
+                let crate::rich_ir::StrokeSegmentsData {
+                    segments,
+                    width_mul,
+                    force_solid,
+                    hatch_clip_loops,
+                    ..
+                } = seg_data.as_ref();
                 let rgb = self.lut.resolve_resolved(style.color);
                 let dash = self.resolve_dash(style, *force_solid, None);
                 let alpha = if hatch_clip_loops.is_some() {
@@ -2548,7 +2562,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     self.lut.resolve_resolved(style.color)
                 };
                 let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(contours, rgb, alpha, *fill_rule, gradient.as_ref(), clip_mask);
+                self.fill_contours(contours, rgb, alpha, *fill_rule, gradient.as_deref(), clip_mask);
             }
             RichPrimitive::WipeoutMask { polygon, .. } => {
                 if !self.transparent_bg {
@@ -2567,8 +2581,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     );
                 }
             }
-            RichPrimitive::RasterQuad { spec, decoded, .. } => {
-                self.draw_raster_quad(spec, decoded, clip_mask);
+            RichPrimitive::RasterQuad(rq) => {
+                self.draw_raster_quad(&rq.spec, &rq.decoded, clip_mask);
             }
             RichPrimitive::PointMarker { pos, .. } => {
                 let rgb = self.lut.resolve_resolved(style.color);
@@ -2592,19 +2606,20 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     clip_mask,
                 );
             }
-            RichPrimitive::PositionedText {
-                text,
-                anchor_world,
-                height_world,
-                width_factor,
-                rotation_rad,
-                align_x,
-                align_y,
-                underlined,
-                primary_font,
-                big_font,
-                ..
-            } => {
+            RichPrimitive::PositionedText(pt_data) => {
+                let crate::rich_ir::PositionedTextData {
+                    text,
+                    anchor_world,
+                    height_world,
+                    width_factor,
+                    rotation_rad,
+                    align_x,
+                    align_y,
+                    underlined,
+                    primary_font,
+                    big_font,
+                    ..
+                } = pt_data.as_ref();
                 let rgb = self.lut.resolve_resolved(style.color);
                 self.draw_text_with_shx(
                     primary_font,
@@ -2937,7 +2952,9 @@ pub struct RenderOutcome {
 
 fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result<(f64, u32, u32), String> {
     if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
     }
     let w = pixmap.width();
     let h = pixmap.height();

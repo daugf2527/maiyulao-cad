@@ -490,9 +490,10 @@ fn detect_bubbles_and_segments(
                     }
                 }
             }
-            RichPrimitive::StrokeSegments {
-                segments, style, ..
-            } => {
+            RichPrimitive::StrokeSegments(seg_data) => {
+                let crate::rich_ir::StrokeSegmentsData {
+                    segments, style, ..
+                } = seg_data.as_ref();
                 let st = ir.styles.get(*style);
                 let layer = st.map(|s| s.layer_name.clone()).unwrap_or_default();
                 let lt = st.map(|s| s.linetype_name.as_str()).unwrap_or("");
@@ -523,15 +524,16 @@ fn detect_bubbles_and_segments(
                     }
                 }
             }
-            RichPrimitive::PositionedText {
-                text,
-                anchor_world,
-                is_label,
-                label_group,
-                group_full_text,
-                group_anchor_world,
-                ..
-            } => {
+            RichPrimitive::PositionedText(pt_data) => {
+                let crate::rich_ir::PositionedTextData {
+                    text,
+                    anchor_world,
+                    is_label,
+                    label_group,
+                    group_full_text,
+                    group_anchor_world,
+                    ..
+                } = pt_data.as_ref();
                 if !*is_label {
                     continue;
                 }
@@ -1626,7 +1628,7 @@ fn collect_geometry_boxes(
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut out = Vec::new();
     for prim in &ir.primitives {
-        if matches!(prim, RichPrimitive::PositionedText { .. }) {
+        if matches!(prim, RichPrimitive::PositionedText(_)) {
             continue;
         }
         let Some(wb) = prim.world_bbox() else {

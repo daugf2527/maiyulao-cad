@@ -270,39 +270,64 @@ pub(crate) fn resolve_field_object_text_with_ctx(
     h: Handle,
     depth: usize,
 ) -> String {
-    if depth > MAX_BLOCK_DEPTH || h.is_null() {
+    let mut visited = std::collections::HashSet::new();
+    resolve_field_object_text_with_ctx_rec(doc, decode_ctx, h, depth, &mut visited)
+}
+
+fn resolve_field_object_text_with_ctx_rec(
+    doc: &CadDocument,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    h: Handle,
+    depth: usize,
+    visited: &mut std::collections::HashSet<Handle>,
+) -> String {
+    if depth > MAX_BLOCK_DEPTH || h.is_null() || !visited.insert(h) {
         return String::new();
     }
-    match doc.objects.get(&h) {
+    let res = match doc.objects.get(&h) {
         Some(ObjectType::Field(f)) => {
             let s = decode_ctx.strip_mtext(&f.value_string, "");
             if !s.is_empty() {
-                return s;
-            }
-            let d = decode_ctx.strip_mtext(f.value.display(), "");
-            if !d.is_empty() {
-                return d;
-            }
-            if matches!(
-                f.value.value_type,
-                acadrust::entities::CellValueType::Long | acadrust::entities::CellValueType::Double
-            ) && f.value.numeric_value.is_finite()
-            {
-                return format_cad_num(f.value.numeric_value);
-            }
-            let mut parts = Vec::new();
-            for &ch in &f.child_fields {
-                let cs = resolve_field_object_text_with_ctx(doc, decode_ctx, ch, depth + 1);
-                if !cs.is_empty() {
-                    parts.push(cs);
+                s
+            } else {
+                let d = decode_ctx.strip_mtext(f.value.display(), "");
+                if !d.is_empty() {
+                    d
+                } else if matches!(
+                    f.value.value_type,
+                    acadrust::entities::CellValueType::Long
+                        | acadrust::entities::CellValueType::Double
+                ) && f.value.numeric_value.is_finite()
+                {
+                    format_cad_num(f.value.numeric_value)
+                } else {
+                    let mut parts = Vec::new();
+                    for &ch in &f.child_fields {
+                        let cs = resolve_field_object_text_with_ctx_rec(
+                            doc,
+                            decode_ctx,
+                            ch,
+                            depth + 1,
+                            visited,
+                        );
+                        if !cs.is_empty() {
+                            parts.push(cs);
+                        }
+                    }
+                    parts.join("")
                 }
             }
-            parts.join("")
         }
         Some(ObjectType::FieldList(fl)) => {
             let mut parts = Vec::new();
             for &ch in &fl.fields {
-                let cs = resolve_field_object_text_with_ctx(doc, decode_ctx, ch, depth + 1);
+                let cs = resolve_field_object_text_with_ctx_rec(
+                    doc,
+                    decode_ctx,
+                    ch,
+                    depth + 1,
+                    visited,
+                );
                 if !cs.is_empty() {
                     parts.push(cs);
                 }
@@ -310,7 +335,9 @@ pub(crate) fn resolve_field_object_text_with_ctx(
             parts.join(" ")
         }
         _ => String::new(),
-    }
+    };
+    visited.remove(&h);
+    res
 }
 
 /// Resolve an `INSERT`'s effective block definition name, recovering the parent

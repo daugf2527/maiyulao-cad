@@ -2381,7 +2381,10 @@ pub fn export_frames_unified_with_cad_rs(
 
         let (cad_path, err_opt) = match write_res {
             Ok(()) => (Some(out_file_str), None),
-            Err(e) => (None, Some(e)),
+            Err(e) => {
+                let _ = fs::remove_file(&out_file);
+                (None, Some(e))
+            }
         };
 
         if let Some(existing) = outcome.items.get_mut(idx) {
@@ -2892,22 +2895,37 @@ fn process_single_catalog_file(
 /// Discover all `.dwg`/`.dxf` drawings in `input_dir`, inspect them in parallel with `rayon`,
 /// and write `catalog.json`, UTF-8 BOM `catalog_summary.csv`, and `catalog_search.jsonl` into `out_dir`.
 /// Dedicated bounded Rayon pool for outer multi-file batch jobs.
-/// Isolates outer file-level parallelism (<= 4 workers) from inner `acadrust` / `i_overlay`
-/// global-pool parallelism so work-stealing never stacks many half-decoded mega drawings in RAM.
-fn batch_rayon_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-        let threads = cores.div_ceil(2).clamp(2, 4);
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("cadpeek-batch-{i}"))
-            .build()
-            .ok()
-    })
-    .as_ref()
+/// Isolates outer file-level parallelism (<= 4 workers, 8 MiB stack) from inner `acadrust` /
+/// `i_overlay` global-pool parallelism so work-stealing never stacks many half-decoded mega
+/// drawings in RAM. Transient OS thread-spawn failures do not permanently poison the pool slot.
+fn batch_rayon_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Option<std::sync::Arc<rayon::ThreadPool>>>> =
+        std::sync::OnceLock::new();
+    let cell = POOL.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref p) = *guard {
+        return Some(std::sync::Arc::clone(p));
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let threads = cores.div_ceil(2).clamp(2, 4);
+    let built = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 * 1024 * 1024)
+        .thread_name(|i| format!("cadpeek-batch-{i}"))
+        .build()
+        .ok()
+        .map(std::sync::Arc::new)?;
+    *guard = Some(std::sync::Arc::clone(&built));
+    Some(built)
+}
+
+/// Process-wide serialization gate for mega drawings (>= 10 MB) so concurrent MCP workers
+/// invoking `batch_catalog_rs` never decode multiple mega drawings in RAM simultaneously.
+fn mega_file_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 pub fn batch_catalog_rs(
@@ -2951,18 +2969,23 @@ pub fn batch_catalog_rs(
             .collect()
     };
     let mut pairs: Vec<(CatalogEntry, CatalogSearchRecord)> = if let Some(pool) = batch_rayon_pool() {
-        pool.install(run_small)
+        let res = pool.install(run_small);
+        pool.broadcast(|_| crate::maybe_trim_heap(60_000));
+        res
     } else {
         run_small()
     };
-    for (offset, (rel, path)) in mega_files.iter().enumerate() {
-        pairs.push(process_single_catalog_file(
-            pairs.len() + offset,
-            rel,
-            path,
-            layout_arg,
-            auto_rotate,
-        ));
+    if !mega_files.is_empty() {
+        let _mega_lock = mega_file_gate().lock().unwrap_or_else(|e| e.into_inner());
+        for (offset, (rel, path)) in mega_files.iter().enumerate() {
+            pairs.push(process_single_catalog_file(
+                pairs.len() + offset,
+                rel,
+                path,
+                layout_arg,
+                auto_rotate,
+            ));
+        }
     }
 
     // Ensure deterministic order & sequential 1-based indices
@@ -3004,19 +3027,20 @@ pub fn batch_catalog_rs(
         .map_err(|e| format!("Failed writing catalog_summary.csv: {e}"))?;
 
     {
-        let f = File::create(&catalog_jsonl_path)
-            .map_err(|e| format!("Failed creating catalog_search.jsonl: {e}"))?;
-        let mut bw = BufWriter::new(f);
+        let tmp = tempfile::NamedTempFile::new_in(out_root)
+            .map_err(|e| format!("Failed creating temp catalog_search.jsonl: {e}"))?;
+        let mut bw = BufWriter::with_capacity(64 * 1024, tmp.as_file());
         for (_, rec) in &pairs {
-            let line = serde_json::to_string(rec)
-                .map_err(|e| format!("Failed serializing search record: {e}"))?;
-            bw.write_all(line.as_bytes())
-                .map_err(|e| format!("Failed writing catalog_search.jsonl: {e}"))?;
+            serde_json::to_writer(&mut bw, rec)
+                .map_err(|e| format!("Failed writing search record: {e}"))?;
             bw.write_all(b"\n")
                 .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
         }
         bw.flush()
             .map_err(|e| format!("Failed flushing catalog_search.jsonl: {e}"))?;
+        drop(bw);
+        tmp.persist(&catalog_jsonl_path)
+            .map_err(|e| format!("Failed finalizing catalog_search.jsonl: {}", e.error))?;
     }
 
     Ok(BatchCatalogOutcome {
@@ -3110,8 +3134,13 @@ pub fn search_catalog_rs(
         return Err("Search query cannot be empty".to_string());
     }
     let matcher = if is_regex {
+        if q_trimmed.len() > 2048 {
+            return Err("Regex pattern exceeds maximum length of 2048 bytes".to_string());
+        }
         let re = RegexBuilder::new(q_trimmed)
             .case_insensitive(true)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
             .build()
             .map_err(|e| format!("Invalid regex pattern: {e}"))?;
         QueryMatcher::Regex(re)

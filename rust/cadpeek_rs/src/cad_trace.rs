@@ -50,7 +50,14 @@ pub fn emit(node: &str, fields: Value) {
     });
     if let Some(mtx) = handle {
         if let Ok(mut f) = mtx.lock() {
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let tid = format!("{:?}", std::thread::current().id());
             let rec = serde_json::json!({
+                "ts_ms": ts_ms,
+                "tid": tid,
                 "node": node,
                 "data": fields,
             });
