@@ -1036,6 +1036,8 @@ pub fn inspect_doc_rs_with_opts(
                                 true_color: None,
                                 linetype: String::new(),
                                 lineweight_mm: None,
+                                transparency_alpha: 255,
+                                handle: Handle::NULL,
                                 canonical_name: fz.clone(),
                             });
                     }

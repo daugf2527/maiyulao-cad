@@ -249,6 +249,7 @@ struct PdfEmitter<'a, 'b> {
     vp: PdfViewport,
     surface: &'b mut Surface<'a>,
     font: Option<KrillaFont>,
+    font_metrics: Option<&'a fontdue::Font>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
@@ -264,12 +265,14 @@ struct PdfEmitter<'a, 'b> {
 }
 
 impl<'a, 'b> PdfEmitter<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ir: &'a RichSceneIR,
         lut: &'a PaletteLut,
         vp: PdfViewport,
         surface: &'b mut Surface<'a>,
         font: Option<KrillaFont>,
+        font_metrics: Option<&'a fontdue::Font>,
         base_lw: f32,
         layer_names: &'b mut Vec<String>,
         layer_map: &'b mut HashMap<String, usize>,
@@ -343,6 +346,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             vp,
             surface,
             font,
+            font_metrics,
             base_lw,
             clip_paths,
             graphic_freq,
@@ -417,7 +421,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 sub.draw_path(&path);
                 sub.finish();
             }
-            let g = Graphic::new(sb.finish(), true);
+            let g = Graphic::new(sb.finish(), false);
             if self.graphic_cache.len() < 4096 {
                 self.graphic_cache.insert(key, g.clone());
             }
@@ -475,7 +479,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 sub.draw_path(&path);
                 sub.finish();
             }
-            let g = Graphic::new(sb.finish(), true);
+            let g = Graphic::new(sb.finish(), false);
             if self.graphic_cache.len() < 4096 {
                 self.graphic_cache.insert(key, g.clone());
             }
@@ -638,8 +642,21 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         self.drawn += 1;
     }
 
-    fn estimate_line_width_pt(s: &str, font_pt: f32) -> f32 {
+    fn estimate_line_width_pt(&self, s: &str, font_pt: f32) -> f32 {
         let mut w = 0.0_f32;
+        if let Some(fm) = self.font_metrics {
+            for ch in crate::render::expand_single_line_tabs(s, 512) {
+                let adv = fm.metrics(ch, font_pt).advance_width;
+                if adv > 0.0 && adv.is_finite() {
+                    w += adv;
+                } else if ch.is_ascii() {
+                    w += font_pt * 0.56;
+                } else {
+                    w += font_pt * 1.02;
+                }
+            }
+            return w;
+        }
         for ch in crate::render::expand_single_line_tabs(s, 512) {
             if ch == ' ' {
                 w += font_pt * 0.56;
@@ -723,7 +740,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         } else {
             y
         };
-        let lw_est = Self::estimate_line_width_pt(cleaned, font_pt);
+        let lw_est = self.estimate_line_width_pt(cleaned, font_pt);
         let lx = x - lw_est * h_align;
         // Preserve multi-space SHX column padding in TTF PDFs by advancing across runs of >=2 spaces
         if cleaned.contains("  ") {
@@ -759,7 +776,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                         false,
                         TextDirection::Auto,
                     );
-                    cur_x += Self::estimate_line_width_pt(seg, font_pt);
+                    cur_x += self.estimate_line_width_pt(seg, font_pt);
                 }
             }
         } else {
@@ -885,22 +902,33 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
             return;
         };
 
-        // Un-premultiply RGBA8 and fold spec.alpha for krilla::Image::from_rgba8
-        let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
-        let alpha_mul = (spec.alpha as u32) * 255 / 255;
-        for px in decoded.rgba_premul.chunks_exact(4) {
-            let pa = px[3] as u32;
-            if pa == 0 {
-                straight.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let r = ((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8;
-                let g = ((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8;
-                let b = ((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8;
-                let eff_a = ((pa * alpha_mul) / 255).min(255) as u8;
-                straight.extend_from_slice(&[r, g, b, eff_a]);
-            }
+        // Fast zero-reencode `/DCTDecode` passthrough for opaque JPEG rasters (avoids Flate RGB + `/SMask`).
+        let kimg = if spec.alpha == 255 {
+            decoded
+                .raw_jpeg
+                .as_ref()
+                .and_then(|raw| KrillaImage::from_jpeg(krilla::Data::from(raw.to_vec()), true).ok())
+        } else {
+            None
         }
-        let kimg = KrillaImage::from_rgba8(straight, decoded.width, decoded.height);
+        .unwrap_or_else(|| {
+            // Un-premultiply RGBA8 and fold spec.alpha for krilla::Image::from_rgba8
+            let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
+            let alpha_mul = spec.alpha as u32;
+            for px in decoded.rgba_premul.chunks_exact(4) {
+                let pa = px[3] as u32;
+                if pa == 0 {
+                    straight.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    let r = ((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                    let g = ((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                    let b = ((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8;
+                    let eff_a = ((pa * alpha_mul) / 255).min(255) as u8;
+                    straight.extend_from_slice(&[r, g, b, eff_a]);
+                }
+            }
+            KrillaImage::from_rgba8(straight, decoded.width, decoded.height)
+        });
 
         let mut pushed_local_clip = false;
         if let Some(ref poly) = spec.clip_polygon {
@@ -1114,9 +1142,18 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                                     pat_surf.finish();
                                 }
                                 let pat_stream = sb.finish();
-                                // Offset origin by -0.5*sp along rotated Y normal so line passes through origin
-                                let tx = (ox_pt as f32) + sa * (sp * 0.5);
-                                let ty = (oy_pt as f32) - ca * (sp * 0.5);
+                                // Offset origin by -0.5*sp along rotated Y normal so line passes through origin,
+                                // then reduce translation modulo tile period `sp` in rotated basis so identical
+                                // hatches across the drawing deduplicate into ONE `/Pattern` object in krilla.
+                                let raw_tx = (ox_pt as f32) + sa * (sp * 0.5);
+                                let raw_ty = (oy_pt as f32) - ca * (sp * 0.5);
+                                let (tx, ty) = if sp > 1e-4 {
+                                    let u = (raw_tx * ca + raw_ty * sa).rem_euclid(sp);
+                                    let v = (-raw_tx * sa + raw_ty * ca).rem_euclid(sp);
+                                    (u * ca - v * sa, u * sa + v * ca)
+                                } else {
+                                    (raw_tx, raw_ty)
+                                };
                                 let pattern = Pattern {
                                     stream: pat_stream,
                                     transform: Transform::from_row(ca, sa, -sa, ca, tx, ty),
@@ -1513,6 +1550,7 @@ fn render_prepared_into_pdf_doc<'a>(
             vp,
             &mut surface,
             font,
+            font_scan.map(|(f, _)| f),
             base_lw,
             layer_names,
             layer_map,
@@ -1653,7 +1691,10 @@ pub fn export_pdf_impl_with_layers(
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
-    let mut pdf_doc = Document::new();
+    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
+        enable_tagging: false,
+        ..Default::default()
+    });
     let mut pages = Vec::new();
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
@@ -1796,7 +1837,10 @@ pub fn export_pdf_frames(
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
-    let mut pdf_doc = Document::new();
+    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
+        enable_tagging: false,
+        ..Default::default()
+    });
     let mut pages = Vec::with_capacity(frames.len());
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
@@ -1876,7 +1920,10 @@ pub fn export_diff_redline_pdf(
     let font_scan = font_scan_pair
         .as_ref()
         .map(|(f, s)| (f.as_ref(), s.as_str()));
-    let mut pdf_doc = Document::new();
+    let mut pdf_doc = Document::new_with(krilla::SerializeSettings {
+        enable_tagging: false,
+        ..Default::default()
+    });
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
     let info = render_prepared_into_pdf_doc(
@@ -2110,6 +2157,19 @@ fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
     let Some(root_id) = parse_u32_after(trailer_slice, b"/Root") else {
         return pdf;
     };
+    // Preserve base trailer `/ID [...]` and `/Info ...` entries per PDF 1.7 incremental update spec.
+    let mut extra_trailer = String::new();
+    if let Some(id_pos) = find_subslice(trailer_slice, b"/ID") {
+        let rest = &trailer_slice[id_pos..];
+        if let Some(rb) = rest.iter().position(|&b| b == b']') {
+            if let Ok(id_frag) = std::str::from_utf8(&rest[..=rb]) {
+                extra_trailer.push_str(id_frag);
+            }
+        }
+    }
+    if let Some(info_id) = parse_u32_after(trailer_slice, b"/Info") {
+        extra_trailer.push_str(&format!("/Info {info_id} 0 R"));
+    }
 
     let xref_map = parse_xref_offsets(&pdf, prev_xref as usize);
     let Some(&root_off) = xref_map.get(&root_id) else {
@@ -2300,7 +2360,7 @@ fn inject_pdf_ocg_layers(mut pdf: Vec<u8>, layer_names: &[String]) -> Vec<u8> {
     let new_size = orig_size + (layer_names.len() as u32);
     pdf.extend_from_slice(
         format!(
-            "trailer\n<</Size {new_size}/Prev {prev_xref}/Root {root_id} 0 R>>\nstartxref\n{new_xref_pos}\n%%EOF\n"
+            "trailer\n<</Size {new_size}/Prev {prev_xref}/Root {root_id} 0 R{extra_trailer}>>\nstartxref\n{new_xref_pos}\n%%EOF\n"
         )
         .as_bytes(),
     );

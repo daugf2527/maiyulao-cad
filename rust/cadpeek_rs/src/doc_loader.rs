@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
+use acadrust::{CadDocument, Color, DwgReader, DxfReader, DxfReaderConfiguration, EntityType, Handle};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -345,7 +345,12 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                 ))
             }
         } else if ext == "dxf" {
-            let r = DxfReader::from_file(path).map_err(|e| format!("{e}"))?;
+            let r = DxfReader::from_file(path)
+                .map_err(|e| format!("{e}"))?
+                .with_configuration(DxfReaderConfiguration {
+                    failsafe: true,
+                    ..Default::default()
+                });
             let out = r.read_with_stats().map_err(|e| format!("{e}"))?;
             if out.stats.skipped_source_records > 0 || out.stats.recovered_errors > 0 {
                 if let Ok(rec) = acadrust::RecoverOutcome::from_read_outcome(out) {

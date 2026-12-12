@@ -609,8 +609,6 @@ pub(crate) fn build_var_width_quads(
     use i_overlay::float::simplify::SimplifyShape;
     use i_overlay::mesh::float::stroke::offset::StrokeOffset;
     use i_overlay::mesh::float::style::{LineCap, LineJoin, StrokeStyle};
-    use i_overlay::mesh::float::variable_stroke::offset::VariableStrokeOffset;
-    use i_overlay::mesh::float::variable_stroke::{StrokeVertex, VariableStrokeStyle};
 
     let n = verts.len();
     if n < 2 {
@@ -618,10 +616,25 @@ pub(crate) fn build_var_width_quads(
     }
     let segs = if closed { n } else { n - 1 };
 
-    // Inspect width uniformity & continuity across active segments.
+    // Guard against non-finite or astronomical coordinates that would panic inside `i_overlay`'s
+    // infallible `StrokeOffset::stroke_as` (`Invalid offset bounds`).
+    const MAX_ABS_COORD: f64 = 1e12;
+    if !verts.iter().all(|&(x, y, w0, w1)| {
+        x.is_finite()
+            && y.is_finite()
+            && w0.is_finite()
+            && w1.is_finite()
+            && x.abs() <= MAX_ABS_COORD
+            && y.abs() <= MAX_ABS_COORD
+            && w0.abs() <= MAX_ABS_COORD
+            && w1.abs() <= MAX_ABS_COORD
+    }) {
+        return Vec::new();
+    }
+
+    // Inspect width uniformity across active segments.
     let mut first_w: Option<f64> = None;
     let mut all_constant = true;
-    let mut all_continuous_positive = !closed;
     let mut any_positive = false;
     for i in 0..segs {
         let (_, _, w0, w1) = verts[i];
@@ -630,7 +643,6 @@ pub(crate) fn build_var_width_quads(
         }
         if w0 <= 1e-9 || w1 <= 1e-9 {
             all_constant = false;
-            all_continuous_positive = false;
             continue;
         }
         match first_w {
@@ -645,12 +657,6 @@ pub(crate) fn build_var_width_quads(
                 if (w0 - fw).abs() > tol || (w1 - fw).abs() > tol {
                     all_constant = false;
                 }
-            }
-        }
-        if i + 1 < segs {
-            let next_w0 = verts[i + 1].2;
-            if (w1 - next_w0).abs() > 1e-6 * w1.max(next_w0).max(1.0) {
-                all_continuous_positive = false;
             }
         }
     }
@@ -674,12 +680,16 @@ pub(crate) fn build_var_width_quads(
     };
 
     // Fast path 1: Uniform constant width -> native `i_overlay` `StrokeOffset::stroke_as::<i64>`.
+    // Note: `i_overlay`'s `LineJoin::Miter(T)` takes minimum interior angle in RADIANS (~0.2 rad ≈ 11.5°
+    // corresponds to a standard ~10:1 miter limit; `1.0` rad would erroneously bevel 45° corners!).
+    // Variable-width polylines intentionally use the exact butt-cap trapezoid + `simplify_shape_as`
+    // path below because `i_overlay`'s `VariableStrokeOffset` is round-cap-only.
     if all_constant {
         if let Some(w) = first_w {
             if w > 1e-9 {
                 let path: Vec<[f64; 2]> = verts.iter().map(|v| [v.0 - ox, v.1 - oy]).collect();
                 let style = StrokeStyle::new(w)
-                    .line_join(LineJoin::Miter(1.0))
+                    .line_join(LineJoin::Miter(0.2))
                     .start_cap(LineCap::Butt)
                     .end_cap(LineCap::Butt);
                 let shapes = path.stroke_as::<i64>(style, closed);
@@ -688,20 +698,6 @@ pub(crate) fn build_var_width_quads(
                     return out;
                 }
             }
-        }
-    }
-
-    // Fast path 2: Open continuously varying width -> native `i_overlay` `VariableStrokeOffset`.
-    if all_continuous_positive && !closed {
-        let mut sv: Vec<StrokeVertex<[f64; 2]>> = Vec::with_capacity(n);
-        for (i, &(x, y, w0, _)) in verts.iter().enumerate() {
-            let w = if i + 1 < n { w0 } else { verts[n - 2].3 };
-            sv.push(StrokeVertex::new([x - ox, y - oy], w));
-        }
-        let shapes = sv.variable_stroke_as::<i64>(VariableStrokeStyle::new());
-        let out = shapes_to_contours(shapes);
-        if !out.is_empty() {
-            return out;
         }
     }
 
@@ -773,6 +769,33 @@ mod tests {
         assert_eq!(layout.n_cols, 3);
         assert_eq!(layout.xs.len(), 4);
         assert!(layout.xs[3] > layout.xs[0]);
+    }
+
+    #[test]
+    fn test_var_width_quads_handles_non_finite_without_panic_and_miters_45_deg() {
+        // Non-finite coords must return empty safely rather than panicking inside `i_overlay`.
+        assert!(build_var_width_quads(&[(0.0, 0.0, 1.0, 1.0), (f64::NAN, 10.0, 1.0, 1.0)], false).is_empty());
+        assert!(build_var_width_quads(&[(0.0, 0.0, 1e15, 1e15), (10.0, 0.0, 1e15, 1e15)], false).is_empty());
+
+        // 45-degree acute bend: with Miter(0.2 rad ≈ 11.5°), outer corner extends cleanly to a sharp miter point
+        // (well beyond the bevel radius of ~1.0 when width=2.0).
+        let v = vec![
+            (0.0, 0.0, 2.0, 2.0),
+            (10.0, 0.0, 2.0, 2.0),
+            (10.0 - 7.0710678, 7.0710678, 2.0, 2.0),
+        ];
+        let contours = build_var_width_quads(&v, false);
+        assert!(!contours.is_empty());
+        let max_x = contours
+            .iter()
+            .flat_map(|r| r.iter())
+            .map(|p| p.0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // True miter apex for 45° corner with half-width 1.0 is at x = 10 + 1 / tan(22.5°) ≈ 12.414
+        assert!(
+            max_x > 12.0,
+            "45-degree corner should miter sharply (x ≈ 12.41), got max_x={max_x}"
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::hatch_table::{
 };
 use crate::render::{
     append_bulge_arc, build_linetype_tables, build_text_style_font_map, cached_shx_registry,
-    effective_text_rot, is_renderable_ps_viewport, transparency_to_alpha_u8,
+    effective_text_rot, is_renderable_ps_viewport,
     viewport_model_to_paper_mat, wrap_mtext_lines_with_ctx, Mat2D,
 };
 use crate::{
@@ -710,6 +710,22 @@ fn resolve_entity_color(
     }
 }
 
+fn resolve_entity_alpha(
+    t: acadrust::types::Transparency,
+    eff_layer_lower: &str,
+    layer_states: &HashMap<String, LayerState>,
+    parent_alpha: u8,
+) -> u8 {
+    match t {
+        acadrust::types::Transparency::Explicit(val) => 255u8.saturating_sub(val).max(16),
+        acadrust::types::Transparency::ByBlock => parent_alpha,
+        acadrust::types::Transparency::ByLayer => layer_states
+            .get(eff_layer_lower)
+            .map(|ls| ls.transparency_alpha)
+            .unwrap_or(255),
+    }
+}
+
 fn resolve_lineweight_mm_x100(
     lw: LineWeight,
     eff_layer_lower: &str,
@@ -751,6 +767,7 @@ struct RichBuildCtx<'a> {
     /// scales linetype dash lengths in AutoCAD.
     vp_lt_scale: f64,
     vp_frozen_layers: HashSet<String>,
+    parent_alpha: u8,
     layer_filter: Option<HashSet<String>>,
     raster_cache: HashMap<PathBuf, Option<Arc<raster_vpclip::DecodedRasterImage>>>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
@@ -1877,7 +1894,12 @@ impl<'a> RichBuildCtx<'a> {
         let mat_scale = mat.scale_est().max(1e-9);
         let px_scale = self.px_per_unit * mat_scale;
         let lt_name = self.resolve_entity_linetype_name(e, &eff_layer_lower, parent_lt);
-        let alpha_u8 = transparency_to_alpha_u8(c.transparency);
+        let alpha_u8 = resolve_entity_alpha(
+            c.transparency,
+            &eff_layer_lower,
+            self.layer_states,
+            self.parent_alpha,
+        );
         // AutoCAD spec: entity linetype scale multiplies `$LTSCALE` (and PaperSpace viewport
         // scale only when `$PSLTSCALE == 0`); block `INSERT` matrix scale does NOT scale dashes.
         let world_lt_scale = (c.linetype_scale.abs().max(1e-4) * self.global_lt_scale * self.vp_lt_scale)
@@ -2644,6 +2666,8 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if !bname.is_empty() && self.doc.block_records.get(bname).is_some() {
+                    let prev_alpha = self.parent_alpha;
+                    self.parent_alpha = alpha_u8;
                     self.visit_block(
                         bname,
                         mat,
@@ -2655,6 +2679,7 @@ impl<'a> RichBuildCtx<'a> {
                         depth,
                         stack,
                     );
+                    self.parent_alpha = prev_alpha;
                 } else {
                     let exploded = explode_bridge::explode_blockless_dimension(self.doc, e);
                     if !exploded.is_empty() {
@@ -2724,6 +2749,8 @@ impl<'a> RichBuildCtx<'a> {
                         1.0,
                         0.0,
                     ));
+                    let prev_alpha = self.parent_alpha;
+                    self.parent_alpha = alpha_u8;
                     self.visit_block(
                         &tb.block_name,
                         tmat,
@@ -2735,6 +2762,7 @@ impl<'a> RichBuildCtx<'a> {
                         depth,
                         stack,
                     );
+                    self.parent_alpha = prev_alpha;
                 } else if let Some(layout) = MergedTableLayout::from_table(tb) {
                     if !self.text_only {
                         for (x0, x1, y) in layout.horiz_segments() {
@@ -3606,6 +3634,8 @@ impl<'a> RichBuildCtx<'a> {
                         tx: ca[4],
                         ty: ca[5],
                     });
+                    let prev_alpha = self.parent_alpha;
+                    self.parent_alpha = alpha_u8;
                     self.visit_block(
                         &ins.block_name,
                         sub_mat,
@@ -3617,6 +3647,7 @@ impl<'a> RichBuildCtx<'a> {
                         depth,
                         stack,
                     );
+                    self.parent_alpha = prev_alpha;
                 }
 
                 // Attached ATTRIBs are NOT clipped by block XCLIP (matching AutoCAD & render.rs)
@@ -3697,7 +3728,12 @@ impl<'a> RichBuildCtx<'a> {
                         let a_style = self.styles.intern(StyleEntry {
                             layer_name: a_layer.to_string(),
                             color: a_color,
-                            alpha: transparency_to_alpha_u8(att.common.transparency),
+                            alpha: resolve_entity_alpha(
+                                att.common.transparency,
+                                &a_layer_lower,
+                                self.layer_states,
+                                alpha_u8,
+                            ),
                             lineweight_mm_x100: None,
                             linetype_name: "continuous".to_string(),
                             linetype_scale_x1000: 1000,
@@ -4022,6 +4058,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
         global_lt_scale,
         vp_lt_scale: 1.0,
         vp_frozen_layers: HashSet::new(),
+        parent_alpha: 255,
         layer_filter: opts.layer_filter.as_ref().and_then(|s| {
             let norm: HashSet<String> = s
                 .iter()

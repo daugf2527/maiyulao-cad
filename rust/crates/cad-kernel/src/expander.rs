@@ -34,6 +34,8 @@ pub struct LayerState {
     pub true_color: Option<(u8, u8, u8)>,
     pub linetype: String,
     pub lineweight_mm: Option<f64>,
+    pub transparency_alpha: u8,
+    pub handle: acadrust::Handle,
     pub canonical_name: String,
 }
 
@@ -56,6 +58,10 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
             ly.line_type.clone()
         };
         let lw = ly.line_weight.millimeters().filter(|&v| v > 0.0);
+        let transparency_alpha = match ly.transparency {
+            acadrust::types::Transparency::Explicit(val) => 255u8.saturating_sub(val).max(16),
+            _ => 255,
+        };
         map.insert(
             key,
             LayerState {
@@ -67,6 +73,8 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
                 true_color,
                 linetype: lt,
                 lineweight_mm: lw,
+                transparency_alpha,
+                handle: ly.handle,
                 canonical_name: ly.name.clone(),
             },
         );
@@ -80,6 +88,8 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
         true_color: None,
         linetype: "Continuous".to_string(),
         lineweight_mm: None,
+        transparency_alpha: 255,
+        handle: acadrust::Handle::NULL,
         canonical_name: "0".to_string(),
     });
     map
@@ -158,11 +168,20 @@ pub fn resolve_insert_block<'a>(doc: &'a CadDocument, ins: &Insert) -> Option<&'
 }
 
 /// Canonical block `base_point` lookup (`Vector3::ZERO` when block is missing).
+///
+/// Mirrors `acadrust/src/document/explode.rs`: prefers `EntityType::Block::base_point`
+/// referenced by `br.block_entity_handle` over `br.base_point` when present.
 #[inline]
 pub fn block_base_point(doc: &CadDocument, block_name: &str) -> Vector3 {
-    resolve_block_record(doc, block_name)
-        .map(|br| br.base_point)
-        .unwrap_or(Vector3::ZERO)
+    let Some(br) = resolve_block_record(doc, block_name) else {
+        return Vector3::ZERO;
+    };
+    if !br.block_entity_handle.is_null() {
+        if let Some(EntityType::Block(b)) = doc.get_entity(br.block_entity_handle) {
+            return b.base_point;
+        }
+    }
+    br.base_point
 }
 
 /// Clamped `(rows, cols, truncated)` dimensions for an `INSERT` / `MINSERT` grid.

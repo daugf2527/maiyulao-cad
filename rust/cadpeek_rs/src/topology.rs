@@ -15,7 +15,7 @@ use crate::{
 use acadrust::{CadDocument, EntityType};
 use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
-use rstar::{RTree, AABB};
+use rstar::{RTree, RTreeObject, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
@@ -932,34 +932,59 @@ pub(crate) fn audit_doc_filtered_with_source(
     let leaders_truncated = leaders_total > MAX_LEADERS;
     let max_leader_text_d = scale_ctx.leader_text_max_dist();
     let max_leader_geom_d2 = scale_ctx.leader_geom_max_dist().powi(2);
+    let max_leader_text_d2 = max_leader_text_d * max_leader_text_d;
+    let text_rtree_items: Vec<GeomWithData<[f64; 2], usize>> = text_items
+        .iter()
+        .enumerate()
+        .map(|(idx, &(tx, ty, _))| GeomWithData::new([tx, ty], idx))
+        .collect();
+    let text_rtree = RTree::bulk_load(text_rtree_items);
     let rtree = RTree::bulk_load(rtree_items);
     let mut leader_bindings: Vec<LeaderBinding> = Vec::with_capacity(leaders_total.min(MAX_LEADERS));
     for (ltype, tip, tail, mut txt) in raw_leaders.into_iter().take(MAX_LEADERS) {
         if txt.is_empty() && !text_items.is_empty() {
-            if let Some((tx, ty, best_t)) = text_items.iter().min_by(|a, b| {
-                let da = (a.0 - tail[0]).hypot(a.1 - tail[1]);
-                let db = (b.0 - tail[0]).hypot(b.1 - tail[1]);
-                da.total_cmp(&db)
-            }) {
-                if (tx - tail[0]).hypot(ty - tail[1]) <= max_leader_text_d {
-                    txt = best_t.clone();
+            if let Some((item, d2)) = text_rtree.nearest_neighbor_with_distance_2(tail) {
+                if d2 <= max_leader_text_d2 {
+                    txt = text_items[item.data].2.clone();
                 }
             }
         }
-        let nearest = rtree.nearest_neighbor(tip);
-        let (th, tt, tl, td) = if let Some(item) = nearest {
-            let d2 = rstar::PointDistance::distance_2(item, &tip);
-            if d2 <= max_leader_geom_d2 {
-                let meta = &geom_metas[item.data];
-                (
-                    Some(meta.handle.clone()),
-                    Some(meta.etype.to_string()),
-                    Some(meta.layer.clone()),
-                    Some(r2(d2.sqrt())),
-                )
-            } else {
-                (None, None, None, None)
+        // Use `nearest_neighbor_iter_with_distance_2` so enclosing outer borders (`d2 == 0`) do not
+        // arbitrarily shadow smaller local geometry whose AABB also contains `tip`.
+        let mut best_cand: Option<(usize, f64, f64)> = None; // (geom_idx, d2, aabb_area)
+        for (item, d2) in rtree.nearest_neighbor_iter_with_distance_2(tip) {
+            if d2 > max_leader_geom_d2 {
+                break;
             }
+            let env = item.envelope();
+            let lo = env.lower();
+            let hi = env.upper();
+            let area = ((hi[0] - lo[0]).max(0.0)) * ((hi[1] - lo[1]).max(0.0));
+            match best_cand {
+                None => {
+                    best_cand = Some((item.data, d2, area));
+                    if d2 > 0.0 {
+                        break;
+                    }
+                }
+                Some((_, best_d2, best_area)) => {
+                    if d2 > best_d2 + 1e-12 {
+                        break;
+                    }
+                    if area < best_area {
+                        best_cand = Some((item.data, d2, area));
+                    }
+                }
+            }
+        }
+        let (th, tt, tl, td) = if let Some((geom_idx, d2, _)) = best_cand {
+            let meta = &geom_metas[geom_idx];
+            (
+                Some(meta.handle.clone()),
+                Some(meta.etype.to_string()),
+                Some(meta.layer.clone()),
+                Some(r2(d2.sqrt())),
+            )
         } else {
             (None, None, None, None)
         };

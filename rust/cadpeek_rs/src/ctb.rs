@@ -19,6 +19,7 @@ pub struct CtbStyle {
 }
 
 pub type CtbMap = HashMap<u16, CtbStyle>;
+pub type StbMap = HashMap<String, CtbStyle>;
 
 const MAX_CTB_UNCOMPRESSED: usize = 16 * 1024 * 1024;
 
@@ -58,11 +59,43 @@ fn verify_ctb_decompression_budget(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_entry_style(table: &PlotStyleTable, entry: &acadrust::plot_style::PlotStyleEntry) -> Option<CtbStyle> {
+    let rgb = entry.color.map(|[r, g, b]| (r, g, b));
+    let scale = if table.apply_factor {
+        table.scale_factor.max(0.0)
+    } else {
+        1.0
+    };
+    let lineweight_mm = if entry.lineweight == 0 || entry.lineweight == 255 {
+        None
+    } else {
+        table
+            .lineweights
+            .get((entry.lineweight as usize).saturating_sub(1))
+            .copied()
+            .map(|v| v * scale)
+            .filter(|&v| v.is_finite() && v > 0.0)
+    };
+    let grayscale = (entry.color_policy & 2) != 0;
+    let screen = entry.screening.min(100);
+    if rgb.is_some() || lineweight_mm.is_some() || grayscale || screen != 100 {
+        Some(CtbStyle {
+            rgb,
+            lineweight_mm,
+            grayscale,
+            screen,
+        })
+    } else {
+        None
+    }
+}
+
 /// Convert an `acadrust::plot_style::PlotStyleTable` into the `aci (1..=255) -> CtbStyle` map.
 ///
 /// Honors AutoCAD's `name="Color_N"` canonical ACI binding (real AutoCAD CTB files may list
-/// slots in reverse order, e.g. slot 254 -> `Color_1`) and AutoCAD's 1-based lineweight table
-/// indexing (`lineweight = N` -> `table.lineweights[N - 1]`, with `0` / `255` meaning Use Object).
+/// slots in reverse order, e.g. slot 254 -> `Color_1`), AutoCAD's 1-based lineweight table
+/// indexing (`lineweight = N` -> `table.lineweights[N - 1]`, with `0` / `255` meaning Use Object),
+/// and `table.apply_factor` / `table.scale_factor` lineweight scaling.
 pub fn ctb_map_from_table(table: &PlotStyleTable) -> CtbMap {
     let mut out = CtbMap::new();
     for (slot_aci, entry) in table.aci_entries.iter().enumerate().skip(1) {
@@ -74,31 +107,37 @@ pub fn ctb_map_from_table(table: &PlotStyleTable) -> CtbMap {
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|&n| (1..=255).contains(&n))
             .unwrap_or(slot_aci as u16);
-        let rgb = entry.color.map(|[r, g, b]| (r, g, b));
-        let lineweight_mm = if entry.lineweight == 0 || entry.lineweight == 255 {
-            None
-        } else {
-            table
-                .lineweights
-                .get((entry.lineweight as usize).saturating_sub(1))
-                .copied()
-                .filter(|&v| v > 0.0)
-        };
-        let grayscale = (entry.color_policy & 2) != 0;
-        let screen = entry.screening.min(100);
-        if rgb.is_some() || lineweight_mm.is_some() || grayscale || screen != 100 {
-            out.insert(
-                aci,
-                CtbStyle {
-                    rgb,
-                    lineweight_mm,
-                    grayscale,
-                    screen,
-                },
-            );
+        if let Some(style) = resolve_entry_style(table, entry) {
+            out.insert(aci, style);
         }
     }
     out
+}
+
+/// Convert a named plot style table (`.stb`) into a lowercase-name -> `CtbStyle` map.
+pub fn stb_map_from_table(table: &PlotStyleTable) -> StbMap {
+    let mut out = StbMap::new();
+    for (name, entry) in &table.named_entries {
+        if let Some(style) = resolve_entry_style(table, entry) {
+            out.insert(name.trim().to_ascii_lowercase(), style);
+        }
+    }
+    out
+}
+
+/// Parse an AutoCAD `.stb` named plot style file using `acadrust::plot_style::PlotStyleTable`.
+pub fn parse_stb_file(path: &Path) -> StbMap {
+    let Ok(raw) = fs::read(path) else {
+        return HashMap::new();
+    };
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("style.stb");
+    let Ok(table) = parse_ctb_bytes(name, &raw) else {
+        return HashMap::new();
+    };
+    stb_map_from_table(&table)
 }
 
 /// Parse an AutoCAD `.ctb` / `.stb` byte stream using `acadrust::plot_style::PlotStyleTable`.
@@ -243,5 +282,64 @@ plot_style{
         assert!(c3.grayscale);
         assert_eq!(c3.lineweight_mm, Some(0.80));
         assert_eq!(c3.screen, 95);
+    }
+
+    #[test]
+    fn test_ctb_apply_factor_scales_lineweights_and_stb_named_entries() {
+        let ctb_scaled = r#"
+description="scaled
+aci_table_available=TRUE
+scale_factor=0.5
+apply_factor=TRUE
+custom_lineweight_display_units=0
+custom_lineweight_table{
+ 0=0.40
+}
+plot_style{
+ 0{
+  name="Color_1
+  color=-1023410176
+  mode_color=-1023410176
+  color_policy=5
+  lineweight=1
+  screen=100
+ }
+}
+"#;
+        let table = parse_ctb_bytes("scaled.ctb", ctb_scaled.as_bytes()).expect("scaled ctb");
+        let map = ctb_map_from_table(&table);
+        let c1 = map.get(&1).expect("ACI 1");
+        assert!(
+            (c1.lineweight_mm.unwrap() - 0.20).abs() < 1e-4,
+            "apply_factor=TRUE with scale_factor=0.5 must scale 0.40 -> 0.20, got {:?}",
+            c1.lineweight_mm
+        );
+
+        let stb_sample = r#"
+description="named stb
+aci_table_available=FALSE
+scale_factor=1.0
+apply_factor=FALSE
+custom_lineweight_display_units=0
+custom_lineweight_table{
+ 0=0.50
+}
+plot_style{
+ 0{
+  name="Heavy_Wall
+  color=-1023410176
+  mode_color=-1023410176
+  color_policy=5
+  lineweight=1
+  screen=100
+ }
+}
+"#;
+        let stb_table = parse_ctb_bytes("arch.stb", stb_sample.as_bytes()).expect("stb parse");
+        assert!(stb_table.is_stb);
+        let stb_map = stb_map_from_table(&stb_table);
+        let heavy = stb_map.get("heavy_wall").expect("named STB entry missing");
+        assert_eq!(heavy.rgb, Some((0, 0, 0)));
+        assert!((heavy.lineweight_mm.unwrap() - 0.50).abs() < 1e-4);
     }
 }

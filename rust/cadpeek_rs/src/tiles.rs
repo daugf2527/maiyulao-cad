@@ -1390,16 +1390,19 @@ struct TileEmitter<'a, 'b> {
 }
 
 impl<'a, 'b> TileEmitter<'a, 'b> {
-    fn clip_mask_for(&mut self, clip_id: Option<u32>) -> Option<Mask> {
-        let id = clip_id?;
-        if let Some(cached) = self.clip_cache.get(&id) {
-            return cached.clone();
+    fn ensure_clip_mask(&mut self, clip_id: Option<u32>) {
+        let Some(id) = clip_id else {
+            return;
+        };
+        if self.clip_cache.contains_key(&id) {
+            return;
         }
         let Some(reg) = self.canvas.ir.clips.get(id as usize) else {
             self.clip_cache.insert(id, None);
-            return None;
+            return;
         };
-        let parent_mask = self.clip_mask_for(reg.parent_clip);
+        let parent_id = reg.parent_clip;
+        self.ensure_clip_mask(parent_id);
         let built = if reg.polygon_world.len() >= 3 {
             let (tw, th) = self.canvas.proj.dims();
             let raw: Vec<(f64, f64)> = reg
@@ -1420,32 +1423,33 @@ impl<'a, 'b> TileEmitter<'a, 'b> {
                     if reg.inverted {
                         mask.invert();
                     }
-                    if let Some(ref outer) = parent_mask {
+                    if let Some(Some(outer)) = parent_id.and_then(|pid| self.clip_cache.get(&pid)) {
                         for (m, &o) in mask.data_mut().iter_mut().zip(outer.data().iter()) {
-                            *m = ((*m as u16 * o as u16) / 255) as u8;
+                            *m = ((*m as u16 * o as u16 + 127) / 255) as u8;
                         }
                     }
                     Some(mask)
                 } else {
-                    parent_mask
+                    parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
                 }
             } else if reg.inverted {
                 // Inverted hole completely misses this tile -> entire tile remains visible (subject to parent).
-                parent_mask
+                parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
             } else {
                 // Positive clip polygon completely misses this tile -> empty (all-zero) mask prevents leakage.
                 Mask::new(tw, th)
             }
         } else {
-            parent_mask
+            parent_id.and_then(|pid| self.clip_cache.get(&pid).and_then(|o| o.clone()))
         };
-        self.clip_cache.insert(id, built.clone());
-        built
+        self.clip_cache.insert(id, built);
     }
 
     fn emit_primitive(&mut self, prim: &RichPrimitive) {
-        let clip_mask = self.clip_mask_for(prim.clip_id());
-        self.canvas.emit_primitive(prim, clip_mask.as_ref(), None);
+        let clip_id = prim.clip_id();
+        self.ensure_clip_mask(clip_id);
+        let clip_mask = clip_id.and_then(|id| self.clip_cache.get(&id).and_then(|m| m.as_ref()));
+        self.canvas.emit_primitive(prim, clip_mask, None);
     }
 }
 
@@ -1455,16 +1459,7 @@ fn encode_tile_bytes(pixmap: &Pixmap, format: &str) -> Result<Vec<u8>, String> {
             .encode_png()
             .map_err(|e| format!("tile png encode failed: {e}"))
     } else {
-        let w = pixmap.width();
-        let h = pixmap.height();
-        let src = pixmap.data();
-        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for px in src.chunks_exact(4) {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-        }
-        crate::render::encode_rgb_jpeg(&rgb, w, h, 84)
+        crate::render::encode_rgba_jpeg(pixmap.data(), pixmap.width(), pixmap.height(), 84)
             .map_err(|e| format!("tile {e}"))
     }
 }
@@ -2628,6 +2623,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                         respect_stroke_alpha: true,
                         label_occ: None,
                         halo_rgb: (255, 255, 255),
+                        scratch_mask: None,
                         drawn: 0,
                         text_drawn: 0,
                     },

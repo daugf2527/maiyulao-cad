@@ -22,6 +22,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use std::f64::consts::{PI, TAU};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 use std::path::{Path, PathBuf};
 
 /// Security caps against image decompression bombs
@@ -36,6 +37,8 @@ pub struct DecodedRasterImage {
     pub height: u32,
     /// Premultiplied RGBA8 pixels (top-down row-major) ready for `tiny_skia::Pixmap::from_vec` / `PixmapRef::from_bytes`.
     pub rgba_premul: Vec<u8>,
+    /// Original JPEG bytes when source was JPEG (enables zero-reencode `/DCTDecode` PDF passthrough in `krilla`).
+    pub raw_jpeg: Option<Arc<[u8]>>,
     pub source_path: PathBuf,
 }
 
@@ -394,7 +397,7 @@ pub fn decode_raster_image_from_bytes(
         .decode()
         .map_err(|e| format!("failed to decode raster image {}: {e}", source_label.display()))?;
 
-    let rgba = dyn_img.to_rgba8();
+    let rgba = dyn_img.into_rgba8();
     let (actual_w, actual_h) = rgba.dimensions();
     let actual_pixels = (actual_w as u64).saturating_mul(actual_h as u64);
     if actual_w == 0 || actual_h == 0 || actual_pixels > MAX_RASTER_PIXELS {
@@ -423,10 +426,17 @@ pub fn decode_raster_image_from_bytes(
         }
     }
 
+    let raw_jpeg = if format == ImageFormat::Jpeg {
+        Some(Arc::<[u8]>::from(bytes))
+    } else {
+        None
+    };
+
     Ok(DecodedRasterImage {
         width: actual_w,
         height: actual_h,
         rgba_premul: buf,
+        raw_jpeg,
         source_path: source_label,
     })
 }

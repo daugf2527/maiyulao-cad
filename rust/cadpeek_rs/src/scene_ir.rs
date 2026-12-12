@@ -4891,6 +4891,9 @@ impl<'a> BuildCtx<'a> {
 
 /// Clip a closed polygon against one or more 2D clipping contours using `i_overlay 9.3`'s robust `i64`
 /// snap-rounded boolean engine, preserving ALL outer contours AND interior holes (`shape[1..]`).
+///
+/// Both subject and clip contours are normalized to CCW winding and evaluated with `FillRule::NonZero`
+/// so overlapping clip/WIPEOUT masks take their true geometric union instead of XOR-canceling.
 pub(crate) fn clip_polygon_shapes_by_contours(
     poly: &[[f64; 2]],
     clip_contours: &[Vec<[f64; 2]>],
@@ -4898,16 +4901,26 @@ pub(crate) fn clip_polygon_shapes_by_contours(
     if poly.len() < 3 || clip_contours.is_empty() {
         return Vec::new();
     }
-    let subj = vec![poly.to_vec()];
+    let mut subj_ring = poly.to_vec();
+    if contour_signed_area(&subj_ring) < 0.0 {
+        subj_ring.reverse();
+    }
+    let subj = vec![subj_ring];
     let clips: Vec<Vec<[f64; 2]>> = clip_contours
         .iter()
         .filter(|c| c.len() >= 3)
-        .cloned()
+        .map(|c| {
+            let mut ring = c.clone();
+            if contour_signed_area(&ring) < 0.0 {
+                ring.reverse();
+            }
+            ring
+        })
         .collect();
     if clips.is_empty() {
         return Vec::new();
     }
-    subj.overlay_as::<i64>(&clips, OverlayRule::Intersect, FillRule::EvenOdd)
+    subj.overlay_as::<i64>(&clips, OverlayRule::Intersect, FillRule::NonZero)
         .into_iter()
         .filter(|shape| shape.first().is_some_and(|outer| outer.len() >= 3))
         .collect()
@@ -4936,6 +4949,9 @@ pub(crate) fn clip_polygon_by_contour(
 
 /// Clip an open polyline against one or more 2D clipping contours using `i_overlay 9.3`'s native
 /// `FloatClip::clip_by_as::<i64>`.
+///
+/// Clip contours are normalized to CCW winding and evaluated with `FillRule::NonZero` so overlapping
+/// clip/WIPEOUT masks take their true geometric union instead of XOR-canceling.
 pub(crate) fn clip_open_polyline_by_contours(
     pts: &[[f64; 2]],
     clip_contours: &[Vec<[f64; 2]>],
@@ -4947,7 +4963,13 @@ pub(crate) fn clip_open_polyline_by_contours(
     let clips: Vec<Vec<[f64; 2]>> = clip_contours
         .iter()
         .filter(|c| c.len() >= 3)
-        .cloned()
+        .map(|c| {
+            let mut ring = c.clone();
+            if contour_signed_area(&ring) < 0.0 {
+                ring.reverse();
+            }
+            ring
+        })
         .collect();
     if clips.is_empty() {
         return Vec::new();
@@ -4956,7 +4978,7 @@ pub(crate) fn clip_open_polyline_by_contours(
         invert: false,
         boundary_included: true,
     };
-    subj.clip_by_as::<i64>(&clips, FillRule::EvenOdd, rule)
+    subj.clip_by_as::<i64>(&clips, FillRule::NonZero, rule)
         .into_iter()
         .filter(|chain| chain.len() >= 2)
         .collect()
@@ -11713,5 +11735,30 @@ mod tests {
         assert_eq!(merged.len(), 1);
         let merged_area: f64 = merged[0].iter().map(|r| contour_signed_area(r).abs()).sum();
         assert!((merged_area - 200.0).abs() < 1e-3);
+
+        // Overlapping WIPEOUT masks must union (NonZero), NOT XOR-cancel (EvenOdd)!
+        let poly = vec![[2.0, 2.0], [8.0, 2.0], [8.0, 8.0], [2.0, 8.0]]; // area = 36
+        let wipeout_a = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let wipeout_b = vec![[0.0, 0.0], [10.0, 10.0], [10.0, 0.0]]; // CW overlapping mask
+        let wipeout_c = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]; // exact duplicate overlap
+        let shapes = clip_polygon_shapes_by_contours(&poly, &[wipeout_a.clone(), wipeout_c.clone()]);
+        let covered: f64 = shapes
+            .iter()
+            .map(|s| {
+                let outer = contour_signed_area(&s[0]).abs();
+                let holes: f64 = s[1..].iter().map(|h| contour_signed_area(h).abs()).sum();
+                (outer - holes).max(0.0)
+            })
+            .sum();
+        assert!(
+            (covered - 36.0).abs() < 1e-3,
+            "two identical overlapping WIPEOUTs must cover full 36.0 (NonZero union), not XOR to 0; got {covered}"
+        );
+        let line_covered = clip_open_polyline_by_contours(&[[2.0, 5.0], [8.0, 5.0]], &[wipeout_a, wipeout_b, wipeout_c]);
+        let cov_len: f64 = line_covered.iter().map(|c| polyline_perimeter(c, false)).sum();
+        assert!(
+            (cov_len - 6.0).abs() < 1e-3,
+            "overlapping WIPEOUTs must cover full open segment length 6.0, got {cov_len}"
+        );
     }
 }

@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use acadrust::{CadDocument, EntityType};
+use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 
@@ -357,8 +358,18 @@ pub fn detect_exploded_stroke_text(
         };
     }
 
-    // Stage 2: Group glyph clusters into horizontal or vertical reading-line ROIs via RTree.
-    let glyph_tree = RTree::bulk_load(glyph_clusters.clone());
+    // Stage 2: Group glyph clusters into horizontal or vertical reading-line ROIs via lightweight RTree
+    // (avoids cloning each `GlyphCluster`'s heap-allocated `seg_indices: Vec<usize>`).
+    let glyph_nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = glyph_clusters
+        .iter()
+        .map(|g| {
+            GeomWithData::new(
+                Rectangle::from_corners([g.xmin, g.ymin], [g.xmax, g.ymax]),
+                g.idx,
+            )
+        })
+        .collect();
+    let glyph_tree = RTree::bulk_load(glyph_nodes);
     let mut g_visited = vec![false; glyph_clusters.len()];
     let mut rois: Vec<TextRoiBox> = Vec::new();
 
@@ -381,7 +392,8 @@ pub fn detect_exploded_stroke_text(
                 [g.xmin - search_pad, g.ymin - search_pad],
                 [g.xmax + search_pad, g.ymax + search_pad],
             );
-            for nbr in glyph_tree.locate_in_envelope_intersecting(env) {
+            for nbr_node in glyph_tree.locate_in_envelope_intersecting(env) {
+                let nbr = &glyph_clusters[nbr_node.data];
                 if g_visited[nbr.idx] {
                     continue;
                 }

@@ -12,7 +12,6 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{rot_xy, ProbeInfo};
-use acadrust::types::Transparency;
 use acadrust::{CadDocument, Color, Handle};
 use fontdue::{Font, FontSettings, Metrics};
 use serde::Serialize;
@@ -186,6 +185,7 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
         FontSettings {
             collection_index: idx,
             scale: 40.0,
+            load_substitutions: false,
             ..FontSettings::default()
         },
     )
@@ -195,6 +195,7 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
             FontSettings {
                 collection_index: 0,
                 scale: 40.0,
+                load_substitutions: false,
                 ..FontSettings::default()
             },
         )
@@ -281,14 +282,6 @@ fn light_stroke_adjust(rgb: (u8, u8, u8), aci_opt: Option<u8>) -> (u8, u8, u8) {
         ((rgb.1 as f64) * lo).round().clamp(0.0, 255.0) as u8,
         ((rgb.2 as f64) * lo).round().clamp(0.0, 255.0) as u8,
     )
-}
-
-#[inline]
-pub(crate) fn transparency_to_alpha_u8(t: Transparency) -> u8 {
-    match t {
-        Transparency::Explicit(val) => 255u8.saturating_sub(val).max(16),
-        _ => 255,
-    }
 }
 
 fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
@@ -1424,6 +1417,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) respect_stroke_alpha: bool,
     pub(crate) label_occ: Option<(Vec<u8>, usize, usize)>,
     pub(crate) halo_rgb: (u8, u8, u8),
+    pub(crate) scratch_mask: Option<Mask>,
     pub(crate) drawn: usize,
     pub(crate) text_drawn: usize,
 }
@@ -1499,6 +1493,18 @@ pub(crate) fn encode_rgb_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result
     enc.encode(rgb, w, h, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("jpeg encode failed: {e}"))?;
     Ok(buf)
+}
+
+/// RGBA8 -> JPEG encoder (note: `image 0.25` `JpegEncoder` rejects `ExtendedColorType::Rgba8` at runtime,
+/// so we pack RGB8 cleanly in a single shared helper for both `render.rs` and `tiles.rs`).
+pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    encode_rgb_jpeg(&rgb, w, h, quality)
 }
 
 impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
@@ -1627,8 +1633,16 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             let Some(bpath) = bpb.finish() else {
                 return;
             };
-            let Some(mut hmask) = Mask::new(self.pixmap.width(), self.pixmap.height()) else {
-                return;
+            let (pw, ph) = (self.pixmap.width(), self.pixmap.height());
+            let mut hmask = match self.scratch_mask.take() {
+                Some(mut m) if m.width() == pw && m.height() == ph => {
+                    m.clear();
+                    m
+                }
+                _ => match Mask::new(pw, ph) {
+                    Some(m) => m,
+                    None => return,
+                },
             };
             let sk_rule = match rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,
@@ -1637,7 +1651,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             hmask.fill_path(&bpath, sk_rule, true, Transform::identity());
             if let Some(outer) = outer_mask {
                 for (m, &o) in hmask.data_mut().iter_mut().zip(outer.data().iter()) {
-                    *m = ((*m as u16 * o as u16) / 255) as u8;
+                    *m = ((*m as u16 * o as u16 + 127) / 255) as u8;
                 }
             }
             Some(hmask)
@@ -1684,6 +1698,9 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                     self.drawn += 1;
                 }
             }
+        }
+        if let Some(hmask) = local_hatch_mask {
+            self.scratch_mask = Some(hmask);
         }
     }
 
@@ -1910,11 +1927,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
         };
         for (i, &ch) in chars.iter().enumerate() {
-            let (m, _) = self
-                .glyph_cache
-                .entry((ch, quant_h))
-                .or_insert_with(|| font.rasterize(ch, quant_h as f32));
-            total_w += cad_adv(i, ch, m.advance_width);
+            let adv = if let Some((m, _)) = self.glyph_cache.get(&(ch, quant_h)) {
+                m.advance_width
+            } else {
+                font.metrics(ch, quant_h as f32).advance_width
+            };
+            total_w += cad_adv(i, ch, adv);
         }
 
         let mut pen_x = -total_w * align_x;
@@ -1967,6 +1985,12 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             }
         }
 
+        for &ch in &chars {
+            self.glyph_cache
+                .entry((ch, quant_h))
+                .or_insert_with(|| font.rasterize(ch, quant_h as f32));
+        }
+
         let use_halo = self.label_occ.is_some();
         let halo_rgb = self.halo_rgb;
         let transparent_bg = self.transparent_bg;
@@ -2003,7 +2027,6 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             let ix = sx.round() as i32;
                             let iy = sy.round() as i32;
                             let a = ((cov as u32) * 215) / 255;
-                            let inv = 255 - a;
                             for &(dx, dy) in &[
                                 (-1, 0),
                                 (1, 0),
@@ -2017,16 +2040,36 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                                 let nx = ix + dx;
                                 let ny = iy + dy;
                                 if nx >= 0 && nx < w && ny >= 0 && ny < h {
+                                    let pidx = (ny as usize) * (w as usize) + (nx as usize);
+                                    let eff_a = if let Some(cd) = clip_data {
+                                        let cm = cd[pidx] as u32;
+                                        if cm == 0 {
+                                            continue;
+                                        }
+                                        (a * cm) / 255
+                                    } else {
+                                        a
+                                    };
+                                    let eff_inv = 255 - eff_a;
                                     let idx = (ny as usize) * stride + (nx as usize) * 4;
                                     let dr = data[idx] as u32;
                                     let dg = data[idx + 1] as u32;
                                     let db = data[idx + 2] as u32;
-                                    data[idx] = ((halo_rgb.0 as u32 * a + dr * inv) / 255) as u8;
-                                    data[idx + 1] =
-                                        ((halo_rgb.1 as u32 * a + dg * inv) / 255) as u8;
-                                    data[idx + 2] =
-                                        ((halo_rgb.2 as u32 * a + db * inv) / 255) as u8;
-                                    data[idx + 3] = 255;
+                                    if transparent_bg {
+                                        let da = data[idx + 3] as u32;
+                                        let out_a = eff_a + (da * eff_inv + 127) / 255;
+                                        data[idx] = ((halo_rgb.0 as u32 * eff_a + dr * eff_inv + 127) / 255).min(255) as u8;
+                                        data[idx + 1] = ((halo_rgb.1 as u32 * eff_a + dg * eff_inv + 127) / 255).min(255) as u8;
+                                        data[idx + 2] = ((halo_rgb.2 as u32 * eff_a + db * eff_inv + 127) / 255).min(255) as u8;
+                                        data[idx + 3] = out_a.min(255) as u8;
+                                    } else {
+                                        data[idx] = ((halo_rgb.0 as u32 * eff_a + dr * eff_inv) / 255) as u8;
+                                        data[idx + 1] =
+                                            ((halo_rgb.1 as u32 * eff_a + dg * eff_inv) / 255) as u8;
+                                        data[idx + 2] =
+                                            ((halo_rgb.2 as u32 * eff_a + db * eff_inv) / 255) as u8;
+                                        data[idx + 3] = 255;
+                                    }
                                 }
                             }
                         }
@@ -2558,6 +2601,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 respect_stroke_alpha: false,
                 label_occ,
                 halo_rgb,
+                scratch_mask: None,
                 drawn: 0,
                 text_drawn: 0,
             },
@@ -2732,26 +2776,18 @@ fn encode_pixmap_jpeg(pixmap: &Pixmap, out_path: &Path, max_kb: usize) -> Result
         }
     }
     if max_bytes > 0 && best.len() > max_bytes && w >= 64 && h >= 64 {
-        // Gentle 0.75x bilinear/nearest downsample fallback if dense vector CAD exceeds max_kb at q=22
-        let nw = (((w as f64) * 0.75).round() as usize).max(32);
-        let nh = (((h as f64) * 0.75).round() as usize).max(32);
-        let mut ds = Vec::with_capacity(nw * nh * 3);
-        let ww = w as usize;
-        let hh = h as usize;
-        for ny in 0..nh {
-            let sy = (ny * hh / nh).min(hh - 1);
-            for nx in 0..nw {
-                let sx = (nx * ww / nw).min(ww - 1);
-                let idx = (sy * ww + sx) * 3;
-                ds.extend_from_slice(&rgb[idx..idx + 3]);
-            }
-        }
-        out_w = nw as u32;
-        out_h = nh as u32;
-        for &q in &[56u8, 44, 32, 24] {
-            best = encode_rgb_jpeg(&ds, out_w, out_h, q)?;
-            if best.len() <= max_bytes {
-                break;
+        // Gentle 0.75x bilinear (`FilterType::Triangle`) downsample preserves 1px CAD hairlines.
+        let nw = (((w as f64) * 0.75).round() as u32).max(32);
+        let nh = (((h as f64) * 0.75).round() as u32).max(32);
+        if let Some(img) = image::RgbImage::from_raw(w, h, rgb) {
+            let resized = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+            out_w = nw;
+            out_h = nh;
+            for &q in &[56u8, 44, 32, 24] {
+                best = encode_rgb_jpeg(resized.as_raw(), out_w, out_h, q)?;
+                if best.len() <= max_bytes {
+                    break;
+                }
             }
         }
     }
@@ -3228,5 +3264,22 @@ mod tests {
         );
         assert!(outcome.drawn_primitives >= 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fontdue_0x80_0x100_engineering_symbols_regression_issue_169() {
+        // Guard against `fontdue #169` (wrong glyphs returned for U+0080..U+0100 on certain TTC cmap tables).
+        if let Some(font) = load_font(None) {
+            for ch in ['\u{00B0}', '\u{00B1}', '\u{00B2}', '\u{00B3}', '\u{00D7}', '\u{00D8}'] {
+                let gid = font.lookup_glyph_index(ch);
+                assert!(gid != 0, "system font missing glyph for U+{:04X} ('{ch}')", ch as u32);
+                let (m, bmp) = font.rasterize(ch, 24.0);
+                assert!(
+                    m.advance_width > 0.0 && m.width > 0 && m.height > 0 && bmp.iter().any(|&v| v > 0),
+                    "U+{:04X} ('{ch}') rasterized empty",
+                    ch as u32
+                );
+            }
+        }
     }
 }

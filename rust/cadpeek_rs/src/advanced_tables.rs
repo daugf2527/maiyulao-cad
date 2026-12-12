@@ -10,7 +10,7 @@ use crate::{
 };
 use acadrust::entities::OleObjectType;
 use acadrust::{CadDocument, Entity, EntityType};
-use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, Xlsb, Xlsx};
+use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, XlsOptions, Xlsb, Xlsx};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
 use serde::Serialize;
@@ -1208,6 +1208,7 @@ fn dims_to_merges(dims: &[Dimensions]) -> Vec<[usize; 4]> {
 struct ZipPreflight {
     has_root_rels: bool,
     has_workbook_xml: bool,
+    has_workbook_bin: bool,
     has_workbook_rels: bool,
     worksheet_paths: Vec<String>,
     active_tab: usize,
@@ -1263,21 +1264,33 @@ fn preflight_ooxml_zip(zip_bytes: &[u8]) -> Option<ZipPreflight> {
     let mut total_uncomp: u64 = 0;
     let mut has_root_rels = false;
     let mut has_workbook_xml = false;
+    let mut has_workbook_bin = false;
     let mut has_workbook_rels = false;
     let mut workbook_idx: Option<usize> = None;
     let mut worksheet_paths: Vec<String> = Vec::new();
 
     for i in 0..archive.len() {
-        let f = archive.by_index_raw(i).ok()?;
-        let sz = f.size();
+        let (sz, raw_name) = {
+            let f = archive.by_index_raw(i).ok()?;
+            let sz = f.size();
+            let nm = f.name().ok().map(|s| s.to_string());
+            (sz, nm)
+        };
         if sz as usize > MAX_ZIP_UNCOMPRESSED {
             return None;
         }
-        total_uncomp = total_uncomp.saturating_add(sz);
-        if total_uncomp as usize > MAX_ZIP_UNCOMPRESSED {
-            return None;
+        // Verify actual inflated byte count (do not trust spoofable Central Directory `f.size()`).
+        {
+            let mut f = archive.by_index(i).ok()?;
+            let rem = (MAX_ZIP_UNCOMPRESSED as u64).saturating_sub(total_uncomp);
+            let mut limited = (&mut f).take(rem.saturating_add(1));
+            let actual = std::io::copy(&mut limited, &mut std::io::sink()).ok()?;
+            if actual > rem {
+                return None;
+            }
+            total_uncomp = total_uncomp.saturating_add(actual);
         }
-        let Ok(raw_name) = f.name() else {
+        let Some(raw_name) = raw_name else {
             continue;
         };
         let name = raw_name.replace('\\', "/");
@@ -1287,6 +1300,8 @@ fn preflight_ooxml_zip(zip_bytes: &[u8]) -> Option<ZipPreflight> {
         } else if lower == "xl/workbook.xml" {
             has_workbook_xml = true;
             workbook_idx = Some(i);
+        } else if lower == "xl/workbook.bin" {
+            has_workbook_bin = true;
         } else if lower == "xl/_rels/workbook.xml.rels" {
             has_workbook_rels = true;
         } else if lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml") {
@@ -1304,6 +1319,7 @@ fn preflight_ooxml_zip(zip_bytes: &[u8]) -> Option<ZipPreflight> {
     Some(ZipPreflight {
         has_root_rels,
         has_workbook_xml,
+        has_workbook_bin,
         has_workbook_rels,
         worksheet_paths,
         active_tab,
@@ -1517,22 +1533,107 @@ fn parse_xlsb_workbook_with_calamine(
     )
 }
 
+/// Workaround for `calamine #862/#865`: strip XML namespace prefixes (e.g. `<ns0:Relationship>`)
+/// from `xl/_rels/workbook.bin.rels` if `calamine::Xlsb::new` failed to open a valid `.xlsb` package.
+fn strip_xlsb_rels_namespace_prefix(zip_bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut src = ZipArchive::new(Cursor::new(zip_bytes)).ok()?;
+    let mut rels_idx: Option<usize> = None;
+    for i in 0..src.len() {
+        if let Ok(f) = src.by_index_raw(i) {
+            if let Ok(nm) = f.name() {
+                if nm.replace('\\', "/").eq_ignore_ascii_case("xl/_rels/workbook.bin.rels") {
+                    rels_idx = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+    let idx = rels_idx?;
+    let raw_rels = read_zip_entry_capped(&mut src, idx, 4 * 1024 * 1024)?;
+    let rels_str = std::str::from_utf8(&raw_rels).ok()?;
+    if !rels_str.contains(":Relationship") {
+        return None;
+    }
+    // Re-serialize only `xl/_rels/workbook.bin.rels` with unprefixed `<Relationships><Relationship .../></Relationships>`.
+    let mut reader = XmlReader::from_str(rels_str);
+    let mut rewritten = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    let mut buf = Vec::new();
+    let mut count = 0usize;
+    loop {
+        buf.clear();
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) | Ok(XmlEvent::Empty(ref e))
+                if e.local_name().as_ref().eq_ignore_ascii_case("Relationship") =>
+            {
+                rewritten.push_str("<Relationship");
+                for attr in e.attributes().flatten() {
+                    let local = attr.key.local_name();
+                    let k: &str = local.as_ref();
+                    let v: &str = attr.value.as_ref();
+                    rewritten.push(' ');
+                    rewritten.push_str(k);
+                    rewritten.push_str("=\"");
+                    rewritten.push_str(v);
+                    rewritten.push('"');
+                }
+                rewritten.push_str("/>");
+                count += 1;
+            }
+            Ok(XmlEvent::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    rewritten.push_str("</Relationships>");
+
+    let mut out_buf = Cursor::new(Vec::with_capacity(zip_bytes.len() + 256));
+    let mut dst = ZipWriter::new(&mut out_buf);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for i in 0..src.len() {
+        if i == idx {
+            let name = src.by_index_raw(i).ok()?.name().ok()?.into_owned();
+            dst.start_file(name, opts).ok()?;
+            dst.write_all(rewritten.as_bytes()).ok()?;
+        } else {
+            let f = src.by_index_raw(i).ok()?;
+            dst.raw_copy_file(f).ok()?;
+        }
+    }
+    dst.finish().ok()?;
+    Some(out_buf.into_inner())
+}
+
 fn parse_xlsx_sheets_with_merges(
     zip_bytes: &[u8],
 ) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> {
     let Some(pf) = preflight_ooxml_zip(zip_bytes) else {
         return Vec::new();
     };
-    // Fast path: full OOXML zip opened directly by calamine
+    // Fast path 1: full `.xlsx` OOXML zip opened directly by calamine
     if pf.has_root_rels && pf.has_workbook_xml {
         if let Some(sheets) = parse_xlsx_workbook_with_calamine(zip_bytes, pf.active_tab) {
             if !sheets.is_empty() {
                 return sheets;
             }
         }
+    }
+    // Fast path 2: full `.xlsb` binary OOXML zip (`xl/workbook.bin`) opened directly by calamine
+    if pf.has_root_rels && pf.has_workbook_bin {
         if let Some(sheets) = parse_xlsb_workbook_with_calamine(zip_bytes) {
             if !sheets.is_empty() {
                 return sheets;
+            }
+        }
+        // Fallback for `calamine #862`: namespace-prefixed `<ns0:Relationship>` in `workbook.bin.rels`
+        if let Some(fixed) = strip_xlsb_rels_namespace_prefix(zip_bytes) {
+            if let Some(sheets) = parse_xlsb_workbook_with_calamine(&fixed) {
+                if !sheets.is_empty() {
+                    return sheets;
+                }
             }
         }
     }
@@ -1686,7 +1787,10 @@ fn parse_xls_cfb_with_calamine(
     data: &[u8],
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Vec<ExtractedSheet> {
-    let Ok(mut wb): Result<Xls<_>, _> = Xls::new(Cursor::new(data)) else {
+    // Enforce hard OOM cell ceiling INSIDE `calamine::Xls::new_with_options` (default is 100M cells!).
+    let mut opts = XlsOptions::default();
+    opts.max_cells = MAX_CALAMINE_CELLS_SCANNED;
+    let Ok(mut wb): Result<Xls<_>, _> = Xls::new_with_options(Cursor::new(data), opts) else {
         return Vec::new();
     };
     let sheets_meta: Vec<(String, bool)> = wb
@@ -1872,13 +1976,30 @@ fn parse_docx_zip(zip_bytes: &[u8]) -> Vec<(String, Vec<Vec<String>>)> {
             },
             Ok(XmlEvent::Text(ref e)) if in_t => {
                 let raw = e.xml10_content();
-                let t = quick_xml::escape::unescape(&raw)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| raw.into_owned());
                 if in_tc {
-                    cur_cell.push_str(&t);
+                    cur_cell.push_str(&raw);
                 } else if in_p {
-                    cur_para.push_str(&t);
+                    cur_para.push_str(&raw);
+                }
+            }
+            Ok(XmlEvent::GeneralRef(ref e)) if in_t => {
+                // quick-xml 0.42 emits `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#...;`
+                // as separate `Event::GeneralRef` events rather than inside `Event::Text`.
+                let resolved = match e.resolve_char_ref() {
+                    Ok(Some(ch)) => ch.to_string(),
+                    _ => match e.xml10_content().as_ref() {
+                        "amp" => "&".to_string(),
+                        "lt" => "<".to_string(),
+                        "gt" => ">".to_string(),
+                        "quot" => "\"".to_string(),
+                        "apos" => "'".to_string(),
+                        other => format!("&{other};"),
+                    },
+                };
+                if in_tc {
+                    cur_cell.push_str(&resolved);
+                } else if in_p {
+                    cur_para.push_str(&resolved);
                 }
             }
             Ok(XmlEvent::End(ref e)) => match e.local_name().as_ref() {
@@ -3309,5 +3430,34 @@ mod tests {
         assert_eq!(parsed_org.texts.len(), 1);
         assert!((parsed_org.texts[0].1[0] - 30.0).abs() < 1e-6);
         assert!((parsed_org.texts[0].1[1] - (-20.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_docx_general_ref_entities_and_xlsb_preflight() {
+        // 1. quick-xml 0.42 emits `&amp;`, `&lt;`, `&quot;`, `&#x00B0;` as `Event::GeneralRef`.
+        let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>A&amp;B &lt;= 5 &quot;GB/T&quot; 90&#x00B0;</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#;
+        let docx_zip = build_zip(&[("word/document.xml", doc_xml.as_slice())]);
+        let tables = parse_docx_zip(&docx_zip);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].1[0][0], "A&B <= 5 \"GB/T\" 90\u{00B0}");
+
+        // 2. `.xlsb` preflight must detect `xl/workbook.bin` (previously dead code).
+        let xlsb_zip = build_zip(&[
+            ("_rels/.rels", b"<Relationships/>".as_slice()),
+            ("xl/workbook.bin", b"dummy".as_slice()),
+        ]);
+        let pf = preflight_ooxml_zip(&xlsb_zip).expect("xlsb zip preflight");
+        assert!(pf.has_root_rels);
+        assert!(!pf.has_workbook_xml);
+        assert!(pf.has_workbook_bin);
     }
 }
