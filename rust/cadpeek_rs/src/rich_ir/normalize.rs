@@ -767,6 +767,9 @@ struct RichBuildCtx<'a> {
     /// scales linetype dash lengths in AutoCAD.
     vp_lt_scale: f64,
     vp_frozen_layers: HashSet<String>,
+    /// Per-viewport layer property overrides (`ADSK_XREC_LAYER_{COLOR,ALPHA,LINEWT,LINETYPE}_OVR`),
+    /// populated while traversing a PaperSpace viewport and cleared afterward.
+    vp_layer_overrides: HashMap<String, LayerState>,
     parent_alpha: u8,
     layer_filter: Option<HashSet<String>>,
     raster_cache: HashMap<PathBuf, Option<Arc<raster_vpclip::DecodedRasterImage>>>,
@@ -833,8 +836,9 @@ impl<'a> RichBuildCtx<'a> {
         }
         if raw.is_empty() || raw == "bylayer" {
             return self
-                .layer_states
+                .vp_layer_overrides
                 .get(eff_layer_lower)
+                .or_else(|| self.layer_states.get(eff_layer_lower))
                 .map(|ls| ls.linetype.to_ascii_lowercase())
                 .unwrap_or_else(|| "continuous".to_string());
         }
@@ -1889,15 +1893,20 @@ impl<'a> RichBuildCtx<'a> {
             return;
         }
 
-        let eff_color = resolve_entity_color(c.color, &eff_layer_lower, self.layer_states, parent_color);
-        let lw_mm_x100 = resolve_lineweight_mm_x100(c.line_weight, &eff_layer_lower, self.layer_states);
+        let eff_layer_states = if self.vp_layer_overrides.is_empty() {
+            self.layer_states
+        } else {
+            &self.vp_layer_overrides
+        };
+        let eff_color = resolve_entity_color(c.color, &eff_layer_lower, eff_layer_states, parent_color);
+        let lw_mm_x100 = resolve_lineweight_mm_x100(c.line_weight, &eff_layer_lower, eff_layer_states);
         let mat_scale = mat.scale_est().max(1e-9);
         let px_scale = self.px_per_unit * mat_scale;
         let lt_name = self.resolve_entity_linetype_name(e, &eff_layer_lower, parent_lt);
         let alpha_u8 = resolve_entity_alpha(
             c.transparency,
             &eff_layer_lower,
-            self.layer_states,
+            eff_layer_states,
             self.parent_alpha,
         );
         // AutoCAD spec: entity linetype scale multiplies `$LTSCALE` (and PaperSpace viewport
@@ -4132,6 +4141,7 @@ pub fn build_rich_scene_ir_prepared<'a>(
         global_lt_scale,
         vp_lt_scale: 1.0,
         vp_frozen_layers: HashSet::new(),
+        vp_layer_overrides: HashMap::new(),
         parent_alpha: 255,
         layer_filter: opts.layer_filter.as_ref().and_then(|s| {
             let norm: HashSet<String> = s
@@ -4235,6 +4245,102 @@ pub fn build_rich_scene_ir_prepared<'a>(
                     ctx.vp_frozen_layers.insert(lname.to_ascii_lowercase());
                 }
             }
+            // Populate per-viewport layer property overrides (`ADSK_XREC_LAYER_*_OVR`) via `acadrust`
+            // and per-viewport annotation scale (`ASDK_XREC_ANNOTATION_SCALE_INFO`).
+            ctx.vp_layer_overrides.clear();
+            let vp_h = vpe.common.handle;
+            if !vp_h.is_null() {
+                let mut any_ovr = false;
+                let mut cloned_layers: Option<HashMap<String, LayerState>> = None;
+                for (lname_lower, base_ls) in ctx.layer_states.iter() {
+                    if base_ls.handle.is_null() {
+                        continue;
+                    }
+                    let color_ovr = doc
+                        .layer_viewport_overrides(
+                            base_ls.handle,
+                            acadrust::objects::KnownXRecordKind::LayerViewportColorOverride,
+                        )
+                        .into_iter()
+                        .find(|(h, _)| *h == vp_h)
+                        .and_then(|(_, v)| v.as_i32());
+                    let alpha_ovr = doc
+                        .layer_viewport_overrides(
+                            base_ls.handle,
+                            acadrust::objects::KnownXRecordKind::LayerViewportAlphaOverride,
+                        )
+                        .into_iter()
+                        .find(|(h, _)| *h == vp_h)
+                        .and_then(|(_, v)| v.as_i32());
+                    let lw_ovr = doc
+                        .layer_viewport_overrides(
+                            base_ls.handle,
+                            acadrust::objects::KnownXRecordKind::LayerViewportLineweightOverride,
+                        )
+                        .into_iter()
+                        .find(|(h, _)| *h == vp_h)
+                        .and_then(|(_, v)| v.as_i32());
+                    let lt_ovr = doc
+                        .layer_viewport_overrides(
+                            base_ls.handle,
+                            acadrust::objects::KnownXRecordKind::LayerViewportLinetypeOverride,
+                        )
+                        .into_iter()
+                        .find(|(h, _)| *h == vp_h)
+                        .and_then(|(_, v)| v.as_handle())
+                        .and_then(|lth| ctx.lt_by_handle.get(&lth).cloned());
+                    if color_ovr.is_some() || alpha_ovr.is_some() || lw_ovr.is_some() || lt_ovr.is_some() {
+                        any_ovr = true;
+                        let map = cloned_layers.get_or_insert_with(|| ctx.layer_states.clone());
+                        if let Some(entry) = map.get_mut(lname_lower) {
+                            if let Some(cv) = color_ovr {
+                                match Color::from_true_color_value(cv) {
+                                    Color::Rgb { r, g, b } => entry.true_color = Some((r, g, b)),
+                                    other => {
+                                        if let Some(idx) = other.index() {
+                                            entry.true_color = None;
+                                            entry.aci = idx;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(av) = alpha_ovr {
+                                if let acadrust::types::Transparency::Explicit(val) =
+                                    acadrust::types::Transparency::from_alpha_value(av as u32)
+                                {
+                                    entry.transparency_alpha = 255u8.saturating_sub(val).max(16);
+                                }
+                            }
+                            if let Some(lwv) = lw_ovr {
+                                if let Some(mm) = LineWeight::from_value(lwv as i16)
+                                    .millimeters()
+                                    .filter(|&v| v > 0.0)
+                                {
+                                    entry.lineweight_mm = Some(mm);
+                                }
+                            }
+                            if let Some(lt_name) = lt_ovr {
+                                entry.linetype = lt_name;
+                            }
+                        }
+                    }
+                }
+                if any_ovr {
+                    if let Some(map) = cloned_layers {
+                        ctx.vp_layer_overrides = map;
+                    }
+                }
+            }
+            let old_anno_scale = ctx.anno_active_scale_name.clone();
+            if !vp_h.is_null() {
+                if let Some(sc_h) = doc.viewport_annotation_scale(vp_h) {
+                    if let Some(acadrust::objects::ObjectType::Scale(sc)) = doc.objects.get(&sc_h) {
+                        if !sc.name.trim().is_empty() {
+                            ctx.anno_active_scale_name = sc.name.clone();
+                        }
+                    }
+                }
+            }
             let vp_mat = viewport_model_to_paper_mat(vpe);
             let vp_cam = explode_bridge::OrthoCamera3D::from_viewport(vpe);
             let old_subpixel = ctx.subpixel_cull;
@@ -4267,6 +4373,8 @@ pub fn build_rich_scene_ir_prepared<'a>(
             ctx.subpixel_cull = old_subpixel;
             ctx.mega_guard = old_mega;
             ctx.vp_lt_scale = old_vp_lt_scale;
+            ctx.anno_active_scale_name = old_anno_scale;
+            ctx.vp_layer_overrides.clear();
             ctx.vp_frozen_layers.clear();
         }
     }

@@ -807,7 +807,9 @@ const MEASURE_ARGS: &[ArgSpec] = &[
 
 const RENDER_ARGS: &[ArgSpec] = &[
     pos("file", ArgType::Path, true, "Path to .dwg or .dxf file"),
-    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output path (.jpg/.png/.pdf/.svg, or directory when split_frames=true or tiles=true)"),
+    flg("out", "--out", Some("-o"), ArgType::Path, true, None, &[], "Output path (.jpg/.png/.pdf/.svg/.glb, or directory when split_frames=true or tiles=true)"),
+    flg("preview", "--preview", None, ArgType::Boolean, false, Some("false"), &[], "Extract embedded native DWG preview thumbnail (0ms, zero rendering) directly to --out"),
+    flg("chord_tol", "--chord-tol", None, ArgType::Number, false, None, &[], "Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)"),
     ARG_LAYOUT,
     ARG_BBOX,
     ARG_NORM,

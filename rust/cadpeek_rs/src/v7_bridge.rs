@@ -16,8 +16,8 @@ use acadrust::{CadDocument, EntityType};
 use cad_enablers::{
     decode_document_custom_entities, default_enabler_registry, document_anno_all_visible,
     document_annotation_scale, evaluate_document_fields, extract_all_dynamic_blocks,
-    extract_underlays_and_gis, group_dynamic_bom_variants, inspect_vertical_classes,
-    list_document_scales, run_db_integrity_audit, run_smart_block_count,
+    extract_document_upstream_metadata, extract_underlays_and_gis, group_dynamic_bom_variants,
+    inspect_vertical_classes, list_document_scales, run_db_integrity_audit, run_smart_block_count,
     run_smart_block_count_in_area,
 };
 use cad_plugin_api::{
@@ -1610,6 +1610,16 @@ pub fn attach_inspect_native_enrichments_with_opts(
         if !states.is_empty() {
             if let Ok(v) = serde_json::to_value(&states) {
                 ins_obj.insert("layer_states".into(), v);
+            }
+        }
+    }
+
+    // 4. Native upstream metadata: DWG preview thumbnail, FileDepList, Groups, MCAD AssocVariable/Constraints, Solid3D CSG history
+    if wants("upstream_metadata") {
+        let meta = extract_document_upstream_metadata(doc);
+        if !meta.is_empty() {
+            if let Ok(v) = serde_json::to_value(&meta) {
+                ins_obj.insert("upstream_metadata".into(), v);
             }
         }
     }

@@ -1512,10 +1512,16 @@ fn render_prepared_into_pdf_doc<'a>(
         font_scan.map(|(_, s)| s),
     );
 
-    let mut page = pdf_doc.start_page_with(
-        PageSettings::from_wh(vp.width_pt, vp.height_pt)
-            .ok_or_else(|| "Invalid PDF page size".to_string())?,
-    );
+    let mut page_settings = PageSettings::from_wh(vp.width_pt, vp.height_pt)
+        .ok_or_else(|| "Invalid PDF page size".to_string())?;
+    if !label.trim().is_empty() {
+        page_settings = page_settings.with_page_label(krilla::page::PageLabel::new(
+            None,
+            Some(label.to_string()),
+            None,
+        ));
+    }
+    let mut page = pdf_doc.start_page_with(page_settings);
     let mut surface = page.surface();
 
     // Background fill
@@ -1695,6 +1701,17 @@ pub fn export_pdf_impl_with_layers(
         enable_tagging: false,
         ..Default::default()
     });
+    let pdf_title = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CAD Drawing")
+        .to_string();
+    pdf_doc.set_metadata(
+        krilla::metadata::Metadata::new()
+            .title(pdf_title)
+            .creator("maiyulao-cad".to_string())
+            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
+    );
     let mut pages = Vec::new();
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
@@ -1841,6 +1858,17 @@ pub fn export_pdf_frames(
         enable_tagging: false,
         ..Default::default()
     });
+    let pdf_title = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CAD Drawing")
+        .to_string();
+    pdf_doc.set_metadata(
+        krilla::metadata::Metadata::new()
+            .title(pdf_title)
+            .creator("maiyulao-cad".to_string())
+            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
+    );
     let mut pages = Vec::with_capacity(frames.len());
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
@@ -1924,6 +1952,17 @@ pub fn export_diff_redline_pdf(
         enable_tagging: false,
         ..Default::default()
     });
+    let pdf_title = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("CAD Drawing")
+        .to_string();
+    pdf_doc.set_metadata(
+        krilla::metadata::Metadata::new()
+            .title(pdf_title)
+            .creator("maiyulao-cad".to_string())
+            .producer(format!("maiyulao-cad {} + krilla", crate::CORE_VERSION)),
+    );
     let mut layer_names: Vec<String> = Vec::new();
     let mut layer_map: HashMap<String, usize> = HashMap::new();
     let info = render_prepared_into_pdf_doc(

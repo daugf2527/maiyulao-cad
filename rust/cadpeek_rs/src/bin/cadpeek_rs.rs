@@ -301,9 +301,15 @@ struct SvgArgs {
 struct RenderArgs {
     /// Path to .dwg or .dxf file
     file: String,
-    /// Output path (.jpg/.png/.pdf/.svg, or directory when --split-frames or --tiles is set)
+    /// Output path (.jpg/.png/.pdf/.svg/.glb, or directory when --split-frames or --tiles is set)
     #[arg(short = 'o', long = "out")]
     out: String,
+    /// Extract the embedded native DWG preview thumbnail (0ms, zero rendering) directly to --out
+    #[arg(long)]
+    preview: bool,
+    /// Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)
+    #[arg(long)]
+    chord_tol: Option<f64>,
     /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
     #[arg(long, default_value = "auto")]
     layout: String,
@@ -3824,6 +3830,8 @@ fn run() -> Result<(), String> {
             let RenderArgs {
                 file,
                 out,
+                preview,
+                chord_tol,
                 layout,
                 bbox,
                 norm,
@@ -3857,7 +3865,17 @@ fn run() -> Result<(), String> {
             let v7_ctx = Some((source_file.as_deref(), &pack));
             let layers = parse_csv_list(&layer);
             let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-            if tiles {
+            if preview {
+                let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
+                if json {
+                    let mut val = serde_json::to_value(&res)
+                        .map_err(|e| format!("Failed serializing preview outcome: {e}"))?;
+                    finalize_render_json(&mut val, &file, v7_ctx);
+                    print_json_pretty(&val)?;
+                } else {
+                    println!("Preview extracted [{}]: {} ({:.2} KB)", res.format, res.out_path, res.size_kb);
+                }
+            } else if tiles {
                 execute_tile_cmd(
                     &file,
                     &out,
@@ -3921,6 +3939,25 @@ fn run() -> Result<(), String> {
                     .and_then(|e| e.to_str())
                     .map(|e| e.to_ascii_lowercase());
                 match ext.as_deref() {
+                    Some("glb") => {
+                        let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
+                            &file,
+                            &out,
+                            chord_tol,
+                            None,
+                        )?;
+                        if json {
+                            let mut val = serde_json::to_value(&res)
+                                .map_err(|e| format!("Failed serializing GLB outcome: {e}"))?;
+                            finalize_render_json(&mut val, &file, v7_ctx);
+                            print_json_pretty(&val)?;
+                        } else {
+                            println!(
+                                "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
+                                res.out_path, res.size_kb, res.triangle_count, res.vertex_count, res.source_unit
+                            );
+                        }
+                    }
                     Some("pdf") => execute_pdf_cmd(
                         &file,
                         &out,

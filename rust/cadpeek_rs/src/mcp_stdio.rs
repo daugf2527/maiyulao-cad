@@ -1939,7 +1939,14 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
         v7_bridge::resolve_rule_pack(Path::new(file), context_arg.as_deref(), save_context)?;
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
-    let (mut val, img_bytes) = if opt_bool(args, "tiles", false) {
+    let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
+        let out = req_str(args, "out")?;
+        let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
+        (
+            serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+            None,
+        )
+    } else if opt_bool(args, "tiles", false) {
         let out_dir = opt_str(args, "out")
             .or_else(|| opt_str(args, "out_dir"))
             .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
@@ -1953,6 +1960,20 @@ fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         match ext.as_deref() {
+            Some("glb") => {
+                let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
+                let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
+                let res = crate::rich_ir::explode_bridge::export_document_glb_file(
+                    file,
+                    out,
+                    chord_tol,
+                    close_gaps,
+                )?;
+                (
+                    serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+                    None,
+                )
+            }
             Some("pdf") => (tool_cad_pdf(args)?, None),
             Some("svg") => (tool_cad_svg(args)?, None),
             _ => tool_cad_crop(args)?,

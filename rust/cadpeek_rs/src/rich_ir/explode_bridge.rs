@@ -783,17 +783,151 @@ pub fn project_exploded_entity_2d(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GlbExportOutcome {
+    pub ok: bool,
+    pub out_path: String,
+    pub size_kb: f64,
+    pub source_unit: String,
+    pub insunits: i16,
+    pub triangle_count: usize,
+    pub vertex_count: usize,
+    pub materials_count: usize,
+    pub degenerate_triangles: usize,
+    pub skipped_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bbox_mm: Option<([f64; 3], [f64; 3])>,
+}
+
 /// Export all 3D solids, meshes, and compiled geometry in `doc` to a binary glTF 2.0 (`.glb`)
-/// buffer using upstream `acadrust::io::export::gltf::export_document` (`features = ["export"]`).
-#[allow(dead_code)]
-pub fn export_document_glb(doc: &CadDocument) -> Option<Vec<u8>> {
-    let opts = acadrust::io::export::gltf::GlbOptions::default();
-    let exported = acadrust::io::export::gltf::export_document(doc, &opts);
+/// buffer + `ExportReport` using upstream `acadrust::io::export::gltf::export_document` (`features = ["export"]`).
+///
+/// Uses an explicit `chord_tolerance` (default `0.05` drawing units) instead of `None` so curved
+/// ACIS faces export smoothly (upstream warns `None` is GPU-coarse).
+pub fn export_document_glb(
+    doc: &CadDocument,
+    chord_tolerance: Option<f64>,
+    close_gaps: Option<f64>,
+) -> acadrust::io::export::gltf::GlbExport {
+    let mut opts = acadrust::io::export::gltf::GlbOptions::default();
+    opts.chord_tolerance = Some(chord_tolerance.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.05));
+    opts.close_gaps = close_gaps.filter(|v| v.is_finite() && *v > 0.0);
+    acadrust::io::export::gltf::export_document(doc, &opts)
+}
+
+/// Load a CAD file (via cache) and export its 3D geometry to a binary `.glb` file.
+pub fn export_document_glb_file(
+    path_str: &str,
+    out_path_str: &str,
+    chord_tolerance: Option<f64>,
+    close_gaps: Option<f64>,
+) -> Result<GlbExportOutcome, String> {
+    let cached = crate::load_cad_doc_cached(path_str)?;
+    let exported = export_document_glb(&cached.doc, chord_tolerance, close_gaps);
     if exported.glb.is_empty() {
-        None
-    } else {
-        Some(exported.glb)
+        return Err("EmptyGlbExport: drawing contains no exportable 3D/filled geometry".to_string());
     }
+    let out_p = std::path::Path::new(out_path_str);
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(out_p, &exported.glb).map_err(|e| format!("Failed writing GLB: {e}"))?;
+    let size_kb = (exported.glb.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+    Ok(GlbExportOutcome {
+        ok: true,
+        out_path: out_path_str.to_string(),
+        size_kb,
+        source_unit: exported.report.source_unit,
+        insunits: exported.report.insunits,
+        triangle_count: exported.report.triangle_count,
+        vertex_count: exported.report.vertex_count,
+        materials_count: exported.report.materials.len(),
+        degenerate_triangles: exported.report.degenerate_triangles,
+        skipped_count: exported.report.skipped.len(),
+        bbox_mm: exported.report.bbox_mm,
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DwgPreviewOutcome {
+    pub ok: bool,
+    pub out_path: String,
+    pub format: String,
+    pub size_kb: f64,
+}
+
+/// Extract the embedded native DWG preview thumbnail (`doc.preview`) with zero rendering cost.
+/// Prepends a 14-byte `BITMAPFILEHEADER` when `PreviewFormat::Bmp` is stored as a headerless DIB.
+pub fn extract_dwg_preview_file(
+    path_str: &str,
+    out_path_str: &str,
+) -> Result<DwgPreviewOutcome, String> {
+    let cached = crate::load_cad_doc_cached(path_str)?;
+    let Some(ref preview) = cached.doc.preview else {
+        return Err("NoEmbeddedPreview: drawing does not contain an embedded DWG thumbnail".to_string());
+    };
+    if preview.data.is_empty() {
+        return Err("NoEmbeddedPreview: embedded DWG thumbnail payload is empty".to_string());
+    }
+    let (fmt_name, bytes): (&str, Vec<u8>) = match preview.format {
+        acadrust::PreviewFormat::Png => ("png", preview.data.clone()),
+        acadrust::PreviewFormat::Wmf => ("wmf", preview.data.clone()),
+        acadrust::PreviewFormat::Bmp => {
+            if preview.data.starts_with(b"BM") {
+                ("bmp", preview.data.clone())
+            } else if preview.data.len() >= 40 {
+                let hdr_sz = u32::from_le_bytes([
+                    preview.data[0],
+                    preview.data[1],
+                    preview.data[2],
+                    preview.data[3],
+                ]) as usize;
+                let bit_count = u16::from_le_bytes([preview.data[14], preview.data[15]]);
+                let clr_used = u32::from_le_bytes([
+                    preview.data[32],
+                    preview.data[33],
+                    preview.data[34],
+                    preview.data[35],
+                ]) as usize;
+                let palette = if clr_used > 0 {
+                    clr_used
+                } else if bit_count <= 8 {
+                    1usize << bit_count
+                } else {
+                    0
+                };
+                let pixel_off = 14usize
+                    .saturating_add(hdr_sz)
+                    .saturating_add(palette.saturating_mul(4));
+                let total_sz = 14usize.saturating_add(preview.data.len());
+                let mut bmp = Vec::with_capacity(total_sz);
+                bmp.extend_from_slice(b"BM");
+                bmp.extend_from_slice(&(total_sz as u32).to_le_bytes());
+                bmp.extend_from_slice(&0u32.to_le_bytes());
+                bmp.extend_from_slice(&(pixel_off as u32).to_le_bytes());
+                bmp.extend_from_slice(&preview.data);
+                ("bmp", bmp)
+            } else {
+                ("bmp", preview.data.clone())
+            }
+        }
+    };
+    let out_p = std::path::Path::new(out_path_str);
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    std::fs::write(out_p, &bytes).map_err(|e| format!("Failed writing preview: {e}"))?;
+    let size_kb = (bytes.len() as f64 / 1024.0 * 100.0).round() / 100.0;
+    Ok(DwgPreviewOutcome {
+        ok: true,
+        out_path: out_path_str.to_string(),
+        format: fmt_name.to_string(),
+        size_kb,
+    })
 }
 
 #[cfg(test)]
@@ -919,8 +1053,10 @@ mod tests {
         let sat = build_box([0.0, 0.0, 0.0], 10.0, 20.0, 30.0);
         let solid = EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string()));
         doc.add_entity(solid).unwrap();
-        let glb = export_document_glb(&doc).expect("native acadrust GLB export must succeed");
-        assert!(glb.len() > 64, "GLB buffer should be non-trivial");
-        assert_eq!(&glb[0..4], b"glTF", "GLB magic header must be 'glTF'");
+        let exported = export_document_glb(&doc, Some(0.05), None);
+        assert!(exported.glb.len() > 64, "GLB buffer should be non-trivial");
+        assert_eq!(&exported.glb[0..4], b"glTF", "GLB magic header must be 'glTF'");
+        assert!(exported.report.triangle_count >= 12, "box must have >= 12 triangles");
+        assert_eq!(exported.report.chord_tolerance, Some(0.05));
     }
 }

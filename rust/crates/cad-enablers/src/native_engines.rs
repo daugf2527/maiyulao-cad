@@ -591,10 +591,22 @@ pub struct DbAuditFinding {
 
 /// Embedded VBA macro project security summary extracted via `acadrust::compound_file` + `acadrust::vba`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VbaModuleAudit {
+    pub name: String,
+    pub line_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspicious_apis: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VbaProjectAuditSummary {
     pub handle: String,
     pub payload_bytes: usize,
     pub module_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<VbaModuleAudit>,
 }
 
 /// Serializable database integrity audit report wrapping `acadrust::audit::AuditReport`
@@ -619,38 +631,83 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-fn collect_vba_module_names(
+const SUSPICIOUS_VBA_TOKENS: &[&str] = &[
+    "shell(",
+    "shell ",
+    "wscript",
+    "createobject",
+    "powershell",
+    "cmd.exe",
+    "urldownloadtofile",
+    "autoopen",
+    "autoexec",
+    "document_open",
+    "acadstartup",
+    "environ(",
+    "kill ",
+];
+
+fn scan_vba_suspicious_apis(source: &str) -> Vec<String> {
+    let lower = source.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    for &tok in SUSPICIOUS_VBA_TOKENS {
+        if lower.contains(tok) {
+            hits.push(tok.trim().to_string());
+        }
+    }
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+fn collect_vba_modules(
     storage: &acadrust::compound_file::CompoundStorage,
-    out: &mut Vec<String>,
+    names_out: &mut Vec<String>,
+    modules_out: &mut Vec<VbaModuleAudit>,
 ) {
     for entry in &storage.entries {
         match entry {
             acadrust::compound_file::CompoundEntry::Storage(sub) => {
-                collect_vba_module_names(sub, out);
+                collect_vba_modules(sub, names_out, modules_out);
             }
-            acadrust::compound_file::CompoundEntry::Stream(stream) => {
-                if let acadrust::compound_file::CompoundStreamContent::VbaDirectory(dir) =
-                    &stream.content
-                {
+            acadrust::compound_file::CompoundEntry::Stream(stream) => match &stream.content {
+                acadrust::compound_file::CompoundStreamContent::VbaDirectory(dir) => {
                     for desc in dir.module_descriptors() {
-                        if !desc.name.is_empty() && !out.contains(&desc.name) {
-                            out.push(desc.name);
+                        if !desc.name.is_empty() && !names_out.contains(&desc.name) {
+                            names_out.push(desc.name);
                         }
                     }
                 }
-            }
+                acadrust::compound_file::CompoundStreamContent::VbaModule(module) => {
+                    let mod_name = stream.name.clone();
+                    if !mod_name.is_empty() && !names_out.contains(&mod_name) {
+                        names_out.push(mod_name.clone());
+                    }
+                    let line_count = module.source.lines().count();
+                    let suspicious_apis = scan_vba_suspicious_apis(&module.source);
+                    let source_preview: String = module.source.chars().take(400).collect();
+                    modules_out.push(VbaModuleAudit {
+                        name: mod_name,
+                        line_count,
+                        suspicious_apis,
+                        source_preview,
+                    });
+                }
+                _ => {}
+            },
         }
     }
 }
 
 /// Run `acadrust::audit` (`CadDocument::audit`), `CadDocument::unused_app_ids`, and
-/// `acadrust::vba` macro security inspection across the document.
+/// `acadrust::vba` macro source security inspection across the document.
 pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
     let report: AuditReport = doc.audit();
     let mut findings: Vec<DbAuditFinding> = report.issues.iter().map(convert_audit_issue).collect();
 
-    // Inspect embedded VBA macro projects (security audit via `acadrust::compound_file` + `acadrust::vba`)
+    // Inspect embedded VBA macro projects (full decompressed VBA source security audit)
     let mut vba_projects: Vec<VbaProjectAuditSummary> = Vec::new();
+    let mut vba_suspicious_errors = 0usize;
     let mut obj_handles: Vec<Handle> = doc.objects.keys().copied().collect();
     obj_handles.sort_by_key(|h| h.value());
     for h in obj_handles {
@@ -658,10 +715,27 @@ pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
             if let acadrust::objects::ClassObjectData::VbaProject(vba) = &co.data {
                 let payload_bytes = vba.storage.encoded_len();
                 let mut module_names = Vec::new();
+                let mut modules = Vec::new();
                 if let Some(ref cf) = vba.storage.compound_file {
-                    collect_vba_module_names(&cf.root, &mut module_names);
+                    collect_vba_modules(&cf.root, &mut module_names, &mut modules);
                 }
                 let h_hex = format!("{:X}", h.value());
+                for m in &modules {
+                    if !m.suspicious_apis.is_empty() {
+                        vba_suspicious_errors += 1;
+                        findings.push(DbAuditFinding {
+                            code: "SuspiciousVbaMacroApi".to_string(),
+                            severity: "error".to_string(),
+                            location: format!("object:{h_hex}:{}", m.name),
+                            handle: Some(h_hex.clone()),
+                            message: format!(
+                                "VBA module '{}' calls high-risk APIs: {:?}",
+                                m.name, m.suspicious_apis
+                            ),
+                            repairable: false,
+                        });
+                    }
+                }
                 findings.push(DbAuditFinding {
                     code: "EmbeddedVbaMacroProject".to_string(),
                     severity: "warning".to_string(),
@@ -676,6 +750,7 @@ pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
                     handle: h_hex,
                     payload_bytes,
                     module_names,
+                    modules,
                 });
             }
         }
@@ -688,17 +763,160 @@ pub fn run_db_integrity_audit(doc: &CadDocument) -> DbIntegrityAuditReport {
             .cmp(&(&b.severity, &b.code, &b.location, &b.handle, &b.message))
     });
     let warning_count = report.warning_count() + vba_projects.len();
+    let error_count = report.error_count() + vba_suspicious_errors;
     DbIntegrityAuditReport {
         is_clean: report.is_clean() && vba_projects.is_empty(),
         scanned_records: report.scanned_records,
         scanned_entities: report.scanned_entities,
         scanned_objects: report.scanned_objects,
         scanned_table_entries: report.scanned_table_entries,
-        error_count: report.error_count(),
+        error_count,
         warning_count,
         unused_app_id_count,
         vba_projects,
         findings,
+    }
+}
+
+// ============================================================================
+// 5. Upstream Document Metadata (Preview, FileDeps, Groups, Associative Constraints, CSG History)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileDependencySummary {
+    pub feature: String,
+    pub file_name: String,
+    pub found_path: String,
+    pub affects_graphics: bool,
+    pub reference_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssocVariableSummary {
+    pub name: String,
+    pub expression: String,
+    pub cached_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DocumentUpstreamMetadata {
+    pub has_preview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_format: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub preview_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_dependencies: Vec<FileDependencySummary>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub named_groups_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub associative_variables: Vec<AssocVariableSummary>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub associative_constraint_groups_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub solid_history_count: usize,
+}
+
+impl DocumentUpstreamMetadata {
+    pub fn is_empty(&self) -> bool {
+        !self.has_preview
+            && self.file_dependencies.is_empty()
+            && self.named_groups_count == 0
+            && self.associative_variables.is_empty()
+            && self.associative_constraint_groups_count == 0
+            && self.solid_history_count == 0
+    }
+}
+
+/// Extract native upstream document metadata: DWG preview thumbnail presence, `FileDepList`,
+/// named entity `Group`s, MCAD `AssocVariable` / `Assoc2dConstraintGroup` parametric objects,
+/// and 3D `Solid3D` CSG history trees.
+pub fn extract_document_upstream_metadata(doc: &CadDocument) -> DocumentUpstreamMetadata {
+    let (has_preview, preview_format, preview_bytes) = match &doc.preview {
+        Some(p) if !p.data.is_empty() => {
+            let fmt = match p.format {
+                acadrust::PreviewFormat::Bmp => "bmp",
+                acadrust::PreviewFormat::Wmf => "wmf",
+                acadrust::PreviewFormat::Png => "png",
+            };
+            (true, Some(fmt.to_string()), p.data.len())
+        }
+        _ => (false, None, 0),
+    };
+
+    let file_dependencies: Vec<FileDependencySummary> = doc
+        .file_dependencies
+        .iter()
+        .take(64)
+        .map(|fd| FileDependencySummary {
+            feature: fd.feature.clone(),
+            file_name: fd.file_name.clone(),
+            found_path: fd.found_path.clone(),
+            affects_graphics: fd.affects_graphics,
+            reference_count: fd.reference_count,
+        })
+        .collect();
+
+    let mut group_names: Vec<String> = doc
+        .groups()
+        .map(|g| {
+            if !g.name.is_empty() {
+                g.name.clone()
+            } else {
+                g.description.clone()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let named_groups_count = doc.groups().count();
+    group_names.sort();
+    group_names.dedup();
+    group_names.truncate(32);
+
+    let mut associative_variables: Vec<AssocVariableSummary> = Vec::new();
+    let mut associative_constraint_groups_count = 0usize;
+    for obj in doc.objects.values() {
+        if let ObjectType::Associative(assoc) = obj {
+            match &assoc.data {
+                acadrust::objects::AssociativeData::Variable(v) => {
+                    if associative_variables.len() < 64 {
+                        associative_variables.push(AssocVariableSummary {
+                            name: v.name.clone(),
+                            expression: v.expression.clone(),
+                            cached_value: v.cached_value.clone(),
+                        });
+                    }
+                }
+                acadrust::objects::AssociativeData::ConstraintGroup(_) => {
+                    associative_constraint_groups_count += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    associative_variables.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut solid_history_count = 0usize;
+    for ent in doc.entities() {
+        if let EntityType::Solid3D(s) = ent {
+            if !s.common.handle.is_null() && doc.solid_history_tree(s.common.handle).is_some() {
+                solid_history_count += 1;
+            }
+        }
+    }
+
+    DocumentUpstreamMetadata {
+        has_preview,
+        preview_format,
+        preview_bytes,
+        file_dependencies,
+        named_groups_count,
+        named_groups: group_names,
+        associative_variables,
+        associative_constraint_groups_count,
+        solid_history_count,
     }
 }
 
@@ -1090,5 +1308,66 @@ fn parse_crs_metadata(def: &str) -> ParsedCrsMeta {
         datum_id,
         projection,
         crs_units,
+    }
+}
+
+#[cfg(test)]
+mod phase_c_tests {
+    use super::*;
+    use acadrust::objects::{
+        Assoc2dConstraintGroup, AssocVariable, AssociativeData, AssociativeObject,
+    };
+    use acadrust::{FileDependency, Preview, PreviewFormat};
+
+    #[test]
+    fn test_vba_suspicious_api_scanner_and_upstream_metadata_extraction() {
+        let hits = scan_vba_suspicious_apis("Sub AutoOpen()\n  Shell \"cmd.exe /c whoami\"\n  CreateObject(\"WScript.Shell\")\nEnd Sub");
+        assert!(hits.contains(&"autoopen".to_string()));
+        assert!(hits.contains(&"shell".to_string()));
+        assert!(hits.contains(&"cmd.exe".to_string()));
+        assert!(hits.contains(&"createobject".to_string()));
+        assert!(hits.contains(&"wscript".to_string()));
+
+        let mut doc = CadDocument::new();
+        doc.preview = Some(Preview {
+            format: PreviewFormat::Png,
+            data: vec![0x89, b'P', b'N', b'G'],
+        });
+        doc.file_dependencies.push(FileDependency {
+            feature: "Acad:XRef".to_string(),
+            file_name: "grid.dwg".to_string(),
+            found_path: "grid.dwg".to_string(),
+            fingerprint_guid: None,
+            version_guid: None,
+            timestamp: 0,
+            file_size: 1024,
+            affects_graphics: true,
+            reference_count: 1,
+        });
+        let mut var = AssocVariable::default();
+        var.name = "bolt_dia".to_string();
+        var.expression = "d1 * 2".to_string();
+        var.cached_value = "12".to_string();
+        let h_var = Handle::new(0x5001);
+        let mut obj_var = AssociativeObject::new("ASSOCVARIABLE", "AcDbAssocVariable");
+        obj_var.handle = h_var;
+        obj_var.data = AssociativeData::Variable(Box::new(var));
+        doc.objects.insert(h_var, ObjectType::Associative(obj_var));
+        let h_cg = Handle::new(0x5002);
+        let mut obj_cg =
+            AssociativeObject::new("ASSOC2DCONSTRAINTGROUP", "AcDbAssoc2dConstraintGroup");
+        obj_cg.handle = h_cg;
+        obj_cg.data = AssociativeData::ConstraintGroup(Box::new(Assoc2dConstraintGroup::default()));
+        doc.objects.insert(h_cg, ObjectType::Associative(obj_cg));
+
+        let meta = extract_document_upstream_metadata(&doc);
+        assert!(!meta.is_empty());
+        assert!(meta.has_preview);
+        assert_eq!(meta.preview_format.as_deref(), Some("png"));
+        assert_eq!(meta.file_dependencies.len(), 1);
+        assert_eq!(meta.file_dependencies[0].file_name, "grid.dwg");
+        assert_eq!(meta.associative_variables.len(), 1);
+        assert_eq!(meta.associative_variables[0].name, "bolt_dia");
+        assert_eq!(meta.associative_constraint_groups_count, 1);
     }
 }

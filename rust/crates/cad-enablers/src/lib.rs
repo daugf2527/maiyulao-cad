@@ -37,12 +37,13 @@ pub use dynamic_blocks::{
 };
 pub use native_engines::{
     evaluate_diesel_expression, evaluate_document_fields,
-    evaluate_document_fields_with_context, evaluate_field_handle, extract_underlays_and_gis,
-    run_db_integrity_audit,
-    run_smart_block_count, run_smart_block_count_in_area, BlockCountBucket, BlockCountSummary,
-    DbAuditFinding, DbIntegrityAuditReport, DuplicateBlockAnomaly, EnablerFieldContext,
-    EntityObjectDataSummary, EvaluatedFieldEntry, GeoDataSummary, ObjectDataFieldSummary,
-    ObjectDataTableSummary, SmartBlockCountReport, UnderlaySummary, UnderlaysAndGisReport,
+    evaluate_document_fields_with_context, evaluate_field_handle,
+    extract_document_upstream_metadata, extract_underlays_and_gis, run_db_integrity_audit,
+    run_smart_block_count, run_smart_block_count_in_area, AssocVariableSummary, BlockCountBucket,
+    BlockCountSummary, DbAuditFinding, DbIntegrityAuditReport, DocumentUpstreamMetadata,
+    DuplicateBlockAnomaly, EnablerFieldContext, EntityObjectDataSummary, EvaluatedFieldEntry,
+    FileDependencySummary, GeoDataSummary, ObjectDataFieldSummary, ObjectDataTableSummary,
+    SmartBlockCountReport, UnderlaySummary, UnderlaysAndGisReport, VbaModuleAudit,
     VbaProjectAuditSummary,
 };
 pub use vertical_classes::{
