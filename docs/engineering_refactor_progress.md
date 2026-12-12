@@ -149,3 +149,23 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
 6. **插件三维能力彻底拆解（`cad-enablers/src/enablers_impl.rs`）**：抽离共享 `build_enabler_output`，将 `recognition`（识别）、`semantics`（语义属性，如 Map 3D ObjectData）、`geometry`（原生/代理可测几何，`measurable`）拆分为三套独立字段；Map 3D 仅有 ObjectData 而无可用绘制图元时明确报告 `semantics.status="extracted"`、`geometry.status="none"`、`measurable=false`、`geometry_status="metadata_only"`，不再将属性解码与几何可用性混淆。
 7. **GitHub Actions CI 兼容修复（`memory_budget.rs` / `mcp_stdio/output.rs`）**：将 `AtomicUsize::fetch_update`（在最新 Rust stable 下被弃用并在 `warnings = "deny"` 下报错）替换为 MSRV 兼容的 `compare_exchange_weak` 循环。
 8. **测试范围诚实标注与新增反例回归**：明确 `tests/test_runtime_stress.py` 的 100 轮压测为顺序混合请求 + 间歇取消/并发写 + 周期性 RSS 采样（非全时硬实时峰值监控），并新增 `tests/test_review_hardening_regressions.py` 及 7 项 Rust 单测，逐一锁死上述全部 5 个审查反例、3 处并发/内存隐患、取消写回保护与三维插件能力模型。
+
+## 2026-12-12 底层对照专项根因修复（几何拓扑、分层归属、精度与口径统一）
+
+针对分层探针与 GEOS 独立真值对照暴露的 9 项底层缺陷及真实建筑图 `architectural_example-imperial.dwg` 墙层面积归属异常，完成全链路根因修复（不再依赖局部补丁）：
+
+1. **P0 · 分层开放线段独立缝合 + `MIXED` 哨兵与真实图层彻底解耦（`scene_ir.rs`）**：
+   - 开放线段图层驻留表将 `MIXED_LAYER_ID = 0` 严格限定为内部跨层哨兵，真实图纸中名为 `"MIXED"` 的图层分配独立非零 ID，彻底杜绝跨层面积泄露至真实 `"MIXED"` 图层。
+   - 多图层开放线段空间同时执行“全图统一缝合（全图净面积/闭环列表）”与“按真实图层独立缝合（分层面积 `by_layer_net_area` 与 CSV）”，且禁止将跨层 `is_mixed` 闭环写入单层面积表；同时保护单层快速路径仅在无跨层闭环时启用。
+   - 实测验证：`architectural_example-imperial.dwg` 在 `Wall`、`Wall,Windows`、`Wall,Doors`、`Wall,Doors,Windows` 及整图 5 种组合下，`Wall` 层闭环面积及 CSV 导出恒定收敛为 GEOS 真值 `21,240.0`（修复前引入门窗后误把 4 个孔洞之和 `266,760` 归给墙层）。
+2. **P0 · 框选包含判断改用分轴比例容差（`scene_ir.rs`）**：
+   - 新增 `bbox_axis_eps` / `bbox_contained_in_axes`（每轴 `max(dim * 1e-6, 1e-9)`），替换原先按长边计算的 `max(w, h) * 0.002`，修复细长框选区域（如 `[0,0,1000,10]`）将外围图框 `[-1,-1,1001,11]` 误纳入局部面积的问题。
+3. **P1 · 闭环去重联合世界坐标包围盒（`scene_ir.rs`）**：
+   - 将闭环行去重由 `HashSet<(u128, usize)>` 升级为 `HashMap<(u128, usize), Vec<[f64; 4]>>`，仅当规范签名与世界包围盒四边界均在 `rl_dedup_eps` 内重合时判重，彻底修复同心缩放嵌套轮廓（圆形/矩形/圆弧/直线/多段线）在自适应量化步长下签名碰撞导致 4 环折叠为 1 环的问题。
+4. **P1 · 开放曲线分段保留解析弧参数与真实近似传播（`scene_ir.rs`）**：
+   - `OpenSeg`、`EdgeCurveMeta`、`FaceEdgeStep` 与 `StitchedCycleLocal` 全链路保留 `ProjectedArc` 与 `is_approx`/`used_approx` 状态；当开放圆弧在交点切分时标记 `is_approx = true` 并传播至 `area_certainty = approximate`；未切分的开放圆弧闭环保留精确 `curve_segments` 透传至布尔并集层按统一 `AREA_REL_ERROR` 细化，使独立 `ARC` 拼成的相切圆与原生 `CIRCLE` 精度对齐（`628.318279`，相对误差 `< 1e-5`）。
+5. **P1 · 含圆弧多段线精确框选裁剪长度（`scene_ir.rs`）**：
+   - `build_poly_curve_segments_ocs_world` 扩展支持开放含 `bulge` 多段线，`length_in_rect` 优先沿 `curve_segments` 执行精确圆弧区间求交与 GL-8 弧长积分（`clip_LW` 恢复精确半圆长 `10π = 31.4159265359`）。
+6. **P1 · 显式单位置信度与缺外参不可用原因统一口径（`dimensions_scale.rs` / `measure_search.rs` / `scene_ir.rs`）**：
+   - 抽离共享 `area_m2_confidence_label` 与 `derive_area_m2_unavailable_reason`，统一 `measure`、`measure --loops` 与视口面积的置信度与不可用原因推导：显式 `--unit` 覆盖后 `measure --loops` 同步输出 `area_m2_confidence = "verified"`，缺外参场景如实报告 `"missing_xrefs"` 而非误报 `"loop_noding_budget_exceeded"`。
+

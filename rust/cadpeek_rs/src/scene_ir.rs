@@ -764,7 +764,8 @@ fn build_poly_curve_segments_ocs_world(
     mat: &SceneMat2D,
 ) -> Option<Box<Vec<PolyCurveSeg>>> {
     let n = raw_pts.len();
-    if !closed || n < 2 || !raw_pts.iter().any(|&(_, b)| b.abs() >= 1e-6) {
+    let seg_count = if closed { n } else { n.saturating_sub(1) };
+    if seg_count == 0 || !raw_pts.iter().take(seg_count).any(|&(_, b)| b.abs() >= 1e-6) {
         return None;
     }
     let planar = normal.x.abs() < 1e-6 && normal.y.abs() < 1e-6;
@@ -777,8 +778,8 @@ fn build_poly_curve_segments_ocs_world(
         };
         mat.apply(ox, oy)
     };
-    let mut segs = Vec::with_capacity(n);
-    for i in 0..n {
+    let mut segs = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
         let ((x0, y0), b0) = raw_pts[i];
         let ((x1, y1), _) = raw_pts[(i + 1) % n];
         if b0.abs() < 1e-6 {
@@ -1172,6 +1173,25 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
             .sum();
     }
     let contour = [[nb[0], nb[1]], [nb[2], nb[1]], [nb[2], nb[3]], [nb[0], nb[3]]];
+    if let Some(segs) = &ent.curve_segments {
+        let mut total = 0.0_f64;
+        for seg in segs.iter() {
+            match seg {
+                PolyCurveSeg::Arc(arc) => {
+                    for (start, sweep) in arc.intervals_in_rect(nb) {
+                        total += affine_circular_arc_length_gl8(1.0, start, sweep, arc.u, arc.v);
+                    }
+                }
+                PolyCurveSeg::Line(p0, p1) => {
+                    let line = [*p0, *p1];
+                    for clipped in clip_open_polyline_by_contour(&line, &contour) {
+                        total += polyline_perimeter(&clipped, false);
+                    }
+                }
+            }
+        }
+        return total;
+    }
     let mut closed;
     let points = if ent.closed && ent.points.len() >= 3 && ent.points.first() != ent.points.last() {
         closed = ent.points.clone();
@@ -6685,9 +6705,14 @@ struct OpenSeg {
     delta_area: f64,
     /// Exact arc length along `a -> b` (`None` or `<= 0.0` falls back to straight chord length).
     exact_len: f64,
-    /// True when this segment came from a discretized curve approximation (e.g. open SPLINE or
-    /// non-analytic ELLIPSE/ARC chord), so any cycle stitched from it is `Approximate`.
+    /// True when this segment came from a discretized curve approximation (e.g. open SPLINE,
+    /// non-analytic ELLIPSE/ARC chord, or a chord split at an internal intersection), so any
+    /// cycle stitched from it is `Approximate`.
     is_approx: bool,
+    /// Exact sub-arc geometry along `a -> b` when the segment originates from an unsplit `ARC` /
+    /// `ELLIPSE` / open bulge edge so stitched curved loops preserve full conic accuracy during
+    /// polygonal Boolean overlays.
+    src_arc: Option<crate::transform::ProjectedArc>,
 }
 
 impl OpenSeg {
@@ -6700,6 +6725,7 @@ impl OpenSeg {
             delta_area: 0.0,
             exact_len: 0.0,
             is_approx: false,
+            src_arc: None,
         }
     }
 }
@@ -6799,8 +6825,11 @@ fn is_strictly_convex_simple_polygon(pts: &[[f64; 2]]) -> bool {
 struct StitchedCycleLocal {
     pts: Vec<[f64; 2]>,
     layer: String,
+    is_mixed: bool,
+    used_approx: bool,
     exact_area: Option<f64>,
     exact_perim: Option<f64>,
+    curve_segments: Option<Vec<PolyCurveSeg>>,
     tagged_edge_count: usize,
 }
 
@@ -7215,6 +7244,8 @@ fn node_open_segments_local_with_limits(
         // == Shoelace(a,b)`), distributing `delta_area` linearly (`seg.delta_area * dt`) guarantees
         // `sum(sub.delta_area) == seg.delta_area` (100% area conservation, zero 75% `dt^3` loss,
         // and 100% unbroken planar graph connectivity).
+        let was_curved_split = ts.len() > 2
+            && (seg.delta_area.abs() > 0.0 || seg.exact_len > 0.0 || seg.src_arc.is_some());
         for tw in ts.windows(2) {
             let t0 = tw[0];
             let t1 = tw[1];
@@ -7234,7 +7265,8 @@ fn node_open_segments_local_with_limits(
                     layer: seg.layer.clone(),
                     delta_area: seg.delta_area * dt,
                     exact_len: seg.exact_len * dt,
-                    is_approx: seg.is_approx,
+                    is_approx: seg.is_approx || was_curved_split,
+                    src_arc: if ts.len() == 2 { seg.src_arc } else { None },
                 });
             }
         }
@@ -7395,6 +7427,9 @@ struct EdgeCurveMeta {
     /// Exact arc length (`> 0` if curved, `0.0` if straight).
     exact_len: f64,
     has_curve: bool,
+    is_approx: bool,
+    /// Exact sub-arc oriented along canonical `(u < v)`.
+    src_arc_uv: Option<crate::transform::ProjectedArc>,
 }
 
 #[derive(Clone, Copy)]
@@ -7405,6 +7440,20 @@ struct FaceEdgeStep {
     /// Exact edge length (`> 0` if curved, `0.0` if straight chord).
     exact_len: f64,
     has_curve: bool,
+    is_approx: bool,
+    /// Exact sub-arc oriented in the direction of this half-edge.
+    src_arc: Option<crate::transform::ProjectedArc>,
+}
+
+#[inline]
+fn reverse_projected_arc(arc: crate::transform::ProjectedArc) -> crate::transform::ProjectedArc {
+    crate::transform::ProjectedArc {
+        center: arc.center,
+        u: arc.u,
+        v: arc.v,
+        start: arc.start + arc.sweep,
+        sweep: -arc.sweep,
+    }
 }
 
 /// Exact algebraic polar-angle comparator matching `atan2(dy, dx)` ordering `(-pi, +pi]`
@@ -7456,6 +7505,9 @@ fn decompose_face_at_pinch_vertices(
         let mut sum_delta = 0.0_f64;
         let mut sum_len = 0.0_f64;
         let mut has_curve = false;
+        let mut used_approx = false;
+        let mut any_src_arc = false;
+        let mut lost_curve_arc = false;
         let mut cyc_layer_id: Option<u32> = None;
         let mut tagged_edge_count = 0usize;
         let k = pts.len();
@@ -7463,6 +7515,12 @@ fn decompose_face_at_pinch_vertices(
             let st = sub_steps[i];
             if v_layer_id == Some(st.layer_id) {
                 tagged_edge_count += 1;
+            }
+            used_approx |= st.is_approx;
+            if st.src_arc.is_some() {
+                any_src_arc = true;
+            } else if st.has_curve {
+                lost_curve_arc = true;
             }
             if st.has_curve {
                 has_curve = true;
@@ -7481,15 +7539,33 @@ fn decompose_face_at_pinch_vertices(
         }
         let signed = contour_signed_area(&pts) + sum_delta;
         if signed > eps_area {
-            let lid = cyc_layer_id.unwrap_or(MIXED_LAYER_ID) as usize;
+            let lid_u32 = cyc_layer_id.unwrap_or(MIXED_LAYER_ID);
+            let is_mixed = lid_u32 == MIXED_LAYER_ID;
+            let lid = lid_u32 as usize;
+            let curve_segments = if any_src_arc && !lost_curve_arc {
+                let mut segs = Vec::with_capacity(k);
+                for i in 0..k {
+                    if let Some(arc) = sub_steps[i].src_arc {
+                        segs.push(PolyCurveSeg::Arc(arc));
+                    } else {
+                        segs.push(PolyCurveSeg::Line(pts[i], pts[(i + 1) % k]));
+                    }
+                }
+                Some(segs)
+            } else {
+                None
+            };
             Some(StitchedCycleLocal {
                 pts,
                 layer: layer_table
                     .get(lid)
                     .cloned()
                     .unwrap_or_else(|| "MIXED".to_string()),
+                is_mixed,
+                used_approx,
                 exact_area: has_curve.then_some(signed),
                 exact_perim: has_curve.then_some(sum_len),
+                curve_segments,
                 tagged_edge_count,
             })
         } else {
@@ -7698,16 +7774,14 @@ fn extract_cycles_from_open_segments_local_with_limits(
         .collect();
 
     // Intern case-insensitive layer names into compact `u32` IDs (zero `String::clone` in DCEL!).
+    // Slot 0 (`MIXED_LAYER_ID`) is strictly an internal cross-layer sentinel and NEVER aliases a
+    // real CAD layer literally named `"MIXED"`.
     let mut layer_table: Vec<String> = vec!["MIXED".to_string()];
     let mut layer_ci_map: FxHashMap<String, u32> = FxHashMap::default();
     let mut v_layer_id: Option<u32> = None;
     let mut intern_layer = |raw_layer: &str| -> u32 {
-        if raw_layer.eq_ignore_ascii_case("MIXED") {
-            return MIXED_LAYER_ID;
-        }
         let key = raw_layer.to_ascii_lowercase();
         if let Some(&id) = layer_ci_map.get(&key) {
-            // Note: preserve exact `"V"` detection if raw is literally `"V"`
             if raw_layer == "V" && v_layer_id.is_none() {
                 v_layer_id = Some(id);
             }
@@ -7738,6 +7812,13 @@ fn extract_cycles_from_open_segments_local_with_limits(
         } else {
             ((v, u), -1.0_f64)
         };
+        let oriented_arc = seg.src_arc.map(|a| {
+            if dir_sign > 0.0 {
+                a
+            } else {
+                reverse_projected_arc(a)
+            }
+        });
         let lid = intern_layer(&seg.layer);
         let seg_is_curved = seg.exact_len > 0.0 || seg.delta_area.abs() > 0.0;
         if let Some(&eid) = edge_index_map.get(&key) {
@@ -7745,10 +7826,14 @@ fn extract_cycles_from_open_segments_local_with_limits(
             if existing.layer_id != lid {
                 existing.layer_id = MIXED_LAYER_ID;
             }
+            existing.is_approx |= seg.is_approx;
             if !existing.has_curve && seg_is_curved {
                 existing.delta_area_uv = seg.delta_area * dir_sign;
                 existing.exact_len = seg.exact_len;
                 existing.has_curve = true;
+                existing.src_arc_uv = oriented_arc;
+            } else if existing.src_arc_uv.is_none() && oriented_arc.is_some() {
+                existing.src_arc_uv = oriented_arc;
             }
         } else {
             let eid = edge_pairs.len();
@@ -7759,6 +7844,8 @@ fn extract_cycles_from_open_segments_local_with_limits(
                 delta_area_uv: seg.delta_area * dir_sign,
                 exact_len: seg.exact_len,
                 has_curve: seg_is_curved,
+                is_approx: seg.is_approx,
+                src_arc_uv: oriented_arc,
             });
         }
     }
@@ -7791,6 +7878,8 @@ fn extract_cycles_from_open_segments_local_with_limits(
             delta_area: em.delta_area_uv,
             exact_len: em.exact_len,
             has_curve: em.has_curve,
+            is_approx: em.is_approx,
+            src_arc: em.src_arc_uv,
         });
         he_orig.push(v);
         he_dest.push(u);
@@ -7799,6 +7888,8 @@ fn extract_cycles_from_open_segments_local_with_limits(
             delta_area: -em.delta_area_uv,
             exact_len: em.exact_len,
             has_curve: em.has_curve,
+            is_approx: em.is_approx,
+            src_arc: em.src_arc_uv.map(reverse_projected_arc),
         });
         out_hes[u].push(he_uv);
         out_hes[v].push(he_vu);
@@ -8495,6 +8586,8 @@ fn snap_open_segments_with_tol_local(
     for (i, seg) in segments.iter().enumerate() {
         let a = new_eps[2 * i];
         let b = new_eps[2 * i + 1];
+        let moved = (a.0 - seg.a.0).hypot(a.1 - seg.a.1) > eps_len * 0.1
+            || (b.0 - seg.b.0).hypot(b.1 - seg.b.1) > eps_len * 0.1;
         if (b.0 - a.0).hypot(b.1 - a.1) > min_seg {
             out.push(OpenSeg {
                 a,
@@ -8502,7 +8595,8 @@ fn snap_open_segments_with_tol_local(
                 layer: seg.layer.clone(),
                 delta_area: seg.delta_area,
                 exact_len: seg.exact_len,
-                is_approx: seg.is_approx,
+                is_approx: seg.is_approx || moved,
+                src_arc: if moved { None } else { seg.src_arc },
             });
         }
     }
@@ -9906,6 +10000,253 @@ fn bbox_contained_in(bb: [f64; 4], container: [f64; 4], eps: f64) -> bool {
         && bb[3] <= container[3] + eps
 }
 
+#[inline]
+fn bbox_axis_eps(container: [f64; 4]) -> (f64, f64) {
+    let w = (container[2] - container[0]).abs();
+    let h = (container[3] - container[1]).abs();
+    ((w * 1e-6).max(1e-9), (h * 1e-6).max(1e-9))
+}
+
+#[inline]
+fn bbox_contained_in_axes(bb: [f64; 4], container: [f64; 4], ex: f64, ey: f64) -> bool {
+    bb[0] >= container[0] - ex
+        && bb[1] >= container[1] - ey
+        && bb[2] <= container[2] + ex
+        && bb[3] <= container[3] + ey
+}
+
+struct SpaceOpenStitchSummary {
+    stitched: Vec<StitchedCycleLocal>,
+    processed: usize,
+    gap_snapped: usize,
+    reasons: Vec<String>,
+    any_step_trunc: bool,
+    used_approx: bool,
+}
+
+fn stitch_open_segments_for_space(
+    open_segments: &[OpenSeg],
+    scale: f64,
+    med_text_h_world: f64,
+    gap_tol_opt: Option<f64>,
+) -> SpaceOpenStitchSummary {
+    let finite_segs: Vec<&OpenSeg> = open_segments
+        .iter()
+        .filter(|s| {
+            s.a.0.is_finite()
+                && s.a.1.is_finite()
+                && s.b.0.is_finite()
+                && s.b.1.is_finite()
+                && (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > 0.0
+        })
+        .collect();
+    if finite_segs.len() < 3 {
+        return SpaceOpenStitchSummary {
+            stitched: Vec::new(),
+            processed: finite_segs.len(),
+            gap_snapped: 0,
+            reasons: Vec::new(),
+            any_step_trunc: false,
+            used_approx: false,
+        };
+    }
+
+    let mut seg_lens: Vec<f64> = finite_segs
+        .iter()
+        .map(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1))
+        .collect();
+    seg_lens.sort_by(f64::total_cmp);
+    let med_seg_len = seg_lens[seg_lens.len() / 2];
+
+    let gap_margin = gap_tol_opt
+        .filter(|gt| gt.is_finite() && *gt > 0.0)
+        .map(|gt| gt * scale)
+        .unwrap_or(0.0);
+    let local_margin = gap_margin
+        .max(med_seg_len * 1e-3)
+        .max(med_text_h_world * scale * 1e-2)
+        .max(1e-6);
+
+    let seg_bboxes: Vec<[f64; 4]> = finite_segs
+        .iter()
+        .map(|s| {
+            [
+                s.a.0.min(s.b.0) - local_margin,
+                s.a.1.min(s.b.1) - local_margin,
+                s.a.0.max(s.b.0) + local_margin,
+                s.a.1.max(s.b.1) + local_margin,
+            ]
+        })
+        .collect();
+    let open_clusters = partition_disjoint_bbox_components(&seg_bboxes, 1e-4);
+
+    struct ClusterStitchResult {
+        processed: usize,
+        gap_snapped: usize,
+        stitched: Vec<StitchedCycleLocal>,
+        reasons: Vec<String>,
+        step_trunc: bool,
+        used_approx: bool,
+    }
+    let run_cluster = |comp: Vec<usize>| -> ClusterStitchResult {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &si in &comp {
+            let s = finite_segs[si];
+            for p in [s.a, s.b] {
+                min_x = min_x.min(p.0);
+                min_y = min_y.min(p.1);
+                max_x = max_x.max(p.0);
+                max_y = max_y.max(p.1);
+            }
+        }
+        let cluster_ox = 0.5 * (min_x + max_x);
+        let cluster_oy = 0.5 * (min_y + max_y);
+        let cluster_diag = (max_x - min_x).hypot(max_y - min_y);
+        if !cluster_ox.is_finite()
+            || !cluster_oy.is_finite()
+            || !cluster_diag.is_finite()
+            || cluster_diag <= 0.0
+        {
+            return ClusterStitchResult {
+                processed: 0,
+                gap_snapped: 0,
+                stitched: Vec::new(),
+                reasons: Vec::new(),
+                step_trunc: false,
+                used_approx: false,
+            };
+        }
+        let open_eps_len = (cluster_diag * 1e-6).max(f64::EPSILON * cluster_diag * 1024.0);
+        let open_eps_area = open_eps_len * open_eps_len;
+        let snap_tol_space = open_eps_len;
+
+        let local_open: Vec<OpenSeg> = comp
+            .iter()
+            .map(|&si| finite_segs[si])
+            .filter(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > open_eps_len * 0.01)
+            .map(|s| OpenSeg {
+                a: (s.a.0 - cluster_ox, s.a.1 - cluster_oy),
+                b: (s.b.0 - cluster_ox, s.b.1 - cluster_oy),
+                layer: s.layer.clone(),
+                delta_area: s.delta_area,
+                exact_len: s.exact_len,
+                is_approx: s.is_approx,
+                src_arc: s.src_arc.map(|mut arc| {
+                    arc.center.0 -= cluster_ox;
+                    arc.center.1 -= cluster_oy;
+                    arc
+                }),
+            })
+            .collect();
+
+        let processed = local_open.len();
+        if processed < 3 {
+            return ClusterStitchResult {
+                processed,
+                gap_snapped: 0,
+                stitched: Vec::new(),
+                reasons: Vec::new(),
+                step_trunc: false,
+                used_approx: false,
+            };
+        }
+
+        let mut reasons = Vec::new();
+        let mut gap_snapped = 0usize;
+        let snapped_open: Vec<OpenSeg>;
+        let seg_slice: &[OpenSeg] = match gap_tol_opt {
+            Some(gt) if gt.is_finite() && gt * scale > snap_tol_space => {
+                let (snapped, sn_cnt, snap_budget_err) =
+                    snap_open_segments_with_tol_local(&local_open, gt * scale, open_eps_len);
+                gap_snapped += sn_cnt;
+                if let Some(reason) = snap_budget_err {
+                    reasons.push(reason);
+                }
+                snapped_open = snapped;
+                &snapped_open
+            }
+            _ => &local_open,
+        };
+
+        let (mut stitched_local, step_trunc, noding_budget_err) =
+            extract_cycles_from_open_segments_local(
+                seg_slice,
+                snap_tol_space,
+                open_eps_len,
+                open_eps_area,
+            );
+        if let Some(reason) = noding_budget_err {
+            reasons.push(reason);
+        }
+        let used_approx = !stitched_local.is_empty()
+            && (seg_slice.iter().any(|s| s.is_approx)
+                || stitched_local.iter().any(|c| c.used_approx));
+        for cyc in &mut stitched_local {
+            for pt in &mut cyc.pts {
+                pt[0] += cluster_ox;
+                pt[1] += cluster_oy;
+            }
+            if let Some(ref mut segs) = cyc.curve_segments {
+                for seg in segs {
+                    match seg {
+                        PolyCurveSeg::Line(p0, p1) => {
+                            p0[0] += cluster_ox;
+                            p0[1] += cluster_oy;
+                            p1[0] += cluster_ox;
+                            p1[1] += cluster_oy;
+                        }
+                        PolyCurveSeg::Arc(arc) => {
+                            arc.center.0 += cluster_ox;
+                            arc.center.1 += cluster_oy;
+                        }
+                    }
+                }
+            }
+        }
+        ClusterStitchResult {
+            processed,
+            gap_snapped,
+            stitched: stitched_local,
+            reasons,
+            step_trunc,
+            used_approx,
+        }
+    };
+
+    let cluster_results: Vec<ClusterStitchResult> =
+        if open_clusters.len() >= 2 && finite_segs.len() >= 256 {
+            open_clusters.into_par_iter().map(run_cluster).collect()
+        } else {
+            open_clusters.into_iter().map(run_cluster).collect()
+        };
+
+    let mut summary = SpaceOpenStitchSummary {
+        stitched: Vec::new(),
+        processed: 0,
+        gap_snapped: 0,
+        reasons: Vec::new(),
+        any_step_trunc: false,
+        used_approx: false,
+    };
+    let mut seen_reasons: HashSet<String> = HashSet::new();
+    for res in cluster_results {
+        summary.processed += res.processed;
+        summary.gap_snapped += res.gap_snapped;
+        summary.used_approx |= res.used_approx;
+        for reason in res.reasons {
+            if seen_reasons.insert(reason.clone()) {
+                summary.reasons.push(reason);
+            }
+        }
+        summary.any_step_trunc |= res.step_trunc;
+        summary.stitched.extend(res.stitched);
+    }
+    summary
+}
+
 pub(crate) fn compute_closed_loops_with_gap_tol(
     scene: &NormalizedScene,
     layers: &[String],
@@ -9962,9 +10303,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
 ) -> LoopOverlaySummary {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let norm_bbox = bbox_filter.map(normalize_bbox);
-    let cont_eps = norm_bbox
-        .map(|nb| (nb[2] - nb[0]).max(nb[3] - nb[1]) * 0.002)
-        .unwrap_or(0.0);
+    let cont_axes = norm_bbox.map(bbox_axis_eps);
 
     struct ClosedInput {
         pts: Vec<[f64; 2]>,
@@ -10077,8 +10416,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
         }
         match ent.etype.as_str() {
             "HATCH" => {
-                if let Some(nb) = norm_bbox {
-                    if !bbox_contained_in(ent.bbox, nb, cont_eps) {
+                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                    if !bbox_contained_in_axes(ent.bbox, nb, ex, ey) {
                         continue;
                     }
                 }
@@ -10090,8 +10429,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 }
             }
             "LWPOLYLINE" | "POLYLINE" | "CIRCLE" | "ELLIPSE" | "SPLINE" if ent.closed => {
-                if let Some(nb) = norm_bbox {
-                    if !bbox_contained_in(ent.bbox, nb, cont_eps) {
+                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                    if !bbox_contained_in_axes(ent.bbox, nb, ex, ey) {
                         continue;
                     }
                 }
@@ -10138,7 +10477,9 @@ fn compute_closed_loops_with_all_opts_budgeted(
             "LINE" | "ARC" | "LWPOLYLINE" | "POLYLINE" | "ELLIPSE" | "SPLINE" if !ent.closed => {
                 if ent.points.len() >= 2 {
                     let bucket = by_space.entry(ent.space.clone()).or_default();
-                    let has_curvs = ent.seg_curvatures.len() == ent.points.len() - 1;
+                    let n_segs = ent.points.len() - 1;
+                    let has_curvs = ent.seg_curvatures.len() == n_segs;
+                    let ent_arc_opt = ent.projected_arc.as_deref().copied();
                     let ent_layer_arc: Arc<str> = Arc::from(ent.layer.as_str());
                     for (seg_idx, w) in ent.points.windows(2).enumerate() {
                         if w[0][0].is_finite()
@@ -10154,6 +10495,16 @@ fn compute_closed_loops_with_all_opts_budgeted(
                             };
                             let is_approx = ent.etype == "SPLINE"
                                 || (matches!(ent.etype.as_str(), "ARC" | "ELLIPSE") && !has_curvs);
+                            let src_arc = ent_arc_opt.map(|arc| {
+                                let dt = arc.sweep / (n_segs as f64);
+                                crate::transform::ProjectedArc {
+                                    center: arc.center,
+                                    u: arc.u,
+                                    v: arc.v,
+                                    start: arc.start + dt * (seg_idx as f64),
+                                    sweep: dt,
+                                }
+                            });
                             bucket.open_segments.push(OpenSeg {
                                 a: (w[0][0], w[0][1]),
                                 b: (w[1][0], w[1][1]),
@@ -10161,6 +10512,7 @@ fn compute_closed_loops_with_all_opts_budgeted(
                                 delta_area,
                                 exact_len,
                                 is_approx,
+                                src_arc,
                             });
                         }
                     }
@@ -10226,195 +10578,103 @@ fn compute_closed_loops_with_all_opts_budgeted(
             total_hatch_area += bucket.hatch_area_space * inv_scale2;
         }
 
-        // Step 1 (W3/v5 + Track-A flyspeck immunity): partition open segments into disjoint
-        // connected AABB clusters (inflated by a scale-adaptive local snap margin) so an outlier
-        // stray LINE at `(1e8, 1e8)` never stretches open-segment tolerances near `(0, 0)`.
+        // Step 1 (W3/v5 + Track-A flyspeck immunity + Layer-Isolated Topology):
+        // 1a) Stitch all open segments together for whole-drawing net/gross area & loops.
+        // 1b) When >= 2 layers contribute open segments, stitch each layer independently so
+        //     cross-layer junctions/overlaps NEVER misattribute another layer's holes/regions
+        //     into `by_layer_net_area` (and real layers named `"MIXED"` never collide with
+        //     internal cross-layer edges).
         let mut stitched_world = Vec::new();
+        let mut per_layer_stitched: Vec<(String, Vec<StitchedCycleLocal>)> = Vec::new();
+        let mut ran_per_layer_open_stitching = false;
         if !bucket.open_segments.is_empty() {
-            let finite_segs: Vec<OpenSeg> = bucket
-                .open_segments
-                .into_iter()
-                .filter(|s| {
-                    s.a.0.is_finite()
-                        && s.a.1.is_finite()
-                        && s.b.0.is_finite()
-                        && s.b.1.is_finite()
-                        && (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > 0.0
-                })
-                .collect();
-            if !finite_segs.is_empty() {
-                let mut seg_lens: Vec<f64> = finite_segs
-                    .iter()
-                    .map(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1))
-                    .collect();
-                seg_lens.sort_by(f64::total_cmp);
-                let med_seg_len = seg_lens[seg_lens.len() / 2];
-
-                let gap_margin = gap_tol_opt
-                    .filter(|gt| gt.is_finite() && *gt > 0.0)
-                    .map(|gt| gt * scale)
-                    .unwrap_or(0.0);
-                let local_margin = gap_margin
-                    .max(med_seg_len * 1e-3)
-                    .max(med_text_h_world * scale * 1e-2)
-                    .max(1e-6);
-
-                let seg_bboxes: Vec<[f64; 4]> = finite_segs
-                    .iter()
-                    .map(|s| {
-                        [
-                            s.a.0.min(s.b.0) - local_margin,
-                            s.a.1.min(s.b.1) - local_margin,
-                            s.a.0.max(s.b.0) + local_margin,
-                            s.a.1.max(s.b.1) + local_margin,
-                        ]
-                    })
-                    .collect();
-                let open_clusters = partition_disjoint_bbox_components(&seg_bboxes, 1e-4);
-
-                struct ClusterStitchResult {
-                    processed: usize,
-                    gap_snapped: usize,
-                    stitched: Vec<StitchedCycleLocal>,
-                    reasons: Vec<String>,
-                    step_trunc: bool,
-                    used_approx: bool,
+            let mut seen_reasons: HashSet<String> = degraded_reasons.iter().cloned().collect();
+            let whole = stitch_open_segments_for_space(
+                &bucket.open_segments,
+                scale,
+                med_text_h_world,
+                gap_tol_opt,
+            );
+            open_segments_processed += whole.processed;
+            gap_snapped_count += whole.gap_snapped;
+            used_curve_approx |= whole.used_approx;
+            for reason in whole.reasons {
+                any_incomplete = true;
+                any_area_degraded = true;
+                if seen_reasons.insert(reason.clone()) {
+                    degraded_reasons.push(reason);
                 }
-                let run_cluster = |comp: Vec<usize>| -> ClusterStitchResult {
-                    let mut min_x = f64::INFINITY;
-                    let mut min_y = f64::INFINITY;
-                    let mut max_x = f64::NEG_INFINITY;
-                    let mut max_y = f64::NEG_INFINITY;
-                    for &si in &comp {
-                        let s = &finite_segs[si];
-                        for p in [s.a, s.b] {
-                            min_x = min_x.min(p.0);
-                            min_y = min_y.min(p.1);
-                            max_x = max_x.max(p.0);
-                            max_y = max_y.max(p.1);
-                        }
-                    }
-                    let cluster_ox = 0.5 * (min_x + max_x);
-                    let cluster_oy = 0.5 * (min_y + max_y);
-                    let cluster_diag = (max_x - min_x).hypot(max_y - min_y);
-                    if !cluster_ox.is_finite()
-                        || !cluster_oy.is_finite()
-                        || !cluster_diag.is_finite()
-                        || cluster_diag <= 0.0
-                    {
-                        return ClusterStitchResult {
-                            processed: 0,
-                            gap_snapped: 0,
-                            stitched: Vec::new(),
-                            reasons: Vec::new(),
-                            step_trunc: false,
-                            used_approx: false,
-                        };
-                    }
-                    let open_eps_len =
-                        (cluster_diag * 1e-6).max(f64::EPSILON * cluster_diag * 1024.0);
-                    let open_eps_area = open_eps_len * open_eps_len;
-                    let snap_tol_space = open_eps_len;
+            }
+            if whole.any_step_trunc {
+                any_incomplete = true;
+                any_area_degraded = true;
+                if seen_reasons.insert("loop_cycle_step_limit_reached".to_string()) {
+                    degraded_reasons.push("loop_cycle_step_limit_reached".to_string());
+                }
+            }
+            stitched_open_cycles += whole.stitched.len();
+            stitched_world = whole.stitched;
 
-                    let local_open: Vec<OpenSeg> = comp
-                        .iter()
-                        .map(|&si| &finite_segs[si])
-                        .filter(|s| (s.b.0 - s.a.0).hypot(s.b.1 - s.a.1) > open_eps_len * 0.01)
-                        .map(|s| OpenSeg {
-                            a: (s.a.0 - cluster_ox, s.a.1 - cluster_oy),
-                            b: (s.b.0 - cluster_ox, s.b.1 - cluster_oy),
-                            layer: s.layer.clone(),
-                            delta_area: s.delta_area,
-                            exact_len: s.exact_len,
-                            is_approx: s.is_approx,
-                        })
-                        .collect();
-
-                    let processed = local_open.len();
-                    if processed < 3 {
-                        return ClusterStitchResult {
-                            processed,
-                            gap_snapped: 0,
-                            stitched: Vec::new(),
-                            reasons: Vec::new(),
-                            step_trunc: false,
-                            used_approx: false,
-                        };
-                    }
-
-                    let mut reasons = Vec::new();
-                    let mut gap_snapped = 0usize;
-                    let snapped_open: Vec<OpenSeg>;
-                    let seg_slice: &[OpenSeg] = match gap_tol_opt {
-                        Some(gt) if gt.is_finite() && gt * scale > snap_tol_space => {
-                            let (snapped, sn_cnt, snap_budget_err) =
-                                snap_open_segments_with_tol_local(&local_open, gt * scale, open_eps_len);
-                            gap_snapped += sn_cnt;
-                            if let Some(reason) = snap_budget_err {
-                                reasons.push(reason);
-                            }
-                            snapped_open = snapped;
-                            &snapped_open
-                        }
-                        _ => &local_open,
-                    };
-
-                    let (mut stitched_local, step_trunc, noding_budget_err) =
-                        extract_cycles_from_open_segments_local(
-                            seg_slice,
-                            snap_tol_space,
-                            open_eps_len,
-                            open_eps_area,
-                        );
-                    if let Some(reason) = noding_budget_err {
-                        reasons.push(reason);
-                    }
-                    let used_approx =
-                        !stitched_local.is_empty() && seg_slice.iter().any(|s| s.is_approx);
-                    for cyc in &mut stitched_local {
-                        for pt in &mut cyc.pts {
-                            pt[0] += cluster_ox;
-                            pt[1] += cluster_oy;
-                        }
-                    }
-                    ClusterStitchResult {
-                        processed,
-                        gap_snapped,
-                        stitched: stitched_local,
-                        reasons,
-                        step_trunc,
-                        used_approx,
-                    }
-                };
-
-                let cluster_results: Vec<ClusterStitchResult> =
-                    if open_clusters.len() >= 2 && finite_segs.len() >= 256 {
-                        open_clusters.into_par_iter().map(run_cluster).collect()
+            let mut open_by_layer: std::collections::BTreeMap<String, Vec<OpenSeg>> =
+                std::collections::BTreeMap::new();
+            for seg in bucket.open_segments {
+                let ly_key = seg.layer.to_ascii_lowercase();
+                open_by_layer.entry(ly_key).or_default().push(seg);
+            }
+            if open_by_layer.len() >= 2 {
+                ran_per_layer_open_stitching = true;
+                let total_segs_for_par: usize = open_by_layer.values().map(Vec::len).sum();
+                let eligible_layers: Vec<(String, Vec<OpenSeg>)> = open_by_layer
+                    .into_iter()
+                    .filter(|(_, segs)| segs.len() >= 3)
+                    .collect();
+                let layer_results: Vec<(String, SpaceOpenStitchSummary)> =
+                    if eligible_layers.len() >= 2 && total_segs_for_par >= 256 {
+                        eligible_layers
+                            .into_par_iter()
+                            .map(|(ly_key, segs)| {
+                                let res = stitch_open_segments_for_space(
+                                    &segs,
+                                    scale,
+                                    med_text_h_world,
+                                    gap_tol_opt,
+                                );
+                                (ly_key, res)
+                            })
+                            .collect()
                     } else {
-                        open_clusters.into_iter().map(run_cluster).collect()
+                        eligible_layers
+                            .into_iter()
+                            .map(|(ly_key, segs)| {
+                                let res = stitch_open_segments_for_space(
+                                    &segs,
+                                    scale,
+                                    med_text_h_world,
+                                    gap_tol_opt,
+                                );
+                                (ly_key, res)
+                            })
+                            .collect()
                     };
-
-                let mut seen_reasons: HashSet<String> = HashSet::new();
-                for res in cluster_results {
-                    open_segments_processed += res.processed;
-                    gap_snapped_count += res.gap_snapped;
-                    used_curve_approx |= res.used_approx;
-                    for reason in res.reasons {
+                for (ly_key, ly_res) in layer_results {
+                    used_curve_approx |= ly_res.used_approx;
+                    for reason in ly_res.reasons {
                         any_incomplete = true;
                         any_area_degraded = true;
                         if seen_reasons.insert(reason.clone()) {
                             degraded_reasons.push(reason);
                         }
                     }
-                    if res.step_trunc {
+                    if ly_res.any_step_trunc {
                         any_incomplete = true;
                         any_area_degraded = true;
                         if seen_reasons.insert("loop_cycle_step_limit_reached".to_string()) {
                             degraded_reasons.push("loop_cycle_step_limit_reached".to_string());
                         }
                     }
-                    stitched_open_cycles += res.stitched.len();
-                    stitched_world.extend(res.stitched);
+                    if !ly_res.stitched.is_empty() {
+                        per_layer_stitched.push((ly_key, ly_res.stitched));
+                    }
                 }
             }
         }
@@ -10468,8 +10728,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
             if is_simple_single {
                 // Keep exact unquantized vertices, analytic area, analytic perimeter & analytic bbox (A08!).
                 let bb_world = ci.exact_bbox.unwrap_or(poly_bb);
-                if let Some(nb) = norm_bbox {
-                    if !bbox_contained_in(bb_world, nb, cont_eps) {
+                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                    if !bbox_contained_in_axes(bb_world, nb, ex, ey) {
                         continue;
                     }
                 }
@@ -10526,8 +10786,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     let Some(bb_world) = bbox_from_points(&outer_world) else {
                         continue;
                     };
-                    if let Some(nb) = norm_bbox {
-                        if !bbox_contained_in(bb_world, nb, cont_eps) {
+                    if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                        if !bbox_contained_in_axes(bb_world, nb, ex, ey) {
                             continue;
                         }
                     }
@@ -10576,8 +10836,8 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 let Some(bb_world) = bbox_from_points(&pts_world) else {
                     continue;
                 };
-                if let Some(nb) = norm_bbox {
-                    if !bbox_contained_in(bb_world, nb, cont_eps) {
+                if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                    if !bbox_contained_in_axes(bb_world, nb, ex, ey) {
                         continue;
                     }
                 }
@@ -10586,18 +10846,34 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     .map(|&[x, y]| [x - bb_world[0], y - bb_world[1]])
                     .collect();
                 let poly_a = contour_signed_area(&cyc_shifted).abs();
-                let cyc_curved = cyc
-                    .exact_area
-                    .is_some_and(|ea| poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7);
+                let cyc_curved = cyc.used_approx
+                    || cyc.curve_segments.is_some()
+                    || cyc
+                        .exact_area
+                        .is_some_and(|ea| poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7);
                 let area_space = cyc.exact_area.unwrap_or(poly_a);
                 let perim_space = cyc
                     .exact_perim
                     .unwrap_or_else(|| polyline_perimeter(&cyc_shifted, true));
-                all_overlay_inputs.push((pts_world.clone(), cyc.exact_area, None, None, cyc_curved));
-                by_layer_inputs
-                    .entry(ly.to_ascii_lowercase())
-                    .or_default()
-                    .push((pts_world.clone(), cyc.exact_area, None, None, cyc_curved));
+                all_overlay_inputs.push((
+                    pts_world.clone(),
+                    cyc.exact_area,
+                    None,
+                    cyc.curve_segments.clone(),
+                    cyc_curved,
+                ));
+                if !ran_per_layer_open_stitching && !cyc.is_mixed {
+                    by_layer_inputs
+                        .entry(ly.to_ascii_lowercase())
+                        .or_default()
+                        .push((
+                            pts_world.clone(),
+                            cyc.exact_area,
+                            None,
+                            cyc.curve_segments,
+                            cyc_curved,
+                        ));
+                }
                 raw_loops.push(RawLoopWorld {
                     pts_world,
                     layer: ly,
@@ -10606,6 +10882,39 @@ fn compute_closed_loops_with_all_opts_budgeted(
                     perim_space,
                     bbox_world: bb_world,
                 });
+            }
+        }
+        for (ly_key, ly_cycles) in per_layer_stitched {
+            let entry = by_layer_inputs.entry(ly_key).or_default();
+            for cyc in ly_cycles {
+                let pts_world = cyc.pts;
+                if pts_world.len() >= 3 {
+                    let Some(bb_world) = bbox_from_points(&pts_world) else {
+                        continue;
+                    };
+                    if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                        if !bbox_contained_in_axes(bb_world, nb, ex, ey) {
+                            continue;
+                        }
+                    }
+                    let cyc_shifted: Vec<[f64; 2]> = pts_world
+                        .iter()
+                        .map(|&[x, y]| [x - bb_world[0], y - bb_world[1]])
+                        .collect();
+                    let poly_a = contour_signed_area(&cyc_shifted).abs();
+                    let cyc_curved = cyc.used_approx
+                        || cyc.curve_segments.is_some()
+                        || cyc.exact_area.is_some_and(|ea| {
+                            poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7
+                        });
+                    entry.push((
+                        pts_world,
+                        cyc.exact_area,
+                        None,
+                        cyc.curve_segments,
+                        cyc_curved,
+                    ));
+                }
             }
         }
 
@@ -10622,7 +10931,13 @@ fn compute_closed_loops_with_all_opts_budgeted(
         }
         overlay_shapes_count += shapes_cnt;
 
-        if by_layer_inputs.len() == 1 {
+        if by_layer_inputs.len() == 1
+            && !ran_per_layer_open_stitching
+            && by_layer_inputs
+                .values()
+                .next()
+                .is_some_and(|v| v.len() == all_overlay_inputs.len())
+        {
             if let Some((ly_key, _)) = by_layer_inputs.into_iter().next() {
                 if world_net > 0.0 {
                     *by_layer_net_area.entry(ly_key).or_insert(0.0) += world_net;
@@ -10648,7 +10963,10 @@ fn compute_closed_loops_with_all_opts_budgeted(
                 }
             }
         } else {
-            for (ly_key, ly_contours) in by_layer_inputs {
+            let mut layer_entries: Vec<(String, Vec<AreaContour>)> =
+                by_layer_inputs.into_iter().collect();
+            layer_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (ly_key, ly_contours) in layer_entries {
                 let (ly_net, _, _, partial, ly_curved) =
                     strictly_nested_net_and_gross_partitioned(&ly_contours);
                 incomplete |= partial;
@@ -10665,8 +10983,11 @@ fn compute_closed_loops_with_all_opts_budgeted(
             any_area_degraded = true;
             degraded_reasons.push("conic_overlay_point_budget".into());
         }
-        // Deduplicate loop rows within this space using per-loop scale-adaptive canonical congruence!
-        let mut seen_sigs: HashSet<(u128, usize)> = HashSet::with_capacity(raw_loops.len());
+        // Deduplicate loop rows within this space using per-loop scale-adaptive canonical congruence
+        // PLUS world-space bbox coincidence (so concentric scaled copies at different sizes never
+        // collide on adaptive quantization step!).
+        let mut seen_sigs: HashMap<(u128, usize), Vec<[f64; 4]>> =
+            HashMap::with_capacity(raw_loops.len());
         for rl in raw_loops {
             let bb = rl.bbox_world;
             let rl_diag = (bb[2] - bb[0]).hypot(bb[3] - bb[1]);
@@ -10680,9 +11001,17 @@ fn compute_closed_loops_with_all_opts_budgeted(
             }
             let rl_dedup_eps = rl_eps_len * 10.0;
             let sig = canonical_contour_signature(&rl.pts_world, rl_dedup_eps);
-            if !seen_sigs.insert(sig) {
+            let bucket_bbs = seen_sigs.entry(sig).or_default();
+            let is_dup = bucket_bbs.iter().any(|prev_bb| {
+                (bb[0] - prev_bb[0]).abs() <= rl_dedup_eps
+                    && (bb[1] - prev_bb[1]).abs() <= rl_dedup_eps
+                    && (bb[2] - prev_bb[2]).abs() <= rl_dedup_eps
+                    && (bb[3] - prev_bb[3]).abs() <= rl_dedup_eps
+            });
+            if is_dup {
                 continue;
             }
+            bucket_bbs.push(bb);
             let area = rl.area_space * inv_scale2;
             let perimeter = rl.perim_space * inv_scale;
             let local_pts: Vec<[f64; 2]> = rl
@@ -10954,9 +11283,7 @@ pub fn extract_closed_loops_in_scene_with_all_opts(
     };
 
     let norm_bbox = bbox.map(normalize_bbox);
-    let cont_eps = norm_bbox
-        .map(|nb| (nb[2] - nb[0]).max(nb[3] - nb[1]) * 0.002)
-        .unwrap_or(0.0);
+    let cont_axes = norm_bbox.map(bbox_axis_eps);
     let filtered: Vec<&ClosedLoopRow> = cached
         .rows
         .iter()
@@ -10964,8 +11291,8 @@ pub fn extract_closed_loops_in_scene_with_all_opts(
             if lp.area < min_area {
                 return false;
             }
-            if let Some(nb) = norm_bbox {
-                if !bbox_contained_in(lp.bbox, nb, cont_eps) {
+            if let (Some(nb), Some((ex, ey))) = (norm_bbox, cont_axes) {
+                if !bbox_contained_in_axes(lp.bbox, nb, ex, ey) {
                     return false;
                 }
             }
@@ -11025,8 +11352,11 @@ pub fn extract_closed_loops_in_scene_with_all_opts(
         (Some(net), Some(m)) => Some(crate::round_sig12(net * m * m)),
         _ => None,
     };
-    if cached.total_net_area.is_none() && area_m2_unavailable_reason.is_none() {
-        area_m2_unavailable_reason = Some("loop_noding_budget_exceeded".to_string());
+    if cached.total_net_area.is_none() {
+        area_m2_unavailable_reason = Some(crate::derive_area_m2_unavailable_reason(
+            &cached.degraded_reasons,
+            area_m2_unavailable_reason,
+        ));
     }
     let is_model_space = scene.active_layout.eq_ignore_ascii_case("Model");
     let scale_zones: Vec<crate::ScaleZoneRow> =
@@ -11056,13 +11386,8 @@ pub fn extract_closed_loops_in_scene_with_all_opts(
     } else {
         None
     };
-    let area_m2_confidence = if total_net_area_m2.is_some() {
-        "verified".to_string()
-    } else if header_insunits_area_m2.is_some() {
-        "header_declared_unverified".to_string()
-    } else {
-        "unavailable".to_string()
-    };
+    let area_m2_confidence =
+        crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2);
     let total_net_area_m2_declared = if emit_unit_warn {
         match (cached.total_net_area, raw_unit_mismatch.as_ref()) {
             (Some(net), Some(w)) => Some(crate::round_sig12(net * w.suggested_area_scale_to_m2)),
@@ -11327,6 +11652,7 @@ fn compute_clipped_model_region(
                         delta_area,
                         exact_len,
                         is_approx,
+                        src_arc: None,
                     });
                 }
             }
@@ -11412,6 +11738,7 @@ fn compute_clipped_model_region(
             delta_area: s.delta_area,
             exact_len: s.exact_len,
             is_approx: s.is_approx,
+            src_arc: None,
         })
         .collect();
     let (stitched_local, step_trunc, budget_err) =
@@ -11813,7 +12140,10 @@ pub fn compute_paperspace_measure_breakdown(
         };
         let vp_m2_reason = if vp_m2.is_none() {
             if vp_net.is_none() {
-                Some("loop_noding_budget_exceeded".to_string())
+                Some(crate::derive_area_m2_unavailable_reason(
+                    &vp_degraded,
+                    model_m2_reason.clone(),
+                ))
             } else {
                 model_m2_reason.clone()
             }
@@ -11940,16 +12270,6 @@ pub fn compute_paperspace_measure_breakdown(
         (Some(n), Some(m)) => Some(crate::round_sig12(n * area_scale * m * m)),
         _ => None,
     };
-    let union_m2_reason = if union_m2.is_none() {
-        if union_net.is_none() {
-            Some("loop_noding_budget_exceeded".to_string())
-        } else {
-            model_m2_reason
-        }
-    } else {
-        None
-    };
-
     let mut combined_degraded_reasons = paper_summary.degraded_reasons;
     for vp in &viewport_entries {
         for r in &vp.degraded_reasons {
@@ -11965,6 +12285,18 @@ pub fn compute_paperspace_measure_breakdown(
     {
         combined_degraded_reasons.push("viewport_model_loops_incomplete".to_string());
     }
+    let union_m2_reason = if union_m2.is_none() {
+        if union_net.is_none() {
+            Some(crate::derive_area_m2_unavailable_reason(
+                &combined_degraded_reasons,
+                model_m2_reason,
+            ))
+        } else {
+            model_m2_reason
+        }
+    } else {
+        None
+    };
     let combined_loops_incomplete = paper_summary.loops_incomplete || any_vp_noding_degraded;
     let combined_degraded =
         paper_summary.degraded || combined_loops_incomplete || !combined_degraded_reasons.is_empty();
@@ -12158,6 +12490,10 @@ pub fn extract_closed_loops_rs_with_all_opts(
         res.total_net_area_m2_declared = None;
         res.header_insunits_area_m2 = None;
         res.area_m2_confidence = "unavailable".to_string();
+        res.area_m2_unavailable_reason = Some(crate::derive_area_m2_unavailable_reason(
+            &res.degraded_reasons,
+            res.area_m2_unavailable_reason.take(),
+        ));
         res.scale_zones.clear();
         res.loops_incomplete = true;
         res.area_certainty = res.area_certainty.combine(if res.total == 0 {
@@ -12269,8 +12605,14 @@ pub fn extract_closed_loops_rs_with_all_opts(
             _ => None,
         };
         res.scale_source = "explicit_override".to_string();
+        res.header_insunits_area_m2 = None;
+        res.area_m2_confidence =
+            crate::area_m2_confidence_label(res.total_net_area_m2, res.header_insunits_area_m2);
         res.area_m2_unavailable_reason = if res.total_net_area.is_none() {
-            Some("loop_noding_budget_exceeded".to_string())
+            Some(crate::derive_area_m2_unavailable_reason(
+                &res.degraded_reasons,
+                res.area_m2_unavailable_reason.take(),
+            ))
         } else if res.total_net_area_m2.is_none() {
             Some("unitless_header_requires_explicit_unit".to_string())
         } else {

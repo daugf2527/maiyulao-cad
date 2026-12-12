@@ -552,3 +552,247 @@ def test_p1_uninserted_sandbox_xref_does_not_degrade_area_and_inserted_clears_de
     assert ab["total_net_area_cad"] is None
 
 
+def test_p0_real_dwg_wall_layer_invariance_across_layer_combos_and_csv(tmp_path: Path) -> None:
+    """Real architectural DWG: Wall layer net area (288,000 - 4 inner holes = 21,240) must remain
+    invariant regardless of whether Windows/Doors/full drawing are also measured, and match CSV."""
+    import csv
+
+    dwg = (
+        Path(__file__).resolve().parent.parent
+        / "tests"
+        / "fixtures"
+        / "public_dwgs"
+        / "architectural_example-imperial.dwg"
+    )
+    assert dwg.is_file(), f"missing public fixture {dwg}"
+
+    for combo in ("Wall", "Wall,Windows", "Wall,Doors", "Wall,Doors,Windows", ""):
+        args = ["measure", str(dwg), "--json"]
+        if combo:
+            args.extend(["--layer", combo])
+        rc, js, _, err = _run_cli(*args)
+        assert rc == 0 and js is not None, f"{combo}: {err}"
+        by_layer = {row["layer"].lower(): row for row in js["by_layer"]}
+        assert "wall" in by_layer
+        assert by_layer["wall"]["closed_area"] == pytest.approx(21240.0, abs=1e-3), (
+            f"Wall area drifted under combo={combo!r}: {by_layer['wall']}"
+        )
+        assert by_layer["wall"]["total_length"] == pytest.approx(7044.0, abs=1e-3)
+
+    csv_dir = tmp_path / "csv_out"
+    rc_csv, _, _, err_csv = _run_cli("measure", str(dwg), "--csv-dir", str(csv_dir), "--json")
+    assert rc_csv == 0, err_csv
+    with (csv_dir / "layers.csv").open(encoding="utf-8-sig") as f:
+        csv_rows = {r["layer"].lower(): r for r in csv.DictReader(f)}
+    assert float(csv_rows["wall"]["closed_area"]) == pytest.approx(21240.0, abs=1e-2)
+
+
+def test_p0_real_mixed_layer_and_per_layer_open_topology_parity(tmp_path: Path) -> None:
+    """1. Cross-layer A+B open square must NEVER leak area into a real CAD layer named 'MIXED'.
+    2. Touching, crossing, and overlapping open shapes across layers A and B must yield
+       identical per-layer areas in full-drawing measure/CSV vs single-layer `--layer A/B`."""
+    import csv
+
+    # Case 1: real CAD layer named "MIXED"
+    d_mix = tmp_path / "alias_mixed.dxf"
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    msp.add_line((0.0, 0.0), (10.0, 0.0), dxfattribs={"layer": "A"})
+    msp.add_line((10.0, 0.0), (10.0, 10.0), dxfattribs={"layer": "A"})
+    msp.add_line((10.0, 10.0), (0.0, 10.0), dxfattribs={"layer": "B"})
+    msp.add_line((0.0, 10.0), (0.0, 0.0), dxfattribs={"layer": "B"})
+    msp.add_line((50.0, 0.0), (60.0, 0.0), dxfattribs={"layer": "MIXED"})
+    doc.saveas(str(d_mix))
+
+    csv_dir = tmp_path / "csv_mixed"
+    rc, js, _, err = _run_cli("measure", str(d_mix), "--csv-dir", str(csv_dir), "--json")
+    assert rc == 0 and js is not None, err
+    assert js["total_net_area"] == pytest.approx(100.0, abs=1e-4)
+    by_ly = {r["layer"]: r for r in js["by_layer"]}
+    assert by_ly["MIXED"]["closed_area"] == pytest.approx(0.0, abs=1e-6)
+    with (csv_dir / "layers.csv").open(encoding="utf-8-sig") as f:
+        csv_rows = {r["layer"]: r for r in csv.DictReader(f)}
+    assert float(csv_rows["MIXED"]["closed_area"]) == pytest.approx(0.0, abs=1e-6)
+
+    # Case 2: LINE_touch, LINE_same, ARC_cross -> by_layer[k] == measure --layer k
+    def _add_open_sq(m, x0, y0, x1, y1, layer):
+        pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        for i in range(4):
+            m.add_line(pts[i], pts[(i + 1) % 4], dxfattribs={"layer": layer})
+
+    def _add_open_arc_circle(m, cx, cy, r, layer):
+        m.add_arc((cx, cy), r, 0.0, 180.0, dxfattribs={"layer": layer})
+        m.add_arc((cx, cy), r, 180.0, 360.0, dxfattribs={"layer": layer})
+
+    cases = []
+    for name, builder in [
+        ("line_touch", lambda m: (_add_open_sq(m, 0, 0, 10, 10, "A"), _add_open_sq(m, 10, 0, 20, 10, "B"))),
+        ("line_same", lambda m: (_add_open_sq(m, 0, 0, 10, 10, "A"), _add_open_sq(m, 0, 0, 10, 10, "B"))),
+        ("arc_cross", lambda m: (_add_open_arc_circle(m, 0, 0, 10, "A"), _add_open_arc_circle(m, 10, 0, 10, "B"))),
+    ]:
+        p = tmp_path / f"{name}.dxf"
+        d = ezdxf.new("R2010")
+        builder(d.modelspace())
+        d.saveas(str(p))
+        cases.append((name, p))
+
+    for name, p in cases:
+        rc_all, js_all, _, err_all = _run_cli("measure", str(p), "--json")
+        assert rc_all == 0 and js_all is not None, f"{name}: {err_all}"
+        by_ly = {r["layer"]: r["closed_area"] for r in js_all["by_layer"]}
+        for k in ("A", "B"):
+            rc_k, js_k, _, err_k = _run_cli("measure", str(p), "--layer", k, "--json")
+            assert rc_k == 0 and js_k is not None, f"{name}/{k}: {err_k}"
+            assert by_ly[k] == pytest.approx(js_k["total_net_area"], rel=1e-5, abs=1e-4), (
+                f"{name} layer {k}: full={by_ly[k]} vs single={js_k['total_net_area']}"
+            )
+
+
+def test_p0_elongated_bbox_uses_per_axis_tolerance_no_outer_frame_leak(tmp_path: Path) -> None:
+    """Querying an elongated bbox [0,0,1000,10] must NOT pull in an outer frame [-1,-1,1001,11]
+    via max-dimension tolerance; only the inner 2x2 square (area 4) belongs inside."""
+    for kind in ("lw", "line"):
+        p = tmp_path / f"elongated_{kind}.dxf"
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        outer = [(-1.0, -1.0), (1001.0, -1.0), (1001.0, 11.0), (-1.0, 11.0)]
+        inner = [(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0)]
+        if kind == "lw":
+            msp.add_lwpolyline(outer, close=True)
+            msp.add_lwpolyline(inner, close=True)
+        else:
+            for poly in (outer, inner):
+                for i in range(4):
+                    msp.add_line(poly[i], poly[(i + 1) % 4])
+        doc.saveas(str(p))
+
+        for extra in ([], ["--loops"]):
+            rc, js, _, err = _run_cli("measure", str(p), "--bbox", "0,0,1000,10", *extra, "--json")
+            assert rc == 0 and js is not None, f"{kind}/{extra}: {err}"
+            assert js["total_net_area"] == pytest.approx(4.0, abs=1e-4), (
+                f"{kind}/{extra} leaked outer frame: {js['total_net_area']}"
+            )
+
+
+def test_p1_concentric_nested_loops_not_collapsed_by_dedup(tmp_path: Path) -> None:
+    """Four concentric centered shapes (20x20, 10x10, 4x4, 2x2) must NOT collide under
+    scale-adaptive signature deduplication, while true world-coincident duplicates still collapse."""
+    p = tmp_path / "nested_rect_with_dup.dxf"
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    for half in (10.0, 5.0, 2.0, 1.0, 10.0):  # 4 unique + 1 exact duplicate of outer
+        msp.add_lwpolyline(
+            [(-half, -half), (half, -half), (half, half), (-half, half)],
+            close=True,
+        )
+    doc.saveas(str(p))
+
+    rc, js, _, err = _run_cli("measure", str(p), "--loops", "--json")
+    assert rc == 0 and js is not None, err
+    assert js["total"] == 4, f"expected 4 distinct concentric loops, got {js['total']}"
+    assert len(js["loops"]) == 4
+    # Even-odd nested area: 400 - 100 + 16 - 4 = 312
+    assert js["total_net_area"] == pytest.approx(312.0, abs=1e-4)
+
+    p_c = tmp_path / "nested_circles.dxf"
+    cdoc = ezdxf.new("R2010")
+    cmsp = cdoc.modelspace()
+    for r in (10.0, 5.0, 2.0, 1.0):
+        cmsp.add_circle((0.0, 0.0), r)
+    cdoc.saveas(str(p_c))
+    rc_c, js_c, _, err_c = _run_cli("measure", str(p_c), "--loops", "--json")
+    assert rc_c == 0 and js_c is not None, err_c
+    assert js_c["total"] == 4 and len(js_c["loops"]) == 4
+
+
+def test_p1_open_arc_precision_tangent_refinement_and_bulge_clip_length(tmp_path: Path) -> None:
+    """1. Intersecting open-ARC circles must report area_certainty == 'approximate'.
+    2. Tangent open-ARC circles (d=20, r=10 across phases 0/13/22.5 deg) must retain analytic
+       curve segments into Boolean union (total_net_area ~= 200*pi within rel 1e-5).
+    3. Bulge LWPOLYLINE circle clipped to half-plane bbox [0,-10,10,10] must return exact 10*pi."""
+    import math
+
+    # 1. Intersecting open-ARC circles -> approximate
+    p_cross = tmp_path / "arc_intersect.dxf"
+    doc = ezdxf.new("R2010")
+    msp = doc.modelspace()
+    for cx in (0.0, 10.0):
+        msp.add_arc((cx, 0.0), 10.0, 0.0, 180.0)
+        msp.add_arc((cx, 0.0), 10.0, 180.0, 360.0)
+    doc.saveas(str(p_cross))
+    rc, js, _, err = _run_cli("measure", str(p_cross), "--json")
+    assert rc == 0 and js is not None, err
+    assert js["area_certainty"] == "approximate", f"intersecting open arcs must be approximate: {js}"
+
+    # 2. Tangent open-ARC circles across phases -> 200*pi within rel 1e-5
+    for phase in (0.0, 13.0, 22.5):
+        p_tan = tmp_path / f"arc_tangent_{phase}.dxf"
+        tdoc = ezdxf.new("R2010")
+        tmsp = tdoc.modelspace()
+        for cx in (0.0, 20.0):
+            tmsp.add_arc((cx, 0.0), 10.0, phase, phase + 180.0)
+            tmsp.add_arc((cx, 0.0), 10.0, phase + 180.0, phase + 360.0)
+        tdoc.saveas(str(p_tan))
+        rc_t, js_t, _, err_t = _run_cli("measure", str(p_tan), "--json")
+        assert rc_t == 0 and js_t is not None, f"phase {phase}: {err_t}"
+        assert js_t["total_net_area"] == pytest.approx(200.0 * math.pi, rel=1e-5), (
+            f"tangent phase {phase}: got {js_t['total_net_area']} vs {200.0 * math.pi}"
+        )
+
+    # 3. Bulge LWPOLYLINE circle clipped to right half -> exact 10*pi
+    p_lw = tmp_path / "clip_bulge_lw.dxf"
+    ldoc = ezdxf.new("R2010")
+    lmsp = ldoc.modelspace()
+    lmsp.add_lwpolyline([(10.0, 0.0, 0.0, 0.0, 1.0), (-10.0, 0.0, 0.0, 0.0, 1.0)], close=True)
+    ldoc.saveas(str(p_lw))
+    rc_l, js_l, _, err_l = _run_cli("measure", str(p_lw), "--bbox", "0,-10,10,10", "--json")
+    assert rc_l == 0 and js_l is not None, err_l
+    clipped_len = sum(r["total_length"] for r in js_l["by_layer"])
+    assert clipped_len == pytest.approx(10.0 * math.pi, rel=1e-6), (
+        f"clipped bulge arc length drifted: got {clipped_len} vs {10.0 * math.pi}"
+    )
+
+
+def test_p1_explicit_unit_confidence_and_missing_xref_m2_reason_parity(tmp_path: Path) -> None:
+    """1. Explicit `--unit mm` on a unitless drawing must yield matching `total_net_area_m2` and
+       `area_m2_confidence == 'verified'` on BOTH `measure` and `measure --loops`.
+    2. Missing inserted XREF must report `area_m2_unavailable_reason == 'missing_xrefs'` (never
+       `loop_noding_budget_exceeded`) on BOTH `measure` and `measure --loops`."""
+    # 1. Explicit unit override confidence parity
+    p_u = tmp_path / "unitless_sq.dxf"
+    udoc = ezdxf.new("R2010")
+    udoc.header["$INSUNITS"] = 0
+    udoc.modelspace().add_lwpolyline([(0, 0), (1000, 0), (1000, 1000), (0, 1000)], close=True)
+    udoc.saveas(str(p_u))
+
+    rc_m, jm, _, err_m = _run_cli("measure", str(p_u), "--unit", "mm", "--json")
+    rc_l, jl, _, err_l = _run_cli("measure", str(p_u), "--loops", "--unit", "mm", "--json")
+    assert rc_m == 0 and jm is not None, err_m
+    assert rc_l == 0 and jl is not None, err_l
+    assert jm["total_net_area_m2"] == pytest.approx(1.0, rel=1e-6)
+    assert jl["total_net_area_m2"] == pytest.approx(1.0, rel=1e-6)
+    assert jm["area_m2_confidence"] == "verified"
+    assert jl["area_m2_confidence"] == "verified"
+
+    # 2. Missing XREF truthful m2_unavailable_reason
+    p_x = tmp_path / "lost_xref.dxf"
+    xdoc = ezdxf.new("R2010", setup=True)
+    xdoc.header["$INSUNITS"] = 6
+    xdoc.modelspace().add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+    xdoc.add_xref_def(filename="does_not_exist_hole.dxf", name="MISSING_HOLE")
+    xdoc.modelspace().add_blockref("MISSING_HOLE", insert=(0.0, 0.0))
+    xdoc.saveas(str(p_x))
+
+    for extra in ([], ["--loops"], ["--unit", "m"], ["--loops", "--unit", "m"]):
+        rc_x, jx, _, err_x = _run_cli("measure", str(p_x), *extra, "--json")
+        assert rc_x == 0 and jx is not None, f"{extra}: {err_x}"
+        assert jx["total_net_area"] is None
+        assert jx.get("total_net_area_m2") is None
+        assert any("missing_xrefs" in r for r in jx["degraded_reasons"])
+        reason = jx.get("area_m2_unavailable_reason") or ""
+        assert "missing_xrefs" in reason and "budget" not in reason, (
+            f"{extra} misreported area_m2_unavailable_reason={reason!r}"
+        )
+
+
+

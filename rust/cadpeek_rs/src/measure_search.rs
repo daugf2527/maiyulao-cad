@@ -359,8 +359,11 @@ pub fn stats_impl_with_all_opts(
         (Some(net), Some(m)) => Some(round_sig12(net * m * m)),
         _ => None,
     };
-    if total_net_area_raw.is_none() && area_m2_unavailable_reason.is_none() {
-        area_m2_unavailable_reason = Some("loop_noding_budget_exceeded".to_string());
+    if total_net_area_raw.is_none() {
+        area_m2_unavailable_reason = Some(crate::derive_area_m2_unavailable_reason(
+            &loop_summary.degraded_reasons,
+            area_m2_unavailable_reason,
+        ));
     }
     let scale_zones: Vec<ScaleZoneRow> =
         if !is_paperspace && area_m2_unavailable_reason.as_deref() == Some("multi_scale_modelspace")
@@ -391,13 +394,8 @@ pub fn stats_impl_with_all_opts(
     } else {
         None
     };
-    let area_m2_confidence = if total_net_area_m2.is_some() {
-        "verified".to_string()
-    } else if header_insunits_area_m2.is_some() {
-        "header_declared_unverified".to_string()
-    } else {
-        "unavailable".to_string()
-    };
+    let area_m2_confidence =
+        crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2);
     let total_net_area_m2_declared = if emit_unit_warn {
         match (total_net_area_raw, unit_mismatch_warning.as_ref()) {
             (Some(net), Some(w)) => Some(round_sig12(net * w.suggested_area_scale_to_m2)),
@@ -469,7 +467,7 @@ pub fn stats_impl_with_all_opts(
         mut out_net_area_m2_declared,
         out_calibrated_scale,
         out_scale_source,
-        out_m2_reason,
+        mut out_m2_reason,
         out_paper,
         out_viewports,
         out_model_visible_union,
@@ -569,6 +567,12 @@ pub fn stats_impl_with_all_opts(
         out_header_insunits_area_m2 = None;
         out_area_m2_confidence = "unavailable".to_string();
         out_scale_zones.clear();
+        if !is_paperspace {
+            out_m2_reason = Some(crate::derive_area_m2_unavailable_reason(
+                &out_degraded_reasons,
+                out_m2_reason,
+            ));
+        }
         for row in &mut by_layer {
             row.closed_area = None;
             row.area_certainty = out_area_certainty;

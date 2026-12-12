@@ -1633,6 +1633,74 @@ pub(crate) fn has_doc_completeness_degradation(reasons: &[String]) -> bool {
     })
 }
 
+/// Derive a truthful `area_m2_unavailable_reason` from structured `degraded_reasons` when
+/// `total_net_area` is `None`. Never infers `"loop_noding_budget_exceeded"` merely from `None`.
+pub(crate) fn derive_area_m2_unavailable_reason(
+    degraded_reasons: &[String],
+    existing_reason: Option<String>,
+) -> String {
+    if degraded_reasons
+        .iter()
+        .any(|r| r.starts_with("missing_xrefs("))
+    {
+        return "missing_xrefs".to_string();
+    }
+    if degraded_reasons
+        .iter()
+        .any(|r| r.starts_with("xref_blocked_by_sandbox("))
+    {
+        return "xref_blocked_by_sandbox".to_string();
+    }
+    if degraded_reasons
+        .iter()
+        .any(|r| r.starts_with("dwg_skipped_unknown_objects("))
+    {
+        return "dwg_skipped_unknown_objects".to_string();
+    }
+    if degraded_reasons
+        .iter()
+        .any(|r| r.contains("ResourceLimitExceeded"))
+    {
+        return "memory_budget_exceeded".to_string();
+    }
+    if degraded_reasons
+        .iter()
+        .any(|r| r.contains("spline"))
+    {
+        return "degraded_spline_geometry".to_string();
+    }
+    if degraded_reasons
+        .iter()
+        .any(|r| r.contains("scene_entity_limit_truncated") || r.contains("block_depth_truncated"))
+    {
+        return "scene_truncated".to_string();
+    }
+    if degraded_reasons.iter().any(|r| {
+        r.contains("loop_noding_budget_exceeded")
+            || r.contains("loop_cycle")
+            || r.contains("conic_overlay_point_budget")
+            || r.contains("viewport_model_loops_incomplete")
+    }) {
+        return "loop_noding_budget_exceeded".to_string();
+    }
+    existing_reason.unwrap_or_else(|| "net_area_unavailable".to_string())
+}
+
+/// Unified `area_m2_confidence` label shared across `measure` and `measure --loops`.
+#[inline]
+pub(crate) fn area_m2_confidence_label(
+    total_net_area_m2: Option<f64>,
+    header_insunits_area_m2: Option<f64>,
+) -> String {
+    if total_net_area_m2.is_some() {
+        "verified".to_string()
+    } else if header_insunits_area_m2.is_some() {
+        "header_declared_unverified".to_string()
+    } else {
+        "unavailable".to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_m_per_cad_with_vote(
     explicit_to_m: Option<f64>,
