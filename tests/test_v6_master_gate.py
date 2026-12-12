@@ -17,7 +17,12 @@ import ezdxf
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-BIN = REPO / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
+BIN = Path(
+    os.environ.get("MAIYULAO_CAD_BIN")
+    or os.environ.get("CAD_BIN")
+    or os.environ.get("CADPEEK_CLI_BIN")
+    or str(REPO / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
 PUB = REPO / "tests" / "fixtures" / "public_dwgs"
 
 

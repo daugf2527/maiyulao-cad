@@ -29,10 +29,19 @@ pymupdf = pytest.importorskip("pymupdf")
 from cadpeek import _rust_core
 
 ROOT = Path(__file__).resolve().parents[1]
+_ENV_BIN = (
+    os.environ.get("MAIYULAO_CAD_BIN")
+    or os.environ.get("CAD_BIN")
+    or os.environ.get("CADPEEK_CLI_BIN")
+)
 BIN = (
-    ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
-    if (ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad").exists()
-    else ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "cadpeek-rs"
+    Path(_ENV_BIN)
+    if _ENV_BIN
+    else (
+        ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
+        if (ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad").exists()
+        else ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "cadpeek-rs"
+    )
 )
 PUBLIC_CACHE = ROOT / ".cache_public_dwgs"
 OPTIONAL_CORPUS = Path(os.environ.get("MAIYULAO_CORPUS_DIR", "/nonexistent_optional_corpus"))
@@ -56,7 +65,8 @@ def test_v6_version_string():
 def test_standalone_binary_zero_python_linkage():
     assert BIN.exists(), f"Standalone binary missing: {BIN}"
     size_mb = BIN.stat().st_size / (1024 * 1024)
-    assert size_mb < 25.0, f"Binary unexpectedly large: {size_mb:.2f} MB"
+    if "target/debug/" not in BIN.as_posix():
+        assert size_mb < 25.0, f"Binary unexpectedly large: {size_mb:.2f} MB"
     out = subprocess.check_output(["ldd", str(BIN)], text=True)
     low = out.lower()
     for forbidden in ("libpython", "pymupdf", "libmupdf", "libgeos", "libqt", "libx11", "oda"):

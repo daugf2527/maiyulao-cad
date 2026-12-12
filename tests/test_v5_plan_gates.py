@@ -33,7 +33,12 @@ ezdxf = pytest.importorskip("ezdxf")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PUBLIC_DIR = REPO_ROOT / "tests" / "fixtures" / "public_dwgs"
-CLI_BIN = REPO_ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
+CLI_BIN = Path(
+    os.environ.get("MAIYULAO_CAD_BIN")
+    or os.environ.get("CAD_BIN")
+    or os.environ.get("CADPEEK_CLI_BIN")
+    or str(REPO_ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
 
 
 def _cli(*args: str, env_extra: dict[str, str] | None = None, timeout: int = 60) -> dict:

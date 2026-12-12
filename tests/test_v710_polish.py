@@ -12,7 +12,12 @@ import pytest
 ezdxf = pytest.importorskip("ezdxf")
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
+BIN = Path(
+    os.environ.get("MAIYULAO_CAD_BIN")
+    or os.environ.get("CAD_BIN")
+    or os.environ.get("CADPEEK_CLI_BIN")
+    or str(ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
 MAPWIZE_DWG = ROOT / ".cache_public_dwgs" / "gis_samples" / "gdal_Building_A_Floor_0_Mapwize.dwg"
 ARCH_IMP_DWG = (
     ROOT / "tests" / "fixtures" / "public_dwgs" / "architectural_example-imperial.dwg"

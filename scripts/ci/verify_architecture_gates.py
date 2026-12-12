@@ -115,7 +115,7 @@ STRICT_ZERO_VENDOR_KERNEL = [
     "pyo3_bindings.rs",
 ]
 
-VENDOR_RE = re.compile(r'"[^"]*(?:TCH_|TIANZHENG|TARCH|AECC_)[^"]*"')
+VENDOR_RE = re.compile(r'"[^"]*(?<![A-Za-z0-9])(?:TCH_|TIANZHENG|TARCH|AECC_)[^"]*"')
 STR_LIT_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 
 

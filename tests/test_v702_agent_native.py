@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -16,7 +17,12 @@ import pytest
 ezdxf = pytest.importorskip("ezdxf")
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad"
+BIN = Path(
+    os.environ.get("MAIYULAO_CAD_BIN")
+    or os.environ.get("CAD_BIN")
+    or os.environ.get("CADPEEK_CLI_BIN")
+    or str(ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
+)
 SKILL_MD = ROOT / "skills" / "maiyulao-cad" / "SKILL.md"
 
 

@@ -18,7 +18,10 @@ ezdxf = pytest.importorskip("ezdxf")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUST_BIN = Path(
-    shutil.which("maiyulao-cad")
+    os.environ.get("MAIYULAO_CAD_BIN")
+    or os.environ.get("CAD_BIN")
+    or os.environ.get("CADPEEK_CLI_BIN")
+    or shutil.which("maiyulao-cad")
     or str(REPO_ROOT / "rust" / "cadpeek_rs" / "target" / "release" / "maiyulao-cad")
 )
 
@@ -495,13 +498,16 @@ def test_v10_bbox_containment_filtered_search_any_text_and_mcp_measure_offset(tm
         resps = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         assert len(resps) == 3
 
-        tools = {t["name"]: t for t in resps[0]["result"]["tools"]}
+        by_id = {r["id"]: r for r in resps}
+        assert set(by_id.keys()) == {1, 2, 3}
+
+        tools = {t["name"]: t for t in by_id[1]["result"]["tools"]}
         assert "ANY_TEXT" in tools["cad_query"]["inputSchema"]["properties"]["types"]["description"]
         assert "offset" in tools["cad_measure"]["inputSchema"]["properties"]
 
-        q_body = json.loads(resps[1]["result"]["content"][0]["text"])
+        q_body = json.loads(by_id[2]["result"]["content"][0]["text"])
         assert q_body["hit_count"] == 1 and "剖面底层标签" in q_body["hits"][0]["text"]
 
-        m_body = json.loads(resps[2]["result"]["content"][0]["text"])
+        m_body = json.loads(by_id[3]["result"]["content"][0]["text"])
         assert m_body["total"] == 2 and m_body["offset"] == 1 and m_body["returned"] == 1
 

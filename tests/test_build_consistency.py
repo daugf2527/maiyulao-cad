@@ -37,27 +37,31 @@ def _compute_source_hash(crate_root: Path) -> str:
         files.append((rel, p))
 
     crates_root = crate_root.parent / "crates"
-    for member in ("cad-plugin-api", "cad-enablers", "cad-standards", "cad-sidecar"):
-        member_dir = crates_root / member
-        cargo_toml = member_dir / "Cargo.toml"
-        if cargo_toml.is_file():
-            files.append((f"crates/{member}/Cargo.toml", cargo_toml))
-        member_src = member_dir / "src"
-        if member_src.is_dir():
-            for p in member_src.rglob("*"):
-                if not p.is_file():
-                    continue
-                rel_parts = p.relative_to(member_dir).parts
-                if any(
-                    part.startswith(".")
-                    or part == "target"
-                    or part.endswith("~")
-                    or part.endswith(".swp")
-                    for part in rel_parts
-                ):
-                    continue
-                rel = p.relative_to(member_dir).as_posix()
-                files.append((f"crates/{member}/{rel}", p))
+    if crates_root.is_dir():
+        for member_dir in sorted(crates_root.iterdir(), key=lambda p: p.name):
+            if not member_dir.is_dir() or not (member_dir / "Cargo.toml").is_file():
+                continue
+            member = member_dir.name
+            for top in ("Cargo.toml", "build.rs"):
+                top_path = member_dir / top
+                if top_path.is_file():
+                    files.append((f"crates/{member}/{top}", top_path))
+            member_src = member_dir / "src"
+            if member_src.is_dir():
+                for p in member_src.rglob("*"):
+                    if not p.is_file():
+                        continue
+                    rel_parts = p.relative_to(member_dir).parts
+                    if any(
+                        part.startswith(".")
+                        or part == "target"
+                        or part.endswith("~")
+                        or part.endswith(".swp")
+                        for part in rel_parts
+                    ):
+                        continue
+                    rel = p.relative_to(member_dir).as_posix()
+                    files.append((f"crates/{member}/{rel}", p))
 
     files.sort(key=lambda item: item[0])
 
@@ -88,9 +92,10 @@ def _read_git_head(crate_root: Path) -> str:
 
 
 def _find_cli_binary() -> Path:
-    env_bin = os.environ.get("CADPEEK_CLI_BIN")
-    if env_bin:
-        return Path(env_bin)
+    for var in ("CADPEEK_CLI_BIN", "MAIYULAO_CAD_BIN", "CAD_BIN"):
+        env_bin = os.environ.get(var)
+        if env_bin:
+            return Path(env_bin)
     return CRATE_ROOT / "target" / "release" / "maiyulao-cad"
 
 

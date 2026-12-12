@@ -68,3 +68,21 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
 旧版公开 canteen.dwg 在 160、256、512 MiB 地址空间限制下检查均 SIGABRT。第一版检查提前拒绝了大图，但 160 MiB 下线程池也可能初始化失败。调整线程后每档跑 3 轮，doctor 9/9 正常，inspect 9/9 返回 RESOURCE_LIMIT，未触发信号。此处按阶段估算并发工作量，缓存、上游临时分配、已被调用方持有的结果各有独立生命周期，不能当作整个进程的硬内存上限。
 
 另核实 B12 的最小样本只有 35 字节，ENTITIES 段为空，5 个构建都拒绝导出空 PDF，原目标未变。公开分页合计核对 936 条。
+
+## V00 第一阶段 · 远端整合与同版本集成验收（2026-12-12）
+
+- **分支与远端整合**：从 `1772e16` 切出 `refactor/phase1-integration-baseline`（本地保留检查点 `5fc3677`，暂不推送），拉取并合并 `origin/main`（`3fc5622`，含 `c41993f` 跨平台修复、`419ee06` v11.1.0 校验和同步与 `3fc5622` macOS CI 并行化），形成首个冻结集成基线 `97c0a70`。公开仓库卫生检查通过（无个人路径或私有标识）。
+- **统一构建身份**：Rust 源码哈希 `src_hash = 0938f052f06f8c120f7777163fe6a6002f97c1da3ba32156da15be7e58f6c764`（`Cargo.lock` SHA-256 `4bedbfa9dda141be0da4a626b0d7e0eafdc09a5638f2fffc90b15ce6989e7bf2`），调试版 CLI 与 editable PyO3（`src/cadpeek/_rust_core.abi3.so`）在同一构建指纹 `97c0a70a26da-0938f052f06f8c12` 下逐字节对齐；全量验证均通过 `MAIYULAO_CAD_BIN` / `CAD_BIN` / `CADPEEK_CLI_BIN` + `PATH` 显式指向当前调试版 CLI，避免误用旧版 release 二进制。
+- **初跑暴露并修复的 4 项集成测试/门禁缺陷**（未改动 `rust/` 源码，未刷新任何旧快照）：
+  1. `tests/test_build_consistency.py` 未同步 A00 `build.rs` 对 `rust/crates/*`（含 `cad-kernel` 及子包 `build.rs`）的动态哈希采集，且仅读取 `CADPEEK_CLI_BIN`。已同步采集规则与环境变量优先级。
+  2. `scripts/ci/verify_architecture_gates.py` 的 `VENDOR_RE` 缺少词边界，将 `batch_frames.rs` 中的 `"CADPEEK_BATCH_THREADS"` 误判为 `TCH_` 厂商前缀。已收紧为 `(?<![A-Za-z0-9])(?:TCH_|TIANZHENG|TARCH|AECC_)`。
+  3. `tests/test_v10_convergence_gate.py` 对并发 MCP 批量请求的响应按数组下标 `resps[1]` 取值，在合法 JSON-RPC 2.0 乱序返回 `[1, 3, 2]` 时触发 `KeyError`。已改为按 `id` 映射匹配。
+  4. `tests/test_v5_plan_gates.py`、`test_v6_master_gate.py`、`test_v702_agent_native.py`、`test_v710_polish.py`、`test_rust_v6_standalone.py` 硬编码 `target/release/maiyulao-cad`，导致 `test_v5_plan_gates.py` Case 8 实测命中旧版 release（`78.4137`）失败，而当前构建实测 `78.5083`（相对误差 `0.04% <= 0.1%`）通过。已统一优先读取环境变量（debug 构建跳过 `<25 MB` 体积断言，仍强制检查 `ldd` 零 Python 依赖）。
+- **同版本验证汇总**（`src_hash = 0938f052f06f8c12...`）：
+  - Rust 主包 + 5 个同级 crate：`cargo +1.98.0 test --locked --no-default-features --features cli` 与 `-p cad-kernel -p cad-plugin-api -p cad-enablers -p cad-standards -p cad-sidecar` 共 **310 passed, 0 failed, 0 ignored**（主包 lib 216 + bin 10、`cad-enablers` 16、`cad-kernel` 13、`cad-plugin-api` 22、`cad-sidecar` 27、`cad-standards` 6）。
+  - 架构与版本门禁：`verify_architecture_gates.py --phase p2` **0 violations**；`sync_versions.py --check` **Tier-A 14 manifests == 11.1.0, Tier-B 5 assets == v11.1.0**。
+  - Node 运行时：`node -c` 全部通过，`node --test tests/node_runtime.test.js` **5/5 passed**。
+  - 定向回归：`python3 scripts/eval/refactor_gate.py "$MAIYULAO_CAD_BIN"` **13/13 passed**（注：`.venv` 暂缺 `pikepdf`，P01 需由含 `pikepdf` 的 Python 环境执行，已在 `.github/workflows/ci.yml` 中补齐依赖）。
+  - 公开评估门禁：`.venv/bin/python scripts/eval/ci_gate.py` **全项通过**（L1a 20/20、L1b 21+5、L2 15/15 跨 1/16/4 线程逐字节一致、INV 5/5、T4 P=1.0/R=1.0/dual_switch=0、T5 解析 5/5 最大相对误差 `3.12e-12` + 15/15 守恒、T6 P=1.0/R=1.0/fp=0、L3 58/60=96.67%）。
+  - Python/PyO3 全量测试：非 `needs_local_fixture` 286/286 passed（1 skipped：`test_v710_polish.py` 可选 `CADPEEK_TEST_CJK_DWG` 未设）；`needs_local_fixture` 3/3 passed；合计 **289 passed, 0 failed, 1 skipped**。
+  - 遗留边界（留待后续阶段）：Release LTO 构建与 `<= 23 MiB` 体积验收、Windows/macOS 跨平台 CI 仍待 GitHub Actions；独立实图真值（T5 完整模式）、XDATA 1005 写回保真（第二阶段）和 13 张高峰图内存归因（第三阶段）尚未开始。
