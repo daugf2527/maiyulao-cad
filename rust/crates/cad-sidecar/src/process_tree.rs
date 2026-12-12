@@ -109,7 +109,6 @@ mod win {
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     type Handle = *mut c_void;

@@ -113,11 +113,10 @@ jobs:
           key: win7-nightly
       - name: Build Windows 7 SP1 standalone CLI (static CRT, system allocator, build-std)
         working-directory: rust/cadpeek_rs
+        shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
-        run: |
-          cargo build --release --no-default-features --features cli --bin maiyulao-cad \
-            --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort
+        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort
       - name: Verify PE import table contains zero Win8/10+ static APIs
         shell: pwsh
         run: |

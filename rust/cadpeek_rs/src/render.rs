@@ -29,6 +29,7 @@ use tiny_skia::{
 // Global CJK Font cache + SHX Registry cache + CadDocument cache wrapper
 // ---------------------------------------------------------------------------
 static FONT_CACHE: OnceLock<Mutex<Vec<(String, Arc<Font>, String)>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
 static FC_MATCH_ZH_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
