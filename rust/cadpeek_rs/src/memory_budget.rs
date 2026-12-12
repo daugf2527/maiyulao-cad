@@ -30,13 +30,39 @@ impl Drop for Reservation<'_> {
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Lease {
+    total: &'static AtomicUsize,
+    shared: &'static AtomicUsize,
     bytes: usize,
 }
 
 impl Lease {
     #[inline]
     pub(crate) const fn zero() -> Self {
-        Self { bytes: 0 }
+        Self {
+            total: &TOTAL_RESERVED,
+            shared: &SHARED_LIVE,
+            bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn try_new_on(
+        total: &'static AtomicUsize,
+        shared: &'static AtomicUsize,
+        bytes: usize,
+        limit: usize,
+    ) -> Result<Self, usize> {
+        total
+            .fetch_update(Relaxed, Relaxed, |n| {
+                n.checked_add(bytes).filter(|&v| v <= limit)
+            })
+            .map(|_| ())?;
+        shared.fetch_add(bytes, Relaxed);
+        Ok(Self {
+            total,
+            shared,
+            bytes,
+        })
     }
 
     #[cfg(test)]
@@ -49,8 +75,8 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            SHARED_LIVE.fetch_sub(self.bytes, Relaxed);
-            TOTAL_RESERVED.fetch_sub(self.bytes, Relaxed);
+            self.shared.fetch_sub(self.bytes, Relaxed);
+            self.total.fetch_sub(self.bytes, Relaxed);
         }
     }
 }
@@ -207,7 +233,11 @@ pub(crate) fn reserve_shared(stage: &str, bytes: usize) -> Result<Lease, String>
     }
     claim_with_eviction(stage, bytes)?;
     SHARED_LIVE.fetch_add(bytes, Relaxed);
-    Ok(Lease { bytes })
+    Ok(Lease {
+        total: &TOTAL_RESERVED,
+        shared: &SHARED_LIVE,
+        bytes,
+    })
 }
 
 pub(crate) fn reading(size: u64, dwg: bool) -> Result<Reservation<'static>, String> {
@@ -253,22 +283,35 @@ mod tests {
 
     #[test]
     fn shared_lease_charges_until_final_arc_reference_drops() {
-        let before_total = current_total_reserved();
-        let before_shared = current_shared_live();
+        static TEST_TOTAL: AtomicUsize = AtomicUsize::new(0);
+        static TEST_SHARED: AtomicUsize = AtomicUsize::new(0);
         let bytes = 4 * MIB;
-        let lease = reserve_shared("shared test object", bytes).unwrap();
+        let lease = Lease::try_new_on(&TEST_TOTAL, &TEST_SHARED, bytes, 6 * MIB).unwrap();
         assert_eq!(lease.bytes(), bytes);
         let holder_a = std::sync::Arc::new(lease);
         let holder_b = std::sync::Arc::clone(&holder_a);
-        assert!(current_shared_live() >= before_shared + bytes);
-        assert!(current_total_reserved() >= before_total + bytes);
+        assert_eq!(TEST_SHARED.load(Relaxed), bytes);
+        assert_eq!(TEST_TOTAL.load(Relaxed), bytes);
+        // Exceeding remaining 2 MiB budget must fail while holder_a/holder_b stay alive
+        assert_eq!(
+            Lease::try_new_on(&TEST_TOTAL, &TEST_SHARED, 3 * MIB, 6 * MIB).unwrap_err(),
+            bytes
+        );
         // Dropping the first Arc (e.g., cache eviction) must NOT release the lease
         drop(holder_a);
-        assert!(current_shared_live() >= before_shared + bytes);
+        assert_eq!(TEST_SHARED.load(Relaxed), bytes);
+        assert_eq!(TEST_TOTAL.load(Relaxed), bytes);
         // Dropping the final Arc releases both SHARED_LIVE and TOTAL_RESERVED
         drop(holder_b);
-        assert_eq!(current_shared_live(), before_shared);
-        assert_eq!(current_total_reserved(), before_total);
+        assert_eq!(TEST_SHARED.load(Relaxed), 0);
+        assert_eq!(TEST_TOTAL.load(Relaxed), 0);
+
+        // Smoke-check global reserve_shared without assuming other parallel cargo tests are idle
+        let global_lease = reserve_shared("shared test object", bytes).unwrap();
+        assert_eq!(global_lease.bytes(), bytes);
+        assert!(current_shared_live() >= bytes);
+        assert!(current_total_reserved() >= bytes);
+        drop(global_lease);
     }
 
     #[cfg(target_os = "linux")]
