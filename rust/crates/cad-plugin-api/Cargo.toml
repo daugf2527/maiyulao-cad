@@ -3,6 +3,7 @@ name = "cad-plugin-api"
 version = "11.1.0"
 edition = "2021"
 license = "MIT"
+workspace = "../../cadpeek_rs"
 description = "Dual plugin trait bus, MCP/CLI bidirectional epistemic elicitation engine, .maiyulao-context.toml rule packs & declarative CommandSpec for maiyulao-cad"
 
 [dependencies]
@@ -13,20 +14,3 @@ toml = "0.8"
 
 [lints.rust]
 warnings = "deny"
-
-[profile.dev]
-debug = 0
-strip = "debuginfo"
-
-[profile.dev.package."*"]
-opt-level = 1
-debug = 0
-
-[profile.test]
-debug = 0
-strip = "debuginfo"
-incremental = false
-
-[profile.test.package."*"]
-opt-level = 1
-debug = 0

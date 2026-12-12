@@ -15,8 +15,8 @@ permissions:
   id-token: write
 
 jobs:
-  build-binaries:
-    name: Build CLI (${{ matrix.asset_target }})
+  build-linux:
+    name: Build CLI (${{ matrix.asset_target }}, Ubuntu 22.04 / glibc 2.35)
     strategy:
       fail-fast: false
       matrix:
@@ -24,20 +24,17 @@ jobs:
           - os: ubuntu-latest
             rust_target: x86_64-unknown-linux-gnu
             asset_target: linux-x86_64
-            ext: tar.gz
-            bin: maiyulao-cad
           - os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
             asset_target: linux-aarch64
-            ext: tar.gz
-            bin: maiyulao-cad
-          - os: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            asset_target: windows-x86_64
-            ext: zip
-            bin: maiyulao-cad.exe
     runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04
     steps:
+      - name: Install Ubuntu 22.04 build prerequisites (glibc 2.35)
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential binutils ca-certificates curl git pkg-config python3
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -47,35 +44,102 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
+          key: ubuntu2204-${{ matrix.rust_target }}
       - name: Build release binary
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target ${{ matrix.rust_target }}
-      - name: Package archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Verify Linux glibc <= 2.35 (Ubuntu 22.04 LTS compatibility)
+        run: |
+          python3 scripts/ci/verify_platform_compat.py \
+            --linux-bin "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" \
+            --max-glibc 2.35
+      - name: Package archive (Linux)
         shell: bash
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           mkdir -p dist_bin
-          cp "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" dist_bin/
+          cp "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/maiyulao-cad" dist_bin/
           cp README.md README_ZH.md LICENSE dist_bin/
           tar -czf "maiyulao-cad-${TAG}-${{ matrix.asset_target }}.tar.gz" -C dist_bin .
-      - name: Package archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
-          New-Item -ItemType Directory -Force -Path dist_bin | Out-Null
-          Copy-Item "rust/cadpeek_rs/target/${{ matrix.rust_target }}/release/${{ matrix.bin }}" dist_bin/
-          Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
-          Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-${{ matrix.asset_target }}.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.asset_target }}
           path: maiyulao-cad-*.*
 
+  build-windows:
+    name: Build CLI (windows-x86_64 / Win10+ static CRT)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+      - name: Build release binary (static CRT)
+        working-directory: rust/cadpeek_rs
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-pc-windows-msvc
+      - name: Package archive (Windows)
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          New-Item -ItemType Directory -Force -Path dist_bin | Out-Null
+          Copy-Item "rust/cadpeek_rs/target/x86_64-pc-windows-msvc/release/maiyulao-cad.exe" dist_bin/
+          Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
+          Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-windows-x86_64
+          path: maiyulao-cad-*.*
+
+  build-windows-win7:
+    name: Build CLI (windows-x86_64-win7 / Tier-3 Win7 SP1 compat)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          key: win7-nightly
+      - name: Build Windows 7 SP1 standalone CLI (static CRT, system allocator, build-std)
+        working-directory: rust/cadpeek_rs
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --no-default-features --features cli --bin maiyulao-cad \
+            --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort
+      - name: Verify PE import table contains zero Win8/10+ static APIs
+        shell: pwsh
+        run: |
+          python scripts/ci/verify_platform_compat.py --win7-bin "rust/cadpeek_rs/target/x86_64-win7-windows-msvc/release/maiyulao-cad.exe"
+      - name: Package archive (Windows 7)
+        shell: pwsh
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { $env:GITHUB_REF_NAME }
+          New-Item -ItemType Directory -Force -Path dist_bin | Out-Null
+          Copy-Item "rust/cadpeek_rs/target/x86_64-win7-windows-msvc/release/maiyulao-cad.exe" dist_bin/
+          Copy-Item README.md, README_ZH.md, LICENSE dist_bin/
+          Compress-Archive -Path dist_bin/* -DestinationPath "maiyulao-cad-$tag-windows-x86_64-win7.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-windows-x86_64-win7
+          path: maiyulao-cad-*.zip
+
   build-macos:
-    name: Build macOS CLI & Wheels (arm64 + x86_64)
+    name: Build macOS CLI & Wheels (arm64 + x86_64, macOS 11+ / Monterey 2021 / Ventura 2022)
     runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,12 +150,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-      - name: Build macOS arm64 & x86_64 CLI binaries
+      - name: Build macOS arm64 & x86_64 CLI binaries (MACOSX_DEPLOYMENT_TARGET=11.0)
         working-directory: rust/cadpeek_rs
         shell: bash
         run: |
           cargo build --release --no-default-features --features cli --bin maiyulao-cad --target aarch64-apple-darwin
           cargo build --release --no-default-features --features cli --bin maiyulao-cad --target x86_64-apple-darwin
+      - name: Verify Mach-O minos <= 11.0 (covers macOS 11 Big Sur, 12 Monterey 2021, 13 Ventura 2022+)
+        shell: bash
+        run: |
+          python3 scripts/ci/verify_platform_compat.py --macos-bin rust/cadpeek_rs/target/aarch64-apple-darwin/release/maiyulao-cad --max-minos 11.0
+          python3 scripts/ci/verify_platform_compat.py --macos-bin rust/cadpeek_rs/target/x86_64-apple-darwin/release/maiyulao-cad --max-minos 11.0
       - name: Package macOS CLI archives
         shell: bash
         run: |
@@ -176,11 +245,11 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64
-            manylinux: auto
+            manylinux: "2_28"
             py: python3.12
           - os: ubuntu-24.04-arm
             target: aarch64
-            manylinux: auto
+            manylinux: "2_28"
             py: python3.12
           - os: windows-latest
             target: x64
@@ -224,7 +293,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-binaries, build-macos, build-android, build-wheels, build-sdist]
+    needs: [build-linux, build-windows, build-windows-win7, build-macos, build-android, build-wheels, build-sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

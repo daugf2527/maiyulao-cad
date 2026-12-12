@@ -1,9 +1,25 @@
 [workspace]
+resolver = "2"
+members = [
+    ".",
+    "../crates/cad-kernel",
+    "../crates/cad-plugin-api",
+    "../crates/cad-standards",
+    "../crates/cad-enablers",
+    "../crates/cad-sidecar",
+]
+default-members = ["."]
+
+[workspace.dependencies]
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484" }
+tempfile = "3"
+walkdir = "2.5"
 
 [package]
 name = "maiyulao-cad"
 version = "11.1.0"
 edition = "2021"
+rust-version = "1.92"
 license = "MIT"
 authors = ["Maiyulao CAD Contributors <https://github.com/daugf2527/maiyulao-cad>"]
 description = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) parser, rasterizer, vector PDF, topology audit/diff & CLI (zero Python/ODA)"
@@ -34,7 +50,7 @@ embedded-cjk-font = []
 sha2 = "0.10"
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484", features = ["render", "export"] }
+acadrust = { workspace = true, features = ["render", "export"] }
 cad-enablers = { path = "../crates/cad-enablers" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
@@ -55,11 +71,12 @@ regex = "1"
 rstar = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = { workspace = true }
 tiny-skia = "0.11"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zip = { version = "9.1", default-features = false, features = ["deflate"] }
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
+[target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
 [lints.rust]

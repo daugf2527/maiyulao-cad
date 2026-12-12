@@ -3,7 +3,7 @@
 //! and `CHECKSTANDARDS`-equivalent compliance engine.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use acadrust::{
     CadDocument, Color, DwgReadOptions, DwgReader, DxfReader, DxfReaderConfiguration, Entity,
@@ -368,6 +368,8 @@ pub fn load_standards_from_document(
     }
 }
 
+const MAX_INHERIT_DEPTH: usize = 8;
+
 /// Load a [`CadStandardsProfile`] from any `.dws`, `.dwt`, `.dwg`, `.dxf`, or `.toml` file.
 ///
 /// Binary `.dws`/`.dwt`/`.dwg` files are decoded via
@@ -377,6 +379,39 @@ pub fn load_standards_from_file(
     path: impl AsRef<Path>,
 ) -> Result<CadStandardsProfile, StandardsError> {
     let path = path.as_ref();
+    let sandbox_root = path.parent().and_then(|p| p.canonicalize().ok());
+    let mut visited = std::collections::HashSet::new();
+    load_standards_from_file_inner(path, sandbox_root.as_deref(), &mut visited, 0)
+}
+
+fn load_standards_from_file_inner(
+    path: &Path,
+    sandbox_root: Option<&Path>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> Result<CadStandardsProfile, StandardsError> {
+    if depth > MAX_INHERIT_DEPTH {
+        return Err(StandardsError::Parse(format!(
+            "inherits_dws recursion depth exceeded maximum ({MAX_INHERIT_DEPTH})"
+        )));
+    }
+    let canon = path.canonicalize().map_err(StandardsError::Io)?;
+    if let Some(root) = sandbox_root {
+        if !canon.starts_with(root) {
+            return Err(StandardsError::Parse(format!(
+                "path '{}' escapes standards sandbox directory '{}'",
+                path.display(),
+                root.display()
+            )));
+        }
+    }
+    if !visited.insert(canon.clone()) {
+        return Err(StandardsError::Parse(format!(
+            "circular inherits_dws reference detected at '{}'",
+            path.display()
+        )));
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -384,7 +419,7 @@ pub fn load_standards_from_file(
         .unwrap_or_default();
 
     if ext == "toml" {
-        return load_standards_from_toml_file(path);
+        return load_standards_from_toml_file_inner(path, sandbox_root, visited, depth);
     }
 
     let header_bytes = read_prefix_bytes(path, 32)?;
@@ -415,8 +450,22 @@ pub fn load_standards_from_toml_file(
     path: impl AsRef<Path>,
 ) -> Result<CadStandardsProfile, StandardsError> {
     let path = path.as_ref();
+    let sandbox_root = path.parent().and_then(|p| p.canonicalize().ok());
+    let mut visited = std::collections::HashSet::new();
+    let canon = path.canonicalize().map_err(StandardsError::Io)?;
+    visited.insert(canon);
+    load_standards_from_toml_file_inner(path, sandbox_root.as_deref(), &mut visited, 0)
+}
+
+fn load_standards_from_toml_file_inner(
+    path: &Path,
+    sandbox_root: Option<&Path>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> Result<CadStandardsProfile, StandardsError> {
     let content = std::fs::read_to_string(path)?;
-    let mut profile = load_standards_from_toml_str(&content, path.parent())?;
+    let mut profile =
+        load_standards_from_toml_str_inner(&content, path.parent(), sandbox_root, visited, depth)?;
     profile.source_path = Some(path.to_string_lossy().into_owned());
     if profile.profile_name == "TomlStandards" {
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -432,19 +481,46 @@ pub fn load_standards_from_toml_str(
     toml_str: &str,
     base_dir: Option<&Path>,
 ) -> Result<CadStandardsProfile, StandardsError> {
+    let sandbox_root = base_dir.and_then(|d| d.canonicalize().ok());
+    let mut visited = std::collections::HashSet::new();
+    load_standards_from_toml_str_inner(toml_str, base_dir, sandbox_root.as_deref(), &mut visited, 0)
+}
+
+fn load_standards_from_toml_str_inner(
+    toml_str: &str,
+    base_dir: Option<&Path>,
+    sandbox_root: Option<&Path>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> Result<CadStandardsProfile, StandardsError> {
     let pack: TomlStandardsPack = toml::from_str(toml_str)?;
     let inherits = pack.meta.inherits_dws.or(pack.inherits_dws);
 
     let mut profile = if let Some(rel_or_abs) = inherits {
-        let base_path = Path::new(&rel_or_abs);
-        let resolved = if base_path.is_absolute() {
-            base_path.to_path_buf()
-        } else if let Some(dir) = base_dir {
-            dir.join(base_path)
-        } else {
-            base_path.to_path_buf()
-        };
-        load_standards_from_file(&resolved)?
+        let trimmed = rel_or_abs.trim();
+        let base_path = Path::new(trimmed);
+        if base_path.is_absolute() {
+            return Err(StandardsError::Parse(format!(
+                "inherits_dws must be a relative path within standards directory, got absolute path '{trimmed}'"
+            )));
+        }
+        for comp in base_path.components() {
+            if matches!(comp, std::path::Component::ParentDir | std::path::Component::Prefix(_)) {
+                return Err(StandardsError::Parse(format!(
+                    "inherits_dws path traversal ('..') is forbidden: '{trimmed}'"
+                )));
+            }
+        }
+        let dir = base_dir.ok_or_else(|| {
+            StandardsError::Parse(format!(
+                "inherits_dws '{trimmed}' cannot be resolved without a base directory"
+            ))
+        })?;
+        let resolved = dir.join(base_path);
+        let eff_root = sandbox_root
+            .map(Path::to_path_buf)
+            .or_else(|| dir.canonicalize().ok());
+        load_standards_from_file_inner(&resolved, eff_root.as_deref(), visited, depth + 1)?
     } else {
         CadStandardsProfile {
             profile_name: "TomlStandards".to_string(),
@@ -1304,4 +1380,41 @@ fn read_prefix_bytes(path: &Path, count: usize) -> Result<Vec<u8>, StandardsErro
     let n = file.read(&mut buf)?;
     buf.truncate(n);
     Ok(buf)
+}
+
+#[cfg(test)]
+mod wave1b_security_tests {
+    use super::*;
+
+    #[test]
+    fn test_inherits_dws_rejects_path_traversal_and_cycles() {
+        let dir = std::env::temp_dir().join(format!(
+            "cad_standards_wave1b_sec_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Reject `..` path traversal
+        let trav = dir.join("trav.toml");
+        std::fs::write(&trav, "inherits_dws = \"../../etc/passwd\"\n").unwrap();
+        let err = load_standards_from_file(&trav).expect_err("must reject .. traversal");
+        assert!(err.to_string().contains("traversal"), "unexpected error: {err}");
+
+        // 2. Reject absolute path
+        let abs = dir.join("abs.toml");
+        std::fs::write(&abs, "inherits_dws = \"/etc/passwd\"\n").unwrap();
+        let err = load_standards_from_file(&abs).expect_err("must reject absolute inherits_dws");
+        assert!(err.to_string().contains("relative"), "unexpected error: {err}");
+
+        // 3. Reject circular inherits_dws (a.toml -> b.toml -> a.toml)
+        let a = dir.join("a.toml");
+        let b = dir.join("b.toml");
+        std::fs::write(&a, "inherits_dws = \"b.toml\"\n").unwrap();
+        std::fs::write(&b, "inherits_dws = \"a.toml\"\n").unwrap();
+        let err = load_standards_from_file(&a).expect_err("must reject circular inherits_dws");
+        assert!(err.to_string().contains("circular"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

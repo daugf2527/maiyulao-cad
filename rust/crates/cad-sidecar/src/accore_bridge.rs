@@ -7,7 +7,7 @@
 //! executes with strict timeout process-kill protection and JSON dump parsing.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -213,7 +213,24 @@ pub fn build_accore_invocation(
             dwg_path.display()
         )));
     }
-    std::fs::create_dir_all(sandbox_dir)?;
+    if let Ok(meta) = std::fs::symlink_metadata(sandbox_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(AccoreBridgeError::UnsafeInput(format!(
+                "sandbox_dir '{}' must not be a symlink",
+                sandbox_dir.display()
+            )));
+        }
+    }
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(sandbox_dir)?;
+    }
 
     let stem = dwg_path
         .file_stem()
@@ -320,7 +337,26 @@ pub fn build_accore_invocation(
 
     let script_contents = format!("{}\n", lines.join("\n"));
     let script_path = sandbox_dir.join("run.scr");
-    std::fs::write(&script_path, &script_contents)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&script_path) {
+        if meta.file_type().is_symlink() {
+            return Err(AccoreBridgeError::UnsafeInput(format!(
+                "refusing to write script through symlink '{}'",
+                script_path.display()
+            )));
+        }
+        std::fs::remove_file(&script_path)?;
+    }
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&script_path)?;
+        f.write_all(script_contents.as_bytes())?;
+    }
 
     let dwg_arg = sandbox_dwg.to_string_lossy().into_owned();
     let scr_arg = script_path.to_string_lossy().into_owned();
@@ -398,20 +434,21 @@ pub fn execute_accore_invocation(
             .spawn()?,
     );
 
-    let mut stdout_pipe = child.inner_mut().stdout.take();
-    let mut stderr_pipe = child.inner_mut().stderr.take();
+    let stdout_pipe = child.inner_mut().stdout.take();
+    let stderr_pipe = child.inner_mut().stderr.take();
 
+    const MAX_CHILD_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
     let out_thread = thread::spawn(move || {
         let mut s = String::new();
-        if let Some(ref mut p) = stdout_pipe {
-            let _ = p.read_to_string(&mut s);
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(MAX_CHILD_OUTPUT_BYTES).read_to_string(&mut s);
         }
         s
     });
     let err_thread = thread::spawn(move || {
         let mut s = String::new();
-        if let Some(ref mut p) = stderr_pipe {
-            let _ = p.read_to_string(&mut s);
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(MAX_CHILD_OUTPUT_BYTES).read_to_string(&mut s);
         }
         s
     });

@@ -948,3 +948,105 @@ fn test_accore_bridge_rejects_bad_output_name_and_unlinks_symlink() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wave1b_lisp_oom_and_integer_overflow_safety() {
+    let doc = CadDocument::new();
+
+    // 1. Exponential string doubling bomb must fail cleanly with MemoryLimitExceeded (not OOM).
+    let strcat_bomb = r#"
+        (setq s "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        (setq i 0)
+        (while (< i 30)
+          (setq s (strcat s s))
+          (setq i (1+ i)))
+        (strlen s)
+    "#;
+    let err = eval_autolisp(&doc, strcat_bomb).expect_err("strcat bomb must be rejected");
+    assert!(
+        matches!(err, LispError::MemoryLimitExceeded(_)),
+        "expected MemoryLimitExceeded, got {err:?}"
+    );
+
+    // 2. Exponential binary-tree cons bomb must fail cleanly with MemoryLimitExceeded (not OOM).
+    let cons_bomb = r#"
+        (setq x '(1))
+        (setq i 0)
+        (while (< i 30)
+          (setq x (cons x x))
+          (setq i (1+ i)))
+        x
+    "#;
+    let err = eval_autolisp(&doc, cons_bomb).expect_err("cons tree bomb must be rejected");
+    assert!(
+        matches!(err, LispError::MemoryLimitExceeded(_)),
+        "expected MemoryLimitExceeded, got {err:?}"
+    );
+
+    // 2b. Exponential append doubling bomb must also fail cleanly with MemoryLimitExceeded (not OOM).
+    let append_bomb = r#"
+        (setq x '(1 2 3 4))
+        (setq i 0)
+        (while (< i 30)
+          (setq x (append x x))
+          (setq i (1+ i)))
+        x
+    "#;
+    let err_app = eval_autolisp(&doc, append_bomb).expect_err("append bomb must be rejected");
+    assert!(
+        matches!(err_app, LispError::MemoryLimitExceeded(_)),
+        "expected MemoryLimitExceeded for append bomb, got {err_app:?}"
+    );
+
+    // 3. i64::MIN / -1, (abs i64::MIN), (- i64::MIN), (1+ i64::MAX) must NOT panic!
+    for expr in [
+        "(/ -9223372036854775808 -1)",
+        "(abs -9223372036854775808)",
+        "(- -9223372036854775808)",
+        "(1+ 9223372036854775807)",
+        "(1- -9223372036854775808)",
+        "(+ 9223372036854775807 1)",
+    ] {
+        let err = eval_autolisp(&doc, expr).expect_err("overflow must return Err");
+        assert!(
+            matches!(err, LispError::ArithmeticOverflow(_)),
+            "expected ArithmeticOverflow for {expr}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_wave1b_project_graph_symlink_cycle_and_accore_run_scr_symlink() {
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "cad_sidecar_wave1b_sec_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        // Plant a self-referential symlink cycle inside proj/
+        std::os::unix::fs::symlink(&proj, proj.join("loop_back")).unwrap();
+        let g = ProjectGraph::from_directory(&proj).expect("symlink cycle must not loop/fail");
+        assert_eq!(g.sheets.len(), 0);
+
+        // Plant a symlink at sandbox/run.scr — build_accore_invocation must refuse it!
+        let sb = dir.join("sb");
+        std::fs::create_dir_all(&sb).unwrap();
+        let orig_dwg = dir.join("a.dxf");
+        std::fs::write(&orig_dwg, "0\nEOF\n").unwrap();
+        let victim = dir.join("victim_scr.txt");
+        std::fs::write(&victim, "KEEP_ME").unwrap();
+        std::os::unix::fs::symlink(&victim, sb.join("run.scr")).unwrap();
+
+        let cfg = AccoreBridgeConfig::default();
+        let err = build_accore_invocation(&cfg, &orig_dwg, &[], &[], &sb)
+            .expect_err("must refuse symlinked run.scr");
+        assert!(matches!(err, AccoreBridgeError::UnsafeInput(_)));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP_ME");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

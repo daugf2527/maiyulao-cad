@@ -1660,14 +1660,19 @@ pub fn stage_or_run_accore_plugin(
     if let Some(ref bin) = host_bin {
         cfg.host_binary = bin.clone();
     }
-    let sandbox_dir = std::env::temp_dir().join(format!(
-        "maiyulao_accore_{}_{}",
-        std::process::id(),
-        dwg_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("dwg")
-    ));
+    let safe_stem: String = dwg_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dwg")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(32)
+        .collect();
+    let sandbox_temp = tempfile::Builder::new()
+        .prefix(&format!("maiyulao_accore_{safe_stem}_"))
+        .tempdir()
+        .map_err(|e| format!("Failed creating exclusive accore sandbox dir: {e}"))?;
+    let sandbox_dir = sandbox_temp.path().to_path_buf();
     let inv = build_accore_invocation(&cfg, dwg_path, plugin_paths, commands, &sandbox_dir)
         .map_err(|e| format!("Failed staging accore invocation: {e}"))?;
     if execute_if_available && cfg.host_binary.is_file() {
@@ -1679,25 +1684,29 @@ pub fn stage_or_run_accore_plugin(
         let out = json!({
             "mode": "executed",
             "plugin_kinds": kinds,
+            "commands": commands,
             "exit_code": exec.exit_code,
             "timed_out": exec.timed_out,
             "stdout": exec.stdout,
             "stderr": exec.stderr,
             "dump_json": exec.dump_json,
         });
-        let _ = std::fs::remove_dir_all(&sandbox_dir);
+        drop(sandbox_temp);
         return Ok(out);
     }
+    let kept_dir = sandbox_temp.keep();
     let staged = json!({
         "mode": "staged_dry_run",
         "plugin_kinds": kinds,
-        "sandbox_dir": sandbox_dir.display().to_string(),
+        "commands": commands,
+        "sandbox_dir": kept_dir.display().to_string(),
         "script_path": inv.script_path.display().to_string(),
         "sandbox_dwg": inv.sandbox_dwg.display().to_string(),
+        "script_preview": inv.script_contents,
         "host_binary_configured": host_bin.is_some(),
-        "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe to execute Windows .arx/.dll plugins headlessly",
+        "hint": "Set MAIYULAO_ACCORE_BIN=/path/to/accoreconsole.exe (and optional MAIYULAO_ACCORE_COMMANDS) to execute Windows .arx/.dll plugins headlessly",
     });
-    // Keep staged sandbox files intact on disk so callers/CI can actually inspect or invoke them.
+    // Keep staged sandbox files intact on disk so callers/CI can inspect or invoke them.
     Ok(staged)
 }
 
@@ -1932,10 +1941,32 @@ pub fn attach_audit_native_enrichments_with_plugin(
             let execute = std::env::var("MAIYULAO_ACCORE_BIN")
                 .ok()
                 .is_some_and(|s| !s.trim().is_empty());
+            let plugin_pb = PathBuf::from(plugin);
+            let mut commands: Vec<String> = std::env::var("MAIYULAO_ACCORE_COMMANDS")
+                .ok()
+                .map(|raw| {
+                    raw.split(';')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if commands.is_empty() {
+                if let Some(stem) = plugin_pb.file_stem().and_then(|s| s.to_str()) {
+                    let safe_cmd: String = stem
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !safe_cmd.is_empty() {
+                        commands.push(safe_cmd.to_ascii_uppercase());
+                    }
+                }
+            }
             let plugin_res = stage_or_run_accore_plugin(
                 dp,
-                &[PathBuf::from(plugin)],
-                &[],
+                &[plugin_pb],
+                &commands,
                 execute,
             )?;
             obj.insert("accore_plugin".into(), plugin_res);
@@ -2307,6 +2338,9 @@ mod tests {
         )
         .expect("accore dry-run stage");
         let _ = std::fs::remove_file(&dwg_tmp);
+        if let Some(sb) = staged["sandbox_dir"].as_str() {
+            let _ = std::fs::remove_dir_all(sb);
+        }
         assert_eq!(staged["mode"], "staged_dry_run");
         assert_eq!(staged["plugin_kinds"], json!(["ObjectArx"]));
     }

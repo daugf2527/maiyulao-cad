@@ -185,6 +185,7 @@ impl ProjectGraph {
         cad_files.sort();
         dst_files.sort();
 
+        let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
         let mut dst_meta: BTreeMap<String, (String, String)> = BTreeMap::new();
         let mut dst_sheets: Vec<SheetRecord> = Vec::new();
         for dst_path in &dst_files {
@@ -198,7 +199,13 @@ impl ProjectGraph {
                 path: dst_path.clone(),
                 message: e.to_string(),
             })?;
-            collect_dst_metadata(&db, &mut dst_meta, &mut dst_sheets, &mut cad_files);
+            collect_dst_metadata(
+                &db,
+                Some(&canon_dir),
+                &mut dst_meta,
+                &mut dst_sheets,
+                &mut cad_files,
+            );
         }
 
         // Deduplicate cad_files preserving deterministic order.
@@ -238,10 +245,19 @@ impl ProjectGraph {
             message: e.to_string(),
         })?;
 
+        let dst_root = dst_path
+            .parent()
+            .and_then(|p| p.canonicalize().ok());
         let mut dst_meta = BTreeMap::new();
         let mut dst_sheets = Vec::new();
         let mut cad_files = Vec::new();
-        collect_dst_metadata(&db, &mut dst_meta, &mut dst_sheets, &mut cad_files);
+        collect_dst_metadata(
+            &db,
+            dst_root.as_deref(),
+            &mut dst_meta,
+            &mut dst_sheets,
+            &mut cad_files,
+        );
 
         let mut loaded: Vec<(String, CadDocument)> = Vec::new();
         for path in &cad_files {
@@ -268,10 +284,13 @@ impl ProjectGraph {
         let mut dst_meta = BTreeMap::new();
         let mut dst_sheets = Vec::new();
         let mut _ignored_files = Vec::new();
-        collect_dst_metadata(dst, &mut dst_meta, &mut dst_sheets, &mut _ignored_files);
+        collect_dst_metadata(dst, None, &mut dst_meta, &mut dst_sheets, &mut _ignored_files);
         build_graph_internal(docs, &dst_meta, &dst_sheets)
     }
 }
+
+const MAX_PROJECT_DIR_DEPTH: usize = 32;
+const MAX_PROJECT_FILES: usize = 2_000;
 
 fn collect_project_files(
     dir: &Path,
@@ -284,30 +303,57 @@ fn collect_project_files(
             format!("not a directory: {}", dir.display()),
         )));
     }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&cur)?
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                let low = ext.to_ascii_lowercase();
-                if low == "dwg" || low == "dxf" {
-                    cad_files.push(path);
-                } else if low == "dst" {
-                    dst_files.push(path);
-                }
+    let canon_root = dir.canonicalize()?;
+    let mut total_files = 0usize;
+    let walker = walkdir::WalkDir::new(dir)
+        .max_depth(MAX_PROJECT_DIR_DEPTH)
+        .follow_links(false)
+        .sort_by_file_name();
+    for entry in walker.into_iter().filter_map(Result::ok) {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        if total_files >= MAX_PROJECT_FILES {
+            break;
+        }
+        let path = entry.into_path();
+        // Defense-in-depth: ensure every collected file resolves inside `canon_root`.
+        let Ok(canon_file) = path.canonicalize() else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let low = ext.to_ascii_lowercase();
+            if low == "dwg" || low == "dxf" {
+                cad_files.push(path);
+                total_files += 1;
+            } else if low == "dst" {
+                dst_files.push(path);
+                total_files += 1;
             }
         }
     }
     Ok(())
 }
 
+fn is_path_within_sandbox(path: &Path, sandbox_root: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    canon.starts_with(sandbox_root)
+}
+
 fn collect_dst_metadata(
     db: &SheetSetDatabase,
+    sandbox_root: Option<&Path>,
     dst_meta: &mut BTreeMap<String, (String, String)>,
     dst_sheets: &mut Vec<SheetRecord>,
     cad_files: &mut Vec<PathBuf>,
@@ -324,7 +370,14 @@ fn collect_dst_metadata(
             dst_meta.insert(key, (number.clone(), title.clone()));
             let pb = PathBuf::from(&resolved_file);
             if pb.exists() {
-                cad_files.push(pb);
+                // Confine `.dst` file loading strictly inside sandbox_root (reject `..` & external paths).
+                let allowed = match sandbox_root {
+                    Some(root) => is_path_within_sandbox(&pb, root),
+                    None => false,
+                };
+                if allowed {
+                    cad_files.push(pb);
+                }
             }
         }
         if !number.is_empty() || !title.is_empty() {

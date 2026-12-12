@@ -35,6 +35,8 @@ pub enum LispError {
     ParseError(String),
     StepBudgetExceeded(usize),
     CallDepthExceeded(usize),
+    MemoryLimitExceeded(usize),
+    ArithmeticOverflow(&'static str),
     TypeError(String),
     ArityError(String),
     UndefinedFunction(String),
@@ -52,6 +54,12 @@ impl fmt::Display for LispError {
             Self::CallDepthExceeded(n) => {
                 write!(f, "AutoLISP recursion depth exceeded (limit={n})")
             }
+            Self::MemoryLimitExceeded(n) => {
+                write!(f, "AutoLISP memory/allocation limit exceeded (limit={n})")
+            }
+            Self::ArithmeticOverflow(op) => {
+                write!(f, "AutoLISP integer arithmetic overflow in {op}")
+            }
             Self::TypeError(m) => write!(f, "AutoLISP type error: {m}"),
             Self::ArityError(m) => write!(f, "AutoLISP arity error: {m}"),
             Self::UndefinedFunction(name) => write!(f, "undefined AutoLISP function: {name}"),
@@ -67,6 +75,12 @@ impl std::error::Error for LispError {}
 
 /// Hard nesting cap for S-expression and `ssget` filter parsers to prevent stack overflow.
 const MAX_PARSE_DEPTH: usize = 256;
+/// Hard per-string byte cap (1 MiB) to stop exponential `(strcat s s)` bombs.
+const MAX_STRING_BYTES: usize = 1_048_576;
+/// Hard cumulative heap byte budget per AutoLISP evaluation (16 MiB).
+const MAX_TOTAL_ALLOC_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cumulative cons/tree node allocation budget per AutoLISP evaluation.
+const MAX_CONS_NODES: usize = 200_000;
 
 /// Runtime value in the AutoLISP sandbox.
 pub enum LispValue {
@@ -525,6 +539,8 @@ pub struct LispSandbox<'a> {
     dynamic_frames: Vec<BTreeMap<String, LispValue>>,
     steps_used: usize,
     call_depth: usize,
+    alloc_bytes: usize,
+    cons_nodes_allocated: usize,
 }
 
 /// Convenience helper: evaluate an AutoLISP program with default step budget (`100_000`).
@@ -562,7 +578,53 @@ impl<'a> LispSandbox<'a> {
             dynamic_frames: Vec::new(),
             steps_used: 0,
             call_depth: 0,
+            alloc_bytes: 0,
+            cons_nodes_allocated: 0,
         }
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), LispError> {
+        self.alloc_bytes = self.alloc_bytes.saturating_add(bytes);
+        if self.alloc_bytes > MAX_TOTAL_ALLOC_BYTES {
+            return Err(LispError::MemoryLimitExceeded(MAX_TOTAL_ALLOC_BYTES));
+        }
+        Ok(())
+    }
+
+    fn charge_cons(&mut self, nodes: usize) -> Result<(), LispError> {
+        self.cons_nodes_allocated = self.cons_nodes_allocated.saturating_add(nodes);
+        if self.cons_nodes_allocated > MAX_CONS_NODES {
+            return Err(LispError::MemoryLimitExceeded(MAX_CONS_NODES));
+        }
+        Ok(())
+    }
+
+    fn charge_value_clone(&mut self, val: &LispValue) -> Result<(), LispError> {
+        let rem_nodes = MAX_CONS_NODES.saturating_sub(self.cons_nodes_allocated);
+        let rem_bytes = MAX_TOTAL_ALLOC_BYTES.saturating_sub(self.alloc_bytes);
+        let (nodes, bytes) = value_footprint_capped(
+            val,
+            rem_nodes.saturating_add(1),
+            rem_bytes.saturating_add(1),
+        );
+        if nodes > rem_nodes {
+            return Err(LispError::MemoryLimitExceeded(MAX_CONS_NODES));
+        }
+        if bytes > rem_bytes {
+            return Err(LispError::MemoryLimitExceeded(MAX_TOTAL_ALLOC_BYTES));
+        }
+        if nodes > 0 {
+            self.charge_cons(nodes)?;
+        }
+        if bytes > 0 {
+            self.charge_bytes(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn clone_value_charged(&mut self, val: &LispValue) -> Result<LispValue, LispError> {
+        self.charge_value_clone(val)?;
+        Ok(val.clone())
     }
 
     pub fn steps_used(&self) -> usize {
@@ -589,28 +651,92 @@ impl<'a> LispSandbox<'a> {
         Ok(())
     }
 
-    fn lookup_var(&self, name: &str, locals: &BTreeMap<String, LispValue>) -> LispValue {
+    fn lookup_var(
+        &mut self,
+        name: &str,
+        locals: &BTreeMap<String, LispValue>,
+    ) -> Result<LispValue, LispError> {
         if name == "NIL" {
-            return LispValue::Nil;
+            return Ok(LispValue::Nil);
         }
         if name == "T" {
-            return LispValue::Bool(true);
+            return Ok(LispValue::Bool(true));
         }
         if let Some(v) = locals.get(name) {
-            return v.clone();
+            return self.clone_value_charged(v);
         }
         for frame in self.dynamic_frames.iter().rev() {
             if let Some(v) = frame.get(name) {
-                return v.clone();
+                let rem_nodes = MAX_CONS_NODES.saturating_sub(self.cons_nodes_allocated);
+                let rem_bytes = MAX_TOTAL_ALLOC_BYTES.saturating_sub(self.alloc_bytes);
+                let (nodes, bytes) = value_footprint_capped(
+                    v,
+                    rem_nodes.saturating_add(1),
+                    rem_bytes.saturating_add(1),
+                );
+                if nodes > rem_nodes {
+                    return Err(LispError::MemoryLimitExceeded(MAX_CONS_NODES));
+                }
+                if bytes > rem_bytes {
+                    return Err(LispError::MemoryLimitExceeded(MAX_TOTAL_ALLOC_BYTES));
+                }
+                let cloned = v.clone();
+                if nodes > 0 {
+                    self.charge_cons(nodes)?;
+                }
+                if bytes > 0 {
+                    self.charge_bytes(bytes)?;
+                }
+                return Ok(cloned);
             }
         }
         if let Some(v) = self.globals.get(name) {
-            return v.clone();
+            let rem_nodes = MAX_CONS_NODES.saturating_sub(self.cons_nodes_allocated);
+            let rem_bytes = MAX_TOTAL_ALLOC_BYTES.saturating_sub(self.alloc_bytes);
+            let (nodes, bytes) = value_footprint_capped(
+                v,
+                rem_nodes.saturating_add(1),
+                rem_bytes.saturating_add(1),
+            );
+            if nodes > rem_nodes {
+                return Err(LispError::MemoryLimitExceeded(MAX_CONS_NODES));
+            }
+            if bytes > rem_bytes {
+                return Err(LispError::MemoryLimitExceeded(MAX_TOTAL_ALLOC_BYTES));
+            }
+            let cloned = v.clone();
+            if nodes > 0 {
+                self.charge_cons(nodes)?;
+            }
+            if bytes > 0 {
+                self.charge_bytes(bytes)?;
+            }
+            return Ok(cloned);
         }
         if let Some(f) = self.functions.get(name) {
-            return f.clone();
+            let rem_nodes = MAX_CONS_NODES.saturating_sub(self.cons_nodes_allocated);
+            let rem_bytes = MAX_TOTAL_ALLOC_BYTES.saturating_sub(self.alloc_bytes);
+            let (nodes, bytes) = value_footprint_capped(
+                f,
+                rem_nodes.saturating_add(1),
+                rem_bytes.saturating_add(1),
+            );
+            if nodes > rem_nodes {
+                return Err(LispError::MemoryLimitExceeded(MAX_CONS_NODES));
+            }
+            if bytes > rem_bytes {
+                return Err(LispError::MemoryLimitExceeded(MAX_TOTAL_ALLOC_BYTES));
+            }
+            let cloned = f.clone();
+            if nodes > 0 {
+                self.charge_cons(nodes)?;
+            }
+            if bytes > 0 {
+                self.charge_bytes(bytes)?;
+            }
+            return Ok(cloned);
         }
-        LispValue::Nil
+        Ok(LispValue::Nil)
     }
 
     fn set_var(&mut self, name: &str, val: LispValue, locals: &mut BTreeMap<String, LispValue>) {
@@ -689,8 +815,8 @@ impl<'a> LispSandbox<'a> {
             | LispValue::Str(_)
             | LispValue::EntityName(_)
             | LispValue::SelectionSet(_)
-            | LispValue::Lambda { .. } => Ok(expr.clone()),
-            LispValue::Symbol(name) => Ok(self.lookup_var(name, locals)),
+            | LispValue::Lambda { .. } => self.clone_value_charged(expr),
+            LispValue::Symbol(name) => self.lookup_var(name, locals),
             LispValue::Cons(_, _) => {
                 let items = expr.to_vec()?;
                 if items.is_empty() {
@@ -727,7 +853,7 @@ impl<'a> LispSandbox<'a> {
                             if args.len() != 1 {
                                 return Err(LispError::ArityError("quote requires 1 argument".into()));
                             }
-                            return Ok(args[0].clone());
+                            return self.clone_value_charged(&args[0]);
                         }
                         "SETQ" => {
                             if args.len() % 2 != 0 {
@@ -775,19 +901,20 @@ impl<'a> LispSandbox<'a> {
                                             ));
                                         }
                                         self.tick()?; // for `var` lookup
+                                        self.charge_cons(1)?;
                                         let tail_val = self.take_var(&var, locals);
                                         Ok(LispValue::dotted(head_val, tail_val))
                                     })();
                                     self.call_depth -= 1;
                                     let combined = step_res?;
                                     if want_ret {
-                                        last = combined.clone();
+                                        last = self.clone_value_charged(&combined)?;
                                     }
                                     self.set_var(&var, combined, locals);
                                 } else {
                                     let val = self.eval(&pair[1], locals)?;
                                     if want_ret {
-                                        last = val.clone();
+                                        last = self.clone_value_charged(&val)?;
                                     }
                                     self.set_var(&var, val, locals);
                                 }
@@ -950,15 +1077,19 @@ impl<'a> LispSandbox<'a> {
                             let mut lists: Vec<Vec<LispValue>> = Vec::with_capacity(args.len() - 1);
                             for a in &args[1..] {
                                 let v = self.eval(a, locals)?;
+                                self.charge_value_clone(&v)?;
                                 lists.push(v.to_vec()?);
                             }
                             let min_len = lists.iter().map(Vec::len).min().unwrap_or(0);
+                            self.charge_cons(min_len)?;
                             let mut results = Vec::with_capacity(min_len);
                             self.dynamic_frames.push(std::mem::take(locals));
                             let map_res = (|| {
                                 for i in 0..min_len {
-                                    let call_args: Vec<LispValue> =
-                                        lists.iter().map(|l| l[i].clone()).collect();
+                                    let mut call_args = Vec::with_capacity(lists.len());
+                                    for l in &lists {
+                                        call_args.push(self.clone_value_charged(&l[i])?);
+                                    }
                                     results.push(self.apply(&func_val, &call_args)?);
                                 }
                                 Ok(LispValue::from_vec(results))
@@ -1145,7 +1276,7 @@ impl<'a> LispSandbox<'a> {
                 require_arity(op, args, 1)?;
                 match &args[0] {
                     LispValue::Nil => Ok(LispValue::Nil),
-                    LispValue::Cons(a, _) => Ok((**a).clone()),
+                    LispValue::Cons(a, _) => self.clone_value_charged(a),
                     other => Err(LispError::TypeError(format!("car expects list, got {other:?}"))),
                 }
             }
@@ -1153,7 +1284,7 @@ impl<'a> LispSandbox<'a> {
                 require_arity(op, args, 1)?;
                 match &args[0] {
                     LispValue::Nil => Ok(LispValue::Nil),
-                    LispValue::Cons(_, b) => Ok((**b).clone()),
+                    LispValue::Cons(_, b) => self.clone_value_charged(b),
                     other => Err(LispError::TypeError(format!("cdr expects list, got {other:?}"))),
                 }
             }
@@ -1189,36 +1320,72 @@ impl<'a> LispSandbox<'a> {
                 if n < 0 {
                     return Ok(LispValue::Nil);
                 }
-                let list = args[1].to_vec()?;
-                Ok(list.get(n as usize).cloned().unwrap_or(LispValue::Nil))
+                let mut cur = &args[1];
+                let mut idx = 0i64;
+                while let LispValue::Cons(head, tail) = cur {
+                    if idx == n {
+                        return self.clone_value_charged(head);
+                    }
+                    idx += 1;
+                    cur = tail;
+                }
+                Ok(LispValue::Nil)
             }
             "LENGTH" => {
                 require_arity(op, args, 1)?;
-                let list = args[0].to_vec()?;
-                Ok(LispValue::Int(list.len() as i64))
+                let mut cur = &args[0];
+                let mut len = 0i64;
+                while let LispValue::Cons(_, tail) = cur {
+                    len += 1;
+                    cur = tail;
+                }
+                if !matches!(cur, LispValue::Nil) {
+                    return Err(LispError::TypeError("expected proper list".into()));
+                }
+                Ok(LispValue::Int(len))
             }
             "CONS" => {
                 require_arity(op, args, 2)?;
-                Ok(LispValue::dotted(args[0].clone(), args[1].clone()))
+                self.charge_cons(1)?;
+                let a = self.clone_value_charged(&args[0])?;
+                let b = self.clone_value_charged(&args[1])?;
+                Ok(LispValue::dotted(a, b))
             }
-            "LIST" => Ok(LispValue::from_vec(args.to_vec())),
+            "LIST" => {
+                self.charge_cons(args.len())?;
+                let mut cloned = Vec::with_capacity(args.len());
+                for a in args {
+                    cloned.push(self.clone_value_charged(a)?);
+                }
+                Ok(LispValue::from_vec(cloned))
+            }
             "APPEND" => {
+                // Charge full deep-copy cost BEFORE `to_vec()` allocates anything.
+                for a in args {
+                    self.charge_value_clone(a)?;
+                }
                 let mut combined = Vec::new();
                 for a in args {
-                    combined.extend(a.to_vec()?);
+                    let items = a.to_vec()?;
+                    self.charge_cons(items.len())?;
+                    combined.extend(items);
                 }
                 Ok(LispValue::from_vec(combined))
             }
             "REVERSE" => {
                 require_arity(op, args, 1)?;
+                self.charge_value_clone(&args[0])?;
                 let mut items = args[0].to_vec()?;
+                self.charge_cons(items.len())?;
                 items.reverse();
                 Ok(LispValue::from_vec(items))
             }
             "MEMBER" => {
                 require_arity(op, args, 2)?;
+                self.charge_value_clone(&args[1])?;
                 let list = args[1].to_vec()?;
                 if let Some(pos) = list.iter().position(|x| lisp_equal(x, &args[0])) {
+                    self.charge_cons(list.len() - pos)?;
                     Ok(LispValue::from_vec(list[pos..].to_vec()))
                 } else {
                     Ok(LispValue::Nil)
@@ -1237,7 +1404,9 @@ impl<'a> LispSandbox<'a> {
                 } else {
                     let mut sum = 0i64;
                     for a in args {
-                        sum = sum.wrapping_add(a.as_i64()?);
+                        sum = sum
+                            .checked_add(a.as_i64()?)
+                            .ok_or(LispError::ArithmeticOverflow("+"))?;
                     }
                     Ok(LispValue::Int(sum))
                 }
@@ -1251,7 +1420,11 @@ impl<'a> LispSandbox<'a> {
                     return if is_real {
                         Ok(LispValue::Real(-args[0].as_f64()?))
                     } else {
-                        Ok(LispValue::Int(-args[0].as_i64()?))
+                        let v = args[0]
+                            .as_i64()?
+                            .checked_neg()
+                            .ok_or(LispError::ArithmeticOverflow("-"))?;
+                        Ok(LispValue::Int(v))
                     };
                 }
                 if is_real {
@@ -1263,7 +1436,9 @@ impl<'a> LispSandbox<'a> {
                 } else {
                     let mut acc = args[0].as_i64()?;
                     for a in &args[1..] {
-                        acc = acc.wrapping_sub(a.as_i64()?);
+                        acc = acc
+                            .checked_sub(a.as_i64()?)
+                            .ok_or(LispError::ArithmeticOverflow("-"))?;
                     }
                     Ok(LispValue::Int(acc))
                 }
@@ -1279,7 +1454,9 @@ impl<'a> LispSandbox<'a> {
                 } else {
                     let mut prod = 1i64;
                     for a in args {
-                        prod = prod.wrapping_mul(a.as_i64()?);
+                        prod = prod
+                            .checked_mul(a.as_i64()?)
+                            .ok_or(LispError::ArithmeticOverflow("*"))?;
                     }
                     Ok(LispValue::Int(prod))
                 }
@@ -1313,7 +1490,9 @@ impl<'a> LispSandbox<'a> {
                         if d == 0 {
                             return Err(LispError::DivisionByZero);
                         }
-                        acc /= d;
+                        acc = acc
+                            .checked_div(d)
+                            .ok_or(LispError::ArithmeticOverflow("/"))?;
                     }
                     Ok(LispValue::Int(acc))
                 }
@@ -1321,7 +1500,9 @@ impl<'a> LispSandbox<'a> {
             "1+" => {
                 require_arity(op, args, 1)?;
                 match &args[0] {
-                    LispValue::Int(i) => Ok(LispValue::Int(i + 1)),
+                    LispValue::Int(i) => Ok(LispValue::Int(
+                        i.checked_add(1).ok_or(LispError::ArithmeticOverflow("1+"))?,
+                    )),
                     LispValue::Real(r) => Ok(LispValue::Real(r + 1.0)),
                     other => Err(LispError::TypeError(format!("1+ expects number, got {other:?}"))),
                 }
@@ -1329,7 +1510,9 @@ impl<'a> LispSandbox<'a> {
             "1-" => {
                 require_arity(op, args, 1)?;
                 match &args[0] {
-                    LispValue::Int(i) => Ok(LispValue::Int(i - 1)),
+                    LispValue::Int(i) => Ok(LispValue::Int(
+                        i.checked_sub(1).ok_or(LispError::ArithmeticOverflow("1-"))?,
+                    )),
                     LispValue::Real(r) => Ok(LispValue::Real(r - 1.0)),
                     other => Err(LispError::TypeError(format!("1- expects number, got {other:?}"))),
                 }
@@ -1337,7 +1520,9 @@ impl<'a> LispSandbox<'a> {
             "ABS" => {
                 require_arity(op, args, 1)?;
                 match &args[0] {
-                    LispValue::Int(i) => Ok(LispValue::Int(i.abs())),
+                    LispValue::Int(i) => Ok(LispValue::Int(
+                        i.checked_abs().ok_or(LispError::ArithmeticOverflow("abs"))?,
+                    )),
                     LispValue::Real(r) => Ok(LispValue::Real(r.abs())),
                     other => Err(LispError::TypeError(format!("abs expects number, got {other:?}"))),
                 }
@@ -1459,7 +1644,15 @@ impl<'a> LispSandbox<'a> {
                 Ok(LispValue::Real((p2[1] - p1[1]).atan2(p2[0] - p1[0])))
             }
             "STRCAT" => {
-                let mut out = String::new();
+                let mut total_len = 0usize;
+                for a in args {
+                    total_len = total_len.saturating_add(a.as_str()?.len());
+                    if total_len > MAX_STRING_BYTES {
+                        return Err(LispError::MemoryLimitExceeded(MAX_STRING_BYTES));
+                    }
+                }
+                self.charge_bytes(total_len)?;
+                let mut out = String::with_capacity(total_len);
                 for a in args {
                     out.push_str(a.as_str()?);
                 }
@@ -1474,6 +1667,10 @@ impl<'a> LispSandbox<'a> {
                     return Err(LispError::ArityError("strcase requires 1 or 2 args".into()));
                 }
                 let s = args[0].as_str()?;
+                if s.len() > MAX_STRING_BYTES {
+                    return Err(LispError::MemoryLimitExceeded(MAX_STRING_BYTES));
+                }
+                self.charge_bytes(s.len())?;
                 let lower = args.get(1).is_some_and(LispValue::is_truthy);
                 Ok(LispValue::Str(if lower {
                     s.to_lowercase()
@@ -1519,7 +1716,7 @@ impl<'a> LispSandbox<'a> {
         }
     }
 
-    fn builtin_ssget(&self, args: &[LispValue]) -> Result<LispValue, LispError> {
+    fn builtin_ssget(&mut self, args: &[LispValue]) -> Result<LispValue, LispError> {
         let filter_val = match args.len() {
             0 => None,
             1 => match &args[0] {
@@ -1544,7 +1741,12 @@ impl<'a> LispSandbox<'a> {
         };
 
         let mut matched = Vec::new();
-        for (idx, ent) in self.entities.iter().enumerate() {
+        for idx in 0..self.entities.len() {
+            // Charge step budget proportionally so repeated `ssget` cannot amplify CPU work.
+            if (idx & 63) == 63 {
+                self.tick()?;
+            }
+            let ent = self.entities[idx];
             if eval_filter_and(&filter_nodes, ent) {
                 matched.push(idx);
             }
@@ -2397,6 +2599,47 @@ fn parse_list(tokens: &[Token], pos: &mut usize, depth: usize) -> Result<LispVal
     }
 
     Err(LispError::ParseError("unterminated list '('".into()))
+}
+
+fn value_footprint_capped(val: &LispValue, max_nodes: usize, max_bytes: usize) -> (usize, usize) {
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LispValue::Cons(head, tail) => {
+                nodes = nodes.saturating_add(1);
+                if nodes >= max_nodes {
+                    return (max_nodes, bytes);
+                }
+                stack.push(head);
+                stack.push(tail);
+            }
+            LispValue::Str(s) => {
+                bytes = bytes.saturating_add(s.len());
+                if bytes >= max_bytes {
+                    return (nodes, max_bytes);
+                }
+            }
+            LispValue::SelectionSet(ids) => {
+                bytes = bytes.saturating_add(ids.len().saturating_mul(std::mem::size_of::<usize>()));
+                if bytes >= max_bytes {
+                    return (nodes, max_bytes);
+                }
+            }
+            LispValue::Lambda { body, .. } => {
+                nodes = nodes.saturating_add(1);
+                if nodes >= max_nodes {
+                    return (max_nodes, bytes);
+                }
+                for item in body {
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    (nodes, bytes)
 }
 
 fn parse_atom(word: &str) -> LispValue {

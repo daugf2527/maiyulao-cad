@@ -3,32 +3,18 @@ name = "cad-standards"
 version = "11.1.0"
 edition = "2021"
 license = "MIT"
+workspace = "../../cadpeek_rs"
 description = "Zero-code AutoCAD standards ingestion & compliance engine (.dws/.dwt/.toml CHECKSTANDARDS, .dst sheet sets, .las layer states)"
 
 [dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "bc97a4c3d67b31d44f7cf072cb38ef5ee0657484" }
+acadrust = { workspace = true }
 encoding_rs = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 toml = "0.8"
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints.rust]
 warnings = "deny"
-
-[profile.dev]
-debug = 0
-strip = "debuginfo"
-
-[profile.dev.package."*"]
-opt-level = 1
-debug = 0
-
-[profile.test]
-debug = 0
-strip = "debuginfo"
-incremental = false
-
-[profile.test.package."*"]
-opt-level = 1
-debug = 0

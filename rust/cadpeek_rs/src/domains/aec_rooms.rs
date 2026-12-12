@@ -49,6 +49,13 @@ pub struct VirtualRoom {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DoorOpeningItem {
+    pub clear_width_mm: f64,
+    pub source: &'static str,
+    pub xy: [f64; 2],
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
@@ -57,6 +64,8 @@ pub struct VirtualRoomsReport {
     pub virtual_rooms: Vec<VirtualRoom>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub virtual_rooms_total_area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub door_openings: Vec<DoorOpeningItem>,
 }
 
 fn r2(v: f64) -> f64 {
@@ -1050,6 +1059,7 @@ pub fn extract_virtual_rooms_from_doc(
             virtual_bridges_inserted: 0,
             virtual_rooms: Vec::new(),
             virtual_rooms_total_area_m2: None,
+            door_openings: Vec::new(),
         });
     }
 
@@ -1207,6 +1217,19 @@ pub fn extract_virtual_rooms_from_doc(
     }
 
     if wall_pairs_detected == 0 {
+        let mut door_openings: Vec<DoorOpeningItem> = door_arcs
+            .iter()
+            .filter_map(|da| {
+                let w_mm = da.radius * unit_to_mm;
+                (w_mm.is_finite() && (500.0..=2600.0).contains(&w_mm)).then_some(DoorOpeningItem {
+                    clear_width_mm: r2(w_mm),
+                    source: "door_arc",
+                    xy: [r2(da.center[0]), r2(da.center[1])],
+                })
+            })
+            .collect();
+        door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
+        door_openings.truncate(256);
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
@@ -1214,6 +1237,7 @@ pub fn extract_virtual_rooms_from_doc(
             virtual_bridges_inserted: 0,
             virtual_rooms: Vec::new(),
             virtual_rooms_total_area_m2: None,
+            door_openings,
         });
     }
 
@@ -1968,6 +1992,37 @@ pub fn extract_virtual_rooms_from_doc(
             .sum::<f64>()))
     };
 
+    let mut door_openings: Vec<DoorOpeningItem> = Vec::new();
+    for da in &door_arcs {
+        let w_mm = da.radius * unit_to_mm;
+        if w_mm.is_finite() && (500.0..=2600.0).contains(&w_mm) {
+            door_openings.push(DoorOpeningItem {
+                clear_width_mm: r2(w_mm),
+                source: "door_arc",
+                xy: [r2(da.center[0]), r2(da.center[1])],
+            });
+        }
+    }
+    for &(a, b) in &virtual_bridges {
+        let w_mm = (b[0] - a[0]).hypot(b[1] - a[1]) * unit_to_mm;
+        if w_mm.is_finite() && (500.0..=2600.0).contains(&w_mm) {
+            let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+            // Avoid double-counting a doorway already represented by a nearby door swing arc.
+            let near_arc = door_openings.iter().any(|d| {
+                ((d.xy[0] - mid[0]).hypot(d.xy[1] - mid[1]) * unit_to_mm) < w_mm.max(600.0)
+            });
+            if !near_arc {
+                door_openings.push(DoorOpeningItem {
+                    clear_width_mm: r2(w_mm),
+                    source: "virtual_bridge",
+                    xy: [r2(mid[0]), r2(mid[1])],
+                });
+            }
+        }
+    }
+    door_openings.sort_by(|a, b| a.clear_width_mm.total_cmp(&b.clear_width_mm));
+    door_openings.truncate(256);
+
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
@@ -1975,6 +2030,7 @@ pub fn extract_virtual_rooms_from_doc(
         virtual_bridges_inserted: virtual_bridges.len(),
         virtual_rooms,
         virtual_rooms_total_area_m2: total_m2,
+        door_openings,
     })
 }
 

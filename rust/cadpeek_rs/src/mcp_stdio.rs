@@ -38,7 +38,7 @@ use cad_plugin_api::VerbKind;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
@@ -48,6 +48,7 @@ const DEFAULT_SEARCH_LIMIT: usize = 100;
 const DEFAULT_AUDIT_MAX_ANOMALIES: usize = 150;
 pub const MAX_MCP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MCP_HEADER_LINES: usize = 64;
+const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireFraming {
@@ -91,20 +92,59 @@ struct McpFrameError {
     recoverable: bool,
 }
 
+enum BoundedLineResult {
+    Eof,
+    Line,
+    TooLong(usize),
+}
+
+/// Read at most `max_bytes` bytes of a single line from `reader`, preventing unbounded heap
+/// allocation when an untrusted client omits newline terminators.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> io::Result<BoundedLineResult> {
+    buf.clear();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let n = reader.take(limit).read_line(buf)?;
+    if n == 0 {
+        return Ok(BoundedLineResult::Eof);
+    }
+    if n > max_bytes && !buf.ends_with('\n') {
+        return Ok(BoundedLineResult::TooLong(n));
+    }
+    if buf.trim_end_matches(&['\r', '\n'][..]).len() > max_bytes {
+        return Ok(BoundedLineResult::TooLong(buf.len()));
+    }
+    Ok(BoundedLineResult::Line)
+}
+
 fn read_next_mcp_message_ex<R: BufRead>(
     reader: &mut R,
 ) -> Result<Option<(String, WireFraming)>, McpFrameError> {
     let mut first_line = String::new();
     loop {
-        first_line.clear();
-        let n = reader.read_line(&mut first_line).map_err(|e| McpFrameError {
-            message: format!("MCP stdin read failed: {e}"),
-            framing: WireFraming::Newline,
-            code: -32700,
-            recoverable: false,
-        })?;
-        if n == 0 {
-            return Ok(None);
+        match read_line_bounded(reader, &mut first_line, MAX_MCP_MESSAGE_BYTES).map_err(|e| {
+            McpFrameError {
+                message: format!("MCP stdin read failed: {e}"),
+                framing: WireFraming::Newline,
+                code: -32700,
+                recoverable: false,
+            }
+        })? {
+            BoundedLineResult::Eof => return Ok(None),
+            BoundedLineResult::TooLong(n) => {
+                return Err(McpFrameError {
+                    message: format!(
+                        "Invalid Request: line length >= {n} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    ),
+                    framing: WireFraming::Newline,
+                    code: -32600,
+                    recoverable: false,
+                });
+            }
+            BoundedLineResult::Line => {}
         }
         let trimmed = first_line.trim();
         if trimmed.is_empty() {
@@ -125,6 +165,17 @@ fn read_next_mcp_message_ex<R: BufRead>(
             }
             return Ok(Some((trimmed.to_string(), WireFraming::Newline)));
         }
+        if trimmed.len() > MAX_MCP_HEADER_LINE_BYTES {
+            return Err(McpFrameError {
+                message: format!(
+                    "Invalid Request: MCP header line length {} exceeds maximum {MAX_MCP_HEADER_LINE_BYTES} bytes",
+                    trimmed.len()
+                ),
+                framing: WireFraming::ContentLength,
+                code: -32600,
+                recoverable: false,
+            });
+        }
         // Check for LSP/MCP Content-Length header framing
         let mut saw_cl_header = false;
         let mut content_length: Option<Result<usize, String>> =
@@ -132,20 +183,9 @@ fn read_next_mcp_message_ex<R: BufRead>(
         let mut header_line = String::new();
         let mut header_count = 1usize;
         loop {
-            header_line.clear();
-            let hn = reader.read_line(&mut header_line).map_err(|e| McpFrameError {
-                message: format!("MCP header read failed: {e}"),
-                framing: if saw_cl_header || trimmed.contains(':') {
-                    WireFraming::ContentLength
-                } else {
-                    WireFraming::Newline
-                },
-                code: -32700,
-                recoverable: false,
-            })?;
-            if hn == 0 {
-                return Err(McpFrameError {
-                    message: "Unexpected EOF while reading MCP headers".to_string(),
+            match read_line_bounded(reader, &mut header_line, MAX_MCP_HEADER_LINE_BYTES).map_err(
+                |e| McpFrameError {
+                    message: format!("MCP header read failed: {e}"),
                     framing: if saw_cl_header || trimmed.contains(':') {
                         WireFraming::ContentLength
                     } else {
@@ -153,7 +193,31 @@ fn read_next_mcp_message_ex<R: BufRead>(
                     },
                     code: -32700,
                     recoverable: false,
-                });
+                },
+            )? {
+                BoundedLineResult::Eof => {
+                    return Err(McpFrameError {
+                        message: "Unexpected EOF while reading MCP headers".to_string(),
+                        framing: if saw_cl_header || trimmed.contains(':') {
+                            WireFraming::ContentLength
+                        } else {
+                            WireFraming::Newline
+                        },
+                        code: -32700,
+                        recoverable: false,
+                    });
+                }
+                BoundedLineResult::TooLong(n) => {
+                    return Err(McpFrameError {
+                        message: format!(
+                            "Invalid Request: MCP header line length >= {n} exceeds maximum {MAX_MCP_HEADER_LINE_BYTES} bytes"
+                        ),
+                        framing: WireFraming::ContentLength,
+                        code: -32600,
+                        recoverable: false,
+                    });
+                }
+                BoundedLineResult::Line => {}
             }
             let htrim = header_line.trim();
             if htrim.is_empty() {
@@ -3097,5 +3161,18 @@ mod tests {
         let mcad_tools = mcad_val["result"]["tools"].as_array().unwrap();
         assert_eq!(mcad_tools.len(), 8);
         assert!(mcad_tools.iter().any(|t| t["name"] == "cad_pmi"));
+    }
+
+    #[test]
+    fn test_wave1b_mcp_bounded_line_reader_rejects_oversized_header() {
+        let oversized = "X".repeat(MAX_MCP_HEADER_LINE_BYTES + 128);
+        let mut cursor = io::Cursor::new(oversized.into_bytes());
+        let mut buf = String::new();
+        let res = read_line_bounded(&mut cursor, &mut buf, MAX_MCP_HEADER_LINE_BYTES).unwrap();
+        assert!(matches!(res, BoundedLineResult::TooLong(_)));
+        assert!(
+            buf.len() <= MAX_MCP_HEADER_LINE_BYTES + 4,
+            "bounded reader must cap heap allocation"
+        );
     }
 }

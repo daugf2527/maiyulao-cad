@@ -7,6 +7,10 @@ param(
     [switch]$SkipVerify
 )
 $ErrorActionPreference = "Stop"
+# Windows 7 / Server 2008 R2 PowerShell defaults to TLS 1.0; GitHub requires TLS 1.2+.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 $Repo = "daugf2527/maiyulao-cad"
 $FallbackVersion = "v11.0.0"
@@ -91,7 +95,9 @@ function Download-WithFallback {
 
 $Version = Resolve-LatestVersion
 $InstallDir = if ($env:MAIYULAO_CAD_INSTALL_DIR) { $env:MAIYULAO_CAD_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "maiyulao-cad\bin" }
-$Asset = "maiyulao-cad-$Version-windows-x86_64.zip"
+$IsLegacyWin = ($env:MAIYULAO_CAD_WIN7 -eq "1") -or ([System.Environment]::OSVersion.Version -lt [Version]"10.0")
+$TargetSuffix = if ($IsLegacyWin) { "windows-x86_64-win7" } else { "windows-x86_64" }
+$Asset = "maiyulao-cad-$Version-$TargetSuffix.zip"
 $Base = "https://github.com/$Repo/releases/download/$Version"
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("maiyulao-cad-" + [System.Guid]::NewGuid().ToString("N"))
@@ -100,7 +106,7 @@ New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
 try {
     $ZipPath = Join-Path $TmpDir $Asset
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
-    Write-Host "Installing maiyulao-cad $Version (windows-x86_64)..."
+    Write-Host "Installing maiyulao-cad $Version ($TargetSuffix)..."
     Download-WithFallback -RawUrl "$Base/$Asset" -OutFile $ZipPath | Out-Null
 
     $ShouldSkipVerify = $SkipVerify -or ($env:MAIYULAO_SKIP_VERIFY -eq "1")

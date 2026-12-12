@@ -645,9 +645,10 @@ impl StrokeOcrSidecarClient {
             .take()
             .ok_or_else(|| StrokeOcrError::Protocol("missing child stderr".to_string()))?;
 
+        const MAX_SIDECAR_IO_BYTES: u64 = 4 * 1024 * 1024;
         let (tx_out, rx_out) = mpsc::channel();
         let out_handle = thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
+            let mut reader = BufReader::new(std::io::Read::take(stdout, MAX_SIDECAR_IO_BYTES));
             let mut line = String::new();
             let res = reader.read_line(&mut line).map(|_| line);
             let _ = tx_out.send(res);
@@ -656,7 +657,7 @@ impl StrokeOcrSidecarClient {
         let (tx_err, rx_err) = mpsc::channel();
         let err_handle = thread::spawn(move || {
             let mut buf = String::new();
-            let mut reader = BufReader::new(stderr);
+            let mut reader = BufReader::new(std::io::Read::take(stderr, MAX_SIDECAR_IO_BYTES));
             let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
             let _ = tx_err.send(buf);
         });

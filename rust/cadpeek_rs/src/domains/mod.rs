@@ -312,12 +312,17 @@ pub fn enrich_audit_json_with_domain_filtered(
                 .map(|r| r.virtual_rooms.clone())
                 .unwrap_or_default();
             let vrooms_total_m2 = vrooms_rep.as_ref().and_then(|r| r.virtual_rooms_total_area_m2);
+            let door_openings_vec = vrooms_rep
+                .as_ref()
+                .map(|r| r.door_openings.clone())
+                .unwrap_or_default();
             audit_obj.insert(
                 "aec".into(),
                 json!({
                     "axes": grid,
                     "cross_check": cc,
                     "tarch": tarch,
+                    "door_openings": door_openings_vec,
                     "virtual_rooms": vrooms_vec,
                     "virtual_rooms_count": vrooms_vec.len(),
                     "virtual_rooms_total_area_m2": vrooms_total_m2,

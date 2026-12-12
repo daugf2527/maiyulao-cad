@@ -19,10 +19,8 @@ jobs:
       - name: Run Rust unit tests
         working-directory: rust/cadpeek_rs
         run: |
-          cargo test --workspace --no-default-features --features cli
-          for crate in cad-kernel cad-plugin-api cad-enablers cad-standards cad-sidecar; do
-            cargo test --manifest-path "../crates/$crate/Cargo.toml" --target-dir target
-          done
+          cargo test -p maiyulao-cad --no-default-features --features cli
+          cargo test --workspace --exclude maiyulao-cad
       - name: Build standalone CLI
         working-directory: rust/cadpeek_rs
         run: cargo build --release --no-default-features --features cli --bin maiyulao-cad

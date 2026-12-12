@@ -49,7 +49,7 @@ use _rust_core::{
 use cad_plugin_api::VerbKind;
 use clap::{Args, Parser, Subcommand};
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_vendor = "win7")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use serde::Serialize;
@@ -1742,7 +1742,7 @@ fn finalize_render_json(
 
 fn build_doctor_json() -> Value {
     let font_ok = load_font_bytes(None).is_some();
-    let allocator = if cfg!(not(target_os = "android")) {
+    let allocator = if cfg!(not(any(target_os = "android", target_vendor = "win7"))) {
         "mimalloc"
     } else {
         "system"
@@ -4330,19 +4330,19 @@ fn run() -> Result<(), String> {
                         "dim_anomalies_total": total_anomalies,
                         "layouts_data": layouts_data,
                     });
-                    if json {
-                        let cached = load_cad_doc_cached(&file)?;
-                        let snap = out_val.clone();
-                        if let Some(obj) = out_val.as_object_mut() {
-                            v7_bridge::attach_audit_native_enrichments_with_plugin(
-                                obj,
-                                &cached.doc,
-                                Some(Path::new(&file)),
-                                standards.as_deref(),
-                                layer_state.as_deref(),
-                                lisp.as_deref(),
-                                accore_plugin.as_deref(),
-                            )?;
+                    let cached = load_cad_doc_cached(&file)?;
+                    let snap = out_val.clone();
+                    if let Some(obj) = out_val.as_object_mut() {
+                        v7_bridge::attach_audit_native_enrichments_with_plugin(
+                            obj,
+                            &cached.doc,
+                            Some(Path::new(&file)),
+                            standards.as_deref(),
+                            layer_state.as_deref(),
+                            lisp.as_deref(),
+                            accore_plugin.as_deref(),
+                        )?;
+                        if json {
                             v7_bridge::attach_elicitation_and_context(
                                 obj,
                                 VerbKind::Audit,
@@ -4354,6 +4354,8 @@ fn run() -> Result<(), String> {
                                 None,
                             );
                         }
+                    }
+                    if json {
                         print_json_pretty(&out_val)?;
                     } else {
                         println!(
@@ -4363,6 +4365,18 @@ fn run() -> Result<(), String> {
                             total_dims,
                             total_anomalies
                         );
+                        if let Some(sa) = out_val.get("standards_audit") {
+                            println!("  [STANDARDS] {sa}");
+                        }
+                        if let Some(ls) = out_val.get("layer_state_audit") {
+                            println!("  [LAYER-STATE] {ls}");
+                        }
+                        if let Some(lp) = out_val.get("lisp_probe") {
+                            println!("  [LISP] {lp}");
+                        }
+                        if let Some(ap) = out_val.get("accore_plugin") {
+                            println!("  [ACCORE] {ap}");
+                        }
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -4385,7 +4399,11 @@ fn run() -> Result<(), String> {
                     let eff_audit_layout = res.active_layout.clone();
                     let health =
                         compute_health_filtered_rs(&file, &eff_audit_layout, !no_rotate, bbox_arr, &layers)?;
-                    if json {
+                    let has_native_flags = standards.is_some()
+                        || layer_state.is_some()
+                        || lisp.is_some()
+                        || accore_plugin.is_some();
+                    if json || has_native_flags {
                         let health_val = serde_json::to_value(&health)
                             .map_err(|e| format!("Failed serializing health result: {e}"))?;
                         let mut val = serde_json::to_value(&res)
@@ -4412,27 +4430,61 @@ fn run() -> Result<(), String> {
                                 lisp.as_deref(),
                                 accore_plugin.as_deref(),
                             )?;
-                            let snap = Value::Object(obj.clone());
-                            v7_bridge::attach_elicitation_and_context(
-                                obj,
-                                VerbKind::Audit,
-                                &cached.doc,
-                                Some(&snap),
-                                None,
-                                source_file.as_deref(),
-                                &pack,
-                                None,
+                            if json {
+                                let snap = Value::Object(obj.clone());
+                                v7_bridge::attach_elicitation_and_context(
+                                    obj,
+                                    VerbKind::Audit,
+                                    &cached.doc,
+                                    Some(&snap),
+                                    None,
+                                    source_file.as_deref(),
+                                    &pack,
+                                    None,
+                                );
+                            }
+                        }
+                        if json {
+                            if with_axes {
+                                attach_axis_locations_to_json(
+                                    &mut val,
+                                    &file,
+                                    &eff_audit_layout,
+                                    !no_rotate,
+                                )?;
+                            }
+                            print_json_pretty(&val)?;
+                        } else {
+                            println!(
+                                "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                                res.active_layout,
+                                eff_domain,
+                                health.status,
+                                health.finding_count,
+                                res.total_dims,
+                                res.dim_anomalies.len(),
+                                res.leader_bindings.len()
                             );
+                            println!(
+                                "Topology    : {} open segments -> {} stitched cycles | i_overlay shapes: {} | net area: {:?}",
+                                res.open_segments_processed,
+                                res.stitched_open_cycles,
+                                res.overlay_shapes_count,
+                                res.total_net_area_cad
+                            );
+                            if let Some(sa) = val.get("standards_audit") {
+                                println!("  [STANDARDS] {sa}");
+                            }
+                            if let Some(ls) = val.get("layer_state_audit") {
+                                println!("  [LAYER-STATE] {ls}");
+                            }
+                            if let Some(lp) = val.get("lisp_probe") {
+                                println!("  [LISP] {lp}");
+                            }
+                            if let Some(ap) = val.get("accore_plugin") {
+                                println!("  [ACCORE] {ap}");
+                            }
                         }
-                        if with_axes {
-                            attach_axis_locations_to_json(
-                                &mut val,
-                                &file,
-                                &eff_audit_layout,
-                                !no_rotate,
-                            )?;
-                        }
-                        print_json_pretty(&val)?;
                     } else {
                         println!(
                             "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
@@ -5254,7 +5306,7 @@ mod tests {
     #[test]
     fn test_doctor_payload_reports_allocator() {
         let payload = build_doctor_json();
-        let expected = if cfg!(not(target_os = "android")) {
+        let expected = if cfg!(not(any(target_os = "android", target_vendor = "win7"))) {
             "mimalloc"
         } else {
             "system"

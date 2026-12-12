@@ -13,7 +13,7 @@
 //!    (`type: "object"` with scalar/enum properties only — zero nested objects or arrays).
 
 use crate::analyzer::{SceneSummaryView, ZeroLayerStyleCluster};
-use crate::rule_pack::{normalize_unit_name, ProjectContext, RulePack};
+use crate::rule_pack::{ProjectContext, RulePack};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -527,42 +527,6 @@ fn infer_cluster_role(cluster: &ZeroLayerStyleCluster) -> &'static str {
     }
 }
 
-fn effective_unit_to_mm(scene: &SceneSummaryView, context: &ProjectContext) -> f64 {
-    if let Some(ref u) = context.base_unit {
-        if let Some(norm) = normalize_unit_name(u) {
-            return match norm {
-                "mm" => 1.0,
-                "cm" => 10.0,
-                "m" => 1000.0,
-                "inch" => 25.4,
-                "foot" => 304.8,
-                _ => 1.0,
-            };
-        }
-    }
-    match scene.insunits {
-        1 => 25.4,
-        2 => 304.8,
-        4 => 1.0,
-        5 => 10.0,
-        6 => 1000.0,
-        _ => {
-            if scene.sheet_bbox.is_some() || scene.median_text_height.is_some() {
-                let report = infer_unit_posteriors(scene.sheet_bbox, scene.median_text_height);
-                match report.best_unit.as_str() {
-                    "m" => 1000.0,
-                    "cm" => 10.0,
-                    "inch" => 25.4,
-                    "foot" => 304.8,
-                    _ => 1.0,
-                }
-            } else {
-                1.0
-            }
-        }
-    }
-}
-
 fn is_anonymous_paste_block(name: &str) -> bool {
     let upper = name.trim().to_ascii_uppercase();
     upper.starts_with("A$C") || upper.starts_with("*U")
@@ -611,8 +575,32 @@ pub fn collect_scene_ambiguities_into(
     // and context.domain is None.
     // -----------------------------------------------------------------------
     if matches!(verb, VerbKind::Measure | VerbKind::Audit) && context.domain.is_none() {
-        let max_entry = scene
-            .domain_scores
+        // Map coarse domain-analyzer registry keys (`aec`, `mcad`, etc.) onto canonical
+        // discipline option keys while ignoring auxiliary non-discipline analyzers (`titleblock`).
+        let mut normalized_scores: std::collections::BTreeMap<&'static str, f32> =
+            std::collections::BTreeMap::new();
+        for (raw_k, &score) in &scene.domain_scores {
+            let k_low = raw_k.trim().to_ascii_lowercase();
+            if k_low == "titleblock" || k_low == "title_block" || k_low == "frame" {
+                continue;
+            }
+            let canon: Option<&'static str> = match k_low.as_str() {
+                "aec" | "aec_arch" | "arch" | "tarch" => Some("aec_arch"),
+                "aec_struct" | "struct" | "structural" => Some("aec_struct"),
+                "mep_water_hvac" | "mep" | "hvac" | "plumbing" | "water" => Some("mep_water_hvac"),
+                "mep_elec" | "elec" | "electrical" => Some("mep_elec"),
+                "civil_survey" | "civil" | "survey" | "gis" | "road" => Some("civil_survey"),
+                "mcad" | "mcad_part" | "mechanical" | "pmi" => Some("mcad_part"),
+                _ => None,
+            };
+            if let Some(ck) = canon {
+                let entry = normalized_scores.entry(ck).or_insert(0.0);
+                if score > *entry {
+                    *entry = score;
+                }
+            }
+        }
+        let max_entry = normalized_scores
             .iter()
             .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(a.0)));
         let max_score = max_entry.map(|(_, s)| *s).unwrap_or(0.0);
@@ -627,7 +615,7 @@ pub fn collect_scene_ambiguities_into(
                 ("mcad_part", "Mechanical Part (机加工零件)"),
             ];
             let rec_val = max_entry
-                .map(|(k, _)| k.as_str())
+                .map(|(k, _)| *k)
                 .filter(|k| candidates.iter().any(|(c, _)| c == k))
                 .unwrap_or("aec_arch");
             let rec_posterior = (max_score as f64).clamp(0.20, 0.84);
@@ -649,7 +637,7 @@ pub fn collect_scene_ambiguities_into(
                 .iter()
                 .map(|(v, l)| {
                     let is_rec = *v == rec_val;
-                    let score = scene.domain_scores.get(*v).copied().map(f64::from);
+                    let score = normalized_scores.get(*v).copied().map(f64::from);
                     ElicitationOption {
                         value: (*v).to_string(),
                         label: if is_rec {
@@ -876,16 +864,17 @@ pub fn collect_scene_ambiguities_into(
     // parallel lines) and context.closure_policy.is_none().
     // -----------------------------------------------------------------------
     if matches!(verb, VerbKind::Measure | VerbKind::Audit) && context.closure_policy.is_none() {
-        let to_mm = effective_unit_to_mm(scene, context);
         let mut micro_gap_count: usize = 0;
         let mut doorway_gap_count: usize = 0;
 
+        // `GapHistogramBucket::gap_min` / `gap_max` are already normalized into millimeters (mm)
+        // by `v7_bridge::compute_open_gap_histogram`; do NOT multiply by `to_mm` a second time.
         for b in &scene.gap_histogram {
             if b.count == 0 {
                 continue;
             }
-            let min_mm = b.gap_min * to_mm;
-            let max_mm = b.gap_max * to_mm;
+            let min_mm = b.gap_min;
+            let max_mm = b.gap_max;
             if max_mm > 0.0 && max_mm <= 2.5 {
                 micro_gap_count += b.count;
             }
@@ -1553,5 +1542,59 @@ pub fn collect_scene_ambiguities_into(
             priority_score: 78.0,
             requested_schema: schema,
         });
+    }
+}
+
+#[cfg(test)]
+mod wave1_regression_tests {
+    use super::*;
+    use crate::analyzer::GapHistogramBucket;
+
+    #[test]
+    fn test_scenario1_normalizes_analyzer_keys_and_ignores_titleblock() {
+        let mut domain_scores = BTreeMap::new();
+        domain_scores.insert("titleblock".to_string(), 1.0);
+        domain_scores.insert("aec".to_string(), 0.72);
+        domain_scores.insert("mcad".to_string(), 0.15);
+
+        let scene = SceneSummaryView {
+            domain_scores,
+            ..Default::default()
+        };
+        let env = diagnose_scene_ambiguities(VerbKind::Audit, &scene, &ProjectContext::default())
+            .expect("discipline question should fire when aec=0.72 < 0.85");
+        let q = env
+            .questions
+            .iter()
+            .find(|q| q.id == "domain")
+            .expect("domain question expected");
+        assert_eq!(q.recommended_option.value, "aec_arch");
+        assert!(
+            (q.recommended_option.posterior.unwrap_or(0.0) - 0.72).abs() < 1e-4,
+            "aec posterior must propagate to aec_arch, got {:?}",
+            q.recommended_option.posterior
+        );
+    }
+
+    #[test]
+    fn test_scenario4_gap_histogram_mm_not_double_multiplied_for_meters() {
+        let scene = SceneSummaryView {
+            insunits: 6, // meters!
+            gap_histogram: vec![GapHistogramBucket {
+                gap_min: 0.5, // already in mm!
+                gap_max: 2.0,
+                count: 10,
+                between_parallel_lines_ratio: 0.0,
+            }],
+            ..Default::default()
+        };
+        let env = diagnose_scene_ambiguities(VerbKind::Measure, &scene, &ProjectContext::default())
+            .expect("closure_policy question should fire for 0.5..2.0mm micro-gaps even on meter drawings");
+        let q = env
+            .questions
+            .iter()
+            .find(|q| q.id == "closure_policy")
+            .expect("closure_policy question expected");
+        assert_eq!(q.recommended_option.value, "snap_micro_gaps");
     }
 }

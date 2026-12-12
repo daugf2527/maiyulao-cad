@@ -259,6 +259,8 @@ pub struct AuditOutcome {
     pub insunits_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<crate::UnitMismatchWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_space_breakdown: Option<crate::scene_ir::PaperSpaceMeasureBreakdown>,
 }
 
 fn parse_first_number(s: &str) -> Option<f64> {
@@ -999,7 +1001,26 @@ pub(crate) fn audit_doc_filtered_with_source(
         });
     }
 
-    // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit)
+    // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit).
+    // On explicit PaperSpace layouts, isolate native paper geometry from viewport model geometry via
+    // `compute_paperspace_measure_breakdown` so paper units and model units are NEVER summed together.
+    let is_paper_layout = !raw_layout.eq_ignore_ascii_case("Model");
+    let paper_space_breakdown = if is_paper_layout {
+        crate::scene_ir::compute_paperspace_measure_breakdown(
+            doc,
+            &raw_layout,
+            &scene,
+            layers,
+            bbox_filter,
+            false,
+            None,
+            None,
+        )
+        .ok()
+    } else {
+        None
+    };
+
     let loop_summary = crate::scene_ir::compute_closed_loops_with_gap_tol(
         &scene,
         layers,
@@ -1008,21 +1029,57 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let open_segments_processed = loop_summary.open_segments_processed;
     let stitched_open_cycles = loop_summary.stitched_open_cycles;
-    let noding_skipped = loop_summary.degraded;
-    let loops_incomplete = loop_summary.loops_incomplete;
-    let degraded = loop_summary.degraded;
-    let degraded_reasons = loop_summary.degraded_reasons.clone();
-    let excluded_nonplot_layers = loop_summary.excluded_nonplot_layers.clone();
-    let closed_loops_count = loop_summary.rows.len();
+    let noding_skipped = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper_degraded
+    } else {
+        loop_summary.degraded
+    };
+    let loops_incomplete = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper_loops_incomplete
+    } else {
+        loop_summary.loops_incomplete
+    };
+    let degraded = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper_degraded
+    } else {
+        loop_summary.degraded
+    };
+    let degraded_reasons = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper_degraded_reasons.clone()
+    } else {
+        loop_summary.degraded_reasons.clone()
+    };
+    let excluded_nonplot_layers = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper_excluded_nonplot_layers.clone()
+    } else {
+        loop_summary.excluded_nonplot_layers.clone()
+    };
+    let closed_loops_count = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper_rows.len()
+    } else {
+        loop_summary.rows.len()
+    };
     let overlay_shapes_count = loop_summary.overlay_shapes_count;
-    let total_net_area_cad = loop_summary.total_net_area.map(crate::round_sig12);
-    let total_gross_area_cad = loop_summary.total_gross_area.map(crate::round_sig12);
-    let total_net_area_cad_lower_bound = loop_summary
-        .total_net_area_lower_bound
-        .map(crate::round_sig12);
-    let total_gross_area_cad_lower_bound = loop_summary
-        .total_gross_area_lower_bound
-        .map(crate::round_sig12);
+    let total_net_area_cad = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper.total_net_area.map(crate::round_sig12)
+    } else {
+        loop_summary.total_net_area.map(crate::round_sig12)
+    };
+    let total_gross_area_cad = if let Some(ref ps) = paper_space_breakdown {
+        ps.paper.total_gross_area.map(crate::round_sig12)
+    } else {
+        loop_summary.total_gross_area.map(crate::round_sig12)
+    };
+    let total_net_area_cad_lower_bound = if paper_space_breakdown.is_some() {
+        None
+    } else {
+        loop_summary.total_net_area_lower_bound.map(crate::round_sig12)
+    };
+    let total_gross_area_cad_lower_bound = if paper_space_breakdown.is_some() {
+        None
+    } else {
+        loop_summary.total_gross_area_lower_bound.map(crate::round_sig12)
+    };
 
     let raw_unit_mismatch = crate::detect_unit_mismatch_for_doc(doc, &ents);
     let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
@@ -1219,6 +1276,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         insunits,
         insunits_name,
         unit_mismatch_warning,
+        paper_space_breakdown,
     })
 }
 
@@ -4537,6 +4595,89 @@ mod tests {
             !diff_sp.changes.is_empty(),
             "Internal SPLINE warp with identical endpoints must be detected"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wave1a_audit_paperspace_isolates_paper_and_viewport_model_areas() {
+        use acadrust::entities::{LwPolyline, LwVertex, Viewport};
+        use acadrust::types::Vector2;
+        use acadrust::{CadDocument, DxfWriter, EntityType};
+
+        let mut doc = CadDocument::new();
+        // Model space: 100x100 square (area = 10_000)
+        let mut m_rect = LwPolyline::new();
+        m_rect.is_closed = true;
+        m_rect.vertices = vec![
+            LwVertex::new(Vector2::new(0.0, 0.0)),
+            LwVertex::new(Vector2::new(100.0, 0.0)),
+            LwVertex::new(Vector2::new(100.0, 100.0)),
+            LwVertex::new(Vector2::new(0.0, 100.0)),
+        ];
+        doc.add_entity(EntityType::LwPolyline(m_rect)).unwrap();
+
+        // Paper space (*Paper_Space): 20x10 border (area = 200) + Viewport looking at Model space
+        let mut p_rect = LwPolyline::new();
+        p_rect.is_closed = true;
+        p_rect.vertices = vec![
+            LwVertex::new(Vector2::new(0.0, 0.0)),
+            LwVertex::new(Vector2::new(20.0, 0.0)),
+            LwVertex::new(Vector2::new(20.0, 10.0)),
+            LwVertex::new(Vector2::new(0.0, 10.0)),
+        ];
+        doc.add_paper_space_entity(EntityType::LwPolyline(p_rect)).unwrap();
+
+        let mut vp = Viewport::new();
+        vp.id = 2;
+        vp.center = Vector3::new(10.0, 5.0, 0.0);
+        vp.width = 18.0;
+        vp.height = 8.0;
+        vp.view_center = Vector3::new(50.0, 50.0, 0.0);
+        vp.view_height = 120.0;
+        doc.add_paper_space_entity(EntityType::Viewport(Box::new(vp)))
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "cadpeek_wave1a_ps_audit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dxf = dir.join("ps_iso.dxf");
+        DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+        let out = audit_impl_opts_with_gap_tol(
+            dxf.to_str().unwrap(),
+            "Layout1",
+            false,
+            None,
+            &[],
+            None,
+        )
+        .expect("paperspace audit should succeed");
+
+        let ps = out
+            .paper_space_breakdown
+            .as_ref()
+            .expect("paper_space_breakdown must be populated on PaperSpace audit");
+        let audit_net = out.total_net_area_cad.unwrap_or(0.0);
+        assert!(
+            (audit_net - 200.0).abs() < 1e-2,
+            "PaperSpace audit total_net_area_cad must equal paper-only area (200), got {audit_net}"
+        );
+        let paper_net = ps.paper.total_net_area.unwrap_or(0.0);
+        assert!(
+            (paper_net - 200.0).abs() < 1e-2,
+            "paper breakdown must equal 200, got {paper_net}"
+        );
+        assert!(
+            ps.viewports
+                .iter()
+                .any(|vm| (vm.model.total_net_area.unwrap_or(0.0) - 10_000.0).abs() < 1.0),
+            "viewports must separately report 10_000 model area: {:?}",
+            ps.viewports
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
