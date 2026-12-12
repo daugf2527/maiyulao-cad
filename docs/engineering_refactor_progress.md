@@ -123,5 +123,26 @@ CLI、MCP 单图和多布局改为共用 `inspect_for_output`，图框检测借�
   - 国内全部：822 份（820 成功、1 空文件、1 受控 `RESOURCE_LIMIT`——39.26 MiB 极大图触发 3 GiB `SHARED_LIVE` 工作区保护），0 崩溃 0 超时，降级 68，RSS P50=65.7 / P95=127.5 / P99=186.5 / Max=1,080.0 MiB（>256 MiB 6 张），缺 SHX 50（50/0）。
   - ↳ 国内开发集（`dev_disjoint`）：572 份（570 成功、1 空文件、1 受控 `RESOURCE_LIMIT`），Max=1,080.0 MiB。
   - ↳ 国内留出集（`holdout_disjoint`）：**250/250（100%）成功**，0 崩溃 0 超时，降级 20，RSS P50=63.8 / P95=99.3 / P99=121.4 / Max=291.3 MiB（>256 MiB 1 张），缺 SHX 17（17/0）。
-  - 合计（1,872 唯一内容）：**1,870 成功、1 空文件、1 受控 `RESOURCE_LIMIT`、0 崩溃、0 超时**，全库峰值 RSS 由 1,240.1 MiB 降至 **1,080.0 MiB**。
-- **保留待验边界（诚实标注）**：Release LTO `<= 23 MiB` 体积门禁、Windows/macOS 跨平台构建与进程树回收、PyO3 Release wheel 与 `npm pack` 跨平台测试需在推送分支后由 `.github/workflows/ci.yml` 与 `release.yml` 异步验收；外部 AutoCAD / Accore 渲染逐字对照与本地缺失 `shapely` 环境的 T5 第三方实图面积对照保留待验状态。
+  - 合计（1,872 唯一内容）：**1,870 成功、1 空文件、1 受控 `RESOURCE_LIMIT`、0 崩溃、0 超时**，本次独立进程 `inspect --json` 观测到单进程最大 RSS 为 **1,080.0 MiB**。
+  - **口径说明（禁止跨动作/跨分母直比）**：本轮扫描动作是独立进程 `inspect --json`，语料来自去重清单并集（`cross_industry` 1,050 + `corpus_all` 822 = **1,872 份唯一内容**），且 1 张 39.26 MiB 极大图在 3 GiB `RLIMIT_AS` 下被 `SHARED_LIVE` 预算受控拒绝；而早期 1,240.1 MiB 来自直接扫描磁盘目录（1,937 条路径，其中国内目录 887 条比 `corpus_all` 多 65 条路径：58 条内容重复 + 7 份清单外文件，去重后共 1,879 份唯一内容）的建场景探针。由于动作、分母和极大图是否放行均不同，**不能据此宣称全库峰值下降了 12.9%**。
+- **保留待验边界（诚实标注）**：Release LTO `<= 23 MiB` 体积门禁、Windows/macOS 跨平台构建与进程树回收、PyO3 Release wheel 与 `npm pack` 跨平台测试需在推送分支后由 `.github/workflows/ci.yml` 与 `release.yml` 异步验收；外部 AutoCAD / Accore 渲染逐字对照、像素级四后端渲染视觉对照与本地缺失 `shapely` 环境的 T5 第三方实图面积对照保留待验状态。
+
+## R12 质量审查加固轮 · 决策收敛、数据可信度与 CI 兼容（2026-12-12）
+
+针对独立代码质量审查复现的 5 个缺陷、3 处内存/并发隐患、插件三维模型及上游最新 stable Rust 弃用编译错误，完成集中收敛修复：
+
+1. **P0 · 写回发布门禁集中化（`health_annotate.rs`）**：引入统一的 `enforce_writeback_publication_gate`，在 `publish_annotation` 替换目标文件之前集中对所有 `degraded_reasons` 与 `readback_issues` 做一次发布裁决。开启 `--strict-lossless` 时，跨目录写回导致相对 XREF 失效（`writeback_xref_resolution_changed`）及任意其他保真降级均在落盘前统一返回 `LOSSY_WRITE_REFUSED`，原目标文件零覆写；并新增取消写回不污染原目标的单测。
+2. **P0 · 统一面积确定性语义（`AreaCertainty`）与降级透传（`scene_ir.rs` / `dimensions_scale.rs` / `measure_search.rs` / `topology.rs` / `csv_export.rs`）**：
+   - 内核引入五态 `AreaCertainty`（`exact` / `approximate` / `partial` / `lower_bound` / `unavailable`），并统一透传至 `loops`、`stats`（顶层与每个 `by_layer` 行）、`audit` 与 `layers.csv`。
+   - 修正数学语义：总面积（gross）具备单调非负可加性，降级时可报 `total_gross_area_lower_bound`；但净面积（net）涉及孔洞扣减，漏掉损坏孔洞（如非单调节点样条）会导致**高估**净面积，绝不能当作下界。现降级时严格输出 `total_net_area = null`、`total_net_area_lower_bound = null`、`by_layer[*].closed_area = null`、`layers.csv` 对应单元格留空 `""`，杜绝损坏样条孔洞误报 `100.000`。
+3. **P1 · 分页快照覆盖外参依赖（`fidelity_ext.rs` / `scene_ir.rs` / `cache_version.rs`）**：复用场景缓存的 `XrefDependencies` 生成统一 `snapshot_token`（覆盖主图版本、递归外参内容、缺失外参与激活的 `XrefSandboxPolicy`），并接入 `drawing_snapshot_version`。主图未变而仅编辑任一挂接外参时，CLI 与 MCP 携带旧 `snapshot_version` 翻页均明确拒绝并返回 `INPUT_CHANGED`。
+4. **P1 · 目录读取消除 TOCTOU 竞态与多字节校验值 panic（`batch_frames.rs`）**：
+   - 新增 `open_verified_catalog_jsonl`：一次打开 `catalog_search.jsonl` 文件描述符，在同一 fd 上完成 XXH3-128 校验、核验 `catalog_summary.csv` 后 `seek(0)` 直接交给 `search_catalog_rs` 扫描，消除“先验后重开”期间被并发原子替换的竞态。
+   - 新增 `validate_hex_digest` 校验 `xxh3_128` 必须为 32 位 ASCII 十六进制字符，并将错误摘要截断改为按字符边界切片（`chars().take(12)`），彻底根除损坏多字节 UTF-8 清单触发 Rust panic（退出码 101）。
+5. **内存/并发三处隐患收敛（`scene_ir.rs`）**：
+   - `canonical_scene()` 申请预算失败时返回诚实的空降级 `CanonicalScene`（含 `ResourceLimitExceeded`），不再回退到无预算完整构建 + `Lease::zero()`。
+   - 为每个 `NormalizedScene` 增设单飞互斥锁（`loops_init_lock`、`canonical_init_lock`），合并并发线程对同一场景昂贵闭环/规范视图的重复计算与瞬时峰值分配。
+   - 带 `layers`/`bbox`/`gap_tol` 等条件的局部闭环查询同样纳入工作区预算预留，超限时诚实降级为 `AreaCertainty::Unavailable`。
+6. **插件三维能力彻底拆解（`cad-enablers/src/enablers_impl.rs`）**：抽离共享 `build_enabler_output`，将 `recognition`（识别）、`semantics`（语义属性，如 Map 3D ObjectData）、`geometry`（原生/代理可测几何，`measurable`）拆分为三套独立字段；Map 3D 仅有 ObjectData 而无可用绘制图元时明确报告 `semantics.status="extracted"`、`geometry.status="none"`、`measurable=false`、`geometry_status="metadata_only"`，不再将属性解码与几何可用性混淆。
+7. **GitHub Actions CI 兼容修复（`memory_budget.rs` / `mcp_stdio/output.rs`）**：将 `AtomicUsize::fetch_update`（在最新 Rust stable 下被弃用并在 `warnings = "deny"` 下报错）替换为 MSRV 兼容的 `compare_exchange_weak` 循环。
+8. **测试范围诚实标注与新增反例回归**：明确 `tests/test_runtime_stress.py` 的 100 轮压测为顺序混合请求 + 间歇取消/并发写 + 周期性 RSS 采样（非全时硬实时峰值监控），并新增 `tests/test_review_hardening_regressions.py` 及 7 项 Rust 单测，逐一锁死上述全部 5 个审查反例、3 处并发/内存隐患、取消写回保护与三维插件能力模型。

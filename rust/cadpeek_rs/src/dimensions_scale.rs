@@ -2275,7 +2275,9 @@ pub struct LayerStatRow {
     pub layer: String,
     pub entity_count: usize,
     pub total_length: f64,
-    pub closed_area: f64,
+    pub closed_area: Option<f64>,
+    #[serde(default)]
+    pub area_certainty: crate::scene_ir::AreaCertainty,
     pub types: BTreeMap<String, usize>,
 }
 
@@ -2310,6 +2312,8 @@ pub struct StatsOutput {
     pub degraded: bool,
     #[serde(default)]
     pub degraded_reasons: Vec<String>,
+    #[serde(default)]
+    pub area_certainty: crate::scene_ir::AreaCertainty,
     #[serde(default)]
     pub excluded_nonplot_layers: Vec<crate::scene_ir::ExcludedNonplotLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

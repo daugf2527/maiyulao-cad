@@ -238,6 +238,8 @@ pub struct AuditOutcome {
     #[serde(default)]
     pub degraded_reasons: Vec<String>,
     #[serde(default)]
+    pub area_certainty: crate::scene_ir::AreaCertainty,
+    #[serde(default)]
     pub excluded_nonplot_layers: Vec<crate::scene_ir::ExcludedNonplotLayer>,
     pub top_loops: Vec<TopologyLoop>,
     pub area_checks: Vec<AreaCheckItem>,
@@ -1300,6 +1302,15 @@ pub(crate) fn audit_doc_filtered_with_source(
         loops_incomplete,
         degraded,
         degraded_reasons,
+        area_certainty: if paper_space_breakdown.is_some() {
+            if loops_incomplete || total_net_area_cad.is_none() {
+                crate::scene_ir::AreaCertainty::Partial
+            } else {
+                crate::scene_ir::AreaCertainty::Exact
+            }
+        } else {
+            loop_summary.area_certainty
+        },
         excluded_nonplot_layers,
         top_loops,
         area_checks,

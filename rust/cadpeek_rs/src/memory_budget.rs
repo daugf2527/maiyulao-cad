@@ -10,6 +10,21 @@ static SHARED_LIVE: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     static EVICTING_CACHES: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static TEST_LIMIT_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LIMIT_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_LIMIT_OVERRIDE.with(|c| c.replace(Some(limit)));
+    let _reset = Reset(prev);
+    f()
 }
 
 #[derive(Debug)]
@@ -35,6 +50,19 @@ pub(crate) struct Lease {
     bytes: usize,
 }
 
+fn atomic_try_add(counter: &AtomicUsize, bytes: usize, limit: usize) -> Result<(), usize> {
+    let mut cur = counter.load(Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes).filter(|&v| v <= limit) else {
+            return Err(cur);
+        };
+        match counter.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 impl Lease {
     #[inline]
     pub(crate) const fn zero() -> Self {
@@ -52,11 +80,7 @@ impl Lease {
         bytes: usize,
         limit: usize,
     ) -> Result<Self, usize> {
-        total
-            .fetch_update(Relaxed, Relaxed, |n| {
-                n.checked_add(bytes).filter(|&v| v <= limit)
-            })
-            .map(|_| ())?;
+        atomic_try_add(total, bytes, limit)?;
         shared.fetch_add(bytes, Relaxed);
         Ok(Self {
             total,
@@ -95,18 +119,12 @@ pub(crate) fn current_shared_live() -> usize {
 
 #[cfg(test)]
 fn try_claim(counter: &AtomicUsize, bytes: usize, limit: usize) -> Result<Reservation<'_>, usize> {
-    counter.fetch_update(Relaxed, Relaxed, |n| {
-        n.checked_add(bytes).filter(|&v| v <= limit)
-    })?;
+    atomic_try_add(counter, bytes, limit)?;
     Ok(Reservation { counter, bytes })
 }
 
 fn try_claim_total(bytes: usize, limit: usize) -> Result<(), usize> {
-    TOTAL_RESERVED
-        .fetch_update(Relaxed, Relaxed, |n| {
-            n.checked_add(bytes).filter(|&v| v <= limit)
-        })
-        .map(|_| ())
+    atomic_try_add(&TOTAL_RESERVED, bytes, limit)
 }
 
 fn evict_idle_caches_once() {
@@ -184,6 +202,10 @@ fn available(configured: usize) -> usize {
 }
 
 fn effective_limit() -> usize {
+    #[cfg(test)]
+    if let Some(override_limit) = TEST_LIMIT_OVERRIDE.with(|c| c.get()) {
+        return override_limit;
+    }
     let limit = crate::parse_cache_budget_bytes("CADPEEK_WORKING_SET_MB", 2048);
     #[cfg(target_os = "linux")]
     let limit = available(limit);

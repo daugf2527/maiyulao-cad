@@ -2,7 +2,7 @@
 
 2026-12-12 · 11.1.0 · Linux 本地调试构建
 
-**第一至第六阶段本地改造与冻结候选验收已全部完成（本地分支 `refactor/phase1-integration-baseline`，暂未推送）。** 详见[阶段总记录](engineering_refactor_progress.md)、[批注写回](refactor_writeback.md)、[运行时](refactor_runtime.md)、[几何](refactor_geometry.md)、[插件与复用](refactor_plugins_and_reuse.md)、[目录](refactor_catalog.md)与[排版与 PDF](refactor_pdf.md)。剩余仅需推送触发 GitHub Actions CI 完成 Release LTO 体积、Windows/macOS 跨平台与外部 CAD/Accore 待验项。
+**第一至第六阶段本地改造及独立质量审查加固轮已全部合入 `main`。** 详见[阶段总记录](engineering_refactor_progress.md)、[批注写回](refactor_writeback.md)、[运行时](refactor_runtime.md)、[几何](refactor_geometry.md)、[插件与复用](refactor_plugins_and_reuse.md)、[目录](refactor_catalog.md)与[排版与 PDF](refactor_pdf.md)。Release LTO 体积（`<= 23 MiB`）、PyO3 Release wheel、npm 与跨平台构建由 GitHub Actions CI 异步验收；外部 AutoCAD/Accore 对照与 `shapely` 实图对照保持待验状态。
 
 ## 一、从输入到输出
 
@@ -32,7 +32,7 @@
 | R12 | 同一慢图 5 视口、8 曲面，展开 40 次降至 8 次，单轮 39.15 秒降至 9.31 秒；阶段四定位 71k–88k 线段触及 `1.5M` 切分上限，修复降级消息并行竞态（确定性 `split_limit`）并修复 `Layout1` 顶层诚实透传 `loops_incomplete=true, degraded=true` | 三维 ACIS 曲面高重叠线框二维平面切分仍按预算诚实降级并给出安全下界 |
 | C10 | 阶段二完成 XDATA 1005 归因、`writeback_differences` 与 `--strict-lossless`；阶段五完成 `doc_loader`/`v7_bridge` 领域解耦并焊入 P2 架构门禁，`cad-enablers` 补齐重叠优先级、来源溯源、`metadata_only` 诊断、未匹配上报及代理外框零净面积验证（`tests/test_enablers_and_decoupling_phase5.py`） | 外部 CAD 验收待第六阶段 |
 | C11 | 共用类型映射、画布与统计和目录 CSV 写出；阶段五按锁定版 `acadrust` 收敛 `arch/civil::kind_of`、`is_tarch_class_name`、`unit_conversion_from_insunits`、`ocs_xy`，并记录 BigFont/NURBS/CSV 保留项的上游缺口与替换条件 | 孤立 CR、取消发布和跨平台兼容待第六阶段复核 |
-| V00 / V06 | 第一至第六阶段本地同版本验收全部通过；冻结候选在 1,872 份唯一图纸（含跨行业 1,050、国内开发集 572、国内留出集 250）全库 `inspect` 实测 1,870 成功 / 1 空文件 / 1 受控 `RESOURCE_LIMIT` / 0 崩溃 / 0 超时，留出集 250/250 全过，峰值 RSS 降至 1,080.0 MiB | Release LTO（`<= 23 MiB`）、PyO3 Release wheel、npm、Windows/macOS 跨平台待推送触发 GitHub Actions 验收；外部 CAD/Accore 与 Shapely 第三方面积对照保留待验 |
+| V00 / V06 | 第一至第六阶段 + 质量审查加固轮本地同版本验收全部通过；冻结候选在 1,872 份唯一图纸（`cross_industry` 1,050 + `corpus_all` 822，其中留出集 250/250 全过）独立进程 `inspect --json` 实测 1,870 成功 / 1 空文件 / 1 受控 `RESOURCE_LIMIT` / 0 崩溃 / 0 超时，本次 `inspect` 最大 RSS 1,080.0 MiB（与早期 1,937 路径建场景 1,240.1 MiB 动作和分母不同，不作跨口径降幅宣称） | Release LTO（`<= 23 MiB`）、PyO3 Release wheel、npm、Windows/macOS 跨平台由 GitHub Actions CI 验收；外部 CAD/Accore、像素级视觉对照与 Shapely 第三方面积对照保留待验 |
 
 ## 三、实测说明
 

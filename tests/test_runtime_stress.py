@@ -5,10 +5,10 @@ Covers:
      9/9 controlled `RESOURCE_LIMIT` on inspect, 9/9 `doctor` OK, 0 signal crashes.
   2. 1/2/4 Rayon x 1/2/4 MCP worker thread matrix (9 combos x 8 requests = 72 requests):
      verifies response ID multiset, zero errors, and bounded RSS.
-  3. 100-round mixed MCP + CLI stress test: cold/warm alternating across multiple DWGs,
-     interleaved cache clear (via PyO3/MCP), cancellation, broken-pipe exit, and concurrent
-     writes to a shared target — recording peak RSS, latency, thread/FD/child counts with
-     zero deadlocks, crashes, or post-cancel publication.
+  3. 100-round sequential mixed MCP + CLI loop with periodic RSS sampling (every 20 rounds),
+     interleaved cache clear, intermittent measure cancellations, broken-pipe exit, and
+     parallel annotate writes to a shared target (post-cancel writeback target preservation is
+     separately verified in Rust unit test `writeback_cancelled_preserves_existing_target_and_leaves_no_temp`).
 """
 from __future__ import annotations
 

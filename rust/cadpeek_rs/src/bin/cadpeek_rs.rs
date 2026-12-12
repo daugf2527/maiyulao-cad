@@ -2141,9 +2141,13 @@ fn execute_stats_cmd(
         }
         println!("Top Layers:");
         for l in res.by_layer.iter().take(10) {
+            let area_s = l
+                .closed_area
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "N/A".to_string());
             println!(
-                "  {:30} ents={:<6} len={:<12.2} area={:.2}",
-                l.layer, l.entity_count, l.total_length, l.closed_area
+                "  {:30} ents={:<6} len={:<12.2} area={}",
+                l.layer, l.entity_count, l.total_length, area_s
             );
         }
     }

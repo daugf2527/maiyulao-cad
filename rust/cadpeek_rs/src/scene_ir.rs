@@ -1787,6 +1787,19 @@ pub struct PaperSpaceMeasureBreakdown {
     pub paper_excluded_nonplot_layers: Vec<ExcludedNonplotLayer>,
 }
 
+/// Unified kernel certainty state for closed-loop area quantities consumed identically by
+/// JSON (`measure`, `loops`, `audit`), per-layer summaries, and CSV exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AreaCertainty {
+    #[default]
+    Exact,
+    Approximate,
+    Partial,
+    LowerBound,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ClosedLoopsResult {
     pub ok: bool,
@@ -1809,6 +1822,8 @@ pub struct ClosedLoopsResult {
     pub degraded: bool,
     #[serde(default)]
     pub degraded_reasons: Vec<String>,
+    #[serde(default)]
+    pub area_certainty: AreaCertainty,
     pub total_net_area: Option<f64>,
     pub total_gross_area: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1857,6 +1872,7 @@ pub struct CachedAllLoops {
     pub total_gross_area: Option<f64>,
     pub total_net_area_lower_bound: Option<f64>,
     pub total_gross_area_lower_bound: Option<f64>,
+    pub area_certainty: AreaCertainty,
     pub hatch_area: f64,
     pub loops_incomplete: bool,
     pub degraded: bool,
@@ -1903,6 +1919,8 @@ pub struct NormalizedScene {
     pub dim_samples: Vec<crate::DimScaleSample>,
     cached_all_loops: OnceLock<LeasedAllLoops>,
     cached_canonical: OnceLock<LeasedCanonical>,
+    loops_init_lock: Mutex<()>,
+    canonical_init_lock: Mutex<()>,
     _mem_lease: crate::memory_budget::Lease,
 }
 
@@ -1991,8 +2009,13 @@ impl NormalizedScene {
             .saturating_add(total_pts.saturating_mul(32))
     }
 
-    /// Fallibly materialize [`cad_kernel::CanonicalScene`], reserving working-set budget BEFORE allocation.
+    /// Fallibly materialize [`cad_kernel::CanonicalScene`], reserving working-set budget BEFORE allocation
+    /// and coalescing concurrent initializations on the same scene via a per-scene single-flight lock.
     pub fn try_canonical_scene(&self) -> Result<&cad_kernel::CanonicalScene, String> {
+        if let Some(entry) = self.cached_canonical.get() {
+            return Ok(&entry.view);
+        }
+        let _init_guard = self.canonical_init_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = self.cached_canonical.get() {
             return Ok(&entry.view);
         }
@@ -2035,18 +2058,44 @@ impl NormalizedScene {
     }
 
     /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached via `OnceLock`).
+    /// Never bypasses memory budget with a full unbudgeted build: when budget admission fails,
+    /// returns an honest empty degraded canonical view recording the budget reason.
     pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
-        if let Ok(v) = self.try_canonical_scene() {
-            return v;
+        match self.try_canonical_scene() {
+            Ok(v) => v,
+            Err(reason) => {
+                let _init_guard = self
+                    .canonical_init_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                &self
+                    .cached_canonical
+                    .get_or_init(|| {
+                        let mut reasons = self.spline_errors.clone();
+                        reasons.push(reason);
+                        LeasedCanonical {
+                            view: cad_kernel::CanonicalScene::from_entities(
+                                self.path.clone(),
+                                self.active_layout.clone(),
+                                self.ucs_deg,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                cad_kernel::CanonicalDiagnostics {
+                                    depth_truncated_count: self.depth_truncated_count,
+                                    cycle_refs_count: self.cycle_refs_count,
+                                    invalid_entities_skipped: self.invalid_entities_skipped,
+                                    occluded_entities_count: self.occluded_entities_count,
+                                    bbox_outliers_excluded: 0,
+                                    degraded_reasons: reasons,
+                                },
+                            ),
+                            _lease: crate::memory_budget::Lease::zero(),
+                        }
+                    })
+                    .view
+            }
         }
-        // Fallback if budget was tight on infallible caller: keep empty/minimal view without panicking.
-        &self
-            .cached_canonical
-            .get_or_init(|| LeasedCanonical {
-                view: self.to_canonical_scene(),
-                _lease: crate::memory_budget::Lease::zero(),
-            })
-            .view
     }
     /// Return dimension protocol samples inside `bbox` (or all scene samples when `bbox` is `None`
     /// or no local dimensions fall inside `bbox`).
@@ -2087,14 +2136,19 @@ impl NormalizedScene {
             .unwrap_or(1.0)
     }
 
-    /// Fallibly compute full-layout closed loops, reserving working-set budget BEFORE allocation.
+    /// Fallibly compute full-layout closed loops, reserving working-set budget BEFORE allocation
+    /// and coalescing concurrent builds on the same scene via a per-scene single-flight lock.
     pub fn try_closed_loops_all(&self) -> Result<&CachedAllLoops, String> {
+        if let Some(entry) = self.cached_all_loops.get() {
+            return Ok(&entry.loops);
+        }
+        let _init_guard = self.loops_init_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = self.cached_all_loops.get() {
             return Ok(&entry.loops);
         }
         let pre_bytes = self.estimate_loops_pre_bytes();
         let pre_guard = crate::memory_budget::reserve("scene closed loops", pre_bytes)?;
-        let loops = compute_closed_loops_for_entities(self, &[], None, false);
+        let loops = compute_closed_loops_for_entities_budgeted(self, &[], None, None, false, false, true);
         let bytes = storage(&loops.rows)
             + strings(&loops.degraded_reasons)
             + storage(&loops.excluded_nonplot_layers)
@@ -2128,6 +2182,7 @@ impl NormalizedScene {
         match self.try_closed_loops_all() {
             Ok(v) => v,
             Err(reason) => {
+                let _init_guard = self.loops_init_lock.lock().unwrap_or_else(|e| e.into_inner());
                 &self
                     .cached_all_loops
                     .get_or_init(|| LeasedAllLoops {
@@ -2135,8 +2190,9 @@ impl NormalizedScene {
                             rows: Vec::new(),
                             total_net_area: None,
                             total_gross_area: None,
-                            total_net_area_lower_bound: Some(0.0),
+                            total_net_area_lower_bound: None,
                             total_gross_area_lower_bound: Some(0.0),
+                            area_certainty: AreaCertainty::Unavailable,
                             hatch_area: 0.0,
                             loops_incomplete: true,
                             degraded: true,
@@ -2392,6 +2448,66 @@ pub fn load_or_build_scene_with_rotate(
 /// Load (or hit [`SCENE_CACHE`]) with `auto_rotate = true`.
 pub fn load_or_build_scene(path_str: &str, layout: &str) -> Result<Arc<NormalizedScene>, String> {
     load_or_build_scene_with_rotate(path_str, layout, true)
+}
+
+/// Compute a unified snapshot token for `path` covering the host drawing, all recursively
+/// resolved XREF file contents, unresolved/missing XREF entries, and the active XREF sandbox
+/// policy. Reuses validated [`SCENE_CACHE`] dependency metadata on the hot path so cursor
+/// pagination detects edits to either the host file or any attached XREF without duplicating
+/// dependency resolution logic.
+pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
+    let policy = crate::fidelity_ext::current_xref_sandbox_policy(path);
+    let path_str = path.to_string_lossy();
+    let canonical = std::fs::canonicalize(path).ok();
+
+    let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
+    let cached_hint = {
+        let lru = lock_scene_cache(cache);
+        lru.slots
+            .iter()
+            .rev()
+            .find(|s| {
+                s.key.policy == policy
+                    && (s.key.path == path_str.as_ref()
+                        || canonical.as_ref().is_some_and(|c| {
+                            std::fs::canonicalize(&s.key.path).ok().as_ref() == Some(c)
+                        }))
+            })
+            .map(|s| (s.version, Arc::clone(&s.dependencies)))
+    };
+
+    let mut known = None;
+    if let Some((old, deps)) = cached_hint {
+        let version = FileVersion::read(path, Some(old))?;
+        if old.same_content(version)
+            && deps.is_current(&policy)
+            && (deps.is_empty() || version.unchanged(path))
+        {
+            return Ok(deps.snapshot_token(version, &policy));
+        }
+        known = Some(version);
+    }
+
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        crate::cache_version::check_cancelled()?;
+        let (cached, _, version) = crate::doc_loader::load_versioned_doc(&path_str, known)?;
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        let _xrefs = crate::fidelity_ext::resolve_xrefs_tracked(
+            &cached.doc,
+            path,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+        );
+        drop(_xrefs);
+        drop(cached);
+        crate::cache_version::check_cancelled()?;
+        if deps.is_current(&policy) && version.unchanged(path) {
+            return Ok(deps.snapshot_token(version, &policy));
+        }
+        known = Some(FileVersion::read(path, Some(version))?);
+    }
+    Err("InputChanged: drawing or attached XREFs changed repeatedly while computing snapshot version".to_owned())
 }
 
 // ===========================================================================
@@ -5299,6 +5415,8 @@ fn build_scene_with_references(
         dim_samples,
         cached_all_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
+        loops_init_lock: Mutex::new(()),
+        canonical_init_lock: Mutex::new(()),
         _mem_lease: crate::memory_budget::Lease::zero(),
     })
 }
@@ -8477,6 +8595,7 @@ pub(crate) struct LoopOverlaySummary {
     pub total_gross_area: Option<f64>,
     pub total_net_area_lower_bound: Option<f64>,
     pub total_gross_area_lower_bound: Option<f64>,
+    pub area_certainty: AreaCertainty,
     pub hatch_area: f64,
     #[allow(dead_code)]
     pub total_net_area_m2: Option<f64>,
@@ -9541,6 +9660,26 @@ pub(crate) fn compute_closed_loops_with_all_opts(
     include_nonplot_layers: bool,
     include_occluded: bool,
 ) -> LoopOverlaySummary {
+    compute_closed_loops_with_all_opts_budgeted(
+        scene,
+        layers,
+        bbox_filter,
+        gap_tol_opt,
+        include_nonplot_layers,
+        include_occluded,
+        false,
+    )
+}
+
+fn compute_closed_loops_with_all_opts_budgeted(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox_filter: Option<[f64; 4]>,
+    gap_tol_opt: Option<f64>,
+    include_nonplot_layers: bool,
+    include_occluded: bool,
+    already_reserved: bool,
+) -> LoopOverlaySummary {
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let norm_bbox = bbox_filter.map(normalize_bbox);
     let cont_eps = norm_bbox
@@ -9577,6 +9716,44 @@ pub(crate) fn compute_closed_loops_with_all_opts(
         idxs
     } else {
         (0..scene.entities.len()).collect()
+    };
+
+    let _local_budget_guard = if !already_reserved {
+        let cand_pts: usize = candidate_indices
+            .iter()
+            .map(|&i| scene.entities[i].points.len())
+            .sum();
+        let est_bytes = candidate_indices
+            .len()
+            .saturating_mul(256)
+            .saturating_add(cand_pts.saturating_mul(32));
+        match crate::memory_budget::reserve("closed loops", est_bytes) {
+            Ok(g) => Some(g),
+            Err(reason) => {
+                return LoopOverlaySummary {
+                    rows: Vec::new(),
+                    total_net_area: None,
+                    total_gross_area: None,
+                    total_net_area_lower_bound: None,
+                    total_gross_area_lower_bound: Some(0.0),
+                    area_certainty: AreaCertainty::Unavailable,
+                    hatch_area: 0.0,
+                    total_net_area_m2: None,
+                    overlay_shapes_count: 0,
+                    open_segments_processed: 0,
+                    stitched_open_cycles: 0,
+                    by_layer_net_area: HashMap::new(),
+                    loops_incomplete: true,
+                    degraded: true,
+                    degraded_reasons: vec![reason],
+                    excluded_nonplot_layers: Vec::new(),
+                    gap_tol_applied: gap_tol_opt.filter(|gt| gt.is_finite() && *gt > 0.0),
+                    gap_snapped_count: 0,
+                };
+            }
+        }
+    } else {
+        None
     };
 
     for idx in candidate_indices {
@@ -10227,15 +10404,28 @@ pub(crate) fn compute_closed_loops_with_all_opts(
         row.id = i + 1;
     }
 
-    let (
-        out_net,
-        out_gross,
-        out_net_lb,
-        out_gross_lb,
-    ) = if any_area_degraded {
-        (None, None, Some(total_net_area), Some(total_gross_area))
+    // Mathematical semantics for degraded areas:
+    // - Gross area is monotone non-negative additive, so observed gross area IS a valid lower bound.
+    // - Net area uses Even-Odd subtraction (outer - holes). Missing a damaged spline or budgeted
+    //   inner loop can OVERESTIMATE net area, so observed partial net area is NEVER a valid lower
+    //   bound (`total_net_area_lower_bound = None`), and per-layer net areas are cleared so JSON
+    //   and CSV exports never surface misleading partial areas as verified layer quantities.
+    let (out_net, out_gross, out_net_lb, out_gross_lb, area_certainty) = if any_area_degraded {
+        by_layer_net_area.clear();
+        let certainty = if rows.is_empty() {
+            AreaCertainty::Unavailable
+        } else {
+            AreaCertainty::Partial
+        };
+        (None, None, None, Some(total_gross_area), certainty)
     } else {
-        (Some(total_net_area), Some(total_gross_area), None, None)
+        let used_curve_approx = rows.iter().any(|r| r.source == "spline");
+        let certainty = if used_curve_approx {
+            AreaCertainty::Approximate
+        } else {
+            AreaCertainty::Exact
+        };
+        (Some(total_net_area), Some(total_gross_area), None, None, certainty)
     };
     let degraded = !degraded_reasons.is_empty();
 
@@ -10255,6 +10445,7 @@ pub(crate) fn compute_closed_loops_with_all_opts(
         total_gross_area: out_gross,
         total_net_area_lower_bound: out_net_lb,
         total_gross_area_lower_bound: out_gross_lb,
+        area_certainty,
         hatch_area: total_hatch_area,
         total_net_area_m2: out_net.and_then(|net| m2_factor.map(|f| net * f)),
         overlay_shapes_count,
@@ -10270,22 +10461,6 @@ pub(crate) fn compute_closed_loops_with_all_opts(
     }
 }
 
-fn compute_closed_loops_for_entities(
-    scene: &NormalizedScene,
-    layers: &[String],
-    bbox_filter: Option<[f64; 4]>,
-    include_nonplot_layers: bool,
-) -> CachedAllLoops {
-    compute_closed_loops_for_entities_with_gap_tol(
-        scene,
-        layers,
-        bbox_filter,
-        None,
-        include_nonplot_layers,
-        false,
-    )
-}
-
 fn compute_closed_loops_for_entities_with_gap_tol(
     scene: &NormalizedScene,
     layers: &[String],
@@ -10294,13 +10469,34 @@ fn compute_closed_loops_for_entities_with_gap_tol(
     include_nonplot_layers: bool,
     include_occluded: bool,
 ) -> CachedAllLoops {
-    let sum = compute_closed_loops_with_all_opts(
+    compute_closed_loops_for_entities_budgeted(
         scene,
         layers,
         bbox_filter,
         gap_tol_opt,
         include_nonplot_layers,
         include_occluded,
+        false,
+    )
+}
+
+fn compute_closed_loops_for_entities_budgeted(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox_filter: Option<[f64; 4]>,
+    gap_tol_opt: Option<f64>,
+    include_nonplot_layers: bool,
+    include_occluded: bool,
+    already_reserved: bool,
+) -> CachedAllLoops {
+    let sum = compute_closed_loops_with_all_opts_budgeted(
+        scene,
+        layers,
+        bbox_filter,
+        gap_tol_opt,
+        include_nonplot_layers,
+        include_occluded,
+        already_reserved,
     );
     CachedAllLoops {
         rows: sum.rows,
@@ -10308,6 +10504,7 @@ fn compute_closed_loops_for_entities_with_gap_tol(
         total_gross_area: sum.total_gross_area,
         total_net_area_lower_bound: sum.total_net_area_lower_bound,
         total_gross_area_lower_bound: sum.total_gross_area_lower_bound,
+        area_certainty: sum.area_certainty,
         hatch_area: sum.hatch_area,
         loops_incomplete: sum.loops_incomplete,
         degraded: sum.degraded,
@@ -10556,6 +10753,7 @@ pub fn extract_closed_loops_in_scene_with_all_opts(
         loops_incomplete: cached.loops_incomplete,
         degraded: cached.degraded,
         degraded_reasons: cached.degraded_reasons.clone(),
+        area_certainty: cached.area_certainty,
         total_net_area: total_net_area_out,
         total_gross_area: total_gross_area_out,
         total_net_area_lower_bound: total_net_area_lb_out,
@@ -11097,6 +11295,8 @@ pub fn compute_paperspace_measure_breakdown(
         dim_samples: Vec::new(),
         cached_all_loops: OnceLock::new(),
         cached_canonical: OnceLock::new(),
+        loops_init_lock: Mutex::new(()),
+        canonical_init_lock: Mutex::new(()),
         _mem_lease: crate::memory_budget::Lease::zero(),
     };
     let paper_summary = compute_closed_loops_with_gap_tol_opts(
@@ -12868,5 +13068,112 @@ mod tests {
         let nodes = vec![outer_c, inside_arm, inside_nested, in_bay, straddling];
         let depths = compute_strict_containment_depths(&nodes, 1e-4);
         assert_eq!(depths, vec![0, 1, 2, 0, 0]);
+    }
+
+    #[test]
+    fn test_canonical_scene_budget_failure_does_not_build_unbudgeted_scene() {
+        let mut doc = CadDocument::new();
+        let mut poly = acadrust::entities::LwPolyline::new();
+        for (x, y) in [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)] {
+            poly.vertices.push(acadrust::entities::LwVertex::from_coords(x, y));
+        }
+        poly.is_closed = true;
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        let scene = build_scene_with_references(&doc, None, "Model", false, &[], &[]).unwrap();
+
+        let degraded_cs = crate::memory_budget::with_test_limit(1, || scene.canonical_scene());
+        assert!(
+            degraded_cs.entities.is_empty(),
+            "budget-rejected canonical_scene must NOT fall back to full unbudgeted scene build"
+        );
+        assert!(
+            degraded_cs
+                .diagnostics
+                .degraded_reasons
+                .iter()
+                .any(|r| r.contains("ResourceLimitExceeded")),
+            "expected ResourceLimitExceeded degraded reason, got {:?}",
+            degraded_cs.diagnostics.degraded_reasons
+        );
+    }
+
+    #[test]
+    fn test_concurrent_try_closed_loops_all_coalesces_single_flight() {
+        let mut doc = CadDocument::new();
+        for i in 0..8 {
+            let x0 = i as f64 * 20.0;
+            let mut poly = acadrust::entities::LwPolyline::new();
+            for (x, y) in [(x0, 0.0), (x0 + 10.0, 0.0), (x0 + 10.0, 10.0), (x0, 10.0)] {
+                poly.vertices.push(acadrust::entities::LwVertex::from_coords(x, y));
+            }
+            poly.is_closed = true;
+            doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        }
+        let scene = std::sync::Arc::new(
+            build_scene_with_references(&doc, None, "Model", false, &[], &[]).unwrap(),
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let s = std::sync::Arc::clone(&scene);
+                let b = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    let loops = s.try_closed_loops_all().unwrap();
+                    (
+                        std::ptr::from_ref(loops) as usize,
+                        loops.total_net_area,
+                        loops.area_certainty,
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first_ptr = results[0].0;
+        for (ptr, net_area, certainty) in results {
+            assert_eq!(
+                ptr, first_ptr,
+                "all concurrent callers must share single-flight cached loops"
+            );
+            assert!((net_area.unwrap() - 800.0).abs() < 1e-3);
+            assert_eq!(certainty, AreaCertainty::Exact);
+        }
+    }
+
+    #[test]
+    fn test_filtered_closed_loops_respects_memory_budget_and_degrades() {
+        let mut doc = CadDocument::new();
+        let mut poly = acadrust::entities::LwPolyline::new();
+        poly.common.layer = "ROOMS".to_string();
+        for (x, y) in [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)] {
+            poly.vertices.push(acadrust::entities::LwVertex::from_coords(x, y));
+        }
+        poly.is_closed = true;
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        let scene = build_scene_with_references(&doc, None, "Model", false, &[], &[]).unwrap();
+
+        let layers = vec!["ROOMS".to_string()];
+        let res = crate::memory_budget::with_test_limit(1, || {
+            extract_closed_loops_in_scene_with_all_opts(
+                &scene,
+                &layers,
+                Some([0.0, 0.0, 20.0, 20.0]),
+                0.0,
+                false,
+                50,
+                false,
+                None,
+                false,
+            )
+        });
+        assert!(res.degraded, "filtered loop extraction under 1-byte budget must degrade");
+        assert_eq!(res.area_certainty, AreaCertainty::Unavailable);
+        assert!(res.total_net_area.is_none());
+        assert!(res.total_net_area_lower_bound.is_none());
+        assert!(
+            res.degraded_reasons.iter().any(|r| r.contains("ResourceLimitExceeded")),
+            "degraded_reasons={:?}",
+            res.degraded_reasons
+        );
     }
 }

@@ -495,6 +495,68 @@ impl XrefDependencies {
         self.paths.is_empty()
     }
 
+    /// Compute a unified content-and-dependency snapshot token covering the host drawing,
+    /// all recursively resolved XREF file contents, unresolved/missing XREF entries, and
+    /// the active XREF sandbox policy.
+    pub(crate) fn snapshot_token(
+        &self,
+        main_version: crate::cache_version::FileVersion,
+        policy: &XrefSandboxPolicy,
+    ) -> String {
+        let main_tok = main_version.token();
+        if self.paths.is_empty() && self.versions.is_empty() {
+            return main_tok;
+        }
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(b"cadpeek-scene-snap-v1:");
+        hasher.update(main_tok.as_bytes());
+        hasher.update(b"|policy:");
+        hasher.update(format!("{policy:?}").as_bytes());
+
+        let mut sorted_paths: Vec<(String, String, String)> = self
+            .paths
+            .iter()
+            .map(|(parent, raw, resolved)| {
+                (
+                    parent.to_string_lossy().into_owned(),
+                    raw.clone(),
+                    resolved
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "<missing>".to_string()),
+                )
+            })
+            .collect();
+        sorted_paths.sort();
+        for (parent, raw, res) in sorted_paths {
+            hasher.update(b"|ref:");
+            hasher.update(parent.as_bytes());
+            hasher.update(b"=>");
+            hasher.update(raw.as_bytes());
+            hasher.update(b"=>");
+            hasher.update(res.as_bytes());
+        }
+
+        let mut sorted_vers: Vec<(String, String)> = self
+            .versions
+            .iter()
+            .map(|(p, v)| (p.to_string_lossy().into_owned(), v.token()))
+            .collect();
+        sorted_vers.sort();
+        for (p, vtok) in sorted_vers {
+            hasher.update(b"|ver:");
+            hasher.update(p.as_bytes());
+            hasher.update(b"=");
+            hasher.update(vtok.as_bytes());
+        }
+
+        if self.incomplete {
+            hasher.update(b"|incomplete=1");
+        }
+        let main_bytes = main_tok.rsplit('-').next().unwrap_or("0");
+        format!("{:032x}-{main_bytes}", hasher.digest128())
+    }
+
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.paths.iter().map(|(p, r, t)| p.capacity() + r.capacity()
             + t.as_ref().map_or(0, PathBuf::capacity) + std::mem::size_of::<(PathBuf, String, Option<PathBuf>)>())

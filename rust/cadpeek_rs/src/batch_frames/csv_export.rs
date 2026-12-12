@@ -34,14 +34,23 @@ fn blocks(out: &mut impl Write, rows: &[BlockStatRow]) -> io::Result<()> {
 fn layers(out: &mut impl Write, rows: &[LayerStatRow]) -> io::Result<()> {
     writeln!(out, "\u{feff}layer,entity_count,total_length,closed_area")?;
     for l in rows {
-        writeln!(
-            out,
-            "{},{},{:.3},{:.3}",
-            escape(&l.layer),
-            l.entity_count,
-            l.total_length,
-            l.closed_area
-        )?;
+        match l.closed_area {
+            Some(area) => writeln!(
+                out,
+                "{},{},{:.3},{:.3}",
+                escape(&l.layer),
+                l.entity_count,
+                l.total_length,
+                area
+            )?,
+            None => writeln!(
+                out,
+                "{},{},{:.3},",
+                escape(&l.layer),
+                l.entity_count,
+                l.total_length
+            )?,
+        }
     }
     Ok(())
 }
@@ -188,7 +197,8 @@ mod tests {
                 layer: "A,\"B\"\nC".into(),
                 entity_count: 3,
                 total_length: 1.2349,
-                closed_area: 0.25,
+                closed_area: Some(0.25),
+                area_certainty: crate::scene_ir::AreaCertainty::Exact,
                 types: Default::default(),
             }],
         )

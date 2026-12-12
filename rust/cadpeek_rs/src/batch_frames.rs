@@ -3110,17 +3110,34 @@ fn catalog_impl(
     })
 }
 
-fn checksum_file_xxh3(path: &Path) -> Result<CatalogFileChecksum, String> {
-    use std::io::Read;
-    let mut f = File::open(path)
-        .map_err(|e| format!("CatalogIntegrityError: failed opening {}: {e}", path.display()))?;
+fn validate_hex_digest(name: &str, digest: &str) -> Result<(), String> {
+    if digest.len() != 32 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let preview: String = digest.chars().take(12).collect();
+        return Err(format!(
+            "CatalogIntegrityError: malformed xxh3_128 digest for {name} in catalog.json manifest \
+             (expected 32 ASCII hex chars, got {} bytes / {:?})",
+            digest.len(),
+            preview,
+        ));
+    }
+    Ok(())
+}
+
+fn digest_prefix(digest: &str) -> String {
+    digest.chars().take(12).collect()
+}
+
+fn checksum_reader_xxh3<R: std::io::Read>(
+    reader: &mut R,
+    label: &str,
+) -> Result<CatalogFileChecksum, String> {
     let mut hasher = xxhash_rust::xxh3::Xxh3::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {
-        let n = f
+        let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("CatalogIntegrityError: failed reading {}: {e}", path.display()))?;
+            .map_err(|e| format!("CatalogIntegrityError: failed reading {label}: {e}"))?;
         if n == 0 {
             break;
         }
@@ -3131,6 +3148,12 @@ fn checksum_file_xxh3(path: &Path) -> Result<CatalogFileChecksum, String> {
         bytes: total,
         xxh3_128: format!("{:032x}", hasher.digest128()),
     })
+}
+
+fn checksum_file_xxh3(path: &Path) -> Result<CatalogFileChecksum, String> {
+    let mut f = File::open(path)
+        .map_err(|e| format!("CatalogIntegrityError: failed opening {}: {e}", path.display()))?;
+    checksum_reader_xxh3(&mut f, &path.display().to_string())
 }
 
 fn next_catalog_generation_id(jsonl_hash: &str, csv_hash: &str, unix_ns: u128) -> String {
@@ -3147,15 +3170,7 @@ fn next_catalog_generation_id(jsonl_hash: &str, csv_hash: &str, unix_ns: u128) -
     format!("{:032x}", hasher.digest128())
 }
 
-/// Verify that `catalog.json`, `catalog_search.jsonl`, and `catalog_summary.csv` inside
-/// `catalog_dir` belong to the same generation when `catalog.json` carries a `manifest`.
-///
-/// Returns `Ok(None)` for standalone legacy `.jsonl` directories without `catalog.json` or
-/// without a `manifest` block, `Ok(Some(manifest))` when all three files match, or
-/// `Err("CatalogIntegrityError: ...")` on cross-process mix, truncation, or corruption.
-pub fn verify_catalog_integrity(
-    catalog_dir: &Path,
-) -> Result<Option<CatalogIntegrityManifest>, String> {
+fn load_catalog_manifest(catalog_dir: &Path) -> Result<Option<CatalogIntegrityManifest>, String> {
     let manifest_path = catalog_dir.join("catalog.json");
     if !manifest_path.is_file() {
         return Ok(None);
@@ -3172,32 +3187,94 @@ pub fn verify_catalog_integrity(
     let Some(manifest) = env.manifest else {
         return Ok(None);
     };
-    let checks = [
-        ("catalog_search.jsonl", &manifest.catalog_search_jsonl),
-        ("catalog_summary.csv", &manifest.catalog_summary_csv),
-    ];
-    for (name, expected) in checks {
-        let p = catalog_dir.join(name);
-        if !p.is_file() {
-            return Err(format!(
-                "CatalogIntegrityError: missing {name} required by catalog.json manifest (generation={})",
-                manifest.generation_id
-            ));
-        }
-        let actual = checksum_file_xxh3(&p)?;
-        if actual != *expected {
-            return Err(format!(
-                "CatalogIntegrityError: {name} checksum/size mismatch against catalog.json manifest \
-                 (generation={}; expected {} bytes/{}, got {} bytes/{}) — possible cross-process mix or partial write; rebuild catalog",
-                manifest.generation_id,
-                expected.bytes,
-                &expected.xxh3_128[..expected.xxh3_128.len().min(12)],
-                actual.bytes,
-                &actual.xxh3_128[..actual.xxh3_128.len().min(12)],
-            ));
-        }
-    }
+    validate_hex_digest("catalog_search.jsonl", &manifest.catalog_search_jsonl.xxh3_128)?;
+    validate_hex_digest("catalog_summary.csv", &manifest.catalog_summary_csv.xxh3_128)?;
     Ok(Some(manifest))
+}
+
+fn check_digest_match(
+    name: &str,
+    generation_id: &str,
+    expected: &CatalogFileChecksum,
+    actual: &CatalogFileChecksum,
+) -> Result<(), String> {
+    if actual.bytes != expected.bytes || !actual.xxh3_128.eq_ignore_ascii_case(&expected.xxh3_128) {
+        return Err(format!(
+            "CatalogIntegrityError: {name} checksum/size mismatch against catalog.json manifest \
+             (generation={generation_id}; expected {} bytes/{}, got {} bytes/{}) — possible cross-process mix or partial write; rebuild catalog",
+            expected.bytes,
+            digest_prefix(&expected.xxh3_128),
+            actual.bytes,
+            digest_prefix(&actual.xxh3_128),
+        ));
+    }
+    Ok(())
+}
+
+/// Open `catalog_search.jsonl` inside `catalog_dir` and verify it (plus `catalog_summary.csv`)
+/// against `catalog.json`'s `manifest` on the **same open file descriptor**.
+///
+/// The returned `File` is rewound to offset 0 so callers scan the exact verified inode with zero
+/// TOCTOU window even if another writer atomically replaces `catalog_search.jsonl` afterward.
+pub fn open_verified_catalog_jsonl(
+    catalog_dir: &Path,
+) -> Result<(File, Option<CatalogIntegrityManifest>), String> {
+    use std::io::{Seek, SeekFrom};
+    let manifest = load_catalog_manifest(catalog_dir)?;
+    let jsonl_path = catalog_dir.join("catalog_search.jsonl");
+    let mut jsonl_file = File::open(&jsonl_path).map_err(|e| {
+        if let Some(ref m) = manifest {
+            format!(
+                "CatalogIntegrityError: missing/unreadable catalog_search.jsonl required by catalog.json manifest (generation={}): {e}",
+                m.generation_id
+            )
+        } else {
+            format!("Catalog search index not found: {}", jsonl_path.display())
+        }
+    })?;
+    if let Some(ref m) = manifest {
+        let actual_jsonl = checksum_reader_xxh3(&mut jsonl_file, "catalog_search.jsonl")?;
+        check_digest_match(
+            "catalog_search.jsonl",
+            &m.generation_id,
+            &m.catalog_search_jsonl,
+            &actual_jsonl,
+        )?;
+        let csv_path = catalog_dir.join("catalog_summary.csv");
+        if !csv_path.is_file() {
+            return Err(format!(
+                "CatalogIntegrityError: missing catalog_summary.csv required by catalog.json manifest (generation={})",
+                m.generation_id
+            ));
+        }
+        let actual_csv = checksum_file_xxh3(&csv_path)?;
+        check_digest_match(
+            "catalog_summary.csv",
+            &m.generation_id,
+            &m.catalog_summary_csv,
+            &actual_csv,
+        )?;
+        jsonl_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("CatalogIntegrityError: failed rewinding verified catalog_search.jsonl: {e}"))?;
+    }
+    Ok((jsonl_file, manifest))
+}
+
+/// Verify that `catalog.json`, `catalog_search.jsonl`, and `catalog_summary.csv` inside
+/// `catalog_dir` belong to the same generation when `catalog.json` carries a `manifest`.
+///
+/// Returns `Ok(None)` for standalone legacy `.jsonl` directories without `catalog.json` or
+/// without a `manifest` block, `Ok(Some(manifest))` when all three files match, or
+/// `Err("CatalogIntegrityError: ...")` on cross-process mix, truncation, or corruption.
+pub fn verify_catalog_integrity(
+    catalog_dir: &Path,
+) -> Result<Option<CatalogIntegrityManifest>, String> {
+    let Some(manifest) = load_catalog_manifest(catalog_dir)? else {
+        return Ok(None);
+    };
+    let (_, verified) = open_verified_catalog_jsonl(catalog_dir)?;
+    Ok(verified.or(Some(manifest)))
 }
 
 // ===========================================================================
@@ -3292,21 +3369,14 @@ pub fn search_catalog_rs(
     };
 
     let cat_path = Path::new(catalog_dir);
-    let jsonl_path = if cat_path.is_file() {
-        cat_path.to_path_buf()
+    let (jsonl_path, f) = if cat_path.is_file() {
+        let f = File::open(cat_path)
+            .map_err(|e| format!("Failed opening {}: {e}", cat_path.display()))?;
+        (cat_path.to_path_buf(), f)
     } else {
-        let _ = verify_catalog_integrity(cat_path)?;
-        cat_path.join("catalog_search.jsonl")
+        let (verified_file, _) = open_verified_catalog_jsonl(cat_path)?;
+        (cat_path.join("catalog_search.jsonl"), verified_file)
     };
-    if !jsonl_path.exists() {
-        return Err(format!(
-            "Catalog search index not found: {}",
-            jsonl_path.display()
-        ));
-    }
-
-    let f = File::open(&jsonl_path)
-        .map_err(|e| format!("Failed opening {}: {e}", jsonl_path.display()))?;
     let reader = BufReader::new(f);
 
     let mut total_drawings_searched = 0usize;
@@ -4124,5 +4194,101 @@ mod tests {
         assert_eq!(hits2.total_hits, 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_catalog_corrupt_multibyte_manifest_returns_error_without_panic() {
+        use acadrust::entities::{EntityType, Text};
+        use acadrust::types::Vector3;
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("in");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        let dxf = in_dir.join("mb.dxf");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("MULTIBYTE_GUARD".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+        batch_catalog_rs(
+            in_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            true,
+            "auto",
+            true,
+            Some(10),
+        )
+        .unwrap();
+
+        // Inject a corrupt multi-byte UTF-8 checksum string (previously panicked slicing &s[..12])
+        let manifest_path = out_dir.join("catalog.json");
+        let mut val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        val["manifest"]["catalog_search_jsonl"]["xxh3_128"] =
+            serde_json::Value::String("中文非法校验值不是十六进制字符".to_string());
+        fs::write(&manifest_path, serde_json::to_vec(&val).unwrap()).unwrap();
+
+        let err = verify_catalog_integrity(&out_dir)
+            .expect_err("corrupt multibyte checksum must return structured error, not panic");
+        assert!(err.contains("CatalogIntegrityError"), "got: {err}");
+        assert!(err.contains("malformed xxh3_128"), "got: {err}");
+
+        let err2 = search_catalog_rs(out_dir.to_str().unwrap(), "MULTIBYTE_GUARD", false, 5)
+            .expect_err("search must also reject corrupt multibyte manifest cleanly");
+        assert!(err2.contains("CatalogIntegrityError"), "got: {err2}");
+    }
+
+    #[test]
+    fn test_catalog_open_verified_jsonl_holds_verified_inode_against_atomic_replace() {
+        use acadrust::entities::{EntityType, Text};
+        use acadrust::types::Vector3;
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("in");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        let dxf = in_dir.join("toctou.dxf");
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("VERIFIED_GEN1_TOKEN".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+
+        batch_catalog_rs(
+            in_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
+            true,
+            "auto",
+            true,
+            Some(10),
+        )
+        .unwrap();
+
+        // Open and verify the descriptor once.
+        let (mut verified_fd, manifest) = open_verified_catalog_jsonl(&out_dir).unwrap();
+        assert!(manifest.is_some());
+
+        // Atomically replace catalog_search.jsonl with unverified generation-2 content AFTER verification.
+        let jsonl_path = out_dir.join("catalog_search.jsonl");
+        let staged = out_dir.join(".rogue_gen2.jsonl");
+        fs::write(&staged, "{\"ok\":true,\"path\":\"rogue.dxf\",\"texts\":[\"UNVERIFIED_GEN2_ROGUE\"]}\n")
+            .unwrap();
+        fs::rename(&staged, &jsonl_path).unwrap();
+
+        // Reading from the already-verified fd MUST yield the verified generation-1 content, NOT rogue gen2.
+        let mut content = String::new();
+        verified_fd.read_to_string(&mut content).unwrap();
+        assert!(content.contains("VERIFIED_GEN1_TOKEN"), "content={content}");
+        assert!(!content.contains("UNVERIFIED_GEN2_ROGUE"), "TOCTOU leaked rogue gen2!");
+
+        // Any subsequent search opening the replaced path MUST fail integrity verification.
+        let err = search_catalog_rs(out_dir.to_str().unwrap(), "UNVERIFIED_GEN2_ROGUE", false, 5)
+            .expect_err("subsequent search must reject replaced unverified index");
+        assert!(err.contains("CatalogIntegrityError"), "got: {err}");
     }
 }

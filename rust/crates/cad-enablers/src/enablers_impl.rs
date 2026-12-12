@@ -298,13 +298,117 @@ fn civil_kind_label(dxf_name: &str) -> &'static str {
     }
 }
 
-fn geometry_status_from_flags(has_native: bool, usable_primitives: usize) -> &'static str {
-    if has_native {
+fn geometry_status_from_flags(has_native_geom: bool, usable_primitives: usize) -> &'static str {
+    if has_native_geom {
         "native_decoded"
     } else if usable_primitives > 0 {
         "proxy_graphics_only"
     } else {
         "metadata_only"
+    }
+}
+
+/// Shared capability descriptor separating the three orthogonal dimensions of custom-object
+/// decoding:
+/// 1. **Recognition**: identifying vendor/kind/enabler for the class.
+/// 2. **Semantics**: extracting structured business/GIS attributes (e.g. Map3D ObjectData).
+/// 3. **Geometry**: extracting exact native geometry or drawable proxy primitives that can be
+///    rendered or measured.
+struct EnablerOutputSpec<'a> {
+    enabler_name: &'a str,
+    enabler_id: &'a str,
+    vendor: &'a str,
+    kind_field: &'a str,
+    kind_value: &'a str,
+    cpp_fallback: Option<&'a str>,
+    xdata_payload_key: &'a str,
+    has_semantics: bool,
+    semantics_source: Option<&'a str>,
+    has_native_geometry: bool,
+}
+
+fn build_enabler_output(
+    raw: &CustomEntityRawView,
+    spec: EnablerOutputSpec<'_>,
+    mut extra_props: BTreeMap<String, Value>,
+) -> EnablerOutput {
+    let mut props: BTreeMap<String, Value> = BTreeMap::new();
+    props.insert("vendor".into(), json!(spec.vendor));
+    props.insert(spec.kind_field.into(), json!(spec.kind_value));
+    props.insert("dxf_name".into(), json!(raw.dxf_name));
+    if let Some(cpp_fb) = spec.cpp_fallback {
+        props.insert(
+            "cpp_class_name".into(),
+            json!(if raw.cpp_class_name.is_empty() {
+                cpp_fb
+            } else {
+                raw.cpp_class_name.as_str()
+            }),
+        );
+    }
+    props.insert("layer".into(), json!(raw.layer));
+    props.append(&mut extra_props);
+    merge_structured_xdata(raw, spec.xdata_payload_key, &mut props);
+
+    let usable_primitives = raw.raw_graphics_primitives.len();
+    let geometry_status = geometry_status_from_flags(spec.has_native_geometry, usable_primitives);
+    let geometry_axis_status = if spec.has_native_geometry {
+        "native_exact"
+    } else if usable_primitives > 0 {
+        "proxy_graphics_only"
+    } else {
+        "none"
+    };
+    let semantics_status = if spec.has_semantics {
+        "extracted"
+    } else {
+        "none"
+    };
+    let measurable = spec.has_native_geometry || usable_primitives > 0;
+
+    props.insert("geometry_status".into(), json!(geometry_status));
+    props.insert("semantics_status".into(), json!(semantics_status));
+    props.insert("usable_primitives".into(), json!(usable_primitives));
+    props.insert(
+        "capabilities".into(),
+        json!({
+            "recognition": {
+                "status": "matched",
+                "vendor": spec.vendor,
+                "kind": spec.kind_value,
+                "enabler_id": spec.enabler_id,
+            },
+            "semantics": {
+                "status": semantics_status,
+                "source": spec.semantics_source,
+            },
+            "geometry": {
+                "status": geometry_axis_status,
+                "usable_primitives": usable_primitives,
+                "measurable": measurable,
+            },
+        }),
+    );
+
+    let mut warnings = Vec::new();
+    if geometry_status == "metadata_only" {
+        if spec.has_semantics {
+            warnings.push(format!(
+                "{}: '{}' (handle={:#x}) extracted semantic attributes only; no native geometry or drawable proxy primitives (metadata_only)",
+                spec.enabler_name, raw.dxf_name, raw.handle
+            ));
+        } else {
+            warnings.push(format!(
+                "{}: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
+                spec.enabler_name, raw.dxf_name, raw.handle
+            ));
+        }
+    }
+
+    EnablerOutput {
+        primitives: raw.raw_graphics_primitives.clone(),
+        semantic_props: props,
+        warnings,
     }
 }
 
@@ -362,34 +466,29 @@ impl CustomObjectEnabler for TarchEnabler {
         let d_up = raw.dxf_name.to_ascii_uppercase();
         let c_up = raw.cpp_class_name.to_ascii_uppercase();
         let kind = classify_tarch_kind(&d_up, &c_up);
-        let mut props: BTreeMap<String, Value> = BTreeMap::new();
-        props.insert("vendor".into(), json!("tarch"));
-        props.insert("entity_kind".into(), json!(kind));
-        props.insert("dxf_name".into(), json!(raw.dxf_name));
-        props.insert("layer".into(), json!(raw.layer));
-        props.insert("xdata_apps".into(), json!(raw.xdata.keys().cloned().collect::<Vec<_>>()));
-        props.insert("raw_bytes_len".into(), json!(raw.raw_bytes.len()));
-        merge_structured_xdata(raw, "__tarch_decoded__", &mut props);
-
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "xdata_apps".into(),
+            json!(raw.xdata.keys().cloned().collect::<Vec<_>>()),
+        );
+        extra.insert("raw_bytes_len".into(), json!(raw.raw_bytes.len()));
         let has_native = raw.xdata.contains_key("__tarch_decoded__");
-        let usable_primitives = raw.raw_graphics_primitives.len();
-        let status = geometry_status_from_flags(has_native, usable_primitives);
-        props.insert("geometry_status".into(), json!(status));
-        props.insert("usable_primitives".into(), json!(usable_primitives));
-
-        let mut warnings = Vec::new();
-        if status == "metadata_only" {
-            warnings.push(format!(
-                "TarchEnabler: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
-                raw.dxf_name, raw.handle
-            ));
-        }
-
-        EnablerOutput {
-            primitives: raw.raw_graphics_primitives.clone(),
-            semantic_props: props,
-            warnings,
-        }
+        build_enabler_output(
+            raw,
+            EnablerOutputSpec {
+                enabler_name: "TarchEnabler",
+                enabler_id: self.id(),
+                vendor: "tarch",
+                kind_field: "entity_kind",
+                kind_value: kind,
+                cpp_fallback: None,
+                xdata_payload_key: "__tarch_decoded__",
+                has_semantics: has_native,
+                semantics_source: has_native.then_some("tarch_dxf_groups"),
+                has_native_geometry: has_native,
+            },
+            extra,
+        )
     }
 }
 
@@ -414,50 +513,40 @@ impl CustomObjectEnabler for AcadArchEnabler {
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
         let arch_kind = arch_kind_label(&raw.dxf_name);
-        let mut props: BTreeMap<String, Value> = BTreeMap::new();
-        props.insert("vendor".into(), json!("autodesk_arch"));
-        props.insert("arch_kind".into(), json!(arch_kind));
-        props.insert("dxf_name".into(), json!(raw.dxf_name));
-        props.insert(
-            "cpp_class_name".into(),
-            json!(if raw.cpp_class_name.is_empty() {
-                arch::cpp_class_name(&raw.dxf_name).unwrap_or("")
-            } else {
-                raw.cpp_class_name.as_str()
-            }),
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "xdata_apps".into(),
+            json!(raw.xdata.keys().cloned().collect::<Vec<_>>()),
         );
-        props.insert("layer".into(), json!(raw.layer));
-        props.insert("xdata_apps".into(), json!(raw.xdata.keys().cloned().collect::<Vec<_>>()));
-        merge_structured_xdata(raw, "__acadrust_arch__", &mut props);
-
-        let has_native_geom = props.get("wall_geometry").is_some()
-            || props.get("opening_size").is_some()
-            || props.get("stair_size").is_some()
-            || props.get("member_size").is_some()
-            || props.get("mvblock").is_some()
-            || props
+        let mut peek = BTreeMap::new();
+        merge_structured_xdata(raw, "__acadrust_arch__", &mut peek);
+        let has_native_geom = peek.get("wall_geometry").is_some()
+            || peek.get("opening_size").is_some()
+            || peek.get("stair_size").is_some()
+            || peek.get("member_size").is_some()
+            || peek.get("mvblock").is_some()
+            || peek
                 .get("profile_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
                 > 0;
-        let usable_primitives = raw.raw_graphics_primitives.len();
-        let status = geometry_status_from_flags(has_native_geom, usable_primitives);
-        props.insert("geometry_status".into(), json!(status));
-        props.insert("usable_primitives".into(), json!(usable_primitives));
-
-        let mut warnings = Vec::new();
-        if status == "metadata_only" {
-            warnings.push(format!(
-                "AcadArchEnabler: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
-                raw.dxf_name, raw.handle
-            ));
-        }
-
-        EnablerOutput {
-            primitives: raw.raw_graphics_primitives.clone(),
-            semantic_props: props,
-            warnings,
-        }
+        let has_semantics = has_native_geom || peek.contains_key("anchored_entity_handles") || peek.contains_key("native_arch_kind");
+        build_enabler_output(
+            raw,
+            EnablerOutputSpec {
+                enabler_name: "AcadArchEnabler",
+                enabler_id: self.id(),
+                vendor: "autodesk_arch",
+                kind_field: "arch_kind",
+                kind_value: arch_kind,
+                cpp_fallback: Some(arch::cpp_class_name(&raw.dxf_name).unwrap_or("")),
+                xdata_payload_key: "__acadrust_arch__",
+                has_semantics,
+                semantics_source: has_semantics.then_some("acadrust_arch"),
+                has_native_geometry: has_native_geom,
+            },
+            extra,
+        )
     }
 }
 
@@ -480,46 +569,39 @@ impl CustomObjectEnabler for Civil3dEnabler {
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
         let civil_kind = civil_kind_label(&raw.dxf_name);
-        let mut props: BTreeMap<String, Value> = BTreeMap::new();
-        props.insert("vendor".into(), json!("autodesk_civil3d"));
-        props.insert("civil_kind".into(), json!(civil_kind));
-        props.insert("dxf_name".into(), json!(raw.dxf_name));
-        props.insert(
-            "cpp_class_name".into(),
-            json!(if raw.cpp_class_name.is_empty() {
-                civil::cpp_class_name(&raw.dxf_name).unwrap_or("")
-            } else {
-                raw.cpp_class_name.as_str()
-            }),
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "xdata_apps".into(),
+            json!(raw.xdata.keys().cloned().collect::<Vec<_>>()),
         );
-        props.insert("layer".into(), json!(raw.layer));
-        props.insert("xdata_apps".into(), json!(raw.xdata.keys().cloned().collect::<Vec<_>>()));
-        merge_structured_xdata(raw, "__acadrust_civil__", &mut props);
-
-        let has_native_geom = props.get("tin_vertices").is_some()
-            || props.get("grid_elevation_range").is_some()
-            || props.get("alignment_elements").is_some()
-            || props.get("profile_pvi_count").is_some()
-            || props.get("structure_position").is_some()
-            || props.get("corridor_baseline_count").is_some();
-        let usable_primitives = raw.raw_graphics_primitives.len();
-        let status = geometry_status_from_flags(has_native_geom, usable_primitives);
-        props.insert("geometry_status".into(), json!(status));
-        props.insert("usable_primitives".into(), json!(usable_primitives));
-
-        let mut warnings = Vec::new();
-        if status == "metadata_only" {
-            warnings.push(format!(
-                "Civil3dEnabler: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
-                raw.dxf_name, raw.handle
-            ));
-        }
-
-        EnablerOutput {
-            primitives: raw.raw_graphics_primitives.clone(),
-            semantic_props: props,
-            warnings,
-        }
+        let mut peek = BTreeMap::new();
+        merge_structured_xdata(raw, "__acadrust_civil__", &mut peek);
+        let has_native_geom = peek.get("tin_vertices").is_some()
+            || peek.get("grid_elevation_range").is_some()
+            || peek.get("alignment_elements").is_some()
+            || peek.get("profile_pvi_count").is_some()
+            || peek.get("structure_position").is_some()
+            || peek.get("corridor_baseline_count").is_some();
+        let has_semantics = has_native_geom
+            || peek.contains_key("surface_name")
+            || peek.contains_key("network_part_name")
+            || peek.contains_key("alignment_type");
+        build_enabler_output(
+            raw,
+            EnablerOutputSpec {
+                enabler_name: "Civil3dEnabler",
+                enabler_id: self.id(),
+                vendor: "autodesk_civil3d",
+                kind_field: "civil_kind",
+                kind_value: civil_kind,
+                cpp_fallback: Some(civil::cpp_class_name(&raw.dxf_name).unwrap_or("")),
+                xdata_payload_key: "__acadrust_civil__",
+                has_semantics,
+                semantics_source: has_semantics.then_some("acadrust_civil"),
+                has_native_geometry: has_native_geom,
+            },
+            extra,
+        )
     }
 }
 
@@ -554,45 +636,33 @@ impl CustomObjectEnabler for Map3dEnabler {
             })
             .cloned()
             .collect();
-        let mut props: BTreeMap<String, Value> = BTreeMap::new();
-        props.insert("vendor".into(), json!("autodesk_map3d"));
-        props.insert("map_kind".into(), json!("gis_feature"));
-        props.insert("dxf_name".into(), json!(raw.dxf_name));
-        props.insert(
-            "cpp_class_name".into(),
-            json!(if raw.cpp_class_name.is_empty() {
-                map3d::cpp_class_name(&raw.dxf_name).unwrap_or("")
-            } else {
-                raw.cpp_class_name.as_str()
-            }),
-        );
-        props.insert("layer".into(), json!(raw.layer));
-        props.insert("object_data_apps".into(), json!(od_tables));
-        merge_structured_xdata(raw, "__acadrust_map3d__", &mut props);
-
-        let has_native_od = props
+        let mut extra = BTreeMap::new();
+        extra.insert("object_data_apps".into(), json!(od_tables));
+        let mut peek = BTreeMap::new();
+        merge_structured_xdata(raw, "__acadrust_map3d__", &mut peek);
+        let has_object_data = peek
             .get("object_data_records")
             .and_then(Value::as_array)
             .map(|a| !a.is_empty())
             .unwrap_or(false);
-        let usable_primitives = raw.raw_graphics_primitives.len();
-        let status = geometry_status_from_flags(has_native_od, usable_primitives);
-        props.insert("geometry_status".into(), json!(status));
-        props.insert("usable_primitives".into(), json!(usable_primitives));
-
-        let mut warnings = Vec::new();
-        if status == "metadata_only" {
-            warnings.push(format!(
-                "Map3dEnabler: '{}' (handle={:#x}) has no ObjectData records or drawable proxy primitives (metadata_only)",
-                raw.dxf_name, raw.handle
-            ));
-        }
-
-        EnablerOutput {
-            primitives: raw.raw_graphics_primitives.clone(),
-            semantic_props: props,
-            warnings,
-        }
+        // ObjectData records provide GIS semantic attributes ONLY — never native geometry.
+        // Geometry is strictly determined by drawable primitives (never conflated with ObjectData).
+        build_enabler_output(
+            raw,
+            EnablerOutputSpec {
+                enabler_name: "Map3dEnabler",
+                enabler_id: self.id(),
+                vendor: "autodesk_map3d",
+                kind_field: "map_kind",
+                kind_value: "gis_feature",
+                cpp_fallback: Some(map3d::cpp_class_name(&raw.dxf_name).unwrap_or("")),
+                xdata_payload_key: "__acadrust_map3d__",
+                has_semantics: has_object_data,
+                semantics_source: has_object_data.then_some("map3d_object_data"),
+                has_native_geometry: false,
+            },
+            extra,
+        )
     }
 }
 
@@ -615,6 +685,10 @@ pub struct DecodedCustomEntitySample {
     pub source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub geometry_status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub semantics_status: String,
+    #[serde(default)]
+    pub measurable: bool,
     #[serde(default)]
     pub usable_primitives: usize,
     #[serde(default)]
@@ -998,12 +1072,25 @@ pub fn decode_document_custom_entities(
                 .and_then(Value::as_str)
                 .unwrap_or("metadata_only")
                 .to_string();
+            let semantics_status = props
+                .get("semantics_status")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string();
+            let measurable = props
+                .get("capabilities")
+                .and_then(|c| c.get("geometry"))
+                .and_then(|g| g.get("measurable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(geometry_status != "metadata_only");
             if samples.len() < max_samples {
                 samples.push(DecodedCustomEntitySample {
                     handle: format!("{:X}", item.handle),
                     enabler_id: eid,
                     source: src.to_string(),
                     geometry_status,
+                    semantics_status,
+                    measurable,
                     usable_primitives,
                     has_proxy_graphics,
                     overlap_enablers,
@@ -1287,5 +1374,46 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("no proxy graphics present")));
+    }
+
+    #[test]
+    fn test_enabler_three_axis_capabilities_separates_map3d_semantics_from_geometry() {
+        let reg = default_enabler_registry();
+        let mut xdata = BTreeMap::new();
+        xdata.insert(
+            "__acadrust_map3d__".to_string(),
+            vec![json!({
+                "object_data_records": [
+                    { "table": "PARCELS", "values": { "PARCEL_ID": "P-042", "ZONE": "R1" } }
+                ]
+            })],
+        );
+        let raw = CustomEntityRawView {
+            handle: 0x420,
+            dxf_name: "ADE_OBJECTDATA".into(),
+            cpp_class_name: "AcMapObjectData".into(),
+            layer: "GIS-PARCEL".into(),
+            xdata,
+            raw_graphics_primitives: Vec::new(),
+            raw_bytes: Vec::new(),
+        };
+        let rec = reg.decode_entity(&raw);
+        assert_eq!(rec.enabler_id.as_deref(), Some("enabler-map3d"));
+        let caps = &rec.output.semantic_props["capabilities"];
+        assert_eq!(caps["recognition"]["status"], "matched");
+        assert_eq!(caps["recognition"]["vendor"], "autodesk_map3d");
+        assert_eq!(caps["semantics"]["status"], "extracted");
+        assert_eq!(caps["semantics"]["source"], "map3d_object_data");
+        assert_eq!(caps["geometry"]["status"], "none");
+        assert_eq!(caps["geometry"]["measurable"], false);
+        assert_eq!(caps["geometry"]["usable_primitives"], 0);
+        // Backward-compatible top-level field MUST NOT falsely claim native_decoded geometry
+        assert_eq!(rec.output.semantic_props["geometry_status"], "metadata_only");
+        assert_eq!(rec.output.semantic_props["semantics_status"], "extracted");
+        assert!(
+            rec.output.warnings.iter().any(|w| w.contains("semantic attributes only")),
+            "warnings={:?}",
+            rec.output.warnings
+        );
     }
 }

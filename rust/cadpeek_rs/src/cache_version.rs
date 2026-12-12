@@ -101,17 +101,18 @@ impl FileVersion {
     }
 }
 
-/// Compute (and optionally verify) a content-digest snapshot token for lossless cursor pagination.
-/// Rejects pagination across concurrent/interleaved edits to the underlying CAD file.
+/// Compute (and optionally verify) a content-and-XREF-dependency snapshot token for lossless
+/// cursor pagination. Rejects pagination across edits to the host drawing OR any recursively
+/// referenced XREF (including newly appearing/disappearing XREFs or sandbox policy changes).
 pub fn verify_file_snapshot_version(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<String, String> {
-    let actual = FileVersion::read(path, None)?.token();
+    let actual = crate::scene_ir::drawing_snapshot_version(path)?;
     if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
         if exp != actual {
             return Err(format!(
-                "InputChanged: snapshot_version mismatch (expected {exp}, current {actual}); drawing changed during pagination, restart from offset 0"
+                "InputChanged: snapshot_version mismatch (expected {exp}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
             ));
         }
     }

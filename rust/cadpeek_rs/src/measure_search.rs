@@ -433,13 +433,16 @@ pub fn stats_impl_with_all_opts(
         .collect();
     by_block.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.block.cmp(&b.block)));
 
+    let area_certainty_layer = loop_summary.area_certainty;
+    let layer_areas_reliable = loop_summary.total_net_area.is_some();
     let mut by_layer: Vec<LayerStatRow> = ly_map
         .into_iter()
         .map(|(layer, acc)| LayerStatRow {
             layer,
             entity_count: acc.entity_count,
             total_length: round_sig12(acc.total_length * s_mult),
-            closed_area: round_sig12(acc.closed_area * area_scale),
+            closed_area: layer_areas_reliable.then(|| round_sig12(acc.closed_area * area_scale)),
+            area_certainty: area_certainty_layer,
             types: acc.types,
         })
         .collect();
@@ -540,6 +543,15 @@ pub fn stats_impl_with_all_opts(
         loops_incomplete: out_loops_incomplete,
         degraded: out_degraded,
         degraded_reasons: out_degraded_reasons,
+        area_certainty: if is_paperspace {
+            if out_loops_incomplete || out_net_area.is_none() {
+                crate::scene_ir::AreaCertainty::Partial
+            } else {
+                crate::scene_ir::AreaCertainty::Exact
+            }
+        } else {
+            loop_summary.area_certainty
+        },
         excluded_nonplot_layers: out_excluded_nonplot,
         total_net_area_m2: out_net_area_m2,
         header_insunits_area_m2: if is_paperspace {

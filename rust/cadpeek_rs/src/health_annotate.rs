@@ -1487,6 +1487,35 @@ fn verify_review_entities(
     Ok(())
 }
 
+/// Centralized publication gate executed BEFORE atomic target replacement (`persist`).
+/// Any fidelity degradation (XREF resolution change, metadata loss, omitted records, proxy
+/// format substitutions, version upgrade, or DWG diagnostics) uniformly refuses publication
+/// when `strict_lossless` is enabled, keeping any pre-existing target untouched.
+fn enforce_writeback_publication_gate(
+    out_p: &Path,
+    strict_lossless: bool,
+    is_dwg_out: bool,
+    allow_lossy_dwg: bool,
+    degraded_reasons: &[String],
+    readback_issues: &[String],
+) -> Result<(), String> {
+    if strict_lossless && (!degraded_reasons.is_empty() || !readback_issues.is_empty()) {
+        let mut all_reasons: Vec<String> = degraded_reasons.to_vec();
+        if !readback_issues.is_empty() {
+            all_reasons.push(format!("readback_diff({})", readback_issues.join(", ")));
+        }
+        return Err(format!(
+            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
+            out_p.display(),
+            all_reasons.join("; ")
+        ));
+    }
+    if is_dwg_out && !allow_lossy_dwg && !readback_issues.is_empty() {
+        return Err(format!("Readback would lose {}", readback_issues.join(", ")));
+    }
+    Ok(())
+}
+
 fn publish_annotation(
     source: &Path,
     version: crate::cache_version::FileVersion,
@@ -1878,7 +1907,9 @@ pub fn annotate_review_dxf_with_strict_opts(
     };
 
     if !is_dwg_out && doc.version != orig_version {
-        write_warnings.push(format!("dxf_version_upgrade({orig_version:?}->{:?})", doc.version));
+        let reason = format!("dxf_version_upgrade({orig_version:?}->{:?})", doc.version);
+        degraded_reasons.push(reason.clone());
+        write_warnings.push(reason);
     }
     if !is_dwg_out && omitted_arch_records > 0 {
         degraded_reasons.push(format!("dxf_omitted_custom_records({omitted_arch_records})"));
@@ -1886,17 +1917,22 @@ pub fn annotate_review_dxf_with_strict_opts(
     if is_dwg_out {
         let diagnostics = DwgWriter::write_diagnostics(&doc);
         if !diagnostics.is_empty() {
-            if strict_lossless {
-                return Err(format!(
-                    "LOSSY_WRITE_REFUSED: DWG writer diagnostics ({}) prevent lossless write to '{}'.",
-                    diagnostics.len(),
-                    out_p.display()
-                ));
-            }
             degraded_reasons.push(format!("dwg_write_diagnostics({})", diagnostics.len()));
-            write_warnings.extend(diagnostics.iter().take(20)
-                .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)));
+            write_warnings.extend(
+                diagnostics
+                    .iter()
+                    .take(20)
+                    .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)),
+            );
         }
+    }
+    // Pre-write fast gate: avoid staging/writing when strict_lossless already detected pre-write loss
+    if strict_lossless && !degraded_reasons.is_empty() {
+        return Err(format!(
+            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
+            out_p.display(),
+            degraded_reasons.join("; ")
+        ));
     }
     let target_layout = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(in_p))
         .decode_text(&raw_layout, "");
@@ -1922,16 +1958,20 @@ pub fn annotate_review_dxf_with_strict_opts(
         }
         let issues = writeback_differences(&doc, reread);
         if !issues.is_empty() {
-            if strict_lossless {
-                return Err(format!("LOSSY_WRITE_REFUSED: Readback would lose {}", issues.join(", ")));
-            }
-            if is_dwg_out && !allow_lossy_dwg {
-                return Err(format!("Readback would lose {}", issues.join(", ")));
-            }
             degraded_reasons.push("writeback_metadata_changed".into());
-            write_warnings.extend(issues);
+            write_warnings.extend(issues.iter().cloned());
         }
-        Ok(())
+        // Single centralized publication decision BEFORE `persist(out_p)`:
+        // any fidelity degradation (XREF resolution change, metadata diff, omissions, proxy
+        // substitutions, version upgrade, or DWG diagnostics) blocks strict_lossless uniformly.
+        enforce_writeback_publication_gate(
+            out_p,
+            strict_lossless,
+            is_dwg_out,
+            allow_lossy_dwg,
+            &degraded_reasons,
+            &issues,
+        )
     }).map_err(|e| {
         if e.starts_with("LOSSY_WRITE_REFUSED:") {
             e
@@ -3164,5 +3204,53 @@ mod tests {
             assert!(err.contains("Refusing to overwrite original CAD file"), "got: {err}");
         }
         assert_eq!(fs::read(&src).unwrap(), orig_bytes);
+    }
+
+    #[test]
+    fn writeback_cancelled_preserves_existing_target_and_leaves_no_temp() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cancel_src.dxf");
+        let dst = dir.path().join("cancel_dst.dxf");
+
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 50., 0., 0.)))
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&src).unwrap();
+
+        let sentinel = b"PRE_EXISTING_TARGET_MUST_SURVIVE_CANCEL\n";
+        fs::write(&dst, sentinel).unwrap();
+
+        let notes = [ReviewAnnotation {
+            x: 10.0,
+            y: 10.0,
+            message: "SHOULD_NOT_PUBLISH".into(),
+            radius: None,
+            severity: None,
+        }];
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = crate::mcp_stdio::with_request(Some(cancel), || {
+            annotate_review_dxf_rs(
+                src.to_str().unwrap(),
+                dst.to_str().unwrap(),
+                &notes,
+                false,
+                None,
+            )
+        })
+        .unwrap_err();
+        assert!(err.contains("Cancelled"), "expected Cancelled error, got: {err}");
+        assert_eq!(
+            fs::read(&dst).unwrap(),
+            sentinel,
+            "existing target file must remain untouched when writeback is cancelled"
+        );
+        let stray: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".cad-review-"))
+            .collect();
+        assert!(stray.is_empty(), "leftover temp files: {stray:?}");
     }
 }
