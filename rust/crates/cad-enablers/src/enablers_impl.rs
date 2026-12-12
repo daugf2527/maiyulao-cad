@@ -6,16 +6,307 @@
 //! 3. [`Civil3dEnabler`]: AutoCAD Civil 3D (`AECC_*`) TIN surfaces, alignments, profiles, pipes.
 //! 4. [`Map3dEnabler`]: AutoCAD Map 3D (`DMMAP*`, `ADE_OBJECTDATA`, `ACMAP*`) GIS feature entities.
 
+use acadrust::classes::arch::ArchKind;
+use acadrust::classes::civil::CivilKind;
 use acadrust::classes::{arch, civil, map3d};
+use acadrust::entities::proxy_graphics::{
+    CheckedProxyGraphicRecord, CheckedProxyGraphics, ProxyGraphicCommand,
+};
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectDataValue;
 use acadrust::CadDocument;
 use cad_plugin_api::{
-    CustomEntityRawView, CustomObjectEnabler, EnablerOutput, EnablerRegistry,
+    CanonicalPrimitiveDto, CustomEntityRawView, CustomObjectEnabler, EnablerOutput, EnablerRegistry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+
+/// Single source of truth for TianZheng Architecture (`TCH_*` / `TDb*` / `TArch`) class names.
+pub fn is_tarch_class_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    up.starts_with("TCH_")
+        || up.starts_with("TDB")
+        || up.starts_with("TARCH")
+        || up.contains("TARCH")
+        || up.contains("TIANZHENG")
+}
+
+/// Extract drawable canonical primitives from an AcGi proxy graphics stream via
+/// `acadrust::entities::proxy_graphics::CheckedProxyGraphics`.
+///
+/// `ProxyGraphicCommand::Extents` (bounding-box-only placeholders) are explicitly excluded so
+/// proxy bounding boxes are NEVER counted as usable geometry primitives.
+fn extract_proxy_primitives_from_acgi(
+    bytes: &[u8],
+    layer: &str,
+    max_prims: usize,
+) -> Vec<CanonicalPrimitiveDto> {
+    if bytes.is_empty() || max_prims == 0 {
+        return Vec::new();
+    }
+    let Ok(checked) = CheckedProxyGraphics::decode_checked(bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rec in checked.records {
+        if out.len() >= max_prims {
+            break;
+        }
+        match rec {
+            CheckedProxyGraphicRecord::UnicodeText(ut) => {
+                if !ut.text.trim().is_empty()
+                    && ut.position.x.is_finite()
+                    && ut.position.y.is_finite()
+                {
+                    out.push(CanonicalPrimitiveDto::Text {
+                        position: [ut.position.x, ut.position.y],
+                        content: ut.text,
+                        height: ut.height.abs(),
+                        rotation_rad: 0.0,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                    });
+                }
+            }
+            CheckedProxyGraphicRecord::Command(cmd) => match cmd {
+            ProxyGraphicCommand::Extents(_) => {
+                // Proxy extents are placeholder bounding boxes, never drawable/measurable geometry.
+            }
+            ProxyGraphicCommand::Circle { center, radius, .. }
+                if center.x.is_finite()
+                    && center.y.is_finite()
+                    && radius.is_finite()
+                    && radius > 0.0 =>
+            {
+                out.push(CanonicalPrimitiveDto::Circle {
+                    center: [center.x, center.y],
+                    radius,
+                    layer: Some(layer.to_string()),
+                    aci_color: None,
+                    lineweight_mm: None,
+                    linetype: None,
+                });
+            }
+            ProxyGraphicCommand::CircularArc {
+                center,
+                radius,
+                start_direction,
+                sweep_angle,
+                ..
+            } if center.x.is_finite()
+                && center.y.is_finite()
+                && radius.is_finite()
+                && radius > 0.0
+                && sweep_angle.is_finite() =>
+            {
+                let start_ang = start_direction.y.atan2(start_direction.x);
+                out.push(CanonicalPrimitiveDto::Arc {
+                    center: [center.x, center.y],
+                    radius,
+                    start_angle_rad: start_ang,
+                    end_angle_rad: start_ang + sweep_angle,
+                    layer: Some(layer.to_string()),
+                    aci_color: None,
+                    lineweight_mm: None,
+                    linetype: None,
+                });
+            }
+            ProxyGraphicCommand::Polyline(pts)
+            | ProxyGraphicCommand::PolylineWithNormal { vertices: pts, .. } => {
+                let p2: Vec<[f64; 2]> = pts
+                    .into_iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    .map(|p| [p.x, p.y])
+                    .collect();
+                if p2.len() >= 2 {
+                    out.push(CanonicalPrimitiveDto::Polyline2D {
+                        points: p2,
+                        bulges: Vec::new(),
+                        closed: false,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                        lineweight_mm: None,
+                        linetype: None,
+                    });
+                }
+            }
+            ProxyGraphicCommand::Polygon(pts) => {
+                let p2: Vec<[f64; 2]> = pts
+                    .into_iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    .map(|p| [p.x, p.y])
+                    .collect();
+                if p2.len() >= 3 {
+                    out.push(CanonicalPrimitiveDto::Polyline2D {
+                        points: p2,
+                        bulges: Vec::new(),
+                        closed: true,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                        lineweight_mm: None,
+                        linetype: None,
+                    });
+                }
+            }
+            ProxyGraphicCommand::LwPolyline(lwp) => {
+                let p2: Vec<[f64; 2]> = lwp
+                    .points
+                    .iter()
+                    .copied()
+                    .filter(|[x, y]| x.is_finite() && y.is_finite())
+                    .collect();
+                if p2.len() >= 2 {
+                    let closed = (lwp.flags & 0x01) != 0;
+                    out.push(CanonicalPrimitiveDto::Polyline2D {
+                        points: p2,
+                        bulges: lwp.bulges.clone(),
+                        closed,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                        lineweight_mm: None,
+                        linetype: None,
+                    });
+                }
+            }
+            ProxyGraphicCommand::Shell { vertices, .. }
+            | ProxyGraphicCommand::Mesh { vertices, .. } => {
+                let p2: Vec<[f64; 2]> = vertices
+                    .into_iter()
+                    .filter(|p| p.x.is_finite() && p.y.is_finite())
+                    .map(|p| [p.x, p.y])
+                    .collect();
+                if p2.len() >= 2 {
+                    out.push(CanonicalPrimitiveDto::Polyline2D {
+                        points: p2,
+                        bulges: Vec::new(),
+                        closed: false,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                        lineweight_mm: None,
+                        linetype: None,
+                    });
+                }
+            }
+            ProxyGraphicCommand::StyledUnicodeText(txt) => {
+                if !txt.text.trim().is_empty()
+                    && txt.position.x.is_finite()
+                    && txt.position.y.is_finite()
+                {
+                    out.push(CanonicalPrimitiveDto::Text {
+                        position: [txt.position.x, txt.position.y],
+                        content: txt.text,
+                        height: txt.height.abs(),
+                        rotation_rad: 0.0,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                    });
+                }
+            }
+            ProxyGraphicCommand::LegacyText(txt) => {
+                let s = String::from_utf8_lossy(&txt.text).trim().to_string();
+                if !s.is_empty() && txt.position.x.is_finite() && txt.position.y.is_finite() {
+                    out.push(CanonicalPrimitiveDto::Text {
+                        position: [txt.position.x, txt.position.y],
+                        content: s,
+                        height: txt.height.abs(),
+                        rotation_rad: 0.0,
+                        layer: Some(layer.to_string()),
+                        aci_color: None,
+                    });
+                }
+            }
+            _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+fn arch_kind_label(dxf_name: &str) -> &'static str {
+    if let Some(k) = arch::kind_of(dxf_name) {
+        return match k {
+            ArchKind::Wall => "wall",
+            ArchKind::Door => "door",
+            ArchKind::Window => "window",
+            ArchKind::Opening => "opening",
+            ArchKind::Space => "space",
+            ArchKind::Stair => "stair",
+            ArchKind::Railing => "railing",
+            ArchKind::Slab => "slab",
+            ArchKind::RoofSlab | ArchKind::Roof => "roof",
+            ArchKind::CurtainWall | ArchKind::CurtainWallUnit => "curtain_wall",
+            ArchKind::WindowAssembly => "window_assembly",
+            ArchKind::ColumnGrid | ArchKind::CeilingGrid | ArchKind::LayoutGrid => "grid",
+            ArchKind::MultiViewBlock | ArchKind::MaskBlock => "mvblock",
+            ArchKind::Dimension => "dimension",
+            ArchKind::Schedule => "schedule",
+            ArchKind::Zone | ArchKind::Area | ArchKind::AreaGroup => "area",
+            _ => "aec_object",
+        };
+    }
+    let d_up = dxf_name.to_ascii_uppercase();
+    if d_up.contains("WALL") {
+        "wall"
+    } else if d_up.contains("DOOR") {
+        "door"
+    } else if d_up.contains("WINDOW") {
+        "window"
+    } else if d_up.contains("OPENING") {
+        "opening"
+    } else if d_up.contains("SPACE") {
+        "space"
+    } else if d_up.contains("STAIR") {
+        "stair"
+    } else {
+        "aec_object"
+    }
+}
+
+fn civil_kind_label(dxf_name: &str) -> &'static str {
+    if let Some(k) = civil::kind_of(dxf_name) {
+        match k {
+            CivilKind::TinSurface => return "tin_surface",
+            CivilKind::GridSurface => return "grid_surface",
+            CivilKind::Alignment => return "alignment",
+            CivilKind::Profile | CivilKind::ProfileView => return "profile",
+            CivilKind::Corridor | CivilKind::Assembly | CivilKind::Subassembly => {
+                return "corridor"
+            }
+            CivilKind::Parcel => return "parcel",
+            CivilKind::SampleLineGroup => return "sample_line_group",
+            CivilKind::Label => return "label",
+            CivilKind::Other => {}
+        }
+    }
+    let d_up = dxf_name.to_ascii_uppercase();
+    if d_up.contains("SURFACE") || d_up.contains("TIN") {
+        "tin_surface"
+    } else if d_up.contains("ALIGNMENT") {
+        "alignment"
+    } else if d_up.contains("PROFILE") {
+        "profile"
+    } else if d_up.contains("CORRIDOR") {
+        "corridor"
+    } else if d_up.contains("PIPE") || d_up.contains("STRUCTURE") {
+        "pipe_network"
+    } else if d_up.contains("PARCEL") {
+        "parcel"
+    } else {
+        "civil_object"
+    }
+}
+
+fn geometry_status_from_flags(has_native: bool, usable_primitives: usize) -> &'static str {
+    if has_native {
+        "native_decoded"
+    } else if usable_primitives > 0 {
+        "proxy_graphics_only"
+    } else {
+        "metadata_only"
+    }
+}
 
 /// Copy any pre-decoded structured payload injected under `raw.xdata[key]` (first JSON object)
 /// into `props` so `CustomObjectEnabler::decode_entity` surfaces full native protocol metrics.
@@ -64,14 +355,7 @@ impl CustomObjectEnabler for TarchEnabler {
     }
 
     fn matches_dxf_class(&self, dxf_name: &str, cpp_class_name: &str) -> bool {
-        let d = dxf_name.trim().to_ascii_uppercase();
-        let c = cpp_class_name.trim().to_ascii_uppercase();
-        d.starts_with("TCH_")
-            || d.starts_with("TDB")
-            || d.starts_with("TARCH")
-            || c.starts_with("TDB")
-            || c.starts_with("TCH_")
-            || c.contains("TIANZHENG")
+        is_tarch_class_name(dxf_name) || is_tarch_class_name(cpp_class_name)
     }
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
@@ -87,13 +371,16 @@ impl CustomObjectEnabler for TarchEnabler {
         props.insert("raw_bytes_len".into(), json!(raw.raw_bytes.len()));
         merge_structured_xdata(raw, "__tarch_decoded__", &mut props);
 
+        let has_native = raw.xdata.contains_key("__tarch_decoded__");
+        let usable_primitives = raw.raw_graphics_primitives.len();
+        let status = geometry_status_from_flags(has_native, usable_primitives);
+        props.insert("geometry_status".into(), json!(status));
+        props.insert("usable_primitives".into(), json!(usable_primitives));
+
         let mut warnings = Vec::new();
-        if raw.raw_graphics_primitives.is_empty()
-            && raw.raw_bytes.is_empty()
-            && !raw.xdata.contains_key("__tarch_decoded__")
-        {
+        if status == "metadata_only" {
             warnings.push(format!(
-                "TarchEnabler: '{}' (handle={:#x}) has no cached proxy graphics or binary payload",
+                "TarchEnabler: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
                 raw.dxf_name, raw.handle
             ));
         }
@@ -126,22 +413,7 @@ impl CustomObjectEnabler for AcadArchEnabler {
     }
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
-        let d_up = raw.dxf_name.to_ascii_uppercase();
-        let arch_kind = if d_up.contains("WALL") {
-            "wall"
-        } else if d_up.contains("DOOR") {
-            "door"
-        } else if d_up.contains("WINDOW") {
-            "window"
-        } else if d_up.contains("OPENING") {
-            "opening"
-        } else if d_up.contains("SPACE") {
-            "space"
-        } else if d_up.contains("STAIR") {
-            "stair"
-        } else {
-            "aec_object"
-        };
+        let arch_kind = arch_kind_label(&raw.dxf_name);
         let mut props: BTreeMap<String, Value> = BTreeMap::new();
         props.insert("vendor".into(), json!("autodesk_arch"));
         props.insert("arch_kind".into(), json!(arch_kind));
@@ -158,10 +430,33 @@ impl CustomObjectEnabler for AcadArchEnabler {
         props.insert("xdata_apps".into(), json!(raw.xdata.keys().cloned().collect::<Vec<_>>()));
         merge_structured_xdata(raw, "__acadrust_arch__", &mut props);
 
+        let has_native_geom = props.get("wall_geometry").is_some()
+            || props.get("opening_size").is_some()
+            || props.get("stair_size").is_some()
+            || props.get("member_size").is_some()
+            || props.get("mvblock").is_some()
+            || props
+                .get("profile_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0;
+        let usable_primitives = raw.raw_graphics_primitives.len();
+        let status = geometry_status_from_flags(has_native_geom, usable_primitives);
+        props.insert("geometry_status".into(), json!(status));
+        props.insert("usable_primitives".into(), json!(usable_primitives));
+
+        let mut warnings = Vec::new();
+        if status == "metadata_only" {
+            warnings.push(format!(
+                "AcadArchEnabler: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
+                raw.dxf_name, raw.handle
+            ));
+        }
+
         EnablerOutput {
             primitives: raw.raw_graphics_primitives.clone(),
             semantic_props: props,
-            warnings: Vec::new(),
+            warnings,
         }
     }
 }
@@ -184,22 +479,7 @@ impl CustomObjectEnabler for Civil3dEnabler {
     }
 
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput {
-        let d_up = raw.dxf_name.to_ascii_uppercase();
-        let civil_kind = if d_up.contains("SURFACE") || d_up.contains("TIN") {
-            "tin_surface"
-        } else if d_up.contains("ALIGNMENT") {
-            "alignment"
-        } else if d_up.contains("PROFILE") {
-            "profile"
-        } else if d_up.contains("CORRIDOR") {
-            "corridor"
-        } else if d_up.contains("PIPE") || d_up.contains("STRUCTURE") {
-            "pipe_network"
-        } else if d_up.contains("PARCEL") {
-            "parcel"
-        } else {
-            "civil_object"
-        };
+        let civil_kind = civil_kind_label(&raw.dxf_name);
         let mut props: BTreeMap<String, Value> = BTreeMap::new();
         props.insert("vendor".into(), json!("autodesk_civil3d"));
         props.insert("civil_kind".into(), json!(civil_kind));
@@ -216,10 +496,29 @@ impl CustomObjectEnabler for Civil3dEnabler {
         props.insert("xdata_apps".into(), json!(raw.xdata.keys().cloned().collect::<Vec<_>>()));
         merge_structured_xdata(raw, "__acadrust_civil__", &mut props);
 
+        let has_native_geom = props.get("tin_vertices").is_some()
+            || props.get("grid_elevation_range").is_some()
+            || props.get("alignment_elements").is_some()
+            || props.get("profile_pvi_count").is_some()
+            || props.get("structure_position").is_some()
+            || props.get("corridor_baseline_count").is_some();
+        let usable_primitives = raw.raw_graphics_primitives.len();
+        let status = geometry_status_from_flags(has_native_geom, usable_primitives);
+        props.insert("geometry_status".into(), json!(status));
+        props.insert("usable_primitives".into(), json!(usable_primitives));
+
+        let mut warnings = Vec::new();
+        if status == "metadata_only" {
+            warnings.push(format!(
+                "Civil3dEnabler: '{}' (handle={:#x}) has no native geometry or drawable proxy primitives (metadata_only)",
+                raw.dxf_name, raw.handle
+            ));
+        }
+
         EnablerOutput {
             primitives: raw.raw_graphics_primitives.clone(),
             semantic_props: props,
-            warnings: Vec::new(),
+            warnings,
         }
     }
 }
@@ -271,10 +570,28 @@ impl CustomObjectEnabler for Map3dEnabler {
         props.insert("object_data_apps".into(), json!(od_tables));
         merge_structured_xdata(raw, "__acadrust_map3d__", &mut props);
 
+        let has_native_od = props
+            .get("object_data_records")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let usable_primitives = raw.raw_graphics_primitives.len();
+        let status = geometry_status_from_flags(has_native_od, usable_primitives);
+        props.insert("geometry_status".into(), json!(status));
+        props.insert("usable_primitives".into(), json!(usable_primitives));
+
+        let mut warnings = Vec::new();
+        if status == "metadata_only" {
+            warnings.push(format!(
+                "Map3dEnabler: '{}' (handle={:#x}) has no ObjectData records or drawable proxy primitives (metadata_only)",
+                raw.dxf_name, raw.handle
+            ));
+        }
+
         EnablerOutput {
             primitives: raw.raw_graphics_primitives.clone(),
             semantic_props: props,
-            warnings: Vec::new(),
+            warnings,
         }
     }
 }
@@ -294,7 +611,32 @@ pub fn default_enabler_registry() -> EnablerRegistry {
 pub struct DecodedCustomEntitySample {
     pub handle: String,
     pub enabler_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub geometry_status: String,
+    #[serde(default)]
+    pub usable_primitives: usize,
+    #[serde(default)]
+    pub has_proxy_graphics: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlap_enablers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub semantic_props: BTreeMap<String, Value>,
+}
+
+/// Sample of a custom/proxy/unknown entity that did not match any built-in enabler.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnmatchedCustomEntitySample {
+    pub handle: String,
+    pub dxf_name: String,
+    pub cpp_class_name: String,
+    pub source: String,
+    pub has_proxy_graphics: bool,
+    pub usable_primitives: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Summary report of all document custom entities decoded through [`default_enabler_registry`]
@@ -304,6 +646,10 @@ pub struct DocumentEnablersReport {
     pub matched_total: usize,
     pub by_enabler: BTreeMap<String, usize>,
     pub samples: Vec<DecodedCustomEntitySample>,
+    #[serde(default)]
+    pub unmatched_total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmatched_samples: Vec<UnmatchedCustomEntitySample>,
 }
 
 /// Decode all vertical custom entities in `doc` (`AEC_*`, `AECC_*`, `DMMAP*`/Map 3D `ObjectData`,
@@ -321,6 +667,8 @@ pub fn decode_document_custom_entities(
         od_tables.iter().map(|(h, t)| (*h, t)).collect();
 
     let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
+    let mut sources: Vec<&'static str> = Vec::new();
+    let mut map3d_sidecars: Vec<Option<Value>> = Vec::new();
     for ent in doc.entities() {
         if raw_views.len() >= max_entities {
             break;
@@ -339,7 +687,8 @@ pub fn decode_document_custom_entities(
             xdata.insert("__tarch_decoded__".to_string(), vec![tarch_val.clone()]);
         }
 
-        // Check Map 3D ObjectData attached to ANY entity (even standard LINE/LWPOLYLINE)
+        // Check Map 3D ObjectData attached to ANY entity (even standard LINE/LWPOLYLINE or AEC/Civil)
+        let mut attached_od: Option<Value> = None;
         let od_attachments = doc.object_data(ent.common().handle);
         if !od_attachments.is_empty() {
             let mut records_json = Vec::new();
@@ -361,12 +710,21 @@ pub fn decode_document_custom_entities(
                 }
             }
             if !records_json.is_empty() {
+                let od_val = Value::Array(records_json);
+                attached_od = Some(od_val.clone());
                 xdata.insert(
                     "__acadrust_map3d__".to_string(),
-                    vec![json!({ "object_data_records": records_json })],
+                    vec![json!({ "object_data_records": od_val })],
                 );
             }
         }
+
+        let common_proxy_prims = ent
+            .common()
+            .graphic_data
+            .as_deref()
+            .map(|b| extract_proxy_primitives_from_acgi(b, &layer, 256))
+            .unwrap_or_default();
 
         match ent {
             EntityType::Extended(ex) => match &ex.data {
@@ -418,6 +776,9 @@ pub fn decode_document_custom_entities(
                         let mut aobj = serde_json::Map::new();
                         aobj.insert("native_decoded".into(), json!(true));
                         aobj.insert("native_arch_kind".into(), json!(format!("{:?}", data.kind)));
+                        if !data.profiles.is_empty() {
+                            aobj.insert("profile_count".into(), json!(data.profiles.len()));
+                        }
                         if let Some(w) = data.straight_wall_geometry() {
                             let dx = w.end.x - w.start.x;
                             let dy = w.end.y - w.start.y;
@@ -472,25 +833,85 @@ pub fn decode_document_custom_entities(
                         }
                         xdata.insert("__acadrust_arch__".into(), vec![Value::Object(aobj)]);
                     }
+                    let mut prims = common_proxy_prims;
+                    if prims.is_empty() {
+                        for prof in &data.profiles {
+                            let p2: Vec<[f64; 2]> = prof
+                                .iter()
+                                .filter(|v| v.x.is_finite() && v.y.is_finite())
+                                .map(|v| [v.x, v.y])
+                                .collect();
+                            if p2.len() >= 2 {
+                                prims.push(CanonicalPrimitiveDto::Polyline2D {
+                                    points: p2,
+                                    bulges: Vec::new(),
+                                    closed: false,
+                                    layer: Some(layer.clone()),
+                                    aci_color: None,
+                                    lineweight_mm: None,
+                                    linetype: None,
+                                });
+                            }
+                        }
+                    }
                     raw_views.push(CustomEntityRawView {
                         handle: h_val,
                         dxf_name: data.dxf_name.clone(),
                         cpp_class_name: data.cpp_class_name.clone(),
                         layer,
+                        raw_graphics_primitives: prims,
                         xdata,
-                        ..Default::default()
+                        raw_bytes: Vec::new(),
                     });
+                    sources.push("extended_arch");
+                    map3d_sidecars.push(attached_od);
                 }
                 ExtendedEntityData::Proxy(p) => {
-                    if !p.dxf_subclass.is_empty() {
+                    let proxy_bytes = p.graphics.data();
+                    let mut prims = extract_proxy_primitives_from_acgi(&proxy_bytes, &layer, 256);
+                    if prims.is_empty() {
+                        prims = common_proxy_prims;
+                    }
+                    let dxf_name = if !p.dxf_subclass.trim().is_empty() {
+                        p.dxf_subclass.trim().to_string()
+                    } else {
+                        "ACAD_PROXY_ENTITY".to_string()
+                    };
+                    let raw_bytes_cap = proxy_bytes.len().min(4096);
+                    raw_views.push(CustomEntityRawView {
+                        handle: h_val,
+                        dxf_name: dxf_name.clone(),
+                        cpp_class_name: dxf_name,
+                        layer,
+                        raw_graphics_primitives: prims,
+                        xdata,
+                        raw_bytes: proxy_bytes[..raw_bytes_cap].to_vec(),
+                    });
+                    sources.push("extended_proxy");
+                    map3d_sidecars.push(attached_od);
+                }
+                ExtendedEntityData::RegisteredClass(r) => {
+                    let dxf_name = if !r.dxf_name.trim().is_empty() {
+                        r.dxf_name.trim().to_string()
+                    } else {
+                        r.cpp_class_name.trim().to_string()
+                    };
+                    if !dxf_name.is_empty() || attached_od.is_some() {
                         raw_views.push(CustomEntityRawView {
                             handle: h_val,
-                            dxf_name: p.dxf_subclass.clone(),
-                            cpp_class_name: p.dxf_subclass.clone(),
+                            dxf_name: if dxf_name.is_empty() {
+                                "ADE_OBJECTDATA".to_string()
+                            } else {
+                                dxf_name
+                            },
+                            cpp_class_name: r.cpp_class_name.clone(),
                             layer,
+                            raw_graphics_primitives: common_proxy_prims,
                             xdata,
-                            ..Default::default()
+                            raw_bytes: Vec::new(),
                         });
+                        sources.push("extended_registered_class");
+                        map3d_sidecars.push(attached_od);
                     }
                 }
                 _ => {
@@ -500,9 +921,12 @@ pub fn decode_document_custom_entities(
                             dxf_name: "ADE_OBJECTDATA".to_string(),
                             cpp_class_name: "AcMapObjectData".to_string(),
                             layer,
+                            raw_graphics_primitives: common_proxy_prims,
                             xdata,
-                            ..Default::default()
+                            raw_bytes: Vec::new(),
                         });
+                        sources.push("object_data_attachment");
+                        map3d_sidecars.push(None);
                     }
                 }
             },
@@ -512,9 +936,12 @@ pub fn decode_document_custom_entities(
                     dxf_name: u.dxf_name.clone(),
                     cpp_class_name: u.dxf_name.clone(),
                     layer,
+                    raw_graphics_primitives: common_proxy_prims,
                     xdata,
-                    ..Default::default()
+                    raw_bytes: Vec::new(),
                 });
+                sources.push("unknown_entity");
+                map3d_sidecars.push(attached_od);
             }
             _ => {
                 if xdata.contains_key("__acadrust_map3d__") {
@@ -523,9 +950,12 @@ pub fn decode_document_custom_entities(
                         dxf_name: "ADE_OBJECTDATA".to_string(),
                         cpp_class_name: "AcMapObjectData".to_string(),
                         layer,
+                        raw_graphics_primitives: Vec::new(),
                         xdata,
-                        ..Default::default()
+                        raw_bytes: Vec::new(),
                     });
+                    sources.push("object_data_attachment");
+                    map3d_sidecars.push(None);
                 }
             }
         }
@@ -535,14 +965,63 @@ pub fn decode_document_custom_entities(
     let decoded = reg.decode_batch(&raw_views);
     let mut by_enabler: BTreeMap<String, usize> = BTreeMap::new();
     let mut samples: Vec<DecodedCustomEntitySample> = Vec::new();
-    for item in decoded {
+    let mut unmatched_total: usize = 0;
+    let mut unmatched_samples: Vec<UnmatchedCustomEntitySample> = Vec::new();
+    for ((item, src), sidecar_od) in decoded
+        .into_iter()
+        .zip(sources.into_iter())
+        .zip(map3d_sidecars.into_iter())
+    {
+        let usable_primitives = item.output.primitives.len();
+        let has_proxy_graphics = usable_primitives > 0;
         if let Some(eid) = item.enabler_id {
             *by_enabler.entry(eid.clone()).or_insert(0) += 1;
+            let mut props = item.output.semantic_props;
+            let mut overlap_enablers: Vec<String> = if item.matched_enabler_ids.len() > 1 {
+                item.matched_enabler_ids
+            } else {
+                Vec::new()
+            };
+            if eid != "enabler-map3d" {
+                if let Some(od_val) = sidecar_od {
+                    props.insert("map3d_object_data".into(), od_val);
+                    if overlap_enablers.is_empty() {
+                        overlap_enablers.push(eid.clone());
+                    }
+                    if !overlap_enablers.iter().any(|x| x == "enabler-map3d") {
+                        overlap_enablers.push("enabler-map3d".to_string());
+                    }
+                }
+            }
+            let geometry_status = props
+                .get("geometry_status")
+                .and_then(Value::as_str)
+                .unwrap_or("metadata_only")
+                .to_string();
             if samples.len() < max_samples {
                 samples.push(DecodedCustomEntitySample {
                     handle: format!("{:X}", item.handle),
                     enabler_id: eid,
-                    semantic_props: item.output.semantic_props,
+                    source: src.to_string(),
+                    geometry_status,
+                    usable_primitives,
+                    has_proxy_graphics,
+                    overlap_enablers,
+                    warnings: item.output.warnings,
+                    semantic_props: props,
+                });
+            }
+        } else {
+            unmatched_total += 1;
+            if unmatched_samples.len() < max_samples {
+                unmatched_samples.push(UnmatchedCustomEntitySample {
+                    handle: format!("{:X}", item.handle),
+                    dxf_name: item.dxf_name,
+                    cpp_class_name: item.cpp_class_name,
+                    source: src.to_string(),
+                    has_proxy_graphics,
+                    usable_primitives,
+                    warnings: item.output.warnings,
                 });
             }
         }
@@ -552,6 +1031,8 @@ pub fn decode_document_custom_entities(
         matched_total,
         by_enabler,
         samples,
+        unmatched_total,
+        unmatched_samples,
     }
 }
 
@@ -626,5 +1107,185 @@ mod tests {
 
         assert_eq!(decoded[3].enabler_id.as_deref(), Some("enabler-map3d"));
         assert_eq!(decoded[3].output.semantic_props["map_kind"], "gis_feature");
+    }
+
+    fn build_acgi_stream(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (rtype, payload) in records {
+            let rec_size = (8 + payload.len()) as u32;
+            body.extend_from_slice(&rec_size.to_le_bytes());
+            body.extend_from_slice(&rtype.to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let total_size = (8 + body.len()) as u32;
+        let rec_count = records.len() as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&rec_count.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn test_phase5_enabler_overlap_precedence_no_match_no_native_and_proxy_fallback() {
+        use acadrust::entities::{
+            EntityCommon, ExtendedEntity, ProxyEntityData, UnknownEntity,
+        };
+        use acadrust::objects::ProxyPayload;
+
+        let reg = default_enabler_registry();
+
+        // 1. Civil 3D must NOT be hijacked by AcadArch even though `arch::is_architecture_name` checks `AEC*`
+        assert_eq!(
+            reg.lookup_all("AECC_TIN_SURFACE", "AeccDbSurfaceTin"),
+            vec!["enabler-civil3d"]
+        );
+        assert_eq!(
+            reg.lookup_all("AEC_WALL", "AecDbWall"),
+            vec!["enabler-acad-arch"]
+        );
+
+        // 2. Deliberate overlap (TCH_WALL + AecDbWall): deterministic precedence picks enabler-tarch
+        //    and emits an explicit overlap warning + full matched_enabler_ids list.
+        let overlap_raw = CustomEntityRawView {
+            handle: 0x201,
+            dxf_name: "TCH_WALL".into(),
+            cpp_class_name: "AecDbWall".into(),
+            layer: "WALL".into(),
+            ..Default::default()
+        };
+        let overlap_rec = reg.decode_entity(&overlap_raw);
+        assert_eq!(overlap_rec.enabler_id.as_deref(), Some("enabler-tarch"));
+        assert_eq!(
+            overlap_rec.matched_enabler_ids,
+            vec!["enabler-tarch", "enabler-acad-arch"]
+        );
+        assert!(overlap_rec
+            .output
+            .warnings
+            .iter()
+            .any(|w| w.contains("Overlapping CustomObjectEnablers")));
+
+        // 3. No-native-geometry & no-proxy-graphics => ALL 4 enablers report metadata_only + non-empty warning
+        for (dxf, cpp, expected_id) in [
+            ("TCH_WALL", "TDbWall", "enabler-tarch"),
+            ("AEC_WALL", "AecDbWall", "enabler-acad-arch"),
+            ("AECC_TIN_SURFACE", "AeccDbSurfaceTin", "enabler-civil3d"),
+            ("DMMAP", "AcMapDMMap", "enabler-map3d"),
+        ] {
+            let empty_raw = CustomEntityRawView {
+                handle: 0x300,
+                dxf_name: dxf.into(),
+                cpp_class_name: cpp.into(),
+                layer: "0".into(),
+                ..Default::default()
+            };
+            let rec = reg.decode_entity(&empty_raw);
+            assert_eq!(rec.enabler_id.as_deref(), Some(expected_id));
+            assert_eq!(rec.output.semantic_props["geometry_status"], "metadata_only");
+            assert_eq!(rec.output.semantic_props["usable_primitives"], 0);
+            assert!(
+                !rec.output.warnings.is_empty(),
+                "{expected_id} must warn when metadata_only"
+            );
+        }
+
+        // 4. Document-level provenance: Extents-only proxy vs drawable Polygon proxy vs unmatched unknown
+        let mut ext_payload = Vec::new();
+        for v in [0.0_f64, 0.0, 0.0, 100.0, 50.0, 0.0] {
+            ext_payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let extents_only_stream = build_acgi_stream(&[(1, ext_payload.clone())]);
+
+        let mut poly_payload = Vec::new();
+        poly_payload.extend_from_slice(&4u32.to_le_bytes());
+        for (x, y) in [(0.0_f64, 0.0_f64), (100.0, 0.0), (100.0, 50.0), (0.0, 50.0)] {
+            poly_payload.extend_from_slice(&x.to_le_bytes());
+            poly_payload.extend_from_slice(&y.to_le_bytes());
+            poly_payload.extend_from_slice(&0.0_f64.to_le_bytes());
+        }
+        let drawable_stream = build_acgi_stream(&[(1, ext_payload), (7, poly_payload)]);
+
+        let mut doc = CadDocument::new();
+        // (a) Matched TArch proxy with ONLY Extents -> metadata_only, usable_primitives=0
+        let p_ext = EntityType::Extended(Box::new(ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::Proxy(ProxyEntityData {
+                proxy_id: 498,
+                class_id: 500,
+                dxf_subclass: "TDbWall".into(),
+                version: 0,
+                dwg_version: 0,
+                maintenance_version: 0,
+                from_dxf: false,
+                graphics: ProxyPayload::from_bytes(&extents_only_stream),
+                payload: ProxyPayload::default(),
+                text_payload: ProxyPayload::default(),
+                object_ids: Vec::new(),
+                dxf_data: Vec::new(),
+            }),
+        }));
+        doc.add_entity(p_ext).unwrap();
+
+        // (b) Unmatched vendor proxy with drawable Polygon -> unmatched_samples with has_proxy_graphics=true, usable_primitives=1
+        let p_unmatched = EntityType::Extended(Box::new(ExtendedEntity {
+            common: EntityCommon::default(),
+            data: ExtendedEntityData::Proxy(ProxyEntityData {
+                proxy_id: 498,
+                class_id: 501,
+                dxf_subclass: "VENDOR_XYZ_WIDGET".into(),
+                version: 0,
+                dwg_version: 0,
+                maintenance_version: 0,
+                from_dxf: false,
+                graphics: ProxyPayload::from_bytes(&drawable_stream),
+                payload: ProxyPayload::default(),
+                text_payload: ProxyPayload::default(),
+                object_ids: Vec::new(),
+                dxf_data: Vec::new(),
+            }),
+        }));
+        doc.add_entity(p_unmatched).unwrap();
+
+        // (c) Unmatched bare UnknownEntity with no proxy graphics
+        doc.add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_BARE_FOO")))
+            .unwrap();
+
+        let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 16);
+        assert_eq!(rep.matched_total, 1);
+        assert_eq!(rep.samples[0].enabler_id, "enabler-tarch");
+        assert_eq!(rep.samples[0].source, "extended_proxy");
+        assert_eq!(rep.samples[0].geometry_status, "metadata_only");
+        assert_eq!(rep.samples[0].usable_primitives, 0);
+        assert!(!rep.samples[0].has_proxy_graphics);
+        assert!(!rep.samples[0].warnings.is_empty());
+
+        assert_eq!(rep.unmatched_total, 2);
+        assert_eq!(rep.unmatched_samples.len(), 2);
+        let u_proxy = rep
+            .unmatched_samples
+            .iter()
+            .find(|u| u.dxf_name == "VENDOR_XYZ_WIDGET")
+            .unwrap();
+        assert_eq!(u_proxy.source, "extended_proxy");
+        assert!(u_proxy.has_proxy_graphics);
+        assert_eq!(u_proxy.usable_primitives, 1);
+        assert!(u_proxy
+            .warnings
+            .iter()
+            .any(|w| w.contains("fell back to 1 raw proxy primitives")));
+
+        let u_bare = rep
+            .unmatched_samples
+            .iter()
+            .find(|u| u.dxf_name == "CUSTOM_BARE_FOO")
+            .unwrap();
+        assert_eq!(u_bare.source, "unknown_entity");
+        assert!(!u_bare.has_proxy_graphics);
+        assert_eq!(u_bare.usable_primitives, 0);
+        assert!(u_bare
+            .warnings
+            .iter()
+            .any(|w| w.contains("no proxy graphics present")));
     }
 }

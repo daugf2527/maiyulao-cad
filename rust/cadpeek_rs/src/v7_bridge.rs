@@ -1244,17 +1244,15 @@ pub fn build_scene_summary_view(
         0
     };
 
+    let enabler_reg = default_enabler_registry();
     let custom_classes: Vec<String> = doc
         .classes
         .iter()
-        .map(|c| c.dxf_name.clone())
-        .filter(|name| {
-            let up = name.to_ascii_uppercase();
-            up.starts_with("TCH_")
-                || up.starts_with("AEC_")
-                || up.starts_with("AECC_")
-                || up.contains("PROXY")
+        .filter(|c| {
+            enabler_reg.lookup(&c.dxf_name, &c.cpp_class_name).is_some()
+                || c.dxf_name.to_ascii_uppercase().contains("PROXY")
         })
+        .map(|c| c.dxf_name.clone())
         .take(32)
         .collect();
 
@@ -1616,8 +1614,7 @@ pub fn attach_inspect_native_enrichments_with_opts(
             }
         }
         let report = decode_document_custom_entities(doc, &extra_tarch, 2000, 16);
-        let _ = default_enabler_registry;
-        if report.matched_total > 0 {
+        if report.matched_total > 0 || report.unmatched_total > 0 {
             if let Ok(v) = serde_json::to_value(&report) {
                 ins_obj.insert("custom_object_enablers".into(), v);
             }

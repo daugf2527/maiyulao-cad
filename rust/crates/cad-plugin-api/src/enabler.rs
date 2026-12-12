@@ -157,6 +157,10 @@ pub struct BatchDecodeRecord {
     pub dxf_name: String,
     pub cpp_class_name: String,
     pub enabler_id: Option<String>,
+    /// All registered enablers whose `matches_dxf_class` returned `true`, in deterministic
+    /// registration precedence order (the first entry wins when multiple enablers overlap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_enabler_ids: Vec<String>,
     pub output: EnablerOutput,
 }
 
@@ -218,16 +222,45 @@ impl EnablerRegistry {
             .map(|e| e.as_ref())
     }
 
-    /// Decode a single entity using the first matching enabler, or fall back to its
-    /// proxy graphics primitives with an explicit diagnostic warning if unmatched.
+    /// Find all matching enabler IDs for `(dxf_name, cpp_class_name)` in deterministic
+    /// registration precedence order.
+    pub fn lookup_all(&self, dxf_name: &str, cpp_class_name: &str) -> Vec<&'static str> {
+        self.enablers
+            .iter()
+            .filter(|e| e.matches_dxf_class(dxf_name, cpp_class_name))
+            .map(|e| e.id())
+            .collect()
+    }
+
+    /// Decode a single entity using the first matching enabler, recording any overlapping
+    /// matches explicitly, or fall back to its proxy graphics primitives with an explicit
+    /// diagnostic warning if unmatched.
     pub fn decode_entity(&self, raw: &CustomEntityRawView) -> BatchDecodeRecord {
-        if let Some(enabler) = self.lookup(&raw.dxf_name, &raw.cpp_class_name) {
-            let output = enabler.decode_entity(raw);
+        let matched: Vec<&dyn CustomObjectEnabler> = self
+            .enablers
+            .iter()
+            .filter(|e| e.matches_dxf_class(&raw.dxf_name, &raw.cpp_class_name))
+            .map(|e| e.as_ref())
+            .collect();
+        if let Some(&winner) = matched.first() {
+            let matched_ids: Vec<String> = matched.iter().map(|e| e.id().to_string()).collect();
+            let mut output = winner.decode_entity(raw);
+            if matched_ids.len() > 1 {
+                output.warnings.push(format!(
+                    "Overlapping CustomObjectEnablers matched ({}, {}): [{}]; selected '{}' by registration precedence (handle={:#x})",
+                    raw.dxf_name,
+                    raw.cpp_class_name,
+                    matched_ids.join(", "),
+                    winner.id(),
+                    raw.handle
+                ));
+            }
             BatchDecodeRecord {
                 handle: raw.handle,
                 dxf_name: raw.dxf_name.clone(),
                 cpp_class_name: raw.cpp_class_name.clone(),
-                enabler_id: Some(enabler.id().to_string()),
+                enabler_id: Some(winner.id().to_string()),
+                matched_enabler_ids: matched_ids,
                 output,
             }
         } else {
@@ -251,6 +284,7 @@ impl EnablerRegistry {
                 dxf_name: raw.dxf_name.clone(),
                 cpp_class_name: raw.cpp_class_name.clone(),
                 enabler_id: None,
+                matched_enabler_ids: Vec::new(),
                 output: EnablerOutput {
                     primitives: raw.raw_graphics_primitives.clone(),
                     semantic_props: BTreeMap::new(),

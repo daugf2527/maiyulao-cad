@@ -2,7 +2,7 @@
 
 2026-12-12 · 11.1.0 · Linux 本地调试构建
 
-**第一至第四阶段（远端整合与同版本基线、写回与数据保真、内存归因与并发压测、几何边界与分页版本检测）均已在本地分支 `refactor/phase1-integration-baseline` 完成提交与同版本验收（暂未推送）。** 详见[阶段总记录](engineering_refactor_progress.md)、[批注写回](refactor_writeback.md)、[运行时](refactor_runtime.md)与[几何](refactor_geometry.md)。下一步进入第五阶段（插件边界、领域解耦与上游复用）。
+**第一至第五阶段（远端整合与同版本基线、写回与数据保真、内存归因与并发压测、几何边界与分页版本检测、插件边界与上游复用）均已在本地分支 `refactor/phase1-integration-baseline` 完成提交与同版本验收（暂未推送）。** 详见[阶段总记录](engineering_refactor_progress.md)、[批注写回](refactor_writeback.md)、[运行时](refactor_runtime.md)、[几何](refactor_geometry.md)与[插件与复用](refactor_plugins_and_reuse.md)。下一步进入第六阶段（输出与跨平台发布验收）。
 
 ## 一、从输入到输出
 
@@ -30,8 +30,8 @@
 | B13 | MTEXT 复用上游样式段，色彩、字号和标签画布已核对，24 项专项 Rust 测试通过 | 位图仍过滤低于 1.5 像素的小字，BigFont、复杂文字和真实字形对照待第六阶段 |
 | R10 | 阶段三完成高峰图/小文件高膨胀图逐段 RSS 归因，升级 `Lease` 按最后 `Arc` 引用计费 + 空闲缓存无重入驱逐、延迟视图分配前预算、补齐 `diff`/`annotate`/`pdf` 预算并将 PDF OCG 校准为 `96×`（`H01` PDF 峰值 2,340.7 → 1,132.2 MiB，`X01` 1,961.4 → 637.8 MiB），三档限额 9/9 通过 | 工作区预估仍无法代替内核硬限，上游 `acadrust` 单次解析内存峰值优化留待上游协同 |
 | R12 | 同一慢图 5 视口、8 曲面，展开 40 次降至 8 次，单轮 39.15 秒降至 9.31 秒；阶段四定位 71k–88k 线段触及 `1.5M` 切分上限，修复降级消息并行竞态（确定性 `split_limit`）并修复 `Layout1` 顶层诚实透传 `loops_incomplete=true, degraded=true` | 三维 ACIS 曲面高重叠线框二维平面切分仍按预算诚实降级并给出安全下界 |
-| C10 | 已定位 `title_block-iso.dwg` 0x54B 为源图悬空句柄（350/351 活跃 1005 全保留）；回读覆盖图层属性、非缓存对象、ATTRIB/object XDATA 与 `proxy_format_substitutions`；全链路落地 `--strict-lossless`（`LOSSY_WRITE_REFUSED`）；补齐三条格式路径、15 图矩阵、并发同目标、取消、硬/软链保护测试 | 插件重叠匹配、无图元诊断、领域解耦（第五阶段）与外部 CAD 验收（第六阶段）待完成 |
-| C11 | 共用类型映射、画布与统计和目录 CSV 写出。两构建 11 份 CSV 文件逐字节一致 | 仍使用单处已有转义，待可用时评估 csv 库。孤立 CR、取消发布和跨平台兼容需复核 |
+| C10 | 阶段二完成 XDATA 1005 归因、`writeback_differences` 与 `--strict-lossless`；阶段五完成 `doc_loader`/`v7_bridge` 领域解耦并焊入 P2 架构门禁，`cad-enablers` 补齐重叠优先级、来源溯源、`metadata_only` 诊断、未匹配上报及代理外框零净面积验证（`tests/test_enablers_and_decoupling_phase5.py`） | 外部 CAD 验收待第六阶段 |
+| C11 | 共用类型映射、画布与统计和目录 CSV 写出；阶段五按锁定版 `acadrust` 收敛 `arch/civil::kind_of`、`is_tarch_class_name`、`unit_conversion_from_insunits`、`ocs_xy`，并记录 BigFont/NURBS/CSV 保留项的上游缺口与替换条件 | 孤立 CR、取消发布和跨平台兼容待第六阶段复核 |
 | V00 | 第一阶段本地同版本集成回归已完成（Rust 310/310、PyO3/pytest 289 passed / 1 skipped、Node 5/5、架构与版本门禁、定向 13/13、公开 `ci_gate.py` 全过），修复 4 处门禁/测试滞后 | Release LTO 体积、跨平台 CI（macOS/Windows）、独立实图真值与发布前全库复验待后续阶段完成 |
 
 ## 三、实测说明
@@ -66,4 +66,4 @@
 
 ## 五、交接入口
 
-[阶段总记录](engineering_refactor_progress.md) · [运行时](refactor_runtime.md) · [几何](refactor_geometry.md) · [排版与 PDF](refactor_pdf.md) · [批注写回](refactor_writeback.md) · [目录](refactor_catalog.md) · [CSV](refactor_csv.md)
+[阶段总记录](engineering_refactor_progress.md) · [运行时](refactor_runtime.md) · [几何](refactor_geometry.md) · [排版与 PDF](refactor_pdf.md) · [批注写回](refactor_writeback.md) · [插件与复用](refactor_plugins_and_reuse.md) · [目录](refactor_catalog.md) · [CSV](refactor_csv.md)

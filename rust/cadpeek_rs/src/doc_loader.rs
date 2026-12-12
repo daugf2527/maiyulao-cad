@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
+    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx,
     expander, fidelity_ext, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
     protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
     transform, v7_bridge,
@@ -46,6 +46,38 @@ pub struct ProbeInfo {
     pub invalid_entity_samples: Vec<String>,
 }
 
+/// Domain-registered header & custom-class probe hooks so `doc_loader` stays pure-kernel
+/// with zero `domains::*` reverse imports.
+#[derive(Clone, Copy)]
+pub struct DocProbeDomainHooks {
+    pub scan_header_markers: fn(&[u8]) -> Vec<String>,
+    pub is_proprietary_class_name: fn(&str) -> bool,
+}
+
+static DOC_PROBE_DOMAIN_HOOKS: OnceLock<DocProbeDomainHooks> = OnceLock::new();
+
+pub fn register_doc_probe_domain_hooks(hooks: DocProbeDomainHooks) {
+    let _ = DOC_PROBE_DOMAIN_HOOKS.set(hooks);
+}
+
+#[inline]
+fn scan_header_markers_via_hook(buf: &[u8]) -> Vec<String> {
+    ensure_domain_hooks_registered();
+    DOC_PROBE_DOMAIN_HOOKS
+        .get()
+        .map(|h| (h.scan_header_markers)(buf))
+        .unwrap_or_default()
+}
+
+#[inline]
+fn is_proprietary_class_name_via_hook(name: &str) -> bool {
+    ensure_domain_hooks_registered();
+    DOC_PROBE_DOMAIN_HOOKS
+        .get()
+        .map(|h| (h.is_proprietary_class_name)(name))
+        .unwrap_or(false)
+}
+
 pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String>, u64) {
     let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut buf = vec![0u8; size.min(262_144) as usize];
@@ -57,7 +89,7 @@ pub(crate) fn scan_file_header(path: &Path) -> (Option<String>, bool, Vec<String
     } else {
         None
     };
-    let markers = crate::domains::tarch::scan_tarch_header_markers(&buf);
+    let markers = scan_header_markers_via_hook(&buf);
     let tz = !markers.is_empty();
     (version_code, tz, markers, size)
 }
@@ -421,7 +453,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     }
                     EntityType::Unknown(u) => {
                         unknown_entities += 1;
-                        if crate::domains::tarch::is_tarch_class_name(&u.dxf_name) {
+                        if is_proprietary_class_name_via_hook(&u.dxf_name) {
                             tz = true;
                             if seen_markers.insert(u.dxf_name.clone()) && markers.len() < 16 {
                                 markers.push(u.dxf_name.clone());
@@ -431,7 +463,7 @@ pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
                     EntityType::Extended(ext) => {
                         extended_entities += 1;
                         if let acadrust::entities::ExtendedEntityData::Proxy(ref p) = ext.data {
-                            if crate::domains::tarch::is_tarch_class_name(&p.dxf_subclass) {
+                            if is_proprietary_class_name_via_hook(&p.dxf_subclass) {
                                 tz = true;
                                 if seen_markers.insert(p.dxf_subclass.clone()) && markers.len() < 16 {
                                     markers.push(p.dxf_subclass.clone());

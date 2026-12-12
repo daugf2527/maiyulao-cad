@@ -704,11 +704,7 @@ impl SceneMat2D {
 
 #[inline]
 pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
-    if normal_z < -0.999 {
-        (-x, y)
-    } else {
-        (x, y)
-    }
+    crate::ocs_xy(normal_z, x, y)
 }
 
 /// Negate polyline bulge under reflection so arc curvature stays on the mirrored side.

@@ -69,12 +69,9 @@ pub fn scan_tarch_header_markers(buf: &[u8]) -> Vec<String> {
 }
 
 /// Return true if a DXF/DWG custom class/subclass name belongs to TianZheng Architecture.
+/// Delegates to the single source of truth in `cad_enablers::is_tarch_class_name`.
 pub fn is_tarch_class_name(name: &str) -> bool {
-    let up = name.to_ascii_uppercase();
-    up.starts_with("TCH_")
-        || up.starts_with("TDB")
-        || up.contains("TARCH")
-        || up.contains("TIANZHENG")
+    cad_enablers::is_tarch_class_name(name)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,15 +91,9 @@ pub struct TarchDecodeReport {
 }
 
 fn mm_to_doc_scale(doc: &CadDocument) -> f64 {
-    match doc.header.insertion_units {
-        1 => 1.0 / 25.4,   // inches
-        2 => 1.0 / 304.8,  // feet
-        5 => 0.1,          // centimeters
-        6 => 0.001,        // meters
-        7 => 1e-6,         // kilometers
-        14 => 0.01,        // decimeters
-        _ => 1.0,          // mm / unitless
-    }
+    cad_plugin_api::rule_pack::unit_conversion_from_insunits(doc.header.insertion_units)
+        .map(|u| 0.001 / u.len_to_m)
+        .unwrap_or(1.0)
 }
 
 /// Scan a binary proxy payload for plausible finite IEEE-754 f64 coordinate pairs `(x, y)`

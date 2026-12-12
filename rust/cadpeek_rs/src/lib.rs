@@ -66,6 +66,12 @@ pub(crate) fn ensure_domain_hooks_registered() {
         crate::cad_protocol::register_titleblock_domain_hooks(
             crate::domains::titleblock::titleblock_domain_hooks(),
         );
+        crate::doc_loader::register_doc_probe_domain_hooks(
+            crate::doc_loader::DocProbeDomainHooks {
+                scan_header_markers: crate::domains::tarch::scan_tarch_header_markers,
+                is_proprietary_class_name: crate::domains::tarch::is_tarch_class_name,
+            },
+        );
     });
 }
 

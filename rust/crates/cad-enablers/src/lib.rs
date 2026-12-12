@@ -20,8 +20,9 @@ pub mod native_engines;
 pub mod vertical_classes;
 
 pub use enablers_impl::{
-    decode_document_custom_entities, default_enabler_registry, AcadArchEnabler, Civil3dEnabler,
-    DecodedCustomEntitySample, DocumentEnablersReport, Map3dEnabler, TarchEnabler,
+    decode_document_custom_entities, default_enabler_registry, is_tarch_class_name,
+    AcadArchEnabler, Civil3dEnabler, DecodedCustomEntitySample, DocumentEnablersReport,
+    Map3dEnabler, TarchEnabler, UnmatchedCustomEntitySample,
 };
 
 pub use annotative::{

@@ -2572,3 +2572,122 @@ fn test_wave1_to_wave4_surgical_truth_regressions() {
     let jpg = crate::render::encode_rgb_jpeg(&rgb, 16, 16, 80).expect("jpeg encode");
     assert!(jpg.starts_with(&[0xFF, 0xD8]) && jpg.ends_with(&[0xFF, 0xD9]));
 }
+
+#[test]
+fn test_phase5_proxy_extents_and_proxy_polygon_never_contribute_net_area() {
+    use acadrust::entities::{
+        EntityCommon, ExtendedEntity, ExtendedEntityData, LwPolyline, LwVertex, ProxyEntityData,
+        UnknownEntity,
+    };
+    use acadrust::objects::ProxyPayload;
+    use acadrust::types::Vector2;
+
+    fn acgi_records(records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (rtype, payload) in records {
+            let rec_size = (8 + payload.len()) as u32;
+            body.extend_from_slice(&rec_size.to_le_bytes());
+            body.extend_from_slice(&rtype.to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let total_size = (8 + body.len()) as u32;
+        let rec_count = records.len() as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&rec_count.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    let mut ext_payload = Vec::new();
+    for v in [0.0_f64, 0.0, 0.0, 200.0, 100.0, 0.0] {
+        ext_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut poly_payload = Vec::new();
+    poly_payload.extend_from_slice(&4u32.to_le_bytes());
+    for (x, y) in [(0.0_f64, 0.0_f64), (200.0, 0.0), (200.0, 100.0), (0.0, 100.0)] {
+        poly_payload.extend_from_slice(&x.to_le_bytes());
+        poly_payload.extend_from_slice(&y.to_le_bytes());
+        poly_payload.extend_from_slice(&0.0_f64.to_le_bytes());
+    }
+
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+
+    // 1. Extents-only proxy placeholder (200x100 bounding box)
+    doc.add_entity(EntityType::Extended(Box::new(ExtendedEntity {
+        common: EntityCommon::default(),
+        data: ExtendedEntityData::Proxy(ProxyEntityData {
+            proxy_id: 498,
+            class_id: 500,
+            dxf_subclass: "TDbWall".into(),
+            version: 0,
+            dwg_version: 0,
+            maintenance_version: 0,
+            from_dxf: false,
+            graphics: ProxyPayload::from_bytes(&acgi_records(&[(1, ext_payload.clone())])),
+            payload: ProxyPayload::default(),
+            text_payload: ProxyPayload::default(),
+            object_ids: Vec::new(),
+            dxf_data: Vec::new(),
+        }),
+    })))
+    .unwrap();
+
+    // 2. Proxy entity carrying a closed 200x100 AcGi Polygon + Extents
+    doc.add_entity(EntityType::Extended(Box::new(ExtendedEntity {
+        common: EntityCommon::default(),
+        data: ExtendedEntityData::Proxy(ProxyEntityData {
+            proxy_id: 498,
+            class_id: 501,
+            dxf_subclass: "VENDOR_BOX_PROXY".into(),
+            version: 0,
+            dwg_version: 0,
+            maintenance_version: 0,
+            from_dxf: false,
+            graphics: ProxyPayload::from_bytes(&acgi_records(&[
+                (1, ext_payload),
+                (7, poly_payload),
+            ])),
+            payload: ProxyPayload::default(),
+            text_payload: ProxyPayload::default(),
+            object_ids: Vec::new(),
+            dxf_data: Vec::new(),
+        }),
+    })))
+    .unwrap();
+
+    // 3. TCH_WALL DXF unknown custom entity with wall geometry group codes
+    let mut twall = UnknownEntity::new("TCH_WALL");
+    twall.raw_dxf_codes = Some(vec![
+        (10, "0.0".into()),
+        (20, "0.0".into()),
+        (11, "1000.0".into()),
+        (21, "0.0".into()),
+        (40, "200.0".into()),
+    ]);
+    doc.add_entity(EntityType::Unknown(twall)).unwrap();
+
+    // Proxy bounding boxes, proxy polygons, and unverified custom walls MUST contribute 0 net area
+    let scene_proxy_only = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let loops_proxy_only = scene_proxy_only.closed_loops_all();
+    assert_eq!(loops_proxy_only.total_net_area, Some(0.0));
+    assert!(loops_proxy_only.rows.is_empty());
+
+    // Add a real native 100x50 closed LWPOLYLINE (area = 5000.0) -> exact 5000.0 with zero proxy leakage
+    let mut native_rect = LwPolyline::new();
+    native_rect.is_closed = true;
+    for (x, y) in [(500.0, 500.0), (600.0, 500.0), (600.0, 550.0), (500.0, 550.0)] {
+        native_rect.vertices.push(LwVertex::new(Vector2::new(x, y)));
+    }
+    doc.add_entity(EntityType::LwPolyline(native_rect)).unwrap();
+
+    let scene_mixed = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let loops_mixed = scene_mixed.closed_loops_all();
+    assert!(
+        (loops_mixed.total_net_area.unwrap() - 5000.0).abs() < 1e-6,
+        "proxy geometry leaked into net area: {:?}",
+        loops_mixed.total_net_area
+    );
+    assert_eq!(loops_mixed.rows.len(), 1);
+}
