@@ -1,0 +1,152 @@
+"""Document identity spike harness: synthetic closure generator, percentiles, trace parsing,
+the manual-only workflow, and a small CLI/MCP/relocation smoke run on the local binary
+(MAIYULAO_CAD_BIN). Only 1 MiB closures are generated here; native timings come from the
+manually dispatched identity-spike workflow."""
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import identity_spike as spike
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "identity-spike.yml"
+SUMMARY_KEYS = {
+    "bin", "mode", "verb", "runs", "warmup", "verify_content", "closure_bytes", "wall_ms",
+    "identity_us", "total_us", "counts", "trace_present", "platform",
+}
+RELOCATE_KEYS = ("field", "relocated_equal", "child_edit_changed", "revert_restored", "values")
+
+
+def _binary():
+    binary = os.environ.get("MAIYULAO_CAD_BIN")
+    assert binary, "Set MAIYULAO_CAD_BIN to the maiyulao-cad binary (e.g. the debug build)"
+    return binary
+
+
+def _closure(tmp_path, children=1):
+    out = tmp_path / "closure"
+    assert spike.main(["generate", "--out", str(out), "--total-mib", "1",
+                       "--children", str(children)]) == 0
+    return out
+
+
+def test_generate_structure(tmp_path):
+    out = _closure(tmp_path, children=2)
+    host = (out / "host.dxf").read_bytes().decode("ascii")
+    assert "\n70\n4\n" in host
+    target = 2**20 / 2
+    for i, name in enumerate(("child0.dxf", "child1.dxf")):
+        # XREF block flag 70 = 4 and group 1 = child file name, then one INSERT per child
+        assert f"\n2\nCHILD{i}\n70\n4\n" in host
+        assert f"\n1\n{name}\n" in host
+        assert f"\nINSERT\n8\n0\n2\nCHILD{i}\n" in host
+        size = (out / name).stat().st_size
+        assert abs(size - target) <= 0.01 * target, (name, size)
+        lines = (out / name).read_bytes().decode("ascii").split("\n")
+        assert lines[0] == "999" and len(lines[1]) == 200
+        assert lines[-3:] == ["0", "EOF", ""]
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    for key in ("host", "children", "replacement", "bytes"):
+        assert key in manifest
+    assert manifest["host"] == "host.dxf"
+    assert manifest["children"] == ["child0.dxf", "child1.dxf"]
+    assert manifest["bytes"] == {
+        name: (out / name).stat().st_size
+        for name in ("host.dxf", "child0.dxf", "child1.dxf", manifest["replacement"])
+    }
+
+
+def test_percentile_known_sequence():
+    values = list(range(10, 0, -1))
+    assert spike.percentile(values, 50) == pytest.approx(5.5, rel=1e-12)
+    assert spike.percentile(values, 90) == pytest.approx(9.1, rel=1e-12)
+    assert spike.percentile(values, 0) == 1 and spike.percentile(values, 100) == 10
+
+
+def test_parse_identity_summaries_inline():
+    assert spike.TRACE_NODE == "identity.summary"
+    assert spike.SUMMARY_FIELDS == (
+        "verb", "transport", "identity_computes", "identity_cold_paths", "host_hashes",
+        "child_hashes", "hashed_bytes", "stats", "xref_replays", "child_parses", "identity_us",
+        "total_us",
+    )
+    data = {field: 0 for field in spike.SUMMARY_FIELDS}
+    data.update(verb="query", transport="mcp", host_hashes=2)
+    text = "\n".join([
+        json.dumps({"ts_ms": 1, "tid": "ThreadId(1)", "node": "identity.summary", "data": data}),
+        json.dumps({"ts_ms": 2, "tid": "ThreadId(1)", "node": "runtime.rayon", "data": data}),
+        '{"ts_ms": 3, "tid": "ThreadId(1)", "node": "identity.summary", "data": {"verb"',
+    ])
+    found = spike.parse_identity_summaries(text)
+    assert len(found) == 1
+    assert set(found[0]) == set(spike.SUMMARY_FIELDS)
+    assert found[0]["transport"] == "mcp" and found[0]["host_hashes"] == 2
+
+
+def test_workflow_dispatch_only():
+    import yaml
+
+    text = WORKFLOW.read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    # PyYAML (YAML 1.1) reads the bare key `on` as the boolean True.
+    triggers = doc.get("on", doc.get(True))
+    assert isinstance(triggers, dict)
+    assert set(triggers) == {"workflow_dispatch"}
+    assert "inputs" in triggers["workflow_dispatch"]
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    assert "sizes" in inputs and "runs" in inputs
+    assert inputs["sizes"]["default"] == "8,32,64,128"
+    assert inputs["runs"]["default"] == "30"
+    assert "spike" in doc["jobs"]
+    assert doc["jobs"]["spike"]["strategy"]["matrix"]["os"] == ["windows-latest", "ubuntu-latest"]
+    for forbidden in ("push:", "pull_request", "schedule"):
+        assert forbidden not in text
+
+
+def test_smoke_cli_and_mcp(tmp_path):
+    binary = _binary()
+    closure = _closure(tmp_path)
+    for mode in ("cli", "mcp"):
+        out = tmp_path / f"summary-{mode}.json"
+        assert spike.main(["run", "--bin", binary, "--closure", str(closure), "--mode", mode,
+                           "--verb", "query", "--runs", "3", "--warmup", "1",
+                           "--out", str(out)]) == 0
+        text = out.read_text(encoding="utf-8")
+        summary = json.loads(text)
+        assert set(summary) == SUMMARY_KEYS
+        assert (summary["mode"], summary["verb"], summary["runs"], summary["warmup"]) == (
+            mode, "query", 3, 1)
+        assert summary["bin"] == Path(binary).name
+        assert str(tmp_path) not in text and str(Path(binary).resolve().parent) not in text
+        assert set(summary["wall_ms"]) == {"p50", "p90"} and summary["wall_ms"]["p50"] > 0
+        assert summary["trace_present"] is True
+        assert set(summary["counts"]) == set(spike.SUMMARY_FIELDS[2:])
+        traces = out.with_suffix(".trace.jsonl").read_text(encoding="utf-8")
+        assert len(spike.parse_identity_summaries(traces)) == 4
+
+
+def test_relocate_check_reports_booleans(tmp_path):
+    binary = _binary()
+    closure = _closure(tmp_path)
+    out = tmp_path / "relocate.json"
+    assert spike.main(["relocate-check", "--bin", binary, "--source", str(closure),
+                       "--out", str(out)]) == 0
+    text = out.read_text(encoding="utf-8")
+    result = json.loads(text)
+    for key in RELOCATE_KEYS:
+        assert key in result
+    assert result["field"] in {"doc_id", "snapshot_version"}
+    for key in ("relocated_equal", "child_edit_changed", "revert_restored"):
+        assert isinstance(result[key], bool)
+    assert set(result["values"]) == {"a", "b", "edited", "restored"}
+    assert all(isinstance(value, str) and value for value in result["values"].values())
+    assert str(tmp_path) not in text
+
+
+def test_relocate_check_execution_failure_exits_2(tmp_path, capsys):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert spike.main(["relocate-check", "--bin", _binary(), "--source", str(empty)]) == 2
+    assert "source has no" in capsys.readouterr().err
