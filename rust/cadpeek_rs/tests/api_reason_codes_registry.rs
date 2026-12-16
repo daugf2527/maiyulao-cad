@@ -1,0 +1,243 @@
+//! degraded_hints.reason_code 封闭词表（cad_plugin_api::reason_codes）的注册表约束与 classify 映射。
+//! 覆盖：码的命名规则与唯一性；family 属于 12 个封闭取值；FROZEN_V1 是 ALL 的前缀（append-only，
+//! 末尾 4 个为保留码）；message 为不含路径、数字与非 ASCII 字符的静态短句；from_str 往返；
+//! classify 对现有原始串模板（括号计数、冒号后缀、标识符内嵌序号 / EPSG、句子式资源上限与取消）
+//! 的归类、对未知输入返回 unclassified；每个非保留码在源码中都有对应的发射文本。
+//! 放置理由：本文件只调用兄弟 crate cad_plugin_api 的 pub API，但刻意放在 maiyulao-cad 包内。
+//! (1) 文档化的快速循环 `cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli`
+//! 只运行本包（workspace default-members = ["."]），放到 cad-plugin-api 的 tests/ 下快速循环跑不到；
+//! (2) 发射点检查要扫描本包 src/ 与各兄弟 crate 的 src/ 源码，从本包按 CARGO_MANIFEST_DIR 定位最直接。
+//! 词表目前尚无生产调用点：读动词输出 degraded_hints 时将经 classify 把 degraded_reasons 逐条映射为码。
+//! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
+
+use cad_plugin_api::reason_codes::{
+    classify, from_str, ReasonCode, ALL, FROZEN_V1, REASON_CODES_VERSION,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const RESERVED: [&str; 4] = [
+    "output_too_large",
+    "max_files_truncated",
+    "project_graph_limit_reached",
+    "unclassified",
+];
+
+const FAMILIES: [&str; 12] = [
+    "parse",
+    "budget",
+    "unsupported",
+    "font",
+    "xref",
+    "pagination",
+    "other",
+    "scale_units",
+    "identity_cache",
+    "topology",
+    "semantic",
+    "geo",
+];
+
+/// 收集目录下全部 .rs 文件（递归，按路径排序）。
+fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        .map(|entry| entry.expect("directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            rust_sources(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn codes_match_naming_rule() {
+    for code in ALL {
+        let s = code.as_str();
+        let bytes = s.as_bytes();
+        assert!((2..=64).contains(&bytes.len()), "{s}: length");
+        assert!(
+            bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit(),
+            "{s}: first character"
+        );
+        assert!(
+            bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_'),
+            "{s}: characters"
+        );
+    }
+}
+
+#[test]
+fn codes_are_unique() {
+    let strings: HashSet<&str> = ALL.iter().map(|c| c.as_str()).collect();
+    let variants: HashSet<ReasonCode> = ALL.iter().copied().collect();
+    assert_eq!(strings.len(), ALL.len());
+    assert_eq!(variants.len(), ALL.len());
+}
+
+#[test]
+fn families_are_closed() {
+    for code in ALL {
+        let family = code.family().as_str();
+        assert!(FAMILIES.contains(&family), "{}: family {family}", code.as_str());
+    }
+    assert_eq!(ReasonCode::MissingXrefs.family().as_str(), "xref");
+    assert_eq!(ReasonCode::OutputTooLarge.family().as_str(), "budget");
+    assert_eq!(ReasonCode::MaxFilesTruncated.family().as_str(), "pagination");
+    assert_eq!(ReasonCode::CanonicalUnresolvedClip.family().as_str(), "topology");
+    assert_eq!(ReasonCode::Unclassified.family().as_str(), "other");
+}
+
+#[test]
+fn frozen_v1_is_prefix_of_all() {
+    assert_eq!(REASON_CODES_VERSION, 1);
+    assert_eq!(FROZEN_V1.len(), 92);
+    assert!(ALL.len() >= 92, "{}", ALL.len());
+    assert!(ALL.len() >= FROZEN_V1.len());
+    for (i, frozen) in FROZEN_V1.iter().enumerate() {
+        assert_eq!(ALL[i].as_str(), *frozen, "position {i}");
+    }
+    assert_eq!(FROZEN_V1[FROZEN_V1.len() - 4..], RESERVED);
+}
+
+#[test]
+fn messages_are_static_and_pathless() {
+    for code in ALL {
+        let message = code.message();
+        let s = code.as_str();
+        assert!(!message.trim().is_empty(), "{s}: empty message");
+        assert!(message.len() <= 120, "{s}: {} bytes", message.len());
+        assert!(message.is_ascii(), "{s}: non-ASCII message");
+        assert!(!message.contains('/') && !message.contains('\\'), "{s}: path separator");
+        assert!(!message.contains(":\\"), "{s}: drive prefix");
+        assert!(!message.bytes().any(|b| b.is_ascii_digit()), "{s}: numeric value");
+        assert!(!message.contains('{') && !message.contains('}'), "{s}: placeholder");
+    }
+}
+
+#[test]
+fn from_str_round_trips() {
+    for code in ALL {
+        assert_eq!(from_str(code.as_str()), Some(*code));
+    }
+    assert_eq!(from_str(""), None);
+    assert_eq!(from_str("ResourceLimitExceeded"), None);
+    assert_eq!(from_str("missing_xrefs(2)"), None);
+}
+
+#[test]
+fn classify_is_identity_on_codes() {
+    for code in ALL {
+        assert_eq!(classify(code.as_str()), *code, "{}", code.as_str());
+    }
+}
+
+#[test]
+fn classify_known_templates() {
+    let cases: &[(&str, &str)] = &[
+        ("spline_nonfinite", "spline_nonfinite"),
+        ("spline_point_budget(3)", "spline_point_budget"),
+        ("missing_xrefs(2)", "missing_xrefs"),
+        ("pmi_harvested_from_other_layout:Layout1", "pmi_harvested_from_other_layout"),
+        (
+            "datum_transform_unavailable_xian80_epsg_2383_used_without_helmert",
+            "datum_transform_unavailable",
+        ),
+        (
+            "datum_transform_unavailable_beijing54_epsg_4214_used_without_helmert",
+            "datum_transform_unavailable",
+        ),
+        ("frame_3_jpg_export_failed(io)", "frame_jpg_export_failed"),
+        ("frame_12_jpg_export_failed(disk full)", "frame_jpg_export_failed"),
+        (
+            "ResourceLimitExceeded: DXF file size (9 bytes) exceeds safety limit (1)",
+            "resource_limit_exceeded",
+        ),
+        ("Cancelled: request cancelled", "cancelled"),
+        ("cancelled", "cancelled"),
+        ("canonical_unresolved_clip(3)", "canonical_unresolved_clip"),
+        ("canonical_invalid_clip_parent(1)", "canonical_invalid_clip_parent"),
+        (
+            "virtual_rooms_face_extraction_aborted(loop_noding_budget_exceeded)",
+            "virtual_rooms_face_extraction_aborted",
+        ),
+        ("grid_tables_segment_budget_exhausted", "grid_tables_segment_budget_exhausted"),
+        ("segment_budget_exhausted", "grid_tables_segment_budget_exhausted"),
+        ("3d_solid_dominant", "3d_solid_dominant"),
+        ("3d_solid_dominant(12/20)", "3d_solid_dominant"),
+        (
+            "loop_noding_budget_exceeded(n_segments=4096, pair_limit=100000)",
+            "loop_noding_budget_exceeded",
+        ),
+        ("conic_overlay_point_budget(total_limit=200000)", "conic_overlay_point_budget"),
+        ("frames_truncated(kept=256,total=300)", "frames_truncated"),
+        ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
+        ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
+        ("  unknown_entities(4)  ", "unknown_entities"),
+    ];
+    assert!(cases.len() >= 12);
+    for (raw, expected) in cases {
+        assert_eq!(classify(raw).as_str(), *expected, "{raw:?}");
+    }
+}
+
+#[test]
+fn classify_unknown_is_unclassified() {
+    for raw in [
+        "",
+        "   ",
+        "totally_new_reason",
+        "Unknown: x",
+        "frame__jpg_export_failed(io)",
+        "frame_x_jpg_export_failed",
+        "Missing_Xrefs(2)",
+        "top1_text_height",
+    ] {
+        assert_eq!(classify(raw), ReasonCode::Unclassified, "{raw:?}");
+    }
+}
+
+#[test]
+fn every_non_reserved_code_has_an_emitter() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_sources(&manifest.join("src"), &mut files);
+    let crates = manifest.join("../crates");
+    let mut crate_dirs: Vec<PathBuf> = std::fs::read_dir(&crates)
+        .expect("crates directory")
+        .map(|entry| entry.expect("crate entry").path().join("src"))
+        .filter(|src| src.is_dir())
+        .collect();
+    crate_dirs.sort();
+    for src in &crate_dirs {
+        rust_sources(src, &mut files);
+    }
+    let corpus: String = files
+        .iter()
+        .filter(|p| p.file_name().is_none_or(|name| name != "reason_codes.rs"))
+        .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(files.len() > 50, "scanned {} files", files.len());
+    for code in ALL {
+        let s = code.as_str();
+        if RESERVED.contains(&s) {
+            let index = FROZEN_V1.iter().position(|f| f == &s).expect("reserved code is frozen");
+            assert!(index >= FROZEN_V1.len() - 4, "{s} at {index}");
+            continue;
+        }
+        let needle = match s {
+            "resource_limit_exceeded" => "ResourceLimitExceeded",
+            "cancelled" => "Cancelled: request cancelled",
+            "frame_jpg_export_failed" => "_jpg_export_failed",
+            other => other,
+        };
+        assert!(corpus.contains(needle), "{s}: no emitter text {needle:?}");
+    }
+}
