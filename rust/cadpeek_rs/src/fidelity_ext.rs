@@ -489,11 +489,19 @@ pub(crate) struct XrefDependencies {
 
 impl XrefDependencies {
     pub(crate) fn is_current(&self, policy: &XrefSandboxPolicy) -> bool {
-        self.paths.iter().all(|(parent, raw, old)| {
+        crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::XrefReplays, 1);
+        // Child hashes are timed inside FileVersion::read; time only the path replay here.
+        let timer = crate::cad_trace::identity_timer();
+        let paths_current = self.paths.iter().all(|(parent, raw, old)| {
             !crate::mcp_stdio::request_cancelled()
                 && resolve_xref_path_with_policy(raw, parent, policy)
                     .map(|p| canonicalize_best_effort(&p)) == *old
-        }) && self.versions.iter().all(|(path, version)| version.unchanged(path))
+        });
+        crate::cad_trace::add_identity_elapsed(timer);
+        paths_current && {
+            let _child = crate::cad_trace::child_read_scope();
+            self.versions.iter().all(|(path, version)| version.unchanged(path))
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -508,8 +516,11 @@ impl XrefDependencies {
         main_version: crate::cache_version::FileVersion,
         policy: &XrefSandboxPolicy,
     ) -> String {
+        crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::IdentityComputes, 1);
+        let timer = crate::cad_trace::identity_timer();
         let main_tok = main_version.token();
         if self.paths.is_empty() && self.versions.is_empty() {
+            crate::cad_trace::add_identity_elapsed(timer);
             return main_tok;
         }
         let mut hasher = xxhash_rust::xxh3::Xxh3::new();
@@ -559,7 +570,9 @@ impl XrefDependencies {
             hasher.update(b"|incomplete=1");
         }
         let main_bytes = main_tok.rsplit('-').next().unwrap_or("0");
-        format!("{:032x}-{main_bytes}", hasher.digest128())
+        let token = format!("{:032x}-{main_bytes}", hasher.digest128());
+        crate::cad_trace::add_identity_elapsed(timer);
+        token
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
@@ -692,11 +705,13 @@ fn resolve_xrefs_inner(
             hit.clone()
         } else {
             if let Some(deps) = dependencies.as_deref_mut() {
+                let _child = crate::cad_trace::child_read_scope();
                 match crate::cache_version::FileVersion::read(&canon, None) {
                     Ok(version) => { deps.versions.insert(canon.clone(), version); }
                     Err(_) => deps.incomplete = true,
                 }
             }
+            crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::ChildParses, 1);
             let Ok((child_doc, _probe)) = load_cad_doc(&canon) else {
                 record("load_failed");
                 if let Some(deps) = dependencies.as_deref_mut() {

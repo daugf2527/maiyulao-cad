@@ -2609,6 +2609,19 @@ fn run() -> Result<(), String> {
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }
+    // One identity.summary per CLI command (MCP emits per tools/call); re-parse only when tracing.
+    let _identity_trace = if _rust_core::cad_trace::is_enabled()
+        && !matches!(cli.command, Commands::Mcp { .. })
+    {
+        let verb = <Cli as clap::CommandFactory>::command()
+            .try_get_matches_from(&raw_args)
+            .ok()
+            .and_then(|m| m.subcommand_name().map(str::to_owned))
+            .unwrap_or_default();
+        _rust_core::cad_trace::IdentityTrace::begin("cli", &verb)
+    } else {
+        None
+    };
     match cli.command {
         Commands::Doctor { json } => {
             let obj = build_doctor_json();

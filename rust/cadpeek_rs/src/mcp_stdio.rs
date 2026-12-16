@@ -39,6 +39,7 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const DEFAULT_INSPECT_MAX_TEXTS: usize = 80;
@@ -359,6 +360,7 @@ pub(crate) struct RequestContext {
     cancellation: Option<CancelFlag>,
     rules: Option<cad_plugin_api::RulePack>,
     allow_external_xrefs: bool,
+    identity: Option<Arc<crate::cad_trace::IdentityStats>>,
 }
 
 impl RequestContext {
@@ -367,10 +369,12 @@ impl RequestContext {
             cancellation: current_request(),
             rules: v7_bridge::snapshot_active_rule_pack(),
             allow_external_xrefs: crate::fidelity_ext::allow_external_xrefs_enabled(),
+            identity: crate::cad_trace::identity_stats_scope(),
         }
     }
 
     pub(crate) fn run<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _identity = crate::cad_trace::enter_identity_stats(self.identity.clone());
         let _rules = v7_bridge::enter_rule_pack_snapshot(self.rules.as_ref());
         let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(self.allow_external_xrefs);
         with_request(self.cancellation.clone(), run)
@@ -603,7 +607,10 @@ fn handle_tools_call(
     let empty_args = Value::Object(serde_json::Map::new());
     let args = args.unwrap_or(&empty_args);
 
+    let verb = tool_name.strip_prefix("cad_").unwrap_or(tool_name);
+    let trace = crate::cad_trace::IdentityTrace::begin("mcp", verb);
     let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args)));
+    drop(trace);
     if request_cancelled() {
         return None;
     }

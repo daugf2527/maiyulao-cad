@@ -16,6 +16,7 @@ struct FileStamp {
 
 impl FileStamp {
     fn read(path: &Path) -> io::Result<Self> {
+        crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::Stats, 1);
         let m = fs::metadata(path)?;
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -113,6 +114,7 @@ impl FileVersion {
                     return Ok(old);
                 }
             }
+            let timer = crate::cad_trace::identity_timer();
             let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
             let mut hasher = xxhash_rust::xxh3::Xxh3::new();
             let mut buf = vec![0; 64 * 1024];
@@ -127,6 +129,7 @@ impl FileVersion {
                 }
                 remaining -= n as u64;
             }
+            record_full_hash(stamp.size - remaining, timer);
             if remaining == 0 && FileStamp::read(path).ok() == Some(stamp) {
                 return Ok(Self {
                     stamp,
@@ -156,6 +159,22 @@ impl FileVersion {
             digest,
         }
     }
+}
+
+/// Count one completed full-content hash in the active identity trace scope.
+fn record_full_hash(bytes: u64, timer: Option<std::time::Instant>) {
+    use crate::cad_trace::{count_identity, IdentityCounter};
+    if timer.is_none() {
+        return;
+    }
+    let kind = if crate::cad_trace::in_child_read() {
+        IdentityCounter::ChildHashes
+    } else {
+        IdentityCounter::HostHashes
+    };
+    count_identity(kind, 1);
+    count_identity(IdentityCounter::HashedBytes, bytes);
+    crate::cad_trace::add_identity_elapsed(timer);
 }
 
 /// Compute (and optionally verify) a content-and-XREF-dependency snapshot token for lossless

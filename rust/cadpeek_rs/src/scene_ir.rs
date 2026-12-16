@@ -2920,6 +2920,7 @@ pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
         known = Some(version);
     }
 
+    crate::cad_trace::count_identity(crate::cad_trace::IdentityCounter::IdentityColdPaths, 1);
     for _ in 0..MAX_LOAD_ATTEMPTS {
         crate::cache_version::check_cancelled()?;
         let (cached, _, version) = crate::doc_loader::load_versioned_doc(&requested, known)?;

@@ -110,3 +110,67 @@ Node 曾出现子进程已退出、目标 Writable 在 final 阶段仍然阻塞�
 - **三档 `RLIMIT_AS`（160 / 256 / 512 MiB × 3 轮）**：`doctor` 9/9 成功，`canteen.dwg` `inspect` 9/9 受控返回 `RESOURCE_LIMIT`，零信号崩溃。
 - **1/2/4 线程矩阵**：`RAYON_NUM_THREADS ∈ {1,2,4} × CADPEEK_MCP_WORKERS ∈ {1,2,4}` 共 9 组 × 8 请求 = 72/72 成功，ID 多重集一致，无死锁。
 - **100 轮混合压力**：冷暖交替 + `clear_caches` + 取消 + 断管（4 KiB 满缓冲不读超时退出）+ 同目标并发写回，验证退出码、文件完整性、线程/FD/子进程无泄漏且取消后无残留发布。
+
+## 文档身份 spike：预登记阈值与本地计次（2026-12-16）
+
+本节的 R1–R4 是文档身份 spike 的预登记阈值编号，与上文 R10、R11 章节无关。
+
+### 预登记（先登记后测量）
+
+以下四条阈值在测量之前登记，逐字照录；测量结果只记录达成与否，不改写阈值文本。
+
+- R1（无条件）：6 个读动词在 CLI 与 MCP 上 identity_computes == 1/文档/请求；身份派生不引入额外子图解析（消除 drawing_snapshot_version 冷路径重解析）。
+- R2（go/no-go）：windows-latest release 二进制、R1 去重后、64 MiB 合成闭包上的热 MCP query --limit 1：身份开销 p50 ≥ 20 ms 或 ≥ 请求墙钟 15% → 实施 Windows stamp 快路径；否则延后并由 doctor 报 identity_fastpath=false 且在文档给出实测值；公开样本只报告不判定。
+- R3（计次目标）：Linux + CADPEEK_VERIFY_CONTENT=1：热 MCP query 宿主全量哈希 ≤ 2/请求（1 次派生 + 1 次请求末复核）、每个子图 ≤ 1；CLI 冷请求宿主 ≤ 2、子图 ≤ 1。
+- R4（正确性）：windows-latest 上把 xref_office 副本整体移到另一目录/盘符后 doc_id 不变；改写任一外参子文件后 doc_id 改变；改回内容后恢复原值。
+
+### 方法
+
+- 插桩：设置 `CADPEEK_TRACE_JSONL` 后，每个 CLI 命令与每个 MCP `tools/call` 写一条 `identity.summary`，字段依次为 `verb`、`transport`、`identity_computes`、`identity_cold_paths`、`host_hashes`、`child_hashes`、`hashed_bytes`、`stats`、`xref_replays`、`child_parses`、`identity_us`、`total_us`。`verb` 为不带 `cad_` 前缀的动词名，`transport` 为 `cli` 或 `mcp`，其余为非负整数。未设置时不建计数作用域、不读时钟，计数调用只做一次线程局部读取，CLI 也不做额外的参数解析。计数作用域经 `RequestContext` 随 Rayon 任务传递。
+- 计数口径：`identity_computes` 为派生文档身份 token 的次数，含 `drawing_snapshot_version` 缓存提示命中后的复用；`identity_cold_paths` 为 `drawing_snapshot_version` 冷路径次数；`host_hashes` 与 `child_hashes` 为文件版本读取中实际执行全量哈希的次数，读取外参子文件时计入 `child_hashes`，其余计入 `host_hashes`；`stats` 为文件元数据读取次数；`xref_replays` 为外参依赖复核（重放路径解析）次数；`child_parses` 为外参子图解析次数；`identity_us` 为哈希、重放与派生耗时；`total_us` 为请求墙钟，MCP 取工具派发前后，CLI 取命令执行前后。
+- 已知口径偏差：字体文件同样经文件版本读取做全量哈希，且不在子文件读取作用域内，因此 render 的 `host_hashes` 与 `hashed_bytes` 含字体文件。本机每次 render 哈希字体文件 2 次（单个字体文件约 19.5 MB），扣除后 CLI render 宿主哈希为 3 次、MCP render 为 2 次。
+- 环境：Linux（WSL2）debug 构建，设置 `CADPEEK_VERIFY_CONTENT=1`，让 Linux 每次读取都做全量哈希，近似 Windows 的计次。计时只供参考，所有本地计时待 CI windows-latest 复测。
+- 样本：公开样本 `xref_office` 三件复制到临时目录，宿主只引用 `Landscaping_REV1.dwg` 一个外参，`title-block.dwg` 未被引用；合成闭包为运行时生成的 R12 DXF，宿主经组码 1 引用同目录的 `child.dxf`，同样只有 1 个外参。
+- 计次来源命令：`cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli --test cli_identity_trace -- --nocapture`。CLI 每条都是独立进程，即冷请求；MCP 每个样本一个会话，依次调用 inspect、query、measure、render、audit、diff，再调用一次 query 作为热请求。连跑两轮计数完全一致。
+
+### 本地计次基线
+
+两个样本都只有 1 个外参子图，各行计数在两个样本上相同；`hashed_bytes` 与耗时随样本大小变化，不列入下表。
+
+| 动词 | 通道 | 样本 | identity_computes | identity_cold_paths | host_hashes | child_hashes | child_parses | xref_replays |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| query | CLI | xref_office 副本 | 3 | 1 | 7 | 5 | 2 | 3 |
+| query | CLI | 合成闭包 | 3 | 1 | 7 | 5 | 2 | 3 |
+| query | MCP | xref_office 副本 | 3 | 1 | 6 | 5 | 2 | 3 |
+| query | MCP | 合成闭包 | 3 | 1 | 6 | 5 | 2 | 3 |
+| inspect | CLI | xref_office 副本 | 0 | 0 | 2 | 0 | 2 | 0 |
+| inspect | CLI | 合成闭包 | 0 | 0 | 2 | 0 | 2 | 0 |
+| inspect | MCP | xref_office 副本 | 0 | 0 | 2 | 0 | 2 | 0 |
+| inspect | MCP | 合成闭包 | 0 | 0 | 2 | 0 | 2 | 0 |
+| render | CLI | xref_office 副本 | 0 | 0 | 5 | 0 | 1 | 0 |
+| render | CLI | 合成闭包 | 0 | 0 | 5 | 0 | 1 | 0 |
+| render | MCP | xref_office 副本 | 0 | 0 | 4 | 0 | 1 | 0 |
+| render | MCP | 合成闭包 | 0 | 0 | 4 | 0 | 1 | 0 |
+| audit | CLI | xref_office 副本 | 1 | 0 | 7 | 2 | 3 | 1 |
+| audit | CLI | 合成闭包 | 1 | 0 | 7 | 2 | 3 | 1 |
+| audit | MCP | xref_office 副本 | 0 | 0 | 7 | 1 | 2 | 1 |
+| audit | MCP | 合成闭包 | 0 | 0 | 7 | 1 | 2 | 1 |
+| measure | CLI | xref_office 副本 | 1 | 0 | 6 | 2 | 1 | 1 |
+| measure | CLI | 合成闭包 | 1 | 0 | 6 | 2 | 1 | 1 |
+| measure | MCP | xref_office 副本 | 1 | 0 | 5 | 2 | 1 | 1 |
+| measure | MCP | 合成闭包 | 1 | 0 | 5 | 2 | 1 | 1 |
+| diff | CLI | xref_office 副本 | 0 | 0 | 2 | 0 | 0 | 0 |
+| diff | CLI | 合成闭包 | 0 | 0 | 2 | 0 | 0 | 0 |
+| diff | MCP | xref_office 副本 | 0 | 0 | 1 | 0 | 0 | 0 |
+| diff | MCP | 合成闭包 | 0 | 0 | 1 | 0 | 0 | 0 |
+| query（热） | MCP | xref_office 副本 | 2 | 0 | 6 | 3 | 0 | 3 |
+| query（热） | MCP | 合成闭包 | 2 | 0 | 6 | 3 | 0 | 3 |
+
+计时参考（单次运行，debug 构建，待 CI windows-latest 复测）：xref_office 副本的热 MCP query `identity_us` 为 3,758 µs，`total_us` 为 4,961 µs；合成闭包为 82 µs 与 404 µs。宿主只有约 3.4 MB，且 R1 尚未去重，这组数字只作报告，不用于 R2 判定。
+
+### 结论
+
+- R1：基线不满足。query 冷请求派生身份 3 次、热请求 2 次，且每次冷请求走 1 次 `drawing_snapshot_version` 冷路径，在冷路径中再解析一次子图（`child_parses` 为 2，场景构建与冷路径各 1 次）；inspect、render、diff 不派生身份（0 次）；MCP 会话中 audit 命中场景缓存，派生 0 次。由后续接入工作消除。
+- R2：本地没有 Windows 原生数据，默认延后 Windows stamp 快路径，由 doctor 报 identity_fastpath=false；原生数据由 `.github/workflows/identity-spike.yml`（仅 workflow_dispatch 手动触发）采集，待 CI windows-latest 复测。本地计时只作参考，不作判定。
+- R3：基线不满足。热 MCP query 宿主全量哈希 6 次/请求、子图 3 次（目标宿主 ≤ 2、子图 ≤ 1）；CLI 冷请求中 query 宿主 7 次、子图 5 次，audit 宿主 7 次、子图 2 次，measure 宿主 6 次、子图 2 次（目标宿主 ≤ 2、子图 ≤ 1）。inspect、diff 的 CLI 冷请求宿主 2 次、子图 0 次，已在目标内。
+- R4：待原生复测。当前身份 token 仍按绝对路径计算，本地 Linux 搬迁检查在 v2 接入后执行。
