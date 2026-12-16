@@ -18,6 +18,7 @@ pub mod ctb;
 pub use cad_kernel::canonical_scene;
 pub use cad_kernel::curves;
 pub mod decode_ctx;
+pub mod doc_identity;
 pub mod domains;
 pub mod command_dispatch;
 pub mod error_classify;
