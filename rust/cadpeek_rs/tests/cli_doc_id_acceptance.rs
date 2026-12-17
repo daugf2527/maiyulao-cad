@@ -1,7 +1,8 @@
 #![cfg(feature = "cli")]
 //! 六个读动词的 doc_id 验收矩阵 —— CLI / MCP 黑盒测试
 //! inspect、query、measure、render、audit、diff 对同一宿主报告同一个 doc_id：CLI 与 MCP 相等；外参闭包整体
-//! 复制到深度不同的目录后不变；改写外参子文件后改变、写回原字节后恢复原值；无外参图纸等于测试内独立计算的
+//! 复制到深度不同的目录后不变；改写外参子文件后改变、写回原字节后恢复原值（同一 MCP 会话跨越复制与改写
+//! 一直存活，各状态下仍与 CLI 相等）；无外参图纸等于测试内独立计算的
 //! 文件内容 token；格式为 `v2:` + 32 位小写十六进制（有闭包）或 32 位小写十六进制 + `-` + 十进制字节数（无闭包）。
 //! diff 的 doc_id 是 file_b 的身份：file_a 固定为同目录的无外参 other.dxf，file_b 为宿主。
 //! 计次（CADPEEK_TRACE_JSONL 的 identity.summary，CADPEEK_VERIFY_CONTENT=1 让 Linux 每次读取都做全量哈希）：
@@ -586,7 +587,8 @@ fn six_verbs_cli_and_mcp_report_same_doc_id() {
 }
 
 /// 外参闭包（xref_office 副本与合成闭包）整体复制到 <tmp>/a/ 与 <tmp>/b/deeper/nested/：6 个动词在两处的
-/// doc_id 相等且以 `v2:` 开头（闭包身份只取相对宿主目录的路径，不含绝对路径）
+/// doc_id 相等且以 `v2:` 开头（闭包身份只取相对宿主目录的路径，不含绝对路径）；同一个 MCP 会话先读原处、再读
+/// 副本，6 个动词的 doc_id 都等于 CLI 的值
 #[test]
 fn doc_id_is_relocation_invariant_for_six_verbs() {
     let stagers: [fn(&Path) -> Sample; 2] = [stage_xref_office, write_closure];
@@ -608,11 +610,22 @@ fn doc_id_is_relocation_invariant_for_six_verbs() {
             assert!(is_v2_doc_id(a), "{} {verb}: closure doc_id is not v2: {a}", near.name);
             assert_eq!(a, b, "{} {verb}: doc_id changed after relocating the closure", near.name);
         }
+        let mut session = McpSession::spawn(None);
+        session.initialize();
+        let mut ids = 1u64..;
+        for (place, sample, cli) in [("original", &near, &at_near), ("copy", &far, &at_far)] {
+            for (verb, cli) in VERBS.into_iter().zip(cli) {
+                let mcp = session.doc_id(ids.next().expect("request id"), verb, sample, &png);
+                assert_eq!(&mcp, cli, "{} {verb} ({place}): MCP doc_id differs from CLI", near.name);
+            }
+        }
+        session.finish();
     }
 }
 
 /// xref_office 副本中用 title-block.dwg 的字节覆盖被引用的 Landscaping_REV1.dwg、合成闭包中改写 sub/c2.dxf：
-/// 6 个动词的 doc_id 都与原值不同（仍为 v2）；写回原字节后全部恢复原值
+/// 6 个动词的 doc_id 都与原值不同（仍为 v2）；写回原字节后全部恢复原值。每个样本另开一个 MCP 会话，跨越改写与
+/// 写回一直存活：三个状态下 6 个动词（含以宿主为 file_b 的 diff）的 doc_id 都等于同一状态下 CLI 的值
 #[test]
 fn child_edit_changes_doc_id_and_revert_restores() {
     let tmp = hermetic_tempdir();
@@ -629,13 +642,26 @@ fn child_edit_changes_doc_id_and_revert_restores() {
         (&synthetic, synthetic_dir.join("sub").join("c2.dxf"), synthetic_replacement),
     ];
     for (sample, child, replacement) in cases {
-        let original = six_cli_doc_ids(sample, &png);
+        let mut session = McpSession::spawn(None);
+        session.initialize();
+        let mut ids = 1u64..;
+        // 当前状态下 6 个动词的 CLI doc_id；同一会话中的 MCP doc_id 必须逐个相等
+        let mut six_doc_ids = |state: &str| -> Vec<String> {
+            let cli = six_cli_doc_ids(sample, &png);
+            for (verb, cli) in VERBS.into_iter().zip(&cli) {
+                let mcp = session.doc_id(ids.next().expect("request id"), verb, sample, &png);
+                assert_eq!(&mcp, cli, "{} {verb} ({state}): MCP doc_id differs from CLI", sample.name);
+            }
+            cli
+        };
+        let original = six_doc_ids("original");
         let original_bytes = std::fs::read(&child).expect("read child");
         assert!(replacement != original_bytes, "{}: replacement must differ from the child", sample.name);
         std::fs::write(&child, &replacement).expect("overwrite child");
-        let edited = six_cli_doc_ids(sample, &png);
+        let edited = six_doc_ids("child rewritten");
         std::fs::write(&child, &original_bytes).expect("restore child");
-        let restored = six_cli_doc_ids(sample, &png);
+        let restored = six_doc_ids("child restored");
+        session.finish();
         for (i, verb) in VERBS.iter().enumerate() {
             let tag = format!("{} {verb}", sample.name);
             assert!(is_v2_doc_id(&edited[i]), "{tag}: edited closure doc_id is not v2: {}", edited[i]);
