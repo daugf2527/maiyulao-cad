@@ -1261,6 +1261,20 @@ pub(crate) fn text_entity_visual_center_ocs(
     cad_kernel::ocs_to_wcs_2d(t.normal, ocs_cx, ocs_cy, anchor.z)
 }
 
+/// Only plain, unbreakable tokens may overflow a stale reference width
+/// without adding lines. Keep the existing estimator for all other layouts.
+fn plain_mtext_tokens(m: &acadrust::entities::MText, txt: &str) -> bool {
+    m.drawing_direction == acadrust::entities::mtext::DrawingDirection::LeftToRight
+        && !m.is_annotative
+        && m.common.xdictionary_handle.is_none()
+        && m.column_data.column_type == 0
+        && txt.lines().all(|line| {
+            !line.is_empty()
+                && line.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'{' | b'}'))
+        })
+        && m.value.split("\\P").eq(txt.lines())
+}
+
 pub(crate) fn mtext_entity_visual_center_wcs(
     m: &acadrust::entities::MText,
     txt: &str,
@@ -1285,10 +1299,17 @@ pub(crate) fn mtext_entity_visual_center_wcs(
     } else {
         raw_w
     };
-    let n_lines = if m.rectangle_width.is_finite() && m.rectangle_width > h * 0.5 {
-        ((raw_w / m.rectangle_width).ceil() as usize).max(txt.lines().count().max(1))
+    // An oversized single token (e.g. a date) does not wrap character by
+    // character. Inventing rows here moves the center into another cell (#55).
+    let explicit_lines = txt.lines().count().max(1);
+    let n_lines = if m.rectangle_width.is_finite()
+        && m.rectangle_width > h * 0.5
+        && raw_w > m.rectangle_width
+        && !plain_mtext_tokens(m, txt)
+    {
+        ((raw_w / m.rectangle_width).ceil() as usize).max(explicit_lines)
     } else {
-        txt.lines().count().max(1)
+        explicit_lines
     };
     let total_h = (n_lines as f64) * h * 1.25;
     let dx = (0.5 - align_x) * vis_w;
@@ -3547,6 +3568,47 @@ mod tests {
     use acadrust::entities::{Dimension, DimensionAngular3Pt, DimensionLinear};
     use acadrust::tables::DimStyle;
     use acadrust::types::Vector3;
+
+    #[test]
+    fn inspect_mtext_center_preserves_explicit_paragraphs() {
+        let styles = HashMap::new();
+        for (raw, lines) in [("31-10-2026", 1), (r"31-10-2026\P1:1000", 2)] {
+            let mut m = acadrust::entities::MText::new();
+            m.value = raw.to_owned();
+            m.height = 2.63;
+            m.rectangle_width = 1.8;
+            let txt = strip_mtext_formatting(raw);
+            let (x, y) = mtext_entity_visual_center_wcs(&m, &txt, &styles);
+            assert_eq!(x, 0.9, "keep the existing horizontal estimate");
+            assert!((y + 0.5 * lines as f64 * m.height * 1.25).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn inspect_mtext_center_keeps_other_layouts_on_original_path() {
+        use acadrust::entities::mtext::DrawingDirection;
+        let mut m = acadrust::entities::MText::new();
+        m.height = 4.0;
+        m.rectangle_width = 5.0;
+        let check_wrapped = |m: &acadrust::entities::MText| {
+            let txt = strip_mtext_formatting(&m.value);
+            let (_, y) = mtext_entity_visual_center_wcs(m, &txt, &HashMap::new());
+            assert!(y < -0.5 * m.height * 1.25, "unexpected single line: {}", m.value);
+        };
+        for raw in ["WW WW WW", "标题文字", r"{\C1;31-10-2026}"] {
+            m.value = raw.into();
+            check_wrapped(&m);
+        }
+        m.value = "31-10-2026".into();
+        m.drawing_direction = DrawingDirection::TopToBottom;
+        check_wrapped(&m);
+        m.drawing_direction = DrawingDirection::LeftToRight;
+        m.column_data.column_type = 1;
+        check_wrapped(&m);
+        m.column_data.column_type = 0;
+        m.is_annotative = true;
+        check_wrapped(&m);
+    }
 
     #[test]
     fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {

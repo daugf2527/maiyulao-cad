@@ -265,6 +265,16 @@ pub fn match_canonical_tb_label(raw: &str) -> Option<(&'static str, bool)> {
     None
 }
 
+/// Whole-cell aliases for a selected linework title block (#55). Let
+/// canonical labels and custom rule packs win before trying these aliases.
+pub(crate) fn match_grid_tb_label(raw: &str) -> Option<(&'static str, bool)> {
+    match_canonical_tb_label(raw).or_else(|| match norm_unicode_upper(raw).as_str() {
+        "REVISION NO" => Some(("REVISION", false)),
+        "SHEET SIZE" => Some(("SIZE", false)),
+        _ => None,
+    })
+}
+
 /// True when `raw` is a pure title-block field/sign-off label cell (GB / ANSI / DIN / JIS / KS).
 pub fn is_titleblock_label(raw: &str) -> bool {
     let trimmed = raw.trim();

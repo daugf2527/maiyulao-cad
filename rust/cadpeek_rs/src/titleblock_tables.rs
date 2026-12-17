@@ -1849,21 +1849,6 @@ pub(crate) fn extract_title_block_rs(
 ) -> Option<TitleBlockInfo> {
     let bb = bbox?;
     let ablated = crate::cad_protocol::tb_ablated();
-    let exact_key_label = |raw: &str| -> Option<(&'static str, bool)> {
-        crate::cad_protocol::tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
-    };
-    let is_any_key_label = |raw: &str| -> bool {
-        if exact_key_label(raw).is_some() {
-            return true;
-        }
-        if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
-            if exact_key_label(lhs).is_some() {
-                return true;
-            }
-        }
-        false
-    };
-
     // 1. Prefer a line_grid table in any corner/perimeter band containing title-block labels
     //    (or pure corner geometry + BNF hits when domain lexicons are ablated).
     let mut best_gt: Option<&GridTableItem> = None;
@@ -1916,6 +1901,23 @@ pub(crate) fn extract_title_block_rs(
             best_gt = Some(gt);
         }
     }
+
+    let exact_key_label = if best_gt.is_some() {
+        cad_protocol::exact_grid_tb_label
+    } else {
+        cad_protocol::exact_tb_label
+    };
+    let is_any_key_label = |raw: &str| -> bool {
+        if exact_key_label(raw).is_some() {
+            return true;
+        }
+        if let Some((lhs, _)) = raw.split_once([':', '：', ';', '；']) {
+            if exact_key_label(lhs).is_some() {
+                return true;
+            }
+        }
+        false
+    };
 
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
     let mut raw_cells: Vec<(String, String)> = Vec::new();
@@ -2006,9 +2008,14 @@ pub(crate) fn extract_title_block_rs(
                         filled_left = true;
                         break;
                     }
-                    // Also check vertical top-label neighbor (r_idx, c) -> (r_idx + 1, c)
-                    if !filled_left && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
-                        && r_idx + 1 < gt.grid.len() && c < gt.grid[r_idx + 1].len() {
+                    // Only canonical labels may borrow a value vertically. A grid-only
+                    // alias at a row end is not evidence of a stacked form.
+                    if !filled_left
+                        && r_idx + 1 < gt.grid.len()
+                        && c < gt.grid[r_idx + 1].len()
+                        && cad_protocol::exact_tb_label(cell_txt).is_some()
+                        && row.iter().all(|v| v.trim().is_empty() || is_any_key_label(v.trim()))
+                    {
                         let below = gt.grid[r_idx + 1][c].trim();
                         if !below.is_empty()
                             && !is_any_key_label(below)

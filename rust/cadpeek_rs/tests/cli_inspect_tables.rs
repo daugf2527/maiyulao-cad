@@ -279,3 +279,78 @@ fn grid_cell_text_join_superscript_and_lines() {
         v3["inspect"]["grid_tables"]
     );
 }
+
+/// #55：标题栏底部五行，日期是左上对齐 MTEXT，其余为独立 TEXT。
+fn title_fields_dxf(width: f64, revision: (&str, &str), size: (&str, &str)) -> String {
+    let mut dxf = String::from(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n",
+    );
+    let mut line = |x0, y0, x1, y1| {
+        dxf.push_str(&format!(
+            "0\nLINE\n8\n0\n10\n{x0}\n20\n{y0}\n11\n{x1}\n21\n{y1}\n"
+        ));
+    };
+    line(0, 0, 841, 0);
+    line(841, 0, 841, 594);
+    line(841, 594, 0, 594);
+    line(0, 594, 0, 0);
+    for x in [771, 801, 831] {
+        line(x, 0, x, 40);
+    }
+    for y in [8, 16, 24, 32, 40] {
+        line(771, y, 831, y);
+    }
+    for (label, value, y) in [
+        ("DATE", "", 35),
+        ("SCALE", "1:1000", 27),
+        (size.0, size.1, 19),
+        (revision.0, revision.1, 11),
+        ("DRAWING No.", "E-12", 3),
+    ] {
+        for (x, text) in [(773, label), (803, value)] {
+            if !text.is_empty() {
+                dxf.push_str(&format!("0\nTEXT\n8\n0\n10\n{x}\n20\n{y}\n40\n2.6\n1\n{text}\n"));
+            }
+        }
+    }
+    dxf.push_str(&format!(
+        "0\nMTEXT\n8\n0\n10\n803\n20\n37.9\n40\n2.63\n41\n{width}\n71\n1\n1\n31-10-2026\n"
+    ));
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    dxf
+}
+
+#[test]
+fn title_cells_keep_compound_labels_and_narrow_date() {
+    let tmp = hermetic_tempdir();
+    for width in [1.8, 20.0, 0.0] {
+        let dxf = title_fields_dxf(width, ("REVISION No.", "A"), ("SHEET SIZE", "A1"));
+        let v = inspect_dxf(tmp.path(), &format!("title_{width}.dxf"), &dxf, &[]);
+        let tb = &v["inspect"]["title_block"];
+        assert_eq!(tb["source"], "pslg_2cell", "{tb}");
+        assert_eq!(tb["date"], "31-10-2026", "{tb}");
+        assert_eq!(tb["scale"], "1:1000", "{tb}");
+        assert_eq!(tb["drawing_no"], "E-12", "{tb}");
+        assert_eq!(tb["fields"]["REVISION"], "A", "{tb}");
+        assert_eq!(tb["fields"]["SIZE"], "A1", "{tb}");
+        assert!(tb["fields"].get("SHEET").is_none(), "{tb}");
+    }
+}
+
+#[test]
+fn title_aliases_do_not_consume_nearby_labels_or_inline_values() {
+    let tmp = hermetic_tempdir();
+    let dxf = title_fields_dxf(20.0, ("REVISION No.", "SHEET SIZE"), ("Sheet Size:", ""));
+    let v = inspect_dxf(tmp.path(), "empty.dxf", &dxf, &[]);
+    let fields = &v["inspect"]["title_block"]["fields"];
+    assert_eq!(fields["SCALE"], "1:1000", "{fields}");
+    for key in ["REVISION", "SIZE", "SHEET"] {
+        assert!(fields.get(key).is_none(), "{fields}");
+    }
+
+    let dxf = title_fields_dxf(20.0, ("Revision No.: B", ""), ("SHEET SIZE: A2", ""));
+    let v = inspect_dxf(tmp.path(), "inline.dxf", &dxf, &[]);
+    let fields = &v["inspect"]["title_block"]["fields"];
+    assert_eq!(fields["REVISION"], "B", "{fields}");
+    assert_eq!(fields["SIZE"], "A2", "{fields}");
+}

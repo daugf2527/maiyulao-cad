@@ -279,13 +279,17 @@ fn test_dim_override_and_multilingual_title_block() {
         source: "line_grid",
         table_title: None,
         bbox: [600.0, 0.0, 840.0, 120.0],
-        row_count: 3,
+        row_count: 7,
         col_count: 2,
-        cell_count: 6,
+        cell_count: 14,
         rows: vec![
             "PROJECT  |  Alpha Substation".to_string(),
             "TITLE  |  General Arrangement".to_string(),
             "DWG NO  |  E-101".to_string(),
+            "SCALE  |  1:50".to_string(),
+            "DATE  |  2026-12-01".to_string(),
+            "REVISION No.  |  A".to_string(),
+            "SHEET SIZE  |  A1".to_string(),
         ],
         grid: vec![
             vec!["PROJECT".to_string(), "Alpha Substation".to_string()],
@@ -293,6 +297,8 @@ fn test_dim_override_and_multilingual_title_block() {
             vec!["DWG NO".to_string(), "E-101".to_string()],
             vec!["SCALE".to_string(), "1:50".to_string()],
             vec!["DATE".to_string(), "2026-12-01".to_string()],
+            vec!["REVISION No.".to_string(), "A".to_string()],
+            vec!["SHEET SIZE".to_string(), "A1".to_string()],
         ],
         cells: Vec::new(),
         handle: None,
@@ -307,7 +313,34 @@ fn test_dim_override_and_multilingual_title_block() {
     assert_eq!(tb.project.as_deref(), Some("Alpha Substation"));
     assert_eq!(tb.scale.as_deref(), Some("1:50"));
     assert_eq!(tb.date.as_deref(), Some("2026-12-01"));
+    assert_eq!(tb.source, "grid_table");
+    assert_eq!(tb.fields["REVISION"], "A");
+    assert_eq!(tb.fields["SIZE"], "A1");
+    assert!(!tb.fields.contains_key("SHEET"));
     assert!(!tb.title_block_raw_cells.is_empty());
+}
+
+#[test]
+fn test_revision_history_header_does_not_promote_a_native_table() {
+    let history = NativeTableItem {
+        source: "native_table",
+        layer: "0".into(),
+        table_title: None,
+        bbox: [600.0, 0.0, 840.0, 120.0],
+        row_count: 2,
+        col_count: 3,
+        cell_count: 6,
+        rows: vec!["REVISION No. | Description | Date".into(), "A | Draft | 31-10-2026".into()],
+        grid: vec![
+            vec!["REVISION No.".into(), "Description".into(), "Date".into()],
+            vec!["A".into(), "Draft".into(), "31-10-2026".into()],
+        ],
+        cells: vec![],
+        handle: None,
+        space: None,
+    };
+    let bb = BBoxDict::from_bounds(0.0, 0.0, 840.0, 594.0);
+    assert!(cad_protocol::extract_native_table_title_block(&[history], &[], Some(&bb)).is_none());
 }
 
 #[test]

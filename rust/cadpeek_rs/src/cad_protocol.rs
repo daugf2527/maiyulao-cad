@@ -37,7 +37,7 @@ pub enum CanonicalTbSlot {
 /// Optional domain-registered hook table keeping `cad_protocol.rs` and `titleblock_tables.rs`
 /// strictly zero-lexicon and zero-import from `domains::*`.
 ///
-/// Ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) is enforced centrally inside [`tb_hooks()`]
+/// Ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`) is enforced centrally inside [`registered_tb_hooks()`]
 /// so individual provider functions never scatter ablation checks and cannot forget to honor it.
 #[derive(Clone, Copy)]
 pub struct TitleBlockDomainHooks {
@@ -58,19 +58,31 @@ pub struct TitleBlockDomainHooks {
     pub is_seismic_grade_note: fn(&str) -> bool,
 }
 
-static TB_DOMAIN_HOOKS: std::sync::OnceLock<TitleBlockDomainHooks> = std::sync::OnceLock::new();
+type TbLabelLookup = fn(&str) -> Option<(&'static str, bool)>;
+static TB_DOMAIN_HOOKS: std::sync::OnceLock<(TitleBlockDomainHooks, TbLabelLookup)> =
+    std::sync::OnceLock::new();
 
 pub fn register_titleblock_domain_hooks(hooks: TitleBlockDomainHooks) {
-    let _ = TB_DOMAIN_HOOKS.set(hooks);
+    // Preserve the public hook bundle and existing providers' canonical matching.
+    register_titleblock_hooks_with_grid(hooks, hooks.match_canonical_label);
+}
+
+pub(crate) fn register_titleblock_hooks_with_grid(hooks: TitleBlockDomainHooks, grid: TbLabelLookup) {
+    let _ = TB_DOMAIN_HOOKS.set((hooks, grid));
 }
 
 #[inline]
-pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+fn registered_tb_hooks() -> Option<&'static (TitleBlockDomainHooks, TbLabelLookup)> {
     if cad_kernel::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
     TB_DOMAIN_HOOKS.get()
+}
+
+#[inline]
+pub(crate) fn tb_hooks() -> Option<&'static TitleBlockDomainHooks> {
+    registered_tb_hooks().map(|(hooks, _)| hooks)
 }
 
 #[inline]
@@ -1654,6 +1666,12 @@ pub(crate) fn exact_tb_label(raw: &str) -> Option<(&'static str, bool)> {
     tb_hooks().and_then(|h| (h.match_canonical_label)(raw))
 }
 
+/// Used only after a linework title block wins selection. Native tables and
+/// candidate scoring must not treat revision-history headings as extra hits.
+pub(crate) fn exact_grid_tb_label(raw: &str) -> Option<(&'static str, bool)> {
+    registered_tb_hooks().and_then(|(_, lookup)| lookup(raw))
+}
+
 /// Purely geometric/structural predicate for an unlisted short label cell (enables
 /// lexicon-free topological key->value pairing for any custom label such as `施工单位`,
 /// `监理单位`, `审定人`, or foreign-language fields).
@@ -1686,7 +1704,7 @@ fn looks_like_topological_label_cell(
     }
 }
 
-fn is_label_or_kv(raw: &str) -> bool {
+fn is_label_or_kv(raw: &str, lookup: TbLabelLookup) -> bool {
     let trimmed = raw.trim();
     // Structural form-prompt marker (language-agnostic): a cell ending in a trailing colon
     // (e.g. "Client:", "Company (Logo):", "Drawing Title:", "施工单位：") is an empty field
@@ -1694,11 +1712,11 @@ fn is_label_or_kv(raw: &str) -> bool {
     if trimmed.ends_with(':') || trimmed.ends_with('：') {
         return true;
     }
-    if exact_tb_label(trimmed).is_some() {
+    if lookup(trimmed).is_some() {
         return true;
     }
     if let Some((lhs, _)) = trimmed.split_once([':', '：', ';', '；']) {
-        if exact_tb_label(lhs).is_some() {
+        if lookup(lhs).is_some() {
             return true;
         }
     }
@@ -2386,7 +2404,7 @@ pub fn extract_pslg_title_block(
             .iter()
             .filter(|&&idx| {
                 let f = &faces[idx];
-                if f.lines.iter().any(|l| is_label_or_kv(l)) {
+                if f.lines.iter().any(|l| is_label_or_kv(l, exact_tb_label)) {
                     return true;
                 }
                 // Vertical single-character column cells (h/w >= 2.2) joined top-to-bottom
@@ -2394,7 +2412,7 @@ pub fn extract_pslg_title_block(
                 let fh = (f.bbox[3] - f.bbox[1]).abs().max(1e-6);
                 if fh / fw >= 2.2 && f.lines.len() >= 2 && f.lines.len() <= 8 {
                     let joined: String = f.lines.iter().map(|s| s.trim()).collect();
-                    return is_label_or_kv(&joined);
+                    return is_label_or_kv(&joined, exact_tb_label);
                 }
                 false
             })
@@ -2538,6 +2556,7 @@ pub fn extract_pslg_title_block(
         by.total_cmp(&ay).then_with(|| ax.total_cmp(&bx))
     });
 
+    let is_grid_label_or_kv = |raw: &str| is_label_or_kv(raw, exact_grid_tb_label);
     for &fi in &ordered {
         let f = &faces[fi];
         if f.lines.is_empty() {
@@ -2546,20 +2565,22 @@ pub fn extract_pslg_title_block(
         // Case A: Single-line label face -> match right-adjacent or bottom-adjacent face
         if f.lines.len() == 1 {
             let line = f.lines[0].trim();
-            if let Some((kl, is_dt)) = exact_tb_label(line) {
+            if let Some((kl, is_dt)) = exact_grid_tb_label(line) {
                 used_as_kv_face.insert(fi);
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
-                    if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                    if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
                     }
-                } else {
+                } else if exact_tb_label(line).is_some() {
+                    // An added grid-only alias at the end of a row must not steal
+                    // an unrelated value from the following row.
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()
-                            && !is_label_or_kv(&v)
+                            && !is_grid_label_or_kv(&v)
                             && (!is_dt || is_valid_date_bnf(&v))
                         {
                             fields.entry(kl.to_string()).or_insert_with(|| v.clone());
@@ -2578,7 +2599,7 @@ pub fn extract_pslg_title_block(
                 let kp_t = kp.trim();
                 let vp_t = vp.trim();
                 if !vp_t.is_empty() {
-                    if let Some((kl, is_dt)) = exact_tb_label(kp_t) {
+                    if let Some((kl, is_dt)) = exact_grid_tb_label(kp_t) {
                         if !is_dt || is_valid_date_bnf(vp_t) {
                             fields.entry(kl.to_string()).or_insert_with(|| vp_t.to_string());
                             raw_cells.push((kl.to_string(), vp_t.to_string()));
@@ -2634,7 +2655,7 @@ pub fn extract_pslg_title_block(
                             looks_like_topological_label_cell(line, f.bbox, faces[rj].bbox)
                         {
                             let v = faces[rj].lines.join(" ").trim().to_string();
-                            if !v.is_empty() && !is_label_or_kv(&v) && exact_tb_label(&v).is_none() {
+                            if !v.is_empty() && !is_grid_label_or_kv(&v) {
                                 fields.entry(key_str.clone()).or_insert_with(|| v.clone());
                                 raw_cells.push((key_str, v));
                                 used_as_kv_face.insert(fi);
@@ -2660,7 +2681,7 @@ pub fn extract_pslg_title_block(
                 used_as_kv_face.insert(fi);
                 if let Some(rj) = find_right_neighbor(fi) {
                     let v = faces[rj].lines.join(" ").trim().to_string();
-                    if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                    if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                         fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                         raw_cells.push((kl.to_string(), v));
                         used_as_kv_face.insert(rj);
@@ -2669,7 +2690,7 @@ pub fn extract_pslg_title_block(
                     if let Some(bj) = find_bottom_neighbor(fi) {
                         let v = faces[bj].lines.join(" ").trim().to_string();
                         if !v.is_empty()
-                            && !is_label_or_kv(&v)
+                            && !is_grid_label_or_kv(&v)
                             && (!is_dt || is_valid_date_bnf(&v))
                         {
                             fields.entry(kl.to_string()).or_insert_with(|| v.clone());
@@ -2681,7 +2702,7 @@ pub fn extract_pslg_title_block(
             } else if let Some((kl, is_dt)) = exact_tb_label(&f.lines[0]) {
                 // Case C: Multi-line cell whose top line is an exact label (e.g. "drawing no." above "A-05")
                 let v = f.lines[1..].join(" ").trim().to_string();
-                if !v.is_empty() && !is_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
+                if !v.is_empty() && !is_grid_label_or_kv(&v) && (!is_dt || is_valid_date_bnf(&v)) {
                     fields.entry(kl.to_string()).or_insert_with(|| v.clone());
                     raw_cells.push((kl.to_string(), v));
                     used_as_kv_face.insert(fi);
@@ -2692,7 +2713,7 @@ pub fn extract_pslg_title_block(
                     if let Some((kp, vp)) = line.split_once([':', '：', ';', '；']) {
                         let vp = vp.trim();
                         if !vp.is_empty() {
-                            if let Some((kl, is_dt)) = exact_tb_label(kp) {
+                            if let Some((kl, is_dt)) = exact_grid_tb_label(kp) {
                                 if !is_dt || is_valid_date_bnf(vp) {
                                     fields.entry(kl.to_string()).or_insert_with(|| vp.to_string());
                                     raw_cells.push((kl.to_string(), vp.to_string()));
