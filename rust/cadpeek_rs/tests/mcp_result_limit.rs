@@ -441,19 +441,50 @@ fn result_limit_is_capped_by_output_capacity() {
     assert!(!message.contains("CADPEEK_MCP_RESULT_MB"), "message: {message}");
 }
 
-/// CADPEEK_MCP_RESULT_MB=0 视为未设置，有效上限按默认 6 MiB 计算：2024-11-05 会话中默认参数的
-/// cad_query 照常返回 isError false 的结果
+/// CADPEEK_MCP_RESULT_MB=0 视为未设置，有效上限按默认 6 MiB 计算。canteen.dwg（公开样本）上 cad_query
+/// {file, limit: 0} 的整帧在 (6 MiB, 32 MiB] 内（前置：上限 64 MiB 时同一调用成功）。2024-11-05 会话中设
+/// CADPEEK_MCP_RESULT_MB=0：title_block-iso.dwg 上默认参数的 cad_query 与 query/texts 资源读取照常成功；canteen 调用
+/// 返回 OUTPUT_TOO_LARGE，limit_bytes 为 6 MiB、result_bytes 为上述整帧的字节数；三个响应行都与不设置该变量的
+/// 会话逐字节相同
 #[test]
 fn zero_result_limit_means_the_default() {
     let tmp = hermetic_tempdir();
     let source = stage(tmp.path(), "title_block-iso.dwg");
-    let lines = mcp_session(
-        &[("CADPEEK_MCP_RESULT_MB", "0")],
-        Some(PLAIN),
-        &[(1, "cad_query", json!({"file": path_str(&source)}))],
-    );
-    let result = result_of(response_line(&lines, 1));
-    assert_eq!(result.get("isError"), Some(&json!(false)), "cad_query with CADPEEK_MCP_RESULT_MB=0");
+    let canteen = stage(tmp.path(), "canteen.dwg");
+    let everything = json!({"file": path_str(&canteen), "limit": 0});
+
+    // 前置：上限 64 MiB 时同一调用（同一 id）成功，整帧在 (6 MiB, 32 MiB] 内——否则区分不出默认 6 MiB 与不设上限
+    let lines = mcp_session(&[("CADPEEK_MCP_RESULT_MB", "64")], Some(PLAIN), &[(2, "cad_query", everything.clone())]);
+    let full = response_line(&lines, 2);
+    assert!(full.len() > 6 * MIB && full.len() <= 32 * MIB, "full frame of {} bytes", full.len());
+    assert_eq!(result_of(full).get("isError"), Some(&json!(false)), "cad_query limit 0 at 64 MiB");
+
+    let uri = format!("maiyulao-cad://query/texts/0/{}", encode_path(path_str(&source)));
+    let answers = |env: &[(&str, &str)]| -> Vec<String> {
+        let mut session = LiveSession::spawn(env, PLAIN);
+        let answers = vec![
+            session.call(1, "cad_query", &json!({"file": path_str(&source)})),
+            session.call(2, "cad_query", &everything),
+            session.request(&json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": uri}})),
+        ];
+        session.finish();
+        answers
+    };
+    let zero = answers(&[("CADPEEK_MCP_RESULT_MB", "0")]);
+    let small = result_of(&zero[0]);
+    assert_eq!(small.get("isError"), Some(&json!(false)), "cad_query with CADPEEK_MCP_RESULT_MB=0");
+    let error = text_of(&result_of(&zero[1]));
+    assert_keys(&error, &TOO_LARGE_KEYS, "OUTPUT_TOO_LARGE");
+    assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
+    assert_eq!(error["limit_bytes"], 6 * MIB);
+    assert_eq!(error["result_bytes"], full.len(), "result_bytes is the full frame size");
+    let read: Value = serde_json::from_str(&zero[2]).expect("resources/read response is JSON");
+    assert_keys(&read, &["result"], "resources/read with CADPEEK_MCP_RESULT_MB=0");
+
+    let unset = answers(&[]);
+    for (i, (zero, unset)) in zero.iter().zip(&unset).enumerate() {
+        assert!(zero == unset, "response {} differs between CADPEEK_MCP_RESULT_MB=0 and unset", i + 1);
+    }
 }
 
 /// CADPEEK_MCP_OUTPUT_MB=0 时在途容量为 0，任何结果帧都放不下：tools/call 回 JSON-RPC -32002，
