@@ -2,7 +2,8 @@
 //! source_ref 迁移验收 —— CLI 黑盒测试
 //! source_ref 的哈希输入含 doc_id：无外参图纸的 doc_id 仍是宿主文件内容 token，引用与接入文档身份之前相同
 //! （逐字节黄金值由 cli_doc_id_compat 的 no_xref_source_ref_golden 固定，这里只验证 query 取得的引用能解析）；
-//! 含外参图纸的 doc_id 改为与位置无关的 `v2:` 身份，旧版本按旧身份发出的引用失配并返回 STALE_SOURCE。
+//! 含外参图纸的 doc_id 改为与位置无关的 `v2:` 身份，旧版本按旧身份发出的引用因此哈希失配。本文件不构造旧版本
+//! 发出的引用，篡改用例只验证任意哈希段失配都返回 STALE_SOURCE。
 //! 外参闭包整体复制到深度不同的两个目录后，两份副本的全部原生 source_ref 集合相等（子图文档编号随之不变），
 //! 在一份副本取得的引用能在另一份副本解析。
 //! 样本：公开样本 blocks_and_tables_-_metric.dwg（无外参，视口内的 LINE 带 source_ref）；运行时生成的 R12
@@ -284,7 +285,7 @@ fn xref_source_ref_resolves_in_relocated_copy() {
     }
 }
 
-/// 合法 source_ref 的哈希段最后一位改成另一值（模拟旧版本按旧身份发出的含外参图引用）：CLI --json 返回
+/// 合法 source_ref 的哈希段最后一位改成另一值（任意哈希失配，不是旧版本发出的真实引用）：CLI --json 返回
 /// ok == false、error_code == "STALE_SOURCE"；同一条引用改动之前在同一副本中解析成功
 #[test]
 fn tampered_source_ref_reports_stale_source() {
