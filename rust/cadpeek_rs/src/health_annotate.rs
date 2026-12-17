@@ -535,6 +535,18 @@ fn evaluate_health_from_inspect(
         if a.drawing_regime == "schematic_or_diagram" {
             report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
         }
+        if a.dim_anchor_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_anchor_anomalies:{}",
+                a.dim_anchor_anomalies_total
+            ));
+        }
+        if a.dim_chain_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_chain_anomalies:{}",
+                a.dim_chain_anomalies_total
+            ));
+        }
     }
     report
 }
@@ -762,6 +774,18 @@ fn health_for_scope(
     if let Some(a) = audit {
         if a.drawing_regime == "schematic_or_diagram" {
             report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
+        }
+        if a.dim_anchor_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_anchor_anomalies:{}",
+                a.dim_anchor_anomalies_total
+            ));
+        }
+        if a.dim_chain_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_chain_anomalies:{}",
+                a.dim_chain_anomalies_total
+            ));
         }
     }
     Ok(report)

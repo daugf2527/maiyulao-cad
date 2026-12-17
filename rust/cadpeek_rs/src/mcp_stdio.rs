@@ -2624,6 +2624,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         let mut layouts_data = Vec::with_capacity(layout_names.len());
         let mut total_dims = 0usize;
         let mut total_anomalies = 0usize;
+        let mut total_anchor_anomalies = 0usize;
+        let mut total_chain_anomalies = 0usize;
         for lay in &layout_names {
             let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
                 .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
@@ -2633,6 +2635,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
                 .map_err(|e| format!("Failed serializing health result: {e}"))?;
             total_dims += res.total_dims;
             total_anomalies += res.dim_anomalies.len();
+            total_anchor_anomalies += res.dim_anchor_anomalies_total;
+            total_chain_anomalies += res.dim_chain_anomalies_total;
             let mut val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing audit result: {e}"))?;
             let mut aec_grid = None;
@@ -2643,6 +2647,18 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
                 obj.insert(
                     "dim_anomalies_truncated".into(),
                     json!(dim_anomalies_truncated),
+                );
+                let (_, anchor_trunc) =
+                    truncate_json_array(obj.get_mut("dim_anchor_anomalies"), max_anomalies);
+                obj.insert(
+                    "dim_anchor_anomalies_truncated".into(),
+                    json!(res.dim_anchor_anomalies_truncated || anchor_trunc),
+                );
+                let (_, chain_trunc) =
+                    truncate_json_array(obj.get_mut("dim_chain_anomalies"), max_anomalies);
+                obj.insert(
+                    "dim_chain_anomalies_truncated".into(),
+                    json!(res.dim_chain_anomalies_truncated || chain_trunc),
                 );
                 obj.insert("domain".into(), json!(domain));
                 obj.insert("health".into(), health_val);
@@ -2667,6 +2683,8 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             "domain": domain,
             "total_dims": total_dims,
             "dim_anomalies_total": total_anomalies,
+            "dim_anchor_anomalies_total": total_anchor_anomalies,
+            "dim_chain_anomalies_total": total_chain_anomalies,
             "layouts_data": layouts_data,
         });
         if let Ok(cached) = load_cad_doc_cached(file) {
@@ -2723,6 +2741,18 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
         obj.insert(
             "dim_anomalies_truncated".into(),
             json!(dim_anomalies_truncated),
+        );
+        let (_, anchor_trunc) =
+            truncate_json_array(obj.get_mut("dim_anchor_anomalies"), max_anomalies);
+        obj.insert(
+            "dim_anchor_anomalies_truncated".into(),
+            json!(res.dim_anchor_anomalies_truncated || anchor_trunc),
+        );
+        let (_, chain_trunc) =
+            truncate_json_array(obj.get_mut("dim_chain_anomalies"), max_anomalies);
+        obj.insert(
+            "dim_chain_anomalies_truncated".into(),
+            json!(res.dim_chain_anomalies_truncated || chain_trunc),
         );
         obj.insert("domain".into(), json!(domain));
         obj.insert("health".into(), health_val);

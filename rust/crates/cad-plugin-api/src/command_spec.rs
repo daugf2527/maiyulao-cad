@@ -1122,11 +1122,12 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "audit",
         mcp_tool_name: "cad_audit",
         verb: VerbKind::Audit,
-        summary: "Unified engineering QA audit with objective hygiene findings, dimension override anomalies, leader binding, closed-loop area checks, external --standards (.dws/.dwt/.toml) & domain profiles",
+        summary: "Unified engineering QA audit with objective hygiene findings, dimension override, anchor-snap & chain-closure anomalies, leader binding, closed-loop area checks, external --standards (.dws/.dwt/.toml) & domain profiles",
         output_kind: "json",
         args: AUDIT_ARGS,
         json_output_keys: &[
             "ok", "domain", "active_layout", "total_dims", "dim_anomalies",
+            "dim_anchor_anomalies", "dim_chain_anomalies",
             "leader_bindings", "total_net_area_cad", "area_checks", "health",
             "standards_violations", "elicitation",
         ],

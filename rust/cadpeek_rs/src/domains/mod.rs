@@ -107,6 +107,8 @@ pub fn attach_axis_locations_with_grid(val: &mut Value, grid: &aec::AxisGrid) {
         "matches",
         "changes",
         "dim_anomalies",
+        "dim_anchor_anomalies",
+        "dim_chain_anomalies",
         "area_checks",
         "leader_bindings",
     ] {
@@ -398,35 +400,20 @@ pub fn enrich_audit_json_with_domain_filtered_returning_grid(
                 grid.rebuild_intersections_and_span();
             }
             if grid.has_grid() {
-                if let Some(arr) = audit_obj
-                    .get_mut("dim_anomalies")
-                    .and_then(|v| v.as_array_mut())
-                {
-                    for item in arr {
-                        if let (Some(x), Some(y)) = (
-                            item.get("x").and_then(|v| v.as_f64()),
-                            item.get("y").and_then(|v| v.as_f64()),
-                        ) {
-                            if let Some(loc) = grid.locate_point(x, y) {
-                                if let Some(m) = item.as_object_mut() {
-                                    m.insert("axis_location".into(), json!(loc.description));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(arr) = audit_obj
-                    .get_mut("area_checks")
-                    .and_then(|v| v.as_array_mut())
-                {
-                    for item in arr {
-                        if let (Some(x), Some(y)) = (
-                            item.get("x").and_then(|v| v.as_f64()),
-                            item.get("y").and_then(|v| v.as_f64()),
-                        ) {
-                            if let Some(loc) = grid.locate_point(x, y) {
-                                if let Some(m) = item.as_object_mut() {
-                                    m.insert("axis_location".into(), json!(loc.description));
+                for key in ["dim_anomalies", "dim_anchor_anomalies", "dim_chain_anomalies", "area_checks"] {
+                    if let Some(arr) = audit_obj
+                        .get_mut(key)
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        for item in arr {
+                            if let (Some(x), Some(y)) = (
+                                item.get("x").and_then(|v| v.as_f64()),
+                                item.get("y").and_then(|v| v.as_f64()),
+                            ) {
+                                if let Some(loc) = grid.locate_point(x, y) {
+                                    if let Some(m) = item.as_object_mut() {
+                                        m.insert("axis_location".into(), json!(loc.description));
+                                    }
                                 }
                             }
                         }
