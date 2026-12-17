@@ -986,6 +986,37 @@ fn render_identity_counts() {
     assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
 }
 
+/// 隐藏的旧子命令 crop / pdf / svg 与 render 一样在请求作用域内运行（合成闭包 1 个子图，CADPEEK_VERIFY_CONTENT=1）：
+/// 每个 `<cmd> <file> -o <out> --json` 恰好一条 verb 为子命令名的 identity.summary，满足单次派生判据
+/// （identity_computes == 1、identity_cold_paths == 0、child_parses ≤ 1）；doc_id 紧跟 ok、等于同一文件 query 的
+/// doc_id，也等于同一用例内 render --json 的 doc_id
+#[test]
+fn hidden_render_commands_derive_identity_once() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let expected = query_doc_id(file);
+    let mut legacy_ids = Vec::new();
+    for (cmd, ext) in [("crop", "jpg"), ("pdf", "pdf"), ("svg", "svg")] {
+        let tag = format!("cli synthetic {cmd}");
+        let out = tmp.path().join(format!("legacy.{ext}"));
+        let trace = tmp.path().join(format!("trace-{cmd}.jsonl"));
+        let stdout = traced_cli_stdout(&[cmd, file, "-o", path_str(&out), "--json"], &trace, &[]);
+        let summaries = read_summaries(&trace);
+        assert_eq!(summaries.len(), 1, "{tag}: expected exactly one identity.summary");
+        assert_single_derivation(&tag, &summaries[0], cmd, "cli");
+        let doc_id = doc_id_string(&tag, &parse_json(&tag, &stdout));
+        assert_eq!(doc_id, expected, "{tag}: doc_id != query doc_id");
+        legacy_ids.push((tag, doc_id));
+    }
+    let png = tmp.path().join("render.png");
+    let render_doc_id = doc_id_string("cli render", &cli_json(&render_cli_args(file, path_str(&png)), true));
+    assert_eq!(render_doc_id, expected, "cli render: doc_id != query doc_id");
+    for (tag, doc_id) in legacy_ids {
+        assert_eq!(doc_id, render_doc_id, "{tag}: doc_id != render doc_id");
+    }
+}
+
 /// 不动点：合成闭包的 CLI --json 结果与 MCP cad_render 结果（PNG、SVG、PDF、GLB 四种输出）、隐藏的旧子命令
 /// crop 的 CLI 结果，以及公开样本上 --source 高亮渲染的 CLI 与 MCP 结果，各复制一份后以响应自身的 doc_id
 /// 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok；合成闭包各输出的 doc_id 都等于
@@ -1011,7 +1042,7 @@ fn render_attach_is_final() {
             assert_eq!(resp["doc_id"], query_id.as_str(), "{tag}: doc_id != query doc_id");
         }
     }
-    // 旧子命令 crop 不带规则包上下文，走写入 doc_id 的另一个出口（不在请求作用域内，回落派生）
+    // 旧子命令 crop 不带规则包上下文，走写入 doc_id 的另一个出口（与 render 一样在请求作用域内，槽位优先）
     let legacy_out = tmp.path().join("legacy.jpg");
     let legacy = cli_json(&["crop", file, "-o", path_str(&legacy_out), "--json"], true);
     assert_attach_is_final("cli legacy crop", &legacy);

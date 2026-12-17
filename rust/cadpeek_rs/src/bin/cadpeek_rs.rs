@@ -4165,7 +4165,7 @@ fn run() -> Result<(), String> {
                 json,
             )?;
         }
-        Commands::Crop(boxed) => {
+        Commands::Crop(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), String> {
             let CropArgs {
                 file,
                 out,
@@ -4204,8 +4204,9 @@ fn run() -> Result<(), String> {
                 json,
                 None,
             )?;
-        }
-        Commands::Pdf(args) => {
+            Ok(())
+        })?,
+        Commands::Pdf(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), String> {
             let PdfArgs {
                 file,
                 out,
@@ -4235,7 +4236,8 @@ fn run() -> Result<(), String> {
                 json,
                 None,
             )?;
-        }
+            Ok(())
+        })?,
         Commands::Frames {
             file,
             layout,
@@ -4964,7 +4966,7 @@ fn run() -> Result<(), String> {
                 );
             }
         }
-        Commands::Svg(args) => {
+        Commands::Svg(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), String> {
             let SvgArgs {
                 file,
                 out,
@@ -4992,7 +4994,8 @@ fn run() -> Result<(), String> {
                 json,
                 None,
             )?;
-        }
+            Ok(())
+        })?,
         Commands::Health {
             file,
             layout,
