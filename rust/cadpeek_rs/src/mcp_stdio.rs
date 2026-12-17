@@ -101,8 +101,8 @@ pub fn mcp_output_capacity_bytes() -> usize {
     crate::parse_cache_budget_bytes("CADPEEK_MCP_OUTPUT_MB", output::DEFAULT_OUTPUT_MB)
 }
 
-/// Size limit of one tool result frame: `CADPEEK_MCP_RESULT_MB` (whole MiB, default 6),
-/// never above the in-flight capacity or 32 MiB.
+/// Size limit of one tool result frame: `CADPEEK_MCP_RESULT_MB` (whole MiB, default 6; 0 means
+/// the default), never above the in-flight capacity or 32 MiB.
 pub fn mcp_result_limit_bytes() -> usize {
     output::effective_result_limit(
         crate::parse_cache_budget_bytes("CADPEEK_MCP_RESULT_MB", output::DEFAULT_RESULT_MB),
@@ -730,7 +730,7 @@ fn handle_resources_read(
         args: Some(&args),
         ..output::Call::default()
     };
-    output::encode_resource(budget, id, uri, &call, result).map(|(body, permit)| (body, Some(permit)))
+    output::encode_resource(budget, id, uri, &call, result)
 }
 
 /// Runs one tool for `tools/call` or `resources/read` inside its identity trace and panic

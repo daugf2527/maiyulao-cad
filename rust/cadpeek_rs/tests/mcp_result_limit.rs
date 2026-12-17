@@ -15,6 +15,10 @@
 //! 超限只读调用的 degraded_hints[0].suggested_call 是按请求自身参数收窄的调用（整数公式，
 //! 例如 limit = max(1, 当前值 × 上限 × 8 / (结果字节数 × 10))），在同一会话原样重放即可成功；
 //! 已写文件的调用一律为 null。
+//! CADPEEK_MCP_RESULT_MB=0 视为未设置（即默认 6 MiB）；CADPEEK_MCP_OUTPUT_MB=0 时每个结果都被拒绝：
+//! tools/call 回 JSON-RPC -32002，resources/read 回 data.retryable 为 false 的 -32603。
+//! OUTPUT_TOO_LARGE 的消息点名起约束的上限：CADPEEK_MCP_RESULT_MB、CADPEEK_MCP_OUTPUT_MB，
+//! 或说明 32 MiB 消息上限不可调。
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -63,6 +67,19 @@ fn stage(dir: &Path, rel: &str) -> PathBuf {
 
 fn path_str(p: &Path) -> &str {
     p.to_str().expect("utf-8 path")
+}
+
+/// 资源 URI 中的路径编码：保留 RFC 3986 非保留字符（字母、数字、-._~）与 /，其余字节编码为大写 %XX
+fn encode_path(path: &str) -> String {
+    path.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
@@ -402,7 +419,8 @@ fn side_effect_over_limit_returns_compact_receipt() {
     }
 }
 
-/// CADPEEK_MCP_RESULT_MB=64 时有效上限仍不超过在途容量 CADPEEK_MCP_OUTPUT_MB=1：limit_bytes 为 1 MiB
+/// CADPEEK_MCP_RESULT_MB=64 时有效上限仍不超过在途容量 CADPEEK_MCP_OUTPUT_MB=1：limit_bytes 为 1 MiB，
+/// 消息点名起约束的 CADPEEK_MCP_OUTPUT_MB、不提 CADPEEK_MCP_RESULT_MB
 #[test]
 fn result_limit_is_capped_by_output_capacity() {
     let tmp = hermetic_tempdir();
@@ -419,6 +437,74 @@ fn result_limit_is_capped_by_output_capacity() {
     assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
     assert_eq!(error["limit_bytes"], MIB);
     assert!(error["result_bytes"].as_u64().is_some_and(|n| n > MIB as u64), "result_bytes");
+    assert_keys(&error, &["message"], "OUTPUT_TOO_LARGE");
+    let message = error["message"].as_str().expect("message is a string");
+    assert!(
+        message.ends_with("narrow the request or raise CADPEEK_MCP_OUTPUT_MB"),
+        "message: {message}"
+    );
+    assert!(!message.contains("CADPEEK_MCP_RESULT_MB"), "message: {message}");
+}
+
+/// CADPEEK_MCP_RESULT_MB=0 视为未设置，有效上限按默认 6 MiB 计算：2024-11-05 会话中默认参数的
+/// cad_query 照常返回 isError false 的结果
+#[test]
+fn zero_result_limit_means_the_default() {
+    let tmp = hermetic_tempdir();
+    let source = stage(tmp.path(), "title_block-iso.dwg");
+    let lines = mcp_session(
+        &[("CADPEEK_MCP_RESULT_MB", "0")],
+        Some(PLAIN),
+        &[(1, "cad_query", json!({"file": path_str(&source)}))],
+    );
+    let result = result_of(response_line(&lines, 1));
+    assert_eq!(result.get("isError"), Some(&json!(false)), "cad_query with CADPEEK_MCP_RESULT_MB=0");
+}
+
+/// CADPEEK_MCP_OUTPUT_MB=0 时在途容量为 0，任何结果帧都放不下：tools/call 回 JSON-RPC -32002，
+/// data 为 {retryable: false, executed: true}；resources/read 回 -32603，data.retryable 为 false，
+/// data.error 为 OUTPUT_TOO_LARGE 且消息以 raise CADPEEK_MCP_OUTPUT_MB 结尾；之后 ping 照常应答
+#[test]
+fn zero_output_capacity_rejects_every_result() {
+    let tmp = hermetic_tempdir();
+    let source = stage(tmp.path(), "title_block-iso.dwg");
+    let file = path_str(&source);
+    let mut session = LiveSession::spawn(&[("CADPEEK_MCP_OUTPUT_MB", "0")], PLAIN);
+
+    let call: Value = serde_json::from_str(&session.call(1, "cad_query", &json!({"file": file})))
+        .expect("cad_query response is JSON");
+    assert_keys(&call, &["error"], "cad_query");
+    assert_eq!(call.pointer("/error/code"), Some(&json!(-32002)), "cad_query error code");
+    assert_eq!(
+        call.pointer("/error/data"),
+        Some(&json!({"retryable": false, "executed": true})),
+        "cad_query error data"
+    );
+
+    let uri = format!("maiyulao-cad://query/texts/0/{}", encode_path(file));
+    let read = session.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "resources/read",
+        "params": {"uri": uri}
+    }));
+    let read: Value = serde_json::from_str(&read).expect("resources/read response is JSON");
+    assert_keys(&read, &["error"], "resources/read");
+    assert_eq!(read.pointer("/error/code"), Some(&json!(-32603)), "resources/read error code");
+    let data = &read["error"]["data"];
+    assert_keys(data, &["retryable", "error"], "resources/read error.data");
+    assert_eq!(data["retryable"], false, "resources/read error.data.retryable");
+    let error = &data["error"];
+    assert_keys(error, &["error_code", "message"], "resources/read error.data.error");
+    assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
+    let message = error["message"].as_str().expect("message is a string");
+    assert!(message.ends_with("raise CADPEEK_MCP_OUTPUT_MB"), "message: {message}");
+
+    let ping: Value = serde_json::from_str(&session.request(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})))
+        .expect("ping response is JSON");
+    assert_keys(&ping, &["result"], "ping");
+    assert_eq!(ping["result"], json!({}), "ping result");
+    session.finish();
 }
 
 /// 交互式 MCP 会话：在封闭环境上再设置 env，initialize 后一次只发一个请求，读到同 id 的响应行再发下一个，

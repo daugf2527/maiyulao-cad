@@ -406,6 +406,21 @@ fn doctor_reflects_environment_overrides() {
     assert_eq!(mcp.get("output_limit_mb"), Some(&Value::from(1)));
 }
 
+/// 0 值报生效值：CADPEEK_MCP_RESULT_MB=0 视为未设置，单条结果上限报默认 6 MiB、在途容量仍为 64 MiB；
+/// CADPEEK_MCP_OUTPUT_MB=0 时在途容量为 0，单条结果上限随之为 0
+#[test]
+fn doctor_reports_effective_zero_limits() {
+    let tmp = hermetic_tempdir();
+    for (var, result_mb, output_mb) in [("CADPEEK_MCP_RESULT_MB", 6, 64), ("CADPEEK_MCP_OUTPUT_MB", 0, 0)] {
+        let doctor = run_json(tmp.path(), &["doctor", "--json"], &[(var, "0")]);
+        let mcp = object(&doctor, "mcp");
+        for (key, mb) in [("result_limit_mb", result_mb), ("output_limit_mb", output_mb)] {
+            assert!(mcp.contains_key(key), "{var}=0: missing mcp.{key}");
+            assert_eq!(mcp[key], mb, "{var}=0: mcp.{key}");
+        }
+    }
+}
+
 /// CADPEEK_XREF_ROOT 与 CADPEEK_MEASURE_CACHE_DIR 指向临时目录下尚不存在的目录时：JSON 报 strict_dir 与
 /// measure_disk_cache true，文本报 `XREF policy : strict_dir` 与 measure disk cache on；两种输出的 stdout 与
 /// stderr 都不含临时目录路径，两个目录都没有被创建

@@ -16,9 +16,38 @@ pub(super) const DEFAULT_RESULT_MB: usize = 6;
 /// Default of `CADPEEK_MCP_OUTPUT_MB`, the capacity shared by all frames in flight.
 pub(super) const DEFAULT_OUTPUT_MB: usize = 64;
 
-/// One frame never exceeds the in-flight capacity or the largest accepted message.
+/// One frame never exceeds the in-flight capacity or the largest accepted message; a zero
+/// result limit means unset and takes the default.
 pub(super) fn effective_result_limit(result: usize, output: usize) -> usize {
+    let result = if result == 0 {
+        DEFAULT_RESULT_MB << 20
+    } else {
+        result
+    };
     result.min(output).min(MAX_MCP_MESSAGE_BYTES)
+}
+
+/// What a result over the frame cap may raise: nothing at the 32 MiB message maximum;
+/// otherwise the in-flight capacity when the cap reaches it (equal included), else the
+/// result limit.
+fn limit_advice(frame_cap: usize, capacity: usize) -> &'static str {
+    if frame_cap >= MAX_MCP_MESSAGE_BYTES {
+        "narrow the request; 32 MiB is the largest MCP message and cannot be raised"
+    } else if frame_cap >= capacity {
+        "narrow the request or raise CADPEEK_MCP_OUTPUT_MB"
+    } else {
+        "narrow the request or raise CADPEEK_MCP_RESULT_MB"
+    }
+}
+
+/// The OUTPUT_TOO_LARGE message of a result of `result_bytes` over the frame cap of `budget`,
+/// naming the limit that binds.
+fn too_large_message(result_bytes: usize, budget: &Budget) -> String {
+    format!(
+        "OutputTooLarge: tool result of {result_bytes} bytes exceeds the {}-byte MCP result limit; {}",
+        budget.frame_cap,
+        limit_advice(budget.frame_cap, budget.limit)
+    )
 }
 
 pub(super) struct Budget {
@@ -268,14 +297,14 @@ fn written(call: &Call<'_>) -> Value {
     Value::Object(written)
 }
 
-/// The isError body for a result over the frame cap; it never carries
+/// The isError body for a result over the frame cap of `budget`; it never carries
 /// `structuredContent`. `written` lists the outputs of a call that wrote files
 /// (`side_effects`) and is `None` for any other call. `narrower` is the hint's
 /// `suggested_call`, null when absent.
 fn too_large(
     value: &Value,
     result_bytes: usize,
-    limit_bytes: usize,
+    budget: &Budget,
     executed: bool,
     written: Option<Value>,
     narrower: Option<Value>,
@@ -283,13 +312,11 @@ fn too_large(
     let mut body = json!({
         "ok": false,
         "error_code": "OUTPUT_TOO_LARGE",
-        "message": format!(
-            "OutputTooLarge: tool result of {result_bytes} bytes exceeds the {limit_bytes}-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB"
-        ),
+        "message": too_large_message(result_bytes, budget),
         "executed": executed,
         "side_effects": written.is_some(),
         "result_bytes": result_bytes,
-        "limit_bytes": limit_bytes,
+        "limit_bytes": budget.frame_cap,
     });
     if let Some(obj) = body.as_object_mut() {
         if let Some(written) = written {
@@ -449,16 +476,16 @@ pub(super) fn encode(
                 Err(false) => return None,
                 Err(true) => {
                     let outputs = Some(written(call));
-                    let body = too_large(&text, result_bytes, limit_bytes, true, outputs, None);
+                    let body = too_large(&text, result_bytes, budget, true, outputs, None);
                     return write_frame(budget, &response(id, call, &body, None, true)).ok();
                 }
             }
         }
     }
     let body = match failed {
-        None => too_large_result(call, &text, result_bytes, limit_bytes),
+        None => too_large_result(call, &text, result_bytes, budget),
         // Only an oversized result can be narrowed by the request; an oversized failure cannot.
-        Some(executed) => too_large(&text, result_bytes, limit_bytes, executed, None, None),
+        Some(executed) => too_large(&text, result_bytes, budget, executed, None, None),
     };
     write_frame(budget, &response(id, call, &body, None, true)).ok()
 }
@@ -473,18 +500,18 @@ fn frame_size(frame: &impl Serialize) -> Option<usize> {
 
 /// The isError body of a successful result over the frame cap, suggesting the narrower
 /// call the request allows, if any.
-fn too_large_result(call: &Call<'_>, value: &Value, result_bytes: usize, limit_bytes: usize) -> Value {
+fn too_large_result(call: &Call<'_>, value: &Value, result_bytes: usize, budget: &Budget) -> Value {
     let narrower = call.args.and_then(|args| {
         crate::agent_hints::output_too_large_call(
             call.tool,
             args,
             value,
             result_bytes,
-            limit_bytes,
+            budget.frame_cap,
             call.structured,
         )
     });
-    too_large(value, result_bytes, limit_bytes, true, None, narrower)
+    too_large(value, result_bytes, budget, true, None, narrower)
 }
 
 #[derive(Serialize)]
@@ -531,19 +558,42 @@ fn resource_error(id: &Value, uri: &str, error: Option<Value>) -> Value {
     }})
 }
 
+/// The -32603 answer of a resource read whose frame cannot fit the frame cap at all, not even
+/// as an error. It holds no permit and is sent outside the in-flight capacity, so it carries
+/// only fixed fields and the URI; `result_bytes` is the size of the frame that did not fit.
+fn unfit_resource(id: &Value, uri: &str, result_bytes: usize, budget: &Budget) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32603, "message": "Resource read failed", "data": {
+            "uri": uri,
+            "retryable": false,
+            "error": {
+                "ok": false,
+                "error_code": "OUTPUT_TOO_LARGE",
+                "message": too_large_message(result_bytes, budget),
+                "result_bytes": result_bytes,
+                "limit_bytes": budget.frame_cap,
+            }
+        }
+    }})
+}
+
 /// The `resources/read` answer of a tool result, under the same frame cap and in-flight
 /// capacity as [`encode`]: its text is the `tools/call` text block, serialized the same
 /// way, and it never carries `structuredContent`. Failures are JSON-RPC errors (see
 /// [`resource_error`]); an oversized result puts the `tools/call` OUTPUT_TOO_LARGE body in
-/// `data.error`. `None` on in-flight contention, cancellation or allocation failure.
+/// `data.error`. `None` only on in-flight contention, cancellation or allocation failure; an
+/// answer that cannot fit one frame at all is sent outside the budget with `retryable` false
+/// (see [`unfit_resource`]).
 pub(super) fn encode_resource(
     budget: &Arc<Budget>,
     id: &Value,
     uri: &str,
     call: &Call<'_>,
     result: Result<(Value, Option<Vec<u8>>), ToolFailure>,
-) -> Option<(String, Permit)> {
-    let error = match result {
+) -> Option<(String, Option<Permit>)> {
+    // `result_bytes` is the size of a success frame over the cap, reported again when even
+    // its error frame does not fit.
+    let (error, result_bytes) = match result {
         Ok((value, None)) => {
             let frame = ResourceResponse {
                 jsonrpc: "2.0",
@@ -557,22 +607,32 @@ pub(super) fn encode_resource(
                 },
             };
             match write_frame(budget, &frame) {
-                Ok(done) => return Some(done),
+                Ok((text, permit)) => return Some((text, Some(permit))),
                 Err(false) => return None,
-                Err(true) => Some(too_large_result(
-                    call,
-                    &value,
-                    frame_size(&frame)?,
-                    budget.frame_cap,
-                )),
+                Err(true) => {
+                    let result_bytes = frame_size(&frame)?;
+                    let body = too_large_result(call, &value, result_bytes, budget);
+                    (Some(body), Some(result_bytes))
+                }
             }
         }
         // Templates only map tools that return no image, so an image here is a defect;
         // failing beats silently answering with less than the equivalent tools/call.
-        Ok((_, Some(_))) => None,
-        Err(failure) => Some(error_body(&failure)),
+        Ok((_, Some(_))) => (None, None),
+        Err(failure) => (Some(error_body(&failure)), None),
     };
-    write_frame(budget, &resource_error(id, uri, error)).ok()
+    let frame = resource_error(id, uri, error);
+    match write_frame(budget, &frame) {
+        Ok((text, permit)) => Some((text, Some(permit))),
+        Err(false) => None,
+        Err(true) => {
+            let result_bytes = match result_bytes {
+                Some(bytes) => bytes,
+                None => frame_size(&frame)?,
+            };
+            Some((unfit_resource(id, uri, result_bytes, budget).to_string(), None))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1013,10 +1073,54 @@ mod tests {
     }
 
     #[test]
+    fn oversized_result_names_output_mb_when_capacity_binds() {
+        // The frame cap equals the in-flight capacity, so a larger result limit cannot help.
+        let budget = Arc::new(Budget::new(1024));
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let value = json!({"ok": true, "s": "a".repeat(4096)});
+        let (body, _permit) = encode(&budget, &json!(5), &call, Ok((value, None))).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.pointer("/result/isError"), Some(&json!(true)));
+        let error = text_of(&parsed);
+        assert_eq!(error.get("error_code"), Some(&json!("OUTPUT_TOO_LARGE")));
+        let message = error.get("message").and_then(Value::as_str).expect("a message");
+        assert!(message.ends_with("raise CADPEEK_MCP_OUTPUT_MB"), "{message}");
+    }
+
+    #[test]
     fn effective_result_limit_takes_minimum() {
         assert_eq!(effective_result_limit(6 << 20, 64 << 20), 6 << 20);
         assert_eq!(effective_result_limit(64 << 20, 64 << 20), 32 << 20);
         assert_eq!(effective_result_limit(64 << 20, 1 << 20), 1 << 20);
+    }
+
+    #[test]
+    fn zero_result_limit_takes_the_default() {
+        // Zero means unset: the default 6 MiB, still capped by the in-flight capacity.
+        assert_eq!(effective_result_limit(0, 64 << 20), 6 << 20);
+        assert_eq!(effective_result_limit(0, 1 << 20), 1 << 20);
+        assert_eq!(effective_result_limit(0, 0), 0);
+    }
+
+    #[test]
+    fn limit_advice_names_the_binding_limit() {
+        let (result, output) = ("CADPEEK_MCP_RESULT_MB", "CADPEEK_MCP_OUTPUT_MB");
+        let advice = limit_advice(6 << 20, 64 << 20);
+        assert!(advice.contains(result) && !advice.contains(output), "{advice}");
+        // A cap that reaches the in-flight capacity is bound by it, a zero capacity included.
+        for (cap, capacity) in [(1 << 20, 1 << 20), (0, 0)] {
+            let advice = limit_advice(cap, capacity);
+            assert!(advice.contains(output) && !advice.contains(result), "{advice}");
+        }
+        // The largest MCP message cannot be raised by either setting.
+        for capacity in [64 << 20, 32 << 20] {
+            let advice = limit_advice(32 << 20, capacity);
+            assert!(advice.contains("cannot be raised"), "{advice}");
+            assert!(!advice.contains(result) && !advice.contains(output), "{advice}");
+        }
     }
 
     const URI: &str = "maiyulao-cad://query/texts/0//d/a.dwg";
@@ -1167,5 +1271,76 @@ mod tests {
         assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
         assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
         assert_eq!(frame.pointer("/error/data"), Some(&json!({"uri": URI})));
+    }
+
+    #[test]
+    fn resource_error_that_cannot_fit_is_not_retryable() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let value = json!({"ok": true, "doc_id": "d", "s": "a".repeat(64)});
+        let failure = || ToolFailure::from("InvalidArgs: bad layout".to_owned());
+        // What a roomy budget answers: the full success frame and the -32603 error frame.
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let (success, _) = encode_resource(&roomy, &json!(5), URI, &call, Ok((value.clone(), None))).unwrap();
+        let (failed, _) = encode_resource(&roomy, &json!(5), URI, &call, Err(failure())).unwrap();
+        // With no output capacity not even an error frame fits, so a retry can never succeed.
+        let zero = Arc::new(Budget::with_frame_cap(0, 0));
+        let cases: [(Result<(Value, Option<Vec<u8>>), ToolFailure>, usize); 2] =
+            [(Ok((value, None)), success.len()), (Err(failure()), failed.len())];
+        for (result, full) in cases {
+            let (body, permit) = encode_resource(&zero, &json!(5), URI, &call, result).expect("an answer");
+            assert!(permit.is_none(), "the answer holds output capacity");
+            assert_eq!(zero.used.load(Ordering::Relaxed), 0);
+            let frame: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
+            assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
+            assert_eq!(frame.pointer("/error/message"), Some(&json!("Resource read failed")));
+            let data = &frame["error"]["data"];
+            assert_eq!(keys(data), ["uri", "retryable", "error"]);
+            assert_eq!(data["uri"], URI);
+            assert_eq!(data["retryable"], false);
+            let error = &data["error"];
+            assert_eq!(keys(error), ["ok", "error_code", "message", "result_bytes", "limit_bytes"]);
+            assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
+            // The size of the answer that did not fit, also named in the message.
+            assert_eq!(error["result_bytes"], full);
+            assert_eq!(error["limit_bytes"], 0);
+            let message = format!(
+                "OutputTooLarge: tool result of {full} bytes exceeds the 0-byte MCP result limit; narrow the request or raise CADPEEK_MCP_OUTPUT_MB"
+            );
+            assert_eq!(error["message"], message);
+        }
+    }
+
+    #[test]
+    fn resource_contention_still_returns_none() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let failure = || ToolFailure::from("InvalidArgs: bad layout".to_owned());
+        let held_value = || Ok((json!({"s": "a".repeat(3 << 10)}), None));
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let need = encode_resource(&roomy, &json!(2), URI, &call, Err(failure())).unwrap().0.len();
+        let held_len = encode(&roomy, &json!(1), &call, held_value()).unwrap().0.len();
+        // The capacity left beside the held frame is one byte short of the error frame.
+        let budget = Arc::new(Budget::new(held_len + need - 1));
+        let held = encode(&budget, &json!(1), &call, held_value()).unwrap();
+        let free = budget.limit - budget.used.load(Ordering::Relaxed);
+        // The error frame is within the cap, so this is contention a retry can resolve.
+        assert!(
+            free < need && need <= budget.frame_cap,
+            "free {free}, error frame {need}, cap {}",
+            budget.frame_cap
+        );
+        assert!(encode_resource(&budget, &json!(2), URI, &call, Err(failure())).is_none());
+        drop(held);
+        let (body, permit) = encode_resource(&budget, &json!(2), URI, &call, Err(failure())).unwrap();
+        assert!(permit.is_some(), "the error frame holds output capacity");
+        let frame: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
+        assert_eq!(frame.pointer("/error/message"), Some(&json!("Resource read failed")));
     }
 }
