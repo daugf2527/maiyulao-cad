@@ -428,6 +428,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         oda_fallback_reason: None,
         degraded: false,
         degraded_reasons: Vec::new(),
+        degraded_hints: Vec::new(),
         calibrated_scale: None,
         warning_counts: BTreeMap::new(),
         warning_samples: BTreeMap::new(),

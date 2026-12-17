@@ -2755,6 +2755,7 @@ fn inspect_with_rows(
         oda_fallback_reason,
         degraded,
         degraded_reasons,
+        degraded_hints: Vec::new(),
         calibrated_scale,
         warning_counts,
         warning_samples,

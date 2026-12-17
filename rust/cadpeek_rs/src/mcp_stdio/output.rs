@@ -268,21 +268,17 @@ fn written(call: &Call<'_>) -> Value {
     Value::Object(written)
 }
 
-/// A `degraded_hints` entry for one raw reason, with the registry's static message.
-fn hint(reason: &str) -> Value {
-    let code = cad_plugin_api::reason_codes::classify(reason);
-    json!({"reason_code": code.as_str(), "message": code.message(), "suggested_call": null})
-}
-
 /// The isError body for a result over the frame cap; it never carries
 /// `structuredContent`. `written` lists the outputs of a call that wrote files
-/// (`side_effects`) and is `None` for any other call.
+/// (`side_effects`) and is `None` for any other call. `narrower` is the hint's
+/// `suggested_call`, null when absent.
 fn too_large(
     value: &Value,
     result_bytes: usize,
     limit_bytes: usize,
     executed: bool,
     written: Option<Value>,
+    narrower: Option<Value>,
 ) -> Value {
     let mut body = json!({
         "ok": false,
@@ -299,8 +295,13 @@ fn too_large(
         if let Some(written) = written {
             obj.insert("written".into(), written);
         }
+        let mut hints = crate::agent_hints::degraded_hints(&[json!(TOO_LARGE_REASON)]);
+        if let (Some(call), Some(hint)) = (narrower, hints.first_mut().and_then(Value::as_object_mut)) {
+            // Replacing the existing key keeps suggested_call last in the hint.
+            hint.insert("suggested_call".into(), call);
+        }
         obj.insert("degraded_reasons".into(), json!([TOO_LARGE_REASON]));
-        obj.insert("degraded_hints".into(), json!([hint(TOO_LARGE_REASON)]));
+        obj.insert("degraded_hints".into(), Value::Array(hints));
         if let Some(doc_id) = value.get("doc_id") {
             obj.shift_insert(1, "doc_id".into(), doc_id.clone());
         }
@@ -335,33 +336,18 @@ fn receipt(
         Some(Value::Array(reasons)) => reasons.clone(),
         _ => Vec::new(),
     };
-    let known = reasons.len();
     reasons.push(json!(TOO_LARGE_REASON));
-    let hints = match out.shift_remove("degraded_hints") {
-        Some(Value::Array(mut hints)) if hints.len() == known => {
-            hints.push(hint(TOO_LARGE_REASON));
-            hints
-        }
-        _ => reasons
-            .iter()
-            .map(|r| hint(r.as_str().unwrap_or_default()))
-            .collect(),
-    };
-    let at = match out.keys().position(|k| k == "degraded_reasons") {
-        Some(at) => {
-            out.insert("degraded_reasons".into(), Value::Array(reasons));
-            at
-        }
-        None => {
-            let at = out
-                .keys()
-                .position(|k| k == "degraded")
-                .map_or(out.len(), |i| i + 1);
-            out.shift_insert(at, "degraded_reasons".into(), Value::Array(reasons));
-            at
-        }
-    };
-    out.shift_insert(at + 1, "degraded_hints".into(), Value::Array(hints));
+    if let Some(slot) = out.get_mut("degraded_reasons") {
+        *slot = Value::Array(reasons);
+    } else {
+        let at = out
+            .keys()
+            .position(|k| k == "degraded")
+            .map_or(out.len(), |i| i + 1);
+        out.shift_insert(at, "degraded_reasons".into(), Value::Array(reasons));
+    }
+    // Rebuilt from the final reasons; replaying a call that wrote files is never suggested.
+    crate::agent_hints::attach_degraded_hints_map(&mut out);
     for (key, v) in [
         ("executed", json!(true)),
         ("output_truncated", json!(true)),
@@ -466,14 +452,26 @@ pub(super) fn encode(
                 Err(false) => return None,
                 Err(true) => {
                     let outputs = Some(written(call));
-                    let body = too_large(&text, result_bytes, limit_bytes, true, outputs);
+                    let body = too_large(&text, result_bytes, limit_bytes, true, outputs, None);
                     return write_frame(budget, &response(id, call, &body, None, true)).ok();
                 }
             }
         }
     }
+    // Only an oversized result can be narrowed by the request; an oversized failure cannot.
+    let narrower = match (failed, call.args) {
+        (None, Some(args)) => crate::agent_hints::output_too_large_call(
+            call.tool,
+            args,
+            &text,
+            result_bytes,
+            limit_bytes,
+            call.structured,
+        ),
+        _ => None,
+    };
     let executed = failed.unwrap_or(true);
-    let body = too_large(&text, result_bytes, limit_bytes, executed, None);
+    let body = too_large(&text, result_bytes, limit_bytes, executed, None, narrower);
     write_frame(budget, &response(id, call, &body, None, true)).ok()
 }
 
@@ -588,21 +586,26 @@ mod tests {
             .collect()
     }
 
-    fn too_large_hint() -> Value {
+    fn too_large_hint_with(suggested_call: Value) -> Value {
         json!({
             "reason_code": "output_too_large",
-            "message": cad_plugin_api::reason_codes::classify("output_too_large").message(),
-            "suggested_call": null
+            "message": cad_plugin_api::reason_codes::ReasonCode::OutputTooLarge.message(),
+            "suggested_call": suggested_call
         })
+    }
+
+    fn too_large_hint() -> Value {
+        too_large_hint_with(Value::Null)
     }
 
     #[test]
     fn frame_cap_returns_output_too_large_with_exact_size() {
         let value = json!({"ok": true, "doc_id": "d", "s": "a".repeat(4096)});
+        let args = json!({"file": "f", "offset": 3});
         let call = Call {
             tool: "cad_query",
             structured: true,
-            ..Call::default()
+            args: Some(&args),
         };
         let roomy = Arc::new(Budget::new(64 << 20));
         let (full, _) = encode(&roomy, &json!(5), &call, Ok((value.clone(), None))).unwrap();
@@ -634,6 +637,10 @@ mod tests {
             "OutputTooLarge: tool result of {} bytes exceeds the 1024-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB",
             full.len()
         );
+        // The default limit of 200 scaled to 80% of the cap: 200 × 1024 × 8 / (bytes × 10).
+        let limit = 200 * 1024 * 8 / (full.len() * 10);
+        assert!(limit >= 1 && limit < 200, "suggested limit {limit}");
+        let suggested = json!({"tool": "cad_query", "arguments": {"file": "f", "offset": 3, "limit": limit}});
         assert_eq!(
             error,
             json!({
@@ -646,9 +653,12 @@ mod tests {
                 "result_bytes": full.len(),
                 "limit_bytes": 1024,
                 "degraded_reasons": ["output_too_large"],
-                "degraded_hints": [too_large_hint()]
+                "degraded_hints": [too_large_hint_with(suggested)]
             })
         );
+        let hint = &error["degraded_hints"][0];
+        assert_eq!(keys(hint), ["reason_code", "message", "suggested_call"]);
+        assert_eq!(keys(&hint["suggested_call"]["arguments"]), ["file", "offset", "limit"]);
         // The oversized attempt released its capacity; only the answer holds a permit.
         assert!(budget.used.load(Ordering::Relaxed) >= body.len());
         drop(permit);
@@ -663,7 +673,13 @@ mod tests {
             structured: true,
             args: Some(&args),
         };
-        let first_hint = json!({"reason_code": "unclassified", "message": "m", "suggested_call": null});
+        // A stale hint: the receipt rebuilds every hint from its final reasons.
+        let stale_hint = json!({"reason_code": "unclassified", "message": "m", "suggested_call": null});
+        let first_hint = json!({
+            "reason_code": "unclassified",
+            "message": cad_plugin_api::reason_codes::ReasonCode::Unclassified.message(),
+            "suggested_call": null
+        });
         let value = json!({
             "ok": true,
             "doc_id": "d",
@@ -671,7 +687,7 @@ mod tests {
             "width": 640,
             "big": vec![7; 1000],
             "degraded_reasons": ["x"],
-            "degraded_hints": [first_hint],
+            "degraded_hints": [stale_hint],
         });
         let roomy = Arc::new(Budget::new(64 << 20));
         let (full, _) = encode(&roomy, &json!(5), &call, Ok((value.clone(), None))).unwrap();
@@ -796,9 +812,39 @@ mod tests {
         assert_eq!(error["executed"], true);
         assert_eq!(error["side_effects"], true);
         assert_eq!(error["written"], json!({"out": "o.jpg", "save_context": true}));
+        assert_eq!(error["degraded_hints"], json!([too_large_hint()]));
+        // A call that wrote files is never suggested again, even when it could be narrowed.
+        let args = json!({"file": "f", "save_context": true});
+        let query = Call {
+            tool: "cad_query",
+            args: Some(&args),
+            ..Call::default()
+        };
+        let (body, _query_permit) =
+            encode(&budget, &json!(6), &query, Ok((value.clone(), None))).unwrap();
+        let error = text_of(&serde_json::from_str(&body).unwrap());
+        assert_eq!(error.get("side_effects"), Some(&json!(true)));
+        assert_eq!(error.get("degraded_hints"), Some(&json!([too_large_hint()])));
         // Without room even for that error, the call falls back to JSON-RPC -32002.
         let tiny = Arc::new(Budget::with_frame_cap(64 << 20, 64));
         assert!(encode(&tiny, &json!(5), &call, Ok((value, None))).is_none());
+    }
+
+    #[test]
+    fn oversized_failure_suggests_nothing() {
+        // With the default limit a result of this size would be narrowed; a failure is not.
+        let args = json!({"file": "f"});
+        let call = Call {
+            tool: "cad_query",
+            args: Some(&args),
+            ..Call::default()
+        };
+        let tight = Arc::new(Budget::with_frame_cap(1 << 20, 1024));
+        let failure = ToolFailure::from(format!("FileNotFound: {}", "x".repeat(4096)));
+        let (body, _permit) = encode(&tight, &json!(5), &call, Err(failure)).unwrap();
+        let error = text_of(&serde_json::from_str(&body).unwrap());
+        assert_eq!(error.get("error_code"), Some(&json!("OUTPUT_TOO_LARGE")));
+        assert_eq!(error.get("degraded_hints"), Some(&json!([too_large_hint()])));
     }
 
     #[test]

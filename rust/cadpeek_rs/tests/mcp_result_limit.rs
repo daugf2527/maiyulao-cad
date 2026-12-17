@@ -11,12 +11,15 @@
 //! worker 并行执行，响应顺序不保证与请求顺序一致）；帧长取响应行的字节数（不含换行符）。
 //! 子进程清除所有 CADPEEK_* / MAIYULAO_* 变量，只设置用例需要的 CADPEEK_MCP_RESULT_MB /
 //! CADPEEK_MCP_OUTPUT_MB；图纸放在根部带空 .git 的临时目录中，以绝对路径调用；
-//! 断言消息不输出响应行（会回显临时路径）。
+//! 断言消息不输出响应行（会回显临时路径），比较含路径的值前先以 <tmp> 占位临时目录。
+//! 超限只读调用的 degraded_hints[0].suggested_call 是按请求自身参数收窄的调用（整数公式，
+//! 例如 limit = max(1, 当前值 × 上限 × 8 / (结果字节数 × 10))），在同一会话原样重放即可成功；
+//! 已写文件的调用一律为 null。
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
 
@@ -188,8 +191,32 @@ const TOO_LARGE_KEYS: [&str; 7] = [
     "degraded_hints",
 ];
 
+/// 错误体 degraded_hints[0].suggested_call（逐层先确认键存在）
+fn suggested_call<'a>(error: &'a Value, tag: &str) -> &'a Value {
+    assert_keys(error, &["degraded_hints"], tag);
+    let hint = error["degraded_hints"]
+        .as_array()
+        .and_then(|hints| hints.first())
+        .unwrap_or_else(|| panic!("{tag}: degraded_hints is not a non-empty array"));
+    assert_keys(hint, &["suggested_call"], tag);
+    &hint["suggested_call"]
+}
+
+/// cad_query 的收窄 limit：max(1, returned × L × 8 / (N × 10))，L 为 1 MiB 上限、N 为错误体的 result_bytes（整数运算）
+fn narrowed_limit(returned: u64, result_bytes: u64) -> u64 {
+    (returned * MIB as u64 * 8 / (result_bytes * 10)).max(1)
+}
+
+/// JSON 值中嵌入的临时目录绝对路径替换为 <tmp>（断言消息不输出临时路径）
+fn mask_tmp(value: &Value, tmp: &Path) -> Value {
+    let quoted = serde_json::to_string(path_str(tmp)).expect("serialize tmp path");
+    let masked = value.to_string().replace(&quoted[1..quoted.len() - 1], "<tmp>");
+    serde_json::from_str(&masked).expect("masked value is JSON")
+}
+
 /// 上限 1 MiB 时，结果超限的只读查询返回 isError 的 OUTPUT_TOO_LARGE：不带 structuredContent，
-/// result_bytes 等于上限 64 MiB 时同一调用的整帧字节数，doc_id 与同会话小查询的 doc_id 相同，响应行不超过上限
+/// result_bytes 等于上限 64 MiB 时同一调用的整帧字节数，doc_id 与同会话小查询的 doc_id 相同，响应行不超过上限；
+/// suggested_call 把 limit 0 换成 max(1, returned × L × 8 / (N × 10))（returned 取自上限 64 MiB 的同一调用）
 #[test]
 fn pure_read_over_limit_returns_output_too_large() {
     let tmp = hermetic_tempdir();
@@ -225,6 +252,19 @@ fn pure_read_over_limit_returns_output_too_large() {
     assert_eq!(error["side_effects"], false);
     assert_eq!(error["limit_bytes"], MIB);
     assert_eq!(error["result_bytes"], full.len(), "result_bytes is the full frame size");
+    let all = text_of(&result_of(full));
+    assert_keys(&all, &["returned"], "cad_query limit 0 at 64 MiB");
+    let returned = all["returned"].as_u64().expect("returned is an integer");
+    let result_bytes = error["result_bytes"].as_u64().expect("result_bytes is an integer");
+    let expected = json!({
+        "tool": "cad_query",
+        "arguments": {"file": file, "limit": narrowed_limit(returned, result_bytes)}
+    });
+    assert_eq!(
+        mask_tmp(suggested_call(&error, "OUTPUT_TOO_LARGE"), tmp.path()),
+        mask_tmp(&expected, tmp.path()),
+        "suggested_call"
+    );
 
     let small = result_of(response_line(&lines, 2));
     assert_eq!(small.get("isError"), Some(&json!(false)), "cad_query limit 1 at 1 MiB");
@@ -337,6 +377,10 @@ fn side_effect_over_limit_returns_compact_receipt() {
         assert_eq!(reasons.last(), Some(&json!("output_too_large")), "{protocol}");
         let hints = receipt["degraded_hints"].as_array().expect("degraded_hints is an array");
         assert_eq!(hints.len(), reasons.len(), "{protocol}: one hint per reason");
+        for (i, hint) in hints.iter().enumerate() {
+            assert_keys(hint, &["suggested_call"], protocol);
+            assert!(hint["suggested_call"].is_null(), "{protocol}: receipt degraded_hints[{i}] suggests a call");
+        }
         assert_eq!(receipt["limit_bytes"], MIB);
         assert!(receipt["result_bytes"].as_u64().is_some_and(|n| n > MIB as u64), "{protocol}: result_bytes");
         if protocol == STRUCTURED {
@@ -375,6 +419,192 @@ fn result_limit_is_capped_by_output_capacity() {
     assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
     assert_eq!(error["limit_bytes"], MIB);
     assert!(error["result_bytes"].as_u64().is_some_and(|n| n > MIB as u64), "result_bytes");
+}
+
+/// 交互式 MCP 会话：在封闭环境上再设置 env，initialize 后一次只发一个请求，读到同 id 的响应行再发下一个，
+/// 因此可以在同一会话内按上一个响应构造下一个请求
+struct LiveSession {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl LiveSession {
+    fn spawn(env: &[(&str, &str)], protocol: &str) -> Self {
+        let mut child = hermetic_cmd()
+            .arg("mcp")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn maiyulao-cad mcp");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut session = LiveSession { child, stdin, stdout };
+        let init = session.request(&json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": protocol,
+                "capabilities": {},
+                "clientInfo": {"name": "mcp_result_limit", "version": "0"}
+            }
+        }));
+        let init: Value = serde_json::from_str(&init).expect("initialize response is JSON");
+        assert_eq!(init.pointer("/result/protocolVersion"), Some(&json!(protocol)), "negotiated protocol version");
+        session
+    }
+
+    /// 写一行请求，读取输出行直到 id 相同的响应，返回该行（原始文本，不含换行符）
+    fn request(&mut self, req: &Value) -> String {
+        writeln!(self.stdin, "{req}").expect("write MCP request");
+        self.stdin.flush().expect("flush MCP request");
+        loop {
+            let mut line = String::new();
+            let n = self.stdout.read_line(&mut line).expect("read MCP output line");
+            assert!(n > 0, "MCP server closed stdout before answering id {}", req["id"]);
+            let line = line.trim_end().to_owned();
+            let resp: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}), {} bytes", line.len()));
+            if resp.get("id") == req.get("id") {
+                return line;
+            }
+        }
+    }
+
+    fn call(&mut self, id: u64, tool: &str, arguments: &Value) -> String {
+        self.request(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        }))
+    }
+
+    /// 关闭 stdin（EOF）→ 读完剩余输出 → 断言没有多余输出且退出码 0
+    fn finish(self) {
+        let LiveSession { mut child, stdin, mut stdout } = self;
+        drop(stdin);
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).expect("read remaining MCP output");
+        assert!(rest.trim().is_empty(), "unexpected extra MCP output after the last response");
+        let status = child.wait().expect("wait for maiyulao-cad mcp");
+        assert!(status.success(), "maiyulao-cad mcp exited with {status}");
+    }
+}
+
+/// 用 tools/list 中该工具的 inputSchema 校验建议调用：required 的键都在 arguments 中；arguments 的每个键都在
+/// properties 中，且值的 JSON 类型属于该属性的 type（字符串或字符串数组，整数也属于 number）
+fn check_input_schema(tools: &Value, call: &Value, tag: &str) {
+    assert_keys(call, &["tool", "arguments"], tag);
+    let tool = call["tool"].as_str().expect("suggested_call.tool is a string");
+    let schema = tools
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| tools.iter().find(|t| t.get("name") == Some(&json!(tool))))
+        .and_then(|t| t.get("inputSchema"))
+        .unwrap_or_else(|| panic!("{tag}: tools/list has no inputSchema for {tool}"));
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{tag}: {tool} inputSchema has no properties"));
+    let arguments = call["arguments"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{tag}: suggested_call.arguments is not an object"));
+    for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
+        let key = required.as_str().expect("required entries are strings");
+        assert!(arguments.contains_key(key), "{tag}: required {key} missing from the suggested arguments");
+    }
+    for (key, value) in arguments {
+        let declared = properties
+            .get(key)
+            .and_then(|p| p.get("type"))
+            .unwrap_or_else(|| panic!("{tag}: {key} has no typed property in the {tool} inputSchema"));
+        let allowed: Vec<&str> = match declared {
+            Value::String(t) => vec![t.as_str()],
+            Value::Array(types) => types.iter().filter_map(Value::as_str).collect(),
+            _ => panic!("{tag}: {tool}.{key} type is neither a string nor an array"),
+        };
+        let actual = match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(n) if n.is_u64() || n.is_i64() => "integer",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        assert!(
+            allowed.contains(&actual) || (actual == "integer" && allowed.contains(&"number")),
+            "{tag}: {key} is {actual}, the {tool} inputSchema allows {allowed:?}"
+        );
+    }
+}
+
+/// 上限 1 MiB（L = 1048576），2024-11-05 与 2025-06-18 各一个会话：超限只读调用的 suggested_call 按请求自身参数收窄
+/// ——(a) cad_query {file, limit: 0}：limit 原位换成 max(1, returned × L × 8 / (N × 10))（returned 取自上限 64 MiB
+/// 会话的同一调用，N 为错误体的 result_bytes）；(b) cad_inspect {file, full: true}：先断言超限，budget_tokens 追加在
+/// 末尾，2024-11-05 为 L × 8 / 40 = 209715，2025-06-18（text 与 structuredContent 双发）为 L × 8 / 80 = 104857；
+/// (c) 建议通过 tools/list 中该工具的 inputSchema 校验；(d) 在同一会话按建议原样重放，isError 为 false
+#[test]
+fn output_too_large_suggests_a_narrower_call() {
+    let tmp = hermetic_tempdir();
+    let big = write_big_dxf(tmp.path());
+    let file = path_str(&big);
+    let everything = json!({"file": file, "limit": 0});
+
+    let roomy = [("CADPEEK_MCP_RESULT_MB", "64")];
+    let lines = mcp_session(&roomy, Some(PLAIN), &[(1, "cad_query", everything.clone())]);
+    let all = result_of(response_line(&lines, 1));
+    assert_eq!(all.get("isError"), Some(&json!(false)), "cad_query limit 0 at 64 MiB");
+    let all = text_of(&all);
+    assert_keys(&all, &["returned"], "cad_query limit 0 at 64 MiB");
+    let returned = all["returned"].as_u64().expect("returned is an integer");
+
+    for (protocol, budget_tokens) in [(PLAIN, 209_715u64), (STRUCTURED, 104_857)] {
+        let mut session = LiveSession::spawn(&[("CADPEEK_MCP_RESULT_MB", "1")], protocol);
+        let tools = session.request(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        let tools: Value = serde_json::from_str(&tools).expect("tools/list response is JSON");
+        let cases = [
+            (2, "cad_query", everything.clone()),
+            (3, "cad_inspect", json!({"file": file, "full": true})),
+        ];
+        for (id, tool, arguments) in cases {
+            let tag = format!("{protocol} {tool}");
+            let line = session.call(id, tool, &arguments);
+            assert!(line.len() <= MIB, "{tag}: error frame of {} bytes", line.len());
+            let result = result_of(&line);
+            assert_eq!(result.get("isError"), Some(&json!(true)), "{tag}: not over the 1 MiB limit");
+            let error = text_of(&result);
+            assert_keys(&error, &TOO_LARGE_KEYS, &tag);
+            assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE", "{tag}");
+            assert_eq!(error["limit_bytes"], MIB, "{tag}");
+            let result_bytes = error["result_bytes"].as_u64().expect("result_bytes is an integer");
+            assert!(result_bytes > MIB as u64, "{tag}: result_bytes {result_bytes}");
+            let narrowed = if tool == "cad_query" {
+                json!({"file": file, "limit": narrowed_limit(returned, result_bytes)})
+            } else {
+                json!({"file": file, "full": true, "budget_tokens": budget_tokens})
+            };
+            let suggested = suggested_call(&error, &tag);
+            assert_eq!(
+                mask_tmp(suggested, tmp.path()),
+                mask_tmp(&json!({"tool": tool, "arguments": narrowed}), tmp.path()),
+                "{tag}: suggested_call"
+            );
+            let order = |v: &Value| -> Vec<String> {
+                v.as_object().expect("arguments object").keys().cloned().collect()
+            };
+            assert_eq!(order(&suggested["arguments"]), order(&narrowed), "{tag}: argument order");
+            check_input_schema(&tools, suggested, &tag);
+
+            let replay = result_of(&session.call(id + 10, tool, &suggested["arguments"]));
+            assert_eq!(replay.get("isError"), Some(&json!(false)), "{tag}: replaying suggested_call failed");
+        }
+        session.finish();
+    }
 }
 
 /// 成功结果的最后一个键是 executed: true

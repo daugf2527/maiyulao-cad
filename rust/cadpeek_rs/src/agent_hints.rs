@@ -9,6 +9,7 @@
 
 use cad_plugin_api::reason_codes;
 use serde_json::{Map, Value};
+use std::path::Path;
 
 /// Response field that carries the hints.
 pub const HINTS_FIELD: &str = "degraded_hints";
@@ -16,6 +17,106 @@ pub const HINTS_FIELD: &str = "degraded_hints";
 pub const REASONS_FIELD: &str = "degraded_reasons";
 /// Per-layout arrays whose entries carry their own `degraded_reasons`.
 const CONTAINERS: [&str; 2] = ["layouts_data", "layouts_inspected"];
+/// Default `limit` of `cad_query` and `cad_measure`.
+const DEFAULT_LIMIT: u64 = 200;
+/// Default `max_anomalies` of `cad_audit`.
+const DEFAULT_MAX_ANOMALIES: u64 = 150;
+/// Approximate JSON bytes per inspect budget token.
+const BYTES_PER_TOKEN: u128 = 4;
+
+/// A narrower call for a read-only result that exceeded the MCP result limit, built from the
+/// request alone: `{tool, arguments}`, where `arguments` is a copy of `args` with one
+/// narrowing key replaced in place or appended. `value` is the oversized result,
+/// `result_bytes` its whole frame, `limit_bytes` the frame cap, and `structured` tells that
+/// the frame carried the result twice (text and `structuredContent`). Returns `None` when the
+/// request has nothing left to narrow.
+pub fn output_too_large_call(
+    tool: &str,
+    args: &Value,
+    value: &Value,
+    result_bytes: usize,
+    limit_bytes: usize,
+    structured: bool,
+) -> Option<Value> {
+    let uint = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
+    let flag = |key: &str| args.get(key) == Some(&Value::Bool(true));
+    let is_dst = args
+        .get("file")
+        .and_then(Value::as_str)
+        .is_some_and(|f| crate::v7_bridge::is_dst_path(Path::new(f.trim())));
+    // A scaled count only narrows when it ends up below the current one.
+    let narrower = |cur: u64| Some(scale(cur, limit_bytes, result_bytes)).filter(|&n| n < cur);
+    // `limit` 0 means unlimited: the result's `returned` count stands in for it.
+    let limit = || match uint(args, "limit").unwrap_or(DEFAULT_LIMIT) {
+        0 => uint(value, "returned"),
+        n => Some(n),
+    };
+    let (key, narrowed): (&str, Value) = match tool {
+        "cad_inspect" => {
+            if is_dst || value.get("catalog_json_path").is_some() {
+                return None;
+            }
+            let copies: u128 = if structured { 2 } else { 1 };
+            let cap = (limit_bytes as u128 * 8 / (10 * BYTES_PER_TOKEN * copies)).max(1);
+            let cap = u64::try_from(cap).unwrap_or(u64::MAX);
+            // budget_tokens 0 means no budget.
+            let budget = match uint(args, "budget_tokens").filter(|&b| b > 0 && b <= cap) {
+                Some(b) => narrower(b)?,
+                None => cap,
+            };
+            ("budget_tokens", budget.into())
+        }
+        "cad_query" => match narrower(limit()?) {
+            Some(n) => ("limit", n.into()),
+            None if flag("include_points") => ("include_points", false.into()),
+            None => return None,
+        },
+        "cad_measure" => {
+            let loops = flag("loops");
+            if loops && args.get("include_vertices") != Some(&Value::Bool(false)) {
+                ("include_vertices", false.into())
+            } else if loops || flag("instances") {
+                ("limit", narrower(limit()?)?.into())
+            } else {
+                return None;
+            }
+        }
+        "cad_audit" => {
+            if is_dst || value.get("mode").and_then(Value::as_str) == Some("project_graph") {
+                return None;
+            }
+            let all = args
+                .get("layout")
+                .and_then(Value::as_str)
+                .is_some_and(|l| l.trim().eq_ignore_ascii_case("all"));
+            match value.pointer("/layouts_data/0/active_layout").and_then(Value::as_str) {
+                Some(first) if all => ("layout", first.into()),
+                _ => {
+                    let cur = uint(args, "max_anomalies").unwrap_or(DEFAULT_MAX_ANOMALIES);
+                    ("max_anomalies", narrower(cur)?.into())
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(serde_json::json!({"tool": tool, "arguments": with_arg(args, key, narrowed)}))
+}
+
+/// `max(1, cur × limit × 8 / (result × 10))` in integer arithmetic: the count whose share
+/// of a `result`-byte frame fills about 80% of `limit`.
+fn scale(cur: u64, limit: usize, result: usize) -> u64 {
+    let num = u128::from(cur).saturating_mul(limit as u128).saturating_mul(8);
+    let den = (result as u128).max(1) * 10;
+    u64::try_from(num / den).unwrap_or(u64::MAX).max(1)
+}
+
+/// `args` with `key` set to `v`: an existing key keeps its position, a new key goes last.
+/// Arguments that are not an object count as an empty object.
+fn with_arg(args: &Value, key: &str, v: Value) -> Value {
+    let mut out = args.as_object().cloned().unwrap_or_default();
+    out.insert(key.to_owned(), v);
+    Value::Object(out)
+}
 
 /// One hint per reason, in reason order. A reason that is not a string is unclassified.
 pub fn degraded_hints(reasons: &[Value]) -> Vec<Value> {
@@ -190,5 +291,179 @@ mod tests {
             attach_degraded_hints(&mut value);
             assert_eq!(value, original);
         }
+    }
+
+    /// Default MCP result limit (6 MiB).
+    const L6: usize = 6_291_456;
+    /// 1 MiB.
+    const L1: usize = 1_048_576;
+
+    fn suggest(tool: &str, args: &Value, value: &Value, result: usize, limit: usize) -> Option<Value> {
+        output_too_large_call(tool, args, value, result, limit, false)
+    }
+
+    fn expected(tool: &str, arguments: Value) -> Option<Value> {
+        Some(json!({"tool": tool, "arguments": arguments}))
+    }
+
+    #[test]
+    fn inspect_budget_tokens_from_limit() {
+        let args = json!({"file": "a.dwg", "full": true});
+        let ok = json!({"ok": true});
+        let plain = output_too_large_call("cad_inspect", &args, &ok, 9_000_000, L6, false);
+        let want = |budget: u64| {
+            expected("cad_inspect", json!({"file": "a.dwg", "full": true, "budget_tokens": budget}))
+        };
+        assert_eq!(plain, want(1_258_291));
+        let structured = output_too_large_call("cad_inspect", &args, &ok, 9_000_000, L6, true);
+        assert_eq!(structured, want(629_145));
+        // budget_tokens 0 means no budget, and a budget above the cap is lowered to it
+        for budget in [0, 2_000_000] {
+            let args = json!({"file": "a.dwg", "full": true, "budget_tokens": budget});
+            assert_eq!(suggest("cad_inspect", &args, &ok, 9_000_000, L6), want(1_258_291));
+        }
+    }
+
+    #[test]
+    fn inspect_scales_existing_budget() {
+        let ok = json!({"ok": true});
+        let args = json!({"file": "a.dwg", "budget_tokens": 1000});
+        let want = expected("cad_inspect", json!({"file": "a.dwg", "budget_tokens": 629}));
+        assert_eq!(suggest("cad_inspect", &args, &ok, 8_000_000, L6), want);
+        // a budget of one token cannot shrink
+        let args = json!({"file": "a.dwg", "budget_tokens": 1});
+        assert_eq!(suggest("cad_inspect", &args, &ok, 8_000_000, L6), None);
+    }
+
+    #[test]
+    fn inspect_dst_has_no_call() {
+        let ok = json!({"ok": true});
+        for file in ["set.dst", "SET.DST"] {
+            assert_eq!(suggest("cad_inspect", &json!({"file": file}), &ok, 8_000_000, L6), None);
+        }
+        let catalog = json!({"ok": true, "catalog_json_path": "c/catalog.json"});
+        assert_eq!(suggest("cad_inspect", &json!({"file": "dir"}), &catalog, 8_000_000, L6), None);
+    }
+
+    #[test]
+    fn query_scales_returned_when_unlimited() {
+        let args = json!({"file": "a.dwg", "limit": 0});
+        let value = json!({"ok": true, "returned": 5000});
+        let want = expected("cad_query", json!({"file": "a.dwg", "limit": 1258}));
+        assert_eq!(suggest("cad_query", &args, &value, 20_000_000, L6), want);
+        // without a returned count there is nothing to scale
+        assert_eq!(suggest("cad_query", &args, &json!({"ok": true}), 20_000_000, L6), None);
+    }
+
+    #[test]
+    fn query_default_limit() {
+        let args = json!({"file": "a.dwg"});
+        let want = expected("cad_query", json!({"file": "a.dwg", "limit": 80}));
+        assert_eq!(suggest("cad_query", &args, &json!({"ok": true}), 12_582_912, L6), want);
+    }
+
+    #[test]
+    fn query_falls_back_to_include_points() {
+        let args = json!({"file": "a.dwg", "limit": 1, "include_points": true});
+        let want = expected("cad_query", json!({"file": "a.dwg", "limit": 1, "include_points": false}));
+        assert_eq!(suggest("cad_query", &args, &json!({"ok": true}), 2_000_000, L1), want);
+    }
+
+    #[test]
+    fn query_without_narrowing_is_none() {
+        for args in [
+            json!({"file": "a.dwg", "limit": 1}),
+            json!({"file": "a.dwg", "limit": 1, "include_points": false}),
+        ] {
+            assert_eq!(suggest("cad_query", &args, &json!({"ok": true}), 2_000_000, L1), None);
+        }
+    }
+
+    #[test]
+    fn measure_drops_vertices_first() {
+        let ok = json!({"ok": true});
+        for args in [
+            json!({"file": "a.dwg", "loops": true}),
+            json!({"file": "a.dwg", "loops": true, "include_vertices": true, "limit": 500}),
+        ] {
+            let mut arguments = args.clone();
+            arguments["include_vertices"] = json!(false);
+            let want = expected("cad_measure", arguments);
+            assert_eq!(suggest("cad_measure", &args, &ok, 12_582_912, L6), want);
+        }
+    }
+
+    #[test]
+    fn measure_scales_limit_after_vertices() {
+        let ok = json!({"ok": true});
+        let args = json!({"file": "a.dwg", "loops": true, "include_vertices": false});
+        let want = expected(
+            "cad_measure",
+            json!({"file": "a.dwg", "loops": true, "include_vertices": false, "limit": 80}),
+        );
+        assert_eq!(suggest("cad_measure", &args, &ok, 12_582_912, L6), want);
+        let args = json!({"file": "a.dwg", "instances": true});
+        let want = expected("cad_measure", json!({"file": "a.dwg", "instances": true, "limit": 80}));
+        assert_eq!(suggest("cad_measure", &args, &ok, 12_582_912, L6), want);
+    }
+
+    #[test]
+    fn measure_plain_is_none() {
+        let ok = json!({"ok": true});
+        for args in [json!({"file": "a.dwg"}), json!({"file": "a.dwg", "loops": false, "limit": 500})] {
+            assert_eq!(suggest("cad_measure", &args, &ok, 12_582_912, L6), None);
+        }
+    }
+
+    #[test]
+    fn audit_picks_first_layout() {
+        let value = json!({
+            "ok": true,
+            "layouts_data": [{"active_layout": "Model"}, {"active_layout": "Sheet1"}],
+        });
+        for layout in ["all", "ALL"] {
+            let args = json!({"file": "a.dwg", "layout": layout, "max_anomalies": 10});
+            let want =
+                expected("cad_audit", json!({"file": "a.dwg", "layout": "Model", "max_anomalies": 10}));
+            assert_eq!(suggest("cad_audit", &args, &value, 10_000_000, L6), want);
+        }
+    }
+
+    #[test]
+    fn audit_scales_max_anomalies() {
+        let ok = json!({"ok": true});
+        let args = json!({"file": "a.dwg"});
+        let want = expected("cad_audit", json!({"file": "a.dwg", "max_anomalies": 75}));
+        assert_eq!(suggest("cad_audit", &args, &ok, 10_000_000, L6), want);
+    }
+
+    #[test]
+    fn audit_project_graph_is_none() {
+        let graph = json!({"ok": true, "mode": "project_graph"});
+        assert_eq!(suggest("cad_audit", &json!({"file": "dir"}), &graph, 10_000_000, L6), None);
+        let ok = json!({"ok": true});
+        assert_eq!(suggest("cad_audit", &json!({"file": "set.dst"}), &ok, 10_000_000, L6), None);
+    }
+
+    #[test]
+    fn diff_render_and_legacy_are_none() {
+        let args = json!({"file": "a.dwg", "file_a": "a.dwg", "file_b": "b.dwg", "out": "o.jpg", "limit": 0});
+        let value = json!({"ok": true, "returned": 5000});
+        for tool in ["cad_diff", "cad_render", "cad_crop", "cad_stats", "cad_loops", "cad_search"] {
+            assert_eq!(output_too_large_call(tool, &args, &value, 20_000_000, L6, true), None, "{tool}");
+        }
+    }
+
+    #[test]
+    fn arguments_keep_other_keys_and_order() {
+        let args = json!({"file": "f", "limit": 0, "offset": 10});
+        let value = json!({"ok": true, "returned": 5000});
+        let call = suggest("cad_query", &args, &value, 20_000_000, L6).expect("a narrower call");
+        assert_eq!(keys(&call), ["tool", "arguments"]);
+        assert_eq!(keys(&call["arguments"]), ["file", "limit", "offset"]);
+        assert_eq!(call["arguments"], json!({"file": "f", "limit": 1258, "offset": 10}));
+        // arguments that are not an object count as empty
+        let call = suggest("cad_audit", &json!(null), &json!({"ok": true}), 10_000_000, L6);
+        assert_eq!(call, expected("cad_audit", json!({"max_anomalies": 75})));
     }
 }

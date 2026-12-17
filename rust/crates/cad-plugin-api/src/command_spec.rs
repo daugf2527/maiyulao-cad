@@ -8,6 +8,7 @@
 //! introspection and MCP `inputSchema`.
 
 use crate::elicitation::VerbKind;
+use crate::reason_codes::{ALL, REASON_CODES_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -988,7 +989,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "doc_id", "active_layout", "bbox", "sheet_bbox", "title_block", "design_notes",
             "native_tables", "grid_tables", "frames", "texts", "dims", "geodata",
-            "xref_status", "needs_oda_fallback", "elicitation",
+            "xref_status", "needs_oda_fallback", "elicitation", "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad inspect drawing.dwg --json",
@@ -1007,7 +1008,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "ok", "doc_id", "active_layout", "units", "total", "offset", "returned",
             "truncated", "next_offset", "snapshot_version", "entities", "hits", "instances", "matches", "elicitation",
             "missing_shx_fonts", "depth_truncated_count", "cycle_refs_count", "invalid_entities_skipped",
-            "occluded_entities_count", "degraded", "degraded_reasons", "query", "hit_count", "returned_hits",
+            "occluded_entities_count", "degraded", "degraded_reasons", "degraded_hints", "query", "hit_count", "returned_hits",
             "dynamic_blocks", "multi_layout", "layout_count",
         ],
         examples: &[
@@ -1027,6 +1028,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "ok", "doc_id", "active_layout", "ucs_deg", "total_visible_entities", "total_inserts",
             "total_linear_length", "total_closed_area", "by_block", "by_layer",
             "total_net_area", "total_net_area_m2", "loops", "instances", "elicitation",
+            "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json",
@@ -1043,6 +1045,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "doc_id", "out_path", "width", "height", "size_kb", "layout", "bbox",
             "total_pages", "elements_written", "tile_count", "labels_json", "elicitation",
+            "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad render drawing.dwg -o overview.jpg --grid --max-px 1200 --max-kb 100 --json",
@@ -1060,7 +1063,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "doc_id", "domain", "active_layout", "total_dims", "dim_anomalies",
             "leader_bindings", "total_net_area_cad", "area_checks", "health",
-            "standards_violations", "elicitation",
+            "standards_violations", "elicitation", "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad audit drawing.dwg --domain aec --with-axes --json",
@@ -1077,7 +1080,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         json_output_keys: &[
             "ok", "doc_id", "layout", "total_a", "total_b", "unchanged", "added",
             "removed", "modified", "changes", "redline_pdf", "redline_jpg",
-            "alignment", "elicitation",
+            "alignment", "elicitation", "degraded_hints",
         ],
         examples: &[
             "maiyulao-cad diff v1.dwg v2.dwg -o redline.jpg --auto-align --json",
@@ -1095,6 +1098,7 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
             "annotations_added", "audit_anomalies_added", "elicitation",
             "input_snapshot_version", "changes", "scope", "associations_updated",
             "mode", "out_path", "format", "units", "entities_created", "blocks_created", "layers_created", "dimension_styles_created", "layouts_created", "viewports_created", "readback_verified",
+            "executed",
         ],
         examples: &[
             "maiyulao-cad annotate --create plan.json -o plan.dwg --json",
@@ -1149,7 +1153,7 @@ static CLI_META_SPECS: &[CommandSpec] = &[
         args: SCHEMA_ARGS,
         json_output_keys: &[
             "ok", "tool", "version", "commands", "legacy_aliases",
-            "agent_invariants", "exit_codes",
+            "agent_invariants", "reason_codes", "exit_codes",
         ],
         examples: &[
             "maiyulao-cad schema",
@@ -1660,6 +1664,17 @@ pub fn generate_cli_schema_json() -> Value {
         .chain(CLI_META_SPECS.iter())
         .map(CommandSpec::to_cli_summary_json)
         .collect();
+    // Every `degraded_hints[].reason_code`, in registry order.
+    let codes: Vec<Value> = ALL
+        .iter()
+        .map(|code| {
+            json!({
+                "code": code.as_str(),
+                "family": code.family().as_str(),
+                "message": code.message(),
+            })
+        })
+        .collect();
     json!({
         "ok": true,
         "tool": "maiyulao-cad",
@@ -1670,6 +1685,10 @@ pub fn generate_cli_schema_json() -> Value {
         "commands": commands,
         "legacy_aliases": LEGACY_CLI_ALIASES,
         "agent_invariants": AGENT_INVARIANTS,
+        "reason_codes": {
+            "version": REASON_CODES_VERSION,
+            "codes": codes,
+        },
         "exit_codes": {
             "0": "Success",
             "1": "Runtime, I/O, format, or parse error",

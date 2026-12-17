@@ -2476,6 +2476,8 @@ pub struct InspectOutput {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_hints: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibrated_scale: Option<CalibratedScale>,
     pub warning_counts: BTreeMap<String, usize>,

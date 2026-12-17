@@ -2846,7 +2846,7 @@ fn run() -> Result<(), String> {
                 }
             } else {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
-                let (res, frames_out) = inspect_for_output(
+                let (mut res, frames_out) = inspect_for_output(
                     &file, &cached, &layout, !no_rotate, include_occluded,
                     fields.as_deref(), include_entities,
                 )?;
@@ -2933,6 +2933,11 @@ fn run() -> Result<(), String> {
                 maybe_trim_heap(100_000);
                 if json {
                     if full && fields.is_none() && !include_entities && budget_tokens.is_none() {
+                        // The typed streaming output bypasses attach_agent_fields, so its hints
+                        // come from the final reasons here; the Value path leaves the field empty.
+                        res.degraded_hints = _rust_core::agent_hints::degraded_hints(
+                            &res.degraded_reasons.iter().cloned().map(Value::String).collect::<Vec<_>>(),
+                        );
                         print_inspect_full_streaming(
                             &res,
                             preview_out.as_ref(),
@@ -5359,6 +5364,7 @@ mod tests {
             oda_fallback_reason: None,
             degraded: false,
             degraded_reasons: Vec::new(),
+            degraded_hints: Vec::new(),
             calibrated_scale: None,
             warning_counts: std::collections::BTreeMap::new(),
             warning_samples: std::collections::BTreeMap::new(),

@@ -12,7 +12,7 @@
 //! 不变量（不要求非空）。
 //! 不使用 --context / --save-context；原因串可能内嵌临时目录路径，断言消息只输出原因串 '(' 之前的部分，
 //! CLI 与 MCP 的错误文本以 <tmp> 占位临时目录后再输出。
-use cad_plugin_api::reason_codes::{classify, ReasonCode};
+use cad_plugin_api::reason_codes::{classify, ReasonCode, ALL, REASON_CODES_VERSION};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -635,4 +635,137 @@ fn public_samples_keep_hint_invariants() {
         }
     }
     session.finish();
+}
+
+/// 原因串数组中每条的 stem（断言消息用，不输出括号内可能含临时路径的参数）
+fn reason_stems(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .map(|reasons| reasons.iter().map(|r| stem(r.as_str().unwrap_or_default())).collect())
+        .unwrap_or_default()
+}
+
+/// CLI 流式完整输出（inspect --full --json，不带 --fields / --include-entities / --budget-tokens）是类型化结构、
+/// 不经 attach_agent_fields（blocked 宿主）：内层 inspect 对象满足 check_hints 不变量且检查到的原因 ≥ 1；复制内层
+/// 对象后以其自身 doc_id 调用 attach_agent_fields，序列化逐字节不变；包络根（顶层对象）没有 degraded_hints；内层
+/// degraded_reasons 与 degraded_hints 分别等于 Value 路径（同一宿主 CLI 非流式 inspect --json 的内层 inspect 对象、
+/// MCP cad_inspect {file} 的根对象）的对应值
+#[test]
+fn inspect_full_streaming_carries_hints() {
+    let tmp = hermetic_tempdir();
+    let root = tmp.path();
+    let [(_, blocked), _] = stage_synthetic(root);
+    let file = path_str(&blocked);
+
+    let streamed = cli_json("cli inspect --full", &["inspect", file, "--full", "--json"], root);
+    let envelope = streamed
+        .as_object()
+        .expect("cli inspect --full: result is not an object");
+    assert!(!envelope.contains_key("ok"), "cli inspect --full: the envelope root has ok");
+    assert!(
+        !envelope.contains_key("degraded_hints"),
+        "cli inspect --full: the envelope root carries degraded_hints"
+    );
+    assert!(envelope.contains_key("inspect"), "cli inspect --full: no inner inspect object");
+    let inner = &streamed["inspect"];
+    let tag = "cli inspect --full .inspect";
+    assert!(check_hints(tag, inner) >= 1, "{tag}: no degraded_reasons checked");
+    let mut copy = inner.clone();
+    _rust_core::doc_identity::attach_agent_fields(&mut copy, inner.get("doc_id").and_then(Value::as_str));
+    let after = serde_json::to_string(&copy).expect("serialize copy");
+    let before = serde_json::to_string(inner).expect("serialize inner inspect object");
+    assert!(after == before, "{tag}: attach_agent_fields is not a fixed point of the streaming output");
+
+    let plain = cli_json("cli inspect", &["inspect", file, "--json"], root);
+    let mut session = McpSession::spawn(root);
+    session.initialize();
+    let mcp = session.call_tool(1, "cad_inspect", json!({"file": file}));
+    session.finish();
+    for (other_tag, other) in [("cli inspect --json .inspect", &plain["inspect"]), ("mcp cad_inspect", &mcp)] {
+        let obj = other
+            .as_object()
+            .unwrap_or_else(|| panic!("{other_tag}: result is not an object"));
+        for key in ["degraded_reasons", "degraded_hints"] {
+            assert!(obj.contains_key(key), "{other_tag}: no {key}");
+        }
+        assert!(
+            obj["degraded_reasons"] == inner["degraded_reasons"],
+            "{other_tag}: degraded_reasons {:?} differ from the streaming output {:?}",
+            reason_stems(&obj["degraded_reasons"]),
+            reason_stems(&inner["degraded_reasons"])
+        );
+        assert_eq!(
+            obj["degraded_hints"], inner["degraded_hints"],
+            "{other_tag}: degraded_hints differ from the streaming output"
+        );
+    }
+}
+
+/// 对象的键（按输出顺序）
+fn object_keys<'a>(tag: &str, v: &'a Value) -> Vec<&'a str> {
+    v.as_object()
+        .unwrap_or_else(|| panic!("{tag}: not a JSON object"))
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// `schema --json`：顶层键序中 reason_codes 紧跟 agent_invariants（其余键名与顺序不变）；reason_codes 只有
+/// version 与 codes，version 等于注册表版本，codes 与注册表 ALL 等长且逐项相等（键序 code, family, message）；
+/// `schema query|inspect --json` 的 json_output_keys 含 degraded_hints，`schema annotate --json` 含 executed，
+/// `schema schema --json` 含 reason_codes
+#[test]
+fn schema_lists_reason_codes() {
+    let tmp = hermetic_tempdir();
+    let root = tmp.path();
+    let top = cli_json("cli schema --json", &["schema", "--json"], root);
+    assert_eq!(
+        object_keys("schema --json", &top),
+        [
+            "ok",
+            "tool",
+            "version",
+            "runtime",
+            "single_source_of_truth",
+            "global_flags",
+            "commands",
+            "legacy_aliases",
+            "agent_invariants",
+            "reason_codes",
+            "exit_codes",
+        ],
+        "schema --json top-level keys"
+    );
+    let section = &top["reason_codes"];
+    assert_eq!(object_keys("reason_codes", section), ["version", "codes"], "reason_codes keys");
+    assert_eq!(section["version"], REASON_CODES_VERSION, "reason_codes.version");
+    let codes = section["codes"].as_array().expect("reason_codes.codes is an array");
+    assert_eq!(codes.len(), ALL.len(), "one entry per registry code");
+    for (i, (entry, code)) in codes.iter().zip(ALL).enumerate() {
+        let tag = format!("reason_codes.codes[{i}]");
+        assert_eq!(object_keys(&tag, entry), ["code", "family", "message"], "{tag} keys");
+        let expected = json!({
+            "code": code.as_str(),
+            "family": code.family().as_str(),
+            "message": code.message(),
+        });
+        assert_eq!(entry, &expected, "{tag}");
+    }
+
+    for (command, key) in [
+        ("query", "degraded_hints"),
+        ("inspect", "degraded_hints"),
+        ("annotate", "executed"),
+        ("schema", "reason_codes"),
+    ] {
+        let tag = format!("schema {command} --json");
+        let detail = cli_json(&tag, &["schema", command, "--json"], root);
+        assert!(
+            detail.as_object().is_some_and(|obj| obj.contains_key("json_output_keys")),
+            "{tag}: no json_output_keys"
+        );
+        let keys = detail["json_output_keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{tag}: json_output_keys is not an array"));
+        assert!(keys.contains(&json!(key)), "{tag}: json_output_keys lacks {key}");
+    }
 }
