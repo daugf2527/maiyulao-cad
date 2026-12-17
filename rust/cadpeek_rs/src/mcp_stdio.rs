@@ -2230,168 +2230,173 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
             }
         }
         v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        crate::doc_identity::attach_agent_fields(&mut val, None);
         return Ok(val);
     }
 
-    let domain = v7_bridge::resolve_audit_domain(raw_domain, &pack);
-    let mut layers = opt_string_list(args, "layers");
-    if layers.is_empty() {
-        layers = opt_string_list(args, "layer");
-    }
+    crate::with_request_snapshot(file, || -> Result<Value, String> {
+        let domain = v7_bridge::resolve_audit_domain(raw_domain, &pack);
+        let mut layers = opt_string_list(args, "layers");
+        if layers.is_empty() {
+            layers = opt_string_list(args, "layer");
+        }
 
-    if layout.eq_ignore_ascii_case("all") {
-        let layout_names = list_target_layouts_for_all_file(file)?;
-        let mut layouts_data = Vec::with_capacity(layout_names.len());
-        let mut total_dims = 0usize;
-        let mut total_anomalies = 0usize;
-        for lay in &layout_names {
-            let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
-                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-            let (res, health) =
-                audit_with_health(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
-            let health_val = serde_json::to_value(&health)
-                .map_err(|e| format!("Failed serializing health result: {e}"))?;
-            total_dims += res.total_dims;
-            total_anomalies += res.dim_anomalies.len();
-            let mut val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing audit result: {e}"))?;
-            let mut aec_grid = None;
-            if let Some(obj) = val.as_object_mut() {
-                let (dim_anomalies_total, dim_anomalies_truncated) =
-                    truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
-                obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
-                obj.insert(
-                    "dim_anomalies_truncated".into(),
-                    json!(dim_anomalies_truncated),
-                );
-                obj.insert("domain".into(), json!(domain));
-                obj.insert("health".into(), health_val);
-                aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
-                    obj, file, lay, !no_rotate, domain, bbox_filter, &layers,
-                )?;
+        if layout.eq_ignore_ascii_case("all") {
+            let layout_names = list_target_layouts_for_all_file(file)?;
+            let mut layouts_data = Vec::with_capacity(layout_names.len());
+            let mut total_dims = 0usize;
+            let mut total_anomalies = 0usize;
+            for lay in &layout_names {
+                let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, lay, !no_rotate, true)?
+                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+                let (res, health) =
+                    audit_with_health(file, lay, !no_rotate, bbox_filter, &layers, gap_tol)?;
+                let health_val = serde_json::to_value(&health)
+                    .map_err(|e| format!("Failed serializing health result: {e}"))?;
+                total_dims += res.total_dims;
+                total_anomalies += res.dim_anomalies.len();
+                let mut val = serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+                let mut aec_grid = None;
+                if let Some(obj) = val.as_object_mut() {
+                    let (dim_anomalies_total, dim_anomalies_truncated) =
+                        truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
+                    obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
+                    obj.insert(
+                        "dim_anomalies_truncated".into(),
+                        json!(dim_anomalies_truncated),
+                    );
+                    obj.insert("domain".into(), json!(domain));
+                    obj.insert("health".into(), health_val);
+                    aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
+                        obj, file, lay, !no_rotate, domain, bbox_filter, &layers,
+                    )?;
+                }
+                if with_axes {
+                    if let Some(ref grid) = aec_grid {
+                        attach_axis_locations_with_grid(&mut val, grid);
+                    } else {
+                        attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+                    }
+                }
+                layouts_data.push(val);
             }
-            if with_axes {
-                if let Some(ref grid) = aec_grid {
-                    attach_axis_locations_with_grid(&mut val, grid);
-                } else {
-                    attach_axis_locations_to_json(&mut val, file, lay, !no_rotate)?;
+            let mut out_val = json!({
+                "ok": true,
+                "multi_layout": true,
+                "active_layout": "all",
+                "layout_count": layouts_data.len(),
+                "domain": domain,
+                "total_dims": total_dims,
+                "dim_anomalies_total": total_anomalies,
+                "layouts_data": layouts_data,
+            });
+            if let Ok(cached) = load_cad_doc_cached(file) {
+                let snap = out_val.clone();
+                if let Some(obj) = out_val.as_object_mut() {
+                    v7_bridge::attach_audit_native_enrichments_with_plugin(
+                        obj,
+                        &cached.doc,
+                        Some(Path::new(file)),
+                        standards,
+                        layer_state,
+                        lisp_expr,
+                        accore_plugin,
+                    )?;
+                    v7_bridge::attach_elicitation_and_context(
+                        obj,
+                        VerbKind::Audit,
+                        &cached.doc,
+                        Some(&snap),
+                        None,
+                        source_file.as_deref(),
+                        &pack,
+                        None,
+                    );
                 }
             }
-            layouts_data.push(val);
+            v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut out_val))?;
+            crate::doc_identity::attach_agent_fields(&mut out_val, crate::request_doc_id_or_derive(file).as_deref());
+            return Ok(out_val);
         }
-        let mut out_val = json!({
-            "ok": true,
-            "multi_layout": true,
-            "active_layout": "all",
-            "layout_count": layouts_data.len(),
-            "domain": domain,
-            "total_dims": total_dims,
-            "dim_anomalies_total": total_anomalies,
-            "layouts_data": layouts_data,
-        });
-        if let Ok(cached) = load_cad_doc_cached(file) {
-            let snap = out_val.clone();
-            if let Some(obj) = out_val.as_object_mut() {
-                v7_bridge::attach_audit_native_enrichments_with_plugin(
-                    obj,
-                    &cached.doc,
-                    Some(Path::new(file)),
-                    standards,
-                    layer_state,
-                    lisp_expr,
-                    accore_plugin,
-                )?;
-                v7_bridge::attach_elicitation_and_context(
-                    obj,
-                    VerbKind::Audit,
-                    &cached.doc,
-                    Some(&snap),
-                    None,
-                    source_file.as_deref(),
-                    &pack,
-                    None,
-                );
+
+        let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
+            let cached = load_cad_doc_cached(file)?;
+            let ls = crate::build_layer_states(&cached.doc);
+            crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
+        } else {
+            layout.to_string()
+        };
+        let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
+            .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+
+        let (res, health) =
+            audit_with_health(file, layout, !no_rotate, bbox_filter, &layers, gap_tol)?;
+        let eff_audit_layout = res.active_layout.as_str();
+        let health_val = serde_json::to_value(&health)
+            .map_err(|e| format!("Failed serializing health result: {e}"))?;
+
+        let mut val = serde_json::to_value(&res)
+            .map_err(|e| format!("Failed serializing audit result: {e}"))?;
+        let mut aec_grid = None;
+        if let Some(obj) = val.as_object_mut() {
+            let (dim_anomalies_total, dim_anomalies_truncated) =
+                truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
+            obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
+            obj.insert(
+                "dim_anomalies_truncated".into(),
+                json!(dim_anomalies_truncated),
+            );
+            obj.insert("domain".into(), json!(domain));
+            obj.insert("health".into(), health_val);
+            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
+                obj,
+                file,
+                eff_audit_layout,
+                !no_rotate,
+                domain,
+                bbox_filter,
+                &layers,
+            )?;
+            let cached = load_cad_doc_cached(file)?;
+            v7_bridge::attach_audit_native_enrichments_with_plugin(
+                obj,
+                &cached.doc,
+                Some(Path::new(file)),
+                standards,
+                layer_state,
+                lisp_expr,
+                accore_plugin,
+            )?;
+            let snap = Value::Object(obj.clone());
+            v7_bridge::attach_elicitation_and_context(
+                obj,
+                VerbKind::Audit,
+                &cached.doc,
+                Some(&snap),
+                None,
+                source_file.as_deref(),
+                &pack,
+                None,
+            );
+        }
+        if with_axes {
+            if let Some(ref grid) = aec_grid {
+                attach_axis_locations_with_grid(&mut val, grid);
+            } else {
+                attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
             }
         }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut out_val))?;
-        return Ok(out_val);
-    }
-
-    let norm_layout: String = if layout.eq_ignore_ascii_case("auto") {
-        let cached = load_cad_doc_cached(file)?;
-        let ls = crate::build_layer_states(&cached.doc);
-        crate::resolve_measure_layout_with_reason(&cached.doc, layout, &ls)?.0
-    } else {
-        layout.to_string()
-    };
-    let bbox_filter = resolve_bbox_or_norm_cached_opts(args, file, &norm_layout, !no_rotate, true)?
-        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-
-    let (res, health) =
-        audit_with_health(file, layout, !no_rotate, bbox_filter, &layers, gap_tol)?;
-    let eff_audit_layout = res.active_layout.as_str();
-    let health_val = serde_json::to_value(&health)
-        .map_err(|e| format!("Failed serializing health result: {e}"))?;
-
-    let mut val = serde_json::to_value(&res)
-        .map_err(|e| format!("Failed serializing audit result: {e}"))?;
-    let mut aec_grid = None;
-    if let Some(obj) = val.as_object_mut() {
-        let (dim_anomalies_total, dim_anomalies_truncated) =
-            truncate_json_array(obj.get_mut("dim_anomalies"), max_anomalies);
-        obj.insert("dim_anomalies_total".into(), json!(dim_anomalies_total));
-        obj.insert(
-            "dim_anomalies_truncated".into(),
-            json!(dim_anomalies_truncated),
-        );
-        obj.insert("domain".into(), json!(domain));
-        obj.insert("health".into(), health_val);
-        aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
-            obj,
-            file,
-            eff_audit_layout,
-            !no_rotate,
-            domain,
-            bbox_filter,
-            &layers,
-        )?;
-        let cached = load_cad_doc_cached(file)?;
-        v7_bridge::attach_audit_native_enrichments_with_plugin(
-            obj,
-            &cached.doc,
-            Some(Path::new(file)),
-            standards,
-            layer_state,
-            lisp_expr,
-            accore_plugin,
-        )?;
-        let snap = Value::Object(obj.clone());
-        v7_bridge::attach_elicitation_and_context(
-            obj,
-            VerbKind::Audit,
-            &cached.doc,
-            Some(&snap),
-            None,
-            source_file.as_deref(),
-            &pack,
-            None,
-        );
-    }
-    if with_axes {
-        if let Some(ref grid) = aec_grid {
-            attach_axis_locations_with_grid(&mut val, grid);
-        } else {
-            attach_axis_locations_to_json(&mut val, file, eff_audit_layout, !no_rotate)?;
+        if opt_bool(args, "line_faces", false) {
+            let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, eff_audit_layout, !no_rotate)?;
+            val["line_faces"] = crate::scene_ir::line_faces::report(
+                &scene, &layers, bbox_filter, &Default::default(),
+            )?;
         }
-    }
-    if opt_bool(args, "line_faces", false) {
-        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, eff_audit_layout, !no_rotate)?;
-        val["line_faces"] = crate::scene_ir::line_faces::report(
-            &scene, &layers, bbox_filter, &Default::default(),
-        )?;
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-    Ok(val)
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
+        Ok(val)
+    })
 }
 
 fn tool_cad_axes(args: &Value) -> Result<Value, String> {

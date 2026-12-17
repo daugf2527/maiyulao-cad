@@ -2,10 +2,10 @@
 //! 文档身份计次 trace（identity.summary）—— CLI / MCP 黑盒测试
 //! 设置 CADPEEK_TRACE_JSONL 后，每个 CLI 命令与每个 MCP tools/call 恰好输出一条 identity.summary，
 //! data 为 12 个固定字段（键序固定）：verb / transport 为字符串，其余 10 个为非负整数。
-//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure / render 的
+//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure / render / audit 的
 //! 每请求单次派生另由计次测试按阈值断言（阈值与口径见各测试注释）。
-//! 同文件还验证 query / measure / render 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
-//! render 与 query 同值、CLI 与 MCP 一致、cursor 绑定，以及写入 doc_id 是每条输出路径的最后一步。
+//! 同文件还验证 query / measure / render / audit 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
+//! render 与 audit 与 query 同值、CLI 与 MCP 一致、cursor 绑定、目录模式根为 null，以及写入 doc_id 是每条输出路径的最后一步。
 //! 每条 summary 都以 println! 打印，`--nocapture` 运行时即为本地计次基线。
 //! 带 trace 的子进程都设置 CADPEEK_VERIFY_CONTENT=1（Linux 上每次读取都做全量哈希，近似 Windows 的计次）。
 //! 样本：公开样本 xref_office 三件复制进临时目录（宿主与两个外参同目录，按相对路径解析）；
@@ -1040,6 +1040,234 @@ fn render_attach_is_final() {
         let tag = format!("{transport} render source");
         assert_attach_is_final(&tag, resp);
         assert_eq!(resp["doc_id"], token.as_str(), "{tag}: closure-free doc_id is the file token");
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 两张无外参的公开样本：目录 audit（项目图）的成员图纸
+const SHEET_SAMPLES: [&str; 2] = [NO_XREF_SAMPLE, "ACadSharp_geoloc.dwg"];
+
+/// 合成闭包的外参子图数 N
+const CLOSURE_CHILDREN: u64 = 1;
+
+/// audit 的子图解析上限 3N，取自文档身份 spike 一节基线表，非身份引入：audit 内嵌 inspect 生成 health，
+/// inspect 每个子图解析 2 次（子图缓存只在单次外参解析内有效）；同一场景键（宿主路径、解析后的具体布局名、
+/// 旋转、外参策略）尚未在会话中由 measure 或 audit 构建过时，场景构建再解析 1 次
+const AUDIT_CHILD_PARSES_SCENE_BUILT: u64 = 3 * CLOSURE_CHILDREN;
+
+/// audit 的子图解析上限 2N，取自文档身份 spike 一节基线表，非身份引入：同一场景键已在会话中由 measure 或
+/// audit 构建过时命中场景缓存，只剩内嵌 inspect 的 2 次
+const AUDIT_CHILD_PARSES_SCENE_CACHED: u64 = 2 * CLOSURE_CHILDREN;
+
+/// 把 SHEET_SAMPLES 复制进 dir，返回该目录（目录 audit 的输入）
+fn stage_sheets(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create sheets dir");
+    for name in SHEET_SAMPLES {
+        stage_public(dir, name);
+    }
+    dir.to_path_buf()
+}
+
+/// 递归收集 value 之下（含 value 自身）所有含 doc_id 键的对象，记为 JSON 指针
+fn objects_with_doc_id(value: &Value, pointer: &str, found: &mut Vec<String>) {
+    match value {
+        Value::Object(obj) => {
+            if obj.contains_key("doc_id") {
+                found.push(pointer.to_owned());
+            }
+            for (key, item) in obj {
+                objects_with_doc_id(item, &format!("{pointer}/{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                objects_with_doc_id(item, &format!("{pointer}/{i}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// audit 计次判据：identity_computes == 1（只计 XrefDependencies::doc_id 的派生次数）、
+/// identity_cold_paths == 0、child_parses ≤ max_child_parses
+fn assert_audit_counts(tag: &str, data: &Value, transport: &str, max_child_parses: u64) {
+    let obj = check_summary(tag, data, "audit", transport);
+    print_summary(tag, obj);
+    assert_eq!(counter(obj, "identity_computes"), 1, "{tag}: identity_computes");
+    assert_eq!(counter(obj, "identity_cold_paths"), 0, "{tag}: identity_cold_paths");
+    assert!(counter(obj, "child_parses") <= max_child_parses, "{tag}: child_parses > {max_child_parses}");
+}
+
+/// audit 响应的顶层 doc_id：xref_office 副本（v2 闭包身份）与无外参公开样本（文件内容 token）上，单布局与
+/// --layout all 两种请求的 CLI --json 与 MCP cad_audit 结果都紧跟 ok，取值等于同一文件 query 的 doc_id，
+/// CLI 与 MCP 相等
+#[test]
+fn audit_doc_id_follows_ok() {
+    let tmp = hermetic_tempdir();
+    let office = stage_xref_office(&tmp.path().join("xref_office"));
+    let plain = stage_public(tmp.path(), NO_XREF_SAMPLE);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mut ids = 1u64..;
+    for (fixture, host) in [("xref_office", &office), (NO_XREF_SAMPLE, &plain)] {
+        let file = path_str(host);
+        let query_id = query_doc_id(file);
+        if host == &office {
+            assert!(is_v2_doc_id(&query_id), "{fixture}: closure doc_id is not v2: {query_id}");
+        } else {
+            assert_eq!(query_id, file_token(host), "{fixture}: closure-free doc_id is the file token");
+        }
+        // (用例, CLI 参数, MCP 参数)
+        let cases = [
+            ("single layout", vec!["audit", file, "--json"], json!({"file": file})),
+            (
+                "all layouts",
+                vec!["audit", file, "--layout", "all", "--json"],
+                json!({"file": file, "layout": "all"}),
+            ),
+        ];
+        for (case, cli_args, arguments) in cases {
+            let cli = cli_json(&cli_args, true);
+            let mcp = session.call_tool(ids.next().expect("request id"), "cad_audit", arguments);
+            let cli_id = doc_id_string(&format!("cli {fixture} audit {case}"), &cli);
+            let mcp_id = doc_id_string(&format!("mcp {fixture} audit {case}"), &mcp);
+            assert_eq!(cli_id, query_id, "cli {fixture} audit {case}: doc_id != query doc_id");
+            assert_eq!(mcp_id, cli_id, "mcp {fixture} audit {case}: doc_id differs from CLI");
+            if case == "all layouts" {
+                for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+                    assert_eq!(
+                        resp.get("multi_layout"),
+                        Some(&json!(true)),
+                        "{transport} {fixture} audit {case}: not the multi-layout result"
+                    );
+                }
+            }
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 目录 audit（项目图）：临时目录放两张无外参公开样本，CLI --json 与 MCP cad_audit 的根对象含 doc_id 键、
+/// 值为 JSON null、紧跟 ok；根对象之外的全部对象（project_graph 及其成员、数组元素）都不含 doc_id 键：
+/// 项目图成员不加 doc_id 键，也不写 null
+#[test]
+fn audit_directory_root_doc_id_is_null() {
+    let tmp = hermetic_tempdir();
+    let sheets = stage_sheets(&tmp.path().join("sheets"));
+    let dir = path_str(&sheets);
+    let cli = cli_json(&["audit", dir, "--json"], true);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mcp = session.call_tool(1, "cad_audit", json!({"file": dir}));
+    for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+        let tag = format!("{transport} audit directory");
+        assert_eq!(doc_id_after_ok(&tag, resp), &Value::Null, "{tag}: root doc_id is not null");
+        let root = resp.as_object().expect("doc_id_after_ok checked an object");
+        assert!(root.contains_key("project_graph"), "{tag}: response has no project_graph");
+        let members = resp["project_graph"]["sheets"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{tag}: project_graph.sheets is not an array"));
+        assert_eq!(members.len(), SHEET_SAMPLES.len(), "{tag}: one project graph member per staged drawing");
+        assert!(members.iter().all(Value::is_object), "{tag}: project graph members are objects");
+        let mut found = Vec::new();
+        for (key, item) in root {
+            objects_with_doc_id(item, &format!("/{key}"), &mut found);
+        }
+        assert!(found.is_empty(), "{tag}: objects below the root carry doc_id: {found:?}");
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// audit 每请求只派生一次文档身份（CADPEEK_VERIFY_CONTENT=1，合成闭包 1 个子图）：CLI 冷请求由场景构建路径
+/// 派生；MCP 会话中先 cad_measure 或先 cad_audit 同一文件、再 cad_audit 时，第二个 audit 命中同一场景键的
+/// 场景缓存；先 cad_query 再 cad_audit 时，query 的场景键布局为 auto，audit 解析为具体布局名，键不同，audit
+/// 重新构建场景（会话首个 audit 同理）。各情形都只派生一次、不走冷路径，子图解析不超过对应上限
+#[test]
+fn audit_identity_counts() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+
+    let summaries = traced_cli(&["audit", file, "--json"], &tmp.path().join("trace-cli.jsonl"));
+    assert_eq!(summaries.len(), 1, "cli audit: expected exactly one identity.summary");
+    assert_audit_counts("cli synthetic audit (cold)", &summaries[0], "cli", AUDIT_CHILD_PARSES_SCENE_BUILT);
+
+    // (会话中先调用的工具, 其参数, 随后 cad_audit 的子图解析上限)
+    let sessions = [
+        ("cad_measure", json!({"file": file}), AUDIT_CHILD_PARSES_SCENE_CACHED),
+        ("cad_audit", json!({"file": file}), AUDIT_CHILD_PARSES_SCENE_CACHED),
+        ("cad_query", json!({"file": file, "limit": 1}), AUDIT_CHILD_PARSES_SCENE_BUILT),
+    ];
+    for (first, arguments, max_child_parses) in sessions {
+        let verb = first.strip_prefix("cad_").expect("core tools are cad_ prefixed");
+        let trace = tmp.path().join(format!("trace-mcp-{verb}-audit.jsonl"));
+        let mut session = McpSession::spawn(&trace);
+        session.initialize();
+        session.call_tool(1, first, arguments);
+        session.call_tool(2, "cad_audit", json!({"file": file}));
+        let summaries = read_summaries(&trace);
+        assert_eq!(summaries.len(), 2, "mcp {verb} then audit: one identity.summary per tools/call");
+        let tag = format!("mcp synthetic {verb} (first call)");
+        if verb == "audit" {
+            assert_audit_counts(&tag, &summaries[0], "mcp", AUDIT_CHILD_PARSES_SCENE_BUILT);
+        } else {
+            print_summary(&tag, check_summary(&tag, &summaries[0], verb, "mcp"));
+        }
+        let tag = format!("mcp synthetic audit after {verb}");
+        assert_audit_counts(&tag, &summaries[1], "mcp", max_child_parses);
+        let rest = session.finish();
+        assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+    }
+}
+
+/// 不动点：合成闭包上单布局与 --layout all 的 audit，以及两张无外参公开样本所在目录的 audit，CLI --json 与
+/// MCP cad_audit 的最终响应各复制一份，以响应自身的 doc_id 再调用一次 attach_agent_fields，序列化逐字节不变，
+/// 且 doc_id 紧跟 ok；单文档响应的 doc_id 等于 query 的 doc_id，目录根 doc_id 为 null
+#[test]
+fn audit_attach_is_final() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let sheets = stage_sheets(&tmp.path().join("sheets"));
+    let dir = path_str(&sheets);
+    let query_id = query_doc_id(file);
+    // (用例, CLI 参数, MCP 参数)
+    let cases = [
+        // 单布局用例走默认领域增强路径（domain 为 core，领域增强不写入任何键）：该路径的 degraded_reasons
+        // 在 audit_with_health 返回的结果中已确定（aec 领域另在领域增强中追加虚拟房间的原因），随后的 native
+        // enrichments、elicitation 与上下文保存只写入其余键，全部在写入 doc_id 之前完成
+        ("single layout", vec!["audit", file, "--json"], json!({"file": file})),
+        (
+            "all layouts",
+            vec!["audit", file, "--layout", "all", "--json"],
+            json!({"file": file, "layout": "all"}),
+        ),
+        ("directory", vec!["audit", dir, "--json"], json!({"file": dir})),
+    ];
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    for (id, (case, cli_args, arguments)) in (1u64..).zip(cases) {
+        let cli = cli_json(&cli_args, true);
+        let mcp = session.call_tool(id, "cad_audit", arguments);
+        for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+            let tag = format!("{transport} audit {case}");
+            assert_attach_is_final(&tag, resp);
+            if case == "directory" {
+                assert_eq!(resp.get("doc_id"), Some(&Value::Null), "{tag}: directory root doc_id is not null");
+            } else {
+                assert_eq!(resp["doc_id"], query_id.as_str(), "{tag}: doc_id != query doc_id");
+            }
+            if case == "single layout" {
+                assert!(
+                    resp.as_object().is_some_and(|obj| obj.contains_key("domain")),
+                    "{tag}: response has no domain"
+                );
+                assert_eq!(resp["domain"], "core", "{tag}: not the default domain enrichment path");
+            }
+        }
     }
     let rest = session.finish();
     assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());

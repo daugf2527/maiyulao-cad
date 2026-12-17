@@ -4286,7 +4286,7 @@ fn run() -> Result<(), String> {
             context,
             save_context,
             json,
-        } => {
+        } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
             if line_faces && (layout.eq_ignore_ascii_case("all") || Path::new(&file).is_dir()
                 || v7_bridge::is_dst_path(Path::new(&file))) {
                 return Err("InvalidArgs: --line-faces requires one drawing and a single layout".into());
@@ -4305,6 +4305,7 @@ fn run() -> Result<(), String> {
                 }
                 v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
                 if json {
+                    attach_agent_fields(&mut val, None);
                     print_json_pretty(&val)?;
                 } else {
                     println!(
@@ -4396,6 +4397,7 @@ fn run() -> Result<(), String> {
                     }
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut out_val))?;
                     if json {
+                        attach_agent_fields(&mut out_val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         print_json_pretty(&out_val)?;
                     } else {
                         println!(
@@ -4502,6 +4504,7 @@ fn run() -> Result<(), String> {
                                 val["line_faces"] = line_faces::report(&scene, &layers, bbox_arr, &Default::default())?;
                             }
                             v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                            attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                             print_json_pretty(&val)?;
                         } else {
                             v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -4569,7 +4572,8 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-        }
+            Ok(())
+        })?,
         Commands::Diff {
             file_a,
             file_b,
