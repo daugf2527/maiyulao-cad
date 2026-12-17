@@ -417,16 +417,13 @@ fn trace_summary_emitted_once_per_cli_request() {
     assert_eq!(rows.len(), 2 * VERBS.len(), "one summary per fixture and verb");
 }
 
-/// 外参子图确有计入：除 diff 外的 5 个读动词在两个样本上 child_parses ≥ 1 且 host_hashes ≥ 1
-/// （diff 当前不派生文档身份，只校验字段齐全，已由 cli_matrix 完成）
+/// 外参子图确有计入：6 个读动词在两个样本上 child_parses ≥ 1 且 host_hashes ≥ 1。
+/// diff 的 file_b 是带外参的宿主（cli_args 让宿主与自身比较），diff 为求 file_b 的闭包身份解析其外参子图
 #[test]
 fn trace_counts_cover_xref_children() {
     let tmp = hermetic_tempdir();
     let mut checked = 0;
     for (fixture, verb, data) in cli_matrix(tmp.path()) {
-        if verb == "diff" {
-            continue;
-        }
         let tag = format!("cli {fixture} {verb}");
         let child_parses = data["child_parses"].as_u64();
         let host_hashes = data["host_hashes"].as_u64();
@@ -434,7 +431,7 @@ fn trace_counts_cover_xref_children() {
         assert!(host_hashes.is_some_and(|n| n >= 1), "{tag}: host_hashes = {host_hashes:?}");
         checked += 1;
     }
-    assert_eq!(checked, 2 * (VERBS.len() - 1), "every non-diff verb on both fixtures");
+    assert_eq!(checked, 2 * VERBS.len(), "every verb on both fixtures");
 }
 
 /// 每个 MCP tools/call 恰好输出一条 identity.summary：每个样本一个会话，依次调用 6 个核心读工具后，
