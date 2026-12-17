@@ -1809,6 +1809,7 @@ fn finalize_render_json(
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
     let Some((source_file, pack, save_context)) = v7_ctx else {
+        attach_agent_fields(val, _rust_core::request_doc_id_or_derive(file).as_deref());
         return Ok(());
     };
     let saved_path = if save_context {
@@ -1820,6 +1821,7 @@ fn finalize_render_json(
     if let Ok(cached) = load_cad_doc_cached(file) {
         v7_bridge::enrich_response(val, VerbKind::Render, &cached.doc, false, eff_source, pack);
     }
+    attach_agent_fields(val, _rust_core::request_doc_id_or_derive(file).as_deref());
     Ok(())
 }
 
@@ -3829,7 +3831,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         })?,
-        Commands::Render(boxed) => {
+        Commands::Render(boxed) => _rust_core::with_request_snapshot(&boxed.file.clone(), || -> Result<(), String> {
             let RenderArgs {
                 file,
                 source,
@@ -3865,7 +3867,9 @@ fn run() -> Result<(), String> {
             } = *boxed;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
-                return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?);
+                let mut val = run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?;
+                attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
+                return print_json_pretty(&val);
             }
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
@@ -4034,7 +4038,8 @@ fn run() -> Result<(), String> {
             if !json && save_context {
                 v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?;
             }
-        }
+            Ok(())
+        })?,
         Commands::Loops {
             file,
             layout,

@@ -2005,129 +2005,133 @@ fn tool_cad_pdf(args: &Value) -> Result<Value, String> {
 
 fn tool_cad_render(args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
     let file = req_str(args, "file")?;
-    if args.get("source").is_some() {
-        let result = source_action(args, crate::scene_ir::source::Action::Render {
-            out: req_str(args,"out")?, max_px: opt_u32(args,"max_px",1200),
-        })?;
-        return Ok((result,None));
-    }
-    let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
-    let save_context = opt_bool(args, "save_context", false);
-    let (source_file, pack) =
-        v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
-    let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+    crate::with_request_snapshot(file, || -> Result<(Value, Option<Vec<u8>>), String> {
+        if args.get("source").is_some() {
+            let mut result = source_action(args, crate::scene_ir::source::Action::Render {
+                out: req_str(args,"out")?, max_px: opt_u32(args,"max_px",1200),
+            })?;
+            crate::doc_identity::attach_agent_fields(&mut result, crate::request_doc_id_or_derive(file).as_deref());
+            return Ok((result,None));
+        }
+        let context_arg = v7_bridge::extract_mcp_context_arg(args)?;
+        let save_context = opt_bool(args, "save_context", false);
+        let (source_file, pack) =
+            v7_bridge::resolve_rule_pack_readonly(Path::new(file), context_arg.as_deref())?;
+        let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
-    let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
-        let out = req_str(args, "out")?;
-        let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
-        (
-            serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
-            None,
-        )
-    } else if opt_bool(args, "tiles", false) {
-        let out_dir = opt_str(args, "out")
-            .or_else(|| opt_str(args, "out_dir"))
-            .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
-        (run_tile_tool_with_out(args, out_dir)?, None)
-    } else if let Some(export_cad_dir) = opt_str(args, "export_cad_dir") {
-        let layout = opt_str(args, "layout").unwrap_or("auto");
-        let no_rotate = opt_bool(args, "no_rotate", false);
-        let split_frames = opt_bool(args, "split_frames", false);
-        let out = opt_str(args, "out");
-        let out_is_pdf = out
-            .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-            .map(|e| e.eq_ignore_ascii_case("pdf"))
-            .unwrap_or(false);
-        let exp_dir = opt_str(args, "export_dir")
-            .or_else(|| if split_frames && !out_is_pdf { out } else { None });
-        let exp_pdf = opt_str(args, "export_pdf")
-            .or_else(|| if out_is_pdf { out } else { None });
-        let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
-        let theme = opt_str(args, "theme").unwrap_or("color");
-        let max_px = opt_u32(args, "max_px", 1200).clamp(8, 4096);
-        let max_kb = opt_usize(args, "max_kb", 100);
-        let ctb = opt_str(args, "ctb");
-        let font = opt_str(args, "font");
-        let grid = opt_bool(args, "grid", false);
-        let res = export_frames_unified_with_cad_rs(
-            file,
-            layout,
-            !no_rotate,
-            exp_dir,
-            exp_pdf,
-            Some(export_cad_dir),
-            cad_format,
-            theme,
-            max_px,
-            max_kb,
-            ctb,
-            font,
-            grid,
-        )?;
-        (
-            serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
-            None,
-        )
-    } else {
-        let out = req_str(args, "out")?;
-        let ext = Path::new(out)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        match ext.as_deref() {
-            Some("pdf") | Some("svg") | Some("glb") if opt_str(args, "format").is_some() => {
-                return Err(
-                    "InvalidFormat: 'format' (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
-                        .to_string(),
-                );
-            }
-            Some("glb") => {
-                let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
-                let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
-                let res = crate::rich_ir::explode_bridge::export_document_glb_file(
-                    file,
-                    out,
-                    chord_tol,
-                    close_gaps,
-                )?;
-                (
-                    serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
-                    None,
-                )
-            }
-            Some("pdf") => (tool_cad_pdf(args)?, None),
-            Some("svg") => (tool_cad_svg(args)?, None),
-            _ => {
-                // Honor an explicit raster format: rewrite the output
-                // extension so it matches the encoded bytes instead of
-                // silently ignoring `format`.
-                match opt_str(args, "format") {
-                    Some(_) if opt_bool(args, "split_frames", false) => {
-                        return Err(
-                            "InvalidFormat: 'format' does not apply to split_frames output (per-frame JPEG/PDF); omit it"
-                                .to_string(),
-                        );
+        let (mut val, img_bytes) = if opt_bool(args, "preview", false) {
+            let out = req_str(args, "out")?;
+            let res = crate::rich_ir::explode_bridge::extract_dwg_preview_file(file, out)?;
+            (
+                serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+                None,
+            )
+        } else if opt_bool(args, "tiles", false) {
+            let out_dir = opt_str(args, "out")
+                .or_else(|| opt_str(args, "out_dir"))
+                .ok_or_else(|| "InvalidArgs: missing required string argument 'out'".to_string())?;
+            (run_tile_tool_with_out(args, out_dir)?, None)
+        } else if let Some(export_cad_dir) = opt_str(args, "export_cad_dir") {
+            let layout = opt_str(args, "layout").unwrap_or("auto");
+            let no_rotate = opt_bool(args, "no_rotate", false);
+            let split_frames = opt_bool(args, "split_frames", false);
+            let out = opt_str(args, "out");
+            let out_is_pdf = out
+                .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false);
+            let exp_dir = opt_str(args, "export_dir")
+                .or_else(|| if split_frames && !out_is_pdf { out } else { None });
+            let exp_pdf = opt_str(args, "export_pdf")
+                .or_else(|| if out_is_pdf { out } else { None });
+            let cad_format = opt_str(args, "cad_format").unwrap_or("dwg");
+            let theme = opt_str(args, "theme").unwrap_or("color");
+            let max_px = opt_u32(args, "max_px", 1200).clamp(8, 4096);
+            let max_kb = opt_usize(args, "max_kb", 100);
+            let ctb = opt_str(args, "ctb");
+            let font = opt_str(args, "font");
+            let grid = opt_bool(args, "grid", false);
+            let res = export_frames_unified_with_cad_rs(
+                file,
+                layout,
+                !no_rotate,
+                exp_dir,
+                exp_pdf,
+                Some(export_cad_dir),
+                cad_format,
+                theme,
+                max_px,
+                max_kb,
+                ctb,
+                font,
+                grid,
+            )?;
+            (
+                serde_json::to_value(&res)
+                    .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?,
+                None,
+            )
+        } else {
+            let out = req_str(args, "out")?;
+            let ext = Path::new(out)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            match ext.as_deref() {
+                Some("pdf") | Some("svg") | Some("glb") if opt_str(args, "format").is_some() => {
+                    return Err(
+                        "InvalidFormat: 'format' (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
+                            .to_string(),
+                    );
+                }
+                Some("glb") => {
+                    let chord_tol = args.get("chord_tol").and_then(|v| v.as_f64());
+                    let close_gaps = args.get("close_gaps").and_then(|v| v.as_f64());
+                    let res = crate::rich_ir::explode_bridge::export_document_glb_file(
+                        file,
+                        out,
+                        chord_tol,
+                        close_gaps,
+                    )?;
+                    (
+                        serde_json::to_value(&res).map_err(|e| format!("SerializeError: {e}"))?,
+                        None,
+                    )
+                }
+                Some("pdf") => (tool_cad_pdf(args)?, None),
+                Some("svg") => (tool_cad_svg(args)?, None),
+                _ => {
+                    // Honor an explicit raster format: rewrite the output
+                    // extension so it matches the encoded bytes instead of
+                    // silently ignoring `format`.
+                    match opt_str(args, "format") {
+                        Some(_) if opt_bool(args, "split_frames", false) => {
+                            return Err(
+                                "InvalidFormat: 'format' does not apply to split_frames output (per-frame JPEG/PDF); omit it"
+                                    .to_string(),
+                            );
+                        }
+                        Some(format) => {
+                            let resolved = resolve_raster_out_path(out, Some(format))?;
+                            let mut adjusted = args.clone();
+                            adjusted["out"] = json!(resolved);
+                            tool_cad_crop(&adjusted)?
+                        }
+                        None => tool_cad_crop(args)?,
                     }
-                    Some(format) => {
-                        let resolved = resolve_raster_out_path(out, Some(format))?;
-                        let mut adjusted = args.clone();
-                        adjusted["out"] = json!(resolved);
-                        tool_cad_crop(&adjusted)?
-                    }
-                    None => tool_cad_crop(args)?,
                 }
             }
-        }
-    };
+        };
 
-    if let Ok(cached) = load_cad_doc_cached(file) {
-        v7_bridge::enrich_response(
-            &mut val, VerbKind::Render, &cached.doc, false, source_file.as_deref(), &pack,
-        );
-    }
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-    Ok((val, img_bytes))
+        if let Ok(cached) = load_cad_doc_cached(file) {
+            v7_bridge::enrich_response(
+                &mut val, VerbKind::Render, &cached.doc, false, source_file.as_deref(), &pack,
+            );
+        }
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
+        Ok((val, img_bytes))
+    })
 }
 
 fn tool_cad_frames(args: &Value) -> Result<Value, String> {

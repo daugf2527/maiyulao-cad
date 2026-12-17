@@ -825,6 +825,15 @@ pub(crate) fn derive_request_identity(
     Ok((doc_id, legacy))
 }
 
+/// The host version the current request loaded for `path_str` (exact path string match,
+/// like `load_versioned_doc`); `None` outside a request or before the host is loaded.
+pub(crate) fn request_host_version(path_str: &str) -> Option<FileVersion> {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        let snapshot = slot.as_ref().filter(|s| s.path == path_str)?;
+        snapshot.loaded.as_ref().map(|(_, version)| *version)
+    })
+}
+
 pub(crate) fn load_versioned_doc(
     path_str: &str,
     known: Option<FileVersion>,
@@ -1054,5 +1063,28 @@ mod tests {
         assert_eq!(derive(), first);
         assert_eq!(derive(), first);
         assert_eq!(stats.get(IdentityCounter::IdentityComputes), 2);
+    }
+
+    #[test]
+    fn request_host_version_reads_request_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let path = dir.path().join("drawing.dxf");
+        acadrust::DxfWriter::new(&CadDocument::new()).write_to_file(&path).unwrap();
+        let path_str = path.to_str().unwrap();
+        // Another spelling of the same file is a different request slot.
+        let spelled = dir.path().join("sub").join("..").join("drawing.dxf");
+        let spelled_str = spelled.to_str().unwrap();
+        assert_eq!(request_host_version(path_str), None);
+        let (before, loaded, other) = with_request_snapshot(path_str, || {
+            let before = request_host_version(path_str);
+            load_cad_doc_cached_with_hit(path_str).unwrap();
+            (before, request_host_version(path_str), request_host_version(spelled_str))
+        });
+        assert_eq!(before, None);
+        assert_eq!(other, None);
+        let expected = FileVersion::read(Path::new(path_str), None).unwrap().token();
+        assert_eq!(loaded.map(FileVersion::token), Some(expected));
+        assert_eq!(request_host_version(path_str), None);
     }
 }

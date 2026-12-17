@@ -2,10 +2,10 @@
 //! 文档身份计次 trace（identity.summary）—— CLI / MCP 黑盒测试
 //! 设置 CADPEEK_TRACE_JSONL 后，每个 CLI 命令与每个 MCP tools/call 恰好输出一条 identity.summary，
 //! data 为 12 个固定字段（键序固定）：verb / transport 为字符串，其余 10 个为非负整数。
-//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure 的
+//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure / render 的
 //! 每请求单次派生另由计次测试按阈值断言（阈值与口径见各测试注释）。
-//! 同文件还验证 query / measure 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
-//! CLI 与 MCP 一致、cursor 绑定，以及写入 doc_id 是每条输出路径的最后一步。
+//! 同文件还验证 query / measure / render 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
+//! render 与 query 同值、CLI 与 MCP 一致、cursor 绑定，以及写入 doc_id 是每条输出路径的最后一步。
 //! 每条 summary 都以 println! 打印，`--nocapture` 运行时即为本地计次基线。
 //! 带 trace 的子进程都设置 CADPEEK_VERIFY_CONTENT=1（Linux 上每次读取都做全量哈希，近似 Windows 的计次）。
 //! 样本：公开样本 xref_office 三件复制进临时目录（宿主与两个外参同目录，按相对路径解析）；
@@ -866,6 +866,180 @@ fn query_and_measure_attach_is_final() {
                 _ => assert!(resp["doc_id"].is_string(), "{tag}: doc_id is not a string"),
             }
         }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 无外参、且 query 行带完整 source_ref 的公开样本（render --source 只接受完整 source_ref，
+/// 合成闭包的查询行不带 source_ref）
+const SOURCE_SAMPLE: &str = "blocks_and_tables_-_metric.dwg";
+
+/// render 的 CLI 参数：输出到 out（扩展名决定输出格式），--json
+fn render_cli_args<'a>(file: &'a str, out: &'a str) -> [&'a str; 5] {
+    ["render", file, "-o", out, "--json"]
+}
+
+/// 同一文件 CLI query 的 doc_id（render 断言的参照值）
+fn query_doc_id(file: &str) -> String {
+    doc_id_string("cli query", &cli_json(&["query", file, "--limit", "1", "--json"], true))
+}
+
+/// render 响应的顶层 doc_id：xref_office 副本与合成闭包上，CLI PNG --json 与 MCP cad_render 都紧跟 ok，
+/// 取值为 v2 闭包身份并等于同一文件 query 的 doc_id，CLI 与 MCP 相等；合成闭包另以非规范写法
+/// <目录>/sub/../host.dxf 与（Unix 上）经目录符号链接的路径渲染，doc_id 仍等于规范路径 query 的 doc_id
+/// （身份不随宿主路径写法变化；符号链接写法无法按词法化简，只有宿主路径与场景构建同样规范化时才相等）
+#[test]
+fn render_doc_id_follows_ok_and_matches_query() {
+    let tmp = hermetic_tempdir();
+    let [(_, office), (_, synthetic)] = stage_fixtures(tmp.path());
+    let synthetic_dir = synthetic.parent().expect("synthetic closure dir");
+    std::fs::create_dir(synthetic_dir.join("sub")).expect("create sub dir");
+    let spelled = synthetic_dir.join("sub").join("..").join("host.dxf");
+    #[cfg(unix)]
+    let symlinked = {
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(synthetic_dir, &linked).expect("symlink synthetic closure dir");
+        Some(("synthetic symlinked dir", linked.join("host.dxf"), synthetic.clone()))
+    };
+    #[cfg(not(unix))]
+    let symlinked = None;
+    // (用例, 渲染用的宿主路径, 参照 query 用的规范路径)
+    let cases = [
+        ("xref_office", office.clone(), office.clone()),
+        ("synthetic", synthetic.clone(), synthetic.clone()),
+        ("synthetic sub/..", spelled, synthetic.clone()),
+    ]
+    .into_iter()
+    .chain(symlinked);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    for (id, (case, host, reference)) in (1u64..).zip(cases) {
+        let file = path_str(&host);
+        let query_id = query_doc_id(path_str(&reference));
+        assert!(is_v2_doc_id(&query_id), "{case}: closure doc_id is not v2: {query_id}");
+        let cli_png = tmp.path().join(format!("{id}-cli.png"));
+        let mcp_png = tmp.path().join(format!("{id}-mcp.png"));
+        let cli = cli_json(&render_cli_args(file, path_str(&cli_png)), true);
+        let mcp = session.call_tool(id, "cad_render", json!({"file": file, "out": path_str(&mcp_png)}));
+        let cli_id = doc_id_string(&format!("cli {case} render"), &cli);
+        let mcp_id = doc_id_string(&format!("mcp {case} render"), &mcp);
+        assert_eq!(cli_id, query_id, "cli {case} render: doc_id != query doc_id");
+        assert_eq!(mcp_id, cli_id, "mcp {case} render: doc_id differs from CLI");
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 矢量输出：CLI 渲染为 .svg 与 .pdf 时，--json 结果同样带紧跟 ok 的 doc_id，且与 query 的 doc_id 同值
+#[test]
+fn render_vector_outputs_report_doc_id() {
+    let tmp = hermetic_tempdir();
+    for (fixture, host) in stage_fixtures(tmp.path()) {
+        let file = path_str(&host);
+        let query_id = query_doc_id(file);
+        for ext in ["svg", "pdf"] {
+            let out = tmp.path().join(format!("{fixture}.{ext}"));
+            let tag = format!("cli {fixture} render .{ext}");
+            let resp = cli_json(&render_cli_args(file, path_str(&out)), true);
+            assert_eq!(doc_id_string(&tag, &resp), query_id, "{tag}: doc_id != query doc_id");
+        }
+    }
+}
+
+/// render 每请求只派生一次文档身份（CADPEEK_VERIFY_CONTENT=1，合成闭包 1 个子图）：布局准备在请求作用域内
+/// 跟踪外参依赖并派生一次，写入 doc_id 时槽位优先、不走冷路径；CLI 的 PNG、SVG、PDF 输出（另含以非规范写法
+/// <目录>/sub/../host.dxf 渲染 PNG：请求槽位按调用方原始路径串匹配）与 MCP 新会话的 cad_render
+/// 都满足单次派生判据（identity_computes == 1、identity_cold_paths == 0、child_parses ≤ 1）
+#[test]
+fn render_identity_counts() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let synthetic_dir = host.parent().expect("synthetic closure dir");
+    std::fs::create_dir(synthetic_dir.join("sub")).expect("create sub dir");
+    let spelled = synthetic_dir.join("sub").join("..").join("host.dxf");
+    // (用例, 输出扩展名, 宿主路径参数)
+    let cases = [
+        ("png", "png", file),
+        ("svg", "svg", file),
+        ("pdf", "pdf", file),
+        ("png sub/..", "png", path_str(&spelled)),
+    ];
+    for (i, (case, ext, host_arg)) in cases.into_iter().enumerate() {
+        let out = tmp.path().join(format!("cli-{i}.{ext}"));
+        let trace = tmp.path().join(format!("trace-cli-{i}.jsonl"));
+        let summaries = traced_cli(&render_cli_args(host_arg, path_str(&out)), &trace);
+        assert_eq!(summaries.len(), 1, "cli render {case}: expected exactly one identity.summary");
+        assert_single_derivation(&format!("cli synthetic render {case}"), &summaries[0], "render", "cli");
+    }
+
+    let trace = tmp.path().join("trace-mcp.jsonl");
+    let mut session = McpSession::spawn(&trace);
+    session.initialize();
+    session.call_tool(1, "cad_render", json!({"file": file, "out": path_str(&tmp.path().join("mcp.png"))}));
+    let summaries = read_summaries(&trace);
+    assert_eq!(summaries.len(), 1, "mcp render: expected exactly one identity.summary");
+    assert_single_derivation("mcp synthetic render", &summaries[0], "render", "mcp");
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 不动点：合成闭包的 CLI --json 结果与 MCP cad_render 结果（PNG、SVG、PDF、GLB 四种输出）、隐藏的旧子命令
+/// crop 的 CLI 结果，以及公开样本上 --source 高亮渲染的 CLI 与 MCP 结果，各复制一份后以响应自身的 doc_id
+/// 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok；合成闭包各输出的 doc_id 都等于
+/// query 的 doc_id，--source 结果的 doc_id 等于测试内独立计算的文件内容 token
+#[test]
+fn render_attach_is_final() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let query_id = query_doc_id(file);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mut ids = 1u64..;
+    for ext in ["png", "svg", "pdf", "glb"] {
+        let cli_out = tmp.path().join(format!("cli.{ext}"));
+        let mcp_out = tmp.path().join(format!("mcp.{ext}"));
+        let cli = cli_json(&render_cli_args(file, path_str(&cli_out)), true);
+        let id = ids.next().expect("request id");
+        let mcp = session.call_tool(id, "cad_render", json!({"file": file, "out": path_str(&mcp_out)}));
+        for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+            let tag = format!("{transport} render .{ext}");
+            assert_attach_is_final(&tag, resp);
+            assert_eq!(resp["doc_id"], query_id.as_str(), "{tag}: doc_id != query doc_id");
+        }
+    }
+    // 旧子命令 crop 不带规则包上下文，走写入 doc_id 的另一个出口（不在请求作用域内，回落派生）
+    let legacy_out = tmp.path().join("legacy.jpg");
+    let legacy = cli_json(&["crop", file, "-o", path_str(&legacy_out), "--json"], true);
+    assert_attach_is_final("cli legacy crop", &legacy);
+    assert_eq!(legacy["doc_id"], query_id.as_str(), "cli legacy crop: doc_id != query doc_id");
+
+    let sample = stage_public(tmp.path(), SOURCE_SAMPLE);
+    let sample_file = path_str(&sample);
+    let rows = cli_json(&["query", sample_file, "--type", "LINE", "--limit", "1", "--json"], true);
+    let source_ref = rows["entities"][0]["source_ref"]
+        .as_str()
+        .unwrap_or_else(|| panic!("first LINE row has no source_ref: {rows}"))
+        .to_owned();
+    let cli_out = tmp.path().join("source-cli.png");
+    let mcp_out = tmp.path().join("source-mcp.png");
+    let cli = cli_json(
+        &["render", sample_file, "--source", &source_ref, "-o", path_str(&cli_out), "--json"],
+        true,
+    );
+    let id = ids.next().expect("request id");
+    let mcp = session.call_tool(
+        id,
+        "cad_render",
+        json!({"file": sample_file, "source": source_ref, "out": path_str(&mcp_out)}),
+    );
+    let token = file_token(&sample);
+    for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+        let tag = format!("{transport} render source");
+        assert_attach_is_final(&tag, resp);
+        assert_eq!(resp["doc_id"], token.as_str(), "{tag}: closure-free doc_id is the file token");
     }
     let rest = session.finish();
     assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());

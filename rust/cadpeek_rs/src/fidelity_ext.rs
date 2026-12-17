@@ -2502,4 +2502,42 @@ mod tests {
         assert!(err.starts_with("InputChanged"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prepared_layout_tracks_only_in_request_scope() {
+        use crate::rich_ir::PreparedLayout;
+        let dir = fs::canonicalize(make_temp_dir("prepared_layout")).unwrap();
+        let host = write_closure(&dir);
+        let host_str = host.to_string_lossy().into_owned();
+        let (expected, _) = closure_identity(&host);
+        assert!(expected.starts_with("v2:"), "{expected}");
+
+        // Outside a request the XREF still resolves, but nothing is hashed or derived.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (doc, _) = load_cad_doc(&host).unwrap();
+        let prepared = PreparedLayout::prepare(&doc, &host, "Model", false, false).unwrap();
+        drop(scope);
+        assert_eq!(prepared.resolved_xrefs.len(), 1);
+        assert_eq!(stats.get(IdentityCounter::ChildParses), 1);
+        assert_eq!(stats.get(IdentityCounter::ChildHashes), 0);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
+
+        // Inside the request that loaded the host the identity is derived once and recorded;
+        // a second preparation in the same request reuses the recorded identity.
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (resolved, recorded) = crate::doc_loader::with_request_snapshot(&host_str, || {
+            let cached = crate::doc_loader::load_cad_doc_cached(&host_str).unwrap();
+            let first = PreparedLayout::prepare(&cached.doc, Path::new(&host_str), "Model", false, false).unwrap();
+            assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+            PreparedLayout::prepare(&cached.doc, Path::new(&host_str), "Model", false, false).unwrap();
+            (first.resolved_xrefs.len(), crate::doc_loader::request_doc_id(&host_str))
+        });
+        drop(scope);
+        assert_eq!(resolved, 1);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        assert_eq!(recorded, Some(expected));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
