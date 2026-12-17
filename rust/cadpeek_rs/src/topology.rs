@@ -3223,6 +3223,11 @@ pub fn diff_impl_opts_with_theme(
     // merged into the compared document; file_a derives no identity.
     let key_b = pb_path.to_string_lossy();
     let version_b = if crate::doc_loader::request_identity_pending(&key_b) {
+        // A missing file_b is reported exactly as load_cad_doc reports file_a, without the
+        // OS error text that reading the version would add.
+        if !pb_path.exists() {
+            return Err(format!("FileNotFound: {}", pb_path.display()));
+        }
         Some(crate::cache_version::FileVersion::read(pb_path, None)?)
     } else {
         None

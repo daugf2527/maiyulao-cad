@@ -9,6 +9,8 @@
 //! 样本全部在带 .git 边界的临时目录内运行时生成：合成 R12 闭包（host.dxf 经组码 1 引用同目录
 //! child.dxf）与一张无外参的 other.dxf，全部 ASCII。子进程清除所有 CADPEEK_* / MAIYULAO_* 变量，
 //! 不使用 --context / --save-context。
+//! diff 缺 file_a 或 file_b 时消息都为 `FileNotFound: <path>`，不带系统错误文本，error_code 相同
+//! （FILE_NOT_FOUND）；两者都缺时报 file_a。
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -354,6 +356,19 @@ impl McpSession {
         serde_json::from_str(text)
             .unwrap_or_else(|e| panic!("{name}: content[0].text is not JSON ({e}): {text}"))
     }
+
+    /// tools/call：不断言 isError，返回响应的 result 对象（断言消息不输出响应，其中可能有临时路径）
+    fn call_tool_result(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        let mut resp = self.call(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }));
+        let obj = resp.as_object_mut().expect("MCP response is an object");
+        assert!(obj.contains_key("result"), "{name}: MCP response has no result");
+        obj.shift_remove("result").expect("result is present")
+    }
 }
 
 /// 测试结束或中途 panic 时回收 MCP 子进程与读线程（子进程退出后 stdout 关闭，读线程随之结束）；
@@ -507,5 +522,63 @@ fn diff_attach_is_final() {
                 );
             }
         }
+    }
+}
+
+/// 运行 CLI，断言非成功退出，返回 stdout 中解析后的 `--json` 错误包络（断言消息不输出参数，其中有临时路径）
+fn cli_error_json(tag: &str, args: &[&str]) -> Value {
+    let out = hermetic_cmd().args(args).output().expect("spawn maiyulao-cad");
+    assert!(!out.status.success(), "{tag}: expected a failing exit status");
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{tag}: stdout is not JSON: {e}"))
+}
+
+/// 错误体为 ok false、error_code FILE_NOT_FOUND，message 逐字为 `FileNotFound: <reported>`（比较前临时目录以 <tmp> 占位）
+fn assert_file_not_found(tag: &str, body: &Value, reported: &str, root: &Path) {
+    let obj = body.as_object().unwrap_or_else(|| panic!("{tag}: error body is not an object"));
+    for key in ["ok", "error_code", "message"] {
+        assert!(obj.contains_key(key), "{tag}: error body has no {key}");
+    }
+    assert_eq!(obj["ok"], false, "{tag}: ok");
+    assert_eq!(obj["error_code"], "FILE_NOT_FOUND", "{tag}: error_code");
+    assert_eq!(
+        masked(&obj["message"], root),
+        masked(&json!(format!("FileNotFound: {reported}")), root),
+        "{tag}: message"
+    );
+}
+
+/// 缺文件对称：diff 缺 file_b、缺 file_a、两者都缺时，CLI `diff --json` 的错误包络与 MCP cad_diff 的 isError
+/// 结果都是 error_code FILE_NOT_FOUND，message 逐字为 `FileNotFound: <path>`，不带系统错误文本；两者都缺时报 file_a
+#[test]
+fn diff_missing_file_reports_path_without_os_text() {
+    let tmp = hermetic_tempdir();
+    let (other, host) = stage(tmp.path());
+    let (missing, missing2) = (tmp.path().join("missing.dxf"), tmp.path().join("missing2.dxf"));
+    let (o, h, m, m2) = (path_str(&other), path_str(&host), path_str(&missing), path_str(&missing2));
+    // (用例, file_a, file_b, 报告的缺失文件)
+    let cases = [
+        ("file_b missing", o, m, m),
+        ("file_a missing", m, h, m),
+        ("both missing", m, m2, m),
+    ];
+    let mut session = McpSession::spawn(None);
+    session.initialize();
+    for (id, (case, a, b, reported)) in (1u64..).zip(cases) {
+        let tag = format!("cli {case}");
+        let cli = cli_error_json(&tag, &["diff", a, b, "--json"]);
+        assert_file_not_found(&tag, &cli, reported, tmp.path());
+
+        let tag = format!("mcp {case}");
+        let result = session.call_tool_result(id, "cad_diff", json!({"file_a": a, "file_b": b}));
+        let obj = result.as_object().unwrap_or_else(|| panic!("{tag}: result is not an object"));
+        assert!(obj.contains_key("isError"), "{tag}: result has no isError");
+        assert_eq!(obj["isError"], true, "{tag}: isError");
+        let text = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{tag}: content[0].text is not a string"));
+        let body: Value =
+            serde_json::from_str(text).unwrap_or_else(|e| panic!("{tag}: content[0].text is not JSON: {e}"));
+        assert_file_not_found(&tag, &body, reported, tmp.path());
     }
 }
