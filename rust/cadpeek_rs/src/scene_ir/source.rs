@@ -63,7 +63,7 @@ pub(super) fn viewport_ref(scene: &NormalizedScene, index: usize) -> Option<(usi
     if e.handle == 0 || e.points.len() < 2 || !highlightable(e) {
         return None;
     }
-    let mut hash = source_hash(scene.snapshot_version.as_deref()?, scene, e);
+    let mut hash = source_hash(scene.doc_id()?, scene, e);
     hash.update(b"viewport-v1");
     hash.update(&(index as u64).to_le_bytes());
     hash.update(&vp.handle.to_le_bytes());
@@ -568,7 +568,7 @@ fn with_definition<T>(
     let mut deps = fidelity_ext::XrefDependencies::default();
     let refs = fidelity_ext::resolve_xrefs_tracked(&cached.doc, &path,
         fidelity_ext::DEFAULT_XREF_MAX_DEPTH, &policy, Some(&mut deps), None);
-    if deps.snapshot_token(host_version, &policy) != version || !deps.is_current(&policy)
+    if deps.doc_id(host_version, &policy, &path) != version || !deps.is_current(&policy)
         || !host_version.unchanged(&path) {
         return Err("InputChanged: entity and scene use different snapshots".into());
     }
@@ -745,8 +745,8 @@ fn viewport_action(
     match action {
         Action::Query { .. } => {
             let model = load_or_build_scene_with_rotate(file, "Model", false)?;
-            let version = scene.snapshot_version.as_deref().ok_or(stale)?;
-            if model.snapshot_version.as_deref() != Some(version) {
+            let version = scene.doc_id().ok_or(stale)?;
+            if model.doc_id() != Some(version) {
                 return Err("InputChanged: viewport and model use different snapshots".into());
             }
             crate::verify_file_snapshot_version(Path::new(file), Some(version))?;
@@ -825,7 +825,7 @@ pub fn run(
     }
     let file_path = Path::new(file);
     let scene = load_or_build_scene_with_rotate(file, layout, rotate)?;
-    let version = scene.snapshot_version.as_deref()
+    let version = scene.doc_id()
         .ok_or("InputChanged: missing drawing snapshot")?;
     crate::verify_file_snapshot_version(file_path, Some(version))?;
     let model = scene.active_layout.eq_ignore_ascii_case("Model");

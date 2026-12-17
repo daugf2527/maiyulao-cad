@@ -129,7 +129,7 @@ impl IdentityStats {
         }
     }
 
-    fn get(&self, counter: IdentityCounter) -> u64 {
+    pub fn get(&self, counter: IdentityCounter) -> u64 {
         self.slot(counter).load(Ordering::Relaxed)
     }
 }

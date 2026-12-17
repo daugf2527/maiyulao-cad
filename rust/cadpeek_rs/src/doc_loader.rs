@@ -737,6 +737,12 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
 struct RequestSnapshot {
     path: String,
     loaded: Option<(Arc<CachedCadDoc>, FileVersion)>,
+    identity: Option<RequestIdentity>,
+}
+
+struct RequestIdentity {
+    doc_id: Box<str>,
+    legacy_v1: Option<Box<str>>,
 }
 
 thread_local! {
@@ -755,8 +761,68 @@ pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
     let _restore = Restore(REQUEST_SNAPSHOT.replace(Some(RequestSnapshot {
         path: path.to_owned(),
         loaded: None,
+        identity: None,
     })));
     run()
+}
+
+/// Record the document identity derived for `path_str` in the current request. The slot
+/// matches the caller's original path string exactly, like `load_versioned_doc`. Outside a
+/// request, for another path string, or for the value already recorded this is a no-op;
+/// a different value means the drawing changed mid-request.
+pub(crate) fn record_request_identity(
+    path_str: &str,
+    doc_id: &str,
+    legacy_v1: Option<&str>,
+) -> Result<(), String> {
+    REQUEST_SNAPSHOT.with_borrow_mut(|slot| {
+        let Some(snapshot) = slot.as_mut().filter(|s| s.path == path_str) else {
+            return Ok(());
+        };
+        match &snapshot.identity {
+            Some(known) if &*known.doc_id != doc_id => {
+                Err("InputChanged: drawing changed during request".into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                snapshot.identity = Some(RequestIdentity {
+                    doc_id: doc_id.into(),
+                    legacy_v1: legacy_v1.map(Into::into),
+                });
+                Ok(())
+            }
+        }
+    })
+}
+
+/// The `(doc_id, legacy_v1)` recorded for `path_str` in the current request, if any.
+pub(crate) fn request_identity(path_str: &str) -> Option<(String, Option<String>)> {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        let identity = slot.as_ref().filter(|s| s.path == path_str)?.identity.as_ref()?;
+        Some((identity.doc_id.to_string(), identity.legacy_v1.as_deref().map(str::to_owned)))
+    })
+}
+
+/// The `doc_id` recorded for `path_str` in the current request, if any.
+pub fn request_doc_id(path_str: &str) -> Option<String> {
+    request_identity(path_str).map(|(doc_id, _)| doc_id)
+}
+
+/// `(doc_id, legacy_v1)` for `path_str`, preferring the identity already recorded in the
+/// current request; only an empty slot derives it from `deps` (once) and records it.
+pub(crate) fn derive_request_identity(
+    path_str: &str,
+    host: FileVersion,
+    deps: &crate::fidelity_ext::XrefDependencies,
+    policy: &crate::fidelity_ext::XrefSandboxPolicy,
+    host_path: &Path,
+) -> Result<(String, Option<String>), String> {
+    if let Some(recorded) = request_identity(path_str) {
+        return Ok(recorded);
+    }
+    let (doc_id, legacy) = deps.identity(host, policy, host_path);
+    record_request_identity(path_str, &doc_id, legacy.as_deref())?;
+    Ok((doc_id, legacy))
 }
 
 pub(crate) fn load_versioned_doc(
@@ -938,3 +1004,55 @@ pub(crate) fn tolerance_text_height_world(doc: &CadDocument) -> f64 {
     (unit_default * dim_scale).max(1e-5)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cad_trace::{enter_identity_stats, IdentityCounter, IdentityStats};
+
+    #[test]
+    fn record_request_identity_does_not_count() {
+        let stats = Arc::new(IdentityStats::default());
+        let _scope = enter_identity_stats(Some(stats.clone()));
+        let (conflict, recorded) = with_request_snapshot("drawing.dxf", || {
+            record_request_identity("drawing.dxf", "v2:first", Some("legacy")).unwrap();
+            record_request_identity("drawing.dxf", "v2:first", Some("legacy")).unwrap();
+            (
+                record_request_identity("drawing.dxf", "v2:second", None),
+                request_identity("drawing.dxf"),
+            )
+        });
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 0);
+        let conflict = conflict.unwrap_err();
+        assert!(conflict.starts_with("InputChanged"), "{conflict}");
+        assert_eq!(recorded, Some(("v2:first".to_owned(), Some("legacy".to_owned()))));
+        // Outside a request nothing is recorded.
+        assert_eq!(record_request_identity("drawing.dxf", "v2:second", None), Ok(()));
+        assert_eq!(request_doc_id("drawing.dxf"), None);
+    }
+
+    #[test]
+    fn derive_request_identity_prefers_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.dxf");
+        fs::write(&path, b"0\nEOF\n").unwrap();
+        let path_str = path.to_str().unwrap();
+        let version = FileVersion::read(&path, None).unwrap();
+        let deps = crate::fidelity_ext::XrefDependencies::default();
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&path);
+        let derive = || derive_request_identity(path_str, version, &deps, &policy, &path).unwrap();
+
+        let stats = Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let (first, second) = with_request_snapshot(path_str, || (derive(), derive()));
+        assert_eq!(first, (version.token(), None));
+        assert_eq!(second, first);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        drop(scope);
+
+        let stats = Arc::new(IdentityStats::default());
+        let _scope = enter_identity_stats(Some(stats.clone()));
+        assert_eq!(derive(), first);
+        assert_eq!(derive(), first);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 2);
+    }
+}

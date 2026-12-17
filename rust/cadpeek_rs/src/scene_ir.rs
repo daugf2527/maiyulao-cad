@@ -1763,7 +1763,7 @@ impl LoopOrigins {
         if let Some((index, hash)) = source::viewport_ref(scene, row) {
             return Some(source::viewport_key(e.handle, index, hash));
         }
-        scene.snapshot_version.as_deref()
+        scene.doc_id()
             .filter(|_| !scene.space_scales.contains_key(&e.space))
             .map(|version| source::key(version, scene, e))
     }
@@ -2218,7 +2218,7 @@ struct XrefIssue {
 pub struct NormalizedScene {
     pub path: String,
     // Bound to the loaded drawing and its tracked XREFs before publishing the scene.
-    snapshot_version: Option<Box<str>>,
+    doc_id: Option<Box<str>>,
     doc_reasons: Vec<String>,
     pub active_layout: String,
     pub ucs_deg: f64,
@@ -2279,6 +2279,11 @@ impl NormalizedScene {
 
     pub(crate) fn query_enrich(&self) -> Option<&Arc<crate::v7_bridge::CachedQueryEnrich>> {
         self.query_enrich.as_ref()
+    }
+
+    /// Document identity of the snapshot this scene was built from.
+    pub(crate) fn doc_id(&self) -> Option<&str> {
+        self.doc_id.as_deref()
     }
 
     /// Project this [`NormalizedScene`] into the domain-agnostic [`cad_kernel::CanonicalScene`]
@@ -2596,7 +2601,7 @@ fn estimate_scene_bytes(scene: &NormalizedScene) -> usize {
     }).sum::<usize>();
     let mut bytes = clip_bytes + std::mem::size_of::<NormalizedScene>()
         + scene.path.capacity() + scene.active_layout.capacity()
-        + scene.snapshot_version.as_deref().map_or(0, str::len)
+        + scene.doc_id().map_or(0, str::len)
         + strings(&scene.doc_reasons) + strings(&scene.missing_xref_blocks)
         + storage(&scene.xref_issues) + scene.xref_issues.iter()
             .map(|i| i.block_name.capacity() + strings(&i.first_insert_handle_path)).sum::<usize>()
@@ -2720,7 +2725,7 @@ pub fn load_or_build_scene_with_rotate(
 
 // XREF search starts in the directory used to open the drawing. Resolve that
 // directory once, without following a symlink at the drawing's own filename.
-fn scene_host_path(path: &Path) -> PathBuf {
+pub(crate) fn scene_host_path(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         // Path::file_name strips trailing separators and "/." even on files.
         if !path.as_os_str().as_encoded_bytes().ends_with(name.as_encoded_bytes()) {
@@ -2772,7 +2777,17 @@ pub(crate) fn load_scene_snapshot(
             {
                 // Only this key's builder can insert. A concurrent clear/eviction
                 // removes the slot, in which case we fall through to a fresh load.
-                if let Some(hit) = lock_scene_cache(cache).get_matching(&key, version) {
+                let hit = lock_scene_cache(cache).get_matching(&key, version);
+                if let Some(hit) = hit {
+                    // A request answers with one identity: compare against the one it
+                    // already recorded, or derive it once from the cached dependencies.
+                    if let Some((doc_id, _)) = crate::doc_loader::request_identity(path_str) {
+                        if hit.doc_id() != Some(doc_id.as_str()) {
+                            return Err("InputChanged: drawing changed during request".into());
+                        }
+                    } else {
+                        crate::doc_loader::derive_request_identity(path_str, version, &deps, &key.policy, path)?;
+                    }
                     return Ok(hit);
                 }
             }
@@ -2815,7 +2830,8 @@ pub(crate) fn load_scene_snapshot(
             continue;
         }
         scene.path = key.path.clone();
-        scene.snapshot_version = Some(deps.snapshot_token(version, &key.policy).into_boxed_str());
+        let (doc_id, legacy) = deps.identity(version, &key.policy, path);
+        scene.doc_id = Some(doc_id.as_str().into());
         let est_bytes = estimate_scene_bytes(&scene).saturating_add(deps.estimated_bytes());
         scene._mem_lease = crate::memory_budget::reserve_shared("cached scene", est_bytes)?;
         let cacheable = !deps.incomplete && (allow_xref_cache || deps.is_empty());
@@ -2836,6 +2852,7 @@ pub(crate) fn load_scene_snapshot(
         let large = evicted.iter().any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
         drop(evicted);
         crate::maybe_trim_heap(if large { 60_000 } else { scene.entities.len() });
+        crate::doc_loader::record_request_identity(path_str, &doc_id, legacy.as_deref())?;
         return Ok(scene);
     }
     Err("InputChanged: file changed repeatedly during scene construction".to_owned())
@@ -2885,12 +2902,13 @@ pub fn peek_cached_query_enrich_for_file(
         .and_then(|s| s.scene.query_enrich().cloned())
 }
 
-/// Compute a unified snapshot token for `path` covering the host drawing, all recursively
-/// resolved XREF file contents, unresolved/missing XREF entries, and the active XREF sandbox
-/// policy. Reuses validated [`SCENE_CACHE`] dependency metadata on the hot path so cursor
-/// pagination detects edits to either the host file or any attached XREF without duplicating
-/// dependency resolution logic.
-pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
+/// Compute the document identity `(doc_id, legacy_v1)` for `path` covering the host drawing,
+/// all recursively resolved XREF file contents, unresolved/missing XREF entries, and the
+/// active XREF sandbox policy. Reuses validated [`SCENE_CACHE`] dependency metadata on the
+/// hot path so cursor pagination detects edits to either the host file or any attached XREF
+/// without duplicating dependency resolution logic. Inside a request the identity already
+/// recorded for the caller's path string wins.
+pub(crate) fn drawing_identity(path: &Path) -> Result<(String, Option<String>), String> {
     // The request-scoped document loader matches the caller's original path.
     let requested = path.to_string_lossy();
     let host = scene_host_path(path);
@@ -2915,7 +2933,7 @@ pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
             && deps.is_current(&policy)
             && (deps.is_empty() || version.unchanged(path))
         {
-            return Ok(deps.snapshot_token(version, &policy));
+            return crate::doc_loader::derive_request_identity(&requested, version, &deps, &policy, path);
         }
         known = Some(version);
     }
@@ -2937,11 +2955,16 @@ pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
         drop(cached);
         crate::cache_version::check_cancelled()?;
         if deps.is_current(&policy) && version.unchanged(path) {
-            return Ok(deps.snapshot_token(version, &policy));
+            return crate::doc_loader::derive_request_identity(&requested, version, &deps, &policy, path);
         }
         known = Some(FileVersion::read(path, Some(version))?);
     }
     Err("InputChanged: drawing or attached XREFs changed repeatedly while computing snapshot version".to_owned())
+}
+
+/// The `doc_id` alone, as reported under `snapshot_version`.
+pub(crate) fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
+    drawing_identity(path).map(|(id, _)| id)
 }
 
 // ===========================================================================
@@ -5863,7 +5886,7 @@ fn build_scene_with_diagnostics(
 
     Ok(NormalizedScene {
         path: String::new(),
-        snapshot_version: None,
+        doc_id: None,
         doc_reasons: Vec::new(),
         active_layout: decode_ctx.decode_text(&raw_layout, ""),
         ucs_deg,
@@ -6609,7 +6632,7 @@ fn entity_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     Ok(QueryResult {
-        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
+        snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
@@ -7013,7 +7036,7 @@ fn block_instance_page<'a, Row>(
     let has_more = slice_start + returned < total;
     let degraded_reasons = query_input_reasons(scene);
     BlockInstancesResult {
-        snapshot_version: scene.snapshot_version.as_deref().map(str::to_owned),
+        snapshot_version: scene.doc_id().map(str::to_owned),
         ok: true,
         active_layout: scene.active_layout.clone(),
         units: scene.units.clone(),
@@ -15899,7 +15922,7 @@ mod tests {
         array.column_spacing = 30.;
         doc.add_entity(EntityType::Insert(array)).unwrap();
         let mut scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
-        scene.snapshot_version = Some("revision-a".into());
+        scene.doc_id = Some("revision-a".into());
         let result = extract_closed_loops_in_scene(&scene, &[], None, 0., true, 0);
         assert_eq!(result.loops.len(), 4);
         let mut paths = std::collections::HashSet::new();

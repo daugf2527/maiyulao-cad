@@ -177,22 +177,50 @@ fn record_full_hash(bytes: u64, timer: Option<std::time::Instant>) {
     crate::cad_trace::add_identity_elapsed(timer);
 }
 
-/// Compute (and optionally verify) a content-and-XREF-dependency snapshot token for lossless
-/// cursor pagination. Rejects pagination across edits to the host drawing OR any recursively
+/// Compute (and optionally verify) the document identity (`doc_id`) for lossless cursor
+/// pagination. Rejects pagination across edits to the host drawing OR any recursively
 /// referenced XREF (including newly appearing/disappearing XREFs or sandbox policy changes).
+/// A v1 token issued for a drawing with XREFs is still accepted while
+/// `doc_identity::ACCEPTS_LEGACY_V1_CURSORS` holds.
 pub fn verify_file_snapshot_version(
     path: &Path,
     expected: Option<&str>,
 ) -> Result<String, String> {
-    let actual = crate::scene_ir::drawing_snapshot_version(path)?;
-    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
-        if exp != actual {
-            return Err(format!(
-                "InputChanged: snapshot_version mismatch (expected {exp}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
-            ));
-        }
+    let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+        return crate::scene_ir::drawing_snapshot_version(path);
+    };
+    let (actual, legacy) = crate::scene_ir::drawing_identity(path)?;
+    accept_expected(exp, actual, legacy.as_deref())
+}
+
+/// Same contract as [`verify_file_snapshot_version`], answered from the identity already
+/// recorded for this path string in the current request when there is one.
+pub fn verify_request_snapshot_version(
+    path: &Path,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let Some((actual, legacy)) = crate::doc_loader::request_identity(&path.to_string_lossy()) else {
+        return verify_file_snapshot_version(path, expected);
+    };
+    match expected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exp) => accept_expected(exp, actual, legacy.as_deref()),
+        None => Ok(actual),
     }
-    Ok(actual)
+}
+
+/// The current request's `doc_id` for `path`, derived when none is recorded yet; `None`
+/// when no identity can be derived.
+pub fn request_doc_id_or_derive(path: &str) -> Option<String> {
+    verify_request_snapshot_version(Path::new(path), None).ok()
+}
+
+fn accept_expected(expected: &str, actual: String, legacy_v1: Option<&str>) -> Result<String, String> {
+    if crate::doc_identity::doc_id_accepts(expected, &actual, legacy_v1) {
+        return Ok(actual);
+    }
+    Err(format!(
+        "InputChanged: snapshot_version mismatch (expected {expected}, current {actual}); drawing or referenced XREF changed during pagination, restart from offset 0"
+    ))
 }
 
 pub(crate) fn check_cancelled() -> Result<(), String> {
