@@ -20,7 +20,7 @@
 //! CADPEEK_MCP_RESULT_MB=0 视为未设置（即默认 6 MiB）；CADPEEK_MCP_OUTPUT_MB=0 时每个结果都被拒绝：
 //! tools/call 回 JSON-RPC -32002，resources/read 回 data.retryable 为 false 的 -32603。
 //! OUTPUT_TOO_LARGE 的消息点名起约束的上限：CADPEEK_MCP_RESULT_MB、CADPEEK_MCP_OUTPUT_MB，
-//! 或说明 32 MiB 消息上限不可调。
+//! 或说明 32 MiB 消息上限不可调。CADPEEK_MCP_STRUCTURED=0 时结果不带 structuredContent，只按 text 一份计量。
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1014,5 +1014,72 @@ fn suggested_measure_call_respects_no_vertices() {
 
     let replay = result_of(&session.call(2, "cad_measure", &suggested["arguments"]));
     assert_replay_narrower(&replay, first_bytes, "cad_measure");
+    session.finish();
+}
+
+/// canteen.dwg（公开样本）上的 cad_query，2025-06-18 会话、CADPEEK_MCP_RESULT_MB=64（有效上限为 32 MiB 消息上限）：
+/// (a) 再设 CADPEEK_MCP_STRUCTURED=0 时只按 text 一份计量，{file, limit: 0} 成功返回全部行（returned 等于 total），
+/// 不带 structuredContent，整帧在 (6 MiB, 32 MiB] 内；(b) 结构化会话按两份计量，limit 0 与 limit 1000000（远大于实际
+/// 行数）都返回 OUTPUT_TOO_LARGE：limit_bytes 为 32 MiB，result_bytes 超过它，消息说明 32 MiB 不可调、不提
+/// CADPEEK_MCP_RESULT_MB；suggested_call 只把 limit 换成小于 returned 的正整数，键序不变并通过 tools/list 的
+/// inputSchema 校验；在同一会话按建议原样重放成功且带 structuredContent。
+/// 慢测试：canteen 的整表查询与重放共 5 次，debug 构建单独运行约 9 s
+#[test]
+fn hard_cap_query_recovers_by_suggestion_or_unstructured_output() {
+    let tmp = hermetic_tempdir();
+    let canteen = stage(tmp.path(), "canteen.dwg");
+    let file = path_str(&canteen);
+    let roomy = ("CADPEEK_MCP_RESULT_MB", "64");
+
+    let lines = mcp_session(
+        &[roomy, ("CADPEEK_MCP_STRUCTURED", "0")],
+        Some(STRUCTURED),
+        &[(1, "cad_query", json!({"file": file, "limit": 0}))],
+    );
+    let full = response_line(&lines, 1);
+    assert!(full.len() > 6 * MIB && full.len() <= 32 * MIB, "unstructured frame of {} bytes", full.len());
+    let result = result_of(full);
+    assert_eq!(result.get("isError"), Some(&json!(false)), "limit 0 with CADPEEK_MCP_STRUCTURED=0");
+    assert!(!result.contains_key("structuredContent"), "CADPEEK_MCP_STRUCTURED=0 result carries structuredContent");
+    let all = text_of(&result);
+    assert_keys(&all, &["returned", "total"], "limit 0 with CADPEEK_MCP_STRUCTURED=0");
+    assert_eq!(all["returned"], all["total"], "limit 0 returns every row");
+    let returned = all["returned"].as_u64().expect("returned is an integer");
+
+    let mut session = LiveSession::spawn(&[roomy], STRUCTURED);
+    let tools = session.request(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let tools: Value = serde_json::from_str(&tools).expect("tools/list response is JSON");
+    for (id, limit) in [(2, 0u64), (3, 1_000_000)] {
+        let tag = format!("cad_query limit {limit}");
+        let first = result_of(&session.call(id, "cad_query", &json!({"file": file, "limit": limit})));
+        assert_eq!(first.get("isError"), Some(&json!(true)), "{tag}: not over the 32 MiB limit");
+        let error = text_of(&first);
+        assert_keys(&error, &TOO_LARGE_KEYS, &tag);
+        assert_keys(&error, &["message"], &tag);
+        assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE", "{tag}");
+        assert_eq!(error["limit_bytes"], 32 * MIB, "{tag}");
+        let result_bytes = error["result_bytes"].as_u64().expect("result_bytes is an integer");
+        assert!(result_bytes > 32 * MIB as u64, "{tag}: result_bytes {result_bytes}");
+        let message = error["message"].as_str().expect("message is a string");
+        assert!(
+            message.ends_with("32 MiB is the largest MCP message and cannot be raised"),
+            "{tag}: message {message}"
+        );
+        assert!(!message.contains("CADPEEK_MCP_RESULT_MB"), "{tag}: message {message}");
+
+        let suggested = suggested_call(&error, &tag);
+        assert_keys(suggested, &["tool", "arguments"], &tag);
+        assert_eq!(suggested["tool"], "cad_query", "{tag}");
+        let arguments = suggested["arguments"].as_object().expect("suggested arguments are an object");
+        assert_eq!(arguments.keys().map(String::as_str).collect::<Vec<_>>(), ["file", "limit"], "{tag}: argument order");
+        assert!(arguments.get("file") == Some(&json!(file)), "{tag}: suggested file differs from the request");
+        let narrowed = arguments.get("limit").and_then(Value::as_u64).expect("suggested limit is an integer");
+        assert!(narrowed > 0 && narrowed < returned, "{tag}: suggested limit {narrowed}, returned {returned}");
+        check_input_schema(&tools, suggested, &tag);
+
+        let replay = result_of(&session.call(id + 10, "cad_query", &suggested["arguments"]));
+        assert_eq!(replay.get("isError"), Some(&json!(false)), "{tag}: replaying suggested_call failed");
+        assert!(replay.contains_key("structuredContent"), "{tag}: replay lacks structuredContent");
+    }
     session.finish();
 }
