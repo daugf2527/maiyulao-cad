@@ -14,6 +14,9 @@ on:
         required: false
         default: "30"
 
+permissions:
+  contents: read
+
 jobs:
   spike:
     name: Identity spike (${{ matrix.os }})
@@ -31,6 +34,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
+      - name: Debug doc_identity unit tests
+        if: runner.os == 'Windows'
+        working-directory: rust/cadpeek_rs
+        run: cargo +1.98.0 test --no-default-features --features cli --lib doc_identity
+      - name: Debug doc_id acceptance tests
+        if: runner.os == 'Windows'
+        working-directory: rust/cadpeek_rs
+        run: cargo +1.98.0 test --no-default-features --features cli --test cli_doc_id_acceptance --test cli_doc_id_compat
       - name: Build release CLI
         working-directory: rust/cadpeek_rs
         run: cargo +1.98.0 build --locked --release --no-default-features --features cli --bin maiyulao-cad

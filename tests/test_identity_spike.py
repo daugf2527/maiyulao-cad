@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "identity-spike.yml"
 SUMMARY_KEYS = {
     "bin", "mode", "verb", "runs", "warmup", "verify_content", "closure_bytes", "wall_ms",
-    "identity_us", "total_us", "counts", "trace_present", "platform",
+    "identity_us", "total_us", "identity_p50_ratio", "counts", "trace_present", "platform",
 }
 RELOCATE_KEYS = ("field", "relocated_equal", "child_edit_changed", "revert_restored", "values")
 
@@ -63,6 +63,15 @@ def test_percentile_known_sequence():
     assert spike.percentile(values, 50) == pytest.approx(5.5, rel=1e-12)
     assert spike.percentile(values, 90) == pytest.approx(9.1, rel=1e-12)
     assert spike.percentile(values, 0) == 1 and spike.percentile(values, 100) == 10
+
+
+def test_identity_p50_ratio_uses_ratio_of_p50s():
+    # p50(identity_us) = 5 and p50(total_us) = 10, so the statistic is 0.5; the p50 of the
+    # per-request ratios [0.1, 0.9, 0.05] would be 0.1 and must not be reported
+    assert spike.identity_p50_ratio([1, 9, 5], [10, 10, 100]) == 0.5
+    assert spike.percentile([i / t for i, t in zip([1, 9, 5], [10, 10, 100])], 50) == 0.1
+    assert spike.identity_p50_ratio([], [10]) is None
+    assert spike.identity_p50_ratio([1, 2], [0, 0]) is None
 
 
 def test_parse_identity_summaries_inline():
@@ -143,6 +152,28 @@ def test_relocate_check_reports_booleans(tmp_path):
     assert set(result["values"]) == {"a", "b", "edited", "restored"}
     assert all(isinstance(value, str) and value for value in result["values"].values())
     assert str(tmp_path) not in text
+
+
+def test_relocate_check_custom_dest_has_git_boundary(tmp_path, monkeypatch):
+    binary = _binary()
+    closure = _closure(tmp_path)
+    dest_a, dest_b = tmp_path / "da", tmp_path / "db" / "nested"
+    original = spike.shutil.copytree
+    copied = []
+
+    def recording_copytree(src, dst, *args, **kwargs):
+        # the discovery boundary must exist before anything is copied into the destination
+        assert (Path(dst) / ".git").is_dir(), dst
+        copied.append(Path(dst))
+        return original(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(spike.shutil, "copytree", recording_copytree)
+    assert spike.main(["relocate-check", "--bin", binary, "--source", str(closure),
+                       "--dest-a", str(dest_a), "--dest-b", str(dest_b)]) == 0
+    assert copied == [dest_a, dest_b]
+    for dest in (dest_a, dest_b):
+        assert (dest / ".git").is_dir()
+        assert (dest / "host.dxf").is_file()
 
 
 def test_relocate_check_execution_failure_exits_2(tmp_path, capsys):

@@ -159,6 +159,17 @@ def _p50_p90(values) -> dict:
     return {"p50": _number(percentile(values, 50)), "p90": _number(percentile(values, 90))}
 
 
+def identity_p50_ratio(identity_us, total_us):
+    """R2 statistic: the ratio of the two p50s (identity_us p50 / total_us p50), not the p50
+    of per-request ratios. None when either list is empty or the total_us p50 is 0."""
+    if not identity_us or not total_us:
+        return None
+    total_p50 = percentile(total_us, 50)
+    if total_p50 == 0:
+        return None
+    return round(percentile(identity_us, 50) / total_p50, 4)
+
+
 def _child_env(trace: Path | None, verify_content: bool) -> dict:
     """Hermetic environment: drop inherited CADPEEK_* / MAIYULAO_* settings."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CADPEEK_", "MAIYULAO_"))}
@@ -320,6 +331,8 @@ def run(args) -> dict:
         "wall_ms": _p50_p90(walls[args.warmup:]),
         "identity_us": _p50_p90([d["identity_us"] for d in data]) if present else None,
         "total_us": _p50_p90([d["total_us"] for d in data]) if present else None,
+        "identity_p50_ratio": identity_p50_ratio([d["identity_us"] for d in data],
+                                                 [d["total_us"] for d in data]),
         "counts": ({f: _number(percentile([d[f] for d in data], 50)) for f in COUNT_FIELDS}
                    if present else None),
         "trace_present": present,
@@ -374,7 +387,12 @@ def relocate_check(args) -> dict:
         (root / ".git").mkdir()
         dest_a = Path(args.dest_a) if args.dest_a else root / "a"
         dest_b = Path(args.dest_b) if args.dest_b else root / "b" / "deeper" / "nested"
-        for dest in (dest_a, dest_b):
+        for dest, custom in ((dest_a, args.dest_a), (dest_b, args.dest_b)):
+            if custom:
+                # A custom destination lies outside the temporary root: stop upward context
+                # discovery at the destination itself.
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / ".git").mkdir(exist_ok=True)
             shutil.copytree(source, dest, dirs_exist_ok=True)
         field, a = _identity(binary, dest_a / host_name, None)
         _, b = _identity(binary, dest_b / host_name, field)
