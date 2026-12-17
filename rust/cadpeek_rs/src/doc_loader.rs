@@ -590,6 +590,11 @@ pub(crate) fn parse_cache_budget_bytes(env_var: &str, default_mb: usize) -> usiz
     mb.saturating_mul(1024 * 1024)
 }
 
+/// Document cache budget in bytes: `CADPEEK_DOC_CACHE_MB` in whole MiB (default 192).
+pub(crate) fn doc_cache_budget_bytes() -> usize {
+    parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB)
+}
+
 /// Structural resident-memory estimate for a loaded `CadDocument`.
 /// Accounts for dense hatches, polyline vertices, proxy/raw payloads, objects, and compressed DWG expansion.
 pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument) -> usize {
@@ -878,7 +883,7 @@ fn load_versioned_doc_inner(
     known: Option<FileVersion>,
 ) -> Result<(Arc<CachedCadDoc>, bool, FileVersion), String> {
     let path = Path::new(path_str);
-    let budget = parse_cache_budget_bytes("CADPEEK_DOC_CACHE_MB", DEFAULT_DOC_CACHE_MB);
+    let budget = doc_cache_budget_bytes();
     let cache = CORE_DOC_CACHE.get_or_init(|| Mutex::new(DocLruCache::new()));
     let generation = lock_doc_cache(cache).generation;
 

@@ -31,10 +31,17 @@ impl FileStamp {
     fn needs_content_check(self) -> bool {
         #[cfg(unix)]
         if self.modified.is_some() && self.identity.3 != 0 {
-            return std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1");
+            return verify_content_enabled();
         }
         true
     }
+}
+
+/// Whether every read hashes the full file content: on unix only with `CADPEEK_VERIFY_CONTENT=1`
+/// (default off), elsewhere always. This only reports the setting: on unix a file without an
+/// mtime, or whose ctime nanoseconds are 0, is content-checked regardless.
+pub(crate) fn verify_content_enabled() -> bool {
+    !cfg!(unix) || std::env::var_os("CADPEEK_VERIFY_CONTENT").is_some_and(|v| v == "1")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

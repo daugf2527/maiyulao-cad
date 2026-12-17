@@ -686,7 +686,7 @@ enum Commands {
 EXAMPLES:
   maiyulao-cad doctor --json
 JSON OUTPUT:
-  { ok, version, runtime, python_required, oda_required, engines, cjk_font_detected }")]
+  { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation }")]
     Doctor {
         /// Output machine-readable JSON
         #[arg(long)]
@@ -1830,14 +1830,23 @@ fn finalize_render_json(
     Ok(())
 }
 
+/// The part of a version before its second '.' (`0.12.0` -> `0.12`); a version with fewer than
+/// two dots is returned unchanged.
+fn major_minor(v: &str) -> &str {
+    v.match_indices('.').nth(1).map_or(v, |(i, _)| &v[..i])
+}
+
 fn build_doctor_json() -> Value {
+    use _rust_core::engine_versions::{
+        ACADRUST, ACADRUST_GIT_REV, FONTDUE, I_OVERLAY, KRILLA, RSTAR, TINY_SKIA, TTF_PARSER,
+    };
     let font_ok = load_font_bytes(None).is_some();
     let allocator = if cfg!(not(any(target_os = "android", target_vendor = "win7"))) {
         "mimalloc"
     } else {
         "system"
     };
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "ok": true,
         "version": CORE_VERSION,
         "build_id": BUILD_ID,
@@ -1849,19 +1858,25 @@ fn build_doctor_json() -> Value {
         "python_required": false,
         "oda_required": false,
         "engines": {
-            "parser": "acadrust 0.6.9",
-            "rasterizer": "tiny-skia 0.12 + ttf-parser 0.25",
-            "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
-            "topology": "i_overlay 9.3.0 + geo-polygonize-core + planar half-edge",
-            "spatial_index": "rstar 0.14",
+            "parser": format!("acadrust {ACADRUST}"),
+            "rasterizer": format!("tiny-skia {} + ttf-parser {}", major_minor(TINY_SKIA), major_minor(TTF_PARSER)),
+            "vector_pdf": format!("krilla {} (CJK subsetting + ToUnicode)", major_minor(KRILLA)),
+            "topology": format!("i_overlay {I_OVERLAY} + geo-polygonize-core + planar half-edge"),
+            "spatial_index": format!("rstar {}", major_minor(RSTAR)),
             "ctb_parser": "native flate2",
             "cad_plugin_api": format!("{} (epistemic elicitation + .maiyulao-context.toml + CommandSpec)", env!("CARGO_PKG_VERSION")),
             "cad_enablers": format!("{} (dynamic blocks + annotative + DIESEL fields + smart count + DB audit + vertical classes)", env!("CARGO_PKG_VERSION")),
             "cad_standards": format!("{} (.dws/.dwt/.toml CHECKSTANDARDS + .dst sheet sets + .las layer states)", env!("CARGO_PKG_VERSION")),
-            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-OCR + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION"))
+            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-OCR + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION")),
+            "parser_git_rev": (!ACADRUST_GIT_REV.is_empty()).then_some(ACADRUST_GIT_REV),
+            "font_raster": format!("fontdue {FONTDUE} (via acadrust)")
         },
         "cjk_font_detected": font_ok
-    })
+    });
+    if let Value::Object(map) = &mut obj {
+        map.extend(_rust_core::runtime_report::doctor_runtime_fields(measure_cache::enabled()));
+    }
+    obj
 }
 
 fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
@@ -2638,15 +2653,65 @@ fn run() -> Result<(), String> {
             if json {
                 print_json_pretty(&obj)?;
             } else {
+                use _rust_core::engine_versions::{I_OVERLAY, KRILLA, RSTAR};
+                fn text(v: &Value) -> &str {
+                    v.as_str().unwrap_or_default()
+                }
+                fn on_off(v: &Value) -> &'static str {
+                    if v.as_bool() == Some(true) { "on" } else { "off" }
+                }
                 let font_ok = obj["cjk_font_detected"].as_bool().unwrap_or(false);
                 let allocator = obj["allocator"].as_str().unwrap_or("system");
+                let engines = &obj["engines"];
+                let budgets = &obj["cache_budgets"];
+                let mcp = &obj["mcp"];
+                let protocols: Vec<&str> = mcp["protocol_versions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let lexicons = if obj["ablation"]["domain_lexicons_disabled"].as_bool() == Some(true) {
+                    "disabled"
+                } else {
+                    "enabled"
+                };
                 println!("cadpeek-rs {}", CORE_VERSION);
                 println!("Runtime     : Pure-Rust standalone (ZERO Python / ZERO ODA / ZERO PyMuPDF)");
                 println!("Allocator   : {}", allocator);
-                println!("Parser      : acadrust 0.6.9 (native binary DWG AC1009..AC1032 + DXF)");
-                println!("Rasterizer  : tiny-skia 0.12 + ttf-parser 0.25 (PaperSpace VIEWPORT + CTB + Grid)");
-                println!("Vector PDF  : krilla 0.8 (multi-page + CJK font subsetting + searchable text)");
-                println!("Topology    : i_overlay 9.3 + rstar 0.14 (unbounded segment stitching)");
+                println!("Parser      : {} (native binary DWG AC1009..AC1032 + DXF)", text(&engines["parser"]));
+                println!("Rasterizer  : {} (PaperSpace VIEWPORT + CTB + Grid)", text(&engines["rasterizer"]));
+                println!("Vector PDF  : krilla {} (multi-page + CJK font subsetting + searchable text)", major_minor(KRILLA));
+                println!(
+                    "Topology    : i_overlay {} + rstar {} (unbounded segment stitching)",
+                    major_minor(I_OVERLAY),
+                    major_minor(RSTAR)
+                );
+                println!("Font raster : {}", text(&engines["font_raster"]));
+                println!("XREF policy : {}", text(&obj["xref_policy"]));
+                println!(
+                    "MCP         : protocols {} (default {}), result limit {} MiB, output limit {} MiB, structured {}",
+                    protocols.join(", "),
+                    text(&mcp["default_protocol"]),
+                    mcp["result_limit_mb"],
+                    mcp["output_limit_mb"],
+                    on_off(&mcp["structured"])
+                );
+                println!(
+                    "Caches      : doc {} MiB, scene {} MiB, working set {} MiB (effective {} MiB), XREF scene reuse {}, measure disk cache {}",
+                    budgets["doc_cache_mb"],
+                    budgets["scene_cache_mb"],
+                    budgets["working_set_mb"],
+                    budgets["working_set_effective_mb"],
+                    on_off(&budgets["xref_scene_cache"]),
+                    on_off(&budgets["measure_disk_cache"])
+                );
+                println!("Identity    : fast path {}", on_off(&obj["identity_fastpath"]));
+                println!(
+                    "Ablation    : domain lexicons {}, verify content {}",
+                    lexicons,
+                    on_off(&obj["ablation"]["verify_content"])
+                );
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
             }
         }

@@ -36,6 +36,7 @@ pub mod pdf_export;
 pub mod protocol;
 pub mod render;
 pub mod rich_ir;
+pub mod runtime_report;
 pub mod scene_ir;
 pub mod shx_font;
 pub mod svg_labels;
@@ -84,7 +85,7 @@ pub(crate) fn ensure_domain_hooks_registered() {
     });
 }
 
-pub const CORE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-pure-rust-acadrust-0.6.9");
+include!(concat!(env!("OUT_DIR"), "/engine_versions.rs"));
 pub const BUILD_GIT_HEAD: &str = env!("CADPEEK_GIT_HEAD");
 pub const BUILD_SRC_HASH: &str = env!("CADPEEK_SRC_HASH");
 pub const BUILD_ID: &str = env!("CADPEEK_BUILD_ID");

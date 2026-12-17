@@ -1139,8 +1139,9 @@ static CLI_META_SPECS: &[CommandSpec] = &[
         output_kind: "json",
         args: DOCTOR_ARGS,
         json_output_keys: &[
-            "ok", "version", "runtime", "allocator", "python_required",
-            "oda_required", "engines", "cjk_font_detected",
+            "ok", "version", "build_id", "git_head", "src_hash", "runtime", "rayon_threads",
+            "allocator", "python_required", "oda_required", "engines", "cjk_font_detected",
+            "identity_fastpath", "cache_budgets", "xref_policy", "mcp", "ablation",
         ],
         examples: &["maiyulao-cad doctor --json"],
     },

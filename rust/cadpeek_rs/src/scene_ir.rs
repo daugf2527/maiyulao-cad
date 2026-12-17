@@ -46,6 +46,17 @@ pub const MAX_MINSERT_DIM: u16 = crate::MAX_MINSERT_GRID as u16;
 const DEFAULT_SCENE_CACHE_MB: usize = 128;
 const SCENE_TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Scene cache budget in bytes: `CADPEEK_SCENE_CACHE_MB` in whole MiB (default 128).
+pub(crate) fn scene_cache_budget_bytes() -> usize {
+    crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB)
+}
+
+/// Whether a cached scene with XREF dependencies may be reused: `CADPEEK_XREF_CACHE=0` turns
+/// reuse off; unset or any other value keeps it on.
+pub(crate) fn xref_scene_cache_enabled() -> bool {
+    std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0")
+}
+
 // ===========================================================================
 // 1. O(N) XClipIndex
 // ===========================================================================
@@ -2567,7 +2578,7 @@ impl NormalizedScene {
     // The initializer runs only once. Do not touch other OnceLocks or drop a scene under the LRU lock.
     fn charge_lazy_view(&self, bytes: usize) {
         if let Some(cache) = SCENE_CACHE.get() {
-            let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+            let budget = scene_cache_budget_bytes();
             let removed = lock_scene_cache(cache).charge(self, bytes, budget);
             drop(removed);
         }
@@ -2755,14 +2766,14 @@ pub(crate) fn load_scene_snapshot(
         auto_rotate,
         policy: crate::fidelity_ext::current_xref_sandbox_policy(path),
     };
-    let budget = crate::parse_cache_budget_bytes("CADPEEK_SCENE_CACHE_MB", DEFAULT_SCENE_CACHE_MB);
+    let budget = scene_cache_budget_bytes();
     let cache = SCENE_CACHE.get_or_init(|| Mutex::new(SceneLruCache::new()));
     let generation = lock_scene_cache(cache).generation;
     let key_lock = SCENE_INFLIGHT_LOCKS.acquire(&format!("{key:?}"));
     let _guard = crate::cache_version::wait_for_key(&key_lock)?;
     for _ in 0..MAX_LOAD_ATTEMPTS {
         crate::cache_version::check_cancelled()?;
-        let allow_xref_cache = std::env::var_os("CADPEEK_XREF_CACHE").is_none_or(|v| v != "0");
+        let allow_xref_cache = xref_scene_cache_enabled();
         let previous = lock_scene_cache(cache).entries.iter()
             .find(|s| s.key == key).map(|s| (s.version, Arc::clone(&s.dependencies)));
         let mut known = None;
