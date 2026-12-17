@@ -2,6 +2,16 @@
 
 All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are documented here.
 
+## Unreleased
+
+- Add a top-level `doc_id` to `inspect`, `query`, `measure`, `render`, `audit` and `diff` results in the CLI and MCP. It follows `ok`. For drawings without XREFs it equals the 11.3.1 `snapshot_version`.
+- Drawings with XREFs now report a `v2:` identity. It stays the same when the drawing and its XREFs are moved together to another folder or drive, and changes when any XREF file changes. `query` returns the same value as `snapshot_version`.
+- Paging cursors (`snapshot_version`) issued by 11.3.x for drawings with XREFs are still accepted in 11.4.x. From 11.5 they return `INPUT_CHANGED`; restart from offset 0.
+- `source_ref` values issued by 11.3.x for drawings with XREFs return `STALE_SOURCE`; run `query` again. References for drawings without XREFs are unchanged.
+- The opt-in measure disk cache (`CADPEEK_MEASURE_CACHE_DIR`) starts cold once after upgrading.
+- `diff` reports the identity of `file_b`. The identity of `file_a` is not exposed.
+- Directory and `.dst` results report `doc_id: null` at the top level. Files listed by `inspect <dir>` carry their own `doc_id` (`null` when a file fails). Sheets listed in `.dst` results, and per-drawing entries when `audit` runs on a directory or `.dst`, do not carry `doc_id` yet.
+
 ## [11.3.1] - 2026-12-16
 
 **绘图与编辑 · Draw and edit DWG / DXF**

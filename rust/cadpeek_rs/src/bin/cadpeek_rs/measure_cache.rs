@@ -52,7 +52,7 @@ impl Entry {
             .collect();
         settings.sort();
         let input = serde_json::to_vec(&(
-            "measure-v1",
+            "measure-v2",
             _rust_core::BUILD_SRC_HASH,
             _rust_core::BUILD_ID,
             std::env::consts::ARCH,
@@ -69,6 +69,8 @@ impl Entry {
         .ok()?;
         let key: [u8; 32] = Sha256::digest(input).into();
         // A collision only replaces a slot. The complete key participates in verification.
+        // Slot files are checked against the complete key, so entries stored under an older
+        // key label simply miss and get overwritten; the directory name does not change.
         let dir = PathBuf::from(base).join("measure-v1");
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
