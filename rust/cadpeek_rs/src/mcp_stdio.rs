@@ -443,6 +443,7 @@ impl RequestContext {
 }
 
 mod output;
+mod prompts;
 mod resources;
 mod runtime;
 
@@ -555,7 +556,8 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
                     "protocolVersion": negotiated_ver,
                     "capabilities": {
                         "tools": {},
-                        "resources": {}
+                        "resources": {},
+                        "prompts": {}
                     },
                     "serverInfo": {
                         "name": "maiyulao-cad",
@@ -596,6 +598,12 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
                 .unwrap_or_else(|| runtime::busy(id));
             Some(body)
         }
+        // Prompts only render text, so they are answered inline and never queued.
+        "prompts/list" => Some(jsonrpc_ok(id, prompts::prompts_list())),
+        "prompts/get" => Some(match prompts::prompts_get(params) {
+            Ok(result) => jsonrpc_ok(id, result),
+            Err(message) => jsonrpc_error(id, -32602, &message),
+        }),
         _ => Some(jsonrpc_error(
             id,
             -32601,
@@ -2945,7 +2953,7 @@ mod tests {
         let init = answer(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
         assert_eq!(
             init.pointer("/result/capabilities"),
-            Some(&json!({"tools": {}, "resources": {}}))
+            Some(&json!({"tools": {}, "resources": {}, "prompts": {}}))
         );
         let list = answer(json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}));
         assert_eq!(list.get("result"), Some(&json!({"resources": []})));
