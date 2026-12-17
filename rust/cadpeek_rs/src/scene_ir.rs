@@ -5470,6 +5470,28 @@ pub fn build_normalized_scene_with_opts(
     build_scene_with_references(doc, parent_path, layout_arg, auto_rotate, shx_dirs, &xrefs)
 }
 
+/// Like [`build_normalized_scene_with_opts`], but XREFs resolve from `host` (the
+/// [`scene_host_path`] form) under `policy`, and their dependencies are recorded in `deps`
+/// for deriving the document identity. An empty `host` resolves no XREFs.
+pub(crate) fn build_normalized_scene_tracked(
+    doc: &CadDocument,
+    host: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+    shx_dirs: &[PathBuf],
+    policy: &crate::fidelity_ext::XrefSandboxPolicy,
+    deps: &mut crate::fidelity_ext::XrefDependencies,
+) -> Result<NormalizedScene, String> {
+    let xrefs = if host.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        crate::fidelity_ext::resolve_xrefs_tracked(
+            doc, host, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH, policy, Some(deps), None,
+        )
+    };
+    build_scene_with_references(doc, Some(host), layout_arg, auto_rotate, shx_dirs, &xrefs)
+}
+
 fn build_scene_with_references(
     doc: &CadDocument,
     parent_path: Option<&Path>,

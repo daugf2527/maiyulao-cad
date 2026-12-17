@@ -1673,8 +1673,12 @@ fn print_inspect_full_streaming(
         extra: serde_json::Map<String, Value>,
     }
 
+    // Typed streaming output cannot go through attach_agent_fields: the inner doc_id comes
+    // from the InspectOutput field and the envelope mirrors it first, as attach places it.
     #[derive(Serialize)]
     struct InspectFullEnvelope<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        doc_id: Option<&'a str>,
         inspect: InspectFullInner<'a>,
         preview: Option<&'a RenderOutcome>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1709,6 +1713,7 @@ fn print_inspect_full_streaming(
         extra: extra_inner,
     };
     let env = InspectFullEnvelope {
+        doc_id: res.doc_id.as_deref(),
         inspect: inner,
         preview: preview_out,
         elicitation: top_elicitation,
@@ -2645,7 +2650,7 @@ fn run() -> Result<(), String> {
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
             }
         }
-        Commands::Inspect(args) => {
+        Commands::Inspect(args) => _rust_core::with_request_snapshot(&args.file.clone(), || -> Result<(), String> {
             let InspectArgs {
                 file,
                 layout,
@@ -2690,6 +2695,7 @@ fn run() -> Result<(), String> {
                     Some(&mut val),
                 )?;
                 if json {
+                    attach_agent_fields(&mut val, None);
                     print_json_pretty(&val)?;
                 } else {
                     let sheets_n = val
@@ -2732,6 +2738,7 @@ fn run() -> Result<(), String> {
                         save_context,
                         Some(&mut val),
                     )?;
+                    attach_agent_fields(&mut val, None);
                     print_json_pretty(&val)?;
                 } else {
                     execute_batch_cmd(
@@ -2818,6 +2825,11 @@ fn run() -> Result<(), String> {
                     Some(&mut val),
                 )?;
                 if json {
+                    let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                    if let Some(ins_val) = val.get_mut("inspect") {
+                        attach_agent_fields(ins_val, doc_id.as_deref());
+                    }
+                    attach_agent_fields(&mut val, doc_id.as_deref());
                     if full || fields.is_some() {
                         print_json_pretty(&val)?;
                     } else {
@@ -2972,6 +2984,11 @@ fn run() -> Result<(), String> {
                                 top_obj.insert("context_applied".into(), ca);
                             }
                         }
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        if let Some(ins_val) = val.get_mut("inspect") {
+                            attach_agent_fields(ins_val, doc_id.as_deref());
+                        }
+                        attach_agent_fields(&mut val, doc_id.as_deref());
                         if full || fields.is_some() {
                             print_json_pretty(&val)?;
                         } else {
@@ -3029,7 +3046,8 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-        }
+            Ok(())
+        })?,
         Commands::Search {
             file,
             pattern,
@@ -5258,6 +5276,7 @@ mod tests {
         use _rust_core::{BBoxDict, DimItem, ProbeInfo};
         let out = InspectOutput {
             ok: true,
+            doc_id: None,
             probe: ProbeInfo {
                 version_code: None,
                 tianzheng_suspected: false,

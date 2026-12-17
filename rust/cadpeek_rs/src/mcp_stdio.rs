@@ -1094,6 +1094,7 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
             }
         }
         v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        crate::doc_identity::attach_agent_fields(&mut val, None);
         return Ok(val);
     }
 
@@ -1122,95 +1123,100 @@ fn tool_cad_inspect(args: &Value) -> Result<Value, String> {
             }
         }
         v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        crate::doc_identity::attach_agent_fields(&mut val, None);
         return Ok(val);
     }
 
-    let cached = load_cad_doc_cached(file)?;
-    if layout.eq_ignore_ascii_case("all") {
-        let layout_names = crate::list_target_layouts_for_all(&cached.doc, &crate::build_layer_states(&cached.doc));
-        let mut layouts_inspected = Vec::with_capacity(layout_names.len());
-        let mut primary_texts_len = 0usize;
-        for (idx, lay) in layout_names.iter().enumerate() {
-            let (v, tlen) = inspect_single_layout_base_mcp_value(
-                file,
-                &cached,
-                lay,
-                false,
-                no_rotate,
-                fields,
-                full,
-                max_texts,
-                include_entities,
-                include_occluded,
-            )?;
-            if idx == 0 {
-                primary_texts_len = tlen;
+    crate::with_request_snapshot(file, || -> Result<Value, String> {
+        let cached = load_cad_doc_cached(file)?;
+        if layout.eq_ignore_ascii_case("all") {
+            let layout_names = crate::list_target_layouts_for_all(&cached.doc, &crate::build_layer_states(&cached.doc));
+            let mut layouts_inspected = Vec::with_capacity(layout_names.len());
+            let mut primary_texts_len = 0usize;
+            for (idx, lay) in layout_names.iter().enumerate() {
+                let (v, tlen) = inspect_single_layout_base_mcp_value(
+                    file,
+                    &cached,
+                    lay,
+                    false,
+                    no_rotate,
+                    fields,
+                    full,
+                    max_texts,
+                    include_entities,
+                    include_occluded,
+                )?;
+                if idx == 0 {
+                    primary_texts_len = tlen;
+                }
+                layouts_inspected.push(v);
             }
-            layouts_inspected.push(v);
-        }
-        let mut top_val = json!({
-            "ok": true,
-            "multi_layout": true,
-            "active_layout": "all",
-            "layout_count": layouts_inspected.len(),
-            "layouts_inspected": layouts_inspected,
-        });
-        let fields_set = v7_bridge::parse_fields_set(fields);
-        {
-            let snap = top_val
-                .get("layouts_inspected")
-                .and_then(|a| a.as_array())
-                .and_then(|a| a.first())
-                .map(v7_bridge::summary_inputs)
-                .unwrap_or_else(|| v7_bridge::summary_inputs(&top_val));
-            if let Some(top_obj) = top_val.as_object_mut() {
-                v7_bridge::attach_inspect_native_enrichments_with_opts(
-                    top_obj,
-                    &cached.doc,
-                    primary_texts_len,
-                    fields_set.as_ref(),
-                    Some(Path::new(file)),
-                    sheet_set.map(Path::new),
-                );
-                v7_bridge::attach_elicitation_and_context(
-                    top_obj,
-                    VerbKind::Inspect,
-                    &cached.doc,
-                    Some(&snap),
-                    None,
-                    source_file.as_deref(),
-                    &pack,
-                    fields_set.as_ref(),
-                );
+            let mut top_val = json!({
+                "ok": true,
+                "multi_layout": true,
+                "active_layout": "all",
+                "layout_count": layouts_inspected.len(),
+                "layouts_inspected": layouts_inspected,
+            });
+            let fields_set = v7_bridge::parse_fields_set(fields);
+            {
+                let snap = top_val
+                    .get("layouts_inspected")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .map(v7_bridge::summary_inputs)
+                    .unwrap_or_else(|| v7_bridge::summary_inputs(&top_val));
+                if let Some(top_obj) = top_val.as_object_mut() {
+                    v7_bridge::attach_inspect_native_enrichments_with_opts(
+                        top_obj,
+                        &cached.doc,
+                        primary_texts_len,
+                        fields_set.as_ref(),
+                        Some(Path::new(file)),
+                        sheet_set.map(Path::new),
+                    );
+                    v7_bridge::attach_elicitation_and_context(
+                        top_obj,
+                        VerbKind::Inspect,
+                        &cached.doc,
+                        Some(&snap),
+                        None,
+                        source_file.as_deref(),
+                        &pack,
+                        fields_set.as_ref(),
+                    );
+                }
             }
-        }
-        if let Some(bt) = budget_tokens {
-            if let Some(top_obj) = top_val.as_object_mut() {
-                crate::apply_multi_layout_inspect_token_budget(top_obj, bt, file);
+            if let Some(bt) = budget_tokens {
+                if let Some(top_obj) = top_val.as_object_mut() {
+                    crate::apply_multi_layout_inspect_token_budget(top_obj, bt, file);
+                }
             }
+            v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut top_val))?;
+            crate::doc_identity::attach_agent_fields(&mut top_val, crate::request_doc_id_or_derive(file).as_deref());
+            return Ok(top_val);
         }
-        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut top_val))?;
-        return Ok(top_val);
-    }
 
-    let mut val = inspect_single_layout_mcp_value(
-        file,
-        &cached,
-        layout,
-        true,
-        no_rotate,
-        fields,
-        full,
-        max_texts,
-        include_entities,
-        include_occluded,
-        budget_tokens,
-        sheet_set,
-        source_file.as_deref(),
-        &pack,
-    )?;
-    v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
-    Ok(val)
+        let mut val = inspect_single_layout_mcp_value(
+            file,
+            &cached,
+            layout,
+            true,
+            no_rotate,
+            fields,
+            full,
+            max_texts,
+            include_entities,
+            include_occluded,
+            budget_tokens,
+            sheet_set,
+            source_file.as_deref(),
+            &pack,
+        )?;
+        v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
+        Ok(val)
+    })
 }
 
 fn tool_cad_search(args: &Value) -> Result<Value, String> {

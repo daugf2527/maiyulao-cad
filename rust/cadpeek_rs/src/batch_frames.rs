@@ -175,6 +175,7 @@ pub struct CatalogEntry {
     pub size_kb: f64,
     pub version: Option<String>,
     pub ok: bool,
+    pub doc_id: Option<String>,
     pub error: Option<String>,
     pub active_layout: String,
     pub visible_entities: usize,
@@ -2911,8 +2912,15 @@ fn process_single_catalog_file(
 
     let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
         crate::cache_version::check_cancelled()?;
+        // Version reads around the uncached parse give each member its own request identity.
+        let version = crate::cache_version::FileVersion::read(path, None)?;
         let (doc, probe) = load_cad_doc(path)?;
-        let inspect = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)?;
+        if !version.unchanged(path) {
+            return Err("InputChanged: drawing changed during request".into());
+        }
+        let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
+            inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)
+        })?;
         let (frame_count, frame_error) =
             match detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate) {
                 Ok(f) => (Some(f.frame_count), None),
@@ -2967,6 +2975,7 @@ fn process_single_catalog_file(
                 size_kb,
                 version: inspect.probe.version_code.clone(),
                 ok: true,
+                doc_id: inspect.doc_id.clone(),
                 error: None,
                 active_layout: inspect.active_layout.clone(),
                 visible_entities: inspect.visible_entities,
@@ -2993,6 +3002,7 @@ fn process_single_catalog_file(
                 size_kb,
                 version: None,
                 ok: false,
+                doc_id: None,
                 error: Some(err_msg),
                 active_layout: String::new(),
                 visible_entities: 0,
@@ -3030,6 +3040,7 @@ fn process_single_catalog_file(
                 size_kb,
                 version: None,
                 ok: false,
+                doc_id: None,
                 error: Some("Internal panic while parsing drawing".to_string()),
                 active_layout: String::new(),
                 visible_entities: 0,
@@ -4207,6 +4218,7 @@ mod tests {
             size_kb: 123.45,
             version: Some("AC1032".to_string()),
             ok: true,
+            doc_id: None,
             error: None,
             active_layout: "Model".to_string(),
             visible_entities: 420,

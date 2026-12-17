@@ -737,6 +737,8 @@ pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>
 struct RequestSnapshot {
     path: String,
     loaded: Option<(Arc<CachedCadDoc>, FileVersion)>,
+    /// Host version given by a caller that parses the drawing itself, bypassing the cache.
+    version: Option<FileVersion>,
     identity: Option<RequestIdentity>,
 }
 
@@ -752,6 +754,16 @@ thread_local! {
 /// Reuse one host document during synchronous layout selection, query, measurement and
 /// result enrichment. XREFs and other requests retain normal LRU semantics.
 pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
+    with_request_scope(path, None, run)
+}
+
+/// Request scope for a drawing the caller parsed itself without the document cache:
+/// `version` is the host version read before and re-checked after that parse.
+pub(crate) fn with_request_version<T>(path: &str, version: FileVersion, run: impl FnOnce() -> T) -> T {
+    with_request_scope(path, Some(version), run)
+}
+
+fn with_request_scope<T>(path: &str, version: Option<FileVersion>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<RequestSnapshot>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -761,6 +773,7 @@ pub fn with_request_snapshot<T>(path: &str, run: impl FnOnce() -> T) -> T {
     let _restore = Restore(REQUEST_SNAPSHOT.replace(Some(RequestSnapshot {
         path: path.to_owned(),
         loaded: None,
+        version,
         identity: None,
     })));
     run()
@@ -826,11 +839,12 @@ pub(crate) fn derive_request_identity(
 }
 
 /// The host version the current request loaded for `path_str` (exact path string match,
-/// like `load_versioned_doc`); `None` outside a request or before the host is loaded.
+/// like `load_versioned_doc`), else the version its scope was opened with by
+/// `with_request_version`; `None` outside a request or before the host is loaded.
 pub(crate) fn request_host_version(path_str: &str) -> Option<FileVersion> {
     REQUEST_SNAPSHOT.with_borrow(|slot| {
         let snapshot = slot.as_ref().filter(|s| s.path == path_str)?;
-        snapshot.loaded.as_ref().map(|(_, version)| *version)
+        snapshot.loaded.as_ref().map(|(_, version)| *version).or(snapshot.version)
     })
 }
 
@@ -1084,6 +1098,34 @@ mod tests {
         assert_eq!(before, None);
         assert_eq!(other, None);
         let expected = FileVersion::read(Path::new(path_str), None).unwrap().token();
+        assert_eq!(loaded.map(FileVersion::token), Some(expected));
+        assert_eq!(request_host_version(path_str), None);
+    }
+
+    #[test]
+    fn request_host_version_falls_back_to_scope_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drawing.dxf");
+        acadrust::DxfWriter::new(&CadDocument::new()).write_to_file(&path).unwrap();
+        let path_str = path.to_str().unwrap();
+        let other = dir.path().join("other.dxf");
+        let other_str = other.to_str().unwrap();
+        // A stand-in version that no real read of the file can produce.
+        let opened = FileVersion::sample(7);
+        let (before, elsewhere, nested, loaded) = with_request_version(path_str, opened, || {
+            let before = request_host_version(path_str);
+            let elsewhere = request_host_version(other_str);
+            // A nested request scope for another path hides this one until it ends.
+            let nested = with_request_snapshot(other_str, || request_host_version(path_str));
+            load_cad_doc_cached_with_hit(path_str).unwrap();
+            (before, elsewhere, nested, request_host_version(path_str))
+        });
+        assert_eq!(before.map(FileVersion::token), Some(opened.token()));
+        assert_eq!(elsewhere, None);
+        assert_eq!(nested, None);
+        // The version the request loaded the host at takes precedence over the scope version.
+        let expected = FileVersion::read(&path, None).unwrap().token();
+        assert_ne!(expected, opened.token());
         assert_eq!(loaded.map(FileVersion::token), Some(expected));
         assert_eq!(request_host_version(path_str), None);
     }

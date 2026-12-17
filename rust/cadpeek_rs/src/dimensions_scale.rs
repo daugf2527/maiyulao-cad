@@ -2426,6 +2426,8 @@ pub struct PaperLayoutSummary {
 #[derive(Serialize, Clone)]
 pub struct InspectOutput {
     pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
     pub probe: ProbeInfo,
     pub active_layout: String,
     pub raw_layout: String,

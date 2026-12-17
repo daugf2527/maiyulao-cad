@@ -2,10 +2,11 @@
 //! 文档身份计次 trace（identity.summary）—— CLI / MCP 黑盒测试
 //! 设置 CADPEEK_TRACE_JSONL 后，每个 CLI 命令与每个 MCP tools/call 恰好输出一条 identity.summary，
 //! data 为 12 个固定字段（键序固定）：verb / transport 为字符串，其余 10 个为非负整数。
-//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure / render / audit 的
+//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure / render / audit / inspect 的
 //! 每请求单次派生另由计次测试按阈值断言（阈值与口径见各测试注释）。
-//! 同文件还验证 query / measure / render / audit 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
-//! render 与 audit 与 query 同值、CLI 与 MCP 一致、cursor 绑定、目录模式根为 null，以及写入 doc_id 是每条输出路径的最后一步。
+//! 同文件还验证 query / measure / render / audit / inspect 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
+//! render、audit、inspect 与 query 同值、CLI 与 MCP 一致、cursor 绑定、目录模式根为 null，以及写入 doc_id 是每条输出路径的最后一步；
+//! inspect 另验证 CLI {inspect, preview} 包络根镜像同值、--fields 投影与 budget 裁剪后 doc_id 仍在、目录成员条目带 doc_id。
 //! 每条 summary 都以 println! 打印，`--nocapture` 运行时即为本地计次基线。
 //! 带 trace 的子进程都设置 CADPEEK_VERIFY_CONTENT=1（Linux 上每次读取都做全量哈希，近似 Windows 的计次）。
 //! 样本：公开样本 xref_office 三件复制进临时目录（宿主与两个外参同目录，按相对路径解析）；
@@ -1266,6 +1267,397 @@ fn audit_attach_is_final() {
                     "{tag}: response has no domain"
                 );
                 assert_eq!(resp["domain"], "core", "{tag}: not the default domain enrichment path");
+            }
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// inspect 的子图解析上限 2N，取自文档身份 spike 一节基线表，非身份引入：smart bbox 与 xref/wipeout 场景构建
+/// 各解析每个子图 1 次（子图缓存只在单次外参解析内有效）
+const INSPECT_CHILD_PARSES: u64 = 2 * CLOSURE_CHILDREN;
+
+/// 目录 inspect 中解析失败的成员：内容不是图纸的 .dxf（只含 ASCII）
+const BROKEN_MEMBER: &str = "broken.dxf";
+
+/// 在 stage_sheets 的两张无外参公开样本之外再放一个 BROKEN_MEMBER，返回该目录（目录 inspect 的输入）
+fn stage_catalog_dir(dir: &Path) -> PathBuf {
+    let sheets = stage_sheets(dir);
+    std::fs::write(sheets.join(BROKEN_MEMBER), "not a drawing\n").expect("write broken member");
+    sheets
+}
+
+/// 合成子视图网格（R12 DXF，只含 ASCII）：6 列 × 5 行共 30 个互不相连的 Z 形（每个由 3 条 LINE 组成，边长 50、
+/// 间距 100），多于 frames 检测保留的子视图上限 24，frames 以 sub_views_truncated 原因降级。返回路径
+fn write_sub_view_grid(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).expect("create sub-view grid dir");
+    let mut grid = r12_header() + &dxf(&["0", "SECTION", "2", "ENTITIES"]);
+    for row in 0..5 {
+        for col in 0..6 {
+            let (x0, y0) = (col * 100, row * 100);
+            let (x1, y1) = (x0 + 50, y0 + 50);
+            for line in [[x0, y0, x1, y0], [x1, y0, x0, y1], [x0, y1, x1, y1]] {
+                let [xa, ya, xb, yb] = line.map(|v| v.to_string());
+                grid += &dxf(&[
+                    "0", "LINE", "8", "0", "10", &xa, "20", &ya, "30", "0", "11", &xb, "21", &yb, "31", "0",
+                ]);
+            }
+        }
+    }
+    grid += &dxf(&["0", "ENDSEC", "0", "EOF"]);
+    let path = dir.join("grid.dxf");
+    std::fs::write(&path, grid).expect("write grid.dxf");
+    path
+}
+
+/// CLI 单文件 inspect --json 的 {inspect, preview} 包络：根对象不含 ok，doc_id 是第一个键（attach_agent_fields
+/// 在无 ok 的对象上写在下标 0），与内层 inspect 对象紧跟 ok 的 doc_id 同值；返回该值
+fn inspect_envelope_doc_id(tag: &str, resp: &Value) -> String {
+    let obj = resp
+        .as_object()
+        .unwrap_or_else(|| panic!("{tag}: response is not a JSON object: {resp}"));
+    assert!(!obj.contains_key("ok"), "{tag}: envelope root has ok");
+    assert!(obj.contains_key("doc_id"), "{tag}: envelope root has no doc_id");
+    assert!(obj.contains_key("inspect"), "{tag}: envelope root has no inspect object");
+    assert_eq!(
+        obj.keys().next().map(String::as_str),
+        Some("doc_id"),
+        "{tag}: doc_id must be the first envelope key"
+    );
+    let inner = doc_id_string(&format!("{tag} .inspect"), &obj["inspect"]);
+    assert_eq!(obj["doc_id"], inner.as_str(), "{tag}: envelope doc_id differs from .inspect doc_id");
+    inner
+}
+
+/// 不动点（CLI 包络）：包络根以自身的 doc_id 再调用一次 attach_agent_fields，序列化逐字节不变，doc_id 是第一个键；
+/// 内层 inspect 对象按 assert_attach_is_final 校验
+fn assert_envelope_attach_is_final(tag: &str, resp: &Value) {
+    inspect_envelope_doc_id(tag, resp);
+    let mut copy = resp.clone();
+    _rust_core::doc_identity::attach_agent_fields(&mut copy, resp.get("doc_id").and_then(Value::as_str));
+    let after = serde_json::to_string(&copy).expect("serialize copy");
+    let before = serde_json::to_string(resp).expect("serialize response");
+    assert!(after == before, "{tag}: attach_agent_fields is not a fixed point of the envelope");
+    assert_attach_is_final(&format!("{tag} .inspect"), &resp["inspect"]);
+}
+
+/// inspect 计次判据：identity_computes == 1（只计 XrefDependencies::doc_id 的派生次数）、identity_cold_paths == 0；
+/// 返回 summary 供调用方追加断言
+fn assert_inspect_counts<'a>(tag: &str, data: &'a Value, transport: &str) -> &'a Map<String, Value> {
+    let obj = check_summary(tag, data, "inspect", transport);
+    print_summary(tag, obj);
+    assert_eq!(counter(obj, "identity_computes"), 1, "{tag}: identity_computes");
+    assert_eq!(counter(obj, "identity_cold_paths"), 0, "{tag}: identity_cold_paths");
+    obj
+}
+
+/// inspect 响应的顶层 doc_id：xref_office 副本、合成闭包与无外参公开样本上，CLI 普通 --json 与流式完整输出
+/// （--full --json）的包络中，内层 inspect 对象的 doc_id 紧跟 ok，包络根的 doc_id 是第一个键且与内层同值；
+/// MCP cad_inspect 根对象的 doc_id 紧跟 ok；各值都等于同一文件 query 的 doc_id
+#[test]
+fn inspect_doc_id_follows_ok() {
+    let tmp = hermetic_tempdir();
+    let [(_, office), (_, synthetic)] = stage_fixtures(tmp.path());
+    let plain = stage_public(tmp.path(), NO_XREF_SAMPLE);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let hosts = [("xref_office", &office), ("synthetic", &synthetic), (NO_XREF_SAMPLE, &plain)];
+    for (id, (fixture, host)) in (1u64..).zip(hosts) {
+        let file = path_str(host);
+        let query_id = query_doc_id(file);
+        if host == &plain {
+            assert_eq!(query_id, file_token(host), "{fixture}: closure-free doc_id is the file token");
+        } else {
+            assert!(is_v2_doc_id(&query_id), "{fixture}: closure doc_id is not v2: {query_id}");
+        }
+        // (用例, CLI 参数)：普通 JSON 输出与流式完整输出
+        let cli_cases = [
+            ("json", vec!["inspect", file, "--json"]),
+            ("streaming full", vec!["inspect", file, "--full", "--json"]),
+        ];
+        for (case, cli_args) in cli_cases {
+            let tag = format!("cli {fixture} inspect {case}");
+            let cli = cli_json(&cli_args, true);
+            assert_eq!(inspect_envelope_doc_id(&tag, &cli), query_id, "{tag}: doc_id != query doc_id");
+        }
+        let mcp = session.call_tool(id, "cad_inspect", json!({"file": file}));
+        let tag = format!("mcp {fixture} inspect");
+        assert_eq!(doc_id_string(&tag, &mcp), query_id, "{tag}: doc_id != query doc_id");
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// --fields 只请求一个与 doc_id 无关的键：bbox 走快速投影（投影对象不含 doc_id，由最终写入补上），probe 走序列化后
+/// 按请求键保留的路径；两种情形下 CLI 内层 inspect 对象与 MCP 根对象都含请求键、不含未请求的 active_layout，
+/// doc_id 仍紧跟 ok 且等于 query 的 doc_id，CLI 包络根同值
+#[test]
+fn inspect_fields_projection_keeps_doc_id() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let query_id = query_doc_id(file);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    for (id, field) in (1u64..).zip(["bbox", "probe"]) {
+        let cli = cli_json(&["inspect", file, "--fields", field, "--json"], true);
+        let tag = format!("cli inspect --fields {field}");
+        assert_eq!(inspect_envelope_doc_id(&tag, &cli), query_id, "{tag}: doc_id != query doc_id");
+        let mcp = session.call_tool(id, "cad_inspect", json!({"file": file, "fields": field}));
+        for (transport, resp) in [("cli", &cli["inspect"]), ("mcp", &mcp)] {
+            let tag = format!("{transport} inspect --fields {field}");
+            assert_eq!(doc_id_string(&tag, resp), query_id, "{tag}: doc_id != query doc_id");
+            let obj = resp.as_object().expect("doc_id_string checked an object");
+            assert!(obj.contains_key(field), "{tag}: requested field missing");
+            assert!(!obj.contains_key("active_layout"), "{tag}: unrequested active_layout kept");
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 极小的 budget_tokens（50）触发 budget 裁剪（budget_pruned 非空）后，CLI 内层 inspect 对象与 MCP 根对象的
+/// doc_id 仍紧跟 ok 且等于 query 的 doc_id，CLI 包络根同值
+#[test]
+fn inspect_budget_keeps_doc_id() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let query_id = query_doc_id(file);
+    let cli = cli_json(&["inspect", file, "--budget-tokens", "50", "--json"], true);
+    let tag = "cli inspect budget";
+    assert_eq!(inspect_envelope_doc_id(tag, &cli), query_id, "{tag}: doc_id != query doc_id");
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mcp = session.call_tool(1, "cad_inspect", json!({"file": file, "budget_tokens": 50}));
+    for (transport, resp) in [("cli", &cli["inspect"]), ("mcp", &mcp)] {
+        let tag = format!("{transport} inspect budget");
+        assert_eq!(doc_id_string(&tag, resp), query_id, "{tag}: doc_id != query doc_id");
+        let obj = resp.as_object().expect("doc_id_string checked an object");
+        assert!(obj.contains_key("budget_pruned"), "{tag}: response has no budget_pruned");
+        assert!(
+            resp["budget_pruned"].as_array().is_some_and(|pruned| !pruned.is_empty()),
+            "{tag}: budget pruning did not remove anything"
+        );
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// --layout all：xref_office 副本（至少 2 个布局）与合成闭包上，CLI 包络根与内层 inspect 对象、MCP 根对象的
+/// doc_id 都紧跟 ok（包络根为第一个键）、multi_layout 为 true，取值与同一文件单 layout inspect 的 doc_id 相同
+#[test]
+fn inspect_layout_all_reports_doc_id() {
+    let tmp = hermetic_tempdir();
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mut ids = 1u64..;
+    for (fixture, host) in stage_fixtures(tmp.path()) {
+        let file = path_str(&host);
+        let single_tag = format!("cli {fixture} inspect");
+        let single = inspect_envelope_doc_id(&single_tag, &cli_json(&["inspect", file, "--json"], true));
+        let mcp_single = session.call_tool(ids.next().expect("request id"), "cad_inspect", json!({"file": file}));
+        let tag = format!("mcp {fixture} inspect");
+        assert_eq!(doc_id_string(&tag, &mcp_single), single, "{tag}: doc_id differs from CLI");
+
+        let cli = cli_json(&["inspect", file, "--layout", "all", "--json"], true);
+        let tag = format!("cli {fixture} inspect all layouts");
+        assert_eq!(inspect_envelope_doc_id(&tag, &cli), single, "{tag}: doc_id != single layout doc_id");
+        let mcp = session.call_tool(
+            ids.next().expect("request id"),
+            "cad_inspect",
+            json!({"file": file, "layout": "all"}),
+        );
+        for (transport, resp) in [("cli", &cli["inspect"]), ("mcp", &mcp)] {
+            let tag = format!("{transport} {fixture} inspect all layouts");
+            assert_eq!(doc_id_string(&tag, resp), single, "{tag}: doc_id != single layout doc_id");
+            let obj = resp.as_object().expect("doc_id_string checked an object");
+            assert!(obj.contains_key("multi_layout"), "{tag}: response has no multi_layout");
+            assert_eq!(resp["multi_layout"], true, "{tag}: not the multi-layout result");
+            if fixture == "xref_office" {
+                assert!(obj.contains_key("layout_count"), "{tag}: response has no layout_count");
+                let count = resp["layout_count"].as_u64();
+                assert!(count.is_some_and(|n| n >= 2), "{tag}: layout_count = {count:?}");
+            }
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 目录 inspect：临时目录放两张无外参公开样本与一个内容非法的 .dxf，CLI --json（--out）与 MCP cad_inspect（out）的
+/// 根对象 doc_id 为 JSON null、紧跟 ok；响应指向的 catalog.json 中每个成员条目都有紧跟 ok 的 doc_id：解析成功的
+/// 成员等于测试内独立计算的文件内容 token，解析失败的成员为 null
+#[test]
+fn inspect_directory_members_carry_doc_id() {
+    let tmp = hermetic_tempdir();
+    let sheets = stage_catalog_dir(&tmp.path().join("sheets"));
+    let dir = path_str(&sheets);
+    let cli_out = tmp.path().join("catalog-cli");
+    let mcp_out = tmp.path().join("catalog-mcp");
+    let cli = cli_json(&["inspect", dir, "--out", path_str(&cli_out), "--json"], true);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mcp = session.call_tool(1, "cad_inspect", json!({"file": dir, "out": path_str(&mcp_out)}));
+    let mut expected_names: Vec<&str> = SHEET_SAMPLES.iter().copied().chain([BROKEN_MEMBER]).collect();
+    expected_names.sort_unstable();
+    for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+        let tag = format!("{transport} inspect directory");
+        assert_eq!(doc_id_after_ok(&tag, resp), &Value::Null, "{tag}: root doc_id is not null");
+        let root = resp.as_object().expect("doc_id_after_ok checked an object");
+        assert!(root.contains_key("catalog_json_path"), "{tag}: response has no catalog_json_path");
+        let catalog_path = resp["catalog_json_path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tag}: catalog_json_path is not a string"));
+        let catalog = parse_json(&tag, &std::fs::read(catalog_path).expect("read catalog.json"));
+        assert!(
+            catalog.as_object().is_some_and(|obj| obj.contains_key("entries")),
+            "{tag}: catalog.json has no entries"
+        );
+        let entries = catalog["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{tag}: catalog.json entries is not an array"));
+        let mut names = Vec::new();
+        for entry in entries {
+            assert!(
+                entry.as_object().is_some_and(|obj| obj.contains_key("file_name")),
+                "{tag}: entry without file_name: {entry}"
+            );
+            let name = entry["file_name"].as_str().expect("file_name is a string");
+            let member = format!("{tag} member {name}");
+            let doc_id = doc_id_after_ok(&member, entry);
+            if name == BROKEN_MEMBER {
+                assert_eq!(entry["ok"], false, "{member}: invalid drawing parsed");
+                assert_eq!(doc_id, &Value::Null, "{member}: failed member doc_id is not null");
+            } else {
+                assert_eq!(entry["ok"], true, "{member}: sample failed to parse");
+                assert_eq!(doc_id, &json!(file_token(&sheets.join(name))), "{member}: doc_id != file token");
+            }
+            names.push(name);
+        }
+        names.sort_unstable();
+        assert_eq!(names, expected_names, "{tag}: one catalog entry per staged file");
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// inspect 每请求只派生一次文档身份（CADPEEK_VERIFY_CONTENT=1，合成闭包 1 个子图）：CLI 冷请求与同一 MCP 会话的
+/// 首次、再次 cad_inspect 都只在构造结果处派生 1 次，写入 doc_id 时槽位优先、不走冷路径，子图解析不超过基线上限；
+/// --layout all 取 xref_office 副本（合成闭包只有 1 个布局）：CLI 与 MCP 都只在第一个布局派生，后续布局槽位优先
+#[test]
+fn inspect_identity_counts() {
+    let tmp = hermetic_tempdir();
+    let [(_, office), (_, synthetic)] = stage_fixtures(tmp.path());
+    let file = path_str(&synthetic);
+    let office_file = path_str(&office);
+
+    let summaries = traced_cli(&["inspect", file, "--json"], &tmp.path().join("trace-cli.jsonl"));
+    assert_eq!(summaries.len(), 1, "cli inspect: expected exactly one identity.summary");
+    let tag = "cli synthetic inspect (cold)";
+    let cold = assert_inspect_counts(tag, &summaries[0], "cli");
+    assert!(counter(cold, "child_parses") <= INSPECT_CHILD_PARSES, "{tag}: child_parses");
+
+    let trace = tmp.path().join("trace-cli-all.jsonl");
+    let args = ["inspect", office_file, "--layout", "all", "--json"];
+    let all = parse_json("cli inspect all layouts", &traced_cli_stdout(&args, &trace, &[]));
+    let tag = "cli xref_office inspect all layouts";
+    inspect_envelope_doc_id(tag, &all);
+    assert!(all["inspect"].as_object().is_some_and(|obj| obj.contains_key("layout_count")), "{tag}: no layout_count");
+    let count = all["inspect"]["layout_count"].as_u64();
+    assert!(count.is_some_and(|n| n >= 2), "{tag}: layout_count = {count:?}");
+    let summaries = read_summaries(&trace);
+    assert_eq!(summaries.len(), 1, "{tag}: expected exactly one identity.summary");
+    assert_inspect_counts(tag, &summaries[0], "cli");
+
+    let trace = tmp.path().join("trace-mcp.jsonl");
+    let mut session = McpSession::spawn(&trace);
+    session.initialize();
+    for id in 1..=2 {
+        session.call_tool(id, "cad_inspect", json!({"file": file}));
+    }
+    let all = session.call_tool(3, "cad_inspect", json!({"file": office_file, "layout": "all"}));
+    let tag = "mcp xref_office inspect all layouts";
+    assert!(all.as_object().is_some_and(|obj| obj.contains_key("layout_count")), "{tag}: no layout_count");
+    let count = all["layout_count"].as_u64();
+    assert!(count.is_some_and(|n| n >= 2), "{tag}: layout_count = {count:?}");
+    let summaries = read_summaries(&trace);
+    assert_eq!(summaries.len(), 3, "mcp: one identity.summary per tools/call");
+    for (data, round) in summaries.iter().zip(["first", "hot"]) {
+        let tag = format!("mcp synthetic inspect ({round})");
+        let obj = assert_inspect_counts(&tag, data, "mcp");
+        assert!(counter(obj, "child_parses") <= INSPECT_CHILD_PARSES, "{tag}: child_parses");
+    }
+    assert_inspect_counts(tag, &summaries[2], "mcp");
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 不动点：合成闭包上单 layout 与 --layout all、合成子视图网格（frames 以 sub_views_truncated 降级，原因经
+/// attach_frames_to_inspect_obj 合并进 degraded_reasons）、以及两张无外参公开样本与一个非法 .dxf 所在目录的
+/// MCP cad_inspect 最终响应与 CLI 非流式 --json 最终响应（单文件校验内层 inspect 对象与包络根），各复制一份后以
+/// 响应自身的 doc_id 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok（包络根为第一个键）；
+/// 单文件的 doc_id 等于 query 的 doc_id 或无外参图纸的文件内容 token，目录根为 null。CLI 流式完整输出是类型化
+/// 结构、不经 attach_agent_fields，不纳入本测试
+#[test]
+fn inspect_attach_is_final() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let grid = write_sub_view_grid(&tmp.path().join("grid"));
+    let grid_file = path_str(&grid);
+    let sheets = stage_catalog_dir(&tmp.path().join("sheets"));
+    let dir = path_str(&sheets);
+    let cli_out = tmp.path().join("catalog-cli");
+    let mcp_out = tmp.path().join("catalog-mcp");
+    let query_id = json!(query_doc_id(file));
+    let grid_token = json!(file_token(&grid));
+    // (用例, CLI 参数, MCP 参数, 期望的 doc_id)
+    let cases = [
+        ("single layout", vec!["inspect", file, "--json"], json!({"file": file}), &query_id),
+        (
+            "all layouts",
+            vec!["inspect", file, "--layout", "all", "--json"],
+            json!({"file": file, "layout": "all"}),
+            &query_id,
+        ),
+        ("frames degraded", vec!["inspect", grid_file, "--json"], json!({"file": grid_file}), &grid_token),
+        (
+            "directory",
+            vec!["inspect", dir, "--out", path_str(&cli_out), "--json"],
+            json!({"file": dir, "out": path_str(&mcp_out)}),
+            &Value::Null,
+        ),
+    ];
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    for (id, (case, cli_args, arguments, expected)) in (1u64..).zip(cases) {
+        let cli = cli_json(&cli_args, true);
+        let mcp = session.call_tool(id, "cad_inspect", arguments);
+        let cli_tag = format!("cli inspect {case}");
+        // 目录响应的根对象带 ok；单文件响应是 {inspect, preview} 包络，结果对象是内层 inspect
+        let cli_result = if case == "directory" {
+            assert_attach_is_final(&cli_tag, &cli);
+            &cli
+        } else {
+            assert_envelope_attach_is_final(&cli_tag, &cli);
+            &cli["inspect"]
+        };
+        assert_attach_is_final(&format!("mcp inspect {case}"), &mcp);
+        for (transport, resp) in [("cli", cli_result), ("mcp", &mcp)] {
+            let tag = format!("{transport} inspect {case}");
+            assert_eq!(&resp["doc_id"], expected, "{tag}: doc_id");
+            if case == "frames degraded" {
+                let obj = resp.as_object().expect("assert_attach_is_final checked an object");
+                assert!(obj.contains_key("degraded_reasons"), "{tag}: response has no degraded_reasons");
+                let reasons = resp["degraded_reasons"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{tag}: degraded_reasons is not an array"));
+                assert!(
+                    reasons.iter().any(|r| r.as_str().is_some_and(|s| s.starts_with("sub_views_truncated("))),
+                    "{tag}: frames degradation not merged into degraded_reasons: {reasons:?}"
+                );
             }
         }
     }
