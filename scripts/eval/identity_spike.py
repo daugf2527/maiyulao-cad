@@ -11,7 +11,8 @@ Subcommands:
 
 The trace contract is parsed by name: CADPEEK_TRACE_JSONL records whose node is TRACE_NODE carry
 the SUMMARY_FIELDS. Without the trace only wall-clock time is reported. Output JSON never
-contains absolute paths; the binary is reported by file name only.
+contains absolute paths; the binary is reported by file name only. Each CLI process and each MCP
+reply wait is bounded by CHILD_TIMEOUT_S; failures quote the tail of the child's stderr.
 
 Usage:
   python scripts/eval/identity_spike.py generate --out closure --total-mib 64
@@ -25,10 +26,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -53,6 +56,9 @@ VERBS = ("query", "inspect", "measure", "audit")
 XREF_OFFICE = ("new-office-layout-with-xref.dwg", "Landscaping_REV1.dwg", "title-block.dwg")
 PAD_TEXT = ("identity spike padding " * 9)[:200]
 PAD_ENTRY = len(PAD_TEXT) + 5  # "999\n" + text + "\n"
+# Liveness bound in seconds for one CLI process and for one MCP reply; not a performance assertion.
+CHILD_TIMEOUT_S = 600
+STDERR_TAIL = 400
 
 
 class SpikeError(RuntimeError):
@@ -180,6 +186,21 @@ def _child_env(trace: Path | None, verify_content: bool) -> dict:
     return env
 
 
+def _tail(data: bytes | None) -> str:
+    """The last STDERR_TAIL characters of captured stderr (empty when nothing was captured)."""
+    return (data or b"").decode("utf-8", "replace")[-STDERR_TAIL:]
+
+
+def _run_child(cmd: list, env: dict, what: str) -> subprocess.CompletedProcess:
+    """Run one child process with captured output, bounded by CHILD_TIMEOUT_S; a timeout is a
+    SpikeError that quotes the stderr written so far."""
+    try:
+        return subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=CHILD_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise SpikeError(f"{what} timed out after {CHILD_TIMEOUT_S} s: {_tail(exc.stderr)}") from exc
+
+
 def _resolve_bin(raw: str) -> str:
     path = Path(raw).expanduser().resolve()
     if not path.is_file():
@@ -225,12 +246,10 @@ def _run_cli(binary, host, verb, total, verify_content, workdir):
         trace = workdir / f"trace-{i}.jsonl"
         cmd = [binary, verb, str(host), *(["--limit", "1"] if verb == "query" else []), "--json"]
         start = time.perf_counter()
-        proc = subprocess.run(cmd, env=_child_env(trace, verify_content),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = _run_child(cmd, _child_env(trace, verify_content), verb)
         walls.append((time.perf_counter() - start) * 1000.0)
         if proc.returncode != 0:
-            tail = proc.stderr.decode("utf-8", "replace")[-400:]
-            raise SpikeError(f"{verb} exited with {proc.returncode}: {tail}")
+            raise SpikeError(f"{verb} exited with {proc.returncode}: {_tail(proc.stderr)}")
         text = trace.read_text(encoding="utf-8") if trace.is_file() else ""
         records = _summary_records(text)
         traces.append(records[-1] if len(records) == 1 else None)
@@ -238,30 +257,55 @@ def _run_cli(binary, host, verb, total, verify_content, workdir):
 
 
 class McpClient:
-    """Minimal newline-delimited JSON-RPC client for `<bin> mcp`."""
+    """Minimal newline-delimited JSON-RPC client for `<bin> mcp`. A reader thread queues the
+    server's stdout lines so that every reply wait is bounded by CHILD_TIMEOUT_S; the server's
+    stderr goes to stderr_path and error() quotes its tail."""
 
-    def __init__(self, binary: str, env: dict):
+    def __init__(self, binary: str, env: dict, stderr_path: Path):
+        self.stderr_path = stderr_path
+        self.stderr = open(stderr_path, "wb")
         self.proc = subprocess.Popen([binary, "mcp"], env=env, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.PIPE, stderr=self.stderr)
+        self.lines = queue.Queue()
+        self.reader = threading.Thread(target=self._pump, daemon=True)
+        self.reader.start()
         self.next_id = 0
 
+    def _pump(self) -> None:
+        for line in self.proc.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def error(self, message: str) -> SpikeError:
+        """A SpikeError that quotes the tail of the server's stderr."""
+        return SpikeError(f"{message}; server stderr: {_tail(self.stderr_path.read_bytes())}")
+
     def send(self, message: dict) -> None:
-        self.proc.stdin.write(json.dumps(message).encode("utf-8") + b"\n")
-        self.proc.stdin.flush()
+        try:
+            self.proc.stdin.write(json.dumps(message).encode("utf-8") + b"\n")
+            self.proc.stdin.flush()
+        except OSError as exc:
+            raise self.error(f"writing to the MCP server failed: {exc}") from exc
 
     def request(self, method: str, params: dict) -> dict:
-        """Send one request and return the response with the same id (other lines are skipped)."""
+        """Send one request and return the response with the same id (other lines are skipped);
+        the wait for it is bounded by CHILD_TIMEOUT_S."""
         self.next_id += 1
         request_id = self.next_id
         self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        deadline = time.monotonic() + CHILD_TIMEOUT_S
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise SpikeError(f"MCP server closed stdout before answering {method}")
+            try:
+                line = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                raise self.error(
+                    f"MCP server sent no reply to {method} within {CHILD_TIMEOUT_S} s") from None
+            if line is None:
+                raise self.error(f"MCP server closed stdout before answering {method}")
             try:
                 message = json.loads(line)
             except json.JSONDecodeError as exc:
-                raise SpikeError(f"MCP stdout line is not JSON: {exc}") from exc
+                raise self.error(f"MCP stdout line is not JSON: {exc}") from exc
             if isinstance(message, dict) and message.get("id") == request_id:
                 return message
 
@@ -273,13 +317,16 @@ class McpClient:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
+        # The server has exited, so its stdout reaches EOF and the reader thread ends.
+        self.reader.join(timeout=CHILD_TIMEOUT_S)
         if self.proc.stdout:
             self.proc.stdout.close()
+        self.stderr.close()
 
 
 def _run_mcp(binary, host, verb, total, verify_content, workdir):
     trace = workdir / "trace-mcp.jsonl"
-    client = McpClient(binary, _child_env(trace, verify_content))
+    client = McpClient(binary, _child_env(trace, verify_content), workdir / "mcp-stderr.log")
     walls = []
     try:
         init = client.request("initialize", {
@@ -288,7 +335,7 @@ def _run_mcp(binary, host, verb, total, verify_content, workdir):
             "clientInfo": {"name": "identity_spike", "version": "0"},
         })
         if "result" not in init:
-            raise SpikeError(f"initialize failed: {init.get('error')}")
+            raise client.error(f"initialize failed: {init.get('error')}")
         client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         arguments = {"file": str(host), **({"limit": 1} if verb == "query" else {})}
         for _ in range(total):
@@ -297,7 +344,7 @@ def _run_mcp(binary, host, verb, total, verify_content, workdir):
             walls.append((time.perf_counter() - start) * 1000.0)
             result = response.get("result")
             if not isinstance(result, dict) or result.get("isError") is not False:
-                raise SpikeError(f"cad_{verb} failed: {response.get('error') or result}")
+                raise client.error(f"cad_{verb} failed: {response.get('error') or result}")
     finally:
         client.close()
     records = _summary_records(trace.read_text(encoding="utf-8")) if trace.is_file() else []
@@ -348,12 +395,10 @@ def run(args) -> dict:
 
 
 def _identity(binary: str, host: Path, field: str | None) -> tuple[str, str]:
-    proc = subprocess.run([binary, "query", str(host), "--limit", "1", "--json"],
-                          env=_child_env(None, False), stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE)
+    proc = _run_child([binary, "query", str(host), "--limit", "1", "--json"],
+                      _child_env(None, False), "query")
     if proc.returncode != 0:
-        tail = proc.stderr.decode("utf-8", "replace")[-400:]
-        raise SpikeError(f"query exited with {proc.returncode}: {tail}")
+        raise SpikeError(f"query exited with {proc.returncode}: {_tail(proc.stderr)}")
     try:
         payload = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:

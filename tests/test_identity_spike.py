@@ -4,6 +4,7 @@ the manual-only workflow, and a small CLI/MCP/relocation smoke run on the local 
 manually dispatched identity-spike workflow."""
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,25 @@ def _binary():
     binary = os.environ.get("MAIYULAO_CAD_BIN")
     assert binary, "Set MAIYULAO_CAD_BIN to the maiyulao-cad binary (e.g. the debug build)"
     return binary
+
+
+# A stand-in for one maiyulao-cad subcommand. The harness runs `<bin> <subcommand> ...`; with
+# --bin set to this Python interpreter and the working directory set to the script's directory,
+# `python <subcommand>` runs the script. A daemon timer bounds its life even if nobody stops it.
+FAKE_CHILD = """import os, sys, threading, time
+timer = threading.Timer(20, os._exit, args=(0,))
+timer.daemon = True
+timer.start()
+sys.stderr.write("fake child stderr marker\\n")
+sys.stderr.flush()
+{body}
+"""
+
+
+def _fake_child(tmp_path, monkeypatch, subcommand, body):
+    (tmp_path / subcommand).write_text(FAKE_CHILD.format(body=body), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(spike, "CHILD_TIMEOUT_S", 1)
 
 
 def _closure(tmp_path, children=1):
@@ -186,3 +206,40 @@ def test_relocate_check_execution_failure_exits_2(tmp_path, capsys):
     empty.mkdir()
     assert spike.main(["relocate-check", "--bin", _binary(), "--source", str(empty)]) == 2
     assert "source has no" in capsys.readouterr().err
+
+
+def test_cli_requests_time_out_with_stderr_tail(tmp_path, monkeypatch, capsys):
+    # A query that never finishes: both the timed CLI run and relocate-check stop at the timeout.
+    closure = _closure(tmp_path)
+    _fake_child(tmp_path, monkeypatch, "query", "time.sleep(30)")
+    for argv in (
+        ["run", "--bin", sys.executable, "--closure", str(closure), "--mode", "cli",
+         "--runs", "1", "--warmup", "0"],
+        ["relocate-check", "--bin", sys.executable, "--source", str(closure)],
+    ):
+        assert spike.main(argv) == 2, argv[0]
+        err = capsys.readouterr().err
+        assert "query timed out after 1 s" in err, argv[0]
+        assert "fake child stderr marker" in err, argv[0]
+
+
+def test_mcp_reply_times_out_with_stderr_tail(tmp_path, monkeypatch, capsys):
+    # A server that reads requests until EOF and never answers.
+    closure = _closure(tmp_path)
+    _fake_child(tmp_path, monkeypatch, "mcp", "for _ in sys.stdin:\n    pass")
+    assert spike.main(["run", "--bin", sys.executable, "--closure", str(closure),
+                       "--mode", "mcp", "--runs", "1", "--warmup", "0"]) == 2
+    err = capsys.readouterr().err
+    assert "MCP server sent no reply to initialize within 1 s" in err
+    assert "fake child stderr marker" in err
+
+
+def test_mcp_exit_reports_stderr_tail(tmp_path, monkeypatch, capsys):
+    # A server that reads the initialize request and exits without answering.
+    closure = _closure(tmp_path)
+    _fake_child(tmp_path, monkeypatch, "mcp", "sys.stdin.readline()\nsys.exit(3)")
+    assert spike.main(["run", "--bin", sys.executable, "--closure", str(closure),
+                       "--mode", "mcp", "--runs", "1", "--warmup", "0"]) == 2
+    err = capsys.readouterr().err
+    assert "MCP server closed stdout before answering initialize" in err
+    assert "fake child stderr marker" in err
