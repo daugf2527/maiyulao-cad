@@ -21,37 +21,37 @@ const TEMPLATES: [Template; 6] = [
     Template {
         uri_template: "maiyulao-cad://inspect/{+file}",
         name: "inspect",
-        description: "Same JSON text as tools/call cad_inspect with {file}. file is the absolute path of one drawing or .dst file; directories are rejected. Percent-encode characters outside the URI reserved and unreserved sets.",
+        description: "Same JSON text as tools/call cad_inspect with {file}. file is the absolute path of one drawing or .dst file; directories are rejected. Percent-encode characters outside the URI reserved and unreserved sets. Every %XX is decoded, so send a literal % as %25.",
         tool: "cad_inspect",
     },
     Template {
         uri_template: "maiyulao-cad://query/texts/{offset}/{+file}",
         name: "query-texts",
-        description: "Same JSON text as tools/call cad_query with {file, types: ANY_TEXT, offset}: one page of text entities from a decimal offset. file is an absolute path. Percent-encode characters outside the URI reserved and unreserved sets.",
+        description: "Same JSON text as tools/call cad_query with {file, types: ANY_TEXT, offset}: one page of text entities from a decimal offset. file is an absolute path. Percent-encode characters outside the URI reserved and unreserved sets. Every %XX is decoded, so send a literal % as %25.",
         tool: "cad_query",
     },
     Template {
         uri_template: "maiyulao-cad://measure/{+file}",
         name: "measure",
-        description: "Same JSON text as tools/call cad_measure with {file}. file is an absolute path. Percent-encode characters outside the URI reserved and unreserved sets.",
+        description: "Same JSON text as tools/call cad_measure with {file}. file is an absolute path. Percent-encode characters outside the URI reserved and unreserved sets. Every %XX is decoded, so send a literal % as %25.",
         tool: "cad_measure",
     },
     Template {
         uri_template: "maiyulao-cad://audit/{+file}",
         name: "audit",
-        description: "Same JSON text as tools/call cad_audit with {file} for one drawing. file is an absolute path; directories and .dst files use audit-project. Percent-encode characters outside the URI reserved and unreserved sets.",
+        description: "Same JSON text as tools/call cad_audit with {file} for one drawing. file is an absolute path; directories and .dst files use audit-project. Percent-encode characters outside the URI reserved and unreserved sets. Every %XX is decoded, so send a literal % as %25.",
         tool: "cad_audit",
     },
     Template {
         uri_template: "maiyulao-cad://audit/project/{+path}",
         name: "audit-project",
-        description: "Same JSON text as tools/call cad_audit with {file: path} for a directory or .dst file. path is absolute. Percent-encode characters outside the URI reserved and unreserved sets.",
+        description: "Same JSON text as tools/call cad_audit with {file: path} for a directory or .dst file. path is absolute. Percent-encode characters outside the URI reserved and unreserved sets. Every %XX is decoded, so send a literal % as %25.",
         tool: "cad_audit",
     },
     Template {
         uri_template: "maiyulao-cad://diff/{file_a}/{+file_b}",
         name: "diff",
-        description: "Same JSON text as tools/call cad_diff with {file_a, file_b}; no redline output is written. Both paths are absolute. file_a is one URI segment: percent-encode every character outside the unreserved set, slashes as %2F. Percent-encode characters of file_b outside the URI reserved and unreserved sets.",
+        description: "Same JSON text as tools/call cad_diff with {file_a, file_b}; no redline output is written. Both paths are absolute. file_a is one URI segment: percent-encode every character outside the unreserved set, slashes as %2F. Percent-encode characters of file_b outside the URI reserved and unreserved sets. Every %XX is decoded, so send a literal % as %25.",
         tool: "cad_diff",
     },
 ];
@@ -282,6 +282,28 @@ mod tests {
             for word in ["render", "annotate", "doctor", "schema"] {
                 assert!(!t.uri_template.contains(word), "{}", t.uri_template);
             }
+        }
+    }
+
+    #[test]
+    fn templates_say_how_to_send_a_literal_percent() {
+        // Every %XX in a path is decoded, so each description ends by saying how to send a %.
+        for t in &TEMPLATES {
+            assert!(
+                t.description.ends_with("Every %XX is decoded, so send a literal % as %25."),
+                "{}",
+                t.name
+            );
+        }
+        let list = templates_list();
+        let listed = list
+            .get("resourceTemplates")
+            .and_then(Value::as_array)
+            .expect("resourceTemplates is an array");
+        assert_eq!(listed.len(), 6);
+        for t in listed {
+            let description = t.get("description").and_then(Value::as_str).expect("a description");
+            assert!(description.contains("%25"), "{description}");
         }
     }
 }

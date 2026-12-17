@@ -9,8 +9,9 @@
 //! 符合性：在临时目录内运行各动词的代表性 CLI 调用（inspect 取输出的 inspect 子对象），用最小校验器
 //! （type、properties、required、items）逐条校验 --json 输出，失败信息只打印 JSON 路径与类型名。
 //! 放置理由：outputSchema 由兄弟 crate cad_plugin_api 的 command_spec 生成，但要与本包 CLI 的真实输出对照，
-//! 且文档化的快速循环只运行本包（workspace default-members = ["."]）。两个生成函数目前尚无生产调用点：
-//! MCP 运行时将按协商的协议版本选用带 outputSchema 的 tools/list。
+//! 且文档化的快速循环只运行本包（workspace default-members = ["."]）。两个生成函数已有生产调用点：
+//! 协商版本不低于 2025-06-18 且未设 CADPEEK_MCP_STRUCTURED=0 时，MCP 的 tools/list 调用
+//! generate_mcp_tools_list_with_output_schema，后者经 core_output_schema 为核心工具附加 outputSchema。
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 只覆盖 tools/list 的工具集合与 inputSchema，不覆盖 outputSchema。
 //! 样本：公开样本 title_block-iso.dwg、lineweights.dwg、map-of-uae.dwg、sample_AC1014.dwg、sample_AC1015.dwg 与
 //! 仓库示例 examples/apartment.json，都复制进临时目录后以绝对路径调用；临时目录根建空 .git 边界，

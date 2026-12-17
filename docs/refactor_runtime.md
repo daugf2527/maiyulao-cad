@@ -52,6 +52,8 @@ Node 22.22.2 用 `node --test --experimental-test-isolation=none tests/node_runt
 
 输出用 serde_json 的 `to_writer`、`collect_str` 和 base64 的 `Base64Display` 分块转义和编码。一个工具回包只保留一份最终帧，扩容前按字节申请额度，用 `try_reserve_exact` 分配，直到发完或丢弃才释放。达到限制后返回 `-32002`，控制帧仍有独立通道。该额度只计序列化帧，不含工具内部原始 JSON 和图像。上游接口可查 [serde_json](https://docs.rs/serde_json/latest/serde_json/fn.to_writer.html) 和 [base64](https://docs.rs/base64/latest/base64/display/struct.Base64Display.html)。
 
+更新（2026-12-18）：上段记录的是 v11.3 的行为。v11.4 起，只读结果超过单条结果上限（`CADPEEK_MCP_RESULT_MB`，默认 6 MiB，有效值不超过 `CADPEEK_MCP_OUTPUT_MB` 与 32 MiB）时返回 `isError` 的 `OUTPUT_TOO_LARGE` 工具结果，已经写了文件的调用返回精简回执；tools/call 只在在途容量争用、或连这两种回包都放不下时返回 `-32002`。
+
 Linux 构建 `1772e167cff1-3b6f53389f382b27` 通过 23 项 MCP Rust 用例、5 项真实管道用例。把输入和输出预算都调至 1 MiB，发出 50,000 个零的稠密数组，再请求 canteen.dwg 全实体，分别收到 `-32003` 和 `-32002`，随后的轻查询与 ping 均成功。取消后 ping 耗时 0.3 ms、轻查询 78.3 ms。四次连续大图摘要的进程高水位在单工作线程和四工作线程下分别为 192.53、367.84 MiB，耗时分别为 11.357、3.823 秒。工作线程增多仍显著增加计算阶段的内存需求。
 
 ### R10 与 R11 取消边界复测
@@ -174,6 +176,7 @@ Node 曾出现子进程已退出、目标 Writable 在 final 阶段仍然阻塞�
 - R2：本地没有 Windows 原生数据，默认延后 Windows stamp 快路径，由 doctor 报 identity_fastpath=false；原生数据由 `.github/workflows/identity-spike.yml`（仅 workflow_dispatch 手动触发）采集，待 CI windows-latest 复测。本地计时只作参考，不作判定。
 - R3：基线不满足。热 MCP query 宿主全量哈希 6 次/请求、子图 3 次（目标宿主 ≤ 2、子图 ≤ 1）；CLI 冷请求中 query 宿主 7 次、子图 5 次，audit 宿主 7 次、子图 2 次，measure 宿主 6 次、子图 2 次（目标宿主 ≤ 2、子图 ≤ 1）。inspect、diff 的 CLI 冷请求宿主 2 次、子图 0 次，已在目标内。
 - R4：待原生复测。当前身份 token 仍按绝对路径计算，本地 Linux 搬迁检查在 v2 接入后执行。
+- 更新（2026-12-18）：上一条是接入 v2 前的基线结论，已由下文“接入后本地复测”中的 R4 小节取代：本地 Linux 搬迁检查已执行，v2 身份在整体搬迁后不变；Windows 结论仍待 CI windows-latest 复测。
 
 ### 接入后本地复测（待 CI windows-latest 复测）
 

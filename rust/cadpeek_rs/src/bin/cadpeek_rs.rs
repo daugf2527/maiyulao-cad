@@ -301,7 +301,7 @@ struct InspectArgs {
     /// Max items for texts, dims, and callout_clusters in default summary --json mode
     #[arg(long, default_value_t = 80)]
     max_texts: usize,
-    /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB)
+    /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB; doc_id and degraded_hints are added after pruning and are not counted)
     #[arg(long)]
     budget_tokens: Option<usize>,
     /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
@@ -5850,5 +5850,28 @@ mod tests {
         }
         // Verify MCP <-> CLI parity self-check from cad-plugin-api
         cad_plugin_api::verify_cli_mcp_flag_parity().expect("cad_plugin_api CLI<->MCP parity must pass");
+    }
+
+    #[test]
+    fn budget_tokens_help_says_agent_fields_are_not_counted() {
+        // The --help text and the schema/tools/list description are written separately and must
+        // both say that the agent fields attached after pruning fall outside the budget.
+        const PHRASE: &str = "doc_id and degraded_hints are added after pruning and are not counted";
+        let cmd = Cli::command();
+        let inspect = cmd.find_subcommand("inspect").expect("inspect subcommand");
+        let arg = inspect
+            .get_arguments()
+            .find(|a| a.get_id() == "budget_tokens")
+            .expect("budget_tokens argument");
+        let help = arg.get_help().expect("budget_tokens help").to_string();
+        assert!(help.contains(PHRASE), "--help: {help}");
+        let spec = cad_plugin_api::find_command_spec("inspect").expect("inspect command spec");
+        let description = spec
+            .args
+            .iter()
+            .find(|a| a.name == "budget_tokens")
+            .expect("budget_tokens arg spec")
+            .description;
+        assert!(description.contains(PHRASE), "spec: {description}");
     }
 }

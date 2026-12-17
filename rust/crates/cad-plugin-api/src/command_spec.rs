@@ -726,7 +726,7 @@ const INSPECT_ARGS: &[ArgSpec] = &[
     flg("include_entities", "--include-entities", None, ArgType::Boolean, false, Some("false"), &[], "Include raw entity_rows (false by default even when full=true; use cad_query instead)"),
     ARG_INCLUDE_OCCLUDED,
     flg("max_texts", "--max-texts", None, ArgType::Integer, false, Some("80"), &[], "Max items for texts, dims, and callout_clusters arrays in summary mode"),
-    flg("budget_tokens", "--budget-tokens", None, ArgType::Integer, false, None, &[], "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints)"),
+    flg("budget_tokens", "--budget-tokens", None, ArgType::Integer, false, None, &[], "Optional approximate token budget for inspect JSON (prunes lower-priority arrays with retrieval_hints; doc_id and degraded_hints are added after pruning and are not counted)"),
     flg("out", "--out", Some("-o"), ArgType::Path, false, None, &[], "Optional catalog output directory when file is a directory (default: <file>/.cadpeek_catalog)"),
     flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory"),
     flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning in directory mode"),
