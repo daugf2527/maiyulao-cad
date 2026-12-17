@@ -1644,6 +1644,8 @@ impl Serialize for QueryEntity<'_> {
             points: &'a [[f64; 2]],
             #[serde(skip_serializing_if = "Option::is_none")]
             hatch_paths: Option<&'a HatchPaths>,
+            #[serde(flatten, skip_serializing_if = "Option::is_none")]
+            polyline_width: Option<spatial::PolylineWidthSummary>,
             length: f64,
             area: f64,
             closed: bool,
@@ -1672,6 +1674,7 @@ impl Serialize for QueryEntity<'_> {
             text: e.text.as_deref(),
             points: if include_points { &e.points } else { &[] },
             hatch_paths: if include_points { e.hatch_paths.as_deref() } else { None },
+            polyline_width: e.spatial.as_ref().and_then(spatial::SpatialSource::polyline_width_summary),
             length: e.length,
             area: e.area,
             closed: e.closed,
@@ -6962,7 +6965,11 @@ fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> Scen
                 projected_arc: None,
                 spline_map: None,
                 curve_segments: None,
-                spatial: None,
+                // The shared planar definition carries width evidence even
+                // when the owned compatibility path omits scene points.
+                spatial: src.spatial.as_ref().filter(|s| {
+                    matches!(s.geometry.as_ref(), spatial::Geometry::Planar { .. })
+                }).cloned(),
             }
         }
 }

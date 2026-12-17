@@ -1066,13 +1066,14 @@ pub static COMMAND_SPECS: &[CommandSpec] = &[
         name: "query",
         mcp_tool_name: "cad_query",
         verb: VerbKind::Query,
-        summary: "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox)",
+        summary: "Unified search & spatial R*-Tree query: text/regex search (file or catalog dir), geometry filtering, block instance/ATTRIB expansion, or match-by-example (--like-bbox). Native 2D polyline widths use source-entity units; use --source for vertex widths.",
         output_kind: "json",
         args: QUERY_ARGS,
         json_output_keys: &[
             "ok", "active_layout", "units", "total", "offset", "returned",
             "truncated", "next_offset", "snapshot_version", "entities", "hits", "instances", "matches", "elicitation",
             "count_only", "scope", "groups", "group_by", "degraded", "degraded_reasons",
+            "const_width", "has_varying_width", "width_space", "width_unavailable_reason",
             "status","proposal","evidence","reason","handle_hex","value","optional_attributes","attributes_truncated","witnesses","tolerance","sector",
         ],
         examples: &[

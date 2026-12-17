@@ -91,9 +91,10 @@ pub enum Geometry {
     },
 }
 
-/// Raw decoded values, before constant or default widths are applied.
+/// Width values as exposed by the reader, before applying a lightweight
+/// constant width. A reader can materialize inherited widths in the vertices.
 /// Indices refer to xy_bulge, including coincident vertices. A zero here
-/// does not establish whether the source file contained the field.
+/// does not establish whether the source file contained a DXF field.
 #[derive(Debug, Serialize)]
 pub struct PlanarAttributes {
     #[serde(flatten)]
@@ -107,6 +108,17 @@ pub struct PlanarAttributes {
 pub enum Widths {
     Lightweight { constant_width: f64 },
     Classic { default_widths: [f64; 2] },
+}
+
+/// Compact query projection of the native width information. Values have
+/// not been transformed by block placement or viewport scale.
+#[derive(Serialize)]
+pub(super) struct PolylineWidthSummary {
+    const_width: Option<f64>,
+    has_varying_width: Option<bool>,
+    width_space: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width_unavailable_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +143,56 @@ impl PlanarAttributes {
             })
             .collect();
         Self { widths, plinegen, vertex_overrides }
+    }
+
+    fn width_summary(&self, vertex_count: usize, closed: bool) -> PolylineWidthSummary {
+        let summary = |const_width, has_varying_width, width_unavailable_reason| PolylineWidthSummary {
+            const_width,
+            has_varying_width,
+            width_space: "source_entity",
+            width_unavailable_reason,
+        };
+        if vertex_count < 2 {
+            return summary(None, None, Some("no_polyline_segments"));
+        }
+
+        // A vertex controls the width of its outgoing segment. The final
+        // vertex only has an outgoing segment on a closed polyline.
+        let segments = vertex_count - usize::from(!closed);
+        let overrides = &self.vertex_overrides[
+            ..self.vertex_overrides.partition_point(|v| v.index < segments)
+        ];
+        let constant = match self.widths {
+            Widths::Lightweight { constant_width } => constant_width,
+            Widths::Classic { .. } => 0.0,
+        };
+        let valid = |w: f64| w.is_finite() && w >= 0.0;
+        if !valid(constant) || overrides.iter().flat_map(|v| v.widths).any(|w| !valid(w)) {
+            return summary(None, None, Some("invalid_polyline_width"));
+        }
+        if constant > 0.0 {
+            // The decoder does not preserve the presence of zero-valued
+            // vertex widths. If the two width modes disagree, do not guess
+            // which one was meant to take precedence.
+            if overrides.iter().any(|v| v.widths != [0.0; 2])
+                && (overrides.len() != segments || overrides.iter().any(|v| v.widths != [constant; 2]))
+            {
+                return summary(None, None, Some("conflicting_constant_and_vertex_widths"));
+            }
+            return summary(Some(constant), Some(false), None);
+        }
+
+        // DWG stores effective endpoint widths on each classic 2D vertex.
+        // DXF already resolves omitted endpoints against its parent defaults
+        // during decoding. In both formats a decoded zero stays zero.
+        let mut widths = overrides
+            .iter()
+            .map(|vertex| vertex.widths)
+            .chain((overrides.len() < segments).then_some([0.0; 2]))
+            .flatten();
+        let first = widths.next().unwrap();
+        let varying = widths.any(|w| w != first);
+        summary((!varying).then_some(first), Some(varying), None)
     }
 }
 
@@ -444,6 +506,13 @@ impl SpatialSource {
             },
             _ => return None,
         })
+    }
+
+    pub(super) fn polyline_width_summary(&self) -> Option<PolylineWidthSummary> {
+        let Geometry::Planar { closed, xy_bulge, attributes, .. } = self.geometry.as_ref() else {
+            return None;
+        };
+        Some(attributes.width_summary(xy_bulge.len(), *closed))
     }
 
     pub fn matrix(&self) -> Mat4 {
