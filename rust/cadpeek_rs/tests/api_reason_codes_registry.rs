@@ -9,7 +9,8 @@
 //! (2) 发射点检查要扫描本包 src/ 与各兄弟 crate 的 src/ 源码，从本包按 CARGO_MANIFEST_DIR 定位最直接。
 //! 生产调用点：读动词结果经 agent_hints 用 classify 把 degraded_reasons 逐条映射为 degraded_hints 的码。
 //! FROZEN_V1_EXPECTED 是在本文件内独立写出的 v1 码快照（不引用 FROZEN_V1 或 ALL）：注册表中 FROZEN_V1 与 ALL
-//! 被同时改名、重排或删改时由它发现；另以测试强制“在 ALL 末尾追加码必须同时递增 REASON_CODES_VERSION”。
+//! 被同时改名、重排或删改时由它发现；另以冻结快照列表 SNAPSHOTS 强制版本规则：REASON_CODES_VERSION 等于快照数，
+//! 每个快照是下一个快照的前缀，ALL 等于最后一个快照（每次追加码都要新增 FROZEN_V{n} 并递增版本）。
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
 
 use cad_plugin_api::reason_codes::{
@@ -17,6 +18,10 @@ use cad_plugin_api::reason_codes::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
+/// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
+const SNAPSHOTS: [&[&str]; 1] = [FROZEN_V1];
 
 const RESERVED: [&str; 4] = [
     "output_too_large",
@@ -195,10 +200,7 @@ fn families_are_closed() {
 
 #[test]
 fn frozen_v1_is_prefix_of_all() {
-    assert!(REASON_CODES_VERSION >= 1);
     assert_eq!(FROZEN_V1.len(), 92);
-    assert!(ALL.len() >= 92, "{}", ALL.len());
-    assert!(ALL.len() >= FROZEN_V1.len());
     for (i, frozen) in FROZEN_V1.iter().enumerate() {
         assert_eq!(ALL[i].as_str(), *frozen, "position {i}");
     }
@@ -213,17 +215,23 @@ fn frozen_v1_matches_independent_snapshot() {
     }
 }
 
+/// 版本守卫：REASON_CODES_VERSION 等于冻结快照数；每个快照都是下一个快照的严格前缀；ALL 与最后一个快照逐项相等。
+/// 在 ALL 末尾追加码却不新增快照、新增快照却不递增版本、递增版本却不新增快照，都会失败
 #[test]
-fn version_bumps_when_codes_are_appended() {
-    // 只有 v1 的码时版本为 1；在 ALL 末尾追加码而不递增 REASON_CODES_VERSION 时失败
+fn version_matches_frozen_snapshots() {
     assert_eq!(
-        ALL.len() == FROZEN_V1.len(),
-        REASON_CODES_VERSION == 1,
-        "ALL has {} codes, FROZEN_V1 has {}, REASON_CODES_VERSION is {}",
-        ALL.len(),
-        FROZEN_V1.len(),
-        REASON_CODES_VERSION
+        REASON_CODES_VERSION as usize,
+        SNAPSHOTS.len(),
+        "REASON_CODES_VERSION must equal the number of frozen snapshots"
     );
+    for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
+        let (older, newer) = (pair[0], pair[1]);
+        assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
+        assert_eq!(&newer[..older.len()], older, "snapshot {} does not keep snapshot {} as its prefix", i + 2, i + 1);
+    }
+    let all: Vec<&str> = ALL.iter().map(|code| code.as_str()).collect();
+    let newest = SNAPSHOTS[SNAPSHOTS.len() - 1];
+    assert_eq!(all, newest, "ALL differs from the newest frozen snapshot");
 }
 
 #[test]
@@ -301,7 +309,6 @@ fn classify_known_templates() {
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),
     ];
-    assert!(cases.len() >= 12);
     for (raw, expected) in cases {
         assert_eq!(classify(raw).as_str(), *expected, "{raw:?}");
     }
