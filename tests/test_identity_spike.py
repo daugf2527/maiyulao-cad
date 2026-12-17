@@ -136,7 +136,9 @@ def test_smoke_cli_and_mcp(tmp_path):
         assert len(spike.parse_identity_summaries(traces)) == 4
 
 
-def test_relocate_check_reports_booleans(tmp_path):
+def test_relocate_check_confirms_v2_identity(tmp_path):
+    # The generated closure is an XREF closure: its doc_id is a v2 identity that survives the
+    # relocation, changes with the child edit and comes back after the revert.
     binary = _binary()
     closure = _closure(tmp_path)
     out = tmp_path / "relocate.json"
@@ -146,11 +148,14 @@ def test_relocate_check_reports_booleans(tmp_path):
     result = json.loads(text)
     for key in RELOCATE_KEYS:
         assert key in result
-    assert result["field"] in {"doc_id", "snapshot_version"}
+    assert result["field"] == "doc_id"
+    values = result["values"]
+    assert set(values) == {"a", "b", "edited", "restored"}
+    assert values["a"].startswith("v2:") and values["edited"].startswith("v2:")
+    assert values["b"] == values["a"] and values["restored"] == values["a"]
+    assert values["edited"] != values["a"]
     for key in ("relocated_equal", "child_edit_changed", "revert_restored"):
-        assert isinstance(result[key], bool)
-    assert set(result["values"]) == {"a", "b", "edited", "restored"}
-    assert all(isinstance(value, str) and value for value in result["values"].values())
+        assert result[key] is True, key
     assert str(tmp_path) not in text
 
 
