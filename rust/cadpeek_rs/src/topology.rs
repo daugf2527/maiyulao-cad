@@ -3216,7 +3216,32 @@ pub fn diff_impl_opts_with_theme(
     let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
+    // The response identity is file_b's: its version is read before and after parsing, and
+    // XREFs are resolved only to record the closure. The resolved children are dropped at
+    // once and never merged into the compared document; file_a derives no identity.
+    let version_b = crate::cache_version::FileVersion::read(pb_path, None)?;
     let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
+    if !version_b.unchanged(pb_path) {
+        return Err("InputChanged: drawing changed during request".into());
+    }
+    let host_b = crate::scene_ir::scene_host_path(pb_path);
+    let policy_b = crate::fidelity_ext::current_xref_sandbox_policy(&host_b);
+    let mut deps_b = crate::fidelity_ext::XrefDependencies::default();
+    drop(crate::fidelity_ext::resolve_xrefs_tracked(
+        &doc_b,
+        &host_b,
+        crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+        &policy_b,
+        Some(&mut deps_b),
+        None,
+    ));
+    crate::doc_loader::derive_request_identity(
+        &pb_path.to_string_lossy(),
+        version_b,
+        &deps_b,
+        &policy_b,
+        &host_b,
+    )?;
     let doc_b_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_b.file_size_bytes, &doc_b);
     let _diff_workspace_guard = crate::memory_budget::reserve(
         "diff dual-doc workspace",
