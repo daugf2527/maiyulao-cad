@@ -224,6 +224,7 @@ impl State {
         ticket: Ticket,
         body: Option<(String, Option<output::Permit>)>,
         framing: WireFraming,
+        resource: bool,
     ) {
         if let Some((body, permit)) = body {
             let frame = Reply {
@@ -236,8 +237,14 @@ impl State {
                 return;
             }
         }
+        // A resource read has no effects, so it is safe to retry.
+        let body = if resource {
+            busy(ticket.id.clone())
+        } else {
+            output_exceeded(&ticket.id)
+        };
         self.control(Reply {
-            body: output_exceeded(&ticket.id),
+            body,
             _permit: None,
             framing,
             ticket: Some(ticket),
@@ -254,7 +261,7 @@ pub(super) fn output_exceeded(id: &Value) -> String {
     .to_string()
 }
 
-fn busy(id: Value) -> String {
+pub(super) fn busy(id: Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"Server busy",
         "data":{"retryable":true}}})
     .to_string()
@@ -300,7 +307,7 @@ impl Server {
                 }
                 None
             }
-            Some("tools/call") => {
+            Some(method @ ("tools/call" | "resources/read")) => {
                 let id = req.get("id")?;
                 if !valid_id(id) {
                     return Some(jsonrpc_error(
@@ -309,8 +316,17 @@ impl Server {
                         "Invalid Request: invalid id",
                     ));
                 }
-                if let Err(message) = check_call(req.get("params")) {
-                    return Some(jsonrpc_error(id.clone(), -32602, message));
+                if method == "tools/call" {
+                    if let Err(message) = check_call(req.get("params")) {
+                        return Some(jsonrpc_error(id.clone(), -32602, message));
+                    }
+                } else {
+                    // Only the URI is checked here; the worker checks the target on disk.
+                    let uri = req.pointer("/params/uri");
+                    if uri.and_then(Value::as_str).and_then(resources::parse_uri).is_none() {
+                        let not_found = output::resource_not_found(id, uri.unwrap_or(&Value::Null));
+                        return Some(not_found.to_string());
+                    }
                 }
                 let bytes = heap_bytes(&req)
                     .saturating_add(size_of::<Job>())
@@ -394,18 +410,24 @@ impl Server {
                 bytes,
                 protocol,
             } = job;
+            let resource = request.get("method").and_then(Value::as_str) == Some("resources/read");
             let body = with_request(Some(ticket.flag.clone()), || {
                 debug_assert!(current_request().is_some());
                 if request_cancelled() {
                     return None;
                 }
-                handle_tools_call(&ticket.id, request.get("params"), &self.output, protocol)
+                let params = request.get("params");
+                if resource {
+                    handle_resources_read(&ticket.id, params, &self.output)
+                } else {
+                    handle_tools_call(&ticket.id, params, &self.output, protocol)
+                }
             });
             drop(request);
             let mut state = self.state();
             state.job_bytes -= bytes;
             if !ticket.cancelled() && state.error.is_none() {
-                state.reply(ticket, body, framing);
+                state.reply(ticket, body, framing, resource);
             } else {
                 state.finish(&ticket);
             }
@@ -627,7 +649,7 @@ mod tests {
         };
         let encode = || output::encode(&budget, &id, &call, Ok((json!({"text":"hello"}), None)));
         let (body, permit) = encode().unwrap();
-        state.reply(ticket, Some((body, Some(permit))), Newline);
+        state.reply(ticket, Some((body, Some(permit))), Newline, false);
         assert!(encode().is_none());
         drop(state.cancel(&id));
         assert_eq!(state.replies.bytes, 0);
@@ -767,7 +789,7 @@ mod tests {
             id: json!(42),
             flag: Arc::new(AtomicBool::new(false)),
         };
-        state.reply(ticket, None, ContentLength);
+        state.reply(ticket, None, ContentLength, false);
         let frame = state.control.pop().unwrap();
         let result: Value = serde_json::from_str(&frame.body).unwrap();
         assert_eq!(result["id"], 42);
@@ -777,6 +799,60 @@ mod tests {
             json!({"executed":true,"retryable":false})
         );
         assert_eq!(frame.framing, ContentLength);
+    }
+
+    #[test]
+    fn saturated_reply_queue_answers_resource_read_busy() {
+        let mut state = State::default();
+        let ticket = Ticket {
+            id: json!(42),
+            flag: Arc::new(AtomicBool::new(false)),
+        };
+        state.reply(ticket, None, ContentLength, true);
+        let frame = state.control.pop().unwrap();
+        let result: Value = serde_json::from_str(&frame.body).unwrap();
+        assert_eq!(result["id"], 42);
+        assert_eq!(result["error"]["code"], -32001);
+        assert_eq!(result["error"]["data"], json!({"retryable":true}));
+        assert_eq!(frame.framing, ContentLength);
+    }
+
+    #[test]
+    fn resources_read_is_admitted_like_tools_call() {
+        let service = Server::default();
+        let read = |id: Value, uri: Value| {
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":uri}});
+            service.route(msg.to_string(), Newline, "core")
+        };
+        assert!(read(json!(1), json!("maiyulao-cad://measure//tmp/a.dwg")).is_none());
+        assert_eq!(service.state().jobs.len(), 1);
+        assert!(service.state().active.contains_key(&json!(1)));
+        let duplicate: Value =
+            serde_json::from_str(&read(json!(1), json!("maiyulao-cad://measure//tmp/a.dwg")).unwrap())
+                .unwrap();
+        assert_eq!(duplicate["error"]["code"], -32600);
+
+        // An unknown or malformed URI is answered by the reader and never queued.
+        for (id, uri) in [
+            (2, json!("maiyulao-cad://measure/a.dwg")),
+            (3, json!("maiyulao-cad://render//tmp/a.dwg")),
+            (4, json!(5)),
+            (5, Value::Null),
+        ] {
+            let frame: Value = serde_json::from_str(&read(json!(id), uri.clone()).unwrap()).unwrap();
+            assert_eq!(
+                frame,
+                json!({"jsonrpc":"2.0","id":id,"error":{
+                    "code":-32002,"message":"Resource not found","data":{"uri":uri}
+                }})
+            );
+        }
+        let invalid: Value =
+            serde_json::from_str(&read(Value::Null, json!("maiyulao-cad://measure//tmp/a.dwg")).unwrap())
+                .unwrap();
+        assert_eq!(invalid["error"]["code"], -32600);
+        assert_eq!(service.state().jobs.len(), 1);
+        assert_eq!(service.state().active.len(), 1);
     }
 
     #[test]

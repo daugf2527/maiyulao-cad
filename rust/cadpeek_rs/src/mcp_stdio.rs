@@ -443,6 +443,7 @@ impl RequestContext {
 }
 
 mod output;
+mod resources;
 mod runtime;
 
 fn mcp_worker_count() -> usize {
@@ -553,7 +554,8 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
                 json!({
                     "protocolVersion": negotiated_ver,
                     "capabilities": {
-                        "tools": {}
+                        "tools": {},
+                        "resources": {}
                     },
                     "serverInfo": {
                         "name": "maiyulao-cad",
@@ -583,6 +585,15 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
             let body = handle_tools_call(&id, params, &budget, McpProtocol::default())
                 .map(|(text, _permit)| text)
                 .unwrap_or_else(|| runtime::output_exceeded(&id));
+            Some(body)
+        }
+        "resources/list" => Some(jsonrpc_ok(id, json!({ "resources": [] }))),
+        "resources/templates/list" => Some(jsonrpc_ok(id, resources::templates_list())),
+        "resources/read" => {
+            let budget = Default::default();
+            let body = handle_resources_read(&id, params, &budget)
+                .map(|(text, _permit)| text)
+                .unwrap_or_else(|| runtime::busy(id));
             Some(body)
         }
         _ => Some(jsonrpc_error(
@@ -678,7 +689,48 @@ fn handle_tools_call(
     }
     let empty_args = Value::Object(serde_json::Map::new());
     let args = args.unwrap_or(&empty_args);
+    let res = run_tool(tool_name, args)?;
 
+    let call = output::Call {
+        tool: tool_name,
+        structured: protocol.structured(),
+        args: Some(args),
+    };
+    output::encode(budget, id, &call, res).map(|(body, permit)| (body, Some(permit)))
+}
+
+/// `resources/read`: runs the tool call a template URI names, like `tools/call`, and answers
+/// with the same JSON text. An unknown URI or a target the template does not read is
+/// JSON-RPC -32002; `None` when the request was cancelled or met in-flight contention.
+fn handle_resources_read(
+    id: &Value,
+    params: Option<&Value>,
+    budget: &Arc<output::Budget>,
+) -> Option<(String, Option<output::Permit>)> {
+    let uri = params.and_then(|p| p.get("uri"));
+    let read = uri.and_then(Value::as_str).and_then(|uri| {
+        let (template, args) = resources::parse_uri(uri)?;
+        resources::target_allowed(template, &args).then_some((uri, template, args))
+    });
+    let Some((uri, template, args)) = read else {
+        let not_found = output::resource_not_found(id, uri.unwrap_or(&Value::Null));
+        return Some((not_found.to_string(), None));
+    };
+    let result = run_tool(template.tool, &args)?;
+    let call = output::Call {
+        tool: template.tool,
+        args: Some(&args),
+        ..output::Call::default()
+    };
+    output::encode_resource(budget, id, uri, &call, result).map(|(body, permit)| (body, Some(permit)))
+}
+
+/// Runs one tool for `tools/call` or `resources/read` inside its identity trace and panic
+/// guard; `None` when the request was cancelled.
+fn run_tool(
+    tool_name: &str,
+    args: &Value,
+) -> Option<Result<(Value, Option<Vec<u8>>), output::ToolFailure>> {
     let verb = tool_name.strip_prefix("cad_").unwrap_or(tool_name);
     let trace = crate::cad_trace::IdentityTrace::begin("mcp", verb);
     let outcome = catch_unwind(AssertUnwindSafe(|| dispatch_tool(tool_name, args)));
@@ -686,7 +738,7 @@ fn handle_tools_call(
     if request_cancelled() {
         return None;
     }
-    let res = match outcome {
+    Some(match outcome {
         Ok(r) => r,
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -702,14 +754,7 @@ fn handle_tools_call(
                 executed: (tool_name == "cad_annotate").then_some(true),
             })
         }
-    };
-
-    let call = output::Call {
-        tool: tool_name,
-        structured: protocol.structured(),
-        args: Some(args),
-    };
-    output::encode(budget, id, &call, res).map(|(body, permit)| (body, Some(permit)))
+    })
 }
 
 fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) -> Result<(), String> {
@@ -2886,10 +2931,41 @@ mod tests {
         assert_eq!(ping_v["id"], "p1");
         assert_eq!(ping_v["result"], json!({}));
 
-        let unk_raw = handle_mcp_message(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#).unwrap();
+        let unk_raw = handle_mcp_message(r#"{"jsonrpc":"2.0","id":2,"method":"completion/complete"}"#).unwrap();
         let unk_v: Value = serde_json::from_str(&unk_raw).unwrap();
         assert_eq!(unk_v["id"], 2);
         assert_eq!(unk_v["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn test_mcp_resources_without_session() {
+        let answer = |req: Value| -> Value {
+            serde_json::from_str(&handle_mcp_message(&req.to_string()).unwrap()).unwrap()
+        };
+        let init = answer(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+        assert_eq!(
+            init.pointer("/result/capabilities"),
+            Some(&json!({"tools": {}, "resources": {}}))
+        );
+        let list = answer(json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}));
+        assert_eq!(list.get("result"), Some(&json!({"resources": []})));
+        let templates = answer(json!({"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}));
+        assert_eq!(templates.get("result"), Some(&resources::templates_list()));
+
+        // The tool runs inline here; a missing drawing is -32002 like an unknown URI.
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        let tmp_path = tmp.path().to_str().unwrap();
+        let missing = format!("maiyulao-cad://measure/{tmp_path}/missing.dwg");
+        // Compared as text with the temporary directory masked.
+        let masked = |v: &Value| v.to_string().replace(tmp_path, "<tmp>");
+        for (id, uri) in [(4, json!(missing)), (5, json!("maiyulao-cad://render//tmp/a.dwg")), (6, json!(7))] {
+            let read = answer(json!({"jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":uri}}));
+            let expected = json!({"jsonrpc":"2.0","id":id,"error":{
+                "code":-32002,"message":"Resource not found","data":{"uri":uri}
+            }});
+            assert_eq!(masked(&read), masked(&expected));
+        }
     }
 
     #[test]

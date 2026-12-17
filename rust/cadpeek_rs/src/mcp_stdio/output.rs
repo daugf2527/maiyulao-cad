@@ -399,7 +399,7 @@ fn response<'a>(
 
 /// Serializes one frame against the budget. On failure, tells whether the frame outgrew
 /// the per-result cap; otherwise it met contention, cancellation or allocation failure.
-fn write_frame(budget: &Arc<Budget>, frame: &Response<'_>) -> Result<(String, Permit), bool> {
+fn write_frame(budget: &Arc<Budget>, frame: &impl Serialize) -> Result<(String, Permit), bool> {
     let mut body = Body {
         data: Vec::new(),
         permit: Permit {
@@ -440,10 +440,7 @@ pub(super) fn encode(
     if !over_cap {
         return None;
     }
-    // Only a frame over the cap is serialized a second time, to count its exact size.
-    let mut counter = CountingWriter(0);
-    serde_json::to_writer(&mut counter, &frame).ok()?;
-    let (result_bytes, limit_bytes) = (counter.0, budget.frame_cap);
+    let (result_bytes, limit_bytes) = (frame_size(&frame)?, budget.frame_cap);
     if let (None, Some(value)) = (failed, text.as_object()) {
         if wrote_files(call, &text) {
             let compact = receipt(value, image.is_some(), result_bytes, limit_bytes);
@@ -458,21 +455,124 @@ pub(super) fn encode(
             }
         }
     }
-    // Only an oversized result can be narrowed by the request; an oversized failure cannot.
-    let narrower = match (failed, call.args) {
-        (None, Some(args)) => crate::agent_hints::output_too_large_call(
+    let body = match failed {
+        None => too_large_result(call, &text, result_bytes, limit_bytes),
+        // Only an oversized result can be narrowed by the request; an oversized failure cannot.
+        Some(executed) => too_large(&text, result_bytes, limit_bytes, executed, None, None),
+    };
+    write_frame(budget, &response(id, call, &body, None, true)).ok()
+}
+
+/// The exact size of a frame over the cap: only such a frame is serialized a second time,
+/// counted without being stored.
+fn frame_size(frame: &impl Serialize) -> Option<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, frame).ok()?;
+    Some(counter.0)
+}
+
+/// The isError body of a successful result over the frame cap, suggesting the narrower
+/// call the request allows, if any.
+fn too_large_result(call: &Call<'_>, value: &Value, result_bytes: usize, limit_bytes: usize) -> Value {
+    let narrower = call.args.and_then(|args| {
+        crate::agent_hints::output_too_large_call(
             call.tool,
             args,
-            &text,
+            value,
             result_bytes,
             limit_bytes,
             call.structured,
-        ),
-        _ => None,
+        )
+    });
+    too_large(value, result_bytes, limit_bytes, true, None, narrower)
+}
+
+#[derive(Serialize)]
+struct ResourceResponse<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: ResourceResult<'a>,
+}
+
+#[derive(Serialize)]
+struct ResourceResult<'a> {
+    contents: [ResourceText<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct ResourceText<'a> {
+    uri: &'a str,
+    #[serde(rename = "mimeType")]
+    mime: &'static str,
+    #[serde(serialize_with = "as_text")]
+    text: &'a Value,
+}
+
+/// JSON-RPC -32002 of a `resources/read` whose URI names no readable resource or a missing
+/// file; `data.uri` echoes the requested URI.
+pub(super) fn resource_not_found(id: &Value, uri: &Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32002, "message": "Resource not found", "data": {"uri": uri}
+    }})
+}
+
+/// The JSON-RPC error of a failed resource read: a missing file is -32002 like an unknown
+/// URI; anything else is -32603 with the tool error body, when there is one, in `data.error`.
+fn resource_error(id: &Value, uri: &str, error: Option<Value>) -> Value {
+    let data = match error {
+        Some(error) if error.get("error_code") == Some(&json!("FILE_NOT_FOUND")) => {
+            return resource_not_found(id, &json!(uri));
+        }
+        Some(error) => json!({"uri": uri, "error": error}),
+        None => json!({"uri": uri}),
     };
-    let executed = failed.unwrap_or(true);
-    let body = too_large(&text, result_bytes, limit_bytes, executed, None, narrower);
-    write_frame(budget, &response(id, call, &body, None, true)).ok()
+    json!({"jsonrpc": "2.0", "id": id, "error": {
+        "code": -32603, "message": "Resource read failed", "data": data
+    }})
+}
+
+/// The `resources/read` answer of a tool result, under the same frame cap and in-flight
+/// capacity as [`encode`]: its text is the `tools/call` text block, serialized the same
+/// way, and it never carries `structuredContent`. Failures are JSON-RPC errors (see
+/// [`resource_error`]); an oversized result puts the `tools/call` OUTPUT_TOO_LARGE body in
+/// `data.error`. `None` on in-flight contention, cancellation or allocation failure.
+pub(super) fn encode_resource(
+    budget: &Arc<Budget>,
+    id: &Value,
+    uri: &str,
+    call: &Call<'_>,
+    result: Result<(Value, Option<Vec<u8>>), ToolFailure>,
+) -> Option<(String, Permit)> {
+    let error = match result {
+        Ok((value, None)) => {
+            let frame = ResourceResponse {
+                jsonrpc: "2.0",
+                id,
+                result: ResourceResult {
+                    contents: [ResourceText {
+                        uri,
+                        mime: resources::MIME_TYPE,
+                        text: &value,
+                    }],
+                },
+            };
+            match write_frame(budget, &frame) {
+                Ok(done) => return Some(done),
+                Err(false) => return None,
+                Err(true) => Some(too_large_result(
+                    call,
+                    &value,
+                    frame_size(&frame)?,
+                    budget.frame_cap,
+                )),
+            }
+        }
+        // Templates only map tools that return no image, so an image here is a defect;
+        // failing beats silently answering with less than the equivalent tools/call.
+        Ok((_, Some(_))) => None,
+        Err(failure) => Some(error_body(&failure)),
+    };
+    write_frame(budget, &resource_error(id, uri, error)).ok()
 }
 
 #[cfg(test)]
@@ -917,5 +1017,155 @@ mod tests {
         assert_eq!(effective_result_limit(6 << 20, 64 << 20), 6 << 20);
         assert_eq!(effective_result_limit(64 << 20, 64 << 20), 32 << 20);
         assert_eq!(effective_result_limit(64 << 20, 1 << 20), 1 << 20);
+    }
+
+    const URI: &str = "maiyulao-cad://query/texts/0//d/a.dwg";
+
+    /// The parsed `resources/read` frame of a tool result.
+    fn resource_frame(
+        budget: &Arc<Budget>,
+        call: &Call<'_>,
+        result: Result<(Value, Option<Vec<u8>>), ToolFailure>,
+    ) -> Value {
+        let (body, _permit) = encode_resource(budget, &json!(5), URI, call, result).expect("a frame");
+        serde_json::from_str(&body).expect("the frame is JSON")
+    }
+
+    #[test]
+    fn resource_frame_text_matches_tool_text() {
+        let value = json!({"ok": true, "a": "x\n\\\"", "n": 1.5, "unicode": "\u{e9}"});
+        // A structured session changes neither the text nor the resource frame.
+        let call = Call {
+            tool: "cad_query",
+            structured: true,
+            ..Call::default()
+        };
+        let budget = Arc::new(Budget::new(1 << 20));
+        let (tool, _tool_permit) = encode(&budget, &json!(5), &call, Ok((value.clone(), None))).unwrap();
+        let tool: Value = serde_json::from_str(&tool).unwrap();
+        let text = tool.pointer("/result/content/0/text").expect("tools/call text");
+        let frame = resource_frame(&budget, &call, Ok((value, None)));
+        assert_eq!(keys(&frame), ["jsonrpc", "id", "result"]);
+        assert_eq!(keys(&frame["result"]), ["contents"]);
+        let contents = frame.pointer("/result/contents").and_then(Value::as_array).unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(keys(&contents[0]), ["uri", "mimeType", "text"]);
+        assert_eq!(contents[0].get("uri"), Some(&json!(URI)));
+        assert_eq!(contents[0].get("mimeType"), Some(&json!("application/json")));
+        assert_eq!(contents[0].get("text"), Some(text));
+    }
+
+    #[test]
+    fn resource_file_not_found_is_32002() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let budget = Arc::new(Budget::new(1 << 20));
+        let failure = ToolFailure::from("FileNotFound: missing.dwg".to_owned());
+        let frame = resource_frame(&budget, &call, Err(failure));
+        assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
+        assert_eq!(
+            frame["error"],
+            json!({"code": -32002, "message": "Resource not found", "data": {"uri": URI}})
+        );
+    }
+
+    #[test]
+    fn resource_tool_error_is_32603() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let budget = Arc::new(Budget::new(1 << 20));
+        let failure = ToolFailure::from("InvalidArgs: bad layout".to_owned());
+        let frame = resource_frame(&budget, &call, Err(failure));
+        assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
+        let error = json!({"ok": false, "error_code": "INVALID_ARGS", "message": "InvalidArgs: bad layout"});
+        assert_eq!(
+            frame["error"],
+            json!({"code": -32603, "message": "Resource read failed", "data": {"uri": URI, "error": error}})
+        );
+        assert_eq!(keys(&frame["error"]["data"]), ["uri", "error"]);
+    }
+
+    #[test]
+    fn resource_over_limit_is_32603_with_output_too_large() {
+        let value = json!({"ok": true, "doc_id": "d", "s": "a".repeat(4096)});
+        let args = json!({"file": "/d/a.dwg", "types": "ANY_TEXT", "offset": 0});
+        let call = Call {
+            tool: "cad_query",
+            args: Some(&args),
+            ..Call::default()
+        };
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let (full, _) = encode_resource(&roomy, &json!(5), URI, &call, Ok((value.clone(), None))).unwrap();
+        assert!(full.len() > 1024);
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 1024));
+        let (body, permit) = encode_resource(&budget, &json!(5), URI, &call, Ok((value, None))).unwrap();
+        assert!(body.len() <= 1024, "error frame of {} bytes", body.len());
+        let frame: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
+        assert_eq!(keys(&frame["error"]), ["code", "message", "data"]);
+        assert_eq!(frame["error"]["code"], -32603);
+        assert_eq!(frame["error"]["message"], "Resource read failed");
+        assert_eq!(keys(&frame["error"]["data"]), ["uri", "error"]);
+        assert_eq!(frame["error"]["data"]["uri"], URI);
+        // The tools/call body, sized by the full resource frame: the default limit of 200
+        // scaled to 80% of the cap is 200 × 1024 × 8 / (bytes × 10).
+        let limit = 200 * 1024 * 8 / (full.len() * 10);
+        assert!(limit >= 1 && limit < 200, "suggested limit {limit}");
+        let arguments = json!({"file": "/d/a.dwg", "types": "ANY_TEXT", "offset": 0, "limit": limit});
+        let error = &frame["error"]["data"]["error"];
+        assert_eq!(
+            keys(error),
+            [
+                "ok",
+                "doc_id",
+                "error_code",
+                "message",
+                "executed",
+                "side_effects",
+                "result_bytes",
+                "limit_bytes",
+                "degraded_reasons",
+                "degraded_hints"
+            ]
+        );
+        assert_eq!(
+            *error,
+            json!({
+                "ok": false,
+                "doc_id": "d",
+                "error_code": "OUTPUT_TOO_LARGE",
+                "message": format!(
+                    "OutputTooLarge: tool result of {} bytes exceeds the 1024-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB",
+                    full.len()
+                ),
+                "executed": true,
+                "side_effects": false,
+                "result_bytes": full.len(),
+                "limit_bytes": 1024,
+                "degraded_reasons": ["output_too_large"],
+                "degraded_hints": [too_large_hint_with(json!({"tool": "cad_query", "arguments": arguments}))]
+            })
+        );
+        // Only the error frame holds capacity.
+        assert!(budget.used.load(Ordering::Relaxed) >= body.len());
+        drop(permit);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn resource_rejects_image_bytes() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let budget = Arc::new(Budget::new(1 << 20));
+        let frame = resource_frame(&budget, &call, Ok((json!({"ok": true}), Some(vec![1, 2, 3]))));
+        assert_eq!(keys(&frame), ["jsonrpc", "id", "error"]);
+        assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
+        assert_eq!(frame.pointer("/error/data"), Some(&json!({"uri": URI})));
     }
 }
