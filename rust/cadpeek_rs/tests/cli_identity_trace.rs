@@ -5,7 +5,8 @@
 //! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure / render / audit / inspect 的
 //! 每请求单次派生另由计次测试按阈值断言（阈值与口径见各测试注释）。
 //! 同文件还验证 query / measure / render / audit / inspect 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
-//! render、audit、inspect 与 query 同值、CLI 与 MCP 一致、cursor 绑定、目录模式根为 null，以及写入 doc_id 是每条输出路径的最后一步；
+//! render、audit、inspect 与 query 同值、CLI 与 MCP 一致、cursor 绑定、目录模式根为 null，以及每条输出路径的最终响应
+//! 再执行一次 attach 不变（只覆盖 doc_id 与 degraded_hints，见 assert_attach_is_final）；
 //! inspect 另验证 CLI {inspect, preview} 包络根镜像同值、--fields 投影与 budget 裁剪后 doc_id 仍在、目录成员条目带 doc_id。
 //! 每条 summary 都以 println! 打印，`--nocapture` 运行时即为本地计次基线。
 //! 带 trace 的子进程都设置 CADPEEK_VERIFY_CONTENT=1（Linux 上每次读取都做全量哈希，近似 Windows 的计次）。
@@ -594,8 +595,10 @@ fn assert_single_derivation<'a>(
     obj
 }
 
-/// 复制最终响应，以响应自身的 doc_id 再调用一次 attach_agent_fields：序列化结果逐字节不变
-/// （不动点：写入 doc_id 之后没有再修改结果），且 doc_id 紧跟 ok
+/// 复制最终响应，以响应自身的 doc_id 再调用一次 attach_agent_fields：序列化结果逐字节不变，且 doc_id 紧跟 ok。
+/// 再调用一次只会改写 doc_id 与 degraded_hints，因此这项检查只证明 doc_id 在最终位置、根对象与
+/// layouts_data / layouts_inspected 条目的 degraded_hints 等于按最终 degraded_reasons 重建的结果；
+/// attach 之后对其他键的增删、重排或改值发现不了
 fn assert_attach_is_final(tag: &str, resp: &Value) {
     assert!(
         resp.as_object().is_some_and(|obj| obj.contains_key("ok")),

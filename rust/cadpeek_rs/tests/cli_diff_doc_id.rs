@@ -1,7 +1,8 @@
 #![cfg(feature = "cli")]
 //! diff 响应的顶层 doc_id —— CLI / MCP 黑盒测试
 //! diff 的 doc_id 是 file_b 的文档身份（file_a 的身份不计算、不输出）：紧跟 ok，与同一图纸 query 的
-//! doc_id 相同，CLI 与 MCP 一致，闭包整体复制到别的目录后不变；写入 doc_id 是输出前的最后一步。
+//! doc_id 相同，CLI 与 MCP 一致，闭包整体复制到别的目录后不变；最终响应再执行一次 attach 不变
+//! （只覆盖 doc_id 与 degraded_hints，见 assert_attach_is_final）。
 //! 为求 file_b 的闭包身份解析的外参子图只用于收集依赖、随即丢弃，不并入被比较的图纸，
 //! 因此子图存在与被删除两种情况下，去掉 doc_id 后的 diff 结果逐字节相同。
 //! 计次（CADPEEK_TRACE_JSONL 的 identity.summary）：每个 diff 请求只派生 1 次身份、不走冷路径，
@@ -226,8 +227,9 @@ fn doc_id_string(tag: &str, resp: &Value) -> String {
         .to_owned()
 }
 
-/// 复制最终响应，以响应自身的 doc_id 再调用一次 attach_agent_fields：序列化结果逐字节不变
-/// （不动点：写入 doc_id 之后没有再修改结果），且 doc_id 紧跟 ok
+/// 复制最终响应，以响应自身的 doc_id 再调用一次 attach_agent_fields：序列化结果逐字节不变，且 doc_id 紧跟 ok。
+/// 再调用一次只会改写 doc_id 与 degraded_hints，因此这项检查只证明 doc_id 在最终位置、degraded_hints
+/// 等于按最终 degraded_reasons 重建的结果；attach 之后对其他键的增删、重排或改值发现不了
 fn assert_attach_is_final(tag: &str, resp: &Value) {
     assert!(
         resp.as_object().is_some_and(|obj| obj.contains_key("ok")),
