@@ -305,6 +305,73 @@ fn collect_quantities<'a>(
     })
 }
 
+/// Resolve the physical unit separately from the reported Model-space lengths.
+fn resolve_length_units(
+    scene: &scene_ir::NormalizedScene,
+    bounds: Option<[f64; 4]>,
+    explicit_to_m: Option<f64>,
+    manual_scale: bool,
+    include_occluded: bool,
+) -> (Option<f64>, String, Option<String>, bool) {
+    if explicit_to_m.is_some() {
+        return (explicit_to_m, "explicit_override".into(), None, false);
+    }
+
+    // Read already-normalized drawing text, not just text on the measured layers.
+    // An attached document's note does not describe the host's insertion units.
+    let texts = scene.text_rtree.iter().filter_map(|row| {
+        let ent = &scene.entities[row.data];
+        if ent.source_document_id == 0 && (include_occluded || !ent.occluded_by_wipeout) {
+            ent.text.as_deref()
+        } else {
+            None
+        }
+    });
+    let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
+    let samples = scene.dim_samples_view(bounds);
+    // Samples do not carry source or occlusion metadata. Do not mix in evidence
+    // from another drawing or from hidden dimensions when resolving host units.
+    let unscoped_samples = !samples.is_empty()
+        && scene.entities.iter().any(|ent| {
+            ent.representation == scene_ir::spatial::Representation::Dimension
+                && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
+        });
+    let header = scene.units.to_meters;
+    let (to_m, _, source, mut reason, mut conflict) = resolve_m_per_cad_with_vote(
+        None,
+        None,
+        scene.units.insunits_code,
+        header,
+        None,
+        &vote,
+        if unscoped_samples { &[] } else { samples.as_ref() },
+        None,
+    );
+    if reason.as_deref() == Some("no_calibrating_dimensions") {
+        // A note without dimensions does not calibrate physical lengths, but it can
+        // still flag that the header conversion is unsafe to use automatically.
+        if matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+        {
+            reason = Some("unit_note_conflicts_with_insunits".into());
+            conflict = true;
+        } else if unscoped_samples {
+            reason = Some("dimension_evidence_not_isolated".into());
+        }
+    }
+    if manual_scale && to_m.is_some_and(|resolved| {
+        header.is_none_or(|declared| (resolved - declared).abs() > declared * (16.0 * f64::EPSILON))
+    }) {
+        // Do not stack a user-specified scale with an independently inferred one.
+        return (
+            None,
+            "uncalibrated".into(),
+            Some("manual_scale_requires_explicit_unit".into()),
+            false,
+        );
+    }
+    (to_m, source, reason, conflict)
+}
+
 /// Narrow projections never emit zero-valued placeholders for unrequested areas.
 #[allow(clippy::too_many_arguments)]
 pub fn measure_only(
@@ -316,7 +383,7 @@ pub fn measure_only(
     if !matches!(only, "blocks" | "lengths") {
         return Err("InvalidArgs: only must be blocks or lengths".into());
     }
-    parse_explicit_unit_to_meters(unit)?;
+    let explicit_to_m = parse_explicit_unit_to_meters(unit)?;
     let factor = scale.unwrap_or(1.);
     if !factor.is_finite() || factor <= 0. {
         return Err("InvalidScale: --scale must be finite and > 0".into());
@@ -334,7 +401,7 @@ pub fn measure_only(
     let filter = layers.iter().flat_map(|s| s.split(',')).map(str::trim)
         .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
     let q = collect_quantities(&scene, &active, &filter, bounds, nonplot, occluded, None, Some(only))?;
-    let reasons = scene.quantity_degradations();
+    let mut reasons = scene.quantity_degradations();
     let mut out = json!({
         "ok":true, "only":only, "active_layout":scene.active_layout,
         "layout_selection_reason":reason, "units":scene.units, "units_source":scene.units.units_source,
@@ -361,6 +428,18 @@ pub fn measure_only(
                 obj.retain(|k, _| !k.contains("area"));
             }
             out["xclip"] = clip;
+        }
+        let (to_m, source, unavailable, conflict) =
+            resolve_length_units(&scene, bounds, explicit_to_m, scale.is_some(), occluded);
+        out["meters_per_scaled_unit"] = json!(to_m);
+        out["scale_source"] = json!(source);
+        if let Some(reason) = unavailable {
+            if conflict {
+                reasons.push(reason.clone());
+                out["degraded"] = json!(true);
+                out["degraded_reasons"] = json!(reasons);
+            }
+            out["length_unit_unavailable_reason"] = json!(reason);
         }
         if scale.is_some() { out["measure_scale"] = json!(factor); }
         if let Some(u) = unit { out["measure_unit"] = json!(u.trim()); }
