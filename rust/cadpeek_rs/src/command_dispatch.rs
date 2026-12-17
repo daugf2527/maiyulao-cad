@@ -278,7 +278,17 @@ pub struct AnnotateRequest<'a> {
 pub fn execute_annotate(
     req: AnnotateRequest<'_>,
 ) -> Result<(AnnotateReviewOutcome, Value), String> {
-    with_command_context(
+    execute_annotate_with_status(req).0
+}
+
+/// [`execute_annotate`] that also reports whether the annotated drawing was published:
+/// a failure after publication (such as saving the context) still wrote the output.
+/// A successful result ends with `"executed": true`.
+pub fn execute_annotate_with_status(
+    req: AnnotateRequest<'_>,
+) -> (Result<(AnnotateReviewOutcome, Value), String>, bool) {
+    let published = std::cell::Cell::new(false);
+    let result = with_command_context(
         Path::new(req.file),
         req.ctx,
         Some(VerbKind::Annotate),
@@ -294,11 +304,19 @@ pub fn execute_annotate(
                 req.allow_lossy_dwg,
                 req.strict_lossless,
             )?;
+            published.set(true);
             let val = serde_json::to_value(&res)
                 .map_err(|e| format!("Failed serializing annotate result: {e}"))?;
             Ok((res, val))
         },
     )
+    .map(|(res, mut val)| {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("executed".into(), Value::Bool(true));
+        }
+        (res, val)
+    });
+    (result, published.get())
 }
 
 #[derive(Debug, Clone)]

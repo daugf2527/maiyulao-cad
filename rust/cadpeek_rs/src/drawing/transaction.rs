@@ -129,6 +129,6 @@ pub fn edit(file: &str, spec: &Value, out: &str) -> Result<Value, String> {
     Ok(
         json!({"ok":true,"mode":"edit","out_path":out,"format":format,
         "input_snapshot_version":request.snapshot_version,"changes":changes,
-        "readback_verified":true,"scope":if actions.iter().all(Change::legacy){"model_insert_only"}else{"model_entities"},"associations_updated":false}),
+        "readback_verified":true,"scope":if actions.iter().all(Change::legacy){"model_insert_only"}else{"model_entities"},"associations_updated":false,"executed":true}),
     )
 }

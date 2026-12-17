@@ -12,6 +12,9 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - `diff` reports the identity of `file_b`. The identity of `file_a` is not exposed.
 - Directory and `.dst` results report `doc_id: null` at the top level. Files listed by `inspect <dir>` carry their own `doc_id` (`null` when a file fails). Sheets listed in `.dst` results, and per-drawing entries when `audit` runs on a directory or `.dst`, do not carry `doc_id` yet.
 - MCP: when a client negotiates protocol 2025-06-18 or later, `tools/list` adds an `outputSchema` to the seven core tools and their successful results add `structuredContent`, byte-for-byte the same JSON as the text block. Error results, other tools, 2024-11-05 clients and sessions without `initialize` are unchanged. Set `CADPEEK_MCP_STRUCTURED=0` to turn off `outputSchema` and `structuredContent` only; other additions such as `doc_id` are not affected.
+- MCP: one tool result is now limited to `CADPEEK_MCP_RESULT_MB` (default 6 MiB). The effective limit is the smallest of this value, `CADPEEK_MCP_OUTPUT_MB` and 32 MiB, and it counts the whole JSON-RPC frame, including `structuredContent` and image data.
+- Behavior change: a read-only result larger than 6 MiB, which v11.3 returned in full up to about 64 MiB, now comes back as an `isError` tool result with `error_code` `OUTPUT_TOO_LARGE`, `result_bytes`, `limit_bytes` and a `degraded_hints` entry. Set `CADPEEK_MCP_RESULT_MB=64` to get v11.3 behavior back for results up to 32 MiB; results between 32 MiB and 64 MiB are always rejected.
+- Calls that already wrote files (`out`, `csv_dir`, `save_context`, annotate, directory inspect) return a compact receipt with `executed`, `output_truncated` and `omitted` instead of failing. `cad_annotate` results and errors now always include `executed`. Capacity contention still returns JSON-RPC error -32002.
 
 ## [11.3.1] - 2026-12-16
 

@@ -66,7 +66,7 @@ pub fn create(spec: &Value, out: &str) -> Result<Value, String> {
         "entities_created":drawing.entities.len(), "blocks_created":drawing.blocks.len(),
         "dimension_styles_created":drawing.dimension_styles.len(),"layouts_created":drawing.layouts.len(),
         "viewports_created":drawing.layouts.iter().map(|l|l.viewports.len()).sum::<usize>(),
-        "layers_created":drawing.layers.len(), "readback_verified":true
+        "layers_created":drawing.layers.len(), "readback_verified":true, "executed":true
     });
     let doc = build(drawing).map_err(|e| format!("InvalidArgs: {e}"))?;
     let dwg = format == "dwg";

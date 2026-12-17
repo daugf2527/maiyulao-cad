@@ -95,6 +95,21 @@ pub fn structured_output_enabled() -> bool {
     !std::env::var("CADPEEK_MCP_STRUCTURED").is_ok_and(|v| v.trim() == "0")
 }
 
+/// Capacity shared by all MCP response frames in flight: `CADPEEK_MCP_OUTPUT_MB`
+/// (whole MiB, default 64).
+pub fn mcp_output_capacity_bytes() -> usize {
+    crate::parse_cache_budget_bytes("CADPEEK_MCP_OUTPUT_MB", output::DEFAULT_OUTPUT_MB)
+}
+
+/// Size limit of one tool result frame: `CADPEEK_MCP_RESULT_MB` (whole MiB, default 6),
+/// never above the in-flight capacity or 32 MiB.
+pub fn mcp_result_limit_bytes() -> usize {
+    output::effective_result_limit(
+        crate::parse_cache_budget_bytes("CADPEEK_MCP_RESULT_MB", output::DEFAULT_RESULT_MB),
+        mcp_output_capacity_bytes(),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireFraming {
     Newline,
@@ -681,13 +696,18 @@ fn handle_tools_call(
             } else {
                 "Unexpected internal panic during tool execution".to_string()
             };
-            Err(format!("InternalPanic: {msg}"))
+            // The annotation may already be published, so it must not be blindly retried.
+            Err(output::ToolFailure {
+                message: format!("InternalPanic: {msg}"),
+                executed: (tool_name == "cad_annotate").then_some(true),
+            })
         }
     };
 
     let call = output::Call {
         tool: tool_name,
         structured: protocol.structured(),
+        args: Some(args),
     };
     output::encode(budget, id, &call, res).map(|(body, permit)| (body, Some(permit)))
 }
@@ -783,8 +803,14 @@ fn validate_mcp_args_against_spec(tool_name: &str, args: &Value) -> Result<(), S
     Ok(())
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), String> {
-    validate_mcp_args_against_spec(name, args)?;
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+) -> Result<(Value, Option<Vec<u8>>), output::ToolFailure> {
+    validate_mcp_args_against_spec(name, args).map_err(|m| output::ToolFailure {
+        message: m,
+        executed: (name == "cad_annotate").then_some(false),
+    })?;
     let allow_ext = opt_bool(args, "allow_external_xrefs", false);
     let _xref_guard = crate::fidelity_ext::enter_allow_external_xrefs(allow_ext);
     match name {
@@ -800,7 +826,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), S
         "cad_render" => tool_cad_render(args),
         "cad_audit" => tool_cad_audit(args).map(|v| (v, None)),
         "cad_diff" => tool_cad_diff(args).map(|v| (v, None)),
-        "cad_annotate" => tool_cad_annotate(args).map(|v| (v, None)),
+        // Its failures already report whether the annotation was published.
+        "cad_annotate" => return tool_cad_annotate(args).map(|v| (v, None)),
         // Legacy aliases (always supported regardless of profile)
         "cad_search" => tool_cad_search(args).map(|v| (v, None)),
         "cad_stats" => tool_cad_stats(args).map(|v| (v, None)),
@@ -814,6 +841,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<(Value, Option<Vec<u8>>), S
         "cad_batch" => tool_cad_batch(args).map(|v| (v, None)),
         _ => Err(format!("UnknownTool: '{name}'")),
     }
+    .map_err(output::ToolFailure::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -2694,7 +2722,18 @@ fn parse_annotations_value(val: &Value) -> Result<Vec<ReviewAnnotation>, String>
         .map_err(|e| format!("InvalidArgs: invalid review annotation schema: {e}"))
 }
 
-fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
+fn tool_cad_annotate(args: &Value) -> Result<Value, output::ToolFailure> {
+    let published = std::cell::Cell::new(false);
+    annotate_inner(args, &published).map_err(|m| output::ToolFailure {
+        message: m,
+        executed: Some(published.get()),
+    })
+}
+
+/// `published` turns true once the reviewed drawing is published, so that a later
+/// failure (such as saving the context) reports the call as executed. Create and edit
+/// publish only on success, so their failures leave it false.
+fn annotate_inner(args: &Value, published: &std::cell::Cell<bool>) -> Result<Value, String> {
     let out = req_str(args, "out")?;
     if let Some(spec) = args.get("create") {
         if args.as_object().is_none_or(|obj| obj.len() != 2) {
@@ -2737,7 +2776,7 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
         all_notes.extend(parse_annotations_value(&parsed)?);
     }
 
-    let (_, val) = crate::command_dispatch::execute_annotate(
+    let (result, done) = crate::command_dispatch::execute_annotate_with_status(
         crate::command_dispatch::AnnotateRequest {
             file,
             out,
@@ -2753,7 +2792,9 @@ fn tool_cad_annotate(args: &Value) -> Result<Value, String> {
                 save_context,
             },
         },
-    )?;
+    );
+    published.set(done);
+    let (_, val) = result?;
     Ok(val)
 }
 

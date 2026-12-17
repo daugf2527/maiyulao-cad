@@ -1695,11 +1695,54 @@ def test_input_and_output_overflow_leave_control_and_next_tool_usable(server):
     frames = [json.loads(line) for line in data.splitlines()]
     assert sorted(frame["id"] for frame in frames) == [1, 2, 3, 4]
     results = {r["id"]: r for r in frames}
-    for i, code, executed in [(1, -32003, False), (2, -32002, True)]:
-        assert results[i]["error"]["code"] == code
-        assert results[i]["error"]["data"] == {"retryable": False, "executed": executed}
+    assert results[1]["error"]["code"] == -32003
+    assert results[1]["error"]["data"] == {"retryable": False, "executed": False}
+    # The 1 MiB output capacity also caps a single result: a read-only result that does
+    # not fit is a tool error, not a protocol error.
+    result = results[2]["result"]
+    assert result["isError"] is True
+    assert "structuredContent" not in result
+    error = json.loads(result["content"][0]["text"])
+    for key in ("error_code", "limit_bytes", "result_bytes", "executed", "side_effects"):
+        assert key in error
+    assert error["error_code"] == "OUTPUT_TOO_LARGE"
+    assert error["limit_bytes"] == 1 << 20
+    assert error["result_bytes"] > 1 << 20
+    assert error["executed"] is True
+    assert error["side_effects"] is False
     assert results[3]["result"]["isError"] is False
     assert results[4]["result"] == {}
+
+
+@pytest.mark.parametrize("server,limited", [
+    ({}, True),
+    ({"CADPEEK_MCP_RESULT_MB": "64"}, False),
+], indirect=["server"])
+def test_result_limit_default_and_env_override(server, limited):
+    query = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "cad_query",
+                        "arguments": {"file": str(DRAWINGS / "canteen.dwg"), "limit": 0}}}
+    # timeout is a liveness bound, not a performance assertion
+    data, err = server.communicate(
+        _encode([query, {"jsonrpc": "2.0", "method": "ping", "id": 2}]),
+        timeout=30,
+    )
+    assert server.returncode == 0, err
+    lines = {json.loads(line)["id"]: line for line in data.splitlines()}
+    assert sorted(lines) == [1, 2]
+    result = json.loads(lines[1])["result"]
+    if limited:
+        # Default CADPEEK_MCP_RESULT_MB is 6 MiB; the full result is about 18 MB.
+        assert result["isError"] is True
+        error = json.loads(result["content"][0]["text"])
+        for key in ("error_code", "limit_bytes"):
+            assert key in error
+        assert error["error_code"] == "OUTPUT_TOO_LARGE"
+        assert error["limit_bytes"] == 6291456
+    else:
+        assert result["isError"] is False
+        assert len(lines[1]) > 6291456
+    assert json.loads(lines[2])["result"] == {}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pipe sizing and select")

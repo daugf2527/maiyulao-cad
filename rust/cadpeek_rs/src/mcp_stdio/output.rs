@@ -1,30 +1,53 @@
 //! Keep a single serialized JSON-RPC frame. Serde escapes the nested tool JSON
 //! and base64 writes the image in chunks. The permit follows the frame through
 //! the worker, queue and writer, including cancellation and broken pipes.
+//! No frame exceeds the per-result cap: a call that already wrote files answers with a
+//! compact receipt instead, any other call with an `OUTPUT_TOO_LARGE` tool error.
 use super::*;
 use serde::{Serialize, Serializer};
+use serde_json::Map;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 
+/// Default of `CADPEEK_MCP_RESULT_MB`, the size limit of one tool result frame.
+pub(super) const DEFAULT_RESULT_MB: usize = 6;
+/// Default of `CADPEEK_MCP_OUTPUT_MB`, the capacity shared by all frames in flight.
+pub(super) const DEFAULT_OUTPUT_MB: usize = 64;
+
+/// One frame never exceeds the in-flight capacity or the largest accepted message.
+pub(super) fn effective_result_limit(result: usize, output: usize) -> usize {
+    result.min(output).min(MAX_MCP_MESSAGE_BYTES)
+}
+
 pub(super) struct Budget {
     limit: usize,
+    /// Size limit of a single frame, see [`effective_result_limit`].
+    frame_cap: usize,
     used: AtomicUsize,
 }
 
 impl Default for Budget {
     fn default() -> Self {
-        Self::new(crate::parse_cache_budget_bytes("CADPEEK_MCP_OUTPUT_MB", 64))
+        Self::with_frame_cap(
+            super::mcp_output_capacity_bytes(),
+            super::mcp_result_limit_bytes(),
+        )
     }
 }
 
 impl Budget {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(super) fn with_frame_cap(limit: usize, frame_cap: usize) -> Self {
         Self {
             limit,
+            frame_cap,
             used: AtomicUsize::new(0),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn new(limit: usize) -> Self {
+        Self::with_frame_cap(limit, limit.min(MAX_MCP_MESSAGE_BYTES))
     }
     fn acquire(&self, bytes: usize) -> bool {
         let mut cur = self.used.load(Ordering::Relaxed);
@@ -48,6 +71,9 @@ impl Budget {
 struct Body {
     data: Vec<u8>,
     permit: Permit,
+    cap: usize,
+    /// The frame outgrew `cap`; any other write error is contention, cancellation or OOM.
+    over_cap: bool,
 }
 
 pub(super) struct Permit {
@@ -68,6 +94,10 @@ impl Write for Body {
             .len()
             .checked_add(buf.len())
             .ok_or(io::ErrorKind::FileTooLarge)?;
+        if required > self.cap {
+            self.over_cap = true;
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
         if required > self.permit.bytes {
             if request_cancelled() {
                 return Err(io::ErrorKind::ConnectionAborted.into());
@@ -139,6 +169,24 @@ pub(super) struct Call<'a> {
     pub(super) tool: &'a str,
     /// The admitted session revision allows `structuredContent`.
     pub(super) structured: bool,
+    /// The call arguments; they tell whether an oversized result follows written files.
+    pub(super) args: Option<&'a Value>,
+}
+
+/// A failed tool call. `executed` says whether a tool with side effects already acted;
+/// read-only tools leave it `None` and their error bodies carry no `executed` key.
+pub(super) struct ToolFailure {
+    pub(super) message: String,
+    pub(super) executed: Option<bool>,
+}
+
+impl From<String> for ToolFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            executed: None,
+        }
+    }
 }
 
 /// Only the seven core tools declare an `outputSchema`.
@@ -148,40 +196,211 @@ fn is_core_tool(tool: &str) -> bool {
         .any(|s| s.mcp_tool_name == tool)
 }
 
-pub(super) fn encode(
-    budget: &Arc<Budget>,
-    id: &Value,
-    call: &Call<'_>,
-    result: Result<(Value, Option<Vec<u8>>), String>,
-) -> Option<(String, Permit)> {
-    let (text, image, is_error) = match result {
-        Ok((text, image)) => (text, image, false),
-        Err(message) => {
-            let code = classify_mcp_error(&message);
-            (
-                json!({"ok":false,"error_code":code,"message":message}),
-                None,
-                true,
-            )
+/// Counts the bytes of a frame without storing them.
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Arguments that name an output file or directory of the tool.
+const WRITE_ARGS: [&str; 8] = [
+    "out",
+    "out_dir",
+    "export_dir",
+    "export_pdf",
+    "export_cad_dir",
+    "csv_dir",
+    "pdf",
+    "jpg",
+];
+
+/// Raw degradation reason and registry code of a result over the frame cap.
+const TOO_LARGE_REASON: &str = "output_too_large";
+
+fn arg<'a>(call: &Call<'a>, key: &str) -> Option<&'a Value> {
+    call.args.and_then(|args| args.get(key))
+}
+
+fn saves_context(call: &Call<'_>) -> bool {
+    arg(call, "save_context") == Some(&Value::Bool(true))
+}
+
+fn names_path(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// Whether the call already wrote files, so that an oversized result must not read as a
+/// failure: annotate always writes, `save_context` persists the rule pack, a directory
+/// inspect writes its catalog, and the other tools write when given an output path.
+fn wrote_files(call: &Call<'_>, value: &Value) -> bool {
+    call.tool == "cad_annotate"
+        || saves_context(call)
+        || if call.tool == "cad_inspect" {
+            value.get("catalog_json_path").is_some()
+        } else {
+            WRITE_ARGS
+                .iter()
+                .any(|key| arg(call, key).is_some_and(names_path))
+        }
+}
+
+/// The output arguments of a call that wrote files, reported when even its receipt is
+/// too large.
+fn written(call: &Call<'_>) -> Value {
+    let mut written: Map<String, Value> = WRITE_ARGS
+        .iter()
+        .filter_map(|&key| {
+            arg(call, key)
+                .filter(|v| names_path(v))
+                .map(|v| (key.to_owned(), v.clone()))
+        })
+        .collect();
+    if saves_context(call) {
+        written.insert("save_context".into(), Value::Bool(true));
+    }
+    Value::Object(written)
+}
+
+/// A `degraded_hints` entry for one raw reason, with the registry's static message.
+fn hint(reason: &str) -> Value {
+    let code = cad_plugin_api::reason_codes::classify(reason);
+    json!({"reason_code": code.as_str(), "message": code.message(), "suggested_call": null})
+}
+
+/// The isError body for a result over the frame cap; it never carries
+/// `structuredContent`. `written` lists the outputs of a call that wrote files
+/// (`side_effects`) and is `None` for any other call.
+fn too_large(
+    value: &Value,
+    result_bytes: usize,
+    limit_bytes: usize,
+    executed: bool,
+    written: Option<Value>,
+) -> Value {
+    let mut body = json!({
+        "ok": false,
+        "error_code": "OUTPUT_TOO_LARGE",
+        "message": format!(
+            "OutputTooLarge: tool result of {result_bytes} bytes exceeds the {limit_bytes}-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB"
+        ),
+        "executed": executed,
+        "side_effects": written.is_some(),
+        "result_bytes": result_bytes,
+        "limit_bytes": limit_bytes,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(written) = written {
+            obj.insert("written".into(), written);
+        }
+        obj.insert("degraded_reasons".into(), json!([TOO_LARGE_REASON]));
+        obj.insert("degraded_hints".into(), json!([hint(TOO_LARGE_REASON)]));
+        if let Some(doc_id) = value.get("doc_id") {
+            obj.shift_insert(1, "doc_id".into(), doc_id.clone());
+        }
+    }
+    body
+}
+
+/// The success result of a call that already wrote files, cut down to fit: scalar
+/// fields (output paths among them) stay in place, arrays, objects and a dropped image
+/// are named in `omitted`, and `output_too_large` joins the degradation reasons.
+fn receipt(
+    value: &Map<String, Value>,
+    dropped_image: bool,
+    result_bytes: usize,
+    limit_bytes: usize,
+) -> Value {
+    let mut out = Map::new();
+    let mut omitted = Vec::new();
+    for (key, v) in value {
+        let nested = v.is_array() || v.is_object();
+        if nested && key != "degraded_reasons" && key != "degraded_hints" {
+            omitted.push(key.clone());
+        } else {
+            out.insert(key.clone(), v.clone());
+        }
+    }
+    if dropped_image {
+        omitted.push("image".to_owned());
+    }
+    out.insert("degraded".into(), Value::Bool(true));
+    let mut reasons = match out.get("degraded_reasons") {
+        Some(Value::Array(reasons)) => reasons.clone(),
+        _ => Vec::new(),
+    };
+    let known = reasons.len();
+    reasons.push(json!(TOO_LARGE_REASON));
+    let hints = match out.shift_remove("degraded_hints") {
+        Some(Value::Array(mut hints)) if hints.len() == known => {
+            hints.push(hint(TOO_LARGE_REASON));
+            hints
+        }
+        _ => reasons
+            .iter()
+            .map(|r| hint(r.as_str().unwrap_or_default()))
+            .collect(),
+    };
+    let at = match out.keys().position(|k| k == "degraded_reasons") {
+        Some(at) => {
+            out.insert("degraded_reasons".into(), Value::Array(reasons));
+            at
+        }
+        None => {
+            let at = out
+                .keys()
+                .position(|k| k == "degraded")
+                .map_or(out.len(), |i| i + 1);
+            out.shift_insert(at, "degraded_reasons".into(), Value::Array(reasons));
+            at
         }
     };
+    out.shift_insert(at + 1, "degraded_hints".into(), Value::Array(hints));
+    for (key, v) in [
+        ("executed", json!(true)),
+        ("output_truncated", json!(true)),
+        ("omitted", json!(omitted)),
+        ("result_bytes", json!(result_bytes)),
+        ("limit_bytes", json!(limit_bytes)),
+    ] {
+        out.shift_remove(key);
+        out.insert(key.into(), v);
+    }
+    Value::Object(out)
+}
+
+fn error_body(failure: &ToolFailure) -> Value {
+    let message = &failure.message;
+    let mut body = json!({"ok":false,"error_code":classify_mcp_error(message),"message":message});
+    if let (Some(executed), Some(obj)) = (failure.executed, body.as_object_mut()) {
+        obj.insert("executed".into(), Value::Bool(executed));
+    }
+    body
+}
+
+fn response<'a>(
+    id: &'a Value,
+    call: &Call<'_>,
+    text: &'a Value,
+    image: Option<&'a [u8]>,
+    is_error: bool,
+) -> Response<'a> {
     // structuredContent is this same Value written compactly, exactly as the text
     // block's string is, so the two are byte-for-byte equal; errors never carry it.
-    let structured = (call.structured && !is_error && is_core_tool(call.tool)).then_some(&text);
-    let mut content = vec![Content::Text { text: &text }];
-    if let Some(bytes) = image.as_deref() {
+    let structured = (call.structured && !is_error && is_core_tool(call.tool)).then_some(text);
+    let mut content = vec![Content::Text { text }];
+    if let Some(bytes) = image {
         let mime =
             image::guess_format(bytes).map_or("application/octet-stream", |f| f.to_mime_type());
         content.push(Content::Image { data: bytes, mime });
     }
-    let mut body = Body {
-        data: Vec::new(),
-        permit: Permit {
-            budget: Arc::clone(budget),
-            bytes: 0,
-        },
-    };
-    let frame = Response {
+    Response {
         jsonrpc: "2.0",
         id,
         result: ToolResult {
@@ -189,9 +408,73 @@ pub(super) fn encode(
             structured,
             is_error,
         },
+    }
+}
+
+/// Serializes one frame against the budget. On failure, tells whether the frame outgrew
+/// the per-result cap; otherwise it met contention, cancellation or allocation failure.
+fn write_frame(budget: &Arc<Budget>, frame: &Response<'_>) -> Result<(String, Permit), bool> {
+    let mut body = Body {
+        data: Vec::new(),
+        permit: Permit {
+            budget: Arc::clone(budget),
+            bytes: 0,
+        },
+        cap: budget.frame_cap,
+        over_cap: false,
     };
-    serde_json::to_writer(&mut body, &frame).ok()?;
-    Some((String::from_utf8(body.data).ok()?, body.permit))
+    if serde_json::to_writer(&mut body, frame).is_err() {
+        return Err(body.over_cap);
+    }
+    let text = String::from_utf8(body.data).map_err(|_| false)?;
+    Ok((text, body.permit))
+}
+
+pub(super) fn encode(
+    budget: &Arc<Budget>,
+    id: &Value,
+    call: &Call<'_>,
+    result: Result<(Value, Option<Vec<u8>>), ToolFailure>,
+) -> Option<(String, Permit)> {
+    // `failed` holds what an oversized error reports as executed.
+    let (text, image, failed) = match result {
+        Ok((text, image)) => (text, image, None),
+        Err(failure) => (
+            error_body(&failure),
+            None,
+            Some(failure.executed.unwrap_or(true)),
+        ),
+    };
+    let frame = response(id, call, &text, image.as_deref(), failed.is_some());
+    let over_cap = match write_frame(budget, &frame) {
+        Ok(done) => return Some(done),
+        Err(over_cap) => over_cap,
+    };
+    // In-flight contention, cancellation and allocation failure stay JSON-RPC -32002.
+    if !over_cap {
+        return None;
+    }
+    // Only a frame over the cap is serialized a second time, to count its exact size.
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, &frame).ok()?;
+    let (result_bytes, limit_bytes) = (counter.0, budget.frame_cap);
+    if let (None, Some(value)) = (failed, text.as_object()) {
+        if wrote_files(call, &text) {
+            let compact = receipt(value, image.is_some(), result_bytes, limit_bytes);
+            match write_frame(budget, &response(id, call, &compact, None, false)) {
+                Ok(done) => return Some(done),
+                Err(false) => return None,
+                Err(true) => {
+                    let outputs = Some(written(call));
+                    let body = too_large(&text, result_bytes, limit_bytes, true, outputs);
+                    return write_frame(budget, &response(id, call, &body, None, true)).ok();
+                }
+            }
+        }
+    }
+    let executed = failed.unwrap_or(true);
+    let body = too_large(&text, result_bytes, limit_bytes, executed, None);
+    write_frame(budget, &response(id, call, &body, None, true)).ok()
 }
 
 #[cfg(test)]
@@ -224,6 +507,7 @@ mod tests {
 
     fn frame(call: Call<'_>, result: Result<(Value, Option<Vec<u8>>), String>) -> String {
         let budget = Arc::new(Budget::new(1 << 20));
+        let result = result.map_err(ToolFailure::from);
         encode(&budget, &json!(5), &call, result).unwrap().0
     }
 
@@ -284,5 +568,308 @@ mod tests {
             frame(call, Ok((json!({"a":1}), None))),
             r#"{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"a\":1}"}],"isError":false}}"#
         );
+    }
+
+    /// The parsed JSON inside the first (text) content block of a frame.
+    fn text_of(frame: &Value) -> Value {
+        let text = frame
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .expect("content[0].text is a string");
+        serde_json::from_str(text).expect("content[0].text is JSON")
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        value
+            .as_object()
+            .expect("a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn too_large_hint() -> Value {
+        json!({
+            "reason_code": "output_too_large",
+            "message": cad_plugin_api::reason_codes::classify("output_too_large").message(),
+            "suggested_call": null
+        })
+    }
+
+    #[test]
+    fn frame_cap_returns_output_too_large_with_exact_size() {
+        let value = json!({"ok": true, "doc_id": "d", "s": "a".repeat(4096)});
+        let call = Call {
+            tool: "cad_query",
+            structured: true,
+            ..Call::default()
+        };
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let (full, _) = encode(&roomy, &json!(5), &call, Ok((value.clone(), None))).unwrap();
+        assert!(full.len() > 1024);
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 1024));
+        let (body, permit) = encode(&budget, &json!(5), &call, Ok((value, None))).unwrap();
+        assert!(body.len() <= 1024, "error frame of {} bytes", body.len());
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        // An error never carries structuredContent, even in a structured session.
+        assert_eq!(keys(&parsed["result"]), ["content", "isError"]);
+        assert_eq!(parsed.pointer("/result/isError"), Some(&json!(true)));
+        let error = text_of(&parsed);
+        assert_eq!(
+            keys(&error),
+            [
+                "ok",
+                "doc_id",
+                "error_code",
+                "message",
+                "executed",
+                "side_effects",
+                "result_bytes",
+                "limit_bytes",
+                "degraded_reasons",
+                "degraded_hints"
+            ]
+        );
+        let message = format!(
+            "OutputTooLarge: tool result of {} bytes exceeds the 1024-byte MCP result limit; narrow the request or raise CADPEEK_MCP_RESULT_MB",
+            full.len()
+        );
+        assert_eq!(
+            error,
+            json!({
+                "ok": false,
+                "doc_id": "d",
+                "error_code": "OUTPUT_TOO_LARGE",
+                "message": message,
+                "executed": true,
+                "side_effects": false,
+                "result_bytes": full.len(),
+                "limit_bytes": 1024,
+                "degraded_reasons": ["output_too_large"],
+                "degraded_hints": [too_large_hint()]
+            })
+        );
+        // The oversized attempt released its capacity; only the answer holds a permit.
+        assert!(budget.used.load(Ordering::Relaxed) >= body.len());
+        drop(permit);
+        assert_eq!(budget.used.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn receipt_keeps_scalars_and_lists_omitted_keys() {
+        let args = json!({"file": "f", "out": "o.jpg"});
+        let call = Call {
+            tool: "cad_render",
+            structured: true,
+            args: Some(&args),
+        };
+        let first_hint = json!({"reason_code": "unclassified", "message": "m", "suggested_call": null});
+        let value = json!({
+            "ok": true,
+            "doc_id": "d",
+            "out_path": "o.jpg",
+            "width": 640,
+            "big": vec![7; 1000],
+            "degraded_reasons": ["x"],
+            "degraded_hints": [first_hint],
+        });
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let (full, _) = encode(&roomy, &json!(5), &call, Ok((value.clone(), None))).unwrap();
+        assert!(full.len() > 2048);
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 2048));
+        let (body, _permit) = encode(&budget, &json!(5), &call, Ok((value, None))).unwrap();
+        assert!(body.len() <= 2048, "receipt frame of {} bytes", body.len());
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.pointer("/result/isError"), Some(&json!(false)));
+        // A receipt is a success: structuredContent repeats the text bytes.
+        let (_, rest) = body.split_once("],\"structuredContent\":").unwrap();
+        let raw = rest.strip_suffix(",\"isError\":false}}").unwrap();
+        assert_eq!(parsed.pointer("/result/content/0/text"), Some(&json!(raw)));
+        let receipt = text_of(&parsed);
+        assert_eq!(
+            keys(&receipt),
+            [
+                "ok",
+                "doc_id",
+                "out_path",
+                "width",
+                "degraded_reasons",
+                "degraded_hints",
+                "degraded",
+                "executed",
+                "output_truncated",
+                "omitted",
+                "result_bytes",
+                "limit_bytes"
+            ]
+        );
+        assert_eq!(
+            receipt,
+            json!({
+                "ok": true,
+                "doc_id": "d",
+                "out_path": "o.jpg",
+                "width": 640,
+                "degraded_reasons": ["x", "output_too_large"],
+                "degraded_hints": [first_hint, too_large_hint()],
+                "degraded": true,
+                "executed": true,
+                "output_truncated": true,
+                "omitted": ["big"],
+                "result_bytes": full.len(),
+                "limit_bytes": 2048
+            })
+        );
+    }
+
+    #[test]
+    fn oversized_image_is_dropped_from_receipt() {
+        let args = json!({"file": "f", "out": "o.png", "return_base64": true});
+        let call = Call {
+            tool: "cad_render",
+            args: Some(&args),
+            ..Call::default()
+        };
+        let image = b"\x89PNG\r\n\x1a\n".repeat(1024);
+        let value = json!({"ok": true, "out_path": "o.png", "degraded": false});
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 4096));
+        let (body, _permit) = encode(&budget, &json!(5), &call, Ok((value, Some(image)))).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.pointer("/result/isError"), Some(&json!(false)));
+        let content = parsed.pointer("/result/content").and_then(Value::as_array).unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0].get("type"), Some(&json!("text")));
+        let receipt = text_of(&parsed);
+        assert_eq!(
+            keys(&receipt),
+            [
+                "ok",
+                "out_path",
+                "degraded",
+                "degraded_reasons",
+                "degraded_hints",
+                "executed",
+                "output_truncated",
+                "omitted",
+                "result_bytes",
+                "limit_bytes"
+            ]
+        );
+        assert_eq!(receipt["degraded"], true);
+        assert_eq!(receipt["degraded_reasons"], json!(["output_too_large"]));
+        assert_eq!(receipt["degraded_hints"], json!([too_large_hint()]));
+        assert_eq!(receipt["omitted"], json!(["image"]));
+    }
+
+    #[test]
+    fn receipt_over_cap_reports_written_outputs() {
+        let args = json!({"file": "f", "out": "o.jpg", "jpg": " ", "save_context": true});
+        let call = Call {
+            tool: "cad_render",
+            args: Some(&args),
+            ..Call::default()
+        };
+        // A scalar is kept in the receipt, so this one does not fit even there.
+        let value = json!({"ok": true, "doc_id": "d", "out_path": "o".repeat(4096)});
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 1024));
+        let (body, _permit) =
+            encode(&budget, &json!(5), &call, Ok((value.clone(), None))).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.pointer("/result/isError"), Some(&json!(true)));
+        let error = text_of(&parsed);
+        assert_eq!(
+            keys(&error),
+            [
+                "ok",
+                "doc_id",
+                "error_code",
+                "message",
+                "executed",
+                "side_effects",
+                "result_bytes",
+                "limit_bytes",
+                "written",
+                "degraded_reasons",
+                "degraded_hints"
+            ]
+        );
+        assert_eq!(error["executed"], true);
+        assert_eq!(error["side_effects"], true);
+        assert_eq!(error["written"], json!({"out": "o.jpg", "save_context": true}));
+        // Without room even for that error, the call falls back to JSON-RPC -32002.
+        let tiny = Arc::new(Budget::with_frame_cap(64 << 20, 64));
+        assert!(encode(&tiny, &json!(5), &call, Ok((value, None))).is_none());
+    }
+
+    #[test]
+    fn failures_report_executed_when_known() {
+        let call = Call {
+            tool: "cad_annotate",
+            ..Call::default()
+        };
+        let error_text = |budget: &Arc<Budget>, failure: ToolFailure| {
+            let (body, _) = encode(budget, &json!(5), &call, Err(failure)).unwrap();
+            text_of(&serde_json::from_str(&body).unwrap())
+        };
+        let roomy = Arc::new(Budget::new(1 << 20));
+        let missing = "FileNotFound: missing.dwg".to_owned();
+        let failure = ToolFailure {
+            message: missing.clone(),
+            executed: Some(false),
+        };
+        let error = error_text(&roomy, failure);
+        assert_eq!(keys(&error), ["ok", "error_code", "message", "executed"]);
+        assert_eq!(error["executed"], false);
+        let plain = error_text(&roomy, ToolFailure::from(missing));
+        assert_eq!(keys(&plain), ["ok", "error_code", "message"]);
+        // An oversized failure keeps the reported value instead of the default true.
+        let tight = Arc::new(Budget::with_frame_cap(1 << 20, 1024));
+        let huge = ToolFailure {
+            message: format!("FileNotFound: {}", "x".repeat(4096)),
+            executed: Some(false),
+        };
+        let error = error_text(&tight, huge);
+        assert_eq!(error.get("error_code"), Some(&json!("OUTPUT_TOO_LARGE")));
+        assert_eq!(error.get("executed"), Some(&json!(false)));
+        assert_eq!(error.get("side_effects"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn contention_still_returns_none() {
+        let budget = Arc::new(Budget::new(4096));
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let sized = |n: usize| Ok((json!({"s": "a".repeat(n)}), None));
+        let held = encode(&budget, &json!(1), &call, sized(3 << 10)).unwrap();
+        // The 2 KiB frame is within the 4096-byte cap, but the in-flight capacity is taken.
+        assert!(encode(&budget, &json!(2), &call, sized(2 << 10)).is_none());
+        drop(held);
+        let (body, _permit) = encode(&budget, &json!(2), &call, sized(2 << 10)).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(text_of(&parsed), json!({"s": "a".repeat(2 << 10)}));
+
+        // The free capacity fits an OUTPUT_TOO_LARGE body but not the 2 KiB frame, which is
+        // within the cap, so contention must not turn into that error.
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let need = encode(&roomy, &json!(2), &call, sized(2 << 10)).unwrap().0.len();
+        let capped = Arc::new(Budget::with_frame_cap(64 << 20, need - 1));
+        let error_len = encode(&capped, &json!(2), &call, sized(2 << 10)).unwrap().0.len();
+        let budget = Arc::new(Budget::new(5 << 10));
+        let _held = encode(&budget, &json!(1), &call, sized(3 << 10)).unwrap();
+        let free = (5 << 10) - budget.used.load(Ordering::Relaxed);
+        assert!(
+            error_len <= free && free < need,
+            "free {free}, frame {need}, error {error_len}"
+        );
+        assert!(encode(&budget, &json!(2), &call, sized(2 << 10)).is_none());
+    }
+
+    #[test]
+    fn effective_result_limit_takes_minimum() {
+        assert_eq!(effective_result_limit(6 << 20, 64 << 20), 6 << 20);
+        assert_eq!(effective_result_limit(64 << 20, 64 << 20), 32 << 20);
+        assert_eq!(effective_result_limit(64 << 20, 1 << 20), 1 << 20);
     }
 }
