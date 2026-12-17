@@ -565,7 +565,7 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
         }
         "tools/call" => {
             let budget = Default::default();
-            let body = handle_tools_call(&id, params, &budget)
+            let body = handle_tools_call(&id, params, &budget, McpProtocol::default())
                 .map(|(text, _permit)| text)
                 .unwrap_or_else(|| runtime::output_exceeded(&id));
             Some(body)
@@ -649,6 +649,7 @@ fn is_known_mcp_tool(name: &str) -> bool {
 
 fn handle_tools_call(
     id: &Value, params: Option<&Value>, budget: &std::sync::Arc<output::Budget>,
+    protocol: McpProtocol,
 ) -> Option<(String, Option<output::Permit>)> {
     let (tool_name, args) = match check_call(params) {
         Ok(call) => call,
@@ -684,7 +685,11 @@ fn handle_tools_call(
         }
     };
 
-    output::encode(budget, id, res).map(|(body, permit)| (body, Some(permit)))
+    let call = output::Call {
+        tool: tool_name,
+        structured: protocol.structured(),
+    };
+    output::encode(budget, id, &call, res).map(|(body, permit)| (body, Some(permit)))
 }
 
 fn validate_arg_type(key: &str, val: &Value, arg_type: cad_plugin_api::ArgType) -> Result<(), String> {

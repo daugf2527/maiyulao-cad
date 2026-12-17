@@ -103,6 +103,8 @@ struct Response<'a> {
 #[derive(Serialize)]
 struct ToolResult<'a> {
     content: Vec<Content<'a>>,
+    #[serde(rename = "structuredContent", skip_serializing_if = "Option::is_none")]
+    structured: Option<&'a Value>,
     #[serde(rename = "isError")]
     is_error: bool,
 }
@@ -131,9 +133,25 @@ fn as_base64<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Erro
     serializer.collect_str(&Base64Display::new(data, &STANDARD))
 }
 
+/// The tools/call being answered, as far as the frame layout depends on it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Call<'a> {
+    pub(super) tool: &'a str,
+    /// The admitted session revision allows `structuredContent`.
+    pub(super) structured: bool,
+}
+
+/// Only the seven core tools declare an `outputSchema`.
+fn is_core_tool(tool: &str) -> bool {
+    cad_plugin_api::COMMAND_SPECS
+        .iter()
+        .any(|s| s.mcp_tool_name == tool)
+}
+
 pub(super) fn encode(
     budget: &Arc<Budget>,
     id: &Value,
+    call: &Call<'_>,
     result: Result<(Value, Option<Vec<u8>>), String>,
 ) -> Option<(String, Permit)> {
     let (text, image, is_error) = match result {
@@ -147,6 +165,9 @@ pub(super) fn encode(
             )
         }
     };
+    // structuredContent is this same Value written compactly, exactly as the text
+    // block's string is, so the two are byte-for-byte equal; errors never carry it.
+    let structured = (call.structured && !is_error && is_core_tool(call.tool)).then_some(&text);
     let mut content = vec![Content::Text { text: &text }];
     if let Some(bytes) = image.as_deref() {
         let mime =
@@ -163,7 +184,11 @@ pub(super) fn encode(
     let frame = Response {
         jsonrpc: "2.0",
         id,
-        result: ToolResult { content, is_error },
+        result: ToolResult {
+            content,
+            structured,
+            is_error,
+        },
     };
     serde_json::to_writer(&mut body, &frame).ok()?;
     Some((String::from_utf8(body.data).ok()?, body.permit))
@@ -178,7 +203,12 @@ mod tests {
         let image = b"\x89PNG\r\n\x1a\n".repeat(4096);
         let text = json!({"a":"x\n\\\"","b":[1,2,3],"unicode":"鱼"});
         let budget = Arc::new(Budget::new(96 << 10));
-        let encode_one = || encode(&budget, &json!(5), Ok((text.clone(), Some(image.clone()))));
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        let encode_one =
+            || encode(&budget, &json!(5), &call, Ok((text.clone(), Some(image.clone()))));
         let (body, permit) = encode_one().unwrap();
         let frame: Value = serde_json::from_str(&body).unwrap();
         let content = &frame["result"]["content"];
@@ -190,5 +220,69 @@ mod tests {
         drop(permit);
         assert_eq!(budget.used.load(Ordering::Relaxed), 0);
         assert!(encode_one().is_some());
+    }
+
+    fn frame(call: Call<'_>, result: Result<(Value, Option<Vec<u8>>), String>) -> String {
+        let budget = Arc::new(Budget::new(1 << 20));
+        encode(&budget, &json!(5), &call, result).unwrap().0
+    }
+
+    #[test]
+    fn structured_content_is_the_text_bytes() {
+        let value = json!({"ok":true,"a":"x\n\"","n":1.5});
+        let call = Call {
+            tool: "cad_query",
+            structured: true,
+            ..Call::default()
+        };
+        let body = frame(call, Ok((value.clone(), None)));
+        // Raw bytes between the key and the closing isError, never parsed.
+        let (_, rest) = body.split_once("\"structuredContent\":").unwrap();
+        let raw = rest.strip_suffix(",\"isError\":false}}").unwrap();
+        assert_eq!(raw, serde_json::to_string(&value).unwrap());
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.pointer("/result/content/0/text"), Some(&json!(raw)));
+        let result = parsed["result"].as_object().unwrap();
+        assert_eq!(
+            result.keys().collect::<Vec<_>>(),
+            ["content", "structuredContent", "isError"]
+        );
+    }
+
+    #[test]
+    fn error_results_have_no_structured_content() {
+        let call = Call {
+            tool: "cad_query",
+            structured: true,
+            ..Call::default()
+        };
+        let body = frame(call, Err("FileNotFound: missing.dwg".into()));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.pointer("/result/isError"), Some(&json!(true)));
+        assert!(!body.contains("structuredContent"));
+    }
+
+    #[test]
+    fn non_core_tools_have_no_structured_content() {
+        let ok = || Ok((json!({"ok":true}), None));
+        let call = |tool| Call {
+            tool,
+            structured: true,
+            ..Call::default()
+        };
+        assert!(frame(call("cad_query"), ok()).contains("\"structuredContent\":"));
+        assert!(!frame(call("cad_stats"), ok()).contains("structuredContent"));
+    }
+
+    #[test]
+    fn unstructured_frame_bytes_unchanged() {
+        let call = Call {
+            tool: "cad_query",
+            ..Call::default()
+        };
+        assert_eq!(
+            frame(call, Ok((json!({"a":1}), None))),
+            r#"{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"a\":1}"}],"isError":false}}"#
+        );
     }
 }

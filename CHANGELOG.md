@@ -11,6 +11,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - The opt-in measure disk cache (`CADPEEK_MEASURE_CACHE_DIR`) starts cold once after upgrading.
 - `diff` reports the identity of `file_b`. The identity of `file_a` is not exposed.
 - Directory and `.dst` results report `doc_id: null` at the top level. Files listed by `inspect <dir>` carry their own `doc_id` (`null` when a file fails). Sheets listed in `.dst` results, and per-drawing entries when `audit` runs on a directory or `.dst`, do not carry `doc_id` yet.
+- MCP: when a client negotiates protocol 2025-06-18 or later, `tools/list` adds an `outputSchema` to the seven core tools and their successful results add `structuredContent`, byte-for-byte the same JSON as the text block. Error results, other tools, 2024-11-05 clients and sessions without `initialize` are unchanged. Set `CADPEEK_MCP_STRUCTURED=0` to turn off `outputSchema` and `structuredContent` only; other additions such as `doc_id` are not affected.
 
 ## [11.3.1] - 2026-12-16
 

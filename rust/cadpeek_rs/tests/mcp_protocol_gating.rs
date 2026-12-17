@@ -1,16 +1,22 @@
 #![cfg(feature = "cli")]
-//! MCP 协议版本协商与 tools/list 的 outputSchema 门控 —— MCP 黑盒测试（子进程 `maiyulao-cad mcp`）。
+//! MCP 协议版本协商与 outputSchema / structuredContent 门控 —— MCP 黑盒测试（子进程 `maiyulao-cad mcp`）。
 //! 契约：initialize 协商出的版本保存在会话中；只有协商到 2025-06-18 或 2025-11-25 时，tools/list 才给
 //! 7 个核心工具附带 outputSchema（等于 cad_plugin_api 的 core_output_schema），legacy 工具始终不带；
-//! 不发 initialize、协商 2024-11-05、请求未知版本（回落 2024-11-05）时都不带；
-//! CADPEEK_MCP_STRUCTURED 去首尾空白后为 "0" 时，tools/list 响应行与 2024-11-05 会话逐字节相同。
+//! 不发 initialize、协商 2024-11-05、请求未知版本（回落 2024-11-05）时都不带。
+//! tools/call 在准入时快照会话当时的协商版本：快照为 2025-06-18 及以上时，核心工具的成功结果附带
+//! structuredContent，其原始 JSON 文本与 content[0].text 逐字节相同；isError 结果、legacy 工具、
+//! 2024-11-05 与未 initialize 的会话都不带；之后再次 initialize 不改变已准入调用的快照。
+//! CADPEEK_MCP_STRUCTURED 去首尾空白后为 "0" 时，tools/list 与 tools/call 响应行都与 2024-11-05 会话
+//! 逐字节相同。
 //! 每个会话一次写入全部请求行后关闭 stdin，读取全部输出行，再按 id 取响应（读线程直接应答轻量方法，
 //! tools/call 排队交给 worker，响应顺序不保证与请求顺序一致）。
 //! 子进程清除所有 CADPEEK_* / MAIYULAO_* 变量，只在需要的用例里再设置 CADPEEK_MCP_STRUCTURED；
-//! 本文件的用例不读图纸。
+//! 读图纸的用例把公开样本 title_block-iso.dwg 复制进根部放空 .git 的临时目录，以绝对路径调用，
+//! 断言消息不输出响应行（错误结果会回显临时路径）。
 use cad_plugin_api::command_spec::core_output_schema;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
@@ -42,6 +48,11 @@ const FULL_EXTRA: [&str; 10] = [
 /// initialize 与 tools/list 请求的 id；各会话取相同的 id，响应行才能逐字节比较
 const INIT_ID: u64 = 1;
 const TOOLS_LIST_ID: u64 = 2;
+/// 被测 tools/call 请求的 id（同上，各会话取相同的 id）
+const CALL_ID: u64 = 3;
+
+/// 读图纸的用例使用的公开样本（无外参）
+const SAMPLE: &str = "title_block-iso.dwg";
 
 /// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_MCP_WORKERS、CADPEEK_MCP_STRUCTURED）
 fn hermetic_cmd() -> Command {
@@ -151,6 +162,72 @@ fn has_output_schema(tool: &Value) -> bool {
         .contains_key("outputSchema")
 }
 
+/// 测试临时目录：根部放一个空的 .git 目录。MCP 会从图纸所在目录逐级向上查找
+/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
+/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
+fn hermetic_tempdir() -> tempfile::TempDir {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
+    tmp
+}
+
+/// 把公开样本复制进临时目录，返回副本的绝对路径（tools/call 的 file 参数）
+fn stage_sample(tmp: &Path) -> String {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs")
+        .join(SAMPLE);
+    let dst = tmp.join(SAMPLE);
+    std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("stage {SAMPLE}: {e}"));
+    dst.to_str().expect("utf-8 path").to_owned()
+}
+
+fn tools_call_request(id: u64, tool: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}
+    })
+}
+
+/// version 为 Some 时先发 initialize（INIT_ID），然后按顺序发 calls
+fn call_requests(version: Option<&str>, calls: &[Value]) -> Vec<Value> {
+    version
+        .map(|v| initialize_request(INIT_ID, v))
+        .into_iter()
+        .chain(calls.iter().cloned())
+        .collect()
+}
+
+/// tools/call 响应行中的 result 对象
+fn call_result(line: &str) -> Map<String, Value> {
+    let resp: Value = serde_json::from_str(line).expect("tools/call response is JSON");
+    resp.get("result")
+        .and_then(Value::as_object)
+        .expect("tools/call response has a result object")
+        .clone()
+}
+
+/// 直接在原始响应行上截取 structuredContent 的 JSON 文本（不解析、不重新序列化）；
+/// 帧的键序为 content、structuredContent、isError
+fn raw_structured_content(line: &str) -> &str {
+    let (_, rest) = line
+        .split_once("],\"structuredContent\":")
+        .expect("structuredContent follows the content array");
+    rest.strip_suffix(",\"isError\":false}}")
+        .expect("structuredContent is followed by isError false at the end of the frame")
+}
+
+/// result.content[0].text 的字符串值（JSON 解码后）
+fn text_block(result: &Map<String, Value>) -> &str {
+    result
+        .get("content")
+        .and_then(|content| content.get(0))
+        .and_then(|block| block.get("text"))
+        .and_then(Value::as_str)
+        .expect("result.content[0].text is a string")
+}
+
 /// core profile 下五种会话：不发 initialize、2024-11-05、2025-06-18、2025-11-25、未知版本 2026-99-99
 /// （initialize 回 2024-11-05）；7 个核心工具都带 outputSchema 当且仅当协商到 2025-06-18 或 2025-11-25。
 /// full profile 协商 2025-06-18 时，7 个核心工具带 outputSchema，10 个 legacy 工具不带
@@ -246,6 +323,172 @@ fn structured_switch_off_keeps_tools_list_bytes() {
         assert!(
             response_line(&lines, TOOLS_LIST_ID).contains("\"outputSchema\""),
             "{env:?}: 2025-06-18 tools/list lacks outputSchema"
+        );
+    }
+}
+
+/// 协商 2025-06-18 的会话中，cad_query {file, limit:5} 与 cad_inspect {file} 的成功结果带 structuredContent：
+/// 在原始响应行上截取的 structuredContent 文本与 content[0].text 逐字节相同，
+/// 且整行解析出的 structuredContent 等于 text 解析出的 Value
+#[test]
+fn structured_content_mirrors_text_for_core_tools() {
+    let tmp = hermetic_tempdir();
+    let file = stage_sample(tmp.path());
+    let calls = [
+        (CALL_ID, "cad_query", json!({"file": file, "limit": 5})),
+        (CALL_ID + 1, "cad_inspect", json!({"file": file})),
+    ];
+    let requests: Vec<Value> = calls
+        .iter()
+        .map(|(id, tool, args)| tools_call_request(*id, tool, args.clone()))
+        .collect();
+    let lines = mcp_session(None, &[], &call_requests(Some("2025-06-18"), &requests));
+    for (id, tool, _) in &calls {
+        let line = response_line(&lines, *id);
+        let result = call_result(line);
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{tool}");
+        assert!(
+            result.contains_key("structuredContent"),
+            "{tool}: structuredContent missing"
+        );
+        let raw = raw_structured_content(line);
+        let text = text_block(&result);
+        assert!(
+            raw == text,
+            "{tool}: structuredContent bytes differ from the text block ({} vs {} bytes)",
+            raw.len(),
+            text.len()
+        );
+        let parsed: Value = serde_json::from_str(text).expect("text block is JSON");
+        assert_eq!(result.get("structuredContent"), Some(&parsed), "{tool}");
+        assert_eq!(parsed.get("ok"), Some(&json!(true)), "{tool}");
+    }
+}
+
+/// 协商 2024-11-05 的会话与不发 initialize 的会话中，cad_query 的成功结果不带 structuredContent 键
+#[test]
+fn no_structured_content_before_2025_06_18() {
+    let tmp = hermetic_tempdir();
+    let file = stage_sample(tmp.path());
+    let query = [tools_call_request(
+        CALL_ID,
+        "cad_query",
+        json!({"file": file, "limit": 5}),
+    )];
+    for version in [Some("2024-11-05"), None] {
+        let lines = mcp_session(None, &[], &call_requests(version, &query));
+        let result = call_result(response_line(&lines, CALL_ID));
+        assert_eq!(result.get("isError"), Some(&json!(false)), "{version:?}");
+        assert!(result.contains_key("content"), "{version:?}: content missing");
+        assert!(
+            !result.contains_key("structuredContent"),
+            "{version:?}: structuredContent present"
+        );
+    }
+}
+
+/// 协商 2025-06-18 的会话中：cad_query 指向不存在的文件 → isError 为 true 且不带 structuredContent；
+/// full profile 下 legacy 工具 cad_stats {file} 的成功结果不带 structuredContent。
+/// 对照：两个会话里读同一图纸的成功 cad_query 都带 structuredContent
+#[test]
+fn error_and_legacy_results_have_no_structured_content() {
+    let tmp = hermetic_tempdir();
+    let file = stage_sample(tmp.path());
+    let missing = tmp.path().join("missing.dwg");
+    let missing = missing.to_str().expect("utf-8 path");
+    let control_id = CALL_ID + 1;
+    let control = tools_call_request(control_id, "cad_query", json!({"file": file, "limit": 5}));
+    for (profile, tool, target, is_error) in [
+        (None, "cad_query", missing, true),
+        (Some("full"), "cad_stats", file.as_str(), false),
+    ] {
+        let call = tools_call_request(CALL_ID, tool, json!({"file": target}));
+        let requests = [call, control.clone()];
+        let lines = mcp_session(profile, &[], &call_requests(Some("2025-06-18"), &requests));
+        let result = call_result(response_line(&lines, CALL_ID));
+        assert_eq!(result.get("isError"), Some(&json!(is_error)), "{tool}");
+        assert!(
+            !result.contains_key("structuredContent"),
+            "{tool}: structuredContent present"
+        );
+        let control = call_result(response_line(&lines, control_id));
+        assert!(
+            control.contains_key("structuredContent"),
+            "{profile:?}: control cad_query lacks structuredContent"
+        );
+    }
+}
+
+/// CADPEEK_MCP_STRUCTURED=0 时，协商 2025-06-18 的 cad_query 响应行与 2024-11-05 会话同 id 的响应行
+/// 逐字节相同；对照：未设置时同一请求的响应行带 structuredContent
+#[test]
+fn structured_switch_off_keeps_tools_call_bytes() {
+    let tmp = hermetic_tempdir();
+    let file = stage_sample(tmp.path());
+    let query = [tools_call_request(
+        CALL_ID,
+        "cad_query",
+        json!({"file": file, "limit": 5}),
+    )];
+    let baseline_lines = mcp_session(None, &[], &call_requests(Some("2024-11-05"), &query));
+    let baseline = response_line(&baseline_lines, CALL_ID);
+    assert!(
+        !baseline.contains("\"structuredContent\""),
+        "2024-11-05 tools/call carries structuredContent"
+    );
+
+    let lines = mcp_session(
+        None,
+        &[("CADPEEK_MCP_STRUCTURED", "0")],
+        &call_requests(Some("2025-06-18"), &query),
+    );
+    let line = response_line(&lines, CALL_ID);
+    assert!(
+        line == baseline,
+        "CADPEEK_MCP_STRUCTURED=0: tools/call differs from the 2024-11-05 session \
+         ({} vs {} bytes)",
+        line.len(),
+        baseline.len()
+    );
+
+    let lines = mcp_session(None, &[], &call_requests(Some("2025-06-18"), &query));
+    assert!(
+        response_line(&lines, CALL_ID).contains("\"structuredContent\""),
+        "2025-06-18 tools/call lacks structuredContent"
+    );
+}
+
+/// 同一批写入 initialize 2025-06-18 (id 1)、cad_query (id 2)、initialize 2024-11-05 (id 3)、
+/// cad_query (id 4)：tools/call 在准入时快照会话当时的版本，之后的 initialize 不改变已准入调用的
+/// 快照，所以 id 2 带 structuredContent，id 4 不带
+#[test]
+fn reinitialize_keeps_admitted_snapshot() {
+    let tmp = hermetic_tempdir();
+    let file = stage_sample(tmp.path());
+    let query = |id| tools_call_request(id, "cad_query", json!({"file": file, "limit": 5}));
+    let requests = [
+        initialize_request(1, "2025-06-18"),
+        query(2),
+        initialize_request(3, "2024-11-05"),
+        query(4),
+    ];
+    let lines = mcp_session(None, &[], &requests);
+    for (id, version) in [(1, "2025-06-18"), (3, "2024-11-05")] {
+        let init: Value =
+            serde_json::from_str(response_line(&lines, id)).expect("initialize response is JSON");
+        assert_eq!(
+            init.pointer("/result/protocolVersion"),
+            Some(&json!(version)),
+            "initialize id {id}"
+        );
+    }
+    for (id, structured) in [(2, true), (4, false)] {
+        let result = call_result(response_line(&lines, id));
+        assert_eq!(result.get("isError"), Some(&json!(false)), "cad_query id {id}");
+        assert_eq!(
+            result.contains_key("structuredContent"),
+            structured,
+            "cad_query id {id}"
         );
     }
 }

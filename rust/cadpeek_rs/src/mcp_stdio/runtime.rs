@@ -38,6 +38,8 @@ struct Job {
     request: Value,
     framing: WireFraming,
     bytes: usize,
+    /// Session revision at admission; a later `initialize` does not change it.
+    protocol: McpProtocol,
 }
 
 struct Reply {
@@ -202,6 +204,7 @@ impl State {
             request,
             framing,
             bytes,
+            protocol: self.protocol,
         });
         None
     }
@@ -389,13 +392,14 @@ impl Server {
                 request,
                 framing,
                 bytes,
+                protocol,
             } = job;
             let body = with_request(Some(ticket.flag.clone()), || {
                 debug_assert!(current_request().is_some());
                 if request_cancelled() {
                     return None;
                 }
-                handle_tools_call(&ticket.id, request.get("params"), &self.output)
+                handle_tools_call(&ticket.id, request.get("params"), &self.output, protocol)
             });
             drop(request);
             let mut state = self.state();
@@ -596,6 +600,17 @@ mod tests {
     }
 
     #[test]
+    fn admission_snapshots_protocol_into_job() {
+        let mut state = State::default();
+        state.protocol = McpProtocol::V2025_06_18;
+        assert!(state.try_send(json!(1), Value::Null, Newline, 1).is_none());
+        state.protocol = McpProtocol::V2024_11_05;
+        assert_eq!(state.jobs[0].protocol, McpProtocol::V2025_06_18);
+        assert!(state.try_send(json!(2), Value::Null, Newline, 1).is_none());
+        assert_eq!(state.jobs[1].protocol, McpProtocol::V2024_11_05);
+    }
+
+    #[test]
     fn cancellation_reclaims_queued_frame_before_writer_resumes() {
         let budget = Arc::new(output::Budget::new(1024));
         let mut state = State::default();
@@ -606,7 +621,11 @@ mod tests {
             id: id.clone(),
             flag,
         };
-        let encode = || output::encode(&budget, &id, Ok((json!({"text":"hello"}), None)));
+        let call = output::Call {
+            tool: "cad_query",
+            ..output::Call::default()
+        };
+        let encode = || output::encode(&budget, &id, &call, Ok((json!({"text":"hello"}), None)));
         let (body, permit) = encode().unwrap();
         state.reply(ticket, Some((body, Some(permit))), Newline);
         assert!(encode().is_none());
