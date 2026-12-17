@@ -9,6 +9,8 @@
 //! 发布后才失败（保存上下文失败）为 true。
 //! 每个会话一次写入全部请求行后关闭 stdin，读取全部输出行（原始文本），再按 id 取响应（tools/call 由
 //! worker 并行执行，响应顺序不保证与请求顺序一致）；帧长取响应行的字节数（不含换行符）。
+//! 读取输出行与等待退出都以 LIVENESS 为存活性上限；超时、提前关闭 stdout、写请求失败或退出码非 0 时
+//! 先回收子进程，失败消息引用服务端 stderr 的末尾。
 //! 子进程清除所有 CADPEEK_* / MAIYULAO_* 变量，只设置用例需要的 CADPEEK_MCP_RESULT_MB /
 //! CADPEEK_MCP_OUTPUT_MB；图纸放在根部带空 .git 的临时目录中，以绝对路径调用；
 //! 断言消息不输出响应行（会回显临时路径），比较含路径的值前先以 <tmp> 占位临时目录。
@@ -23,9 +25,19 @@ use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+
+/// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：
+/// 实测最慢请求为 canteen.dwg 上的 cad_measure {loops, no_vertices, limit: 0}（debug 构建约 7.8 s），120 s ≥ 15×
+const LIVENESS: Duration = Duration::from_secs(120);
+
+/// 失败消息引用的服务端 stderr 末尾字节数
+const STDERR_TAIL: usize = 4096;
 
 const MIB: usize = 1 << 20;
 
@@ -104,53 +116,36 @@ fn write_big_dxf(dir: &Path) -> PathBuf {
 }
 
 /// 一个 MCP 会话：在封闭环境上再设置 env；protocol 为 Some 时先发 initialize（id 0），然后依次发
-/// tools/call（id, 工具, 参数），关闭 stdin 后等待退出并断言退出码 0，返回全部输出行（原始文本）
+/// tools/call（id, 工具, 参数），关闭 stdin 后读完输出、等待退出并断言退出码 0，返回全部输出行（原始文本）
 fn mcp_session(env: &[(&str, &str)], protocol: Option<&str>, calls: &[(u64, &str, Value)]) -> Vec<String> {
-    let mut child = hermetic_cmd()
-        .arg("mcp")
-        .envs(env.iter().copied())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn maiyulao-cad mcp");
-    let mut stdin = child.stdin.take().expect("piped stdin");
+    let mut session = LiveSession::start(env);
     if let Some(version) = protocol {
-        let init = json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": version,
-                "capabilities": {},
-                "clientInfo": {"name": "mcp_result_limit", "version": "0"}
-            }
-        });
-        writeln!(stdin, "{init}").expect("write initialize");
+        session.send(&initialize_request(version));
     }
     for (id, tool, arguments) in calls {
-        let call = json!({
+        session.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
             "params": {"name": tool, "arguments": arguments}
-        });
-        writeln!(stdin, "{call}").expect("write tools/call");
+        }));
     }
     // 关闭 stdin（EOF）：服务端答完已收到的请求后退出
-    drop(stdin);
-    let out = child.wait_with_output().expect("wait for maiyulao-cad mcp");
-    assert!(
-        out.status.success(),
-        "maiyulao-cad mcp exited with {}: {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .expect("MCP stdout is UTF-8")
-        .lines()
-        .map(str::to_owned)
-        .collect()
+    session.close()
+}
+
+/// id 0 的 initialize 请求
+fn initialize_request(protocol: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": protocol,
+            "capabilities": {},
+            "clientInfo": {"name": "mcp_result_limit", "version": "0"}
+        }
+    })
 }
 
 /// 按 id 取唯一的响应行（原始文本）
@@ -508,50 +503,107 @@ fn zero_output_capacity_rejects_every_result() {
 }
 
 /// 交互式 MCP 会话：在封闭环境上再设置 env，initialize 后一次只发一个请求，读到同 id 的响应行再发下一个，
-/// 因此可以在同一会话内按上一个响应构造下一个请求
+/// 因此可以在同一会话内按上一个响应构造下一个请求。stdout 由读线程逐行送入 mpsc，stderr 由另一个读线程读到 EOF
 struct LiveSession {
     child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<std::io::Result<String>>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
 }
 
 impl LiveSession {
-    fn spawn(env: &[(&str, &str)], protocol: &str) -> Self {
+    /// 启动 `maiyulao-cad mcp`，不发 initialize
+    fn start(env: &[(&str, &str)]) -> Self {
         let mut child = hermetic_cmd()
             .arg("mcp")
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn maiyulao-cad mcp");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut session = LiveSession { child, stdin, stdout };
-        let init = session.request(&json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": protocol,
-                "capabilities": {},
-                "clientInfo": {"name": "mcp_result_limit", "version": "0"}
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let failed = line.is_err();
+                if tx.send(line).is_err() || failed {
+                    break;
+                }
             }
-        }));
+        });
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let stderr = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Err(e) = pipe.read_to_end(&mut bytes) {
+                bytes.extend_from_slice(format!("\n[reading stderr failed: {e}]").as_bytes());
+            }
+            bytes
+        });
+        LiveSession {
+            child,
+            stdin,
+            lines,
+            stderr: Some(stderr),
+        }
+    }
+
+    /// 启动并以 protocol 发送 initialize，断言协商结果等于 protocol
+    fn spawn(env: &[(&str, &str)], protocol: &str) -> Self {
+        let mut session = LiveSession::start(env);
+        let init = session.request(&initialize_request(protocol));
         let init: Value = serde_json::from_str(&init).expect("initialize response is JSON");
         assert_eq!(init.pointer("/result/protocolVersion"), Some(&json!(protocol)), "negotiated protocol version");
         session
     }
 
+    /// 写一行请求（UTF-8 JSON、换行分隔）
+    fn send(&mut self, req: &Value) {
+        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
+        if let Err(e) = writeln!(stdin, "{req}").and_then(|()| stdin.flush()) {
+            let tail = self.stderr_tail();
+            panic!("write MCP request: {e}; server stderr tail: {tail}");
+        }
+    }
+
+    /// 下一行输出（不含换行符）；stdout 已关闭时为 None。recv_timeout 只作存活性守卫
+    fn next_line(&mut self) -> Option<String> {
+        match self.lines.recv_timeout(LIVENESS) {
+            Ok(line) => Some(line.expect("MCP stdout line is UTF-8")),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                let tail = self.stderr_tail();
+                panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言); server stderr tail: {tail}")
+            }
+        }
+    }
+
+    /// 失败消息用：子进程仍在运行时先 kill，再等 stderr 读线程读到 EOF（存活性上限 LIVENESS），返回其末尾
+    fn stderr_tail(&mut self) -> String {
+        if self.child.try_wait().expect("try_wait maiyulao-cad mcp").is_none() {
+            self.child.kill().expect("kill maiyulao-cad mcp");
+        }
+        let reader = self.stderr.take().expect("stderr is collected once");
+        let deadline = Instant::now() + LIVENESS;
+        while !reader.is_finished() {
+            if Instant::now() >= deadline {
+                return format!("<stderr still open {LIVENESS:?} after the server was stopped>");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let bytes = reader.join().expect("stderr reader thread panicked");
+        String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(STDERR_TAIL)..]).into_owned()
+    }
+
     /// 写一行请求，读取输出行直到 id 相同的响应，返回该行（原始文本，不含换行符）
     fn request(&mut self, req: &Value) -> String {
-        writeln!(self.stdin, "{req}").expect("write MCP request");
-        self.stdin.flush().expect("flush MCP request");
+        self.send(req);
         loop {
-            let mut line = String::new();
-            let n = self.stdout.read_line(&mut line).expect("read MCP output line");
-            assert!(n > 0, "MCP server closed stdout before answering id {}", req["id"]);
-            let line = line.trim_end().to_owned();
+            let Some(line) = self.next_line() else {
+                let tail = self.stderr_tail();
+                panic!("MCP server closed stdout before answering id {}; server stderr tail: {tail}", req["id"]);
+            };
             let resp: Value = serde_json::from_str(&line)
                 .unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}), {} bytes", line.len()));
             if resp.get("id") == req.get("id") {
@@ -569,15 +621,50 @@ impl LiveSession {
         }))
     }
 
-    /// 关闭 stdin（EOF）→ 读完剩余输出 → 断言没有多余输出且退出码 0
+    /// 关闭 stdin（EOF）→ 读完剩余输出行 → try_wait 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0，
+    /// 返回剩余输出行
+    fn close(mut self) -> Vec<String> {
+        drop(self.stdin.take());
+        let mut rest = Vec::new();
+        while let Some(line) = self.next_line() {
+            rest.push(line);
+        }
+        let deadline = Instant::now() + LIVENESS;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("try_wait maiyulao-cad mcp") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let tail = self.stderr_tail();
+                panic!(
+                    "MCP server still running {LIVENESS:?} after its stdout closed (存活性检查，非性能断言); \
+                     server stderr tail: {tail}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if !status.success() {
+            let tail = self.stderr_tail();
+            panic!("maiyulao-cad mcp exited with {status}; server stderr tail: {tail}");
+        }
+        rest
+    }
+
+    /// 关闭会话，断言最后一个响应之后没有多余输出
     fn finish(self) {
-        let LiveSession { mut child, stdin, mut stdout } = self;
-        drop(stdin);
-        let mut rest = String::new();
-        stdout.read_to_string(&mut rest).expect("read remaining MCP output");
-        assert!(rest.trim().is_empty(), "unexpected extra MCP output after the last response");
-        let status = child.wait().expect("wait for maiyulao-cad mcp");
-        assert!(status.success(), "maiyulao-cad mcp exited with {status}");
+        let rest = self.close();
+        assert!(
+            rest.iter().all(|line| line.trim().is_empty()),
+            "unexpected extra MCP output after the last response"
+        );
+    }
+}
+
+/// 测试中途 panic 时也回收 MCP 子进程；drop 中不能再 panic，故忽略结果
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
