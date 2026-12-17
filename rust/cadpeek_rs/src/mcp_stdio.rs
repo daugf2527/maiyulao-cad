@@ -49,6 +49,52 @@ pub const MAX_MCP_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_MCP_HEADER_LINES: usize = 64;
 const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
 
+/// MCP protocol revisions accepted by `initialize`, oldest first; ordering is used for
+/// capability gating. Sessions that never initialize use the default (oldest) revision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum McpProtocol {
+    #[default]
+    V2024_11_05,
+    V2025_06_18,
+    V2025_11_25,
+}
+
+impl McpProtocol {
+    /// Every supported revision, oldest first.
+    pub const SUPPORTED: [McpProtocol; 3] =
+        [Self::V2024_11_05, Self::V2025_06_18, Self::V2025_11_25];
+
+    /// The `protocolVersion` wire string of this revision.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V2024_11_05 => MCP_PROTOCOL_VERSION,
+            Self::V2025_06_18 => "2025-06-18",
+            Self::V2025_11_25 => "2025-11-25",
+        }
+    }
+
+    /// Exact match against [`Self::SUPPORTED`]; an unknown or missing version falls back to
+    /// the default revision.
+    pub fn negotiate(requested: Option<&str>) -> McpProtocol {
+        Self::SUPPORTED
+            .into_iter()
+            .find(|p| Some(p.as_str()) == requested)
+            .unwrap_or_default()
+    }
+
+    /// Whether `outputSchema` / `structuredContent` may be sent: revision 2025-06-18 or later
+    /// and the `CADPEEK_MCP_STRUCTURED` switch not turned off.
+    pub fn structured(self) -> bool {
+        self >= McpProtocol::V2025_06_18 && structured_output_enabled()
+    }
+}
+
+/// `CADPEEK_MCP_STRUCTURED=0` (surrounding whitespace ignored) turns structured output off;
+/// unset or any other value keeps it on.
+pub fn structured_output_enabled() -> bool {
+    !std::env::var("CADPEEK_MCP_STRUCTURED").is_ok_and(|v| v.trim() == "0")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireFraming {
     Newline,
@@ -448,10 +494,10 @@ pub fn handle_mcp_message_with_profile(raw_line: &str, profile: &str) -> Option<
         }
     };
 
-    handle_request(&req, profile)
+    handle_request(&req, profile, McpProtocol::default())
 }
 
-fn handle_request(req: &Value, profile: &str) -> Option<String> {
+fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<String> {
     let Some(obj) = req.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -481,11 +527,12 @@ fn handle_request(req: &Value, profile: &str) -> Option<String> {
 
     match method {
         "initialize" => {
-            let negotiated_ver = params
-                .and_then(|p| p.get("protocolVersion"))
-                .and_then(|v| v.as_str())
-                .filter(|v| matches!(*v, MCP_PROTOCOL_VERSION | "2025-06-18" | "2025-11-25"))
-                .unwrap_or(MCP_PROTOCOL_VERSION);
+            let negotiated_ver = McpProtocol::negotiate(
+                params
+                    .and_then(|p| p.get("protocolVersion"))
+                    .and_then(|v| v.as_str()),
+            )
+            .as_str();
             Some(jsonrpc_ok(
                 id,
                 json!({
@@ -501,12 +548,21 @@ fn handle_request(req: &Value, profile: &str) -> Option<String> {
             ))
         }
         "ping" => Some(jsonrpc_ok(id, json!({}))),
-        "tools/list" => Some(jsonrpc_ok(
-            id,
-            json!({
-                "tools": mcp_tool_definitions_for_profile(profile)
-            }),
-        )),
+        "tools/list" => {
+            let tools = if protocol.structured() {
+                cad_plugin_api::command_spec::generate_mcp_tools_list_with_output_schema(
+                    cad_plugin_api::McpProfile::parse(profile),
+                )
+            } else {
+                mcp_tool_definitions_for_profile(profile)
+            };
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "tools": tools
+                }),
+            ))
+        }
         "tools/call" => {
             let budget = Default::default();
             let body = handle_tools_call(&id, params, &budget)
@@ -2878,6 +2934,56 @@ mod tests {
         assert_eq!(
             find_tool("cad_batch")["inputSchema"]["properties"]["recursive"]["default"],
             true
+        );
+    }
+
+    #[test]
+    fn mcp_protocol_negotiation_table() {
+        for (requested, expected) in [
+            (Some("2024-11-05"), McpProtocol::V2024_11_05),
+            (Some("2025-06-18"), McpProtocol::V2025_06_18),
+            (Some("2025-11-25"), McpProtocol::V2025_11_25),
+            (Some("2026-99-99"), McpProtocol::V2024_11_05),
+            (Some(" 2025-06-18"), McpProtocol::V2024_11_05),
+            (Some(""), McpProtocol::V2024_11_05),
+            (None, McpProtocol::V2024_11_05),
+        ] {
+            assert_eq!(McpProtocol::negotiate(requested), expected, "{requested:?}");
+        }
+        assert_eq!(McpProtocol::default(), McpProtocol::V2024_11_05);
+        assert!(McpProtocol::V2024_11_05 < McpProtocol::V2025_06_18);
+        assert!(McpProtocol::V2025_06_18 < McpProtocol::V2025_11_25);
+        assert_eq!(
+            McpProtocol::SUPPORTED.map(McpProtocol::as_str),
+            ["2024-11-05", "2025-06-18", "2025-11-25"]
+        );
+        // Structured output needs 2025-06-18 or later; the env switch (read, never set here)
+        // can only turn it off.
+        assert!(!McpProtocol::V2024_11_05.structured());
+        for protocol in [McpProtocol::V2025_06_18, McpProtocol::V2025_11_25] {
+            assert_eq!(
+                protocol.structured(),
+                structured_output_enabled(),
+                "{protocol:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stateless_tools_list_never_has_output_schema() {
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        let init_resp: Value = serde_json::from_str(&handle_mcp_message(init).unwrap()).unwrap();
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
+
+        let raw = handle_mcp_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        assert!(
+            !raw.contains("outputSchema"),
+            "stateless tools/list carries outputSchema"
+        );
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            val["result"]["tools"],
+            mcp_tool_definitions_for_profile("core")
         );
     }
 

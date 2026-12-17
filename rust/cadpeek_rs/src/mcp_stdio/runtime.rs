@@ -118,6 +118,8 @@ struct State {
     control: Queue,
     eof: bool,
     error: Option<String>,
+    /// Revision saved by the latest `initialize` request; the default until one arrives.
+    protocol: McpProtocol,
 }
 
 impl State {
@@ -313,7 +315,22 @@ impl Server {
                     .max(msg.len());
                 self.state().try_send(id.clone(), req, framing, bytes)
             }
-            _ => handle_request(&req, profile),
+            Some("initialize") => {
+                let protocol = McpProtocol::negotiate(
+                    req.pointer("/params/protocolVersion")
+                        .and_then(Value::as_str),
+                );
+                // Only a request with a valid id gets the negotiated version back, so
+                // notifications and invalid ids leave the session revision unchanged.
+                if req.get("id").is_some_and(valid_id) {
+                    self.state().protocol = protocol;
+                }
+                handle_request(&req, profile, protocol)
+            }
+            _ => {
+                let protocol = self.state().protocol;
+                handle_request(&req, profile, protocol)
+            }
         }
     }
 
@@ -668,9 +685,9 @@ mod tests {
             );
         }
         assert!(service.state().active.is_empty());
-        for (request, expected) in [
-            ("2025-11-25", "2025-11-25"),
-            ("2026-99-99", MCP_PROTOCOL_VERSION),
+        for (request, expected, protocol) in [
+            ("2025-11-25", "2025-11-25", McpProtocol::V2025_11_25),
+            ("2026-99-99", MCP_PROTOCOL_VERSION, McpProtocol::V2024_11_05),
         ] {
             let msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":request}});
             let result = service.route(msg.to_string(), Newline, "core").unwrap();
@@ -678,7 +695,50 @@ mod tests {
                 serde_json::from_str::<Value>(&result).unwrap()["result"]["protocolVersion"],
                 expected
             );
+            assert_eq!(service.state().protocol, protocol, "{request}");
         }
+    }
+
+    #[test]
+    fn initialize_notification_keeps_protocol() {
+        let service = Server::default();
+        let notification = json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        assert!(service
+            .route(notification.to_string(), Newline, "core")
+            .is_none());
+        assert_eq!(service.state().protocol, McpProtocol::default());
+
+        let invalid = json!({"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        let result = service.route(invalid.to_string(), Newline, "core").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(service.state().protocol, McpProtocol::default());
+    }
+
+    #[test]
+    fn tools_list_reads_negotiated_protocol() {
+        let service = Server::default();
+        let tools_list = || {
+            service
+                .route(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.into(),
+                    Newline,
+                    "core",
+                )
+                .unwrap()
+        };
+        assert!(!tools_list().contains("\"outputSchema\""));
+
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        service.route(init.to_string(), Newline, "core").unwrap();
+        assert_eq!(service.state().protocol, McpProtocol::V2025_06_18);
+        // CADPEEK_MCP_STRUCTURED is only read here; its effect is covered by subprocess tests.
+        assert_eq!(
+            tools_list().contains("\"outputSchema\""),
+            structured_output_enabled()
+        );
     }
 
     #[test]
