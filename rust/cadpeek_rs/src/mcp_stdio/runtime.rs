@@ -418,7 +418,7 @@ impl Server {
                 }
                 let params = request.get("params");
                 if resource {
-                    handle_resources_read(&ticket.id, params, &self.output)
+                    handle_resources_read(&ticket.id, params, &self.output, protocol)
                 } else {
                     handle_tools_call(&ticket.id, params, &self.output, protocol)
                 }

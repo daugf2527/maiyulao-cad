@@ -805,3 +805,96 @@ fn annotate_reports_executed() {
     assert_executed_last(&result_of(response_line(&lines, 1)), "edit");
     assert!(moved.is_file(), "edit output was not written");
 }
+
+/// 超限后按建议重放：isError false，或仍为 OUTPUT_TOO_LARGE 但 result_bytes 严格小于第一次的 first_bytes
+fn assert_replay_narrower(replay: &Map<String, Value>, first_bytes: u64, tag: &str) {
+    if replay.get("isError") == Some(&json!(false)) {
+        return;
+    }
+    assert_eq!(replay.get("isError"), Some(&json!(true)), "{tag}: replay isError");
+    let error = text_of(replay);
+    assert_keys(&error, &["error_code", "result_bytes"], tag);
+    assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE", "{tag}: replay error_code");
+    let bytes = error["result_bytes"].as_u64().expect("result_bytes is an integer");
+    assert!(bytes < first_bytes, "{tag}: replay result_bytes {bytes} is not below {first_bytes}");
+}
+
+/// canteen.dwg（公开样本）上 cad_query {file, limit: 10000000}：limit 远大于实际返回的行数。上限 1 MiB 的
+/// 2024-11-05 会话中超限，suggested_call 只把 limit 换成小于 returned 的正整数（returned 取自上限 64 MiB 的同一调用，
+/// 不硬编码），其余键与键序不变，并通过 tools/list 的 inputSchema 校验；在同一会话按建议重放：isError false，
+/// 或仍为 OUTPUT_TOO_LARGE 但 result_bytes 严格小于第一次
+#[test]
+fn suggested_query_call_narrows_below_returned() {
+    let tmp = hermetic_tempdir();
+    let canteen = stage(tmp.path(), "canteen.dwg");
+    let file = path_str(&canteen);
+    let request = json!({"file": file, "limit": 10_000_000});
+
+    let lines = mcp_session(&[("CADPEEK_MCP_RESULT_MB", "64")], Some(PLAIN), &[(1, "cad_query", request.clone())]);
+    let all = result_of(response_line(&lines, 1));
+    assert_eq!(all.get("isError"), Some(&json!(false)), "cad_query limit 10000000 at 64 MiB");
+    let all = text_of(&all);
+    assert_keys(&all, &["returned"], "cad_query limit 10000000 at 64 MiB");
+    let returned = all["returned"].as_u64().expect("returned is an integer");
+
+    let mut session = LiveSession::spawn(&[("CADPEEK_MCP_RESULT_MB", "1")], PLAIN);
+    let tools = session.request(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let tools: Value = serde_json::from_str(&tools).expect("tools/list response is JSON");
+    let first = result_of(&session.call(2, "cad_query", &request));
+    assert_eq!(first.get("isError"), Some(&json!(true)), "cad_query limit 10000000 at 1 MiB");
+    let error = text_of(&first);
+    assert_keys(&error, &TOO_LARGE_KEYS, "cad_query");
+    assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
+    let first_bytes = error["result_bytes"].as_u64().expect("result_bytes is an integer");
+    let suggested = suggested_call(&error, "cad_query");
+    assert_keys(suggested, &["tool", "arguments"], "cad_query suggested_call");
+    assert_eq!(suggested["tool"], "cad_query");
+    let arguments = suggested["arguments"].as_object().expect("suggested arguments are an object");
+    assert_eq!(arguments.keys().map(String::as_str).collect::<Vec<_>>(), ["file", "limit"], "argument order");
+    assert!(arguments.get("file") == Some(&json!(file)), "cad_query: suggested file differs from the request");
+    let limit = arguments.get("limit").and_then(Value::as_u64).expect("suggested limit is an integer");
+    assert!(limit > 0 && limit < returned, "suggested limit {limit}, returned {returned}");
+    check_input_schema(&tools, suggested, "cad_query");
+
+    let replay = result_of(&session.call(3, "cad_query", &suggested["arguments"]));
+    assert_replay_narrower(&replay, first_bytes, "cad_query");
+    session.finish();
+}
+
+/// canteen.dwg 上 cad_measure {file, loops: true, no_vertices: true, limit: 0}：顶点已由 no_vertices 省略。上限 1 MiB 的
+/// 2024-11-05 会话中超限，suggested_call 保留 no_vertices: true、不追加 include_vertices，只把 limit 换成正整数，
+/// 键序不变；重放：isError false，或仍为 OUTPUT_TOO_LARGE 但 result_bytes 严格小于第一次
+#[test]
+fn suggested_measure_call_respects_no_vertices() {
+    let tmp = hermetic_tempdir();
+    let canteen = stage(tmp.path(), "canteen.dwg");
+    let file = path_str(&canteen);
+    let request = json!({"file": file, "loops": true, "no_vertices": true, "limit": 0});
+
+    let mut session = LiveSession::spawn(&[("CADPEEK_MCP_RESULT_MB", "1")], PLAIN);
+    let first = result_of(&session.call(1, "cad_measure", &request));
+    assert_eq!(first.get("isError"), Some(&json!(true)), "cad_measure loops at 1 MiB");
+    let error = text_of(&first);
+    assert_keys(&error, &TOO_LARGE_KEYS, "cad_measure");
+    assert_eq!(error["error_code"], "OUTPUT_TOO_LARGE");
+    let first_bytes = error["result_bytes"].as_u64().expect("result_bytes is an integer");
+    let suggested = suggested_call(&error, "cad_measure");
+    assert_keys(suggested, &["tool", "arguments"], "cad_measure suggested_call");
+    assert_eq!(suggested["tool"], "cad_measure");
+    let arguments = suggested["arguments"].as_object().expect("suggested arguments are an object");
+    assert_eq!(
+        arguments.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["file", "loops", "no_vertices", "limit"],
+        "argument order"
+    );
+    assert!(!arguments.contains_key("include_vertices"), "cad_measure: include_vertices was suggested");
+    assert!(arguments.get("file") == Some(&json!(file)), "cad_measure: suggested file differs from the request");
+    assert_eq!(arguments.get("loops"), Some(&json!(true)), "loops is kept");
+    assert_eq!(arguments.get("no_vertices"), Some(&json!(true)), "no_vertices is kept");
+    let limit = arguments.get("limit").and_then(Value::as_u64).expect("suggested limit is an integer");
+    assert!(limit > 0, "suggested limit {limit}");
+
+    let replay = result_of(&session.call(2, "cad_measure", &suggested["arguments"]));
+    assert_replay_narrower(&replay, first_bytes, "cad_measure");
+    session.finish();
+}

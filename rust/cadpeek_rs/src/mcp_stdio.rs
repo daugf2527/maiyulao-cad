@@ -593,7 +593,7 @@ fn handle_request(req: &Value, profile: &str, protocol: McpProtocol) -> Option<S
         "resources/templates/list" => Some(jsonrpc_ok(id, resources::templates_list())),
         "resources/read" => {
             let budget = Default::default();
-            let body = handle_resources_read(&id, params, &budget)
+            let body = handle_resources_read(&id, params, &budget, McpProtocol::default())
                 .map(|(text, _permit)| text)
                 .unwrap_or_else(|| runtime::busy(id));
             Some(body)
@@ -710,10 +710,12 @@ fn handle_tools_call(
 /// `resources/read`: runs the tool call a template URI names, like `tools/call`, and answers
 /// with the same JSON text. An unknown URI or a target the template does not read is
 /// JSON-RPC -32002; `None` when the request was cancelled or met in-flight contention.
+/// `protocol` is the session's: a suggested narrower `tools/call` is sized for it.
 fn handle_resources_read(
     id: &Value,
     params: Option<&Value>,
     budget: &Arc<output::Budget>,
+    protocol: McpProtocol,
 ) -> Option<(String, Option<output::Permit>)> {
     let uri = params.and_then(|p| p.get("uri"));
     let read = uri.and_then(Value::as_str).and_then(|uri| {
@@ -727,8 +729,8 @@ fn handle_resources_read(
     let result = run_tool(template.tool, &args)?;
     let call = output::Call {
         tool: template.tool,
+        structured: protocol.structured(),
         args: Some(&args),
-        ..output::Call::default()
     };
     output::encode_resource(budget, id, uri, &call, result)
 }
@@ -2973,6 +2975,67 @@ mod tests {
                 "code":-32002,"message":"Resource not found","data":{"uri":uri}
             }});
             assert_eq!(masked(&read), masked(&expected));
+        }
+    }
+
+    #[test]
+    fn resources_read_suggestion_follows_session_protocol() {
+        use std::fmt::Write as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        // An R12 DXF of 300 distinct TEXT entities: the first page of 200 rows is far over an
+        // 8 KiB frame cap.
+        let mut dxf = String::from(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+             0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n\
+             0\nSECTION\n2\nENTITIES\n",
+        );
+        for i in 0..300u32 {
+            let (x, y) = (f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0);
+            write!(dxf, "0\nTEXT\n8\n0\n10\n{x:.1}\n20\n{y:.1}\n30\n0.0\n40\n2.5\n1\nNOTE{i:03}\n").unwrap();
+        }
+        dxf.push_str("0\nENDSEC\n0\nEOF\n");
+        let path = tmp.path().join("texts.dxf");
+        std::fs::write(&path, dxf).unwrap();
+        // Percent-encode everything but unreserved characters and '/'.
+        let encoded: String = path
+            .to_str()
+            .unwrap()
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect();
+        let params = json!({"uri": format!("maiyulao-cad://query/texts/0/{encoded}")});
+        let read = |protocol: McpProtocol| -> Value {
+            let budget = Arc::new(output::Budget::with_frame_cap(64 << 20, 8192));
+            let (body, _permit) =
+                handle_resources_read(&json!(1), Some(&params), &budget, protocol).expect("an answer");
+            let frame: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
+            let error = frame.pointer("/error/data/error").cloned().expect("data.error");
+            assert_eq!(error.get("error_code"), Some(&json!("OUTPUT_TOO_LARGE")));
+            error
+        };
+        let (plain, newer) = (read(McpProtocol::V2024_11_05), read(McpProtocol::V2025_06_18));
+        let result_bytes = |error: &Value| error.get("result_bytes").cloned().expect("result_bytes");
+        // The resource frame is the same in both sessions.
+        assert_eq!(result_bytes(&plain), result_bytes(&newer));
+        let limit = |error: &Value| {
+            error
+                .pointer("/degraded_hints/0/suggested_call/arguments/limit")
+                .and_then(Value::as_u64)
+                .expect("a suggested limit")
+        };
+        // A structured session counts the suggested tools/call's two copies of the result.
+        if McpProtocol::V2025_06_18.structured() {
+            assert!(limit(&newer) < limit(&plain), "{} vs {}", limit(&newer), limit(&plain));
+        } else {
+            assert_eq!(limit(&newer), limit(&plain));
         }
     }
 

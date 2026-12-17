@@ -483,7 +483,7 @@ pub(super) fn encode(
         }
     }
     let body = match failed {
-        None => too_large_result(call, &text, result_bytes, budget),
+        None => too_large_result(call, &text, result_bytes, result_bytes, budget),
         // Only an oversized result can be narrowed by the request; an oversized failure cannot.
         Some(executed) => too_large(&text, result_bytes, budget, executed, None, None),
     };
@@ -499,14 +499,21 @@ fn frame_size(frame: &impl Serialize) -> Option<usize> {
 }
 
 /// The isError body of a successful result over the frame cap, suggesting the narrower
-/// call the request allows, if any.
-fn too_large_result(call: &Call<'_>, value: &Value, result_bytes: usize, budget: &Budget) -> Value {
+/// call the request allows, if any. The suggestion is scaled by `call_bytes`, the frame the
+/// call yields as `tools/call`; the body reports `result_bytes`, the frame actually built.
+fn too_large_result(
+    call: &Call<'_>,
+    value: &Value,
+    result_bytes: usize,
+    call_bytes: usize,
+    budget: &Budget,
+) -> Value {
     let narrower = call.args.and_then(|args| {
         crate::agent_hints::output_too_large_call(
             call.tool,
             args,
             value,
-            result_bytes,
+            call_bytes,
             budget.frame_cap,
             call.structured,
         )
@@ -611,7 +618,14 @@ pub(super) fn encode_resource(
                 Err(false) => return None,
                 Err(true) => {
                     let result_bytes = frame_size(&frame)?;
-                    let body = too_large_result(call, &value, result_bytes, budget);
+                    // The suggested call is a tools/call, which in a structured session carries
+                    // the result twice (text and structuredContent); this frame has it once.
+                    let call_bytes = if call.structured {
+                        result_bytes.saturating_mul(2)
+                    } else {
+                        result_bytes
+                    };
+                    let body = too_large_result(call, &value, result_bytes, call_bytes, budget);
                     (Some(body), Some(result_bytes))
                 }
             }
@@ -1342,5 +1356,45 @@ mod tests {
         let frame: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(frame.pointer("/error/code"), Some(&json!(-32603)));
         assert_eq!(frame.pointer("/error/message"), Some(&json!("Resource read failed")));
+    }
+
+    #[test]
+    fn resource_suggestion_counts_two_copies_in_structured_sessions() {
+        let value = json!({"ok": true, "doc_id": "d", "s": "a".repeat(4096)});
+        // No limit: the default of 200 is narrowed.
+        let args = json!({"file": "/d/a.dwg", "types": "ANY_TEXT", "offset": 0});
+        let call = |structured| Call {
+            tool: "cad_query",
+            structured,
+            args: Some(&args),
+        };
+        let roomy = Arc::new(Budget::new(64 << 20));
+        let (full, _) = encode_resource(&roomy, &json!(5), URI, &call(false), Ok((value.clone(), None))).unwrap();
+        let budget = Arc::new(Budget::with_frame_cap(64 << 20, 1024));
+        let error = |structured| {
+            let frame = resource_frame(&budget, &call(structured), Ok((value.clone(), None)));
+            frame["error"]["data"]["error"].clone()
+        };
+        let suggested_limit = |error: &Value| {
+            error
+                .pointer("/degraded_hints/0/suggested_call/arguments/limit")
+                .and_then(Value::as_u64)
+                .expect("a suggested limit")
+        };
+        let (plain, structured) = (error(false), error(true));
+        // Both report the resource frame actually built.
+        for error in [&plain, &structured] {
+            assert_eq!(error.get("result_bytes"), Some(&json!(full.len())));
+            assert_eq!(error.get("limit_bytes"), Some(&json!(1024)));
+        }
+        // The suggested tools/call carries the result twice in a structured session.
+        let want = (200 * 1024 * 8 / (2 * full.len() * 10)).max(1) as u64;
+        assert_eq!(suggested_limit(&structured), want);
+        assert!(
+            suggested_limit(&structured) < suggested_limit(&plain),
+            "structured {} plain {}",
+            suggested_limit(&structured),
+            suggested_limit(&plain)
+        );
     }
 }

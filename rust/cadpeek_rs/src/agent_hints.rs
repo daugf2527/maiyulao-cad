@@ -26,10 +26,12 @@ const BYTES_PER_TOKEN: u128 = 4;
 
 /// A narrower call for a read-only result that exceeded the MCP result limit, built from the
 /// request alone: `{tool, arguments}`, where `arguments` is a copy of `args` with one
-/// narrowing key replaced in place or appended. `value` is the oversized result,
-/// `result_bytes` its whole frame, `limit_bytes` the frame cap, and `structured` tells that
-/// the frame carried the result twice (text and `structuredContent`). Returns `None` when the
-/// request has nothing left to narrow.
+/// narrowing key replaced in place or appended. Counts are taken from what the result
+/// actually returned, so a scaled count is below what the call already got. `value` is the
+/// oversized result, `result_bytes` the whole frame the call yields as `tools/call` in this
+/// session, `limit_bytes` the frame cap, and `structured` tells that such a frame carries the
+/// result twice (text and `structuredContent`). Returns `None` when the request has nothing
+/// left to narrow.
 pub fn output_too_large_call(
     tool: &str,
     args: &Value,
@@ -46,10 +48,12 @@ pub fn output_too_large_call(
         .is_some_and(|f| crate::v7_bridge::is_dst_path(Path::new(f.trim())));
     // A scaled count only narrows when it ends up below the current one.
     let narrower = |cur: u64| Some(scale(cur, limit_bytes, result_bytes)).filter(|&n| n < cur);
-    // `limit` 0 means unlimited: the result's `returned` count stands in for it.
+    // The rows in effect: `limit` 0 means unlimited and the result's `returned` count stands
+    // in for it; a larger limit than the rows returned counts as those rows.
+    let returned = uint(value, "returned");
     let limit = || match uint(args, "limit").unwrap_or(DEFAULT_LIMIT) {
-        0 => uint(value, "returned"),
-        n => Some(n),
+        0 => returned,
+        n => Some(returned.map_or(n, |r| n.min(r))),
     };
     let (key, narrowed): (&str, Value) = match tool {
         "cad_inspect" => {
@@ -73,8 +77,18 @@ pub fn output_too_large_call(
         },
         "cad_measure" => {
             let loops = flag("loops");
-            if loops && args.get("include_vertices") != Some(&Value::Bool(false)) {
-                ("include_vertices", false.into())
+            // As in the tool, a boolean `no_vertices` takes precedence over `include_vertices`
+            // (which defaults to true); the suggestion flips whichever one is in effect.
+            let no_vertices = args.get("no_vertices").and_then(Value::as_bool);
+            let vertices = match no_vertices {
+                Some(no) => !no,
+                None => args.get("include_vertices") != Some(&Value::Bool(false)),
+            };
+            if loops && vertices {
+                match no_vertices {
+                    Some(_) => ("no_vertices", true.into()),
+                    None => ("include_vertices", false.into()),
+                }
             } else if loops || flag("instances") {
                 ("limit", narrower(limit()?)?.into())
             } else {
@@ -92,7 +106,9 @@ pub fn output_too_large_call(
             match value.pointer("/layouts_data/0/active_layout").and_then(Value::as_str) {
                 Some(first) if all => ("layout", first.into()),
                 _ => {
+                    // Fewer anomalies than the cap count as the reported total.
                     let cur = uint(args, "max_anomalies").unwrap_or(DEFAULT_MAX_ANOMALIES);
+                    let cur = uint(value, "dim_anomalies_total").map_or(cur, |t| cur.min(t));
                     ("max_anomalies", narrower(cur)?.into())
                 }
             }
@@ -465,5 +481,62 @@ mod tests {
         // arguments that are not an object count as empty
         let call = suggest("cad_audit", &json!(null), &json!({"ok": true}), 10_000_000, L6);
         assert_eq!(call, expected("cad_audit", json!({"max_anomalies": 75})));
+    }
+
+    #[test]
+    fn query_scales_the_returned_count_not_the_requested_limit() {
+        // A limit far above the rows returned scales those rows: 48077 × L6 × 8 / (77459740 × 10).
+        let args = json!({"file": "a.dwg", "limit": 1_000_000});
+        let value = json!({"ok": true, "returned": 48077});
+        let want = expected("cad_query", json!({"file": "a.dwg", "limit": 3123}));
+        assert_eq!(suggest("cad_query", &args, &value, 77_459_740, L6), want);
+    }
+
+    #[test]
+    fn query_falls_back_to_include_points_when_rows_cannot_shrink() {
+        // One row returned cannot shrink, whatever the requested limit.
+        let args = json!({"file": "a.dwg", "limit": 1_000_000, "include_points": true});
+        let want = expected(
+            "cad_query",
+            json!({"file": "a.dwg", "limit": 1_000_000, "include_points": false}),
+        );
+        assert_eq!(suggest("cad_query", &args, &json!({"returned": 1}), 2 * L1, L1), want);
+    }
+
+    #[test]
+    fn measure_follows_no_vertices_precedence() {
+        // Vertices already dropped by no_vertices: only the rows returned are narrowed.
+        let args = json!({"file": "a.dwg", "loops": true, "no_vertices": true, "limit": 0});
+        let call = suggest("cad_measure", &args, &json!({"returned": 5000}), 2 * L1, L1)
+            .expect("a narrower call");
+        let arguments = &call["arguments"];
+        assert_eq!(keys(arguments), ["file", "loops", "no_vertices", "limit"]);
+        assert_eq!(arguments["no_vertices"], json!(true));
+        let limit = arguments["limit"].as_u64().expect("an integer limit");
+        assert!(limit > 0 && limit < 5000, "limit {limit}");
+        // A boolean no_vertices overrides include_vertices, so it is the key that changes.
+        let args = json!({"file": "a.dwg", "loops": true, "no_vertices": false, "include_vertices": true});
+        let want = expected(
+            "cad_measure",
+            json!({"file": "a.dwg", "loops": true, "no_vertices": true, "include_vertices": true}),
+        );
+        let call = suggest("cad_measure", &args, &json!({"ok": true}), 2 * L1, L1);
+        assert_eq!(call, want);
+        assert_eq!(
+            keys(&call.expect("a narrower call")["arguments"]),
+            ["file", "loops", "no_vertices", "include_vertices"]
+        );
+    }
+
+    #[test]
+    fn audit_scales_the_reported_total() {
+        let args = json!({"file": "a.dwg"});
+        let value = json!({"ok": true, "dim_anomalies_total": 40});
+        let call = suggest("cad_audit", &args, &value, 2 * L1, L1).expect("a narrower call");
+        let max = call["arguments"]["max_anomalies"].as_u64().expect("an integer max_anomalies");
+        assert!(max >= 1 && max < 40, "max_anomalies {max}");
+        // A single anomaly cannot shrink.
+        let value = json!({"ok": true, "dim_anomalies_total": 1});
+        assert_eq!(suggest("cad_audit", &args, &value, 2 * L1, L1), None);
     }
 }
