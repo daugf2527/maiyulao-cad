@@ -13,6 +13,7 @@
 mod measure_cache;
 
 use _rust_core::cli_schema as schema;
+use _rust_core::doc_identity::attach_agent_fields;
 use _rust_core::domains::{
     attach_axis_locations_to_json, attach_axis_locations_with_grid,
     enrich_audit_json_with_domain_filtered_returning_grid,
@@ -1716,29 +1717,30 @@ fn print_inspect_full_streaming(
     print_json_pretty(&env)
 }
 
+/// Write `snapshot_version` and the query enrichment; returns this request's `doc_id`
+/// (`None` for a directory). The cursor check reuses the identity the request recorded
+/// while loading the scene.
 fn finalize_query_json(
     val: &mut Value,
     file: &str,
     instances: bool,
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
-    snap_token: Option<&str>,
-) -> Result<(), String> {
+    expected: Option<&str>,
+) -> Result<Option<String>, String> {
     if Path::new(file).is_dir() {
-        return Ok(());
+        return Ok(None);
     }
-    if let Some(tok) = snap_token {
-        _rust_core::verify_file_snapshot_version(Path::new(file), Some(tok))?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("snapshot_version".into(), json!(tok));
-        }
+    let doc_id = _rust_core::verify_request_snapshot_version(Path::new(file), expected)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("snapshot_version".into(), json!(doc_id));
     }
     if let Some(qe) = _rust_core::scene_ir::peek_cached_query_enrich_for_file(file) {
         v7_bridge::enrich_query_response_from_cache(val, &qe, instances, source_file, pack);
     } else if let Ok(cached) = load_cad_doc_cached(file) {
         v7_bridge::enrich_response(val, VerbKind::Query, &cached.doc, instances, source_file, pack);
     }
-    Ok(())
+    Ok(Some(doc_id))
 }
 
 // Enrich the summary as before, but stream the original rows at the existing
@@ -1774,7 +1776,7 @@ fn print_query_page<T: serde::Serialize>(
     file: &str,
     source_file: Option<&Path>,
     pack: &cad_plugin_api::RulePack,
-    snap_token: Option<&str>,
+    expected: Option<&str>,
 ) -> Result<(), String> {
     let mut val = serde_json::to_value(metadata).map_err(|e| e.to_string())?;
     if let Some(pattern) = pattern {
@@ -1792,7 +1794,8 @@ fn print_query_page<T: serde::Serialize>(
         }
         attach_axis_locations_to_json(&mut val, file, layout, rotate)?;
     }
-    finalize_query_json(&mut val, file, field == "instances", source_file, pack, snap_token)?;
+    let doc_id = finalize_query_json(&mut val, file, field == "instances", source_file, pack, expected)?;
+    attach_agent_fields(&mut val, doc_id.as_deref());
     if axes.is_some() {
         return print_json_pretty(&val);
     }
@@ -3095,19 +3098,17 @@ fn run() -> Result<(), String> {
             save_context,
             json,
         } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
-            let snap_token = if !Path::new(&file).is_dir() {
-                Some(_rust_core::verify_file_snapshot_version(
-                    Path::new(&file),
-                    snapshot_version.as_deref(),
-                )?)
-            } else {
-                None
-            };
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
-                let result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
-                _rust_core::verify_file_snapshot_version(Path::new(&file), snap_token.as_deref())?;
+                let mut result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
+                let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
+                attach_agent_fields(&mut result, Some(&doc_id));
                 return print_json_pretty(&result);
+            }
+            // Text output has no JSON finalization step, so an explicit cursor binding is
+            // still checked before any work.
+            if !json && snapshot_version.is_some() && !Path::new(&file).is_dir() {
+                _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
             }
             let (source_file, pack) =
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
@@ -3144,8 +3145,9 @@ fn run() -> Result<(), String> {
                     if with_axes {
                         attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
                     }
-                    finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
+                    let doc_id = finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    attach_agent_fields(&mut val, doc_id.as_deref());
                     print_json_pretty(&val)?;
                 } else {
                     execute_match_symbol_cmd(
@@ -3185,7 +3187,10 @@ fn run() -> Result<(), String> {
                     )?;
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                     if json {
-                        print_json_pretty(&res)?;
+                        let mut val = serde_json::to_value(&res)
+                            .map_err(|e| format!("Failed serializing catalog search result: {e}"))?;
+                        attach_agent_fields(&mut val, None);
+                        print_json_pretty(&val)?;
                     } else {
                         println!(
                             "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
@@ -3229,8 +3234,9 @@ fn run() -> Result<(), String> {
                         );
                     }
                     if json {
-                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
+                        let doc_id = finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        attach_agent_fields(&mut val, doc_id.as_deref());
                         print_json_pretty(&val)?;
                     } else {
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -3269,7 +3275,7 @@ fn run() -> Result<(), String> {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
                             &res, &rows, "entities", Some(pattern), with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snap_token.as_deref(),
+                            &file, eff_src, &pack, snapshot_version.as_deref(),
                         )?;
                     } else {
                         println!(
@@ -3306,8 +3312,9 @@ fn run() -> Result<(), String> {
                     );
                 }
                 if json {
-                    finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snap_token.as_deref())?;
+                    let doc_id = finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snapshot_version.as_deref())?;
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    attach_agent_fields(&mut val, doc_id.as_deref());
                     print_json_pretty(&val)?;
                 } else {
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -3344,7 +3351,7 @@ fn run() -> Result<(), String> {
                         let rows = std::mem::take(&mut res.instances);
                         print_query_page(
                             &res, &rows, "instances", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snap_token.as_deref(),
+                            &file, eff_src, &pack, snapshot_version.as_deref(),
                         )?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3385,7 +3392,7 @@ fn run() -> Result<(), String> {
                         let rows = std::mem::take(&mut res.entities);
                         print_query_page(
                             &res, &rows, "entities", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snap_token.as_deref(),
+                            &file, eff_src, &pack, snapshot_version.as_deref(),
                         )?;
                     } else {
                         println!(
@@ -3468,7 +3475,9 @@ fn run() -> Result<(), String> {
             } = *boxed;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
-                return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Measure)?);
+                let mut val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
+                attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
+                return print_json_pretty(&val);
             }
             if only.is_some() && layout.eq_ignore_ascii_case("all") {
                 return Err("InvalidArgs: --only requires one layout".into());
@@ -3507,6 +3516,7 @@ fn run() -> Result<(), String> {
                             &pack,
                         )?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         print_json_pretty(&val)?;
                     } else {
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
@@ -3579,6 +3589,7 @@ fn run() -> Result<(), String> {
                             &pack,
                         )?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         if loops {
                             let summary = val.as_object().ok_or("missing measure summary")?;
                             let layouts = val["layouts_data"].as_array()
@@ -3626,9 +3637,19 @@ fn run() -> Result<(), String> {
                 let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
                 let layers = parse_csv_list(&layer);
                 let cache = if json && !save_context && csv_dir.is_none() && !line_faces
-                    && !mixed_faces && !instances && only.is_none()
+                    && !mixed_faces && !instances && only.is_none() && measure_cache::enabled()
                 {
-                    measure_cache::Entry::new(&file, &raw_args, &pack, source_file.as_deref())
+                    // Load the scene under the key the loops/stats pipeline uses, so the cache
+                    // key carries the doc_id this request reports; the pipeline then hits it.
+                    let cached = load_cad_doc_cached(&file)?;
+                    let (measure_layout, _, _) = resolve_measure_layout_with_reason(
+                        &cached.doc, &layout, &build_layer_states(&cached.doc),
+                    )?;
+                    drop(cached);
+                    load_or_build_scene_with_rotate(&file, &measure_layout, !no_rotate)?;
+                    _rust_core::request_doc_id(&file).and_then(|snapshot| {
+                        measure_cache::Entry::new(&file, &raw_args, &pack, source_file.as_deref(), &snapshot)
+                    })
                 } else {
                     None
                 };
@@ -3644,6 +3665,7 @@ fn run() -> Result<(), String> {
                         finalize_measure_json(&mut val, &file, unit_from_context, source_file.as_deref(), &pack)?;
                     }
                     v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                    attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                     return print_json_pretty(&val);
                 }
                 let attach_faces = |val: &mut Value, active: &str| -> Result<(), String> {
@@ -3692,6 +3714,7 @@ fn run() -> Result<(), String> {
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         let summary = val.as_object().filter(|v| v.contains_key("loops"))
                             .ok_or("missing loop summary")?;
                         measure_cache::output(cache, &val, &ResponseRows { summary, field: "loops", rows: &rows })?;
@@ -3738,6 +3761,7 @@ fn run() -> Result<(), String> {
                             &pack,
                         )?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         print_json_pretty(&val)?;
                     } else {
                         execute_instances_cmd_paged(
@@ -3782,6 +3806,7 @@ fn run() -> Result<(), String> {
                         )?;
                         attach_faces(&mut val, &res.active_layout)?;
                         v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                        attach_agent_fields(&mut val, _rust_core::request_doc_id_or_derive(&file).as_deref());
                         measure_cache::output(cache, &val, &val)?;
                     } else {
                         execute_stats_cmd(

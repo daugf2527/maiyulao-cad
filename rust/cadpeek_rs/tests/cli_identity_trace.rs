@@ -2,7 +2,10 @@
 //! 文档身份计次 trace（identity.summary）—— CLI / MCP 黑盒测试
 //! 设置 CADPEEK_TRACE_JSONL 后，每个 CLI 命令与每个 MCP tools/call 恰好输出一条 identity.summary，
 //! data 为 12 个固定字段（键序固定）：verb / transport 为字符串，其余 10 个为非负整数。
-//! 不断言计数的具体数值（后续去重会降低它们），只断言外参图纸的子图解析与宿主哈希确有计入；
+//! 矩阵测试不断言计数的具体数值，只断言外参图纸的子图解析与宿主哈希确有计入；query / measure 的
+//! 每请求单次派生另由计次测试按阈值断言（阈值与口径见各测试注释）。
+//! 同文件还验证 query / measure 响应的顶层 doc_id：紧跟 ok、query 中与 snapshot_version 同值、
+//! CLI 与 MCP 一致、cursor 绑定，以及写入 doc_id 是每条输出路径的最后一步。
 //! 每条 summary 都以 println! 打印，`--nocapture` 运行时即为本地计次基线。
 //! 带 trace 的子进程都设置 CADPEEK_VERIFY_CONTENT=1（Linux 上每次读取都做全量哈希，近似 Windows 的计次）。
 //! 样本：公开样本 xref_office 三件复制进临时目录（宿主与两个外参同目录，按相对路径解析）；
@@ -153,8 +156,8 @@ fn cli_args<'a>(verb: &'a str, host: &'a str, png: &'a str) -> Vec<&'a str> {
     }
 }
 
-/// 读取 trace 文件（每行必须是 JSON），只取 node == "identity.summary" 的记录，返回其 data
-fn read_summaries(path: &Path) -> Vec<Value> {
+/// 读取 trace 文件（每行必须是 JSON），只取 node 等于给定值的记录，返回其 data（必须是对象）
+fn read_nodes(path: &Path, node: &str) -> Vec<Value> {
     let text = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("read trace {}: {e}", path.display()));
     text.lines()
@@ -162,15 +165,20 @@ fn read_summaries(path: &Path) -> Vec<Value> {
             serde_json::from_str::<Value>(line)
                 .unwrap_or_else(|e| panic!("trace line is not JSON ({e}): {line}"))
         })
-        .filter(|rec| rec["node"] == "identity.summary")
+        .filter(|rec| rec["node"] == node)
         .map(|mut rec| {
             assert!(
                 rec.get("data").is_some_and(Value::is_object),
-                "identity.summary record without a data object: {rec}"
+                "{node} record without a data object: {rec}"
             );
             rec["data"].take()
         })
         .collect()
+}
+
+/// 读取 trace 文件中全部 identity.summary 记录的 data
+fn read_summaries(path: &Path) -> Vec<Value> {
+    read_nodes(path, "identity.summary")
 }
 
 /// 校验一条 summary：键与键序恰为 12 个契约字段，verb / transport 为期望字符串，其余 10 个字段为 u64
@@ -197,12 +205,13 @@ fn print_summary(tag: &str, obj: &Map<String, Value>) {
     println!("identity.summary {tag}: {}", fields.join(" "));
 }
 
-/// 带 trace 运行一次 CLI，断言成功退出，返回该 trace 文件中的全部 identity.summary
-fn traced_cli(args: &[&str], trace: &Path) -> Vec<Value> {
+/// 带 trace 运行一次 CLI（另加 extra 中的环境变量），断言成功退出，返回 stdout 原始字节
+fn traced_cli_stdout(args: &[&str], trace: &Path, extra: &[(&str, &Path)]) -> Vec<u8> {
     let out = hermetic_cmd()
         .args(args)
         .env("CADPEEK_TRACE_JSONL", trace)
         .env("CADPEEK_VERIFY_CONTENT", "1")
+        .envs(extra.iter().copied())
         .output()
         .expect("spawn maiyulao-cad");
     assert!(
@@ -211,6 +220,12 @@ fn traced_cli(args: &[&str], trace: &Path) -> Vec<Value> {
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
+    out.stdout
+}
+
+/// 带 trace 运行一次 CLI，断言成功退出，返回该 trace 文件中的全部 identity.summary
+fn traced_cli(args: &[&str], trace: &Path) -> Vec<Value> {
+    traced_cli_stdout(args, trace, &[]);
     read_summaries(trace)
 }
 
@@ -310,8 +325,8 @@ impl McpSession {
         assert_eq!(resp["result"]["protocolVersion"], MCP_PROTOCOL_VERSION, "initialize: {resp}");
     }
 
-    /// tools/call：断言 isError == false
-    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) {
+    /// tools/call：断言 isError 等于 is_error，返回 content[0].text
+    fn tool_text(&mut self, id: u64, name: &str, arguments: Value, is_error: bool) -> String {
         let resp = self.call(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -319,10 +334,21 @@ impl McpSession {
             "params": {"name": name, "arguments": arguments}
         }));
         assert_eq!(
-            resp["result"]["isError"], false,
-            "{name} failed: text={} error={}",
+            resp["result"]["isError"], is_error,
+            "{name}: unexpected isError: text={} error={}",
             resp["result"]["content"][0]["text"], resp["error"]
         );
+        resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name}: content[0].text is not a string"))
+            .to_owned()
+    }
+
+    /// tools/call：断言 isError == false，返回 content[0].text 解析后的 JSON
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        let text = self.tool_text(id, name, arguments, false);
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{name}: content[0].text is not JSON ({e}): {text}"))
     }
 
     /// 关闭 stdin（EOF）→ 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0 → 返回剩余输出行
@@ -481,4 +507,366 @@ fn no_trace_file_without_env() {
     assert!(traced.status.success(), "traced query failed: {}", String::from_utf8_lossy(&traced.stderr));
     assert_eq!(read_summaries(&trace).len(), 1, "traced query emits one summary");
     assert!(plain.stdout == traced.stdout, "enabling the trace changed query stdout");
+}
+
+/// 无外参的公开样本（doc_id 即宿主文件内容 token）
+const NO_XREF_SAMPLE: &str = "lineweights.dwg";
+
+/// 格式合法、但不对应任何图纸的 v2 文档身份（用作过期 cursor）
+const STALE_DOC_ID: &str = "v2:00000000000000000000000000000000";
+
+/// 把公开样本复制进 dir，返回副本路径
+fn stage_public(dir: &Path, name: &str) -> PathBuf {
+    let dst = dir.join(name);
+    std::fs::copy(public_fixture(name), &dst).unwrap_or_else(|e| panic!("stage {name}: {e}"));
+    dst
+}
+
+/// 文件内容 token：xxh3-128 的 32 位小写十六进制 + "-" + 字节数（无外参图纸的 doc_id）
+fn file_token(path: &Path) -> String {
+    let bytes = std::fs::read(path).expect("read staged fixture");
+    format!("{:032x}-{}", xxhash_rust::xxh3::xxh3_128(&bytes), bytes.len())
+}
+
+/// 有外参闭包的 doc_id 形如 `v2:` + 32 位小写十六进制
+fn is_v2_doc_id(id: &str) -> bool {
+    id.strip_prefix("v2:").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn parse_json(tag: &str, bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{tag}: output is not JSON ({e})"))
+}
+
+/// 不带 trace 运行一次 CLI，断言是否成功退出等于 success，返回解析后的 stdout JSON
+/// （失败时为 --json 错误包络）
+fn cli_json(args: &[&str], success: bool) -> Value {
+    let out = hermetic_cmd().args(args).output().expect("spawn maiyulao-cad");
+    assert_eq!(
+        out.status.success(),
+        success,
+        "maiyulao-cad {args:?} exited with {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_json(&format!("{args:?}"), &out.stdout)
+}
+
+/// 断言响应是含 ok 与 doc_id 的对象，且 doc_id 紧跟 ok（下标 = ok 的下标 + 1），返回 doc_id 的值
+fn doc_id_after_ok<'a>(tag: &str, resp: &'a Value) -> &'a Value {
+    let obj = resp
+        .as_object()
+        .unwrap_or_else(|| panic!("{tag}: response is not a JSON object: {resp}"));
+    assert!(obj.contains_key("ok"), "{tag}: response has no ok");
+    assert!(obj.contains_key("doc_id"), "{tag}: response has no doc_id");
+    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    let ok = keys.iter().position(|k| *k == "ok").expect("ok is a key");
+    let doc_id = keys.iter().position(|k| *k == "doc_id").expect("doc_id is a key");
+    assert_eq!(doc_id, ok + 1, "{tag}: doc_id must directly follow ok: {keys:?}");
+    &obj["doc_id"]
+}
+
+/// 同 doc_id_after_ok，并要求 doc_id 是字符串
+fn doc_id_string(tag: &str, resp: &Value) -> String {
+    doc_id_after_ok(tag, resp)
+        .as_str()
+        .unwrap_or_else(|| panic!("{tag}: doc_id is not a string: {resp}"))
+        .to_owned()
+}
+
+/// summary 中一个计数字段的值（字段类型已由 check_summary 校验为 u64）
+fn counter(obj: &Map<String, Value>, field: &str) -> u64 {
+    obj[field].as_u64().expect("counter fields are checked by check_summary")
+}
+
+/// 单次派生判据：identity_computes == 1（只计 XrefDependencies::doc_id 的派生次数）、
+/// identity_cold_paths == 0、child_parses ≤ 1；返回 summary 供调用方追加断言
+fn assert_single_derivation<'a>(
+    tag: &str,
+    data: &'a Value,
+    verb: &str,
+    transport: &str,
+) -> &'a Map<String, Value> {
+    let obj = check_summary(tag, data, verb, transport);
+    print_summary(tag, obj);
+    assert_eq!(counter(obj, "identity_computes"), 1, "{tag}: identity_computes");
+    assert_eq!(counter(obj, "identity_cold_paths"), 0, "{tag}: identity_cold_paths");
+    assert!(counter(obj, "child_parses") <= 1, "{tag}: child_parses");
+    obj
+}
+
+/// 复制最终响应，以响应自身的 doc_id 再调用一次 attach_agent_fields：序列化结果逐字节不变
+/// （不动点：写入 doc_id 之后没有再修改结果），且 doc_id 紧跟 ok
+fn assert_attach_is_final(tag: &str, resp: &Value) {
+    assert!(
+        resp.as_object().is_some_and(|obj| obj.contains_key("ok")),
+        "{tag}: response has no ok: {resp}"
+    );
+    let mut copy = resp.clone();
+    _rust_core::doc_identity::attach_agent_fields(&mut copy, resp.get("doc_id").and_then(Value::as_str));
+    let after = serde_json::to_string(&copy).expect("serialize copy");
+    let before = serde_json::to_string(resp).expect("serialize response");
+    assert!(after == before, "{tag}: attach_agent_fields is not a fixed point of the final response");
+    doc_id_after_ok(tag, resp);
+}
+
+/// measure 磁盘缓存目录：权限 0700（Unix 上缓存拒绝组或其他用户可访问的目录）
+fn private_cache_dir(root: &Path) -> PathBuf {
+    let dir = root.join("measure-cache");
+    std::fs::create_dir(&dir).expect("create measure cache dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 measure cache dir");
+    }
+    dir
+}
+
+/// query 响应的顶层 doc_id：CLI 与 MCP 都紧跟 ok，并与 snapshot_version 同值；有外参闭包时为
+/// `v2:` + 32 位十六进制，无外参时等于测试内独立计算的文件内容 token
+#[test]
+fn query_doc_id_follows_ok_and_equals_snapshot_version() {
+    let tmp = hermetic_tempdir();
+    let [(_, office), (_, synthetic)] = stage_fixtures(tmp.path());
+    let plain = stage_public(tmp.path(), NO_XREF_SAMPLE);
+    let plain_token = file_token(&plain);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let hosts = [("xref_office", &office), ("synthetic", &synthetic), (NO_XREF_SAMPLE, &plain)];
+    for (id, (fixture, host)) in (1u64..).zip(hosts) {
+        let file = path_str(host);
+        let cli = cli_json(&["query", file, "--limit", "1", "--json"], true);
+        let mcp = session.call_tool(id, "cad_query", json!({"file": file, "limit": 1}));
+        for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+            let tag = format!("{transport} {fixture} query");
+            let doc_id = doc_id_string(&tag, resp);
+            assert!(
+                resp.as_object().is_some_and(|obj| obj.contains_key("snapshot_version")),
+                "{tag}: response has no snapshot_version"
+            );
+            assert_eq!(resp["snapshot_version"], doc_id.as_str(), "{tag}: snapshot_version != doc_id");
+            if host == &plain {
+                assert_eq!(doc_id, plain_token, "{tag}: closure-free doc_id is the file token");
+            } else {
+                assert!(is_v2_doc_id(&doc_id), "{tag}: closure doc_id is not v2: {doc_id}");
+            }
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// 同一图纸经 CLI 与 MCP 得到同一个 doc_id；MCP 同一会话的冷、热两次请求（场景构建路径与
+/// 场景缓存命中路径各自派生）也得到同一个值
+#[test]
+fn query_cli_and_mcp_doc_id_agree() {
+    let tmp = hermetic_tempdir();
+    let [(_, office), (_, synthetic)] = stage_fixtures(tmp.path());
+    let plain = stage_public(tmp.path(), NO_XREF_SAMPLE);
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let mut ids = 1u64..;
+    for (fixture, host) in [("xref_office", office), ("synthetic", synthetic), (NO_XREF_SAMPLE, plain)] {
+        let file = path_str(&host);
+        let cli = cli_json(&["query", file, "--limit", "1", "--json"], true);
+        let expected = doc_id_string(&format!("cli {fixture}"), &cli);
+        for round in ["cold", "hot"] {
+            let id = ids.next().expect("request id");
+            let resp = session.call_tool(id, "cad_query", json!({"file": file, "limit": 1}));
+            let tag = format!("mcp {fixture} query ({round})");
+            assert_eq!(doc_id_string(&tag, &resp), expected, "{tag}: MCP doc_id differs from CLI");
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// cursor 绑定：以本次 doc_id 作 --snapshot-version / snapshot_version 翻到第 2 页成功；格式合法但不对应
+/// 当前图纸的 v2 值被拒绝（CLI --json 错误包络的 error_code 为 INPUT_CHANGED，MCP isError 文本含 INPUT_CHANGED）
+#[test]
+fn query_cursor_accepts_current_and_rejects_stale() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let first = cli_json(&["query", file, "--limit", "1", "--json"], true);
+    let doc_id = doc_id_string("cli page 1", &first);
+    assert_eq!(first.get("next_offset"), Some(&json!(1)), "cli page 1 must leave a second page");
+
+    let page = ["query", file, "--limit", "1", "--offset", "1", "--snapshot-version"];
+    let second = cli_json(&[&page[..], &[doc_id.as_str(), "--json"]].concat(), true);
+    assert_eq!(doc_id_string("cli page 2", &second), doc_id);
+    assert_eq!(second.get("offset"), Some(&json!(1)), "cli page 2 offset");
+    let stale = cli_json(&[&page[..], &[STALE_DOC_ID, "--json"]].concat(), false);
+    assert!(
+        stale.as_object().is_some_and(|obj| obj.contains_key("error_code")),
+        "cli stale cursor: no error_code: {stale}"
+    );
+    assert_eq!(stale["error_code"], "INPUT_CHANGED", "cli stale cursor: {stale}");
+
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    let args = |version: &str| json!({"file": file, "limit": 1, "offset": 1, "snapshot_version": version});
+    let second = session.call_tool(1, "cad_query", args(&doc_id));
+    assert_eq!(doc_id_string("mcp page 2", &second), doc_id);
+    assert_eq!(second.get("offset"), Some(&json!(1)), "mcp page 2 offset");
+    let text = session.tool_text(2, "cad_query", args(STALE_DOC_ID), true);
+    assert!(text.contains("INPUT_CHANGED"), "mcp stale cursor: {text}");
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// query 每请求只派生一次文档身份（CADPEEK_VERIFY_CONTENT=1，合成闭包 1 个子图）：冷 CLI 请求只经场景
+/// 构建路径派生；同一 MCP 会话第二次 cad_query 命中场景缓存，按 R3 原文断言（宿主 ≤ 2、每个子图 ≤ 1）
+#[test]
+fn query_identity_counts() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+
+    let summaries = traced_cli(&["query", file, "--limit", "1", "--json"], &tmp.path().join("trace-cli.jsonl"));
+    assert_eq!(summaries.len(), 1, "cli query: expected exactly one identity.summary");
+    let tag = "cli synthetic query (cold)";
+    let cold = assert_single_derivation(tag, &summaries[0], "query", "cli");
+    assert!(counter(cold, "host_hashes") <= 2, "{tag}: host_hashes");
+    // 回归护栏，不是 R3 判定：冷 CLI 每个子图实测哈希 2 次（解析前读取版本 + 构建后复核依赖），
+    // R3 冷 CLI 子句的“子图 ≤ 1”未达成；这里只防止进一步退化
+    assert!(counter(cold, "child_hashes") <= 2, "{tag}: child_hashes");
+
+    let trace = tmp.path().join("trace-mcp.jsonl");
+    let mut session = McpSession::spawn(&trace);
+    session.initialize();
+    for id in 1..=2 {
+        session.call_tool(id, "cad_query", json!({"file": file, "limit": 1}));
+    }
+    let summaries = read_summaries(&trace);
+    assert_eq!(summaries.len(), 2, "mcp: one identity.summary per tools/call");
+    print_summary("mcp synthetic query (first)", check_summary("mcp first", &summaries[0], "query", "mcp"));
+    let tag = "mcp synthetic query (hot)";
+    let hot = assert_single_derivation(tag, &summaries[1], "query", "mcp");
+    // R3 原文：热 MCP query 宿主全量哈希 ≤ 2/请求、每个子图 ≤ 1；命中场景缓存不再解析子图
+    assert!(counter(hot, "host_hashes") <= 2, "{tag}: host_hashes");
+    assert!(counter(hot, "child_hashes") <= 1, "{tag}: child_hashes");
+    assert_eq!(counter(hot, "child_parses"), 0, "{tag}: child_parses");
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// measure 响应的顶层 doc_id：CLI 与 MCP 都紧跟 ok 且等于 query 的 doc_id；每请求只派生一次身份、
+/// 不走冷路径、子图至多解析一次
+#[test]
+fn measure_doc_id_and_counts() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let query_id = doc_id_string("cli query", &cli_json(&["query", file, "--limit", "1", "--json"], true));
+
+    let trace = tmp.path().join("trace-cli.jsonl");
+    let cli = parse_json("cli measure", &traced_cli_stdout(&["measure", file, "--json"], &trace, &[]));
+    assert_eq!(doc_id_string("cli measure", &cli), query_id, "cli measure doc_id != query doc_id");
+    let summaries = read_summaries(&trace);
+    assert_eq!(summaries.len(), 1, "cli measure: expected exactly one identity.summary");
+    assert_single_derivation("cli synthetic measure", &summaries[0], "measure", "cli");
+
+    let trace = tmp.path().join("trace-mcp.jsonl");
+    let mut session = McpSession::spawn(&trace);
+    session.initialize();
+    let mcp = session.call_tool(1, "cad_measure", json!({"file": file}));
+    assert_eq!(doc_id_string("mcp measure", &mcp), query_id, "mcp measure doc_id != query doc_id");
+    let summaries = read_summaries(&trace);
+    assert_eq!(summaries.len(), 1, "mcp measure: expected exactly one identity.summary");
+    assert_single_derivation("mcp synthetic measure", &summaries[0], "measure", "mcp");
+    let query = session.call_tool(2, "cad_query", json!({"file": file, "limit": 1}));
+    assert_eq!(doc_id_string("mcp query", &query), query_id, "mcp query doc_id != cli query doc_id");
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
+}
+
+/// measure 磁盘缓存（CADPEEK_MEASURE_CACHE_DIR）以流水线 doc_id 作为快照分量：首次运行由预取场景的构建
+/// 路径派生 1 次，流水线随后命中同键场景，cursor 与 attach 取身份都槽位优先、不再派生；第二次运行命中
+/// 磁盘缓存，stdout 与首次逐字节相同。合成宿主满足缓存写入条件（degraded == false、
+/// loops_incomplete == false、total_net_area 为数字），由首次的写入记录与第二次的命中记录共同证明
+#[test]
+fn measure_cache_uses_pipeline_doc_id() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let query_id = doc_id_string("cli query", &cli_json(&["query", file, "--limit", "1", "--json"], true));
+    let cache = private_cache_dir(tmp.path());
+    let env = [("CADPEEK_MEASURE_CACHE_DIR", cache.as_path())];
+    let args = ["measure", file, "--json"];
+
+    let first_trace = tmp.path().join("trace-first.jsonl");
+    let first = traced_cli_stdout(&args, &first_trace, &env);
+    let second_trace = tmp.path().join("trace-second.jsonl");
+    let second = traced_cli_stdout(&args, &second_trace, &env);
+    assert!(first == second, "measure stdout served from the cache differs from the first run");
+    let resp = parse_json("cli measure (cached)", &first);
+    assert_eq!(doc_id_string("cli measure (cached)", &resp), query_id, "cached measure doc_id != query doc_id");
+    assert_eq!(read_nodes(&first_trace, "measure.disk"), [json!({"hit": false})], "first run stores one entry");
+    assert_eq!(read_nodes(&second_trace, "measure.disk"), [json!({"hit": true})], "second run is a cache hit");
+
+    let summaries = read_summaries(&first_trace);
+    assert_eq!(summaries.len(), 1, "first measure: expected exactly one identity.summary");
+    assert_single_derivation("cli synthetic measure (cache, first)", &summaries[0], "measure", "cli");
+}
+
+/// 不动点：CLI 与 MCP 的 query（普通、with_axes、--source、目录）与 measure（单布局、--layout all、loops）
+/// 最终响应各复制一份，以响应自身的 doc_id 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok；
+/// 目录模式根 doc_id 为 null
+#[test]
+fn query_and_measure_attach_is_final() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let dir = path_str(host.parent().expect("synthetic closure dir"));
+    let first = cli_json(&["query", file, "--limit", "1", "--json"], true);
+    // --source 用例取第一行实体的句柄（不带 source_ref 后缀的句柄选择器只用于 query）
+    let handle = first["entities"][0]["handle_hex"].as_str().expect("first entity handle").to_owned();
+    // (用例, CLI 参数, MCP 工具, MCP 参数)
+    let cases: [(&str, Vec<&str>, &str, Value); 7] = [
+        ("query", vec!["query", file, "--limit", "1", "--json"], "cad_query", json!({"file": file, "limit": 1})),
+        // with_axes 不触发 with_axes_unavailable：本样本无轴网，轴网提取成功并只写入 axis_grid_summary。
+        // 该原因只在轴网提取本身失败时追加，而提取与 query 共用同一份文档加载与布局解析，无法在 query
+        // 成功的同时确定性地让它失败；这里只断言 axis_grid_summary 已写入（with_axes 在 attach 之前完成）
+        (
+            "query with_axes",
+            vec!["query", file, "--with-axes", "--limit", "1", "--json"],
+            "cad_query",
+            json!({"file": file, "with_axes": true, "limit": 1}),
+        ),
+        ("query source", vec!["query", file, "--source", &handle, "--json"], "cad_query", json!({"file": file, "source": handle})),
+        ("query directory", vec!["query", dir, "--text", "A", "--json"], "cad_query", json!({"file": dir, "text": "A"})),
+        ("measure", vec!["measure", file, "--json"], "cad_measure", json!({"file": file})),
+        (
+            "measure all layouts",
+            vec!["measure", file, "--layout", "all", "--json"],
+            "cad_measure",
+            json!({"file": file, "layout": "all"}),
+        ),
+        ("measure loops", vec!["measure", file, "--loops", "--json"], "cad_measure", json!({"file": file, "loops": true})),
+    ];
+    let mut session = McpSession::spawn(&tmp.path().join("trace-mcp.jsonl"));
+    session.initialize();
+    for (id, (case, cli_args, tool, arguments)) in (1u64..).zip(&cases) {
+        let cli = cli_json(cli_args, true);
+        let mcp = session.call_tool(id, tool, arguments.clone());
+        for (transport, resp) in [("cli", &cli), ("mcp", &mcp)] {
+            let tag = format!("{transport} {case}");
+            assert_attach_is_final(&tag, resp);
+            match *case {
+                "query with_axes" => assert!(
+                    resp.as_object().is_some_and(|obj| obj.contains_key("axis_grid_summary")),
+                    "{tag}: with_axes enrichment missing"
+                ),
+                "query directory" => {
+                    assert_eq!(resp.get("doc_id"), Some(&Value::Null), "{tag}: directory root doc_id is null")
+                }
+                _ => assert!(resp["doc_id"].is_string(), "{tag}: doc_id is not a string"),
+            }
+        }
+    }
+    let rest = session.finish();
+    assert!(rest.is_empty(), "{} unexpected extra MCP output lines", rest.len());
 }

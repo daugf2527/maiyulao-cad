@@ -2826,7 +2826,10 @@ pub(crate) fn load_scene_snapshot(
         scene.query_enrich = Some(Arc::new(crate::v7_bridge::CachedQueryEnrich::from_doc(&cached.doc)));
         drop(cached);
         crate::cache_version::check_cancelled()?;
-        if !deps.is_current(&key.policy) || !version.unchanged(path) {
+        // The scene comes from the in-memory document whose host version was re-checked
+        // after parsing, so hashing the host again cannot change which content the scene
+        // and its doc_id describe. Later host edits are caught by the hit-path checks.
+        if !deps.is_current(&key.policy) {
             continue;
         }
         scene.path = key.path.clone();

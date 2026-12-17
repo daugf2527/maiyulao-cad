@@ -1306,14 +1306,6 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
         );
     }
     let snapshot_version = opt_str(args, "snapshot_version");
-    let snap_token = if !Path::new(file).is_dir() {
-        Some(crate::verify_file_snapshot_version(
-            Path::new(file),
-            snapshot_version,
-        )?)
-    } else {
-        None
-    };
     let mut val = if args.get("source").is_some() {
         source_action(args, crate::scene_ir::source::Action::Query {
             offset: opt_usize(args,"offset",0), limit: opt_usize(args,"limit",200),
@@ -1323,10 +1315,15 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
     } else {
         tool_cad_query_inner(args)?
     };
-    if let Some(ref tok) = snap_token {
-        crate::verify_file_snapshot_version(Path::new(file), Some(tok.as_str()))?;
+    // The cursor check reuses the identity this request recorded while loading the scene.
+    let doc_id: Option<String> = if Path::new(file).is_dir() {
+        None
+    } else {
+        Some(crate::verify_request_snapshot_version(Path::new(file), snapshot_version)?)
+    };
+    if let Some(ref id) = doc_id {
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("snapshot_version".into(), json!(tok));
+            obj.insert("snapshot_version".into(), json!(id));
         }
     }
     if !Path::new(file).is_dir() {
@@ -1349,6 +1346,7 @@ fn query_with_context(args: &Value, file: &str) -> Result<Value, String> {
         }
     }
     v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    crate::doc_identity::attach_agent_fields(&mut val, doc_id.as_deref());
     Ok(val)
 }
 
@@ -1691,7 +1689,9 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
         return Err("InvalidArgs: only requires a single layout without other measurement modes".into());
     }
     if args.get("source").is_some() {
-        return source_action(args, crate::scene_ir::source::Action::Measure);
+        let mut val = source_action(args, crate::scene_ir::source::Action::Measure)?;
+        crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
+        return Ok(val);
     }
     let line_faces = opt_bool(args, "line_faces", false);
     let mixed_faces = opt_bool(args, "mixed_faces", false);
@@ -1771,6 +1771,7 @@ fn measure_with_context(args: &Value, file: &str) -> Result<Value, String> {
         }
     }
     v7_bridge::finalize_saved_context_in_json(Path::new(file), &pack, save_context, Some(&mut val))?;
+    crate::doc_identity::attach_agent_fields(&mut val, crate::request_doc_id_or_derive(file).as_deref());
     Ok(val)
 }
 
