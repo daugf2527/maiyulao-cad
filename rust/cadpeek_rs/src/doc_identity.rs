@@ -195,6 +195,7 @@ pub fn doc_id_accepts(expected: &str, current_doc_id: &str, legacy_v1: Option<&s
 /// `None` writes JSON null. Non-object values are left untouched. CLI and MCP must
 /// write `doc_id` only through this function so both transports keep the same key
 /// order under `preserve_order`.
+/// Also mirrors degraded_reasons into degraded_hints (see agent_hints).
 pub fn attach_agent_fields(value: &mut serde_json::Value, doc_id: Option<&str>) {
     let Some(obj) = value.as_object_mut() else {
         return;
@@ -202,10 +203,11 @@ pub fn attach_agent_fields(value: &mut serde_json::Value, doc_id: Option<&str>) 
     let v = doc_id.map_or(Value::Null, |s| Value::String(s.to_owned()));
     if let Some(slot) = obj.get_mut(DOC_ID_FIELD) {
         *slot = v;
-        return;
+    } else {
+        let idx = obj.keys().position(|k| k == "ok").map_or(0, |i| i + 1);
+        obj.shift_insert(idx, DOC_ID_FIELD.to_owned(), v);
     }
-    let idx = obj.keys().position(|k| k == "ok").map_or(0, |i| i + 1);
-    obj.shift_insert(idx, DOC_ID_FIELD.to_owned(), v);
+    crate::agent_hints::attach_degraded_hints(value);
 }
 
 #[cfg(test)]
@@ -484,5 +486,45 @@ mod tests {
             attach_agent_fields(&mut value, Some(HOST_TOKEN));
             assert_eq!(value, original);
         }
+    }
+
+    /// 期望的 degraded_hints 条目：码与 message 取注册表，suggested_call 为 null
+    fn hint(reason: &str) -> Value {
+        let code = cad_plugin_api::reason_codes::classify(reason);
+        json!({"reason_code": code.as_str(), "message": code.message(), "suggested_call": null})
+    }
+
+    #[test]
+    fn attach_agent_fields_adds_hints_after_reasons() {
+        let mut value = json!({"ok": true, "degraded_reasons": ["missing_xrefs(2)"], "z": 1});
+        attach_agent_fields(&mut value, Some(HOST_TOKEN));
+        assert_eq!(keys(&value), ["ok", DOC_ID_FIELD, "degraded_reasons", "degraded_hints", "z"]);
+        assert_eq!(value[DOC_ID_FIELD], HOST_TOKEN);
+        assert_eq!(value["degraded_reasons"], json!(["missing_xrefs(2)"]));
+        assert_eq!(value["degraded_hints"], json!([hint("missing_xrefs(2)")]));
+        assert_eq!(value["degraded_hints"][0]["reason_code"], "missing_xrefs");
+    }
+
+    #[test]
+    fn attach_existing_doc_id_still_adds_hints() {
+        // 已带 doc_id 的结果（如单布局 inspect）原位更新 doc_id 后仍生成 hints
+        let mut value = json!({
+            "ok": true,
+            "doc_id": "old",
+            "a": 1,
+            "degraded_reasons": ["xref_blocked_by_sandbox(1)", "cancelled"],
+            "z": 1
+        });
+        attach_agent_fields(&mut value, Some("new"));
+        assert_eq!(keys(&value), ["ok", DOC_ID_FIELD, "a", "degraded_reasons", "degraded_hints", "z"]);
+        assert_eq!(value[DOC_ID_FIELD], "new");
+        assert_eq!(
+            value["degraded_hints"],
+            json!([hint("xref_blocked_by_sandbox(1)"), hint("cancelled")])
+        );
+        // 再次写入是不动点
+        let before = value.clone();
+        attach_agent_fields(&mut value, Some("new"));
+        assert_eq!(serde_json::to_string(&value).unwrap(), serde_json::to_string(&before).unwrap());
     }
 }

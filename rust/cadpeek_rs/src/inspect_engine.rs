@@ -2940,12 +2940,15 @@ pub fn format_inspect_obj_value(
                 .filter(|s| !s.is_empty())
                 .collect();
             if !wanted.is_empty() {
+                let keep_degraded =
+                    wanted.contains("degraded_reasons") || wanted.contains("degraded_hints");
                 obj.retain(|k, _| {
                     k == "ok"
                         || k == "doc_id"
                         || k.ends_with("_truncated")
                         || k.ends_with("_total")
                         || wanted.contains(k.as_str())
+                        || (keep_degraded && (k == "degraded_reasons" || k == "degraded_hints"))
                 });
             }
         }
@@ -2993,6 +2996,9 @@ pub fn attach_frames_to_inspect_obj(
                     arr.push(serde_json::json!(r));
                 }
             }
+        }
+        if obj.contains_key("degraded_hints") {
+            crate::agent_hints::attach_degraded_hints_map(obj);
         }
     }
     frames_map.insert("frames".into(), serde_json::json!(fr.frames));
@@ -3242,7 +3248,7 @@ pub fn apply_inspect_token_budget(
         if cur_len(obj) <= max_bytes {
             break;
         }
-        if obj.remove(opt_field).is_some() {
+        if obj.shift_remove(opt_field).is_some() {
             pruned.push(opt_field.to_string());
         }
     }
@@ -3349,6 +3355,7 @@ pub fn apply_inspect_token_budget(
         "title_block",
         "degraded",
         "degraded_reasons",
+        "degraded_hints",
         "needs_oda_fallback",
         "calibrated_scale",
         "other_layouts",
@@ -3364,7 +3371,7 @@ pub fn apply_inspect_token_budget(
             if cur_len(obj) <= max_bytes {
                 break;
             }
-            if obj.remove(drop_k).is_some() {
+            if obj.shift_remove(drop_k).is_some() {
                 pruned.push(drop_k.to_string());
             }
         }
@@ -3385,7 +3392,7 @@ pub fn apply_inspect_token_budget(
             if cur_len(obj) <= max_bytes {
                 break;
             }
-            obj.remove(&k);
+            obj.shift_remove(&k);
         }
     }
     if cur_len(obj) > max_bytes {
@@ -3402,7 +3409,7 @@ pub fn apply_inspect_token_budget(
             if cur_len(obj) <= max_bytes {
                 break;
             }
-            obj.remove(&k);
+            obj.shift_remove(&k);
         }
     }
     if cur_len(obj) > max_bytes {

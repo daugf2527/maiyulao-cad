@@ -7,7 +7,9 @@
 //! (1) 文档化的快速循环 `cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli`
 //! 只运行本包（workspace default-members = ["."]），放到 cad-plugin-api 的 tests/ 下快速循环跑不到；
 //! (2) 发射点检查要扫描本包 src/ 与各兄弟 crate 的 src/ 源码，从本包按 CARGO_MANIFEST_DIR 定位最直接。
-//! 词表目前尚无生产调用点：读动词输出 degraded_hints 时将经 classify 把 degraded_reasons 逐条映射为码。
+//! 生产调用点：读动词结果经 agent_hints 用 classify 把 degraded_reasons 逐条映射为 degraded_hints 的码。
+//! FROZEN_V1_EXPECTED 是在本文件内独立写出的 v1 码快照（不引用 FROZEN_V1 或 ALL）：注册表中 FROZEN_V1 与 ALL
+//! 被同时改名、重排或删改时由它发现；另以测试强制“在 ALL 末尾追加码必须同时递增 REASON_CODES_VERSION”。
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
 
 use cad_plugin_api::reason_codes::{
@@ -36,6 +38,103 @@ const FAMILIES: [&str; 12] = [
     "topology",
     "semantic",
     "geo",
+];
+
+/// v1 码的独立快照：按 reason_codes.rs 中 FROZEN_V1 的顺序逐字写出 92 个码，不引用 FROZEN_V1 或 ALL，
+/// 注册表两处被同时改动时由 frozen_v1_matches_independent_snapshot 发现
+const FROZEN_V1_EXPECTED: [&str; 92] = [
+    "spline_nonfinite",
+    "spline_point_budget",
+    "spline_work_budget",
+    "spline_depth_budget",
+    "missing_spline_controls",
+    "spline_degree_exceeds_limit",
+    "spline_invalid_knots",
+    "spline_invalid_weights",
+    "spline_invalid_fit",
+    "spline_custom_parameterization",
+    "spline_metric_world_fallback",
+    "grid_tables_segment_budget_exhausted",
+    "3d_solid_dominant",
+    "ole2frame_unrendered",
+    "tianzheng_suspected",
+    "unknown_entities",
+    "unextracted_proxy_entities",
+    "proxy_class_banners_filtered",
+    "acis_sab_3dsolid_unexploded",
+    "invalid_coordinates",
+    "block_depth_truncated",
+    "minsert_cells_truncated",
+    "table_non_finite_bbox",
+    "block_cycle_refs",
+    "missing_shx_fonts",
+    "titleblock_pslg_budget_capped",
+    "dwg_skipped_unknown_objects",
+    "xref_blocked_by_sandbox",
+    "minsert_grid_clamped",
+    "frames_truncated",
+    "sub_views_truncated",
+    "sub_views_geom_budget_capped",
+    "skipped_unreadable_dirs",
+    "frame_detection_failed",
+    "search_failed_files",
+    "missing_xrefs",
+    "scene_entity_limit_truncated",
+    "invalid_plot_paper_units",
+    "mline_projection_incomplete",
+    "acis_projection_incomplete",
+    "resource_limit_exceeded",
+    "cancelled",
+    "loop_view_unavailable",
+    "loop_noding_budget_exceeded",
+    "loop_cycle_step_limit_reached",
+    "conic_overlay_point_budget",
+    "layer_conic_overlay_point_budget",
+    "non_plan_viewport",
+    "perspective_viewport",
+    "viewport_model_clip_unavailable",
+    "viewport_model_loops_incomplete",
+    "virtual_rooms_wall_layer_filter_applied",
+    "virtual_rooms_segment_cap_applied",
+    "virtual_rooms_door_openings_truncated",
+    "virtual_rooms_column_faces_aborted",
+    "virtual_rooms_island_faces_aborted",
+    "virtual_rooms_face_extraction_aborted",
+    "axis_lines_inferred_from_bubbles",
+    "with_axes_unavailable",
+    "with_axes_layout_unavailable",
+    "project_graph_failed_files",
+    "unitless_or_unknown_insunits",
+    "pmi_harvested_from_other_layout",
+    "ctb_unreadable",
+    "font_unavailable",
+    "svg_unsupported_entities",
+    "pdf_layers_unavailable",
+    "datum_transform_unavailable",
+    "epsg_inferred_from_deg_bbox_heuristic",
+    "geojson_feature_limit_reached",
+    "geojson_segments_truncated",
+    "tile_zoom_grid_budget_capped",
+    "tile_max_tiles_capped",
+    "frame_jpg_export_failed",
+    "curve_geometry_unresolved",
+    "overlay_alignment_failed",
+    "dwg_version_upgrade",
+    "dwg_omitted_custom_records",
+    "dxf_proxy_format_substitutions",
+    "dxf_version_upgrade",
+    "dxf_omitted_custom_records",
+    "dwg_write_diagnostics",
+    "writeback_xref_resolution_changed",
+    "writeback_metadata_changed",
+    "empty_drawing",
+    "hypothesis_cap_reached",
+    "canonical_invalid_clip_parent",
+    "canonical_unresolved_clip",
+    "output_too_large",
+    "max_files_truncated",
+    "project_graph_limit_reached",
+    "unclassified",
 ];
 
 /// 收集目录下全部 .rs 文件（递归，按路径排序）。
@@ -96,7 +195,7 @@ fn families_are_closed() {
 
 #[test]
 fn frozen_v1_is_prefix_of_all() {
-    assert_eq!(REASON_CODES_VERSION, 1);
+    assert!(REASON_CODES_VERSION >= 1);
     assert_eq!(FROZEN_V1.len(), 92);
     assert!(ALL.len() >= 92, "{}", ALL.len());
     assert!(ALL.len() >= FROZEN_V1.len());
@@ -104,6 +203,27 @@ fn frozen_v1_is_prefix_of_all() {
         assert_eq!(ALL[i].as_str(), *frozen, "position {i}");
     }
     assert_eq!(FROZEN_V1[FROZEN_V1.len() - 4..], RESERVED);
+}
+
+#[test]
+fn frozen_v1_matches_independent_snapshot() {
+    assert_eq!(FROZEN_V1.len(), FROZEN_V1_EXPECTED.len());
+    for (i, expected) in FROZEN_V1_EXPECTED.iter().enumerate() {
+        assert_eq!(FROZEN_V1[i], *expected, "position {i}");
+    }
+}
+
+#[test]
+fn version_bumps_when_codes_are_appended() {
+    // 只有 v1 的码时版本为 1；在 ALL 末尾追加码而不递增 REASON_CODES_VERSION 时失败
+    assert_eq!(
+        ALL.len() == FROZEN_V1.len(),
+        REASON_CODES_VERSION == 1,
+        "ALL has {} codes, FROZEN_V1 has {}, REASON_CODES_VERSION is {}",
+        ALL.len(),
+        FROZEN_V1.len(),
+        REASON_CODES_VERSION
+    );
 }
 
 #[test]
