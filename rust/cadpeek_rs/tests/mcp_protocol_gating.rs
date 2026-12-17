@@ -2,7 +2,8 @@
 //! MCP 协议版本协商与 outputSchema / structuredContent 门控 —— MCP 黑盒测试（子进程 `maiyulao-cad mcp`）。
 //! 契约：initialize 协商出的版本保存在会话中；只有协商到 2025-06-18 或 2025-11-25 时，tools/list 才给
 //! 7 个核心工具附带 outputSchema（等于 cad_plugin_api 的 core_output_schema），legacy 工具始终不带；
-//! 不发 initialize、协商 2024-11-05、请求未知版本（回落 2024-11-05）时都不带。
+//! 不发 initialize、协商 2024-11-05、请求缺失或畸形版本（如 2026-99-99，回落 2024-11-05）时都不带；
+//! 形如 YYYY-MM-DD 的未知日期协商为不晚于它的最新支持版本。
 //! tools/call 在准入时快照会话当时的协商版本：快照为 2025-06-18 及以上时，核心工具的成功结果附带
 //! structuredContent，其原始 JSON 文本与 content[0].text 逐字节相同；isError 结果、legacy 工具、
 //! 2024-11-05 与未 initialize 的会话都不带；之后再次 initialize 不改变已准入调用的快照。
@@ -228,8 +229,9 @@ fn text_block(result: &Map<String, Value>) -> &str {
         .expect("result.content[0].text is a string")
 }
 
-/// core profile 下五种会话：不发 initialize、2024-11-05、2025-06-18、2025-11-25、未知版本 2026-99-99
-/// （initialize 回 2024-11-05）；7 个核心工具都带 outputSchema 当且仅当协商到 2025-06-18 或 2025-11-25。
+/// core profile 下七种会话：不发 initialize、2024-11-05、2025-06-18、2025-11-25、畸形版本 2026-99-99
+/// （initialize 回 2024-11-05），以及未知日期 2026-06-30（协商为不晚于它的最新支持版本 2025-11-25）与
+/// 2025-03-26（协商为 2024-11-05）；7 个核心工具都带 outputSchema 当且仅当协商到 2025-06-18 或 2025-11-25。
 /// full profile 协商 2025-06-18 时，7 个核心工具带 outputSchema，10 个 legacy 工具不带
 #[test]
 fn tools_list_output_schema_follows_negotiated_version() {
@@ -239,6 +241,8 @@ fn tools_list_output_schema_follows_negotiated_version() {
         (Some("2025-06-18"), Some("2025-06-18"), true),
         (Some("2025-11-25"), Some("2025-11-25"), true),
         (Some("2026-99-99"), Some("2024-11-05"), false),
+        (Some("2026-06-30"), Some("2025-11-25"), true),
+        (Some("2025-03-26"), Some("2024-11-05"), false),
     ] {
         let lines = mcp_session(None, &[], &tools_list_requests(requested));
         if let Some(expected) = negotiated {

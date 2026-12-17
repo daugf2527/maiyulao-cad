@@ -73,12 +73,17 @@ impl McpProtocol {
         }
     }
 
-    /// Exact match against [`Self::SUPPORTED`]; an unknown or missing version falls back to
-    /// the default revision.
+    /// The newest supported revision not later than a YYYY-MM-DD request; a missing or
+    /// malformed version, or a date before every supported revision, gets the default.
     pub fn negotiate(requested: Option<&str>) -> McpProtocol {
+        let Some(date) = requested.filter(|v| is_revision_date(v)) else {
+            return Self::default();
+        };
+        // YYYY-MM-DD strings sort lexicographically in date order.
         Self::SUPPORTED
             .into_iter()
-            .find(|p| Some(p.as_str()) == requested)
+            .rev()
+            .find(|p| p.as_str() <= date)
             .unwrap_or_default()
     }
 
@@ -87,6 +92,23 @@ impl McpProtocol {
     pub fn structured(self) -> bool {
         self >= McpProtocol::V2025_06_18 && structured_output_enabled()
     }
+}
+
+/// Whether `v` is a protocol revision date: exactly `YYYY-MM-DD` in ASCII digits, month
+/// 01-12 and day 01-31 (days are not checked against the month).
+fn is_revision_date(v: &str) -> bool {
+    let b = v.as_bytes();
+    // The two ASCII digits at `at` as a number.
+    let two = |at: usize| match (b[at], b[at + 1]) {
+        (h @ b'0'..=b'9', l @ b'0'..=b'9') => Some(u32::from(h - b'0') * 10 + u32::from(l - b'0')),
+        _ => None,
+    };
+    b.len() == 10
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && two(5).is_some_and(|month| (1..=12).contains(&month))
+        && two(8).is_some_and(|day| (1..=31).contains(&day))
 }
 
 /// `CADPEEK_MCP_STRUCTURED=0` (surrounding whitespace ignored) turns structured output off;
@@ -653,6 +675,16 @@ fn check_call(params: Option<&Value>) -> Result<(&str, Option<&Value>), &'static
     Ok((tool_name, p.get("arguments")))
 }
 
+/// The `params.uri` string of `resources/read`. Params that are missing or not an object,
+/// and a missing or null `uri`, are "missing"; a `uri` of any other type is not a string.
+fn resource_uri(params: Option<&Value>) -> Result<&str, &'static str> {
+    match params.and_then(Value::as_object).and_then(|p| p.get("uri")) {
+        None | Some(Value::Null) => Err("Invalid params: missing resource 'uri'"),
+        Some(Value::String(uri)) => Ok(uri),
+        Some(_) => Err("Invalid params: resource 'uri' must be a string"),
+    }
+}
+
 fn is_known_mcp_tool(name: &str) -> bool {
     matches!(
         name,
@@ -708,8 +740,9 @@ fn handle_tools_call(
 }
 
 /// `resources/read`: runs the tool call a template URI names, like `tools/call`, and answers
-/// with the same JSON text. An unknown URI or a target the template does not read is
-/// JSON-RPC -32002; `None` when the request was cancelled or met in-flight contention.
+/// with the same JSON text. A missing or non-string `params.uri` is JSON-RPC -32602; an
+/// unknown URI or a target the template does not read is -32002; `None` when the request
+/// was cancelled or met in-flight contention.
 /// `protocol` is the session's: a suggested narrower `tools/call` is sized for it.
 fn handle_resources_read(
     id: &Value,
@@ -717,13 +750,15 @@ fn handle_resources_read(
     budget: &Arc<output::Budget>,
     protocol: McpProtocol,
 ) -> Option<(String, Option<output::Permit>)> {
-    let uri = params.and_then(|p| p.get("uri"));
-    let read = uri.and_then(Value::as_str).and_then(|uri| {
-        let (template, args) = resources::parse_uri(uri)?;
-        resources::target_allowed(template, &args).then_some((uri, template, args))
+    let uri = match resource_uri(params) {
+        Ok(uri) => uri,
+        Err(message) => return Some((jsonrpc_error(id.clone(), -32602, message), None)),
+    };
+    let read = resources::parse_uri(uri).and_then(|(template, args)| {
+        resources::target_allowed(template, &args).then_some((template, args))
     });
-    let Some((uri, template, args)) = read else {
-        let not_found = output::resource_not_found(id, uri.unwrap_or(&Value::Null));
+    let Some((template, args)) = read else {
+        let not_found = output::resource_not_found(id, &json!(uri));
         return Some((not_found.to_string(), None));
     };
     let result = run_tool(template.tool, &args)?;
@@ -2969,13 +3004,30 @@ mod tests {
         let missing = format!("maiyulao-cad://measure/{tmp_path}/missing.dwg");
         // Compared as text with the temporary directory masked.
         let masked = |v: &Value| v.to_string().replace(tmp_path, "<tmp>");
-        for (id, uri) in [(4, json!(missing)), (5, json!("maiyulao-cad://render//tmp/a.dwg")), (6, json!(7))] {
+        for (id, uri) in [(4, json!(missing)), (5, json!("maiyulao-cad://render//tmp/a.dwg"))] {
             let read = answer(json!({"jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":uri}}));
             let expected = json!({"jsonrpc":"2.0","id":id,"error":{
                 "code":-32002,"message":"Resource not found","data":{"uri":uri}
             }});
             assert_eq!(masked(&read), masked(&expected));
         }
+        // A URI that is not a string is invalid params, not an unknown resource.
+        let read = answer(json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":7}}));
+        let expected = json!({"jsonrpc":"2.0","id":6,"error":{
+            "code":-32602,"message":"Invalid params: resource 'uri' must be a string"
+        }});
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn resource_uri_rejects_missing_and_non_string() {
+        let missing = Err("Invalid params: missing resource 'uri'");
+        for params in [None, Some(json!({})), Some(json!({"uri": null})), Some(json!(5))] {
+            assert_eq!(resource_uri(params.as_ref()), missing, "{params:?}");
+        }
+        let not_string = Err("Invalid params: resource 'uri' must be a string");
+        assert_eq!(resource_uri(Some(&json!({"uri": 5}))), not_string);
+        assert_eq!(resource_uri(Some(&json!({"uri": "x"}))), Ok("x"));
     }
 
     #[test]
@@ -3140,6 +3192,17 @@ mod tests {
             (Some(" 2025-06-18"), McpProtocol::V2024_11_05),
             (Some(""), McpProtocol::V2024_11_05),
             (None, McpProtocol::V2024_11_05),
+            // An unknown date gets the newest revision not later than it.
+            (Some("2026-06-30"), McpProtocol::V2025_11_25),
+            (Some("2025-12-31"), McpProtocol::V2025_11_25),
+            (Some("2025-07-01"), McpProtocol::V2025_06_18),
+            (Some("2025-03-26"), McpProtocol::V2024_11_05),
+            (Some("1999-01-01"), McpProtocol::V2024_11_05),
+            // Not a YYYY-MM-DD date: malformed, so the default.
+            (Some("2025-13-01"), McpProtocol::V2024_11_05),
+            (Some("2025-06-32"), McpProtocol::V2024_11_05),
+            (Some("2026-6-30"), McpProtocol::V2024_11_05),
+            (Some("2025-06-18T00:00:00Z"), McpProtocol::V2024_11_05),
         ] {
             assert_eq!(McpProtocol::negotiate(requested), expected, "{requested:?}");
         }

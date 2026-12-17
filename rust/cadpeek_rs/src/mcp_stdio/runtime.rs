@@ -322,9 +322,12 @@ impl Server {
                     }
                 } else {
                     // Only the URI is checked here; the worker checks the target on disk.
-                    let uri = req.pointer("/params/uri");
-                    if uri.and_then(Value::as_str).and_then(resources::parse_uri).is_none() {
-                        let not_found = output::resource_not_found(id, uri.unwrap_or(&Value::Null));
+                    let uri = match resource_uri(req.get("params")) {
+                        Ok(uri) => uri,
+                        Err(message) => return Some(jsonrpc_error(id.clone(), -32602, message)),
+                    };
+                    if resources::parse_uri(uri).is_none() {
+                        let not_found = output::resource_not_found(id, &json!(uri));
                         return Some(not_found.to_string());
                     }
                 }
@@ -729,6 +732,7 @@ mod tests {
         for (request, expected, protocol) in [
             ("2025-11-25", "2025-11-25", McpProtocol::V2025_11_25),
             ("2026-99-99", MCP_PROTOCOL_VERSION, McpProtocol::V2024_11_05),
+            ("2026-06-30", "2025-11-25", McpProtocol::V2025_11_25),
         ] {
             let msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":request}});
             let result = service.route(msg.to_string(), Newline, "core").unwrap();
@@ -836,8 +840,6 @@ mod tests {
         for (id, uri) in [
             (2, json!("maiyulao-cad://measure/a.dwg")),
             (3, json!("maiyulao-cad://render//tmp/a.dwg")),
-            (4, json!(5)),
-            (5, Value::Null),
         ] {
             let frame: Value = serde_json::from_str(&read(json!(id), uri.clone()).unwrap()).unwrap();
             assert_eq!(
@@ -847,6 +849,18 @@ mod tests {
                 }})
             );
         }
+        // So are invalid params: a URI that is missing, null or not a string.
+        let invalid_params = |id: u64, message: &str| {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":message}})
+        };
+        let frame: Value = serde_json::from_str(&read(json!(4), json!(5)).unwrap()).unwrap();
+        assert_eq!(frame, invalid_params(4, "Invalid params: resource 'uri' must be a string"));
+        let frame: Value = serde_json::from_str(&read(json!(5), Value::Null).unwrap()).unwrap();
+        assert_eq!(frame, invalid_params(5, "Invalid params: missing resource 'uri'"));
+        let msg = json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{}});
+        let frame: Value =
+            serde_json::from_str(&service.route(msg.to_string(), Newline, "core").unwrap()).unwrap();
+        assert_eq!(frame, invalid_params(6, "Invalid params: missing resource 'uri'"));
         let invalid: Value =
             serde_json::from_str(&read(Value::Null, json!("maiyulao-cad://measure//tmp/a.dwg")).unwrap())
                 .unwrap();

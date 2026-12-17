@@ -5,7 +5,8 @@
 //! render 与 annotate 会写文件，没有资源形式，doctor 与 schema 不是 MCP 工具，也不是资源。
 //! resources/read 与 tools/call 一样进入 worker 队列执行（共用准入、取消与单条结果上限），返回
 //! contents:[{uri, mimeType, text}]：uri 原样回显，text 与同参数 tools/call 的 content[0].text 逐字节相同，
-//! 不附 structuredContent。未知或非法 URI、模板不接受的目标（目录的 inspect、目录或 .dst 的 audit、
+//! 不附 structuredContent。缺少 params.uri、uri 为 null 或不是字符串回 -32602 Invalid params（error 不带 data）；
+//! 字符串形式的未知或非法 URI、模板不接受的目标（目录的 inspect、目录或 .dst 的 audit、
 //! 文件的 audit-project）与文件不存在回 -32002 Resource not found（data.uri 回显）；其他工具错误回 -32603，
 //! data.error 为工具错误体。
 //! prompts/list 按固定顺序返回 6 个流程指引（read-drawing、check-project、edit-and-verify、measure-quantities、
@@ -627,6 +628,38 @@ fn resources_read_errors() {
 
     let resp = session.call(json!({"jsonrpc": "2.0", "id": 200, "method": "completion/complete", "params": {}}));
     assert_eq!(error_of(&resp, "completion/complete")["code"], -32601);
+    assert!(session.finish().is_empty(), "unexpected extra MCP output");
+}
+
+/// 畸形参数：同一会话依次发无 params、params 为 {}、{"uri": null}、{"uri": 5} 的 resources/read，都回 -32602
+/// Invalid params 且 error 不带 data（前三条为缺少 uri，第四条为 uri 不是字符串）；随后字符串形式的未知 URI
+/// 仍回 -32002（data.uri 回显），ping 结果为 {}，会话正常结束、没有多余输出
+#[test]
+fn resources_read_rejects_malformed_params() {
+    let missing = "Invalid params: missing resource 'uri'";
+    let not_string = "Invalid params: resource 'uri' must be a string";
+    let malformed = [
+        (1u64, None, missing),
+        (2, Some(json!({})), missing),
+        (3, Some(json!({"uri": null})), missing),
+        (4, Some(json!({"uri": 5})), not_string),
+    ];
+    let mut session = McpSession::spawn(&[]);
+    for (id, params, message) in malformed {
+        let tag = params.as_ref().map_or("no params".to_owned(), Value::to_string);
+        let mut req = json!({"jsonrpc": "2.0", "id": id, "method": "resources/read"});
+        if let Some(params) = params {
+            req.as_object_mut().expect("request is an object").insert("params".into(), params);
+        }
+        let resp = session.call(req);
+        assert_eq!(error_of(&resp, &tag), &json!({"code": -32602, "message": message}), "{tag}");
+    }
+    let uri = "maiyulao-cad://stats/a.dwg";
+    let resp = session.call(read_request(5, uri));
+    let expected = json!({"code": -32002, "message": "Resource not found", "data": {"uri": uri}});
+    assert_eq!(error_of(&resp, uri), &expected, "{uri}");
+    let resp = session.call(json!({"jsonrpc": "2.0", "id": 6, "method": "ping"}));
+    assert_eq!(result_of(&resp, "ping"), &json!({}), "ping");
     assert!(session.finish().is_empty(), "unexpected extra MCP output");
 }
 
