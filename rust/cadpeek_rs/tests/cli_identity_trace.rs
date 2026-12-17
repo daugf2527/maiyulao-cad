@@ -813,6 +813,85 @@ fn measure_cache_uses_pipeline_doc_id() {
     assert_single_derivation("cli synthetic measure (cache, first)", &summaries[0], "measure", "cli");
 }
 
+/// 目录树中每个文件的相对路径与内容
+fn file_tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read dir {}: {e}", dir.display())) {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                files.insert(path.strip_prefix(root).expect("entry under root").to_path_buf(), bytes);
+            }
+        }
+    }
+    files
+}
+
+/// measure 磁盘缓存跟随外参子图的内容：合成闭包首次 measure 写入缓存（measure.disk {"hit": false}）；
+/// 改写 child.dxf（追加一条 LINE）后 doc_id 变为另一个 v2 身份且等于改写后 query 的 doc_id，measure 未命中并写入；
+/// 再运行一次命中，stdout 与改写后首次逐字节相同；还原 child.dxf 后 doc_id 与 stdout 都与首次逐字节相同。
+/// 缓存以有限个槽位存放条目，新条目可能落在首次条目的槽位上并替换它：改写后的两次运行之后，首次运行后的缓存
+/// 文件全部逐字节不变时，还原后必须命中；否则首次条目已被替换，还原后必须未命中（重新写入）
+#[test]
+fn measure_cache_follows_xref_child_edits() {
+    let tmp = hermetic_tempdir();
+    let host = write_r12_closure(&tmp.path().join("synthetic"));
+    let file = path_str(&host);
+    let child = host.with_file_name("child.dxf");
+    let original = std::fs::read(&child).expect("read child.dxf");
+    let tail = "0\nENDSEC\n0\nEOF\n";
+    let text = std::str::from_utf8(&original).expect("child.dxf is ASCII");
+    assert!(text.ends_with(tail), "child.dxf ends with ENDSEC and EOF");
+    let edited = text.replacen(
+        tail,
+        &dxf(&[
+            "0", "LINE", "8", "0", "10", "0", "20", "30", "30", "0", "11", "100", "21", "30", "31", "0",
+            "0", "ENDSEC", "0", "EOF",
+        ]),
+        1,
+    );
+    let cache = private_cache_dir(tmp.path());
+    let env = [("CADPEEK_MEASURE_CACHE_DIR", cache.as_path())];
+    let mut runs = 0;
+    // 每次运行写一个新 trace 文件；返回 (stdout, measure.disk 记录, doc_id)
+    let mut measure = |label: &str| -> (Vec<u8>, Vec<Value>, String) {
+        runs += 1;
+        let trace = tmp.path().join(format!("trace-measure-{runs}.jsonl"));
+        let stdout = traced_cli_stdout(&["measure", file, "--json"], &trace, &env);
+        let doc_id = doc_id_string(label, &parse_json(label, &stdout));
+        (stdout, read_nodes(&trace, "measure.disk"), doc_id)
+    };
+
+    let (first, disk, original_id) = measure("measure");
+    assert_eq!(disk, [json!({"hit": false})], "the first run stores an entry");
+    assert!(is_v2_doc_id(&original_id), "closure doc_id is not a v2 identity: {original_id}");
+    let stored = file_tree(&cache);
+
+    std::fs::write(&child, &edited).expect("rewrite child.dxf");
+    let (changed, disk, edited_id) = measure("measure after the child edit");
+    assert_eq!(disk, [json!({"hit": false})], "a child edit must miss the cache");
+    assert!(is_v2_doc_id(&edited_id), "edited closure doc_id is not a v2 identity: {edited_id}");
+    assert_ne!(edited_id, original_id, "the child edit did not change doc_id");
+    let query = cli_json(&["query", file, "--limit", "1", "--json"], true);
+    assert_eq!(edited_id, doc_id_string("query after the child edit", &query), "measure doc_id != query doc_id");
+    let (again, disk, again_id) = measure("measure again after the child edit");
+    assert_eq!(disk, [json!({"hit": true})], "the edited closure hits its own entry");
+    assert_eq!(again_id, edited_id);
+    assert!(again == changed, "cached stdout differs from the run that stored it");
+
+    let current = file_tree(&cache);
+    let survived = stored.iter().all(|(path, bytes)| current.get(path) == Some(bytes));
+    std::fs::write(&child, &original).expect("restore child.dxf");
+    let (reverted, disk, reverted_id) = measure("measure after the revert");
+    assert_eq!(disk, [json!({"hit": survived})], "revert: the first entry survived = {survived}");
+    assert_eq!(reverted_id, original_id, "the revert did not restore doc_id");
+    assert!(reverted == first, "stdout after the revert differs from the first run");
+}
+
 /// 不动点：CLI 与 MCP 的 query（普通、with_axes、--source、目录）与 measure（单布局、--layout all、loops）
 /// 最终响应各复制一份，以响应自身的 doc_id 再调用一次 attach_agent_fields，序列化逐字节不变，且 doc_id 紧跟 ok；
 /// 目录模式根 doc_id 为 null
