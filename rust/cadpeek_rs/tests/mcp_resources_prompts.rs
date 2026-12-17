@@ -484,10 +484,61 @@ fn resource_templates_map_to_core_tools() {
     assert!(session.finish().is_empty(), "unexpected extra MCP output");
 }
 
+/// 同一会话先 resources/read（id）再同参数 tools/call（id + 1）：tools/call 成功，structuredContent 的有无等于
+/// structured（协商 2025-06-18 时核心工具附带，2024-11-05 时不附带）；resources/read 的 result 只有 contents，contents
+/// 恰 1 项且键序 uri、mimeType、text，uri 原样回显，mimeType 为 application/json，text 与 tools/call 成功结果的
+/// content[0].text 字符串相等。返回该 text
+fn assert_read_matches_call(
+    session: &mut McpSession,
+    id: u64,
+    (uri, tool, arguments): (&str, &str, &Value),
+    structured: bool,
+    tag: &str,
+) -> String {
+    let read = session.call(read_request(id, uri));
+    let call = session.call(json!({
+        "jsonrpc": "2.0",
+        "id": id + 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments}
+    }));
+    let called = result_of(&call, tag);
+    assert_eq!(called.get("isError"), Some(&json!(false)), "{tag}: tools/call failed");
+    assert_eq!(
+        called.get("structuredContent").is_some(),
+        structured,
+        "{tag}: tools/call structuredContent presence"
+    );
+    let tool_text = called
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{tag}: tools/call content[0].text is not a string"));
+
+    let result = result_of(&read, tag);
+    assert_eq!(keys(result), ["contents"], "{tag}: resources/read result");
+    let contents = result["contents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{tag}: contents is not an array"));
+    assert_eq!(contents.len(), 1, "{tag}: contents length");
+    let content = &contents[0];
+    assert_eq!(keys(content), ["uri", "mimeType", "text"], "{tag}: contents[0] keys");
+    assert!(content["uri"] == json!(uri), "{tag}: contents[0].uri does not echo the request URI");
+    assert_eq!(content["mimeType"], "application/json", "{tag}");
+    let text = content["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{tag}: contents[0].text is not a string"));
+    assert!(
+        text == tool_text,
+        "{tag}: resources/read text ({} bytes) differs from tools/call content[0].text ({} bytes) at byte {:?}",
+        text.len(),
+        tool_text.len(),
+        text.bytes().zip(tool_text.bytes()).position(|(a, b)| a != b)
+    );
+    text.to_owned()
+}
+
 /// 2025-06-18 会话（核心工具的 tools/call 附带 structuredContent，资源不附带）：6 个模板各读一次
-/// （query-texts 读 offset 0 与 5），与同参数 tools/call 比较——result 只有 contents，contents 恰 1 项且键序
-/// uri、mimeType、text，uri 原样回显，mimeType 为 application/json，text 与 tools/call 成功结果的
-/// content[0].text 字符串相等
+/// （query-texts 读 offset 0 与 5），与同参数 tools/call 比较（见 assert_read_matches_call）
 #[test]
 fn resources_read_matches_tools_call_bytes() {
     let tmp = hermetic_tempdir();
@@ -529,43 +580,77 @@ fn resources_read_matches_tools_call_bytes() {
     session.initialize("2025-06-18");
     for (i, (uri, tool, arguments)) in (0u64..).zip(&cases) {
         let tag = masked(&json!(uri), dir).to_string();
-        let read = session.call(read_request(2 * i + 1, uri));
-        let call = session.call(json!({
-            "jsonrpc": "2.0",
-            "id": 2 * i + 2,
-            "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments}
-        }));
-        let called = result_of(&call, &tag);
-        assert_eq!(called.get("isError"), Some(&json!(false)), "{tag}: tools/call failed");
-        assert!(called.get("structuredContent").is_some(), "{tag}: tools/call lacks structuredContent");
-        let tool_text = called
-            .pointer("/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| panic!("{tag}: tools/call content[0].text is not a string"));
-
-        let result = result_of(&read, &tag);
-        assert_eq!(keys(result), ["contents"], "{tag}: resources/read result");
-        let contents = result["contents"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{tag}: contents is not an array"));
-        assert_eq!(contents.len(), 1, "{tag}: contents length");
-        let content = &contents[0];
-        assert_eq!(keys(content), ["uri", "mimeType", "text"], "{tag}: contents[0] keys");
-        assert!(content["uri"] == json!(uri), "{tag}: contents[0].uri does not echo the request URI");
-        assert_eq!(content["mimeType"], "application/json", "{tag}");
-        let text = content["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{tag}: contents[0].text is not a string"));
-        assert!(
-            text == tool_text,
-            "{tag}: resources/read text ({} bytes) differs from tools/call content[0].text ({} bytes) at byte {:?}",
-            text.len(),
-            tool_text.len(),
-            text.bytes().zip(tool_text.bytes()).position(|(a, b)| a != b)
-        );
+        assert_read_matches_call(&mut session, 2 * i + 1, (uri, tool, arguments), true, &tag);
     }
     assert!(session.finish().is_empty(), "unexpected extra MCP output");
+}
+
+/// 路径含空格、#、%、?、+、;、中文与字面量 %41：目录 "dir with space#%?" 下放 "图纸 a+b;c.dwg"（lineweights.dwg
+/// 副本）、"a%41.dwg"（title_block-iso.dwg 副本）与诱饵 "aA.dwg"（sample_AC1015.dwg 副本：%2541 若被再解码一次，
+/// 读到的就是它）。URI 按模板展开规则编码：{+file} 保留字符原样、其余字节编码为 %XX，字面量 % 即 %25（a%41.dwg 发作
+/// a%2541.dwg）；diff 的 file_a 为 {var} 展开，保留字符（含 /）也编码。2024-11-05 与 2025-06-18 两个会话中，两个
+/// 特殊文件各读 inspect、query-texts、measure、audit，两者互为 file_a / file_b 各读一次 diff，另读诱饵的 inspect：
+/// 都与同参数 tools/call 一致（见 assert_read_matches_call）；a%41.dwg 与诱饵的 inspect 文本中 doc_id 为不同的字符串
+#[test]
+fn resources_read_matches_tools_call_for_special_paths() {
+    let tmp = hermetic_tempdir();
+    let odd_dir = tmp.path().join("dir with space#%?");
+    std::fs::create_dir(&odd_dir).expect("create the special-character directory");
+    let place = |rel: &str, name: &str| -> PathBuf {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/public_dwgs")
+            .join(rel);
+        let dst = odd_dir.join(name);
+        std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("stage {rel} as {name}: {e}"));
+        dst
+    };
+    let odd = place("lineweights.dwg", "图纸 a+b;c.dwg");
+    let literal = place("title_block-iso.dwg", "a%41.dwg");
+    let decoy = place("sample_AC1015.dwg", "aA.dwg");
+    let (odd, literal, decoy) = (path_str(&odd), path_str(&literal), path_str(&decoy));
+
+    let mut cases = Vec::new();
+    for file in [odd, literal] {
+        let plus = encode(file, true);
+        cases.push((format!("maiyulao-cad://inspect/{plus}"), "cad_inspect", json!({"file": file})));
+        cases.push((
+            format!("maiyulao-cad://query/texts/0/{plus}"),
+            "cad_query",
+            json!({"file": file, "types": "ANY_TEXT", "offset": 0}),
+        ));
+        cases.push((format!("maiyulao-cad://measure/{plus}"), "cad_measure", json!({"file": file})));
+        cases.push((format!("maiyulao-cad://audit/{plus}"), "cad_audit", json!({"file": file})));
+    }
+    for (file_a, file_b) in [(odd, literal), (literal, odd)] {
+        cases.push((
+            format!("maiyulao-cad://diff/{}/{}", encode(file_a, false), encode(file_b, true)),
+            "cad_diff",
+            json!({"file_a": file_a, "file_b": file_b}),
+        ));
+    }
+    cases.push((format!("maiyulao-cad://inspect/{}", encode(decoy, true)), "cad_inspect", json!({"file": decoy})));
+    let sent = format!("{}/a%2541.dwg", encode(path_str(&odd_dir), true));
+    assert!(cases[4].0.ends_with(&sent), "a%41.dwg is sent as a%2541.dwg");
+
+    for (protocol, structured) in [("2024-11-05", false), ("2025-06-18", true)] {
+        let mut session = McpSession::spawn(&[]);
+        session.initialize(protocol);
+        let mut texts = Vec::new();
+        for (i, (uri, tool, arguments)) in (0u64..).zip(&cases) {
+            let tag = format!("{protocol} {}", masked(&json!(uri), tmp.path()));
+            texts.push(assert_read_matches_call(&mut session, 2 * i + 1, (uri, tool, arguments), structured, &tag));
+        }
+        assert!(session.finish().is_empty(), "{protocol}: unexpected extra MCP output");
+        let doc_id = |text: &str| -> Value {
+            let value: Value = serde_json::from_str(text).expect("inspect text is JSON");
+            assert!(value.get("doc_id").is_some_and(Value::is_string), "{protocol}: inspect doc_id is not a string");
+            value["doc_id"].clone()
+        };
+        assert!(
+            doc_id(&texts[4]) != doc_id(&texts[texts.len() - 1]),
+            "{protocol}: a%41.dwg and the decoy aA.dwg have the same doc_id"
+        );
+    }
 }
 
 /// 未知前缀（含 render、annotate）、其他 scheme、相对路径、非法 offset、目录的 inspect（含末尾带空格的目录路径）、

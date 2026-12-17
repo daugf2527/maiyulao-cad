@@ -306,4 +306,39 @@ mod tests {
             assert!(description.contains("%25"), "{description}");
         }
     }
+
+    #[test]
+    fn literal_percent_is_sent_as_25() {
+        // Paths are decoded exactly once: a%41.dwg goes out as a%2541.dwg and comes back as
+        // a%41.dwg, while a bare %41 is the letter A.
+        let dir = std::env::temp_dir();
+        let literal = dir.join("a%41.dwg");
+        let literal = literal.to_str().expect("UTF-8 temp path");
+        let letter = dir.join("aA.dwg");
+        let letter = letter.to_str().expect("UTF-8 temp path");
+        let (plus, simple) = (encode(literal, RESERVED), encode(literal, b""));
+        let bare = |sent: &str| {
+            let head = sent.strip_suffix("a%2541.dwg").expect("the literal % is sent as %25");
+            format!("{head}a%41.dwg")
+        };
+        let cases = [
+            (format!("maiyulao-cad://inspect/{plus}"), json!({"file": literal})),
+            (format!("maiyulao-cad://inspect/{}", bare(&plus)), json!({"file": letter})),
+            (
+                format!("maiyulao-cad://query/texts/0/{plus}"),
+                json!({"file": literal, "types": "ANY_TEXT", "offset": 0}),
+            ),
+            (
+                format!("maiyulao-cad://diff/{simple}/{plus}"),
+                json!({"file_a": literal, "file_b": literal}),
+            ),
+            (
+                format!("maiyulao-cad://diff/{}/{}", bare(&simple), bare(&plus)),
+                json!({"file_a": letter, "file_b": letter}),
+            ),
+        ];
+        for (uri, args) in &cases {
+            assert_eq!(parsed(uri).1, args.to_string(), "{uri}");
+        }
+    }
 }
