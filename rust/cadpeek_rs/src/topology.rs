@@ -1087,7 +1087,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     } else {
         crate::dim_audit::run_dim_geom_audit(
             &dim_geom_records,
-            &scene.entities,
+            &scene,
             &raw_layout,
             norm_bbox,
             &scale_ctx,

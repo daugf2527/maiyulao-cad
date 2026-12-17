@@ -1,10 +1,11 @@
 //! Pure-Rust, scale-adaptive geometric dimension auditing:
 //! 1. **Anchor Snap Audit (`dim_anchor_anomalies`)**: detects linear/aligned dimension
 //!    definition points (`defpoint1` / `defpoint2`) that fail to snap onto any constraining
-//!    geometric datum (vertex, endpoint, circle/arc extreme, or transverse curve edge) either
-//!    directly or along the dimension's extension-line projection corridor. Crucially, segments
-//!    parallel to the measurement axis `u` do NOT constrain position along `u`, catching anchors
-//!    that slide inside a wall or float in empty space even when no text override exists.
+//!    geometric datum (vertex, endpoint, analytic circle/arc/ellipse extreme, or transverse
+//!    curve edge) either directly or along the dimension's extension-line projection corridor.
+//!    Crucially, segments parallel to the measurement axis `u` do NOT constrain position along
+//!    `u`, catching anchors that slide inside a wall or float in empty space even when no text
+//!    override exists.
 //! 2. **Dimension Chain Closure Audit (`dim_chain_anomalies`)**: identifies collinear sub-dimension
 //!    chains enclosed by a parallel overall/total dimension on the same axis and flags internal or
 //!    boundary gaps (undimensioned spans), overlaps, and displayed-sum vs total mismatches.
@@ -13,14 +14,17 @@
 //! - Domain-agnostic and zero-lexicon (no CJK literals, no vendor tokens, no `domains::` imports).
 //! - Scale-adaptive across micro-precision, millimeter, meter, and GIS coordinate regimes via
 //!   `cad_kernel::ScaleContext`.
-//! - `O(log N)` spatial queries via `rstar::RTree` over extracted vertices and curve segments.
+//! - Reuses `NormalizedScene::entity_rtree`, `crate::nearest_segment_point`, `crate::dist_pt_seg`,
+//!   and analytic `ProjectedArc` / `PolyCurveSeg` geometry directly without building parallel
+//!   spatial indices.
 
-use crate::scene_ir::SceneEntity;
+use crate::scene_ir::{NormalizedScene, PolyCurveSeg, SceneEntity};
+use crate::transform::ProjectedArc;
 use cad_kernel::{CadUnits, PhysicalMm, ScaleContext};
-use rstar::primitives::{GeomWithData, Rectangle};
-use rstar::{RTree, AABB};
+use rstar::AABB;
 use serde::Serialize;
 use std::collections::HashSet;
+use std::f64::consts::{PI, TAU};
 
 pub const MAX_DIM_ANCHOR_ANOMALIES: usize = 200;
 pub const MAX_DIM_CHAIN_ANOMALIES: usize = 100;
@@ -116,31 +120,11 @@ pub(crate) struct DimGeomAuditResult {
     pub chain_truncated: bool,
 }
 
-struct GeomSourceMeta {
-    handle: String,
-    layer: String,
-}
-
-#[derive(Clone, Copy)]
-struct IndexedVertex {
-    pt: [f64; 2],
-    meta_idx: usize,
-}
-
-#[derive(Clone, Copy)]
-struct IndexedSegment {
-    a: [f64; 2],
-    b: [f64; 2],
-    dir: [f64; 2],
-    len: f64,
-    meta_idx: usize,
-}
-
 #[derive(Clone, Copy)]
 struct DirectHit {
     euclid_dist: f64,
     delta_u: f64,
-    meta_idx: usize,
+    ent_idx: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -148,7 +132,29 @@ struct ExtHit {
     abs_du: f64,
     delta_u: f64,
     ext_offset: f64,
-    meta_idx: usize,
+    ent_idx: usize,
+}
+
+struct DirectQuery {
+    p: [f64; 2],
+    u: [f64; 2],
+    n: [f64; 2],
+    search_r: f64,
+    geom_eps: f64,
+    min_len_sq: f64,
+}
+
+struct ExtQuery {
+    p: [f64; 2],
+    u: [f64; 2],
+    n: [f64; 2],
+    ext_dir: [f64; 2],
+    t_min: f64,
+    t_max: f64,
+    margin_u_band: f64,
+    geom_eps: f64,
+    env_min: [f64; 2],
+    env_max: [f64; 2],
 }
 
 #[inline]
@@ -159,13 +165,6 @@ fn r2(v: f64) -> f64 {
 #[inline]
 fn round_coord(v: f64) -> f64 {
     ScaleContext::round_sig12(v)
-}
-
-#[inline]
-fn pt_to_seg_dist_and_foot(p: [f64; 2], seg: &IndexedSegment) -> (f64, [f64; 2]) {
-    let t = ((p[0] - seg.a[0]) * seg.dir[0] + (p[1] - seg.a[1]) * seg.dir[1]).clamp(0.0, seg.len);
-    let q = [seg.a[0] + t * seg.dir[0], seg.a[1] + t * seg.dir[1]];
-    ((p[0] - q[0]).hypot(p[1] - q[1]), q)
 }
 
 #[inline]
@@ -189,6 +188,635 @@ fn is_non_geom_entity_type(et: &str) -> bool {
 }
 
 #[inline]
+fn is_polygonal_entity_type(et: &str) -> bool {
+    matches!(
+        et,
+        "LINE" | "LWPOLYLINE" | "POLYLINE2D" | "POLYLINE" | "SOLID" | "3DFACE"
+    )
+}
+
+#[inline]
+fn is_auditable_geom_entity(
+    ent: &SceneEntity,
+    active_space: &str,
+    expanded_bbox: Option<[f64; 4]>,
+) -> bool {
+    if !ent.space.eq_ignore_ascii_case(active_space)
+        || ent.occluded_by_wipeout
+        || ent.nonplot_in_source
+        || ent.layer.eq_ignore_ascii_case("Defpoints")
+        || is_non_geom_entity_type(ent.etype.as_str())
+    {
+        return false;
+    }
+    if let Some(eb) = expanded_bbox {
+        if ent.bbox[2] < eb[0]
+            || ent.bbox[0] > eb[2]
+            || ent.bbox[3] < eb[1]
+            || ent.bbox[1] > eb[3]
+        {
+            return false;
+        }
+    }
+    if ent.etype == "POINT" {
+        return ent.bbox[0].is_finite()
+            && ent.bbox[1].is_finite()
+            && ent.bbox[2].is_finite()
+            && ent.bbox[3].is_finite();
+    }
+    ent.projected_arc.is_some()
+        || ent.curve_segments.as_deref().is_some_and(|s| !s.is_empty())
+        || ent.points.len() >= 2
+}
+
+#[inline]
+fn arc_contains_param(arc: &ProjectedArc, t: f64) -> bool {
+    if arc.full() {
+        return true;
+    }
+    let lo = arc.start + arc.sweep.min(0.0);
+    let span = arc.sweep.abs();
+    let dt = (t - lo).rem_euclid(TAU);
+    dt <= span + 1e-9 || (TAU - dt) <= 1e-9
+}
+
+#[inline]
+fn arc_tangent_dir(arc: &ProjectedArc, t: f64, geom_eps: f64) -> Option<[f64; 2]> {
+    let (s, c) = t.sin_cos();
+    let tx = -arc.u.0 * s + arc.v.0 * c;
+    let ty = -arc.u.1 * s + arc.v.1 * c;
+    let len = tx.hypot(ty);
+    if !len.is_finite() || len <= geom_eps {
+        return None;
+    }
+    Some([tx / len, ty / len])
+}
+
+/// Closest point on an analytic `ProjectedArc` to `p`, returning `(dist, foot, tangent_dir)`.
+fn closest_point_on_arc(
+    arc: &ProjectedArc,
+    p: [f64; 2],
+    geom_eps: f64,
+) -> Option<(f64, [f64; 2], Option<[f64; 2]>)> {
+    if !(arc.center.0.is_finite()
+        && arc.center.1.is_finite()
+        && arc.u.0.is_finite()
+        && arc.u.1.is_finite()
+        && arc.v.0.is_finite()
+        && arc.v.1.is_finite())
+    {
+        return None;
+    }
+    let span = arc.sweep.abs();
+    if !span.is_finite() || span <= 1e-12 {
+        return None;
+    }
+    let full = arc.full();
+    let lo = arc.start + arc.sweep.min(0.0);
+    let hi = lo + span;
+    let steps: usize = if full {
+        32
+    } else {
+        ((span / TAU * 32.0).ceil() as usize).clamp(8, 32)
+    };
+
+    let eval_d2 = |t: f64| -> (f64, [f64; 2]) {
+        let (x, y) = arc.point(t);
+        let dx = x - p[0];
+        let dy = y - p[1];
+        (dx * dx + dy * dy, [x, y])
+    };
+
+    let mut best_t = lo;
+    let (mut best_d2, mut best_pt) = eval_d2(lo);
+    let end_i = if full { steps } else { steps + 1 };
+    for i in 1..end_i {
+        let t = lo + span * (i as f64) / (steps as f64);
+        let (d2, pt) = eval_d2(t);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_t = t;
+            best_pt = pt;
+        }
+    }
+
+    // Safeguarded Newton refinement on f(t) = 0.5 * |P(t) - p|^2
+    for _ in 0..5 {
+        let (s, c) = best_t.sin_cos();
+        let rx = best_pt[0] - p[0];
+        let ry = best_pt[1] - p[1];
+        let dpx = -arc.u.0 * s + arc.v.0 * c;
+        let dpy = -arc.u.1 * s + arc.v.1 * c;
+        let ddpx = -arc.u.0 * c - arc.v.0 * s;
+        let ddpy = -arc.u.1 * c - arc.v.1 * s;
+        let grad = rx * dpx + ry * dpy;
+        let hess = dpx * dpx + dpy * dpy + rx * ddpx + ry * ddpy;
+        let scale_sq = (dpx * dpx + dpy * dpy).max(geom_eps * geom_eps);
+        if !grad.is_finite() || !hess.is_finite() || hess <= scale_sq * 1e-12 {
+            break;
+        }
+        let step = (grad / hess).clamp(-0.5, 0.5);
+        if step.abs() <= 1e-12 {
+            break;
+        }
+        let cand_t = if full {
+            best_t - step
+        } else {
+            (best_t - step).clamp(lo, hi)
+        };
+        let (cand_d2, cand_pt) = eval_d2(cand_t);
+        if cand_d2 < best_d2 {
+            best_d2 = cand_d2;
+            best_t = cand_t;
+            best_pt = cand_pt;
+        } else {
+            break;
+        }
+    }
+
+    if !best_d2.is_finite() {
+        return None;
+    }
+    let dir = arc_tangent_dir(arc, best_t, geom_eps);
+    Some((best_d2.sqrt(), best_pt, dir))
+}
+
+/// Emit analytic datum points of a `ProjectedArc`: optional center, open endpoints, and exact
+/// tangent/quadrant extremes along `u` and `n` for arbitrary dimension orientations.
+fn visit_arc_datum_points(
+    arc: &ProjectedArc,
+    include_center: bool,
+    u: [f64; 2],
+    n: [f64; 2],
+    geom_eps: f64,
+    mut f: impl FnMut([f64; 2]),
+) {
+    if !(arc.center.0.is_finite()
+        && arc.center.1.is_finite()
+        && arc.u.0.is_finite()
+        && arc.u.1.is_finite()
+        && arc.v.0.is_finite()
+        && arc.v.1.is_finite())
+    {
+        return;
+    }
+    if include_center {
+        f([arc.center.0, arc.center.1]);
+    }
+    if !arc.full() {
+        let p0 = arc.point(arc.start);
+        let p1 = arc.point(arc.start + arc.sweep);
+        if p0.0.is_finite() && p0.1.is_finite() {
+            f([p0.0, p0.1]);
+        }
+        if p1.0.is_finite() && p1.1.is_finite() {
+            f([p1.0, p1.1]);
+        }
+    }
+    for axis in [u, n] {
+        let a = arc.u.0 * axis[0] + arc.u.1 * axis[1];
+        let b = arc.v.0 * axis[0] + arc.v.1 * axis[1];
+        if a.hypot(b) <= geom_eps {
+            continue;
+        }
+        let t_ext = b.atan2(a);
+        for t in [t_ext, t_ext + PI] {
+            if arc_contains_param(arc, t) {
+                let pt = arc.point(t);
+                if pt.0.is_finite() && pt.1.is_finite() {
+                    f([pt.0, pt.1]);
+                }
+            }
+        }
+    }
+}
+
+/// Solve exact analytic intersections `du(t) == 0` between an extension ray and a `ProjectedArc`.
+fn visit_arc_ext_crossings(arc: &ProjectedArc, q: &ExtQuery, mut f: impl FnMut(f64)) {
+    let au = arc.u.0 * q.u[0] + arc.u.1 * q.u[1];
+    let av = arc.v.0 * q.u[0] + arc.v.1 * q.u[1];
+    let r_u = au.hypot(av);
+    if !r_u.is_finite() || r_u <= q.geom_eps {
+        return;
+    }
+    let c0 = (arc.center.0 - q.p[0]) * q.u[0] + (arc.center.1 - q.p[1]) * q.u[1];
+    let ratio = -c0 / r_u;
+    if !ratio.is_finite() || ratio.abs() > 1.0 {
+        return;
+    }
+    let phase = av.atan2(au);
+    let delta = ratio.clamp(-1.0, 1.0).acos();
+    for t in [phase - delta, phase + delta] {
+        if !arc_contains_param(arc, t) {
+            continue;
+        }
+        let Some(dir) = arc_tangent_dir(arc, t, q.geom_eps) else {
+            continue;
+        };
+        if (dir[0] * q.u[1] - dir[1] * q.u[0]).abs() < 0.25 {
+            continue;
+        }
+        let pt = arc.point(t);
+        if !(pt.0.is_finite() && pt.1.is_finite()) {
+            continue;
+        }
+        let tn = (pt.0 - q.p[0]) * q.ext_dir[0] + (pt.1 - q.p[1]) * q.ext_dir[1];
+        if tn >= q.t_min && tn <= q.t_max {
+            f(tn);
+        }
+    }
+}
+
+/// Shortest Euclidean distance from `p` to any curve/segment of `ent` within `band`.
+fn min_dist_to_entity(ent: &SceneEntity, p: [f64; 2], band: f64, geom_eps: f64) -> f64 {
+    if ent.etype == "POINT" {
+        return f64::INFINITY;
+    }
+    if let Some(arc) = ent.projected_arc.as_deref() {
+        return closest_point_on_arc(arc, p, geom_eps)
+            .map(|(d, _, _)| d)
+            .unwrap_or(f64::INFINITY);
+    }
+    let mut best = f64::INFINITY;
+    let check_seg = |a: [f64; 2], b: [f64; 2], best: &mut f64| {
+        if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
+            return;
+        }
+        if a[0].max(b[0]) < p[0] - band
+            || a[0].min(b[0]) > p[0] + band
+            || a[1].max(b[1]) < p[1] - band
+            || a[1].min(b[1]) > p[1] + band
+        {
+            return;
+        }
+        if (b[0] - a[0]).hypot(b[1] - a[1]) <= geom_eps {
+            return;
+        }
+        let d = crate::dist_pt_seg(p, a, b);
+        if d < *best {
+            *best = d;
+        }
+    };
+    if let Some(segs) = ent.curve_segments.as_deref() {
+        for &seg in segs {
+            match seg {
+                PolyCurveSeg::Line(a, b) | PolyCurveSeg::Shallow(_, [a, b]) => {
+                    check_seg(a, b, &mut best);
+                }
+                PolyCurveSeg::Arc(arc) => {
+                    if let Some((d, _, _)) = closest_point_on_arc(&arc, p, geom_eps) {
+                        if d < best {
+                            best = d;
+                        }
+                    }
+                }
+            }
+        }
+    } else if ent.points.len() >= 2 {
+        let n_seg = if ent.closed {
+            ent.points.len()
+        } else {
+            ent.points.len() - 1
+        };
+        for i in 0..n_seg {
+            let a = ent.points[i];
+            let b = ent.points[(i + 1) % ent.points.len()];
+            check_seg(a, b, &mut best);
+        }
+    }
+    best
+}
+
+#[inline]
+fn consider_direct_hit(d: f64, du: f64, ent_idx: usize, search_r: f64, best: &mut Option<DirectHit>) {
+    if d > search_r {
+        return;
+    }
+    let better = match *best {
+        None => true,
+        Some(prev) => {
+            d < prev.euclid_dist - 1e-12
+                || ((d - prev.euclid_dist).abs() <= 1e-12 && ent_idx < prev.ent_idx)
+        }
+    };
+    if better {
+        *best = Some(DirectHit {
+            euclid_dist: d,
+            delta_u: du,
+            ent_idx,
+        });
+    }
+}
+
+#[inline]
+fn consider_direct_pt(
+    pt: [f64; 2],
+    ent_idx: usize,
+    q: &DirectQuery,
+    best: &mut Option<DirectHit>,
+) {
+    if !(pt[0].is_finite() && pt[1].is_finite()) {
+        return;
+    }
+    let d = (pt[0] - q.p[0]).hypot(pt[1] - q.p[1]);
+    if d <= q.search_r {
+        let du = (pt[0] - q.p[0]) * q.u[0] + (pt[1] - q.p[1]) * q.u[1];
+        consider_direct_hit(d, du, ent_idx, q.search_r, best);
+    }
+}
+
+fn consider_direct_seg(
+    a: [f64; 2],
+    b: [f64; 2],
+    ent_idx: usize,
+    q: &DirectQuery,
+    best: &mut Option<DirectHit>,
+) {
+    if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
+        return;
+    }
+    if a[0].max(b[0]) < q.p[0] - q.search_r
+        || a[0].min(b[0]) > q.p[0] + q.search_r
+        || a[1].max(b[1]) < q.p[1] - q.search_r
+        || a[1].min(b[1]) > q.p[1] + q.search_r
+    {
+        return;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len <= q.geom_eps {
+        return;
+    }
+    let cross = ((dx * q.u[1] - dy * q.u[0]) / len).abs();
+    if cross < 0.25 {
+        return;
+    }
+    let foot = crate::nearest_segment_point(q.p, a, b, q.min_len_sq);
+    let d = (q.p[0] - foot[0]).hypot(q.p[1] - foot[1]);
+    if d <= q.search_r {
+        let du = (foot[0] - q.p[0]) * q.u[0] + (foot[1] - q.p[1]) * q.u[1];
+        consider_direct_hit(d, du, ent_idx, q.search_r, best);
+    }
+}
+
+fn consider_direct_arc(
+    arc: &ProjectedArc,
+    include_center: bool,
+    ent_idx: usize,
+    q: &DirectQuery,
+    best: &mut Option<DirectHit>,
+) {
+    visit_arc_datum_points(arc, include_center, q.u, q.n, q.geom_eps, |pt| {
+        consider_direct_pt(pt, ent_idx, q, best);
+    });
+    if let Some((d, foot, Some(dir))) = closest_point_on_arc(arc, q.p, q.geom_eps) {
+        if d <= q.search_r && (dir[0] * q.u[1] - dir[1] * q.u[0]).abs() >= 0.25 {
+            let du = (foot[0] - q.p[0]) * q.u[0] + (foot[1] - q.p[1]) * q.u[1];
+            consider_direct_hit(d, du, ent_idx, q.search_r, best);
+        }
+    }
+}
+
+fn eval_entity_direct(
+    ent: &SceneEntity,
+    ent_idx: usize,
+    q: &DirectQuery,
+    best: &mut Option<DirectHit>,
+) {
+    let et = ent.etype.as_str();
+    if et == "POINT" {
+        let b = ent.bbox;
+        consider_direct_pt([0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])], ent_idx, q, best);
+        return;
+    }
+    if let Some(arc) = ent.projected_arc.as_deref() {
+        consider_direct_arc(arc, true, ent_idx, q, best);
+        return;
+    }
+    if let Some(segs) = ent.curve_segments.as_deref() {
+        for &seg in segs {
+            match seg {
+                PolyCurveSeg::Line(a, b) => {
+                    consider_direct_pt(a, ent_idx, q, best);
+                    consider_direct_pt(b, ent_idx, q, best);
+                    consider_direct_seg(a, b, ent_idx, q, best);
+                }
+                PolyCurveSeg::Shallow(arc, [a, b]) => {
+                    consider_direct_pt(a, ent_idx, q, best);
+                    consider_direct_pt(b, ent_idx, q, best);
+                    visit_arc_datum_points(&arc, false, q.u, q.n, q.geom_eps, |pt| {
+                        consider_direct_pt(pt, ent_idx, q, best);
+                    });
+                    consider_direct_seg(a, b, ent_idx, q, best);
+                }
+                PolyCurveSeg::Arc(arc) => {
+                    consider_direct_arc(&arc, false, ent_idx, q, best);
+                }
+            }
+        }
+        return;
+    }
+    if ent.points.len() >= 2 {
+        if is_polygonal_entity_type(et) {
+            for &pt in &ent.points {
+                consider_direct_pt(pt, ent_idx, q, best);
+            }
+        } else {
+            if let Some(&first) = ent.points.first() {
+                consider_direct_pt(first, ent_idx, q, best);
+            }
+            if let Some(&last) = ent.points.last() {
+                consider_direct_pt(last, ent_idx, q, best);
+            }
+        }
+        let n_seg = if ent.closed {
+            ent.points.len()
+        } else {
+            ent.points.len() - 1
+        };
+        for i in 0..n_seg {
+            let a = ent.points[i];
+            let b = ent.points[(i + 1) % ent.points.len()];
+            consider_direct_seg(a, b, ent_idx, q, best);
+        }
+    }
+}
+
+#[inline]
+fn consider_ext_hit(du: f64, tn: f64, ent_idx: usize, best: &mut Option<ExtHit>) {
+    let abs_du = du.abs();
+    let better = match *best {
+        None => true,
+        Some(prev) => {
+            abs_du < prev.abs_du - 1e-9
+                || ((abs_du - prev.abs_du).abs() <= 1e-9
+                    && (tn.abs() < prev.ext_offset.abs() - 1e-9
+                        || ((tn.abs() - prev.ext_offset.abs()).abs() <= 1e-9
+                            && ent_idx < prev.ent_idx)))
+        }
+    };
+    if better {
+        *best = Some(ExtHit {
+            abs_du,
+            delta_u: du,
+            ext_offset: tn,
+            ent_idx,
+        });
+    }
+}
+
+#[inline]
+fn consider_ext_pt(pt: [f64; 2], ent_idx: usize, q: &ExtQuery, best: &mut Option<ExtHit>) {
+    if !(pt[0].is_finite() && pt[1].is_finite()) {
+        return;
+    }
+    let tn = (pt[0] - q.p[0]) * q.ext_dir[0] + (pt[1] - q.p[1]) * q.ext_dir[1];
+    if tn < q.t_min || tn > q.t_max {
+        return;
+    }
+    let du = (pt[0] - q.p[0]) * q.u[0] + (pt[1] - q.p[1]) * q.u[1];
+    if du.abs() <= q.margin_u_band {
+        consider_ext_hit(du, tn, ent_idx, best);
+    }
+}
+
+fn consider_ext_seg(
+    a: [f64; 2],
+    b: [f64; 2],
+    ent_idx: usize,
+    q: &ExtQuery,
+    best: &mut Option<ExtHit>,
+) {
+    if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
+        return;
+    }
+    if a[0].max(b[0]) < q.env_min[0]
+        || a[0].min(b[0]) > q.env_max[0]
+        || a[1].max(b[1]) < q.env_min[1]
+        || a[1].min(b[1]) > q.env_max[1]
+    {
+        return;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len <= q.geom_eps {
+        return;
+    }
+    let cross = ((dx * q.u[1] - dy * q.u[0]) / len).abs();
+    if cross < 0.25 {
+        return;
+    }
+    let t0 = (a[0] - q.p[0]) * q.ext_dir[0] + (a[1] - q.p[1]) * q.ext_dir[1];
+    let t1 = (b[0] - q.p[0]) * q.ext_dir[0] + (b[1] - q.p[1]) * q.ext_dir[1];
+    if t0.max(t1) < q.t_min || t0.min(t1) > q.t_max {
+        return;
+    }
+    let du0 = (a[0] - q.p[0]) * q.u[0] + (a[1] - q.p[1]) * q.u[1];
+    let du1 = (b[0] - q.p[0]) * q.u[0] + (b[1] - q.p[1]) * q.u[1];
+    if (du1 - du0).abs() <= q.geom_eps {
+        let du_mid = 0.5 * (du0 + du1);
+        if du_mid.abs() <= q.margin_u_band {
+            let lo_t = t0.min(t1).max(q.t_min);
+            let hi_t = t0.max(t1).min(q.t_max);
+            if lo_t <= hi_t {
+                let t_best = if lo_t.abs() <= hi_t.abs() { lo_t } else { hi_t };
+                consider_ext_hit(du_mid, t_best, ent_idx, best);
+            }
+        }
+    } else if du0 * du1 <= 0.0 {
+        let frac = -du0 / (du1 - du0);
+        let tz = t0 + frac * (t1 - t0);
+        if tz >= q.t_min && tz <= q.t_max {
+            consider_ext_hit(0.0, tz, ent_idx, best);
+        }
+    } else {
+        if t0 >= q.t_min && t0 <= q.t_max && du0.abs() <= q.margin_u_band {
+            consider_ext_hit(du0, t0, ent_idx, best);
+        }
+        if t1 >= q.t_min && t1 <= q.t_max && du1.abs() <= q.margin_u_band {
+            consider_ext_hit(du1, t1, ent_idx, best);
+        }
+    }
+}
+
+fn consider_ext_arc(
+    arc: &ProjectedArc,
+    include_center: bool,
+    ent_idx: usize,
+    q: &ExtQuery,
+    best: &mut Option<ExtHit>,
+) {
+    visit_arc_datum_points(arc, include_center, q.u, q.n, q.geom_eps, |pt| {
+        consider_ext_pt(pt, ent_idx, q, best);
+    });
+    visit_arc_ext_crossings(arc, q, |tn| {
+        consider_ext_hit(0.0, tn, ent_idx, best);
+    });
+}
+
+fn eval_entity_ext(ent: &SceneEntity, ent_idx: usize, q: &ExtQuery, best: &mut Option<ExtHit>) {
+    let et = ent.etype.as_str();
+    if et == "POINT" {
+        let b = ent.bbox;
+        consider_ext_pt([0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])], ent_idx, q, best);
+        return;
+    }
+    if let Some(arc) = ent.projected_arc.as_deref() {
+        consider_ext_arc(arc, true, ent_idx, q, best);
+        return;
+    }
+    if let Some(segs) = ent.curve_segments.as_deref() {
+        for &seg in segs {
+            match seg {
+                PolyCurveSeg::Line(a, b) => {
+                    consider_ext_pt(a, ent_idx, q, best);
+                    consider_ext_pt(b, ent_idx, q, best);
+                    consider_ext_seg(a, b, ent_idx, q, best);
+                }
+                PolyCurveSeg::Shallow(arc, [a, b]) => {
+                    consider_ext_pt(a, ent_idx, q, best);
+                    consider_ext_pt(b, ent_idx, q, best);
+                    visit_arc_datum_points(&arc, false, q.u, q.n, q.geom_eps, |pt| {
+                        consider_ext_pt(pt, ent_idx, q, best);
+                    });
+                    consider_ext_seg(a, b, ent_idx, q, best);
+                }
+                PolyCurveSeg::Arc(arc) => {
+                    consider_ext_arc(&arc, false, ent_idx, q, best);
+                }
+            }
+        }
+        return;
+    }
+    if ent.points.len() >= 2 {
+        if is_polygonal_entity_type(et) {
+            for &pt in &ent.points {
+                consider_ext_pt(pt, ent_idx, q, best);
+            }
+        } else {
+            if let Some(&first) = ent.points.first() {
+                consider_ext_pt(first, ent_idx, q, best);
+            }
+            if let Some(&last) = ent.points.last() {
+                consider_ext_pt(last, ent_idx, q, best);
+            }
+        }
+        let n_seg = if ent.closed {
+            ent.points.len()
+        } else {
+            ent.points.len() - 1
+        };
+        for i in 0..n_seg {
+            let a = ent.points[i];
+            let b = ent.points[(i + 1) % ent.points.len()];
+            consider_ext_seg(a, b, ent_idx, q, best);
+        }
+    }
+}
+
+#[inline]
 fn severity_rank(sev: &str) -> u8 {
     match sev {
         "high" => 0,
@@ -200,7 +828,7 @@ fn severity_rank(sev: &str) -> u8 {
 /// Run scale-adaptive dimension anchor snap and chain closure checks.
 pub(crate) fn run_dim_geom_audit(
     dims: &[DimGeomRecord],
-    scene_entities: &[SceneEntity],
+    scene: &NormalizedScene,
     active_space: &str,
     norm_bbox: Option<[f64; 4]>,
     scale_ctx: &ScaleContext,
@@ -209,7 +837,7 @@ pub(crate) fn run_dim_geom_audit(
         return DimGeomAuditResult::default();
     }
 
-    let anchor_out = audit_dim_anchors(dims, scene_entities, active_space, norm_bbox, scale_ctx);
+    let anchor_out = audit_dim_anchors(dims, scene, active_space, norm_bbox, scale_ctx);
     let chain_out = audit_dim_chains(dims, scale_ctx);
 
     DimGeomAuditResult {
@@ -224,12 +852,13 @@ pub(crate) fn run_dim_geom_audit(
 
 fn audit_dim_anchors(
     dims: &[DimGeomRecord],
-    scene_entities: &[SceneEntity],
+    scene: &NormalizedScene,
     active_space: &str,
     norm_bbox: Option<[f64; 4]>,
     scale_ctx: &ScaleContext,
 ) -> (Vec<DimAnchorAnomaly>, usize, bool) {
     let geom_eps = scale_ctx.geom_eps().max(1e-9);
+    let min_len_sq = (geom_eps * geom_eps).max(crate::MATCH_MIN_LEN_SQ);
     let snap_tol = scale_ctx
         .mm_or_rel_diag(PhysicalMm(3.0), 1.5e-4)
         .value()
@@ -270,171 +899,15 @@ fn audit_dim_anchors(
         [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
     });
 
-    let mut metas: Vec<GeomSourceMeta> = Vec::new();
-    let mut vertices: Vec<IndexedVertex> = Vec::new();
-    let mut segments: Vec<IndexedSegment> = Vec::new();
-
-    for ent in scene_entities {
-        if !ent.space.eq_ignore_ascii_case(active_space) {
-            continue;
-        }
-        if ent.occluded_by_wipeout
-            || ent.nonplot_in_source
-            || ent.layer.eq_ignore_ascii_case("Defpoints")
-            || is_non_geom_entity_type(ent.etype.as_str())
-        {
-            continue;
-        }
-        if let Some(eb) = expanded_bbox {
-            if ent.bbox[2] < eb[0]
-                || ent.bbox[0] > eb[2]
-                || ent.bbox[3] < eb[1]
-                || ent.bbox[1] > eb[3]
-            {
-                continue;
-            }
-        }
-
-        let meta_idx = metas.len();
-        let before_v = vertices.len();
-        let before_s = segments.len();
-
-        let et = ent.etype.as_str();
-        let b = ent.bbox;
-        if et == "POINT" {
-            let cx = 0.5 * (b[0] + b[2]);
-            let cy = 0.5 * (b[1] + b[3]);
-            if cx.is_finite() && cy.is_finite() {
-                vertices.push(IndexedVertex {
-                    pt: [cx, cy],
-                    meta_idx,
-                });
-            }
-        } else {
-            if matches!(et, "CIRCLE" | "ELLIPSE") {
-                let cx = 0.5 * (b[0] + b[2]);
-                let cy = 0.5 * (b[1] + b[3]);
-                for pt in [[cx, cy], [b[0], cy], [b[2], cy], [cx, b[1]], [cx, b[3]]] {
-                    if pt[0].is_finite() && pt[1].is_finite() {
-                        vertices.push(IndexedVertex { pt, meta_idx });
-                    }
-                }
-            } else if et == "ARC" {
-                let cx = 0.5 * (b[0] + b[2]);
-                let cy = 0.5 * (b[1] + b[3]);
-                for pt in [[b[0], cy], [b[2], cy], [cx, b[1]], [cx, b[3]]] {
-                    if pt[0].is_finite() && pt[1].is_finite() {
-                        vertices.push(IndexedVertex { pt, meta_idx });
-                    }
-                }
-            }
-
-            if ent.points.len() >= 2 {
-                if matches!(et, "LINE" | "LWPOLYLINE" | "POLYLINE2D" | "POLYLINE" | "SOLID" | "3DFACE") {
-                    for &pt in &ent.points {
-                        if pt[0].is_finite() && pt[1].is_finite() {
-                            vertices.push(IndexedVertex { pt, meta_idx });
-                        }
-                    }
-                    let n_seg = if ent.closed {
-                        ent.points.len()
-                    } else {
-                        ent.points.len() - 1
-                    };
-                    for i in 0..n_seg {
-                        let a = ent.points[i];
-                        let bp = ent.points[(i + 1) % ent.points.len()];
-                        if !(a[0].is_finite()
-                            && a[1].is_finite()
-                            && bp[0].is_finite()
-                            && bp[1].is_finite())
-                        {
-                            continue;
-                        }
-                        let dx = bp[0] - a[0];
-                        let dy = bp[1] - a[1];
-                        let len = dx.hypot(dy);
-                        if len > geom_eps {
-                            segments.push(IndexedSegment {
-                                a,
-                                b: bp,
-                                dir: [dx / len, dy / len],
-                                len,
-                                meta_idx,
-                            });
-                        }
-                    }
-                } else {
-                    // Sampled curves (ARC / SPLINE / CIRCLE / ELLIPSE)
-                    if let Some(&first) = ent.points.first() {
-                        if first[0].is_finite() && first[1].is_finite() {
-                            vertices.push(IndexedVertex { pt: first, meta_idx });
-                        }
-                    }
-                    if let Some(&last) = ent.points.last() {
-                        if last[0].is_finite() && last[1].is_finite() {
-                            vertices.push(IndexedVertex { pt: last, meta_idx });
-                        }
-                    }
-                    for i in 0..(ent.points.len() - 1) {
-                        let a = ent.points[i];
-                        let bp = ent.points[i + 1];
-                        if !(a[0].is_finite()
-                            && a[1].is_finite()
-                            && bp[0].is_finite()
-                            && bp[1].is_finite())
-                        {
-                            continue;
-                        }
-                        let dx = bp[0] - a[0];
-                        let dy = bp[1] - a[1];
-                        let len = dx.hypot(dy);
-                        if len > geom_eps {
-                            segments.push(IndexedSegment {
-                                a,
-                                b: bp,
-                                dir: [dx / len, dy / len],
-                                len,
-                                meta_idx,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if vertices.len() > before_v || segments.len() > before_s {
-            metas.push(GeomSourceMeta {
-                handle: ent.handle_hex.clone(),
-                layer: ent.layer.clone(),
-            });
-        }
-    }
-
     // If the layout has no geometric linework at all (e.g. dimension-only synthetic drawings),
     // do not emit spurious anchor anomalies.
-    if vertices.is_empty() && segments.is_empty() {
+    let has_any_geom = scene
+        .entities
+        .iter()
+        .any(|ent| is_auditable_geom_entity(ent, active_space, expanded_bbox));
+    if !has_any_geom {
         return (Vec::new(), 0, false);
     }
-
-    let vertex_rtree = RTree::bulk_load(
-        vertices
-            .iter()
-            .enumerate()
-            .map(|(idx, v)| GeomWithData::new(v.pt, idx))
-            .collect::<Vec<_>>(),
-    );
-    let seg_rtree = RTree::bulk_load(
-        segments
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| {
-                let lo = [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])];
-                let hi = [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])];
-                GeomWithData::new(Rectangle::from_corners(lo, hi), idx)
-            })
-            .collect::<Vec<_>>(),
-    );
 
     let mut anomalies: Vec<DimAnchorAnomaly> = Vec::new();
     for dim in dims {
@@ -459,51 +932,46 @@ fn audit_dim_anchors(
             let ext_sign = if dl_n >= 0.0 { 1.0 } else { -1.0 };
             let ext_dir = [n[0] * ext_sign, n[1] * ext_sign];
 
-            // Step A: shortest distance to ANY geometric segment within `local_geom_band`
+            // Step A: shortest distance to ANY geometric curve/segment within `local_geom_band`
             let local_env = AABB::from_corners(
                 [p[0] - local_geom_band, p[1] - local_geom_band],
                 [p[0] + local_geom_band, p[1] + local_geom_band],
             );
             let mut min_any_seg_d = f64::INFINITY;
-            for item in seg_rtree.locate_in_envelope_intersecting(local_env) {
-                let (d, _) = pt_to_seg_dist_and_foot(p, &segments[item.data]);
+            for item in scene.entity_rtree.locate_in_envelope_intersecting(local_env) {
+                let ent = &scene.entities[item.data];
+                if !is_auditable_geom_entity(ent, active_space, expanded_bbox) {
+                    continue;
+                }
+                let d = min_dist_to_entity(ent, p, local_geom_band, geom_eps);
                 if d < min_any_seg_d {
                     min_any_seg_d = d;
                 }
             }
 
-            // Step B: direct datum snap (vertex OR transverse segment with |seg_dir x u| >= 0.25)
+            // Step B: direct datum snap (vertex, analytic arc extreme, or transverse segment/curve)
             let direct_env = AABB::from_corners(
                 [p[0] - direct_search, p[1] - direct_search],
                 [p[0] + direct_search, p[1] + direct_search],
             );
+            let dq = DirectQuery {
+                p,
+                u,
+                n,
+                search_r: direct_search,
+                geom_eps,
+                min_len_sq,
+            };
             let mut best_direct: Option<DirectHit> = None;
-            for item in vertex_rtree.locate_in_envelope_intersecting(direct_env) {
-                let v = &vertices[item.data];
-                let d = (v.pt[0] - p[0]).hypot(v.pt[1] - p[1]);
-                if d <= direct_search && best_direct.map_or(true, |b| d < b.euclid_dist) {
-                    let du = (v.pt[0] - p[0]) * u[0] + (v.pt[1] - p[1]) * u[1];
-                    best_direct = Some(DirectHit {
-                        euclid_dist: d,
-                        delta_u: du,
-                        meta_idx: v.meta_idx,
-                    });
-                }
-            }
-            for item in seg_rtree.locate_in_envelope_intersecting(direct_env) {
-                let s = &segments[item.data];
-                let cross = (s.dir[0] * u[1] - s.dir[1] * u[0]).abs();
-                if cross < 0.25 {
+            for item in scene.entity_rtree.locate_in_envelope_intersecting(direct_env) {
+                let ent_idx = item.data;
+                let ent = &scene.entities[ent_idx];
+                if !is_auditable_geom_entity(ent, active_space, expanded_bbox) {
                     continue;
                 }
-                let (d, foot) = pt_to_seg_dist_and_foot(p, s);
-                if d <= direct_search && best_direct.map_or(true, |b| d < b.euclid_dist) {
-                    let du = (foot[0] - p[0]) * u[0] + (foot[1] - p[1]) * u[1];
-                    best_direct = Some(DirectHit {
-                        euclid_dist: d,
-                        delta_u: du,
-                        meta_idx: s.meta_idx,
-                    });
+                eval_entity_direct(ent, ent_idx, &dq, &mut best_direct);
+                if best_direct.is_some_and(|b| b.euclid_dist <= snap_tol) {
+                    break;
                 }
             }
             if best_direct.is_some_and(|b| b.euclid_dist <= snap_tol) {
@@ -535,76 +1003,29 @@ fn audit_dim_anchors(
                 }
             }
             let corr_env = AABB::from_corners([c_xmin, c_ymin], [c_xmax, c_ymax]);
-
-            let mut best_ext: Option<ExtHit> = None;
-            let mut consider_ext = |du: f64, tn: f64, meta_idx: usize| {
-                let abs_du = du.abs();
-                let better = match best_ext {
-                    None => true,
-                    Some(prev) => {
-                        abs_du < prev.abs_du - 1e-9
-                            || ((abs_du - prev.abs_du).abs() <= 1e-9
-                                && tn.abs() < prev.ext_offset.abs())
-                    }
-                };
-                if better {
-                    best_ext = Some(ExtHit {
-                        abs_du,
-                        delta_u: du,
-                        ext_offset: tn,
-                        meta_idx,
-                    });
-                }
+            let eq = ExtQuery {
+                p,
+                u,
+                n,
+                ext_dir,
+                t_min,
+                t_max,
+                margin_u_band,
+                geom_eps,
+                env_min: [c_xmin, c_ymin],
+                env_max: [c_xmax, c_ymax],
             };
 
-            for item in vertex_rtree.locate_in_envelope_intersecting(corr_env) {
-                let v = &vertices[item.data];
-                let tn = (v.pt[0] - p[0]) * ext_dir[0] + (v.pt[1] - p[1]) * ext_dir[1];
-                if tn < t_min || tn > t_max {
+            let mut best_ext: Option<ExtHit> = None;
+            for item in scene.entity_rtree.locate_in_envelope_intersecting(corr_env) {
+                let ent_idx = item.data;
+                let ent = &scene.entities[ent_idx];
+                if !is_auditable_geom_entity(ent, active_space, expanded_bbox) {
                     continue;
                 }
-                let du = (v.pt[0] - p[0]) * u[0] + (v.pt[1] - p[1]) * u[1];
-                if du.abs() <= margin_u_band {
-                    consider_ext(du, tn, v.meta_idx);
-                }
-            }
-
-            for item in seg_rtree.locate_in_envelope_intersecting(corr_env) {
-                let s = &segments[item.data];
-                let cross = (s.dir[0] * u[1] - s.dir[1] * u[0]).abs();
-                if cross < 0.25 {
-                    continue;
-                }
-                let t0 = (s.a[0] - p[0]) * ext_dir[0] + (s.a[1] - p[1]) * ext_dir[1];
-                let t1 = (s.b[0] - p[0]) * ext_dir[0] + (s.b[1] - p[1]) * ext_dir[1];
-                if t0.max(t1) < t_min || t0.min(t1) > t_max {
-                    continue;
-                }
-                let du0 = (s.a[0] - p[0]) * u[0] + (s.a[1] - p[1]) * u[1];
-                let du1 = (s.b[0] - p[0]) * u[0] + (s.b[1] - p[1]) * u[1];
-                if (du1 - du0).abs() <= geom_eps {
-                    let du_mid = 0.5 * (du0 + du1);
-                    if du_mid.abs() <= margin_u_band {
-                        let lo_t = t0.min(t1).max(t_min);
-                        let hi_t = t0.max(t1).min(t_max);
-                        if lo_t <= hi_t {
-                            let t_best = if lo_t.abs() <= hi_t.abs() { lo_t } else { hi_t };
-                            consider_ext(du_mid, t_best, s.meta_idx);
-                        }
-                    }
-                } else if du0 * du1 <= 0.0 {
-                    let frac = -du0 / (du1 - du0);
-                    let tz = t0 + frac * (t1 - t0);
-                    if tz >= t_min && tz <= t_max {
-                        consider_ext(0.0, tz, s.meta_idx);
-                    }
-                } else {
-                    if t0 >= t_min && t0 <= t_max && du0.abs() <= margin_u_band {
-                        consider_ext(du0, t0, s.meta_idx);
-                    }
-                    if t1 >= t_min && t1 <= t_max && du1.abs() <= margin_u_band {
-                        consider_ext(du1, t1, s.meta_idx);
-                    }
+                eval_entity_ext(ent, ent_idx, &eq, &mut best_ext);
+                if best_ext.is_some_and(|e| e.abs_du <= snap_tol) {
+                    break;
                 }
             }
 
@@ -619,20 +1040,20 @@ fn audit_dim_anchors(
                         || (d.euclid_dist <= local_lat_corridor
                             && e.ext_offset.abs() > local_lat_corridor * 3.0)
                     {
-                        Some((d.delta_u, d.meta_idx))
+                        Some((d.delta_u, d.ent_idx))
                     } else {
-                        Some((e.delta_u, e.meta_idx))
+                        Some((e.delta_u, e.ent_idx))
                     }
                 }
-                (Some(d), None) => Some((d.delta_u, d.meta_idx)),
-                (None, Some(e)) => Some((e.delta_u, e.meta_idx)),
+                (Some(d), None) => Some((d.delta_u, d.ent_idx)),
+                (None, Some(e)) => Some((e.delta_u, e.ent_idx)),
                 (None, None) => None,
             };
 
             let (axis_drift_cad, axis_drift_mm, nearest_handle, nearest_layer, kind, severity) =
-                if let Some((du, m_idx)) = chosen {
+                if let Some((du, ent_idx)) = chosen {
                     let abs_du = du.abs();
-                    let meta = &metas[m_idx];
+                    let ent = &scene.entities[ent_idx];
                     let is_orphaned =
                         min_any_seg_d > local_geom_band && abs_du > margin_u_band * 0.8;
                     let kind = if is_orphaned {
@@ -656,8 +1077,8 @@ fn audit_dim_anchors(
                     (
                         Some(round_coord(du)),
                         drift_mm,
-                        Some(meta.handle.clone()),
-                        Some(meta.layer.clone()),
+                        Some(ent.handle_hex.clone()),
+                        Some(ent.layer.clone()),
                         kind,
                         sev,
                     )
@@ -1038,8 +1459,11 @@ fn audit_dim_chains(
 mod tests {
     use super::*;
     use crate::topology::audit_doc;
-    use acadrust::entities::{Dimension, DimensionLinear, Line, LwPolyline, LwVertex};
-    use acadrust::{CadDocument, EntityType, Vector3};
+    use acadrust::entities::{
+        Arc as CadArc, Circle, Dimension, DimensionAligned, DimensionLinear, Line, LwPolyline,
+        LwVertex,
+    };
+    use acadrust::{CadDocument, EntityType, Vector2, Vector3};
 
     fn make_rect_poly(x0: f64, y0: f64, x1: f64, y1: f64, layer: &str) -> EntityType {
         let mut p = LwPolyline::new();
@@ -1055,12 +1479,35 @@ mod tests {
     }
 
     fn make_vdim(x_anchor: f64, y0: f64, y1: f64, dim_line_x: f64) -> EntityType {
+        make_vdim_override(x_anchor, y0, y1, dim_line_x, None)
+    }
+
+    fn make_vdim_override(
+        x_anchor: f64,
+        y0: f64,
+        y1: f64,
+        dim_line_x: f64,
+        override_text: Option<&str>,
+    ) -> EntityType {
         let mut d = DimensionLinear::vertical(
             Vector3::new(x_anchor, y0, 0.0),
             Vector3::new(x_anchor, y1, 0.0),
         );
         d.definition_point = Vector3::new(dim_line_x, y1, 0.0);
         d.base.text_middle_point = Vector3::new(dim_line_x, 0.5 * (y0 + y1), 0.0);
+        if let Some(txt) = override_text {
+            d.base.text = txt.to_string();
+        }
+        EntityType::Dimension(Box::new(Dimension::Linear(d)))
+    }
+
+    fn make_hdim(p1: [f64; 2], p2: [f64; 2], dim_line_y: f64) -> EntityType {
+        let mut d = DimensionLinear::horizontal(
+            Vector3::new(p1[0], p1[1], 0.0),
+            Vector3::new(p2[0], p2[1], 0.0),
+        );
+        d.definition_point = Vector3::new(p2[0], dim_line_y, 0.0);
+        d.base.text_middle_point = Vector3::new(0.5 * (p1[0] + p2[0]), dim_line_y, 0.0);
         EntityType::Dimension(Box::new(Dimension::Linear(d)))
     }
 
@@ -1094,6 +1541,135 @@ mod tests {
             out.dim_chain_anomalies.is_empty(),
             "expected 0 chain anomalies on closed chain, got {:?}",
             out.dim_chain_anomalies
+        );
+    }
+
+    #[test]
+    fn test_sub_tolerance_anchor_offset_and_dim_only_layout_are_not_flagged() {
+        // Negative case 1: sub-tolerance (1.5mm <= 3.0mm snap_tol) offset must not be flagged.
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        doc.add_entity(make_rect_poly(0.0, 0.0, 75.0, 10000.0, "WALL"))
+            .unwrap();
+        doc.add_entity(make_rect_poly(75.0, 1155.0, 500.0, 1230.0, "WALL"))
+            .unwrap();
+        doc.add_entity(make_vdim(75.0, 0.0, 1228.5, -500.0))
+            .unwrap();
+
+        let out = audit_doc(&doc, "Model", false).unwrap();
+        assert!(
+            out.dim_anchor_anomalies.is_empty(),
+            "sub-tolerance 1.5mm offset must not trigger anchor anomaly: {:?}",
+            out.dim_anchor_anomalies
+        );
+
+        // Negative case 2: dimension-only layout with zero linework must not emit spurious anomalies.
+        let mut dim_only = CadDocument::new();
+        dim_only.header.insertion_units = 4;
+        dim_only
+            .add_entity(make_vdim(0.0, 0.0, 2500.0, -400.0))
+            .unwrap();
+        let out_empty = audit_doc(&dim_only, "Model", false).unwrap();
+        assert!(
+            out_empty.dim_anchor_anomalies.is_empty(),
+            "dimension-only layout should emit 0 anchor anomalies, got {:?}",
+            out_empty.dim_anchor_anomalies
+        );
+    }
+
+    #[test]
+    fn test_analytic_circle_arc_and_bulge_polyline_anchor_snap() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // millimeters
+
+        // 1. Full CIRCLE (ProjectedArc): exact center, 45-deg rotated tangents, and top tangent drift
+        doc.add_entity(EntityType::Circle(Circle::from_coords(
+            500.0, 500.0, 0.0, 200.0,
+        )))
+        .unwrap();
+        let off = 200.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let mut aligned_diag = DimensionAligned::new(
+            Vector3::new(500.0 - off, 500.0 - off, 0.0),
+            Vector3::new(500.0 + off, 500.0 + off, 0.0),
+        );
+        aligned_diag.definition_point = Vector3::new(500.0 + off - 150.0, 500.0 + off + 150.0, 0.0);
+        aligned_diag.base.text_middle_point = Vector3::new(350.0, 650.0, 0.0);
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(
+            aligned_diag,
+        ))))
+        .unwrap();
+        // Clean vertical dim from circle center (500, 500) to top tangent (500, 700)
+        doc.add_entity(make_vdim(500.0, 500.0, 700.0, 100.0))
+            .unwrap();
+        // Mis-snapped vertical dim 20mm above circle top tangent (500, 720) -> -20mm drift
+        doc.add_entity(make_vdim(500.0, 500.0, 720.0, 100.0))
+            .unwrap();
+
+        // 2. Open ARC (ProjectedArc): exact endpoints at (2300, 500) and (2000, 800)
+        doc.add_entity(EntityType::Arc(CadArc::from_coords(
+            2000.0,
+            500.0,
+            0.0,
+            300.0,
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+        )))
+        .unwrap();
+        doc.add_entity(make_hdim([2000.0, 800.0], [2300.0, 500.0], 950.0))
+            .unwrap();
+
+        // 3. Closed bulged LWPOLYLINE (PolyCurveSeg::Arc): full circle centered at (3700, 500), R=200
+        let mut bulge_circle = LwPolyline::new();
+        bulge_circle.common.layer = "CURVE".to_string();
+        bulge_circle.is_closed = true;
+        bulge_circle.vertices = vec![
+            LwVertex::with_bulge(Vector2::new(3500.0, 500.0), 1.0),
+            LwVertex::with_bulge(Vector2::new(3900.0, 500.0), 1.0),
+        ];
+        doc.add_entity(EntityType::LwPolyline(bulge_circle))
+            .unwrap();
+        // Clean dim spanning bottom (3700, 300) to top (3700, 700) of bulge arcs
+        doc.add_entity(make_vdim(3700.0, 300.0, 700.0, 3300.0))
+            .unwrap();
+        // Mis-snapped dim 22.5mm above bulge top (3700, 722.5) -> -22.5mm drift
+        doc.add_entity(make_vdim(3700.0, 300.0, 722.5, 3300.0))
+            .unwrap();
+
+        let out = audit_doc(&doc, "Model", false).unwrap();
+        assert_eq!(
+            out.dim_anchor_anomalies.len(),
+            2,
+            "expected exactly 2 drifted curve anchors (circle + bulge), got {:?}",
+            out.dim_anchor_anomalies
+        );
+        let circle_drift = out
+            .dim_anchor_anomalies
+            .iter()
+            .find(|a| (a.anchor_point[0] - 500.0).abs() < 1.0)
+            .expect("missing drifted circle anchor");
+        assert_eq!(circle_drift.kind, "anchor_snap_drift");
+        assert_eq!(circle_drift.anchor_which, "defpoint2");
+        assert!(
+            circle_drift
+                .axis_drift_cad
+                .is_some_and(|d| (d + 20.0).abs() < 0.5),
+            "expected -20mm drift to circle top tangent, got {:?}",
+            circle_drift.axis_drift_cad
+        );
+
+        let bulge_drift = out
+            .dim_anchor_anomalies
+            .iter()
+            .find(|a| (a.anchor_point[0] - 3700.0).abs() < 1.0)
+            .expect("missing drifted bulge polyline anchor");
+        assert_eq!(bulge_drift.kind, "anchor_snap_drift");
+        assert_eq!(bulge_drift.anchor_which, "defpoint2");
+        assert!(
+            bulge_drift
+                .axis_drift_cad
+                .is_some_and(|d| (d + 22.5).abs() < 0.5),
+            "expected -22.5mm drift to bulge arc top tangent, got {:?}",
+            bulge_drift.axis_drift_cad
         );
     }
 
@@ -1210,8 +1786,114 @@ mod tests {
     }
 
     #[test]
-    fn test_scale_invariance_mm_vs_meters() {
-        let build_doc = |insunits: i16, k: f64| -> CadDocument {
+    fn test_chain_boundary_gaps_sum_mismatch_and_rounding_slack() {
+        // 1. Boundary gaps: sub-chain covers 400..4500 and 4500..9400 inside overall 0..10000
+        let mut doc_bg = CadDocument::new();
+        doc_bg.header.insertion_units = 4;
+        for &y in &[0.0, 400.0, 4500.0, 9400.0, 10000.0] {
+            doc_bg
+                .add_entity(EntityType::Line(Line::from_coords(
+                    0.0, y, 0.0, 1000.0, y, 0.0,
+                )))
+                .unwrap();
+        }
+        doc_bg
+            .add_entity(make_vdim(0.0, 0.0, 10000.0, -800.0))
+            .unwrap();
+        doc_bg
+            .add_entity(make_vdim(0.0, 400.0, 4500.0, -400.0))
+            .unwrap();
+        doc_bg
+            .add_entity(make_vdim(0.0, 4500.0, 9400.0, -400.0))
+            .unwrap();
+
+        let out_bg = audit_doc(&doc_bg, "Model", false).unwrap();
+        assert_eq!(out_bg.dim_chain_anomalies.len(), 1);
+        let ca = &out_bg.dim_chain_anomalies[0];
+        assert_eq!(ca.kind, "chain_gap");
+        assert!(ca
+            .intervals
+            .iter()
+            .any(|iv| iv.kind == "start_gap" && (iv.span_cad - 400.0).abs() < 1.0));
+        assert!(ca
+            .intervals
+            .iter()
+            .any(|iv| iv.kind == "end_gap" && (iv.span_cad - 600.0).abs() < 1.0));
+
+        // 2. Geometrically closed chain whose displayed override total disagrees with sub-dim sum
+        let mut doc_sum = CadDocument::new();
+        doc_sum.header.insertion_units = 4;
+        for &y in &[0.0, 3000.0, 10000.0] {
+            doc_sum
+                .add_entity(EntityType::Line(Line::from_coords(
+                    0.0, y, 0.0, 1000.0, y, 0.0,
+                )))
+                .unwrap();
+        }
+        doc_sum
+            .add_entity(make_vdim_override(0.0, 0.0, 10000.0, -800.0, Some("10500")))
+            .unwrap();
+        doc_sum
+            .add_entity(make_vdim(0.0, 0.0, 3000.0, -400.0))
+            .unwrap();
+        doc_sum
+            .add_entity(make_vdim(0.0, 3000.0, 10000.0, -400.0))
+            .unwrap();
+
+        let out_sum = audit_doc(&doc_sum, "Model", false).unwrap();
+        assert_eq!(out_sum.dim_chain_anomalies.len(), 1);
+        let sm = &out_sum.dim_chain_anomalies[0];
+        assert_eq!(sm.kind, "chain_sum_mismatch");
+        assert_eq!(sm.severity, "high");
+        assert!(sm.intervals.is_empty());
+        assert!(sm.displayed_diff.is_some_and(|d| (d - 500.0).abs() < 1.0));
+
+        // 3. Negative case: DIMRND-10 rounded displayed sub-dims within rounding slack => 0 anomalies
+        let mut doc_rnd = CadDocument::new();
+        doc_rnd.header.insertion_units = 4;
+        for &y in &[0.0, 3333.4, 6666.7, 10000.0] {
+            doc_rnd
+                .add_entity(EntityType::Line(Line::from_coords(
+                    0.0, y, 0.0, 1000.0, y, 0.0,
+                )))
+                .unwrap();
+        }
+        doc_rnd
+            .add_entity(make_vdim(0.0, 0.0, 10000.0, -800.0))
+            .unwrap();
+        doc_rnd
+            .add_entity(make_vdim_override(0.0, 0.0, 3333.4, -400.0, Some("3330")))
+            .unwrap();
+        doc_rnd
+            .add_entity(make_vdim_override(
+                0.0,
+                3333.4,
+                6666.7,
+                -400.0,
+                Some("3330"),
+            ))
+            .unwrap();
+        doc_rnd
+            .add_entity(make_vdim_override(
+                0.0,
+                6666.7,
+                10000.0,
+                -400.0,
+                Some("3330"),
+            ))
+            .unwrap();
+
+        let out_rnd = audit_doc(&doc_rnd, "Model", false).unwrap();
+        assert!(
+            out_rnd.dim_chain_anomalies.is_empty(),
+            "DIMRND rounding slack (10mm <= 3*5mm) must not trigger sum mismatch: {:?}",
+            out_rnd.dim_chain_anomalies
+        );
+    }
+
+    #[test]
+    fn test_scale_adaptive_thresholds_across_mm_meters_and_unitless() {
+        let build_doc = |insunits: i16, k: f64, drift_units: f64| -> CadDocument {
             let mut doc = CadDocument::new();
             doc.header.insertion_units = insunits;
             doc.add_entity(make_rect_poly(0.0, 0.0, 75.0 * k, 10000.0 * k, "WALL"))
@@ -1224,20 +1906,57 @@ mod tests {
                 "WALL",
             ))
             .unwrap();
-            doc.add_entity(make_vdim(75.0 * k, 0.0, 1207.5 * k, -500.0 * k))
-                .unwrap();
+            doc.add_entity(make_vdim(
+                75.0 * k,
+                0.0,
+                (1230.0 - drift_units) * k,
+                -500.0 * k,
+            ))
+            .unwrap();
             doc
         };
 
-        let out_mm = audit_doc(&build_doc(4, 1.0), "Model", false).unwrap();
-        let out_m = audit_doc(&build_doc(6, 1e-3), "Model", false).unwrap();
-        assert_eq!(out_mm.dim_anchor_anomalies.len(), 1);
-        assert_eq!(out_m.dim_anchor_anomalies.len(), 1);
-        let d_mm = out_mm.dim_anchor_anomalies[0].axis_drift_mm.unwrap();
-        let d_m = out_m.dim_anchor_anomalies[0].axis_drift_mm.unwrap();
-        assert!(
-            (d_mm - 22.5).abs() < 0.5 && (d_m - 22.5).abs() < 0.5,
-            "mm={d_mm}, m={d_m}"
-        );
+        // Millimeters ($INSUNITS=4) and meters ($INSUNITS=6):
+        // 1.5mm offset is accepted; 22.5mm drift is flagged with identical physical drift_mm.
+        for (insunits, k) in [(4_i16, 1.0_f64), (6_i16, 1e-3_f64)] {
+            let clean = audit_doc(&build_doc(insunits, k, 1.5), "Model", false).unwrap();
+            assert!(
+                clean.dim_anchor_anomalies.is_empty(),
+                "insunits={insunits} sub-tolerance 1.5mm offset should pass: {:?}",
+                clean.dim_anchor_anomalies
+            );
+
+            let drifted = audit_doc(&build_doc(insunits, k, 22.5), "Model", false).unwrap();
+            assert_eq!(drifted.dim_anchor_anomalies.len(), 1);
+            let d_mm = drifted.dim_anchor_anomalies[0].axis_drift_mm.unwrap();
+            assert!(
+                (d_mm - 22.5).abs() < 0.5,
+                "insunits={insunits} expected 22.5mm drift, got {d_mm}"
+            );
+        }
+
+        // Unitless ($INSUNITS=0) across 6 orders of magnitude (micro k=1e-4 vs large k=100.0):
+        // thresholds scale purely with sheet_diag (snap_tol ~= 1.5 * k).
+        for k in [1e-4_f64, 100.0_f64] {
+            let clean = audit_doc(&build_doc(0, k, 0.5), "Model", false).unwrap();
+            assert!(
+                clean.dim_anchor_anomalies.is_empty(),
+                "unitless k={k} sub-threshold 0.5*k offset should pass: {:?}",
+                clean.dim_anchor_anomalies
+            );
+
+            let drifted = audit_doc(&build_doc(0, k, 22.5), "Model", false).unwrap();
+            assert_eq!(drifted.dim_anchor_anomalies.len(), 1);
+            let anom = &drifted.dim_anchor_anomalies[0];
+            assert_eq!(anom.kind, "anchor_snap_drift");
+            assert!(anom.axis_drift_mm.is_none());
+            assert!(
+                anom.axis_drift_cad
+                    .is_some_and(|d| (d - 22.5 * k).abs() <= 0.5 * k),
+                "unitless k={k} expected drift {}, got {:?}",
+                22.5 * k,
+                anom.axis_drift_cad
+            );
+        }
     }
 }

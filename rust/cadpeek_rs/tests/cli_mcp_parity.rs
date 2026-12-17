@@ -751,3 +751,229 @@ fn symbol_query_pages_agree_across_cli_and_mcp() {
     assert_eq!(parse_json("legacy cad_match_symbol", &legacy_mcp), legacy);
     assert!(session.finish().is_empty());
 }
+
+fn dxf_head_with_units(insunits: i16) -> String {
+    format!(
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{insunits}\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n2\n\
+0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+0\nLAYER\n2\nWALL\n70\n0\n62\n7\n6\nCONTINUOUS\n\
+0\nENDTAB\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n"
+    )
+}
+
+fn dxf_line(layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!("0\nLINE\n8\n{layer}\n10\n{x0:.6}\n20\n{y0:.6}\n11\n{x1:.6}\n21\n{y1:.6}\n")
+}
+
+fn dxf_rect(layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!(
+        "{}{}{}{}",
+        dxf_line(layer, x0, y0, x1, y0),
+        dxf_line(layer, x1, y0, x1, y1),
+        dxf_line(layer, x1, y1, x0, y1),
+        dxf_line(layer, x0, y1, x0, y0),
+    )
+}
+
+fn dxf_vdim(x_anchor: f64, y0: f64, y1: f64, dim_line_x: f64) -> String {
+    let ym = 0.5 * (y0 + y1);
+    format!(
+        "0\nDIMENSION\n8\n0\n70\n0\n10\n{dim_line_x:.6}\n20\n{y1:.6}\n\
+11\n{dim_line_x:.6}\n21\n{ym:.6}\n13\n{x_anchor:.6}\n23\n{y0:.6}\n\
+14\n{x_anchor:.6}\n24\n{y1:.6}\n50\n90.0\n"
+    )
+}
+
+/// Clean synthetic drawing (no anchor drift, no chain gap/overlap), parameterized by `$INSUNITS`
+/// and coordinate scale `k` (`1.0` for mm, `1e-3` for meters). Includes a sub-tolerance 1.5mm
+/// anchor offset (<= 3.0mm snap_tol) and a margin-offset overall dimension to exercise negative
+/// cases across both unit regimes.
+fn write_dim_geom_clean_dxf(dir: &Path, name: &str, insunits: i16, k: f64) -> PathBuf {
+    let mut ents = String::new();
+    ents.push_str(&dxf_rect("WALL", 0.0, 0.0, 100.0 * k, 10000.0 * k));
+    ents.push_str(&dxf_rect("WALL", 100.0 * k, 2000.0 * k, 600.0 * k, 2100.0 * k));
+    // Sub-tolerance 1.5mm offset at y=2098.5*k stays within 3mm snap_tol and keeps chain closed.
+    ents.push_str(&dxf_vdim(100.0 * k, 0.0, 2098.5 * k, -400.0 * k));
+    ents.push_str(&dxf_vdim(100.0 * k, 2098.5 * k, 10000.0 * k, -400.0 * k));
+    // Margin-offset overall dimension projecting onto the wall corners.
+    ents.push_str(&dxf_vdim(-300.0 * k, 0.0, 10000.0 * k, -800.0 * k));
+    let p = dir.join(name);
+    std::fs::write(&p, format!("{}{ents}{DXF_TAIL}", dxf_head_with_units(insunits)))
+        .unwrap_or_else(|e| panic!("write {name}: {e}"));
+    p
+}
+
+/// Synthetic drawing containing both anchor anomalies (`anchor_snap_drift` + `anchor_orphaned`)
+/// and chain anomalies (`chain_gap` + `chain_overlap`), parameterized by `$INSUNITS` and scale `k`.
+fn write_dim_geom_anomalies_dxf(dir: &Path, name: &str, insunits: i16, k: f64) -> PathBuf {
+    let mut ents = String::new();
+    // Region A: vertical wall + horizontal partition + broken chain with 500mm internal gap
+    ents.push_str(&dxf_rect("WALL", 0.0, 0.0, 75.0 * k, 10000.0 * k));
+    ents.push_str(&dxf_rect("WALL", 75.0 * k, 1155.0 * k, 500.0 * k, 1230.0 * k));
+    for y in [3000.0, 5500.0, 6000.0] {
+        ents.push_str(&dxf_line("WALL", 75.0 * k, y * k, 500.0 * k, y * k));
+    }
+    // Mis-snapped anchor sliding along vertical wall x=75*k (+22.5mm drift to y=1230*k)
+    ents.push_str(&dxf_vdim(75.0 * k, 0.0, 1207.5 * k, -200.0 * k));
+    // Floating orphaned dimension in blank margin (both anchors orphaned)
+    ents.push_str(&dxf_vdim(-400.0 * k, 4200.0 * k, 4800.0 * k, -500.0 * k));
+    // Overall + broken sub-chain missing 5500..6000 (500mm internal_gap)
+    ents.push_str(&dxf_vdim(75.0 * k, 0.0, 10000.0 * k, -1000.0 * k));
+    ents.push_str(&dxf_vdim(75.0 * k, 0.0, 3000.0 * k, -750.0 * k));
+    ents.push_str(&dxf_vdim(75.0 * k, 3000.0 * k, 5500.0 * k, -750.0 * k));
+    ents.push_str(&dxf_vdim(75.0 * k, 6000.0 * k, 10000.0 * k, -750.0 * k));
+
+    // Region B (well separated): overlapping sub-chain (0..6000 + 5000..10000 => 1000mm overlap)
+    for y in [0.0, 5000.0, 6000.0, 10000.0] {
+        ents.push_str(&dxf_line("WALL", 8000.0 * k, y * k, 9000.0 * k, y * k));
+    }
+    ents.push_str(&dxf_vdim(8000.0 * k, 0.0, 10000.0 * k, 7200.0 * k));
+    ents.push_str(&dxf_vdim(8000.0 * k, 0.0, 6000.0 * k, 7600.0 * k));
+    ents.push_str(&dxf_vdim(8000.0 * k, 5000.0 * k, 10000.0 * k, 7600.0 * k));
+
+    let p = dir.join(name);
+    std::fs::write(&p, format!("{}{ents}{DXF_TAIL}", dxf_head_with_units(insunits)))
+        .unwrap_or_else(|e| panic!("write {name}: {e}"));
+    p
+}
+
+/// Black-box CLI (`audit --json`) and MCP (`cad_audit`) parity for scale-adaptive dimension
+/// anchor snap and chain closure checks: covers clean negative cases (mm & meters), positive
+/// anchor drift/orphaned and chain gap/overlap cases (mm & meters), deterministic output, and
+/// MCP `max_anomalies = 1` truncation metadata parity.
+#[test]
+fn cli_and_mcp_dim_anchor_and_chain_audit_agree() {
+    let tmp = hermetic_tempdir();
+    let mut session = McpSession::spawn(Some("core"));
+    session.initialize(json!(0));
+    let mut req_id = 1_u64;
+
+    // 1. Clean negative cases in millimeters ($INSUNITS=4) and meters ($INSUNITS=6)
+    for (name, insunits, k) in [
+        ("dim_geom_clean_mm.dxf", 4_i16, 1.0_f64),
+        ("dim_geom_clean_m.dxf", 6_i16, 1e-3_f64),
+    ] {
+        let dxf = write_dim_geom_clean_dxf(tmp.path(), name, insunits, k);
+        let file = path_str(&dxf);
+        let args = ["audit", file, "--json"];
+        let first = cli_stdout(&args, tmp.path());
+        let second = cli_stdout(&args, tmp.path());
+        assert_eq!(first, second, "{name}: CLI audit stdout not deterministic");
+        let cli = parse_json(name, &first);
+        assert_eq!(cli["dim_anchor_anomalies"].as_array().map(Vec::len), Some(0), "{name}: anchors");
+        assert_eq!(cli["dim_anchor_anomalies_total"].as_u64(), Some(0), "{name}: anchor total");
+        assert_eq!(cli["dim_anchor_anomalies_truncated"].as_bool(), Some(false), "{name}: anchor trunc");
+        assert_eq!(cli["dim_chain_anomalies"].as_array().map(Vec::len), Some(0), "{name}: chains");
+        assert_eq!(cli["dim_chain_anomalies_total"].as_u64(), Some(0), "{name}: chain total");
+        assert_eq!(cli["dim_chain_anomalies_truncated"].as_bool(), Some(false), "{name}: chain trunc");
+
+        let text = session.call_tool(req_id, "cad_audit", json!({"file": file}));
+        req_id += 1;
+        let mcp = without_audit_truncation_keys(name, &cli, parse_json(name, &mask_tmp(&text, tmp.path())));
+        if let Some(diff) = first_diff("$", &cli, &mcp) {
+            panic!("CLI/MCP mismatch for {name}: {diff}");
+        }
+    }
+
+    // 2. Positive cases in millimeters ($INSUNITS=4) and meters ($INSUNITS=6), plus truncation parity
+    for (name, insunits, k) in [
+        ("dim_geom_anomalies_mm.dxf", 4_i16, 1.0_f64),
+        ("dim_geom_anomalies_m.dxf", 6_i16, 1e-3_f64),
+    ] {
+        let dxf = write_dim_geom_anomalies_dxf(tmp.path(), name, insunits, k);
+        let file = path_str(&dxf);
+        let args = ["audit", file, "--json"];
+        let first = cli_stdout(&args, tmp.path());
+        let second = cli_stdout(&args, tmp.path());
+        assert_eq!(first, second, "{name}: CLI audit stdout not deterministic");
+        let cli = parse_json(name, &first);
+
+        let cli_anchors = cli["dim_anchor_anomalies"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: dim_anchor_anomalies is not an array"));
+        let cli_chains = cli["dim_chain_anomalies"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: dim_chain_anomalies is not an array"));
+
+        assert_eq!(cli_anchors.len(), 3, "{name}: expected 1 drift + 2 orphaned anchors, got {cli_anchors:?}");
+        assert_eq!(cli["dim_anchor_anomalies_total"].as_u64(), Some(3));
+        assert!(
+            cli_anchors.iter().any(|a| {
+                a["kind"] == "anchor_snap_drift"
+                    && a["anchor_which"] == "defpoint2"
+                    && a["axis_drift_mm"]
+                        .as_f64()
+                        .is_some_and(|d| (d - 22.5).abs() < 0.5)
+            }),
+            "{name}: missing +22.5mm anchor_snap_drift in {cli_anchors:?}"
+        );
+        assert_eq!(
+            cli_anchors
+                .iter()
+                .filter(|a| a["kind"] == "anchor_orphaned")
+                .count(),
+            2,
+            "{name}: expected 2 anchor_orphaned entries in {cli_anchors:?}"
+        );
+
+        assert_eq!(cli_chains.len(), 2, "{name}: expected 1 gap + 1 overlap chain, got {cli_chains:?}");
+        assert_eq!(cli["dim_chain_anomalies_total"].as_u64(), Some(2));
+        assert!(
+            cli_chains.iter().any(|c| {
+                c["kind"] == "chain_gap"
+                    && c["geometric_diff_cad"]
+                        .as_f64()
+                        .is_some_and(|d| (d - 500.0 * k).abs() <= 1.0 * k)
+            }),
+            "{name}: missing 500mm chain_gap in {cli_chains:?}"
+        );
+        assert!(
+            cli_chains.iter().any(|c| {
+                c["kind"] == "chain_overlap"
+                    && c["geometric_diff_cad"]
+                        .as_f64()
+                        .is_some_and(|d| (d + 1000.0 * k).abs() <= 1.0 * k)
+            }),
+            "{name}: missing 1000mm chain_overlap in {cli_chains:?}"
+        );
+
+        // Full CLI/MCP parity (including key order)
+        let text = session.call_tool(req_id, "cad_audit", json!({"file": file}));
+        req_id += 1;
+        let mcp = without_audit_truncation_keys(name, &cli, parse_json(name, &mask_tmp(&text, tmp.path())));
+        if let Some(diff) = first_diff("$", &cli, &mcp) {
+            panic!("CLI/MCP mismatch for {name}: {diff}");
+        }
+
+        // MCP truncation path (`max_anomalies = 1`) must truncate both anchor & chain arrays
+        // while preserving full `*_total` counts, setting `*_truncated = true`, and keeping `[0]` identical.
+        let cut_text = session.call_tool(req_id, "cad_audit", json!({"file": file, "max_anomalies": 1}));
+        req_id += 1;
+        let cut = parse_json(name, &mask_tmp(&cut_text, tmp.path()));
+
+        assert_eq!(cut["dim_anchor_anomalies_total"].as_u64(), Some(cli_anchors.len() as u64));
+        assert_eq!(cut["dim_anchor_anomalies_truncated"].as_bool(), Some(true));
+        let cut_anchors = cut["dim_anchor_anomalies"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} max_anomalies=1: dim_anchor_anomalies is not an array"));
+        assert_eq!(cut_anchors.len(), 1);
+        if let Some(diff) = first_diff("$.dim_anchor_anomalies[0]", &cli_anchors[0], &cut_anchors[0]) {
+            panic!("{name} max_anomalies=1: kept anchor anomaly differs from CLI[0]: {diff}");
+        }
+
+        assert_eq!(cut["dim_chain_anomalies_total"].as_u64(), Some(cli_chains.len() as u64));
+        assert_eq!(cut["dim_chain_anomalies_truncated"].as_bool(), Some(true));
+        let cut_chains = cut["dim_chain_anomalies"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name} max_anomalies=1: dim_chain_anomalies is not an array"));
+        assert_eq!(cut_chains.len(), 1);
+        if let Some(diff) = first_diff("$.dim_chain_anomalies[0]", &cli_chains[0], &cut_chains[0]) {
+            panic!("{name} max_anomalies=1: kept chain anomaly differs from CLI[0]: {diff}");
+        }
+    }
+
+    let rest = session.finish();
+    assert!(rest.is_empty(), "unexpected extra MCP output lines: {rest:?}");
+}
