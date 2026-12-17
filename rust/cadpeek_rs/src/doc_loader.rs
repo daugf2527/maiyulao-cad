@@ -853,6 +853,16 @@ pub(crate) fn request_host_version(path_str: &str) -> Option<FileVersion> {
     })
 }
 
+/// Whether the current request is for `path_str` (exact path string, like
+/// `load_versioned_doc`) and has not recorded its identity yet. Outside a request nothing
+/// reads the identity, so callers skip deriving it.
+pub(crate) fn request_identity_pending(path_str: &str) -> bool {
+    REQUEST_SNAPSHOT.with_borrow(|slot| {
+        slot.as_ref()
+            .is_some_and(|s| s.path == path_str && s.identity.is_none())
+    })
+}
+
 pub(crate) fn load_versioned_doc(
     path_str: &str,
     known: Option<FileVersion>,
@@ -1082,6 +1092,22 @@ mod tests {
         assert_eq!(derive(), first);
         assert_eq!(derive(), first);
         assert_eq!(stats.get(IdentityCounter::IdentityComputes), 2);
+    }
+
+    #[test]
+    fn request_identity_pending_needs_scope_path_and_empty_slot() {
+        // Outside a request no identity is pending.
+        assert!(!request_identity_pending("a.dxf"));
+        let (fresh, other, recorded) = with_request_snapshot("a.dxf", || {
+            let fresh = request_identity_pending("a.dxf");
+            let other = request_identity_pending("b.dxf");
+            record_request_identity("a.dxf", "x", None).unwrap();
+            (fresh, other, request_identity_pending("a.dxf"))
+        });
+        assert!(fresh, "the request path with an empty slot is pending");
+        assert!(!other, "another path string is not the request's");
+        assert!(!recorded, "a recorded identity is no longer pending");
+        assert!(!request_identity_pending("a.dxf"), "the request scope has ended");
     }
 
     #[test]
