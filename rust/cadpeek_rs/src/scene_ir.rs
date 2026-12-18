@@ -1361,14 +1361,33 @@ impl<'a> BuildCtx<'a> {
                                         .iter()
                                         .map(|line| crate::estimate_cad_text_width(line, h.max(1e-4), 0.85))
                                         .fold(0.0f64, f64::max);
-                                    let line_count = lines.iter().filter(|l| !l.trim().is_empty()).count().max(1);
-                                    let bottom = wy - (line_count - 1) as f64 * line_step;
+                                    // The render pass keeps empty-line spacing (lines stack by
+                                    // their original index), so the bbox bottom must use the
+                                    // last non-empty line's index, not the count of non-empty
+                                    // lines — otherwise trailing lines fall outside the box.
+                                    let last_line_idx = lines
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, l)| !l.trim().is_empty())
+                                        .map(|(i, _)| i)
+                                        .max()
+                                        .unwrap_or(0);
+                                    let bottom = wy - last_line_idx as f64 * line_step;
                                     let bbox = [
                                         wx,
                                         bottom,
                                         wx + w.max(h * 0.5),
                                         wy + h.max(1e-4),
                                     ];
+                                    // Visibility tested against every line anchor, not just the
+                                    // first: an XCLIP removing the first line while keeping a
+                                    // later one must not hide the still-visible annotation.
+                                    let anchors: Vec<[f64; 2]> = lines
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, l)| !l.trim().is_empty())
+                                        .map(|(i, _)| [wx, wy - i as f64 * line_step])
+                                        .collect();
                                     self.push_entity(
                                         SceneEntity {
                                             representation: Representation::TextAnchor,
@@ -1380,7 +1399,7 @@ impl<'a> BuildCtx<'a> {
                                             block_path: Arc::clone(block_path),
                                             bbox,
                                             text: Some(txt),
-                                            points: vec![[wx, wy]],
+                                            points: anchors,
                                             length: 0.0,
                                             area: 0.0,
                                             closed: false,
