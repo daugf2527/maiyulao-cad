@@ -1,7 +1,7 @@
 //! Page-only materialization for a model made of simple arrays. Never
 //! publish the partial scene as a snapshot usable by measure or render.
 use super::*;
-use cad_kernel::expander::{grid_cells, instance_key};
+use cad_kernel::expander::grid_cells;
 use cad_kernel::InsertCellSe3;
 
 pub(super) type Selection = FxHashMap<Handle, Vec<InsertCellSe3>>;
@@ -157,9 +157,9 @@ pub(super) fn plan(
                 (a.anchor.0, a.anchor.1, &ga.handle),
                 (b.anchor.0, b.anchor.1, &gb.handle),
             )
-            .then_with(|| {
-                instance_key(ga.ins, a.row, a.col).cmp(&instance_key(gb.ins, b.row, b.col))
-            })
+            // Full ties keep scene order (draw order of the grids, then row-major cells), the
+            // same tie-breaker the ordinary query sorter applies to a fully built scene.
+            .then_with(|| (a.grid, a.row, a.col).cmp(&(b.grid, b.row, b.col)))
         };
         if end < total {
             ranks.select_nth_unstable_by(end, cmp);
@@ -167,6 +167,8 @@ pub(super) fn plan(
         if start != 0 {
             ranks[..end].select_nth_unstable_by(start, cmp);
         }
+        // Materialize the page in scene order so its scene indices break ties as the full scene does.
+        ranks[start..end].sort_unstable_by_key(|r| (r.grid, r.row, r.col));
         for r in &ranks[start..end] {
             let g = &grids[r.grid];
             selected
