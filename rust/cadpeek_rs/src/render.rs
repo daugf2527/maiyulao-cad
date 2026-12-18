@@ -47,6 +47,25 @@ pub struct MissingGlyphsReport {
     pub unique_chars: usize,
     pub samples: Vec<String>,
     pub font_used: Option<String>,
+    /// Human-actionable remediation hint (install/pass a covering font).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    /// True when some missing chars are dropped inside SHX-stroke layout — passing
+    /// a TTF cannot recover those; only the real SHX font files can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shx_dropped: bool,
+}
+
+pub(crate) const RASTER_MIN_TEXT_PX_H: f64 = 1.5;
+
+pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
+    "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
+
+pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files via --shx-dir / CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
+
+pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
+    format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
 }
 
 pub(crate) fn merge_missing_glyphs(
@@ -55,11 +74,13 @@ pub(crate) fn merge_missing_glyphs(
     let mut total_count = 0usize;
     let mut uniq: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut font_used: Option<String> = None;
+    let mut shx_dropped_any = false;
     for r in reports {
         if r.count == 0 {
             continue;
         }
         total_count += r.count;
+        shx_dropped_any |= r.shx_dropped;
         if font_used.is_none() {
             font_used = r.font_used;
         }
@@ -77,6 +98,15 @@ pub(crate) fn merge_missing_glyphs(
         unique_chars,
         samples,
         font_used,
+        remediation: Some(
+            if shx_dropped_any {
+                MISSING_GLYPHS_REMEDIATION_SHX
+            } else {
+                MISSING_GLYPHS_REMEDIATION
+            }
+            .to_string(),
+        ),
+        shx_dropped: shx_dropped_any,
     })
 }
 
@@ -84,23 +114,63 @@ pub(crate) fn scan_ir_missing_glyphs(
     ir: &RichSceneIR,
     font: Option<&Font>,
     font_source: Option<&str>,
+    shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
+    raster_cull: Option<(f64, f64)>,
 ) -> Option<MissingGlyphsReport> {
     let mut total_missing = 0usize;
+    let mut shx_dropped = false;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(d) = prim {
+            // Text below the rasterizer's pixel threshold is absent from the output by
+            // design (illegible at that scale), not because of font coverage — counting
+            // it would flag renders whose pixels are identical to a perfect-font render.
+            if let Some((px_scale, min_px)) = raster_cull {
+                let px_h = d.height_world.abs()
+                    * px_scale
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT;
+                if px_h < min_px {
+                    continue;
+                }
+            }
+            let (primary, bigfont) = match shx_reg {
+                Some(reg) => (
+                    if d.primary_font.is_empty() { None } else { reg.get(&d.primary_font) },
+                    if d.big_font.is_empty() { None } else { reg.get(&d.big_font) },
+                ),
+                None => (None, None),
+            };
+            let shx_cov = |ch: char| {
+                primary.and_then(|f| f.encode_char(ch)).is_some()
+                    || bigfont.and_then(|f| f.encode_char(ch)).is_some()
+            };
+            // Wholesale fallback: when no glyph of the string is SHX-covered, layout
+            // returns no strokes and the whole string falls through to the TTF path;
+            // otherwise covered chars stroke-render and uncovered chars are dropped
+            // even when the TTF could cover them.
+            let any_shx = (primary.is_some() || bigfont.is_some())
+                && d.text
+                    .chars()
+                    .any(|ch| !ch.is_whitespace() && !ch.is_control() && shx_cov(ch));
             let text = &d.text;
             for ch in text.chars() {
                 if ch.is_whitespace() || ch.is_control() {
                     continue;
                 }
-                let missing = match font {
-                    Some(f) => f.lookup_glyph_index(ch) == 0,
-                    None => true,
+                let missing = if any_shx {
+                    !shx_cov(ch)
+                } else {
+                    match font {
+                        Some(f) => f.lookup_glyph_index(ch) == 0,
+                        None => true,
+                    }
                 };
                 if missing {
                     total_missing += 1;
                     uniq.insert(ch);
+                    if any_shx {
+                        shx_dropped = true;
+                    }
                 }
             }
         }
@@ -115,6 +185,15 @@ pub(crate) fn scan_ir_missing_glyphs(
         unique_chars,
         samples,
         font_used: font_source.map(String::from),
+        remediation: Some(
+            if shx_dropped {
+                MISSING_GLYPHS_REMEDIATION_SHX
+            } else {
+                MISSING_GLYPHS_REMEDIATION
+            }
+            .to_string(),
+        ),
+        shx_dropped,
     })
 }
 
@@ -2710,7 +2789,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 glyph_cache,
                 stroke_w: 0.95,
                 min_stroke_w: 0.55,
-                min_text_px_h: 1.5,
+                min_text_px_h: RASTER_MIN_TEXT_PX_H as f32,
                 max_text_px_h: 112.0,
                 shx_stroke_mul: 0.72,
                 transparent_bg: false,
@@ -3497,13 +3576,15 @@ pub(crate) fn render_file_with_labels_opts(
         &doc, path, &prepared, &opts, font_pair.as_ref().map(|(f, _)| f.as_ref()),
     );
     ir.check_text_layout()?;
-    let missing_glyphs = scan_ir_missing_glyphs(
-        &ir,
-        font_pair.as_ref().map(|(f, _)| f.as_ref()),
-        font_pair.as_ref().map(|(_, s)| s.as_str()),
-    );
     let font = font_pair.map(|(f, _)| f);
     let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let missing_glyphs = scan_ir_missing_glyphs(
+        &ir,
+        font.as_ref().map(|f| f.as_ref()),
+        font_source.as_deref(),
+        Some(shx_reg.as_ref()),
+        Some((vp.scale, RASTER_MIN_TEXT_PX_H)),
+    );
     let mut glyph_cache = HashMap::with_capacity(256);
     let mut emitter = RasterEmitter::new(
         &ir,
@@ -3604,6 +3685,9 @@ pub(crate) fn render_file_with_labels_opts(
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(missing_glyphs_degraded_reason(mg));
+    }
     let degraded = !degraded_reasons.is_empty();
     let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene_with_overwrite(
         path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg, allow_labels_overwrite,

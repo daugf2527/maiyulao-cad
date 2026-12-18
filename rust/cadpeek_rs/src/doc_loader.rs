@@ -1932,6 +1932,33 @@ mod tests {
     }
 
     #[test]
+    fn block_expansion_estimate_preserves_case_folded_cycles_and_reuse() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("Cycle");
+        let owner = doc.allocate_handle();
+        block.handle = owner;
+        doc.block_records.add(block).unwrap();
+
+        let mut edge = Insert::new("cYcLe", Vector3::ZERO);
+        edge.common.owner_handle = owner;
+        doc.add_entity(EntityType::Insert(edge)).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 2.0, 0.0, 0.0);
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+
+        for name in ["Cycle", "cYcLe"] {
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                .unwrap();
+        }
+        // Each root INSERT sees one line and a recursive child charged as INSERT + fallback.
+        assert_eq!(estimate_expanded_entities_with_clamped(&doc), (8, 8, 0));
+    }
+
+    #[test]
     fn deep_branching_block_dag_estimator_memoizes_past_max_block_depth() {
         let mut dxf = String::from(
             "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n",

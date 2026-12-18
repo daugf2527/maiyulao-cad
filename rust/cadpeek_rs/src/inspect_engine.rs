@@ -1118,7 +1118,7 @@ fn inspect_with_rows(
                     }
                 }
                 EntityType::Unknown(_) | EntityType::Extended(_) => {
-                    let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity(be);
+                    let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity_scaled(be, doc.header.dim_scale);
                     if let Some(dec) = decoded_tarch.as_ref() {
                         if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                             if let (Some(center), Some(txt), Some(height)) =
@@ -1675,7 +1675,7 @@ fn inspect_with_rows(
                 *has_3d.entry(dt.to_string()).or_insert(0) += 1;
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity(e);
+                let decoded_tarch = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, doc.header.dim_scale);
                 if let Some(dec) = decoded_tarch.as_ref() {
                     if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                         if let (Some(center), Some(txt), Some(height)) =

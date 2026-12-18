@@ -940,7 +940,8 @@ pub fn decode_document_custom_entities(
                         raw_graphics_primitives: prims,
                         xdata,
                         raw_bytes: Vec::new(),
-                    });
+                    ..Default::default()
+                });
                     sources.push("extended_arch");
                     map3d_sidecars.push(attached_od);
                 }
@@ -964,7 +965,8 @@ pub fn decode_document_custom_entities(
                         raw_graphics_primitives: prims,
                         xdata,
                         raw_bytes: proxy_bytes[..raw_bytes_cap].to_vec(),
-                    });
+                    ..Default::default()
+                });
                     sources.push("extended_proxy");
                     map3d_sidecars.push(attached_od);
                 }
@@ -987,7 +989,8 @@ pub fn decode_document_custom_entities(
                             raw_graphics_primitives: common_proxy_prims,
                             xdata,
                             raw_bytes: Vec::new(),
-                        });
+                    ..Default::default()
+                });
                         sources.push("extended_registered_class");
                         map3d_sidecars.push(attached_od);
                     }
@@ -1002,7 +1005,8 @@ pub fn decode_document_custom_entities(
                             raw_graphics_primitives: common_proxy_prims,
                             xdata,
                             raw_bytes: Vec::new(),
-                        });
+                    ..Default::default()
+                });
                         sources.push("object_data_attachment");
                         map3d_sidecars.push(None);
                     }
@@ -1017,6 +1021,7 @@ pub fn decode_document_custom_entities(
                     raw_graphics_primitives: common_proxy_prims,
                     xdata,
                     raw_bytes: Vec::new(),
+                    ..Default::default()
                 });
                 sources.push("unknown_entity");
                 map3d_sidecars.push(attached_od);
@@ -1031,7 +1036,8 @@ pub fn decode_document_custom_entities(
                         raw_graphics_primitives: Vec::new(),
                         xdata,
                         raw_bytes: Vec::new(),
-                    });
+                    ..Default::default()
+                });
                     sources.push("object_data_attachment");
                     map3d_sidecars.push(None);
                 }
@@ -1401,7 +1407,8 @@ mod tests {
             xdata,
             raw_graphics_primitives: Vec::new(),
             raw_bytes: Vec::new(),
-        };
+                    ..Default::default()
+                };
         let rec = reg.decode_entity(&raw);
         assert_eq!(rec.enabler_id.as_deref(), Some("enabler-map3d"));
         let caps = &rec.output.semantic_props["capabilities"];

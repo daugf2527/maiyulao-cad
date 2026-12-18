@@ -48,8 +48,7 @@ pub use native_engines::{
     VbaProjectAuditSummary,
 };
 pub use vertical_classes::{
-    cut_tin_surface_profiles, cut_tin_triangles_exact, inspect_vertical_classes, ArchEntitySummary,
-    CivilEntitySummary, ContinuousWallChainSummary, MemberSizeSummary, MvBlockRefSummary,
-    OpeningSizeSummary, RegisteredVerticalClass, StairSizeSummary, TinSectionPointSummary,
-    TinSectionProfile, VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
+    inspect_vertical_classes, ArchEntitySummary, CivilEntitySummary, ContinuousWallChainSummary,
+    MemberSizeSummary, MvBlockRefSummary, OpeningSizeSummary, RegisteredVerticalClass,
+    StairSizeSummary, VerticalClassesReport, VerticalObjectSummary, WallGeometrySummary,
 };

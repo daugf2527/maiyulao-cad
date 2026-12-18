@@ -65,13 +65,8 @@ pub(crate) fn ensure_domain_hooks_registered() {
         crate::decode_ctx::register_private_pua_decoder(
             crate::domains::aec::decode_rebar_private_codes_hook,
         );
-        crate::protocol::register_custom_class_classifier(
-            crate::domains::tarch::classify_tarch_class,
-        );
         crate::protocol::register_custom_outline(crate::domains::tarch::outline);
-        crate::protocol::register_custom_binary_decoder(
-            crate::domains::tarch::decode_binary_tarch_entity,
-        );
+        crate::protocol::register_enabler_registry(crate::domains::default_enabler_registry());
         crate::render::register_linetype_name_fallback(
             crate::domains::titleblock::cjk_linetype_fallback,
         );

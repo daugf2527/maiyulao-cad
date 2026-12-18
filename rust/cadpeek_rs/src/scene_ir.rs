@@ -1342,7 +1342,7 @@ impl<'a> BuildCtx<'a> {
                 return Some(bbox);
             }
             EntityType::Unknown(_) | EntityType::Extended(_) => {
-                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity(e) {
+                if let Some(dec) = crate::protocol::decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) {
                     if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
                         if let (Some(center), Some(txt)) = (dec.center, dec.label.clone()) {
                             if !txt.trim().is_empty() {
@@ -1351,9 +1351,44 @@ impl<'a> BuildCtx<'a> {
                                 {
                                     let (wx, wy) = mat.apply(center[0], center[1]);
                                     let h = base_h * mat.scale_est().max(1e-9);
-                                    let h_eff = h.max(1e-12);
-                                    let w = crate::estimate_cad_text_width(&txt, h_eff, 0.85);
-                                    let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
+                                    // Multi-line callouts (T20 multileader joins payload lines
+                                    // with '\n') stay a single scene row — splitting them would
+                                    // break inspect/query pagination parity and handle-based
+                                    // source lookups. The bbox therefore spans every line:
+                                    // width is the widest line, lines stack downward at 1.5h.
+                                    let lines: Vec<&str> = txt.split('\n').collect();
+                                    let line_step = h * 1.5;
+                                    let w = lines
+                                        .iter()
+                                        .map(|line| crate::estimate_cad_text_width(line, h.max(1e-12), 0.85))
+                                        .fold(0.0f64, f64::max);
+                                    // The render pass keeps empty-line spacing (lines stack by
+                                    // their original index), so the bbox bottom must use the
+                                    // last non-empty line's index, not the count of non-empty
+                                    // lines — otherwise trailing lines fall outside the box.
+                                    let last_line_idx = lines
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, l)| !l.trim().is_empty())
+                                        .map(|(i, _)| i)
+                                        .max()
+                                        .unwrap_or(0);
+                                    let bottom = wy - last_line_idx as f64 * line_step;
+                                    let bbox = [
+                                        wx,
+                                        bottom,
+                                        wx + w.max(h * 0.5),
+                                        wy + h.max(1e-12),
+                                    ];
+                                    // Visibility tested against every line anchor, not just the
+                                    // first: an XCLIP removing the first line while keeping a
+                                    // later one must not hide the still-visible annotation.
+                                    let anchors: Vec<[f64; 2]> = lines
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, l)| !l.trim().is_empty())
+                                        .map(|(i, _)| [wx, wy - i as f64 * line_step])
+                                        .collect();
                                     self.push_entity(
                                         SceneEntity {
                                             representation: Representation::TextAnchor,
@@ -1365,7 +1400,7 @@ impl<'a> BuildCtx<'a> {
                                             block_path: Arc::clone(block_path),
                                             bbox,
                                             text: Some(txt),
-                                            points: vec![[wx, wy]],
+                                            points: anchors,
                                             length: 0.0,
                                             area: 0.0,
                                             closed: false,
@@ -2975,13 +3010,25 @@ fn build_scene_with_diagnostics(
                                 return true;
                             }
                             let before = extra.len();
-                            if ent.points.len() == 1 {
-                                let p = ent.points[0];
-                                let pt_ok = p[0] >= vp_box[0]
+                            let pt_in_vp = |p: [f64; 2]| {
+                                p[0] >= vp_box[0]
                                     && p[0] <= vp_box[2]
                                     && p[1] >= vp_box[1]
                                     && p[1] <= vp_box[3]
-                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]));
+                                    && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
+                            };
+                            if ent.representation == Representation::TextAnchor {
+                                // Text rows carry anchor points, not a drawable path — one per
+                                // line for multiline annotations. They must never fall through
+                                // to the open-polyline clipping below, which would splice the
+                                // anchors into segments and rewrite the bbox. The row survives
+                                // when any line anchor is inside the viewport.
+                                let any_ok = ent.points.iter().copied().any(pt_in_vp);
+                                if any_ok { rescale_vp_entity(ent); }
+                                return any_ok;
+                            }
+                            if ent.points.len() == 1 {
+                                let pt_ok = pt_in_vp(ent.points[0]);
                                 if pt_ok { rescale_vp_entity(ent); }
                                 return pt_ok;
                             } else if let Some(paths) = ent.hatch_paths.as_deref() {

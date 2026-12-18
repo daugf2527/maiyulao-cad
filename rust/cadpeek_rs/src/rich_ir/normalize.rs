@@ -1843,8 +1843,8 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        use crate::protocol::decode_single_tarch_dxf_entity;
-        let Some(dec) = decode_single_tarch_dxf_entity(e) else {
+        use crate::protocol::decode_single_tarch_dxf_entity_scaled;
+        let Some(dec) = decode_single_tarch_dxf_entity_scaled(e, self.doc.header.dim_scale) else {
             return false;
         };
         if matches!(dec.kind, crate::protocol::TarchEntityKind::Text) {
@@ -1862,29 +1862,77 @@ impl<'a> RichBuildCtx<'a> {
                 return false;
             };
             let (wx, wy) = mat.apply(center[0], center[1]);
-            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                crate::rich_ir::PositionedTextData {
-                    text: text.clone(),
-                    anchor_world: [wx, wy],
-                    height_world: base_h * mat.scale_est(),
-                    width_factor: 0.85,
-                    rotation_rad: 0.0,
-                    align_x: 0.0,
-                    align_y: 0.0,
-                    underlined: false,
-                    primary_font: String::new(),
-                    big_font: String::new(),
-                    etype: "TEXT",
-                    handle: Some(dec.handle.clone()),
-                    is_label: true,
-                    label_group: None,
-                    group_full_text: None,
-                    group_anchor_world: None,
+            // Multi-line callouts (T20 multileader joins payload lines with '\n'):
+            // the glyph drawing loop is single-line only, so emit one positioned
+            // text per line stacked downward at 1.5x the text height.
+            let height_world = base_h * mat.scale_est();
+            let line_step = height_world * 1.5;
+            let lines: Vec<&str> = text.split('\n').collect();
+            let non_empty = lines.iter().filter(|l| !l.trim_end().is_empty()).count();
+            let grp = if non_empty > 1 {
+                self.next_label_group = self.next_label_group.wrapping_add(1);
+                Some(self.next_label_group)
+            } else {
+                None
+            };
+            let mut emitted = false;
+            let mut first_emitted = false;
+            for (line_idx, line) in lines.iter().enumerate() {
+                let line = line.trim_end();
+                if line.is_empty() {
+                    continue;
+                }
+                let first = grp.is_some() && !first_emitted;
+                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                    crate::rich_ir::PositionedTextData {
+                        text: line.to_string(),
+                        anchor_world: [wx, wy - line_idx as f64 * line_step],
+                        height_world,
+                        width_factor: 0.85,
+                        rotation_rad: 0.0,
+                        align_x: 0.0,
+                        align_y: 0.0,
+                        underlined: false,
+                        primary_font: String::new(),
+                        big_font: String::new(),
+                        etype: "TEXT",
+                        handle: Some(dec.handle.clone()),
+                        is_label: true,
+                        label_group: grp,
+                        group_full_text: first.then(|| text.clone()),
+                        group_anchor_world: first.then_some([wx, wy]),
+                        style: style_id,
+                        clip_id,
+                    },
+                )));
+                emitted = true;
+                first_emitted = true;
+            }
+            // Text-like custom entities can also carry a connector polyline in
+            // their decoded point sequence (callout leaders). Draw it under the
+            // text so the annotation reads as a leadered label rather than
+            // floating text.
+            if dec.points.len() >= 2 {
+                let pts: Vec<[f64; 2]> = dec
+                    .points
+                    .iter()
+                    .map(|&[x, y]| {
+                        let (wx2, wy2) = mat.apply(x, y);
+                        [wx2, wy2]
+                    })
+                    .collect();
+                self.primitives.push(RichPrimitive::StrokePolyline {
+                    pts,
+                    closed: false,
                     style: style_id,
+                    width_mul: 1.0,
+                    constant_width_world: 0.0,
+                    force_solid: false,
+                    explicit_dash_px: None,
                     clip_id,
-                },
-            )));
-            return true;
+                });
+            }
+            return emitted;
         }
         let Some(shape) = dec.outline() else {
             self.skip_entity(e, "missing_custom_geometry");

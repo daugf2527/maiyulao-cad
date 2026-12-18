@@ -85,6 +85,7 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
                     && x.base.style_name == y.base.style_name
                     && x.base.text_override().unwrap_or("<>")
                         == y.base.text_override().unwrap_or("<>")
+                    && x.base.text_user_positioned == y.base.text_user_positioned
                     && pt(x.base.text_middle_point, y.base.text_middle_point)
                     && pt(x.first_point, y.first_point)
                     && pt(x.second_point, y.second_point)

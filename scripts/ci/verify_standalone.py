@@ -62,7 +62,9 @@ def check_drawing(run, work, source, bounds, area, circles):
     png = source.stem + ".png"
     render = run("render", name, "-o", png, "--max-px", "256")
     if source == PARITY:
-        require(render.get("degraded_reasons", []) == info.get("degraded_reasons", []),
+        render_reasons = [r for r in render.get("degraded_reasons", [])
+                          if not r.startswith("missing_font_glyphs(")]
+        require(render_reasons == info.get("degraded_reasons", []),
                 f"{name} render warnings differ from inspect")
     require(render["bbox"] == bounds and render["drawn_primitives"] > 0,
             f"{name} render extents or primitives")
@@ -91,9 +93,16 @@ def verify(binary, work):
             require(result["ok"] is True, "command failed")
             if result.get("degraded"):
                 reasons = result.get("degraded_reasons")
-                # The parity DWG references txt.shx. Only inspect lists the font names.
-                require(args[:2] in (("inspect", PARITY.name), ("render", PARITY.name))
-                        and reasons == ["missing_shx_fonts(1)"]
+                # The parity DWG references txt.shx and contains CJK text. Beyond the
+                # missing SHX file itself, render may honestly report uncovered glyphs
+                # (missing_font_glyphs) when the host has no CJK-capable font — that is
+                # environment-dependent (bare Linux vs Windows/macOS runners) and correct.
+                if args[:2] not in (("inspect", PARITY.name), ("render", PARITY.name)):
+                    require(False, f"degraded: {reasons}")
+                font_glyph_reasons = [r for r in reasons if r.startswith("missing_font_glyphs(")]
+                rest = [r for r in reasons if not r.startswith("missing_font_glyphs(")]
+                require(rest == ["missing_shx_fonts(1)"]
+                        and (not font_glyph_reasons or args[0] == "render")
                         and (args[0] == "render" or result["missing_shx_fonts"] == ["txt"]),
                         f"degraded: {reasons}")
         except (ValueError, KeyError, TypeError) as exc:

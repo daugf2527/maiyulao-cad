@@ -113,12 +113,12 @@ pub(crate) fn resolve_dim_style_overrides_with_source(
     d: &acadrust::entities::Dimension,
 ) -> (Option<f64>, String, i16, bool) {
     use acadrust::tables::DimStyle;
-    use acadrust::xdata::XDataValue;
     let base = d.base();
     let style = doc.dim_styles.get(&base.style_name);
 
-    // Delegate numeric/integer `ACAD`/`DSTYLE` overrides (`DIMLFAC` 144, `DIMLUNIT` 277, `DIMSCALE` 40,
-    // `DIMDEC` 271, etc.) to official `acadrust::tables::DimStyle::with_overrides()` (PR #1177).
+    // Delegate all `ACAD`/`DSTYLE` overrides (including `DIMLFAC` 144, `DIMLUNIT` 277,
+    // `DIMSCALE` 40, `DIMDEC` 271, and string `DIMPOST` code 3) to official
+    // `acadrust::tables::DimStyle::with_overrides()`.
     let base_style = style.cloned().unwrap_or_else(|| {
         let mut s = DimStyle::standard();
         if doc.header.dim_linear_scale.is_finite() && doc.header.dim_linear_scale > 0.0 {
@@ -130,53 +130,28 @@ pub(crate) fn resolve_dim_style_overrides_with_source(
         .with_overrides(&base.common.extended_data)
         .unwrap_or(base_style);
 
-    // Upstream `DimStyle::with_overrides` models numeric/integer codes and skips string code 3 (`DIMPOST`),
-    // so read only code 3 (`DIMPOST`) string overrides here.
-    let mut dimpost_xdata: Option<String> = None;
-    if let Some(rec) = base.common.extended_data.get_record("ACAD") {
-        let mut in_dstyle = false;
-        let vals = &rec.values;
-        for i in 0..vals.len() {
-            if matches!(&vals[i], XDataValue::String(s) if s.eq_ignore_ascii_case("DSTYLE")) {
-                in_dstyle = true;
-                continue;
-            }
-            if !in_dstyle {
-                continue;
-            }
-            if matches!(vals[i], XDataValue::ControlString(ref s) if s == "}") {
-                break;
-            }
-            if matches!(vals[i], XDataValue::Integer16(3)) {
-                if let Some(XDataValue::String(s)) = vals.get(i + 1) {
-                    dimpost_xdata = Some(s.clone());
-                }
-            }
+    let normalize_dimpost = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.is_empty() || t == "." || t == "<>" {
+            String::new()
+        } else {
+            raw.to_string()
         }
-    }
+    };
 
     let dimlfac = (eff_style.dimlfac.is_finite() && eff_style.dimlfac > 0.0)
         .then_some(eff_style.dimlfac);
-    let (dimpost, dimpost_from_header) = if let Some(xd) = dimpost_xdata {
-        let s = if xd.trim() == "." { String::new() } else { xd };
-        (s, false)
-    } else if let Some(st) = style {
-        // Style exists: honor ONLY the style's own DIMPOST; never fall back to header `$DIMPOST`
-        // (which is merely the active-style default for newly created dimensions).
-        let t = st.dimpost.trim();
-        let s = if t.is_empty() || t == "." || t == "<>" {
-            String::new()
-        } else {
-            st.dimpost.clone()
-        };
-        (s, false)
+    let (dimpost, dimpost_from_header) = if style.is_some() {
+        // Style exists: honor ONLY the style (plus any DSTYLE XData override); never fall back
+        // to header `$DIMPOST` (which is merely the active-style default for newly created dims).
+        (normalize_dimpost(&eff_style.dimpost), false)
+    } else if !eff_style.dimpost.trim().is_empty() {
+        // Missing style, but DSTYLE XData explicitly specified/cleared DIMPOST (code 3).
+        (normalize_dimpost(&eff_style.dimpost), false)
     } else {
-        let hp = doc.header.dim_post.trim();
-        if hp.is_empty() || hp == "." || hp == "<>" {
-            (String::new(), false)
-        } else {
-            (doc.header.dim_post.clone(), true)
-        }
+        let hp = normalize_dimpost(&doc.header.dim_post);
+        let from_header = !hp.is_empty();
+        (hp, from_header)
     };
     let dimlunit = eff_style.dimlunit;
     (dimlfac, dimpost, dimlunit, dimpost_from_header)
