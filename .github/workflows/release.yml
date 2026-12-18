@@ -431,7 +431,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: python-release
           path: dist
@@ -447,7 +447,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: python-arm64
           path: dist
@@ -486,7 +486,7 @@ jobs:
           grep -q '[^[:space:]]' release-notes.md
           test "$TAG" = "v$(jq -r .version package.json)"
           python3 scripts/ci/sync_versions.py --check
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-artifacts
           merge-multiple: true
@@ -537,7 +537,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: "{wheels-*,sdist}"
           path: dist

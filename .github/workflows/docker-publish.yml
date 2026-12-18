@@ -148,7 +148,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Download GHCR digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: /tmp/digests-ghcr
           pattern: digests-ghcr-*
@@ -178,7 +178,7 @@ jobs:
       # ---- Docker Hub (optional, secret-gated) ----
       - name: Download Docker Hub digests
         if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: /tmp/digests-hub
           pattern: digests-hub-*
