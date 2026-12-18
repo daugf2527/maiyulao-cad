@@ -192,6 +192,55 @@ fn xclip_roundtrip_requires_matching_evidence() {
 }
 
 #[test]
+fn xclip_rect_corners_are_valid_independent_of_clip_space_scale() {
+    use acadrust::types::Matrix4;
+
+    let small = 2_f64.powi(-45);
+    let large = 2_f64.powi(45);
+    for (sx, sy, valid) in [
+        (1., 1., true),
+        (small, 1., true),
+        (1., small, true),
+        (large, large, true),
+        (0., 1., false),
+        (1., 0., false),
+        (f64::INFINITY, 1., false),
+        (1., f64::NAN, false),
+    ] {
+        let mut doc = CadDocument::new();
+        let mut ins = Insert::new("TEST", Vector3::new(0., 0., 0.));
+        ins.common.handle = doc.allocate_handle();
+        // Reversed corners, expressed in the boundary's own coordinate system.
+        add_xclip_to_insert(
+            &mut doc,
+            ins.common.handle,
+            vec![Vector2::new(4. * sx, 8. * sy), Vector2::new(sx, 2. * sy)],
+            false,
+        );
+        ins.common.xdictionary_handle = doc.objects.values().find_map(|obj| match obj {
+            ObjectType::Dictionary(d) if d.owner == ins.common.handle => Some(d.handle),
+            _ => None,
+        });
+        if valid {
+            let sf = doc.objects.values_mut().find_map(|obj| match obj {
+                ObjectType::SpatialFilter(sf) => Some(sf),
+                _ => None,
+            }).unwrap();
+            sf.clip_bound_transform = Matrix4::scaling(sx.recip(), sy.recip(), 1.);
+        }
+
+        let index = build_xclip_index(&doc);
+        let expected = valid.then_some([1., 2., 4., 8.]);
+        assert_eq!(index.clip_box_wcs(&ins, (0., 0.)), expected, "scale {sx} × {sy}");
+        assert_eq!(XClipIndex::clip_box_wcs_single(&doc, &ins, (0., 0.)), expected);
+        if valid {
+            assert!(index.point_inside_clip(&ins, (0., 0.), 2., 4.));
+            assert!(!index.point_inside_clip(&ins, (0., 0.), 5., 4.));
+        }
+    }
+}
+
+#[test]
 fn xclip_missing_record_does_not_invert_or_shrink_differently() {
     let mut doc = CadDocument::new();
     let mut ins = Insert::new("TEST", Vector3::new(0., 0., 0.));
