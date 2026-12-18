@@ -913,9 +913,16 @@ pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
                 .iter()
                 .map(|e| (e.start_bit, e.end_bit))
                 .collect();
+            // A genuine field never overlaps a genuine string — but coordinate
+            // bits easily read as short noise strings (a valid triple's own bytes
+            // can spell two GBK characters), and dropping the triple then kills
+            // the entity's only position. Long strings are essentially never
+            // noise, so only they veto a triple; short ones lose the tie because
+            // the compressed-triple shape is the stricter evidence.
             point_triples.retain(|t| {
                 !spans
                     .iter()
+                    .filter(|&&(a, b)| (b - a) >= 5 * 8)
                     .any(|&(a, b)| t.start_bit < b && a < t.end_bit)
             });
         }

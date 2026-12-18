@@ -677,8 +677,17 @@ pub fn decode_binary_tarch_fields(
             // ±4..6 constant values in every payload (format boilerplate bytes
             // read at a shifted bit offset); those exact constants are rejected
             // pointwise so genuine vertices near the drawing origin survive.
+            // The contiguous-run vertex storage is viewer-validated on the 2007+
+            // generation only. Inline-generation payloads carry dense binary with
+            // no stream boundary, and annotation bytes satisfy the pair shape
+            // often enough to draw leader lines that do not exist — so the scan
+            // stays off there until the class layout is mapped.
             let scan_limit = stream_start.unwrap_or(raw.len() as i64 * 8);
-            let run = crate::domains::tarch_binary::scan_contiguous_xy_run_before(raw, scan_limit);
+            let run = if payload.inline_generation {
+                Vec::new()
+            } else {
+                crate::domains::tarch_binary::scan_contiguous_xy_run_before(raw, scan_limit)
+            };
             const BOILERPLATE: [f64; 6] = [4.000081, 4.187572, 5.750077, 5.875073, 4.375064, 3.781277];
             let is_boilerplate = |v: f64| BOILERPLATE.iter().any(|&c| (v.abs() - c).abs() < 1e-3);
             let mut verts: Vec<[f64; 2]> = run
