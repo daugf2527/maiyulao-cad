@@ -265,7 +265,9 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
         if version.is_some_and(|v| !v.unchanged(path)) {
             continue;
         }
-        let font = Arc::new(Font::from_bytes(bytes, source.index)?);
+        let font = Font::from_bytes(bytes.clone(), source.index)
+            .or_else(|| if source.index != 0 { Font::from_bytes(bytes, 0) } else { None })
+            .map(Arc::new)?;
         let evicted = {
             let mut g = lock_vec_cache(cache);
             if FONT_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation {
@@ -540,6 +542,21 @@ pub fn discover_user_cjk_font_in_dirs(roots: &[std::path::PathBuf]) -> Option<St
     best.map(|(_, path)| path)
 }
 
+/// Face index 2 (Simplified Chinese) only applies to TrueType collections;
+/// a single-face .otf/.ttf has exactly one face at index 0, and requesting
+/// index 2 makes the font loader reject the file entirely (losing all CJK glyphs).
+fn cjk_face_index_for_path(path: &str) -> u32 {
+    let is_collection = path
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttc"));
+    if is_collection && path.contains("NotoSansCJK") {
+        2
+    } else {
+        0
+    }
+}
+
 struct FontSource {
     path: String,
     index: u32,
@@ -552,7 +569,7 @@ impl FontSource {
         if !metadata.is_file() || metadata.len() == 0 || fs::File::open(&path).is_err() {
             return None;
         }
-        let index = if path.contains("NotoSansCJK") { 2 } else { 0 };
+        let index = cjk_face_index_for_path(&path);
         Some(Self { path, index, embedded: None })
     }
 
@@ -561,6 +578,12 @@ impl FontSource {
             Some(data) => Some(data.to_vec()),
             None => fs::read(&self.path).ok(),
         }
+    }
+
+    fn covers_cjk(&self) -> bool {
+        self.read()
+            .and_then(|bytes| Font::from_bytes(bytes, 0))
+            .is_some_and(|f| f.lookup_glyph_index('中') != 0)
     }
 }
 
@@ -613,7 +636,13 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
     if let Some(source) = candidates.into_iter().find_map(FontSource::file) {
         return Some(source);
     }
-    if let Some(source) = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file) {
+    // `fc-match ':lang=zh'` is only a hint: fontconfig may answer a Latin-only
+    // font (e.g. DejaVuSans) when no CJK font is registered system-wide, which
+    // would shadow user-installed or embedded CJK fonts. Verify glyph coverage.
+    if let Some(source) = discover_linux_cjk_font_via_fc_match()
+        .and_then(FontSource::file)
+        .filter(|s| s.covers_cjk())
+    {
         return Some(source);
     }
     if let Some(source) = discover_user_cjk_font().and_then(FontSource::file) {
@@ -3839,6 +3868,29 @@ mod tests {
         );
         assert!(outcome.drawn_primitives >= 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cjk_face_index_only_for_ttc_collections() {
+        assert_eq!(cjk_face_index_for_path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), 2);
+        assert_eq!(cjk_face_index_for_path("/home/u/.local/share/fonts/NotoSansCJKsc-Regular.otf"), 0);
+        assert_eq!(cjk_face_index_for_path("C:\\Windows\\Fonts\\msyh.TTC"), 0);
+        assert_eq!(cjk_face_index_for_path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), 0);
+    }
+
+    #[test]
+    fn fc_match_latin_false_positive_lacks_cjk_coverage() {
+        // Regression: fontconfig may resolve `:lang=zh` to DejaVuSans on hosts without
+        // a registered CJK font; the candidate must be rejected by glyph coverage so
+        // user-installed or embedded CJK fonts are not shadowed.
+        for latin in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ] {
+            if let Some(source) = FontSource::file(latin.to_string()) {
+                assert!(!source.covers_cjk(), "{latin} must not pass CJK coverage validation");
+            }
+        }
     }
 
     #[test]
