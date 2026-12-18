@@ -8,6 +8,7 @@
 //! - 项目图成员以 doc_id 为首键（未加载的图纸集条目为 null，根 doc_id 为 null）；inspect <dir> 与
 //!   audit <dir> 给出相同的图号与成员 doc_id，目录含 .dst 或调用方 --layout / --no-rotate 非默认时
 //!   两者的 project_graph.sheets 仍整体相等（catalog 行仍按调用方 layout）。
+//! - 目录中无法解析的 .dst：inspect <dir> 成功并计入 project_graph.failed_files，audit <dir> 整体失败。
 //! 合成图纸为全 ASCII 的 R12 DXF（各含一条 LINE）与内容为垃圾字节的 DWG；.dst 由 acadrust 的
 //! SheetSetDatabase 在临时目录内生成。不使用 --context / --save-context；断言不依赖宿主路径，
 //! 失败消息中的 stderr 以 <tmp> 占位临时目录。
@@ -667,6 +668,26 @@ fn inspect_directory_applies_sheet_set_like_audit() {
     assert_eq!(inspected["project_graph"]["failed_files"], 0, "no member or sheet set fails");
     let graph = serde_json::to_string(&inspected["project_graph"]).expect("serialize project_graph");
     assert!(!graph.contains(path_str(tmp.path())), "project_graph leaks the temporary directory");
+}
+
+#[test]
+fn unreadable_sheet_set_counts_as_failed_in_inspect_but_fails_audit() {
+    let tmp = hermetic_tempdir();
+    let dir = tmp.path().join("bad_dst");
+    std::fs::create_dir_all(&dir).expect("create bad_dst dir");
+    write_line_dxf(&dir.join("plan.dxf"), "10");
+    std::fs::write(dir.join("bad.dst"), b"GARBAGE-NOT-A-SHEET-SET").expect("write bad.dst");
+    let out = tmp.path().join("cat");
+    let (_, inspected) = run_cli_json(
+        tmp.path(),
+        "inspect_bad_dst",
+        &["inspect", path_str(&dir), "--out", path_str(&out), "--json"],
+        None,
+    );
+    assert_eq!(inspected["project_graph"]["failed_files"], 1, "the unreadable sheet set is one failed file");
+    assert_eq!(sheet(&inspected, "plan.dxf")["file_path"], "plan.dxf", "the readable drawing stays a sheet");
+    let (exit, stdout, stderr) = run_cli(tmp.path(), "audit_bad_dst", &["audit", path_str(&dir), "--json"], None);
+    assert!(!exit.success(), "audit must fail on an unreadable sheet set; stdout: {stdout}; stderr tail: {stderr}");
 }
 
 #[test]
