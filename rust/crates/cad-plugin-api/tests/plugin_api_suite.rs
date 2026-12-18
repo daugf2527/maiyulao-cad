@@ -96,6 +96,7 @@ fn test_b1_enabler_registry_deterministic_lookup_and_batch_decode() {
         raw_graphics_primitives: vec![],
         xdata: BTreeMap::new(),
         raw_bytes: vec![0xDE, 0xAD],
+        ..Default::default()
     };
     let unmatched_with_proxy = CustomEntityRawView {
         handle: 0x1A2C,
@@ -112,6 +113,7 @@ fn test_b1_enabler_registry_deterministic_lookup_and_batch_decode() {
         }],
         xdata: BTreeMap::new(),
         raw_bytes: vec![],
+        ..Default::default()
     };
 
     let records = reg.decode_batch(&[matched, unmatched_with_proxy]);
