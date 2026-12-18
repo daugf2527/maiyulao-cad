@@ -479,6 +479,47 @@ pub fn scan_point_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTr
     out
 }
 
+/// Pipe-aware variant of [`scan_point_triples_before`]. T20 v9 pipes store the start
+/// vertex with an exactly-zero Z but later vertices with their real elevation (e.g.
+/// 1500/3000mm), so the exact-zero mandate loses the end of straight segments. This
+/// variant accepts an elevation-carrying triple when Z falls in the plausible building
+/// elevation range while X/Y stay horizontal-plausible; downstream structural filters
+/// (same-axis ordinate sharing, label proximity) remain the noise gate.
+pub fn scan_pipe_vertex_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTriple> {
+    let mut out = Vec::new();
+    let bits = limit_bits.min(data.len() as i64 * 8);
+    for start in 0..bits.saturating_sub(8) {
+        let mut reader = TchBitReader::new(data, start);
+        let Some(a) = reader.read_bit_double() else {
+            continue;
+        };
+        if !plausible_horizontal(a) {
+            continue;
+        }
+        let Some(b) = reader.read_bit_double() else {
+            continue;
+        };
+        let Some(c) = reader.read_bit_double() else {
+            continue;
+        };
+        if !plausible_horizontal(b) {
+            continue;
+        }
+        // Z is either the compressed exactly-zero plan ordinate or a building elevation.
+        // Tight bounds matter: overlap artifacts re-decode an X ordinate into Z, and
+        // drawing-scale X values (millions) must not pass as elevations.
+        let z_ok = c == 0.0 || (c.abs() >= 1.0 && c.abs() < 1.0e5);
+        if z_ok {
+            out.push(TchPointTriple {
+                start_bit: start,
+                end_bit: reader.position,
+                values: [a, b, c],
+            });
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TchRawPoint {
     pub x: f64,
