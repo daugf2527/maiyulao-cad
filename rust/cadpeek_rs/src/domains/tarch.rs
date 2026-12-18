@@ -438,47 +438,52 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
             // point is never shared (label anchor). Overlapping bit windows produce
             // artifact triples inside a real vertex's bit span, so accept candidates in
             // bit order only when their span does not overlap an accepted vertex.
-            let mut accepted: Vec<crate::domains::tarch_binary::TchPoint> = Vec::new();
-            for p in &points {
-                if accepted
-                    .iter()
-                    .any(|a| p.start_bit < a.end_bit && a.start_bit < p.end_bit)
-                {
-                    continue;
-                }
-                // Overlap-misread windows re-decode a real vertex's ordinates in swapped
-                // positions (candidate X equals a real Y, or vice versa). Exact ordinate
-                // reuse across million-scale drawing coordinates is otherwise impossible,
-                // so this signature rejects the artifact without touching real vertices.
-                let swapped = accepted.iter().any(|a| {
-                    (p.x - a.y).abs() < 1e-6
-                        || (p.y - a.x).abs() < 1e-6
-                        || (p.x - a.x).abs() < 1e-6 && (p.y - a.y).abs() < 1e-6
-                });
-                if swapped {
-                    continue;
-                }
-                accepted.push(*p);
-            }
-            let mut verts: Vec<[f64; 2]> = accepted.iter().map(|p| [p.x, p.y]).collect();
+            // Artifact rejection is delegated to the ordinate-sharing filter below:
+            // overlap-misread windows re-decode a real vertex's ordinates in swapped
+            // positions (artifact X equals real Y), so they never share a same-axis
+            // ordinate with any real vertex. Scan-order-dependent bit-overlap rejection
+            // is deliberately not used here: it could discard a real corner read after
+            // its overlapping artifact, and exact ordinate coincidences in grid-aligned
+            // drawings are legal in independent (non-overlapping) vertices.
+            let mut verts: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
             verts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
-            // The trailing isolated point is the label anchor, not a vertex.
-            if verts.len() >= 3 {
-                verts.pop();
+            // The label anchor is stored after the vertices and offset only slightly from
+            // the run, while a real end vertex extends it. Count-based dropping is wrong
+            // when the scan misses the anchor (deletes a real end) or keeps only one
+            // vertex plus the anchor (draws a fake segment), so decide by proximity:
+            // a trailing point lying inside the run's own extent is the label anchor.
+            if verts.len() >= 2 {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for v in &verts {
+                    x0 = x0.min(v[0]); y0 = y0.min(v[1]);
+                    x1 = x1.max(v[0]); y1 = y1.max(v[1]);
+                }
+                let extent = (x1 - x0).hypot(y1 - y0);
+                if extent > 1e-9 {
+                    let last = *verts.last().unwrap();
+                    let near = verts[..verts.len() - 1]
+                        .iter()
+                        .map(|v| (v[0] - last[0]).hypot(v[1] - last[1]))
+                        .fold(f64::INFINITY, f64::min);
+                    if near < extent * 0.15 {
+                        verts.pop();
+                    }
+                }
             }
             // Scan noise occasionally injects far-outlier vertices (bit-misaligned windows
             // can pass every shape check). Real pipe runs are axis-aligned polylines whose
             // vertices share an X or Y ordinate with a neighbor; isolated vertices that
             // share no ordinate with any sibling are noise and would otherwise draw
-            // multi-megametre garbage lines across the sheet.
-            if verts.len() >= 3 {
+            // multi-megametre garbage lines across the sheet. This same-axis comparison is
+            // also what rejects overlap artifacts without ever touching real corners.
+            if verts.len() >= 2 {
                 let share = |i: usize, verts: &[[f64; 2]]| {
                     verts.iter().enumerate().any(|(j, o)| {
                         j != i && ((verts[i][0] - o[0]).abs() < 1e-6 || (verts[i][1] - o[1]).abs() < 1e-6)
                     })
                 };
                 let mut i = 0;
-                while i < verts.len() && verts.len() >= 3 {
+                while i < verts.len() && verts.len() >= 2 {
                     if share(i, &verts) {
                         i += 1;
                     } else {
@@ -486,11 +491,9 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
                     }
                 }
             }
-            // A coherent pipe run spans a limited extent relative to its segments: when a
-            // two-vertex candidate covers a distance dwarfing the drawing-typical pipe
-            // segment it is almost always two unrelated noise points. There is no reliable
-            // in-payload scale reference for a lone pair, so require the endpoint pair to
-            // be axis-aligned (the dominant real case) when no other evidence exists.
+            // A lone pair with no corroborating structure is only credible when it is
+            // axis-aligned (the dominant real case); two unrelated noise points otherwise
+            // draw a garbage diagonal across the sheet.
             if verts.len() == 2 {
                 let axis = (verts[0][0] - verts[1][0]).abs() < 1e-6
                     || (verts[0][1] - verts[1][1]).abs() < 1e-6;
