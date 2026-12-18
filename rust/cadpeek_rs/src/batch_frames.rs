@@ -4461,9 +4461,39 @@ pub fn search_dir_or_catalog_paged_rs(
             .build()
             .map_err(|e| format!("Invalid regex pattern: {e}"))?;
     }
-    let root = Path::new(dir_or_catalog);
-    if root.is_file() || root.join("catalog_search.jsonl").is_file() {
-        return search_catalog_paged_rs(dir_or_catalog, q_trimmed, is_regex, offset, limit);
+    if layout_arg.eq_ignore_ascii_case("all") {
+        return Err(
+            "InvalidArgs: directory text search requires one layout; use a layout name or auto (layout 'all' is supported for individual drawings)"
+                .to_string(),
+        );
+    }
+
+    let requested = Path::new(dir_or_catalog);
+    let explicit_layout = !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto");
+    let direct_index = requested.is_file()
+        || requested.join("catalog_search.jsonl").is_file()
+        || requested.join("catalog.json").is_file();
+    if explicit_layout && requested.is_file() {
+        return Err(
+            "InvalidArgs: a standalone catalog index cannot select a layout; query the drawing directory with that layout or use auto to search indexed text"
+                .to_string(),
+        );
+    }
+
+    // An index stores text from the layout selected at build time, not each
+    // drawing's layouts. An explicit layout needs source drawings instead.
+    let nested = requested.join(".cadpeek_catalog");
+    let root = if !explicit_layout
+        && !direct_index
+        && (nested.join("catalog_search.jsonl").is_file() || nested.join("catalog.json").is_file())
+    {
+        nested.as_path()
+    } else {
+        requested
+    };
+    let dir_or_catalog = root.to_string_lossy();
+    if !explicit_layout && (root.is_file() || root.join("catalog_search.jsonl").is_file()) {
+        return search_catalog_paged_rs(&dir_or_catalog, q_trimmed, is_regex, offset, limit);
     }
     if !root.is_dir() {
         return Err(format!(
@@ -4476,6 +4506,12 @@ pub fn search_dir_or_catalog_paged_rs(
     collect_cad_files_walk(root, root, true, None, &mut files, &mut skipped_dirs)?;
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() {
+        if explicit_layout && direct_index {
+            return Err(
+                "InvalidArgs: a standalone catalog index cannot select a layout without source drawings; query the drawing directory or use auto to search indexed text"
+                    .to_string(),
+            );
+        }
         let mut degradation = cad_kernel::DegradationMeta::default();
         if !skipped_dirs.is_empty() {
             degradation.push(format!("skipped_unreadable_dirs({})", skipped_dirs.len()));
