@@ -16,6 +16,18 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         "ft" => 2,
         _ => return Err("units must be mm, cm, m, in or ft".into()),
     };
+    if let Some(mode) = d.point_display_mode {
+        if !matches!(mode, 0..=4 | 32..=36 | 64..=68 | 96..=100) {
+            return Err("invalid point_display_mode ($PDMODE)".into());
+        }
+        doc.header.point_display_mode = mode;
+    }
+    if let Some(size) = d.point_display_size {
+        if !size.is_finite() {
+            return Err("point_display_size ($PDSIZE) must be finite".into());
+        }
+        doc.header.point_display_size = size;
+    }
     if d.dimension_styles.len() > 128
         || d.text_styles.len() > 128
         || d.layouts.len() > 64
@@ -221,7 +233,11 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
     let [x0, y0, x1, y1] = model_extents(&doc)?;
     if let Some(view) = doc.vports.get_mut("*Active") {
         view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
-        view.view_height = (x1 - x0).max(y1 - y0) * 1.12;
+        let span = (x1 - x0).max(y1 - y0);
+        // Keep the default view height when all native points coincide.
+        if span > 0. {
+            view.view_height = span * 1.12;
+        }
     }
     doc.header.model_space_extents_min = point([x0, y0]);
     doc.header.model_space_extents_max = point([x1, y1]);
@@ -263,7 +279,8 @@ pub(super) fn model_extents(doc: &CadDocument) -> Result<[f64; 4], String> {
         })
         .ok_or("missing Model extents")?;
     let span = (x1 - x0).max(y1 - y0);
-    if !span.is_finite() || span <= 0. {
+    // A POINT-only drawing can have valid geometry with zero XY extent.
+    if !span.is_finite() || (span <= 0. && scene.entities.iter().any(|e| e.etype != "POINT")) {
         return Err("Model has no representable extent".into());
     }
     Ok([x0, y0, x1, y1])

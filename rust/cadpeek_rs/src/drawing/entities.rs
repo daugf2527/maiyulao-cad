@@ -78,6 +78,7 @@ pub(super) fn add_item(
         .clone();
     use Shape::*;
     let mut e = match item.shape {
+        Point { at } => EntityType::Point(acadrust::entities::Point::at(point(at))),
         Line { from, to } => {
             if from == to {
                 return Err("zero-length line".into());

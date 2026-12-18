@@ -15,7 +15,8 @@ fn same_geometry(doc: &CadDocument, read: &CadDocument, a: &EntityType, b: &Enti
     }
     match (a, b) {
         (AttributeDefinition(_), AttributeDefinition(_)) => crate::writeback::same_attributes(a, b),
-        (Leader(_), Leader(_))
+        (Point(_), Point(_))
+        | (Leader(_), Leader(_))
         | (MultiLeader(_), MultiLeader(_))
         | (Table(_), Table(_))
         | (Ellipse(_), Ellipse(_))
@@ -212,6 +213,11 @@ pub(super) fn verify(doc: &CadDocument, read: &CadDocument) -> Result<(), String
 pub(super) fn verify_settings(doc: &CadDocument, read: &CadDocument) -> Result<(), String> {
     use acadrust::objects::ObjectType;
     let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.);
+    if doc.header.point_display_mode != read.header.point_display_mode
+        || !near(doc.header.point_display_size, read.header.point_display_size)
+    {
+        return Err("point display settings changed".into());
+    }
     for style in doc.dim_styles.iter() {
         let saved = read
             .dim_styles

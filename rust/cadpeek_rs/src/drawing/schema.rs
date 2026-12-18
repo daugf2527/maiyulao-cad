@@ -26,6 +26,8 @@ pub(super) struct Drawing {
     #[serde(default)]
     pub(super) layouts: Vec<Sheet>,
     pub(super) dimension_height: Option<f64>,
+    pub(super) point_display_mode: Option<i16>,
+    pub(super) point_display_size: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +79,9 @@ pub(super) struct Item {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Shape {
+    Point {
+        at: Point,
+    },
     Line {
         from: Point,
         to: Point,

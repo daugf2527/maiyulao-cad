@@ -964,6 +964,8 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
     "properties":{
         "units":{"enum":["mm","cm","m","in","ft"]},
         "dimension_height":{"type":"number","exclusiveMinimum":0},
+        "point_display_mode":{"enum":[0,1,2,3,4,32,33,34,35,36,64,65,66,67,68,96,97,98,99,100],"default":0,"description":"Drawing-wide $PDMODE marker shape for native POINT entities."},
+        "point_display_size":{"type":"number","default":0,"description":"Drawing-wide $PDSIZE: positive = drawing units, zero = default, negative = viewport percentage in viewers that support it."},
         "dimension_styles":{"type":"array","maxItems":128,"items":{"type":"object","required":["name","text_height"],"properties":{"name":{"type":"string"},"text_height":{"type":"number","exclusiveMinimum":0},"arrow_size":{"type":"number","exclusiveMinimum":0},"arrow_type":{"enum":["architectural_tick","closed_filled"]},"extension_length":{"type":"number","minimum":0},"extension_offset":{"type":"number","minimum":0},"text_gap":{"type":"number","minimum":0},"decimals":{"type":"integer","minimum":0,"maximum":8}}}},
         "layouts":{"type":"array","maxItems":64,"items":{"type":"object","required":["name","paper_mm","viewports"],"properties":{
             "name":{"type":"string"},"paper_mm":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number","exclusiveMinimum":0}},
@@ -978,14 +980,15 @@ const DRAWING_SCHEMA: &str = concat!(r#"{
         "blocks":{"type":"array","items":{"type":"object","required":["name","entities"],"properties":{"name":{"type":"string"},"entities":{"type":"array","minItems":1,"items":{"type":"object"},"description":"Local primitives relative to [0,0], dimensions, inserts of earlier static definitions and attdef: tag,at,height,default?,prompt?,rotation_deg?,invisible?."}}}},
         "entities":{"type":"array","minItems":1,"items":{
             "type":"object","required":["type"],
-            "properties":{"type":{"enum":["line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
+            "properties":{"type":{"enum":["point","line","rect","polyline","circle","arc","text","insert","dimension","ellipse","spline","mtext","hatch","leader","multileader","table"]},"layer":{"type":"string","default":"0"},"attributes":{"type":"object","additionalProperties":{"type":"string"},"description":"INSERT only: values keyed by declared ATTDEF tags."},
                 "mode":{"enum":["linear","aligned","radius","diameter","angular"],"description":"angular: vertex, from, to, offset (positive minor-sector radius)"},
                 "baseline_from":{"type":"integer","minimum":0,"description":"Earlier linear dimension index; reuse first witness and set a new offset."},
                 "points":{"type":"array","description":"leader: ordered vertices, arrow first; multileader: 1..32 tips sharing one at, height and value."},
                 "arrow":{"type":"boolean"},"arrow_size":{"type":"number","exclusiveMinimum":0},
                 "cells":{"type":"array","items":{"type":"array","items":{"type":"string"}},"description":"Table at top left. Rectangular, up to 4096 cells."},
                 "row_height":{"type":"number","exclusiveMinimum":0},"column_width":{"type":"number","exclusiveMinimum":0}},
-            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
+            "if":{"properties":{"type":{"const":"point"}}},"then":{"required":["at"]},
+            "description":"Optional id, layer, color, lineweight, linetype. Model points [x,y] or {snap,of,...} referencing earlier ids. point: at (native POINT at Z=0). line/rect: from,to. polyline: points,closed?,bulges?. circle: center,radius. arc: center,radius,start_deg,end_deg (CCW). text: at,value,height,rotation_deg?,justify? (MC etc). insert: at,block,scale?,rotation_deg?. dimension: from,to,axis (x or y),offset,style?,text_override?; chain:true or continue_from index. Alternatively mode aligned with offset and from/to or of; radius/diameter with of, parameter 0..1 and optional leader offset. ellipse: center,major_axis,ratio. spline: degree,control_points. mtext: at,value,height,width,rotation_deg?. hatch: points,holes?,pattern (SOLID or ANSI31),pattern_scale?,pattern_angle?,origin?."
         }}
     }
 }"#);
