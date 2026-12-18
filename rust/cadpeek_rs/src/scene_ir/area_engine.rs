@@ -48,7 +48,7 @@ pub(super) fn solve_components(
     let mut total = 0.;
     let mut count = 0;
     let mut solver = FloatOverlay::<[f64; 2], i64>::new_empty(Default::default(), Default::default(), 0);
-    for group in partition_disjoint_bbox_components(&boxes, super::tol::REL_BBOX_COMPONENT_PAD) {
+    for group in partition_disjoint_bbox_components(&boxes, 1e-4) {
         let bb = group.iter().map(|&i| boxes[i]).reduce(union_box).unwrap();
         let mut local = Vec::with_capacity(group.len());
         for i in group {
@@ -76,7 +76,7 @@ pub(super) fn solve_components(
                 solver.overlay(OverlayRule::Subject, rule)
             }
             HatchStyleType::Outer => {
-                let eps = (bb[2] - bb[0]).hypot(bb[3] - bb[1]) * super::tol::REL_LOOP_CONTAINMENT_FRAC;
+                let eps = (bb[2] - bb[0]).hypot(bb[3] - bb[1]) * 1e-6;
                 let mut ring_buffer = RingBuffer::default();
                 let nodes: Vec<_> = local.into_iter().filter_map(|pts| {
                     let b = bbox_from_points(&pts)?;
@@ -149,11 +149,11 @@ impl ContourNode {
         let is_convex = orientation.is_some();
         let convex_ccw = orientation == Some(geo::Orientation::CounterClockwise);
         let b_area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]);
-        let corner_tol = (eps * super::tol::REL_MEDIAN_MARGIN_FRAC).max(super::tol::NUM_ZERO_EPS);
+        let corner_tol = (eps * 1e-3).max(1e-12);
         let is_axis_aligned_rect = is_convex
             && pts.len() == 4
             && b_area > 0.0
-            && (area - b_area).abs() <= b_area * super::tol::REL_GEOM_EPS
+            && (area - b_area).abs() <= b_area * 1e-9
             && pts.iter().all(|&[x, y]| {
                 ((x - bbox[0]).abs() <= corner_tol || (x - bbox[2]).abs() <= corner_tol)
                     && ((y - bbox[1]).abs() <= corner_tol || (y - bbox[3]).abs() <= corner_tol)
@@ -794,15 +794,13 @@ pub(super) fn materialize_contour_node_for_overlay<'a>(
 }
 
 pub(super) fn local_length_tolerance(diag: f64) -> f64 {
-    (diag * super::tol::REL_LOOP_CONTAINMENT_FRAC).max(f64::EPSILON * diag * 1024.0)
+    (diag * 1e-6).max(f64::EPSILON * diag * 1024.0)
 }
 
 pub(super) fn ring_tolerances(bb: [f64; 4], eps_len: f64) -> (f64, f64) {
     let diag = (bb[2] - bb[0]).hypot(bb[3] - bb[1]);
     let roundoff = bb.iter().map(|v| v.abs()).fold(0., f64::max) * (16. * f64::EPSILON);
-    let eps = (diag * super::tol::REL_LOOP_CONTAINMENT_FRAC)
-        .min(eps_len)
-        .max(roundoff);
+    let eps = (diag * 1e-6).min(eps_len).max(roundoff);
     (eps, (eps * eps).max(roundoff * diag))
 }
 
@@ -879,8 +877,7 @@ pub(super) fn deduplicate_area_contours_local(
         let curved_analytic = contour.1
             .filter(|a| a.is_finite() && *a > eps_area)
             .filter(|a| contour.2.is_some() || contour.3.is_some()
-                || (poly_area > eps_area
-                && (*a - poly_area).abs() / *a > super::tol::REL_AREA_PARITY_TOL));
+                || (poly_area > eps_area && (*a - poly_area).abs() / *a > 1e-7));
         let eff_area = curved_analytic.unwrap_or(poly_area);
         if !eff_area.is_finite() || eff_area <= eps_area {
             #[cfg(test)]
@@ -1064,7 +1061,7 @@ pub(super) fn contour_nodes_may_overlap_interior(a: &ContourNode, b: &ContourNod
     let mut n_axes = 0usize;
     let mut push_axis = |ax: f64, ay: f64| {
         let len = ax.hypot(ay);
-        if len > super::tol::NUM_ZERO_EPS && n_axes < axes.len() {
+        if len > 1e-12 && n_axes < axes.len() {
             axes[n_axes] = (ax / len, ay / len);
             n_axes += 1;
         }
@@ -1086,7 +1083,7 @@ pub(super) fn contour_nodes_may_overlap_interior(a: &ContourNode, b: &ContourNod
         let (alo, ahi) = contour_node_support_interval(a, dx, dy);
         let (blo, bhi) = contour_node_support_interval(b, dx, dy);
         let span = (ahi - alo).abs().max((bhi - blo).abs()).max(1.0);
-        let eps = span * super::tol::REL_AXIS_SPAN_EPS;
+        let eps = span * 1e-11;
         if ahi + eps < blo || bhi + eps < alo {
             return false;
         }
@@ -1217,8 +1214,7 @@ pub(super) fn partitioned_area_with_identity(
     if valid_idx.is_empty() {
         return (0.0, 0.0, 0, false, false);
     }
-    let comps =
-        partition_disjoint_bbox_components(&bboxes, super::tol::REL_BBOX_COMPONENT_PAD);
+    let comps = partition_disjoint_bbox_components(&bboxes, 1e-4);
     let record_aliases = aliases.is_some();
     let evaluate = |comp: &[usize], local: &mut OverlayError, duplicates: &mut Vec<(usize, usize)>,
                     #[cfg(test)] detail: Option<&mut area_trace::Component>| -> Option<(f64, f64, usize, bool)> {
@@ -2577,11 +2573,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                     || cyc.curve_segments.is_some()
                     || cyc
                         .exact_area
-                        .is_some_and(|ea| {
-            poly_a > 0.0
-                && (ea - poly_a).abs() / ea.max(super::tol::NUM_ZERO_EPS)
-                    > super::tol::REL_AREA_PARITY_TOL
-        });
+                        .is_some_and(|ea| poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7);
                 let area_space = cyc.exact_area.unwrap_or(poly_a);
                 let start = all_overlay_inputs.len();
                 record(start, cyc_curved, cyc.curve_segments.is_some(), &pts_world, &cyc.origins);
@@ -2634,9 +2626,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                     let cyc_curved = cyc.used_approx
                         || cyc.curve_segments.is_some()
                         || cyc.exact_area.is_some_and(|ea| {
-                            poly_a > 0.0
-            && (ea - poly_a).abs() / ea.max(super::tol::NUM_ZERO_EPS)
-                > super::tol::REL_AREA_PARITY_TOL
+                            poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7
                         });
                     if crate::cad_trace::is_enabled() {
                         record(all_overlay_inputs.len(), cyc_curved, cyc.curve_segments.is_some(), &pts_world, &cyc.origins);

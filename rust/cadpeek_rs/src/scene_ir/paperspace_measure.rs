@@ -19,14 +19,14 @@ pub(super) fn format_viewport_scale_ratio(ratio: f64) -> String {
     if ratio <= 1.0 {
         let inv = 1.0 / ratio;
         let rounded = inv.round();
-        if rounded >= 1.0 && (inv - rounded).abs() <= super::tol::REL_SCALE_RATIO_SNAP * rounded {
+        if rounded >= 1.0 && (inv - rounded).abs() <= 1e-3 * rounded {
             format!("1:{}", rounded as u64)
         } else {
             format!("1:{}", format_cad_num(crate::round_sig12(inv)))
         }
     } else {
         let rounded = ratio.round();
-        if (ratio - rounded).abs() <= super::tol::REL_SCALE_RATIO_SNAP * rounded {
+        if (ratio - rounded).abs() <= 1e-3 * rounded {
             format!("{}:1", rounded as u64)
         } else {
             format!("{}:1", format_cad_num(crate::round_sig12(ratio)))
@@ -197,9 +197,7 @@ pub(super) fn prepare_model_region_contours(
                     let cyc_curved = cyc.used_approx
                         || cyc.curve_segments.is_some()
                         || cyc.exact_area.is_some_and(|ea| {
-                            poly_a > 0.0
-            && (ea - poly_a).abs() / ea.max(super::tol::NUM_ZERO_EPS)
-                > super::tol::REL_AREA_PARITY_TOL
+                            poly_a > 0.0 && (ea - poly_a).abs() / ea.max(1e-12) > 1e-7
                         });
                     contours.push((
                         cyc.pts,
@@ -552,8 +550,7 @@ pub(super) fn evaluate_region_with_clips<C: std::borrow::Borrow<AreaContour>>(
             && shape[0].iter().zip(shape[0].iter().cycle().skip(1))
                 .all(|(a, b)| a[0] == b[0] || a[1] == b[1]));
 
-    let comps =
-        partition_disjoint_bbox_components(&prepared.bboxes, super::tol::REL_BBOX_COMPONENT_PAD);
+    let comps = partition_disjoint_bbox_components(&prepared.bboxes, 1e-4);
     let mut total_gross = 0.0_f64;
     let mut total_net = 0.0_f64;
     let mut used_curve_approx = false;
@@ -930,7 +927,8 @@ pub(crate) fn paperspace_measure_with_visibility(
         for shape in shapes {
             if let Some(outer) = shape.into_iter().next() {
                 if outer.len() >= 3
-                    && contour_signed_area(&outer).abs() > super::tol::area_zero_eps(rect)
+                    && contour_signed_area(&outer).abs()
+                        > cad_kernel::ScaleContext::area_zero_eps(rect)
                 {
                     out.push(outer.into_iter().map(|[x, y]| [x + ox, y + oy]).collect());
                 }
@@ -993,7 +991,7 @@ pub(crate) fn paperspace_measure_with_visibility(
     let mut first_vp_raw: Option<(Option<f64>, Option<f64>, AreaCertainty)> = None;
 
     for (vp_idx, (vp, clip_paper_polys)) in active_vps_clipped.iter().enumerate() {
-        let lambda = if vp.view_height.abs() > super::tol::SCALE_FLOOR_EPS {
+        let lambda = if vp.view_height.abs() > 1e-9 {
             (vp.height / vp.view_height).abs()
         } else {
             1.0

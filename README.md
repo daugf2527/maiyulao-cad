@@ -85,5 +85,15 @@ Thanks also to the [LINUX DO](https://linux.do) community for feedback and suppo
 
 [MIT](./LICENSE) — free for commercial and private use.
 
-[![MCP Badge](https://lobehub.com/badge/mcp/daugf2527-maiyulao-cad)](https://lobehub.com/mcp/daugf2527-maiyulao-cad)
+## MCP Directories
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/daugf2527/maiyulao-cad"><img src="https://glama.ai/mcp/servers/daugf2527/maiyulao-cad/badges/score.svg" alt="Glama MCP Server" height="20"></a>
+  <a href="https://lobehub.com/mcp/daugf2527-maiyulao-cad"><img src="https://lobehub.com/badge/mcp/daugf2527-maiyulao-cad" alt="LobeHub MCP Badge" height="20"></a>
+  <a href="https://grok-build.directory/plugins/maiyulao-cad"><img src="https://img.shields.io/badge/Grok_Build_Directory-Published-blue" alt="Grok Build Directory" height="20"></a>
+</p>
+
+<p align="center">
+  <a href="https://mcprush.com/to/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp?ref=badge"><img src="https://mcprush.com/badge/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp/card.svg" alt="MCPRush" width="380"></a>
+</p>
 

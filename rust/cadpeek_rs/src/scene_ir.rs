@@ -48,7 +48,6 @@ const SCENE_TRIM_EVICT_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::transform::Mat4;
 pub mod spatial;
-mod tol;
 mod xclip;
 mod layer_table;
 mod mat2d;
@@ -839,8 +838,8 @@ impl<'a> BuildCtx<'a> {
                         attdef.insertion_point.z,
                     );
                     let (wx, wy) = mat.apply(ox, oy);
-                    let h = attdef.height.abs() * mat.scale_est().max(tol::SCALE_FLOOR_EPS);
-                    let h_eff = h.max(tol::NUM_ZERO_EPS);
+                    let h = attdef.height.abs() * mat.scale_est().max(1e-9);
+                    let h_eff = h.max(1e-12);
                     let w = crate::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
                     let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
                     let attdef_rot_deg =
@@ -873,12 +872,12 @@ impl<'a> BuildCtx<'a> {
             }
             EntityType::Helix(hx) => {
                 let mut local = crate::curves::eval_spline_2d(&hx.spline);
-                if local.len() < 2 && hx.radius.abs() > tol::NUM_ZERO_EPS {
+                if local.len() < 2 && hx.radius.abs() > 1e-12 {
                     let turns = hx.turns.abs().clamp(0.25, 64.0);
                     let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
                     let r0 = (hx.start_point.x - hx.axis_base_point.x)
                         .hypot(hx.start_point.y - hx.axis_base_point.y)
-                        .max(tol::NUM_ZERO_EPS);
+                        .max(1e-12);
                     let r1 = hx.radius.abs();
                     let a0 = (hx.start_point.y - hx.axis_base_point.y)
                         .atan2(hx.start_point.x - hx.axis_base_point.x);
@@ -938,8 +937,8 @@ impl<'a> BuildCtx<'a> {
                     shp.insertion_point.z,
                 );
                 let (wx, wy) = mat.apply(ox, oy);
-                let sz = shp.size.abs() * mat.scale_est().max(tol::SCALE_FLOOR_EPS);
-                let r = (sz * 0.5).max(tol::NUM_ZERO_EPS);
+                let sz = shp.size.abs() * mat.scale_est().max(1e-9);
+                let r = (sz * 0.5).max(1e-12);
                 let pts = vec![[wx, wy - r], [wx + r, wy], [wx, wy + r], [wx - r, wy]];
                 let bbox = [wx - r, wy - r, wx + r, wy + r];
                 let lbl = shp.shape_name.trim();
@@ -1270,7 +1269,7 @@ impl<'a> BuildCtx<'a> {
                         let first = world_pts[0];
                         let last = world_pts[world_pts.len() - 1];
                         let d_close = (first[0] - last[0]).hypot(first[1] - last[1]);
-                        if d_close > tol::ring_close_eps(&world_pts) {
+                        if d_close > cad_kernel::ScaleContext::ring_close_eps(&world_pts) {
                             seg_len += d_close;
                         }
                     }
@@ -1311,8 +1310,7 @@ impl<'a> BuildCtx<'a> {
                 if !wx.is_finite() || !wy.is_finite() {
                     return None;
                 }
-                let h = (crate::tolerance_text_height_world(self.doc) * mat.scale_est())
-                    .max(tol::NUM_ZERO_EPS);
+                let h = (crate::tolerance_text_height_world(self.doc) * mat.scale_est()).max(1e-12);
                 let est_w = crate::estimate_cad_text_width(&txt, h, 0.85).max(h);
                 let rot_rad = effective_text_rotation_wcs_rad(
                     &mat,
@@ -1352,8 +1350,8 @@ impl<'a> BuildCtx<'a> {
                                     dec.height.filter(|v| v.is_finite() && *v > 0.0)
                                 {
                                     let (wx, wy) = mat.apply(center[0], center[1]);
-                                    let h = base_h * mat.scale_est().max(tol::SCALE_FLOOR_EPS);
-                                    let h_eff = h.max(tol::NUM_ZERO_EPS);
+                                    let h = base_h * mat.scale_est().max(1e-9);
+                                    let h_eff = h.max(1e-12);
                                     let w = crate::estimate_cad_text_width(&txt, h_eff, 0.85);
                                     let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
                                     self.push_entity(
@@ -1482,7 +1480,7 @@ impl<'a> BuildCtx<'a> {
                                 continue;
                             }
                             let h = (th.abs() * mat.scale_est()).max(0.0);
-                            let h_eff = h.max(tol::NUM_ZERO_EPS);
+                            let h_eff = h.max(1e-12);
                             let est_w = crate::estimate_cad_text_width(&clean, h_eff, 0.85)
                                 .max(h * 0.25);
                             let tb = [wx, wy, wx + est_w, wy + h_eff];
@@ -1512,10 +1510,10 @@ impl<'a> BuildCtx<'a> {
                         }
                         if merged_bbox.is_none() {
                             if let Some(((x0, y0), (x1, y1))) = pf.bounds {
-                                let is_zero = x0.abs() < tol::NUM_ZERO_EPS
-                                    && y0.abs() < tol::NUM_ZERO_EPS
-                                    && x1.abs() < tol::NUM_ZERO_EPS
-                                    && y1.abs() < tol::NUM_ZERO_EPS;
+                                let is_zero = x0.abs() < 1e-12
+                                    && y0.abs() < 1e-12
+                                    && x1.abs() < 1e-12
+                                    && y1.abs() < 1e-12;
                                 if !is_zero {
                                     let corners = [
                                         mat.apply(x0, y0),
@@ -1559,10 +1557,10 @@ impl<'a> BuildCtx<'a> {
             }
             _ => {
                 let bb = e.bounding_box();
-                let is_zero = bb.min.x.abs() < tol::NUM_ZERO_EPS
-                    && bb.min.y.abs() < tol::NUM_ZERO_EPS
-                    && bb.max.x.abs() < tol::NUM_ZERO_EPS
-                    && bb.max.y.abs() < tol::NUM_ZERO_EPS;
+                let is_zero = bb.min.x.abs() < 1e-12
+                    && bb.min.y.abs() < 1e-12
+                    && bb.max.x.abs() < 1e-12
+                    && bb.max.y.abs() < 1e-12;
                 let raw = [bb.min.x, bb.min.y, bb.max.x, bb.max.y];
                 if !is_zero && raw.iter().all(|v| v.is_finite()) {
                     let corners = [
@@ -1899,7 +1897,7 @@ impl<'a> BuildCtx<'a> {
             let wx = mat.a * dx + mat.b * dy;
             let wy = mat.c * dx + mat.d * dy;
             let len = wx.hypot(wy);
-            if len.is_finite() && len > tol::NUM_ZERO_EPS {
+            if len.is_finite() && len > 1e-12 {
                 let ux = wx / len;
                 let uy = wy / len;
                 Some([
@@ -2550,20 +2548,20 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
         .iter()
         .filter(|e| e.text.is_some())
         .map(|e| {
-            if e.height.is_finite() && e.height.abs() > tol::NUM_ZERO_EPS {
+            if e.height.is_finite() && e.height.abs() > 1e-12 {
                 e.height.abs()
             } else {
                 (e.bbox[3] - e.bbox[1]).abs()
             }
         })
-        .filter(|&h| h.is_finite() && h > tol::NUM_ZERO_EPS)
+        .filter(|&h| h.is_finite() && h > 1e-12)
         .collect();
     text_heights.sort_by(|a, b| a.total_cmp(b));
     let dedup_cell = text_heights
         .get(text_heights.len() / 2)
         .copied()
-        .map(|h| (h * 0.25).max(tol::NUM_ZERO_EPS))
-        .unwrap_or(tol::FALLBACK_EMPTY_TEXT_H_EPS);
+        .map(|h| (h * 0.25).max(1e-12))
+        .unwrap_or(1e-9);
     let mut groups: BTreeMap<Scope<'_>, (Vec<usize>, Vec<crate::TextItem>)> = BTreeMap::new();
     let mut existing = HashSet::new();
     for (index, ent) in entities.iter().enumerate() {
@@ -2584,13 +2582,13 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
             t,
         ));
         if crate::is_stitchable_text_etype(&ent.etype) && crate::is_single_numeric_token_char(t) {
-            let h = if ent.height.is_finite() && ent.height.abs() > tol::NUM_ZERO_EPS {
+            let h = if ent.height.is_finite() && ent.height.abs() > 1e-12 {
                 ent.height.abs()
             } else {
                 (ent.bbox[3] - ent.bbox[1])
                     .abs()
                     .max((ent.bbox[2] - ent.bbox[0]).abs())
-                    .max(tol::NUM_ZERO_EPS)
+                    .max(1e-12)
             };
             let ax = ent.points.first().map(|p| p[0]).unwrap_or(cx);
             let ay = ent.points.first().map(|p| p[1]).unwrap_or(cy);
@@ -2637,7 +2635,7 @@ fn stitch_collinear_scene_text_tokens(entities: &mut Vec<SceneEntity>) {
                     sub_id: e.sub_id.clone(),
                 }
             }).collect();
-            let h = st.height.abs().max(tol::NUM_ZERO_EPS);
+            let h = st.height.abs().max(1e-12);
             let half_w = 0.5 * crate::estimate_cad_text_width(&st.text, h, 0.85).max(h * 0.5);
             let bbox = [st.cx - half_w, st.cy - h * 0.5, st.cx + half_w, st.cy + h * 0.5];
             derived.push(SceneEntity {
@@ -2865,7 +2863,7 @@ fn build_scene_with_diagnostics(
                 if is_renderable_ps_viewport(vp) {
                     let vp_frozen = build_vp_frozen_set(doc, vp);
                     let vp_mat = viewport_placement(vp);
-                    let vp_scale = if vp.view_height.abs() > tol::SCALE_FLOOR_EPS {
+                    let vp_scale = if vp.view_height.abs() > 1e-9 {
                         (vp.height / vp.view_height).abs()
                     } else {
                         1.0
@@ -2914,7 +2912,7 @@ fn build_scene_with_diagnostics(
                         // Apply the SAME viewport clipping operator C_vp uniformly to entities,
                         // block_instances (BOM), and dim_samples (local scale calibration), and
                         // restore model units via Jacobian (1 / vp_scale, 1 / vp_scale^2).
-                        let inv_vp_scale = if vp_scale.is_finite() && vp_scale > tol::NUM_ZERO_EPS {
+                        let inv_vp_scale = if vp_scale.is_finite() && vp_scale > 1e-12 {
                             1.0 / vp_scale
                         } else {
                             1.0

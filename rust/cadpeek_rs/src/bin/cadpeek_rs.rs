@@ -748,7 +748,9 @@ EXAMPLES:
   maiyulao-cad query drawing.dwg --instances --layer A-DOOR --json
 AI AGENT NOTES:
   * Pass --text <pattern> on a file to search texts/tables/notes with suggested_bbox, or on a
-    directory/catalog to search across all indexed drawings.
+    directory/catalog to search across indexed drawings. A named layout searches source drawings
+    instead of the folder's index. Standalone catalog indexes accept only auto; use layout all on
+    individual drawings, not directory text search.
   * Pass --instances to expand INSERT/MINSERT block instances and ATTRIBs.
   * Otherwise queries the normalized 2D scene IR using an R*-Tree spatial index.")]
     Query {
@@ -1913,20 +1915,6 @@ fn build_doctor_json() -> Value {
     }
     obj
 }
-
-fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
-    let p = Path::new(dir_str);
-    if p.join("catalog_search.jsonl").is_file() || p.join("catalog.json").is_file() {
-        return dir_str.to_string();
-    }
-    let nested = p.join(".cadpeek_catalog");
-    if nested.join("catalog_search.jsonl").is_file() || nested.join("catalog.json").is_file() {
-        return nested.to_string_lossy().into_owned();
-    }
-    dir_str.to_string()
-}
-
-
 
 fn execute_batch_cmd(
     input_dir: &str,
@@ -3161,9 +3149,8 @@ fn run() -> Result<(), String> {
             json,
         } => {
             if Path::new(&file).is_dir() {
-                let cat_dir = resolve_catalog_dir_for_query(&file);
                 let res = search_dir_or_catalog_rs(
-                    &cat_dir,
+                    &file,
                     &pattern,
                     regex,
                     &layout,
@@ -3362,9 +3349,8 @@ fn run() -> Result<(), String> {
                                 .to_string(),
                         );
                     }
-                    let cat_dir = resolve_catalog_dir_for_query(&file);
                     let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
-                        &cat_dir,
+                        &file,
                         pattern,
                         regex,
                         &layout,

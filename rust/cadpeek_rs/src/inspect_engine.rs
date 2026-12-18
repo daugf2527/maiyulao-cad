@@ -3140,10 +3140,20 @@ pub fn format_inspect_obj_value(
                 "entity_rows_omitted".into(),
                 serde_json::Value::Bool(entity_rows_omitted),
             );
-            obj.insert(
-                "hint".into(),
-                serde_json::json!("Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='keyword', bbox=...) from offset=0 for lossless retrieval."),
-            );
+            let query_hint = "Use cad_query(file, bbox=frame_or_subview_bbox, types=['DIMENSION'|'ANY_TEXT'], offset=0, limit=200) or cad_query(file, text='keyword', bbox=...) from offset=0 for lossless retrieval.";
+            if texts_truncated {
+                let hint = format!(
+                    "Text summary capped at {max_texts} of {texts_total} texts. \
+                     Use --max-texts / max_texts or --full / full to lift the summary cap. \
+                     For paged text retrieval, query ANY_TEXT in the same layout from offset=0 \
+                     and follow next_offset. {query_hint}"
+                );
+                // Show the notice before the compact JSON's potentially large text array.
+                let texts_pos = obj.keys().position(|key| key == "texts").unwrap_or(obj.len());
+                obj.shift_insert(texts_pos, "hint".into(), serde_json::Value::String(hint));
+            } else {
+                obj.insert("hint".into(), serde_json::Value::String(query_hint.to_owned()));
+            }
         }
         if let Some(csv) = fields {
             let wanted: HashSet<&str> = csv

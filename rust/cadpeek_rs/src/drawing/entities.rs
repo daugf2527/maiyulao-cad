@@ -99,6 +99,10 @@ pub(super) fn add_item(
             let mut max_x = f64::NEG_INFINITY;
             let mut max_y = f64::NEG_INFINITY;
             let mut twice_area = 0.0_f64;
+            // A local origin keeps large drawing coordinates out of the
+            // products: e.g. georeferenced vertices can be far from (0, 0)
+            // even though the mask's extent is only a few drawing units.
+            let [origin_x, origin_y] = points[0];
             for i in 0..points.len() {
                 let a = points[i];
                 let b = points[(i + 1) % points.len()];
@@ -106,9 +110,18 @@ pub(super) fn add_item(
                 min_y = min_y.min(a[1]);
                 max_x = max_x.max(a[0]);
                 max_y = max_y.max(a[1]);
-                twice_area += a[0] * b[1] - b[0] * a[1];
+                twice_area += (a[0] - origin_x) * (b[1] - origin_y)
+                    - (b[0] - origin_x) * (a[1] - origin_y);
             }
-            if (max_x - min_x) <= 1e-9 || (max_y - min_y) <= 1e-9 || twice_area.abs() <= 1e-9 {
+            let width = max_x - min_x;
+            let height = max_y - min_y;
+            if !width.is_finite()
+                || !height.is_finite()
+                || !twice_area.is_finite()
+                || width <= 1e-9
+                || height <= 1e-9
+                || twice_area.abs() <= 1e-9
+            {
                 return Err("wipeout boundary must enclose non-zero area".into());
             }
             let mut ring: Vec<Vector2> = points

@@ -643,6 +643,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      bundle_sha256: ${{ steps.bundle.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -657,6 +659,19 @@ jobs:
         run: |
           gh release download "$TAG" -p SHA256SUMS.txt --clobber
           python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "${TAG#v}"
+      - name: Capture the published MCPB checksum for Registry validation
+        id: bundle
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          BUNDLE_ASSET="maiyulao-cad-${TAG#v}.mcpb"
+          if SHA256="$(awk -v asset="$BUNDLE_ASSET" '$2 == asset || $2 == "*" asset {print tolower($1)}' SHA256SUMS.txt)" &&
+             [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'sha256=%s\n' "$SHA256" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Published checksums do not identify one valid MCPB checksum; Registry publish will be skipped."
+          fi
           rm -f SHA256SUMS.txt
       - name: Commit and push if Tier-B changed (warn, never fail the release)
         shell: bash
@@ -697,18 +712,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: main
-      - name: Gate on server.json version matching the release tag
+      - name: Gate on server.json matching the published release and MCP bundle
         id: gate
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          BUNDLE_SHA256: ${{ needs.sync-back.outputs.bundle_sha256 }}
         run: |
-          SERVER_VERSION="$(jq -r .version server.json)"
-          if [ "$SERVER_VERSION" != "${TAG#v}" ]; then
-            echo "::notice::server.json version $SERVER_VERSION != release $TAG; skipping MCP Registry publish (main has moved past this release)."
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-          else
+          VERSION="${TAG#v}"
+          BUNDLE_URL="https://github.com/$GH_REPO/releases/download/$TAG/maiyulao-cad-$VERSION.mcpb"
+          if [[ "$BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]] &&
+             jq -e --arg version "$VERSION" --arg url "$BUNDLE_URL" --arg sha256 "$BUNDLE_SHA256" '
+               .version == $version and
+               ([.packages[]? | select(.registryType == "mcpb")]
+                | length > 0 and all(.[]; .identifier == $url and
+                    ((.fileSha256 // "") | ascii_downcase) == $sha256))
+             ' server.json >/dev/null; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::server.json or its MCPB URL/checksum does not match $TAG; skipping MCP Registry publish."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Install and verify mcp-publisher (SHA-256 pinned)
         if: ${{ steps.gate.outputs.proceed == 'true' }}

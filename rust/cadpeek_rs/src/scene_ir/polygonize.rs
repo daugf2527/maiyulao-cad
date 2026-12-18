@@ -287,7 +287,8 @@ pub(super) fn partitions(
         let x = nodes[v][0] - nodes[u][0];
         let y = nodes[v][1] - nodes[u][1];
         let len = x.hypot(y);
-        (len > super::tol::segment_zero_eps(nodes[u], nodes[v])).then(|| [x / len, y / len])
+        (len > cad_kernel::ScaleContext::segment_zero_eps(nodes[u], nodes[v]))
+            .then(|| [x / len, y / len])
     };
     for u in members {
         let &[a, b, c] = outgoing[u].as_slice() else {
@@ -328,7 +329,7 @@ pub(super) fn partitions(
                 let dx = nodes[w][0] - nodes[v][0];
                 let dy = nodes[w][1] - nodes[v][1];
                 let length = dx.hypot(dy);
-                if !(length > super::tol::segment_zero_eps(nodes[v], nodes[w])
+                if !(length > cad_kernel::ScaleContext::segment_zero_eps(nodes[v], nodes[w])
                     && (ux * dx + uy * dy) / length > 0.999)
                 {
                     continue;

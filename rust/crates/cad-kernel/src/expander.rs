@@ -485,6 +485,11 @@ pub struct DagWalkOpts {
     pub max_depth: usize,
     pub max_entities: usize,
     pub max_minsert_dim: u16,
+    /// Maximum expanded MINSERT cells visited per `INSERT` (`usize::MAX` = all clamped cells).
+    pub max_minsert_cells: usize,
+    /// Skip descending into blocks with `entity_handles.len() > max_block_entities`
+    /// (`usize::MAX` = no per-block handle cap).
+    pub max_block_entities: usize,
 }
 
 impl Default for DagWalkOpts {
@@ -493,43 +498,68 @@ impl Default for DagWalkOpts {
             max_depth: MAX_BLOCK_DEPTH,
             max_entities: 200_000,
             max_minsert_dim: MAX_MINSERT_DIM,
+            max_minsert_cells: usize::MAX,
+            max_block_entities: usize::MAX,
         }
     }
 }
 
-/// Single authoritative SE(3) DAG walker over entities and nested `INSERT` / `MINSERT` blocks.
+/// Flow-control action returned by a [`walk_entity_dag_with_ctx`] visitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkControl {
+    /// Continue normal traversal (descend into `INSERT` block children if applicable).
+    Continue,
+    /// Skip descending into this `INSERT`'s block children, continuing with sibling entities.
+    SkipChildren,
+    /// Terminate the entire DAG traversal immediately.
+    Stop,
+}
+
+/// Single authoritative SE(3) DAG walker with visitor-propagated context & flow control.
 ///
 /// Handles layer `"0"` inheritance, visibility filtering, block cycle & depth guards,
-/// `block_base_point`, 3D OCS normals via Arbitrary Axis Algorithm, and `MINSERT` grids
-/// in one single place. Returns `true` if traversal was truncated by entity budget, block
-/// depth/cycle guard, or MINSERT grid clamp.
-pub fn walk_entity_dag_with_mat4<'a, F>(
+/// `block_base_point`, 3D OCS normals via Arbitrary Axis Algorithm, per-block size caps,
+/// and on-demand `MINSERT` grid expansion in one single place.
+///
+/// The visitor receives `(doc, entity, &mat4, effective_layer, depth, ctx)` and returns
+/// `(WalkControl, child_ctx)` where `child_ctx` is propagated to nested children when
+/// `entity` is an `INSERT`. Returns `true` if traversal was truncated by entity budget,
+/// block depth/cycle guard, or MINSERT grid clamp.
+pub fn walk_entity_dag_with_ctx<'a, Ctx, F>(
     doc: &'a CadDocument,
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
     root_mat: Mat4,
+    root_ctx: Ctx,
     opts: DagWalkOpts,
     visitor: &mut F,
 ) -> bool
 where
-    F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
+    Ctx: Copy,
+    F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize, Ctx) -> (WalkControl, Ctx),
 {
     #[allow(clippy::too_many_arguments)]
-    fn rec<'a, F>(
+    fn rec<'a, Ctx, F>(
         doc: &'a CadDocument,
         e: &'a EntityType,
         layer_states: &HashMap<String, LayerState>,
         mat: Mat4,
         parent_layer: &str,
         depth: usize,
+        ctx: Ctx,
         opts: DagWalkOpts,
         stack: &mut Vec<String>,
         seen: &mut usize,
         truncated: &mut bool,
+        stopped: &mut bool,
         visitor: &mut F,
     ) where
-        F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
+        Ctx: Copy,
+        F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize, Ctx) -> (WalkControl, Ctx),
     {
+        if *stopped {
+            return;
+        }
         if depth > opts.max_depth || *seen >= opts.max_entities {
             *truncated = true;
             return;
@@ -544,7 +574,15 @@ where
             return;
         }
         *seen += 1;
-        visitor(doc, e, &mat, eff_ly, depth);
+        let (ctrl, child_ctx) = visitor(doc, e, &mat, eff_ly, depth, ctx);
+        match ctrl {
+            WalkControl::Stop => {
+                *stopped = true;
+                return;
+            }
+            WalkControl::SkipChildren => return,
+            WalkControl::Continue => {}
+        }
 
         if let Some(ins) = as_insert(e) {
             if depth >= opts.max_depth {
@@ -560,20 +598,34 @@ where
                 BlockExpandGuard::EmptyName => return,
             }
             if let Some(br) = resolve_insert_block(doc, ins) {
+                if br.entity_handles.len() > opts.max_block_entities {
+                    return;
+                }
                 let base_pt = block_base_point(doc, &ins.block_name);
-                let (cells, cells_trunc) =
-                    expand_insert_cells_se3(ins, base_pt, None, opts.max_minsert_dim);
+                let (cells, cells_trunc) = expand_insert_cells_se3_capped(
+                    ins,
+                    base_pt,
+                    None,
+                    opts.max_minsert_dim,
+                    opts.max_minsert_cells,
+                );
                 if cells_trunc {
                     *truncated = true;
                 }
                 stack.push(ins.block_name.clone());
                 for cell in cells {
+                    if *stopped {
+                        break;
+                    }
                     if *seen >= opts.max_entities {
                         *truncated = true;
                         break;
                     }
                     let child_mat = mat.mul(&cell.mat4);
                     for &bh in &br.entity_handles {
+                        if *stopped {
+                            break;
+                        }
                         if *seen >= opts.max_entities {
                             *truncated = true;
                             break;
@@ -586,10 +638,12 @@ where
                                 child_mat,
                                 eff_ly,
                                 depth + 1,
+                                child_ctx,
                                 opts,
                                 stack,
                                 seen,
                                 truncated,
+                                stopped,
                                 visitor,
                             );
                         }
@@ -600,10 +654,14 @@ where
         }
     }
 
-    let mut stack: Vec<String> = Vec::with_capacity(opts.max_depth + 2);
+    let mut stack: Vec<String> = Vec::with_capacity(opts.max_depth.min(MAX_BLOCK_DEPTH) + 2);
     let mut seen = 0usize;
     let mut truncated = false;
+    let mut stopped = false;
     for &e in ents {
+        if stopped {
+            break;
+        }
         if seen >= opts.max_entities {
             truncated = true;
             break;
@@ -615,14 +673,44 @@ where
             root_mat,
             "",
             0,
+            root_ctx,
             opts,
             &mut stack,
             &mut seen,
             &mut truncated,
+            &mut stopped,
             visitor,
         );
     }
     truncated
+}
+
+/// Single authoritative SE(3) DAG walker over entities and nested `INSERT` / `MINSERT` blocks.
+///
+/// Thin stateless wrapper over [`walk_entity_dag_with_ctx`].
+pub fn walk_entity_dag_with_mat4<'a, F>(
+    doc: &'a CadDocument,
+    ents: &[&'a EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    root_mat: Mat4,
+    opts: DagWalkOpts,
+    visitor: &mut F,
+) -> bool
+where
+    F: FnMut(&'a CadDocument, &'a EntityType, &Mat4, &str, usize),
+{
+    walk_entity_dag_with_ctx(
+        doc,
+        ents,
+        layer_states,
+        root_mat,
+        (),
+        opts,
+        &mut |d, e, m, ly, depth, ()| {
+            visitor(d, e, m, ly, depth);
+            (WalkControl::Continue, ())
+        },
+    )
 }
 
 /// Deterministically walk direct child entities of one `Insert` (expanding MINSERT grids via
@@ -761,5 +849,93 @@ mod tests {
             BlockExpandGuard::CycleDetected
         );
         assert_eq!(check_block_expand(2, "C", &stack), BlockExpandGuard::Allow);
+    }
+
+    #[test]
+    fn test_walk_entity_dag_with_ctx_propagation_caps_and_stop() {
+        use acadrust::tables::BlockRecord;
+        let mut doc = CadDocument::new();
+        let mut child_br = BlockRecord::new("CHILD_BLK");
+        let h1 = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
+            .unwrap();
+        let h2 = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 1.0, 0.0, 5.0, 1.0, 0.0)))
+            .unwrap();
+        child_br.entity_handles.push(h1);
+        child_br.entity_handles.push(h2);
+        doc.block_records.add(child_br).unwrap();
+
+        let mut ins = Insert::new("CHILD_BLK", Vector3::new(10.0, 20.0, 0.0));
+        ins.row_count = 3;
+        ins.column_count = 3;
+        ins.row_spacing = 10.0;
+        ins.column_spacing = 10.0;
+        let root_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let root_ent = doc.get_entity(root_h).unwrap();
+        let layer_states = build_layer_states(&doc);
+
+        // 1. Context propagation + max_minsert_cells = 2 -> visits 1 INSERT + 2*2 = 4 child lines
+        let mut seen_ctx: Vec<(usize, u32)> = Vec::new();
+        let trunc = walk_entity_dag_with_ctx(
+            &doc,
+            &[root_ent],
+            &layer_states,
+            Mat4::IDENTITY,
+            0u32,
+            DagWalkOpts {
+                max_minsert_cells: 2,
+                ..Default::default()
+            },
+            &mut |_d, e, _m, _ly, depth, ctx| {
+                seen_ctx.push((depth, ctx));
+                if is_insert(e) {
+                    (WalkControl::Continue, ctx + 10)
+                } else {
+                    (WalkControl::Continue, ctx)
+                }
+            },
+        );
+        assert!(trunc, "9-cell MINSERT capped at 2 cells must report truncation");
+        assert_eq!(seen_ctx, vec![(0, 0), (1, 10), (1, 10), (1, 10), (1, 10)]);
+
+        // 2. max_block_entities = 1 skips 2-entity block cleanly
+        let mut visited_capped = 0usize;
+        walk_entity_dag_with_ctx(
+            &doc,
+            &[root_ent],
+            &layer_states,
+            Mat4::IDENTITY,
+            (),
+            DagWalkOpts {
+                max_block_entities: 1,
+                ..Default::default()
+            },
+            &mut |_d, _e, _m, _ly, _depth, ()| {
+                visited_capped += 1;
+                (WalkControl::Continue, ())
+            },
+        );
+        assert_eq!(visited_capped, 1);
+
+        // 3. WalkControl::Stop terminates immediately after 2 visits
+        let mut visited_stop = 0usize;
+        walk_entity_dag_with_ctx(
+            &doc,
+            &[root_ent],
+            &layer_states,
+            Mat4::IDENTITY,
+            (),
+            DagWalkOpts::default(),
+            &mut |_d, _e, _m, _ly, _depth, ()| {
+                visited_stop += 1;
+                if visited_stop >= 2 {
+                    (WalkControl::Stop, ())
+                } else {
+                    (WalkControl::Continue, ())
+                }
+            },
+        );
+        assert_eq!(visited_stop, 2);
     }
 }

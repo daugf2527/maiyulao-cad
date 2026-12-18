@@ -10,7 +10,7 @@
 use acadrust::entities::Insert;
 use acadrust::types::Vector3;
 
-pub use crate::expander::{walk_entity_dag_with_mat4, DagWalkOpts};
+pub use crate::expander::{walk_entity_dag_with_ctx, walk_entity_dag_with_mat4, DagWalkOpts, WalkControl};
 
 /// Row-major 4x4 homogeneous affine matrix (`m[row * 4 + col]`).
 #[derive(Clone, Copy, Debug, PartialEq)]

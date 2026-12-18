@@ -1271,7 +1271,7 @@ pub(super) fn clip_area<'a>(
         });
     }
     let mut net = 0.;
-    for component in super::partition_disjoint_bbox_components(&bounds, super::tol::REL_BBOX_COMPONENT_PAD) {
+    for component in super::partition_disjoint_bbox_components(&bounds, 1e-4) {
         if component.iter().copied().all(unchanged) {
             let (area, _, _, partial, curved) = super::partitioned_area_indices(
                 contours,

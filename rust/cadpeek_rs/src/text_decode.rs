@@ -86,83 +86,6 @@ impl DrawingScaleContext {
     ) -> Self {
         let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len().min(4096));
         let mut text_hs: Vec<f64> = Vec::with_capacity(256);
-        let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
-        fn collect_hs(
-            doc: &CadDocument,
-            e: &EntityType,
-            layer_states: &HashMap<String, LayerState>,
-            parent_layer: &str,
-            scale_est: f64,
-            depth: usize,
-            stack: &mut Vec<String>,
-            out: &mut Vec<f64>,
-        ) {
-            if out.len() >= 2048 {
-                return;
-            }
-            let eff_ly =
-                cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-            if e.common().invisible
-                || !layer_states
-                    .get(&eff_ly.to_ascii_lowercase())
-                    .map(|ls| ls.visible)
-                    .unwrap_or(true)
-            {
-                return;
-            }
-            match e {
-                EntityType::Text(t) if t.height.is_finite() && t.height.abs() > 1e-6 => {
-                    out.push(t.height.abs() * scale_est);
-                }
-                EntityType::MText(m) if m.height.is_finite() && m.height.abs() > 1e-6 => {
-                    out.push(m.height.abs() * scale_est);
-                }
-                EntityType::AttributeEntity(a) if a.height.is_finite() && a.height.abs() > 1e-6 => {
-                    out.push(a.height.abs() * scale_est);
-                }
-                other if cad_kernel::is_insert(other) => {
-                    let ins = cad_kernel::as_insert(other).unwrap();
-                    for att in &ins.attributes {
-                        let att_ly = cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
-                        let att_vis = !att.flags.invisible
-                            && !att.common.invisible
-                            && layer_states
-                                .get(&att_ly.to_ascii_lowercase())
-                                .map(|ls| ls.visible)
-                                .unwrap_or(true);
-                        if att_vis && att.height.is_finite() && att.height.abs() > 1e-6 {
-                            out.push(att.height.abs() * scale_est);
-                        }
-                    }
-                    if check_block_expand(depth, &ins.block_name, stack) == BlockExpandGuard::Allow {
-                        if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                            let child_s = scale_est
-                                * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
-                            stack.push(ins.block_name.clone());
-                            for &h in &br.entity_handles {
-                                if out.len() >= 2048 {
-                                    break;
-                                }
-                                if let Some(be) = doc.get_entity(h) {
-                                    collect_hs(
-                                        doc,
-                                        be,
-                                        layer_states,
-                                        eff_ly,
-                                        child_s,
-                                        depth + 1,
-                                        stack,
-                                        out,
-                                    );
-                                }
-                            }
-                            stack.pop();
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
         for &e in ents {
             if !entity_is_visible(e, layer_states) {
                 continue;
@@ -170,10 +93,58 @@ impl DrawingScaleContext {
             if let Some(bb) = entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, 1.0, 0.0, false) {
                 boxes.push(bb);
             }
-            if text_hs.len() < 2048 {
-                collect_hs(doc, e, layer_states, "", 1.0, 0, &mut stack, &mut text_hs);
-            }
         }
+        cad_kernel::walk_entity_dag_with_ctx(
+            doc,
+            ents,
+            layer_states,
+            cad_kernel::transform::Mat4::IDENTITY,
+            1.0_f64,
+            cad_kernel::DagWalkOpts {
+                max_entities: usize::MAX,
+                max_minsert_cells: 1,
+                ..Default::default()
+            },
+            &mut |_d, e, _mat, eff_ly, _depth, scale_est| {
+                if text_hs.len() >= 2048 {
+                    return (cad_kernel::WalkControl::Stop, scale_est);
+                }
+                match e {
+                    EntityType::Text(t) if t.height.is_finite() && t.height.abs() > 1e-6 => {
+                        text_hs.push(t.height.abs() * scale_est);
+                    }
+                    EntityType::MText(m) if m.height.is_finite() && m.height.abs() > 1e-6 => {
+                        text_hs.push(m.height.abs() * scale_est);
+                    }
+                    EntityType::AttributeEntity(a)
+                        if a.height.is_finite() && a.height.abs() > 1e-6 =>
+                    {
+                        text_hs.push(a.height.abs() * scale_est);
+                    }
+                    other if cad_kernel::is_insert(other) => {
+                        let ins = cad_kernel::as_insert(other).unwrap();
+                        for att in &ins.attributes {
+                            let att_ly =
+                                cad_kernel::effective_child_layer(&att.common.layer, eff_ly, 1);
+                            let att_vis = !att.flags.invisible
+                                && !att.common.invisible
+                                && layer_states
+                                    .get(&att_ly.to_ascii_lowercase())
+                                    .map(|ls| ls.visible)
+                                    .unwrap_or(true);
+                            if att_vis && att.height.is_finite() && att.height.abs() > 1e-6 {
+                                text_hs.push(att.height.abs() * scale_est);
+                            }
+                        }
+                        let child_s = scale_est
+                            * ((ins.x_scale().abs() + ins.y_scale().abs()) * 0.5).max(1e-6);
+                        return (cad_kernel::WalkControl::Continue, child_s);
+                    }
+                    _ => {}
+                }
+                (cad_kernel::WalkControl::Continue, scale_est)
+            },
+        );
         let (sw, sh) = compute_smart_bbox_rs(&boxes)
             .map(|b| ((b.xmax - b.xmin).abs(), (b.ymax - b.ymin).abs()))
             .unwrap_or((100.0, 100.0));

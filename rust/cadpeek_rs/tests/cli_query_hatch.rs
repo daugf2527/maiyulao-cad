@@ -207,3 +207,109 @@ fn create_hatch_normalizes_closed_and_consecutive_duplicate_vertices() {
     ]);
     assert_eq!(res["ok"], true);
 }
+
+// The projection is a different contract from the exact source's native OCS field.
+#[test]
+fn query_hatch_prefers_stored_origin_before_projecting() {
+    use acadrust::{
+        entities::Insert,
+        tables::BlockRecord,
+        xdata::{ExtendedDataRecord, XDataValue},
+        Vector3,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let path = dir.path().join("hatch-origins.dxf");
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("PlacedHatch");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).expect("add block record");
+
+    let mut pattern = HatchPattern::new("ANSI31");
+    pattern.add_line(HatchPatternLine {
+        angle: std::f64::consts::FRAC_PI_4,
+        base_point: Vector2::new(7., 8.),
+        offset: Vector2::new(-2., 2.),
+        dash_lengths: vec![],
+    });
+    let cases = [
+        ("stored", false, Some([12.25, -3.5])),
+        ("zero", false, Some([0., 0.])),
+        ("line_and_seed", false, Some([7., 8.])),
+        ("nested", false, Some([7., 8.])),
+        ("seed", false, Some([3.25, 4.5])),
+        ("absent", false, None),
+        ("stored", true, Some([110.5, 224.5])),
+    ];
+    let mut checks = Vec::new();
+    for (i, (kind, placed, expected)) in cases.into_iter().enumerate() {
+        let mut hatch = if matches!(kind, "seed" | "absent") {
+            Hatch::solid()
+        } else {
+            Hatch::with_pattern(pattern.clone())
+        };
+        let x = if placed { 0. } else { 40. * i as f64 };
+        let mut boundary = BoundaryPath::external();
+        boundary.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(
+            [[x, 0.], [x + 18., 0.], [x + 18., 12.], [x, 12.]]
+                .map(|[x, y]| Vector2::new(x, y))
+                .to_vec(),
+            true,
+        )));
+        hatch.add_path(boundary);
+        match kind {
+            "stored" => assert!(hatch.record_pattern_origin(Vector2::new(12.25, -3.5))),
+            "zero" => assert!(hatch.record_pattern_origin(Vector2::ZERO)),
+            "seed" | "line_and_seed" => hatch.add_seed_point(Vector2::new(3.25, 4.5)),
+            "nested" => {
+                let mut data = ExtendedDataRecord::new("ACAD");
+                data.values.extend([
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Point3D(Vector3::new(100., 200., 0.)),
+                    XDataValue::ControlString("}".into()),
+                ]);
+                hatch.common.extended_data.upsert_record(data);
+            }
+            _ => {}
+        }
+        if placed {
+            hatch.common.owner_handle = owner;
+        }
+        let handle = doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("add hatch");
+        checks.push((format!("{:X}", handle.value()), kind, placed, expected));
+    }
+    // Local [12.25,-3.5] -> scale (2,3) -> rotate CCW 90 degrees -> add [100,200].
+    let insert = Insert::new("PlacedHatch", Vector3::new(100., 200., 0.))
+        .with_scale(2., 3., 1.)
+        .with_rotation(std::f64::consts::FRAC_PI_2);
+    doc.add_entity(EntityType::Insert(insert)).expect("place block");
+    DxfWriter::new(&doc).write_to_file(&path).expect("write fixture");
+
+    let report = run_cli(&[
+        "query", path.to_str().expect("utf8 path"), "--layout", "Model",
+        "--type", "HATCH", "--include-points", "--no-rotate", "--json",
+    ]);
+    let rows = report["entities"].as_array().expect("query entities");
+    assert_eq!(rows.len(), checks.len(), "{report}");
+    for (hex, kind, placed, expected) in checks {
+        let row = rows.iter().find(|row| row["handle_hex"] == hex).expect("HATCH row");
+        if placed {
+            assert_eq!(row["block_path"], json!(["PlacedHatch"]));
+        }
+        let pattern = &row["hatch"]["pattern"];
+        if let Some(expected) = expected {
+            let got = pattern["origin"].as_array().expect("projected origin");
+            assert_eq!(got.len(), 2);
+            for (p, want) in got.iter().zip(expected) {
+                let actual = p.as_f64().expect("numeric origin coordinate");
+                assert!((actual - want).abs() < 1e-8, "{kind}, {placed}: {pattern}");
+            }
+        } else {
+            assert!(pattern.get("origin").is_none(), "{pattern}");
+        }
+    }
+}

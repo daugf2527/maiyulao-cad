@@ -297,11 +297,7 @@ pub fn extract_arrow_attributions_from_doc(
     #[allow(clippy::too_many_arguments)]
     fn index_insert_block_curves(
         doc: &CadDocument,
-        ins: &acadrust::entities::Insert,
-        parent_mat: [f64; 6],
-        parent_layer: &str,
-        depth: usize,
-        stack: &mut Vec<String>,
+        root_insert: &EntityType,
         layer_states: &HashMap<String, crate::LayerState>,
         do_rot: bool,
         cos_a: f64,
@@ -314,21 +310,6 @@ pub fn extract_arrow_attributions_from_doc(
         nodes: &mut Vec<GeomWithData<Rectangle<[f64; 2]>, usize>>,
         acc_bb: &mut Option<[f64; 4]>,
     ) {
-        if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-            != cad_kernel::BlockExpandGuard::Allow
-        {
-            return;
-        }
-        let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
-            return;
-        };
-        let (cells, _) = cad_kernel::expand_insert_cells_se3(
-            ins,
-            cad_kernel::block_base_point(doc, &ins.block_name),
-            None,
-            cad_kernel::MAX_MINSERT_DIM,
-        );
-
         fn emit_shape(
             top_handle: &str,
             top_layer: &str,
@@ -358,45 +339,39 @@ pub fn extract_arrow_attributions_from_doc(
             nodes.push(GeomWithData::new(env, idx));
         }
 
-        stack.push(ins.block_name.clone());
-        for cell in cells.into_iter().take(256) {
-            let cur = cad_kernel::compose_mat2d(parent_mat, cell.mat2d());
-            let xf_pt = |x: f64, y: f64| -> [f64; 2] {
-                let wx = cur[0] * x + cur[1] * y + cur[4];
-                let wy = cur[2] * x + cur[3] * y + cur[5];
-                if do_rot {
-                    let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
-                    [rx, ry]
-                } else {
-                    [wx, wy]
+        cad_kernel::walk_entity_dag_with_mat4(
+            doc,
+            &[root_insert],
+            layer_states,
+            cad_kernel::transform::Mat4::IDENTITY,
+            cad_kernel::DagWalkOpts {
+                max_entities: usize::MAX,
+                max_minsert_cells: 256,
+                ..Default::default()
+            },
+            &mut |_d, be, mat4, _eff_ly, depth| {
+                if depth == 0 {
+                    return;
                 }
-            };
-            let col_x = cur[0].hypot(cur[2]);
-            let col_y = cur[1].hypot(cur[3]);
-            let det = cur[0] * cur[3] - cur[1] * cur[2];
-            let uniform_pos = col_x > 1e-9
-                && col_y > 1e-9
-                && (col_x - col_y).abs() <= 1e-3 * col_x.max(col_y)
-                && det > 0.0;
-            let mat_rot = cur[2].atan2(cur[0]);
-
-            for &eh in &br.entity_handles {
-                let Some(be) = doc.get_entity(eh) else {
-                    continue;
+                let cur = mat4.to_affine2d();
+                let xf_pt = |x: f64, y: f64| -> [f64; 2] {
+                    let wx = cur[0] * x + cur[1] * y + cur[4];
+                    let wy = cur[2] * x + cur[3] * y + cur[5];
+                    if do_rot {
+                        let (rx, ry) = rot_xy(wx, wy, cos_a, sin_a);
+                        [rx, ry]
+                    } else {
+                        [wx, wy]
+                    }
                 };
-                let child_eff_ly = cad_kernel::effective_child_layer(
-                    be.common().layer.as_str(),
-                    parent_layer,
-                    depth + 1,
-                );
-                let visible = !be.common().invisible
-                    && layer_states
-                        .get(&child_eff_ly.to_ascii_lowercase())
-                        .map(|ls| ls.visible)
-                        .unwrap_or(true);
-                if !visible {
-                    continue;
-                }
+                let col_x = cur[0].hypot(cur[2]);
+                let col_y = cur[1].hypot(cur[3]);
+                let det = cur[0] * cur[3] - cur[1] * cur[2];
+                let uniform_pos = col_x > 1e-9
+                    && col_y > 1e-9
+                    && (col_x - col_y).abs() <= 1e-3 * col_x.max(col_y)
+                    && det > 0.0;
+                let mat_rot = cur[2].atan2(cur[0]);
                 match be {
                     EntityType::Line(ln) => {
                         let a = xf_pt(ln.start.x, ln.start.y);
@@ -557,33 +532,10 @@ pub fn extract_arrow_attributions_from_doc(
                             }
                         }
                     }
-                    other if cad_kernel::is_insert(other) => {
-                        let sub_ins = cad_kernel::as_insert(other).unwrap();
-                        index_insert_block_curves(
-                            doc,
-                            sub_ins,
-                            cur,
-                            child_eff_ly,
-                            depth + 1,
-                            stack,
-                            layer_states,
-                            do_rot,
-                            cos_a,
-                            sin_a,
-                            rad,
-                            geom_eps,
-                            top_handle,
-                            top_layer,
-                            targets,
-                            nodes,
-                            acc_bb,
-                        );
-                    }
                     _ => {}
                 }
-            }
-        }
-        stack.pop();
+            },
+        );
     }
 
     for &e in &ents {
@@ -760,14 +712,9 @@ pub fn extract_arrow_attributions_from_doc(
                 // Recurse into INSERT block entities with canonical guard/base_point/layer-0
                 // rules and index their actual transformed boundary curves (never a filled BBox!).
                 let mut ins_acc_bb: Option<[f64; 4]> = None;
-                let mut stack: Vec<String> = Vec::new();
                 index_insert_block_curves(
                     doc,
-                    ins,
-                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                    &layer,
-                    0,
-                    &mut stack,
+                    other,
                     &layer_states,
                     do_rot,
                     cos_a,

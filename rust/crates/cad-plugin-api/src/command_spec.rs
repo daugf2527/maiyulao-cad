@@ -907,7 +907,7 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     ARG_WITH_AXES,
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE face summary before gap repair, hole deduction and area filters. CLI requires JSON."),
-    mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),
+    mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Maximum rows per dimension, anchor, or chain anomaly array per layout. Use 0 for totals without anomaly rows.", None),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,

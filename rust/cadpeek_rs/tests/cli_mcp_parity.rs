@@ -1342,3 +1342,69 @@ fn cli_and_mcp_dim_anchor_and_chain_audit_agree() {
     let rest = session.finish();
     assert!(rest.is_empty(), "unexpected extra MCP output lines: {rest:?}");
 }
+
+#[test]
+fn mcp_audit_zero_anomaly_cap_keeps_totals_without_rows() {
+    const ARRAYS: [&str; 3] = [
+        "dim_anomalies",
+        "dim_anchor_anomalies",
+        "dim_chain_anomalies",
+    ];
+    let tmp = hermetic_tempdir();
+    let overrides = write_dim_override_dxf(tmp.path());
+    let geometry = write_dim_geom_anomalies_dxf(tmp.path(), "zero_cap_geom.dxf", 4, 1.0);
+    let mut mcp = McpSession::spawn(Some("core"));
+    mcp.initialize(json!(0));
+    let mut id = 1;
+    let mut covered = [false; 3];
+
+    for file in [&overrides, &geometry] {
+        for layout in ["Model", "all"] {
+            let mut call = |cap: Option<usize>| {
+                let mut args = json!({"file": path_str(file), "layout": layout});
+                if let Some(cap) = cap {
+                    args["max_anomalies"] = json!(cap);
+                }
+                let response = mcp.call_tool(id, "cad_audit", args);
+                id += 1;
+                parse_json("audit anomaly cap", &response)
+            };
+            let full = call(None);
+            let one = call(Some(1));
+            let zero = call(Some(0));
+
+            let layers = |v: Value| -> Vec<Value> {
+                if layout == "all" {
+                    v["layouts_data"].as_array().expect("layouts_data").clone()
+                } else {
+                    vec![v]
+                }
+            };
+            if layout == "all" {
+                for key in ARRAYS {
+                    let total_key = format!("{key}_total");
+                    assert_eq!(zero[&total_key], full[&total_key], "{total_key} aggregate");
+                }
+            }
+            let (full, one, zero) = (layers(full), layers(one), layers(zero));
+            assert!(!full.is_empty());
+            assert_eq!(full.len(), one.len());
+            assert_eq!(full.len(), zero.len());
+            for ((full, one), zero) in full.iter().zip(&one).zip(&zero) {
+                for (i, key) in ARRAYS.iter().enumerate() {
+                    let total_key = format!("{key}_total");
+                    let trunc_key = format!("{key}_truncated");
+                    let rows = full[*key].as_array().expect("full anomaly array");
+                    covered[i] |= !rows.is_empty();
+                    assert_eq!(zero[*key], json!([]), "{layout} {key} at zero");
+                    assert_eq!(zero[&total_key], full[&total_key], "{total_key}");
+                    assert_eq!(zero[&trunc_key], json!(!rows.is_empty()), "{trunc_key}");
+                    assert_eq!(one[*key], json!(&rows[..rows.len().min(1)]), "{key} at one");
+                    assert_eq!(one[&total_key], full[&total_key], "{total_key} at one");
+                }
+            }
+        }
+    }
+    assert_eq!(covered, [true; 3], "fixtures must exercise every anomaly array");
+    assert!(mcp.finish().is_empty());
+}

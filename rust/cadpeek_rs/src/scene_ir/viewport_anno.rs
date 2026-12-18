@@ -30,7 +30,7 @@ pub(crate) fn viewport_model_to_paper_mat(vp: &Viewport) -> SceneMat2D {
 
 /// Compose DCS once, before projecting block-local geometry to paper.
 pub(crate) fn viewport_placement(vp: &Viewport) -> Mat4 {
-    let scale = if vp.view_height.abs() > super::tol::SCALE_FLOOR_EPS {
+    let scale = if vp.view_height.abs() > 1e-9 {
         vp.height / vp.view_height
     } else {
         1.0
@@ -61,9 +61,9 @@ pub(crate) fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
         && vp.width.is_finite()
         && vp.height.is_finite()
         && vp.view_height.is_finite()
-        && vp.width > super::tol::NUM_ZERO_EPS
-        && vp.height > super::tol::NUM_ZERO_EPS
-        && vp.view_height > super::tol::NUM_ZERO_EPS
+        && vp.width > 1e-12
+        && vp.height > 1e-12
+        && vp.view_height > 1e-12
 }
 
 /// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor (delegating to
@@ -158,7 +158,7 @@ impl ActiveClip {
             return None;
         }
         if (p1.0 - p0.0).hypot(p1.1 - p0.1)
-            <= super::tol::segment_zero_eps([p0.0, p0.1], [p1.0, p1.1])
+            <= cad_kernel::ScaleContext::segment_zero_eps([p0.0, p0.1], [p1.0, p1.1])
         {
             return clips.iter().all(|c| c.passes(p0.0, p0.1)).then_some((p0.0, p0.1, p0.0, p0.1));
         }
@@ -265,31 +265,17 @@ pub fn evaluate_entity_annotative_mat2d(
         .unwrap_or(0.0);
     let (rsx, rsy) = anno
         .override_scale_factor
-        .filter(|sf| {
-            sf[0].is_finite()
-                && sf[1].is_finite()
-                && sf[0].abs() > super::tol::SCALE_FLOOR_EPS
-                && sf[1].abs() > super::tol::SCALE_FLOOR_EPS
-        })
+        .filter(|sf| sf[0].is_finite() && sf[1].is_finite() && sf[0].abs() > 1e-9 && sf[1].abs() > 1e-9)
         .map(|sf| {
-            let sx = if base_sx.abs() > super::tol::SCALE_FLOOR_EPS {
-                sf[0] / base_sx
-            } else {
-                sf[0]
-            };
-            let sy = if base_sy.abs() > super::tol::SCALE_FLOOR_EPS {
-                sf[1] / base_sy
-            } else {
-                sf[1]
-            };
+            let sx = if base_sx.abs() > 1e-9 { sf[0] / base_sx } else { sf[0] };
+            let sy = if base_sy.abs() > 1e-9 { sf[1] / base_sy } else { sf[1] };
             (sx, sy)
         })
         .unwrap_or((1.0, 1.0));
-    let has_shift = (tx_target - bx).abs() > super::tol::coord_eq_eps(tx_target, bx)
-        || (ty_target - by).abs() > super::tol::coord_eq_eps(ty_target, by);
-    let has_rot = d_rot.abs() > super::tol::REL_GEOM_EPS;
-    let has_scale = (rsx - 1.0).abs() > super::tol::REL_GEOM_EPS
-        || (rsy - 1.0).abs() > super::tol::REL_GEOM_EPS;
+    let has_shift = (tx_target - bx).abs() > cad_kernel::ScaleContext::coord_eq_eps(tx_target, bx)
+        || (ty_target - by).abs() > cad_kernel::ScaleContext::coord_eq_eps(ty_target, by);
+    let has_rot = d_rot.abs() > 1e-9;
+    let has_scale = (rsx - 1.0).abs() > 1e-9 || (rsy - 1.0).abs() > 1e-9;
     if !has_shift && !has_rot && !has_scale {
         return Some(SceneMat2D::identity());
     }

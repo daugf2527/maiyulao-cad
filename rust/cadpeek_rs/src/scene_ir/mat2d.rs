@@ -35,12 +35,12 @@ impl SceneMat2D {
 
     #[inline]
     pub fn is_identity(&self) -> bool {
-        (self.a - 1.0).abs() <= super::tol::MATRIX_IDENTITY_EPS
-            && self.b.abs() <= super::tol::MATRIX_IDENTITY_EPS
-            && self.c.abs() <= super::tol::MATRIX_IDENTITY_EPS
-            && (self.d - 1.0).abs() <= super::tol::MATRIX_IDENTITY_EPS
-            && self.tx.abs() <= super::tol::MATRIX_IDENTITY_EPS
-            && self.ty.abs() <= super::tol::MATRIX_IDENTITY_EPS
+        (self.a - 1.0).abs() <= 1e-12
+            && self.b.abs() <= 1e-12
+            && self.c.abs() <= 1e-12
+            && (self.d - 1.0).abs() <= 1e-12
+            && self.tx.abs() <= 1e-12
+            && self.ty.abs() <= 1e-12
     }
 
     #[inline]
@@ -154,7 +154,7 @@ pub fn effective_text_rotation_wcs_rad(
         cad_kernel::transform::ocs_to_wcs_2d(ent_normal, local_rot.cos(), local_rot.sin(), 0.0);
     let wx = mat.a * ux + mat.b * uy;
     let wy = mat.c * ux + mat.d * uy;
-    if wx.hypot(wy) < super::tol::NUM_ZERO_EPS {
+    if wx.hypot(wy) < 1e-12 {
         0.0
     } else {
         wy.atan2(wx)
@@ -214,7 +214,7 @@ pub(crate) fn build_poly_curve_segments(
             let w1 = mat.apply(x1, y1);
             if !closed
                 || (w1.0 - w0.0).hypot(w1.1 - w0.1)
-                    > super::tol::segment_zero_eps([w0.0, w0.1], [w1.0, w1.1])
+                    > cad_kernel::ScaleContext::segment_zero_eps([w0.0, w0.1], [w1.0, w1.1])
             {
                 segs.push(PolyCurveSeg::Line([w0.0, w0.1], [w1.0, w1.1]));
             }
@@ -296,7 +296,7 @@ pub(crate) fn bulge_segment_length_and_area(p0: (f64, f64), p1: (f64, f64), bulg
     if ab == 0. {
         return (chord, 0.0);
     }
-    if ab < super::tol::MIN_BULGE_ARC_THRESHOLD {
+    if ab < 1e-3 {
         let b2 = bulge * bulge;
         let b4 = b2 * b2;
         let arc_len = chord * (1.0 + (2.0 / 3.0) * b2 - (2.0 / 15.0) * b4);
@@ -564,7 +564,9 @@ pub(crate) fn tessellate_poly_world_with_curvatures(
     if closed && ocs_pts.len() > 2 {
         let first = ocs_pts[0];
         let last = ocs_pts[ocs_pts.len() - 1];
-        if (first[0] - last[0]).hypot(first[1] - last[1]) < super::tol::ring_close_eps(&ocs_pts) {
+        if (first[0] - last[0]).hypot(first[1] - last[1])
+            < cad_kernel::ScaleContext::ring_close_eps(&ocs_pts)
+        {
             ocs_pts.pop();
         }
     }
