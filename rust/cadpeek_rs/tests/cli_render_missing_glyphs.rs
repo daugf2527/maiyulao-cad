@@ -155,6 +155,12 @@ fn shx_partial_coverage_chars_are_flagged_not_skipped() {
         reasons.iter().any(|r| r.as_str().unwrap_or("").starts_with("missing_font_glyphs(")),
         "SHX-uncovered U+E000 must be flagged even though font file exists: {reasons:?}"
     );
+    let mg = &v["missing_glyphs"];
+    assert_eq!(mg["shx_dropped"], true, "shx_dropped must be set: {mg}");
+    assert!(
+        mg["remediation"].as_str().unwrap_or("").contains("--shx-dir"),
+        "SHX-dropped remediation must point at SHX fonts, not just --font: {mg}"
+    );
 }
 
 #[test]

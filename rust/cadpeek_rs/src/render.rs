@@ -50,12 +50,19 @@ pub struct MissingGlyphsReport {
     /// Human-actionable remediation hint (install/pass a covering font).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    /// True when some missing chars are dropped inside SHX-stroke layout — passing
+    /// a TTF cannot recover those; only the real SHX font files can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shx_dropped: bool,
 }
 
 pub(crate) const RASTER_MIN_TEXT_PX_H: f64 = 1.5;
 
 pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
+
+pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot      reach: provide the referenced .shx font files via --shx-dir / CADPEEK_SHX_DIR      (and/or pass --font for non-SHX text)";
 
 pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
     format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
@@ -67,11 +74,13 @@ pub(crate) fn merge_missing_glyphs(
     let mut total_count = 0usize;
     let mut uniq: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut font_used: Option<String> = None;
+    let mut shx_dropped_any = false;
     for r in reports {
         if r.count == 0 {
             continue;
         }
         total_count += r.count;
+        shx_dropped_any |= r.shx_dropped;
         if font_used.is_none() {
             font_used = r.font_used;
         }
@@ -89,7 +98,15 @@ pub(crate) fn merge_missing_glyphs(
         unique_chars,
         samples,
         font_used,
-        remediation: Some(MISSING_GLYPHS_REMEDIATION.to_string()),
+        remediation: Some(
+            if shx_dropped_any {
+                MISSING_GLYPHS_REMEDIATION_SHX
+            } else {
+                MISSING_GLYPHS_REMEDIATION
+            }
+            .to_string(),
+        ),
+        shx_dropped: shx_dropped_any,
     })
 }
 
@@ -101,6 +118,7 @@ pub(crate) fn scan_ir_missing_glyphs(
     raster_cull: Option<(f64, f64)>,
 ) -> Option<MissingGlyphsReport> {
     let mut total_missing = 0usize;
+    let mut shx_dropped = false;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(d) = prim {
@@ -150,6 +168,9 @@ pub(crate) fn scan_ir_missing_glyphs(
                 if missing {
                     total_missing += 1;
                     uniq.insert(ch);
+                    if any_shx {
+                        shx_dropped = true;
+                    }
                 }
             }
         }
@@ -164,7 +185,15 @@ pub(crate) fn scan_ir_missing_glyphs(
         unique_chars,
         samples,
         font_used: font_source.map(String::from),
-        remediation: Some(MISSING_GLYPHS_REMEDIATION.to_string()),
+        remediation: Some(
+            if shx_dropped {
+                MISSING_GLYPHS_REMEDIATION_SHX
+            } else {
+                MISSING_GLYPHS_REMEDIATION
+            }
+            .to_string(),
+        ),
+        shx_dropped,
     })
 }
 
