@@ -655,11 +655,27 @@ pub(crate) fn audit_doc_filtered_with_source(
                 let tail = ent.points[ent.points.len() - 1];
                 raw_leaders.push(("LEADER", tip, tail, String::new()));
             }
-            "MULTILEADER" if ent.points.len() >= 2 => {
-                let tail = ent.points[0];
-                let tip = ent.points[1];
+            "MULTILEADER" => {
                 let txt = ent.text.clone().unwrap_or_default();
-                raw_leaders.push(("MULTILEADER", tip, tail, txt));
+                if let Some(ml) = ent.multileader.as_deref() {
+                    if !ml.leaders.is_empty() {
+                        for leader in &ml.leaders {
+                            if leader.len() >= 2 {
+                                let tip = leader[0];
+                                let tail = ml.content_at.unwrap_or(leader[leader.len() - 1]);
+                                raw_leaders.push(("MULTILEADER", tip, tail, txt.clone()));
+                            }
+                        }
+                    } else if ent.points.len() >= 2 {
+                        let tip = ent.points[0];
+                        let tail = ml.content_at.unwrap_or(ent.points[ent.points.len() - 1]);
+                        raw_leaders.push(("MULTILEADER", tip, tail, txt));
+                    }
+                } else if ent.points.len() >= 2 {
+                    let tip = ent.points[0];
+                    let tail = ent.points[ent.points.len() - 1];
+                    raw_leaders.push(("MULTILEADER", tip, tail, txt));
+                }
             }
             _ => {}
         }

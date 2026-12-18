@@ -2050,23 +2050,9 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
         EntityType::MText(m) => {
             return mtext_visual_corners_2d(m, &decode_ctx).and_then(|pts| box_of_pts(&pts));
         }
-        EntityType::MultiLeader(ml) if ml.context.has_text_contents => {
-            let text = decode_ctx.strip_mtext(&ml.context.text_string, "");
-            if let Some(bounds) = leader_text_box(ml, &text) {
-                let mut pts = bounds.to_vec();
-                for root in &ml.context.leader_roots {
-                    let p = root.connection_point;
-                    pts.push((p.x, p.y));
-                    pts.push((
-                        p.x + root.direction.x * root.landing_distance,
-                        p.y + root.direction.y * root.landing_distance,
-                    ));
-                    for line in &root.lines {
-                        pts.extend(line.points.iter().map(|p| (p.x, p.y)))
-                    }
-                }
-                return box_of_pts(&pts);
-            }
+        EntityType::MultiLeader(ml) => {
+            return crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
+                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]));
         }
         EntityType::Dimension(d) => {
             let pts = dimension_bbox_points_2d(doc, e, d);

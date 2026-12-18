@@ -22,12 +22,22 @@
         "cad",
         "dwg",
         "dxf",
+        "autocad",
+        "bom",
+        "quantity-takeoff",
         "engineering",
+        "aec",
+        "mcad",
+        "vector-pdf",
+        "svg",
+        "gis",
+        "tiles",
         "mcp",
         "rust",
-        "gis",
-        "vlm"
-      ]
+        "vlm",
+        "tarch"
+      ],
+      "category": "design"
     }
   ]
 }

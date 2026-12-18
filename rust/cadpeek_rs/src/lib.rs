@@ -19,6 +19,7 @@ pub use cad_kernel::canonical_scene;
 pub use cad_kernel::curves;
 pub mod decode_ctx;
 pub mod domains;
+pub(crate) mod entity_geom;
 pub mod command_dispatch;
 pub mod error_classify;
 pub use cad_kernel::expander;

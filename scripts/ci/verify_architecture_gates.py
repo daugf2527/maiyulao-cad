@@ -397,6 +397,9 @@ def check_p2() -> list[str]:
     lib_lines = len((SRC_ROOT / "lib.rs").read_text(encoding="utf-8").splitlines())
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
+    scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
+    if scene_ir_lines > 13000:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 13000 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
@@ -489,6 +492,37 @@ def check_p2() -> list[str]:
     ):
         if sym not in prod_cadpeek_blob:
             errors.append(f"[P2-PLUGINS-WIRED] production rust/cadpeek_rs/src/ does not call `{sym}`")
+
+    # Single-source MultiLeader geometry parity guard (Phase 2.1):
+    # all 4 core consumers must route through entity_geom::leader::extract_multileader.
+    for rel in ("scene_ir.rs", "geometry_core.rs", "rich_ir/normalize.rs", "domains/arrow_attr.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "entity_geom::leader::extract_multileader" not in prod_text:
+                errors.append(
+                    f"[P2-SINGLE-MULTILEADER] {rel} must consume crate::entity_geom::leader::extract_multileader"
+                )
+
+    # Single-source Dimension geometry parity guard (Phase 2.2):
+    # both inspect (dimensions_scale) and query (scene_ir) must share entity_geom::dimension.
+    for rel in ("dimensions_scale.rs", "scene_ir.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "entity_geom::dimension::extract_dimension_geometry" not in prod_text:
+                errors.append(
+                    f"[P2-SINGLE-DIMENSION-GEOM] {rel} must consume crate::entity_geom::dimension::extract_dimension_geometry"
+                )
+
+    # Single-source Hatch structured metadata guard (Phase 2.3):
+    scene_prod = "\n".join(
+        code for _, code in strip_tests_and_comments((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8"))
+    )
+    if "entity_geom::hatch::extract_hatch_geometry" not in scene_prod:
+        errors.append(
+            "[P2-SINGLE-HATCH-GEOM] scene_ir.rs must consume crate::entity_geom::hatch::extract_hatch_geometry"
+        )
 
     return errors
 

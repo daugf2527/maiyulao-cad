@@ -2914,28 +2914,18 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MultiLeader(ml) => {
-                if !self.text_only {
-                    for root in &ml.context.leader_roots {
-                        let conn = mat.apply(root.connection_point.x, root.connection_point.y);
-                        for line in &root.lines {
-                            let mut wpts: Vec<[f64; 2]> = line
-                                .points
-                                .iter()
-                                .map(|p| {
-                                    let (wx, wy) = mat.apply(p.x, p.y);
-                                    [wx, wy]
-                                })
-                                .collect();
-                            if !wpts.is_empty() {
-                                let last = wpts[wpts.len() - 1];
-                                if (last[0] - conn.0).hypot(last[1] - conn.1) > 1e-6 {
-                                    wpts.push([conn.0, conn.1]);
-                                }
-                                if wpts.len() >= 2 {
-                                    let tip = wpts[0];
-                                    let nxt = wpts[1];
+                if let Some(ex) = crate::entity_geom::leader::extract_multileader(
+                    ml,
+                    &self.decode_ctx,
+                    mat_scale,
+                    |x, y| mat.apply(x, y),
+                ) {
+                    if !self.text_only {
+                        for root in &ex.geom.roots {
+                            for line_pts in &root.lines {
+                                if line_pts.len() >= 2 {
                                     self.primitives.push(RichPrimitive::StrokePolyline {
-                                        pts: wpts,
+                                        pts: line_pts.clone(),
                                         closed: false,
                                         style: style_id,
                                         width_mul: 1.0,
@@ -2944,58 +2934,52 @@ impl<'a> RichBuildCtx<'a> {
                                         explicit_dash_px: None,
                                         clip_id,
                                     });
-                                    self.emit_leader_head(
-                                        tip,
-                                        nxt,
-                                        ml.context.arrowhead_size * mat_scale,
-                                        style_id,
-                                        clip_id,
-                                    );
                                 }
                             }
+                            if let Some(end) = root.landing_end {
+                                self.primitives.push(RichPrimitive::StrokePolyline {
+                                    pts: vec![root.connection_point, end],
+                                    closed: false,
+                                    style: style_id,
+                                    width_mul: 1.0,
+                                    constant_width_world: 0.0,
+                                    force_solid: true,
+                                    explicit_dash_px: None,
+                                    clip_id,
+                                });
+                            }
                         }
-                        let ld = root.landing_distance.abs();
-                        if ld > 1e-6 {
-                            let end = mat.apply(
-                                root.connection_point.x + root.direction.x * ld,
-                                root.connection_point.y + root.direction.y * ld,
-                            );
-                            self.primitives.push(RichPrimitive::StrokePolyline {
-                                pts: vec![[conn.0, conn.1], [end.0, end.1]],
-                                closed: false,
-                                style: style_id,
-                                width_mul: 1.0,
-                                constant_width_world: 0.0,
-                                force_solid: true,
-                                explicit_dash_px: None,
-                                clip_id,
-                            });
+                        for ah in &ex.geom.arrowheads {
+                            let nxt = [ah.tip[0] + ah.direction[0], ah.tip[1] + ah.direction[1]];
+                            self.emit_leader_head(ah.tip, nxt, ah.size, style_id, clip_id);
                         }
                     }
-                }
-                let txt = self.decode_ctx.strip_mtext(&ml.context.text_string, "");
-                if !txt.is_empty() {
-                    let (wx, wy) = mat.apply(ml.context.text_location.x, ml.context.text_location.y);
-                    self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
-                        text: txt,
-                        anchor_world: [wx, wy],
-                        height_world: ml.context.text_height * mat_scale,
-                        width_factor: 0.78,
-                        rotation_rad: 0.0,
-                        align_x: 0.0,
-                        align_y: 0.5,
-                        underlined: false,
-                        primary_font: String::new(),
-                        big_font: String::new(),
-                        etype: "MULTILEADER",
-                        handle: handle_hex(),
-                        is_label: true,
-                        label_group: None,
-                        group_full_text: None,
-                        group_anchor_world: None,
-                        style: style_id,
-                        clip_id,
-                    })));
+                    if ex.has_text && !ex.text.is_empty() {
+                        if let Some(anchor_world) = ex.geom.content_at {
+                            self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                                crate::rich_ir::PositionedTextData {
+                                    text: ex.text,
+                                    anchor_world,
+                                    height_world: ex.text_height,
+                                    width_factor: 0.78,
+                                    rotation_rad: 0.0,
+                                    align_x: 0.0,
+                                    align_y: 0.5,
+                                    underlined: false,
+                                    primary_font: String::new(),
+                                    big_font: String::new(),
+                                    etype: "MULTILEADER",
+                                    handle: handle_hex(),
+                                    is_label: true,
+                                    label_group: None,
+                                    group_full_text: None,
+                                    group_anchor_world: None,
+                                    style: style_id,
+                                    clip_id,
+                                },
+                            )));
+                        }
+                    }
                 }
             }
             EntityType::Dimension(d) => {

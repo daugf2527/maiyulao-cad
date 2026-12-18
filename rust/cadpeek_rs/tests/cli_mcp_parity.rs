@@ -200,7 +200,7 @@ impl McpSession {
         resp
     }
 
-    /// 唯一的 initialize 入口（3 个测试函数都经此发送 initialize），固定发送 MCP_PROTOCOL_VERSION
+    /// 唯一的 initialize 入口（均经此发送 initialize），固定发送 MCP_PROTOCOL_VERSION
     fn initialize(&mut self, id: Value) -> Value {
         self.call(json!({
             "jsonrpc": "2.0",
@@ -688,4 +688,66 @@ fn mcp_notification_not_answered_nor_executed() {
     assert!(rest.is_empty(), "a notification was answered: {rest:?}");
     assert!(!notif.exists(), "id-less tools/call was executed: notif.jpg exists");
     assert!(withid.exists(), "positive control: tools/call id 7 did not create withid.jpg");
+}
+
+/// 同分的圆按逆序写入，分页必须按去重后的全局顺序，而非输入顺序或逐页重新编号。
+#[test]
+fn symbol_query_pages_agree_across_cli_and_mcp() {
+    let tmp = hermetic_tempdir();
+    let drawing = tmp.path().join("symbols.dxf");
+    let circles: String = [90, 50, 10]
+        .into_iter()
+        .map(|x| format!("0\nCIRCLE\n8\n0\n10\n{x}.0\n20\n10.0\n40\n3.0\n"))
+        .collect();
+    std::fs::write(&drawing, format!("{DXF_HEAD}{circles}{DXF_TAIL}")).unwrap();
+    let file = path_str(&drawing);
+    let args = ["query", file, "--layout", "Model", "--like-bbox", "5,5,15,15"];
+    let cli = |extra: &[&str]| cli_stdout(&[&args[..], extra].concat(), tmp.path());
+    let full = parse_json("all", &cli(&["--json", "--limit", "0"]));
+    assert_eq!(full["total_matches"], 3);
+    let mut session = McpSession::spawn(None);
+    session.initialize(json!(0));
+    for (id, (offset, limit, start, end)) in [
+        (0, 1, 0, 1),
+        (1, 1, 1, 2),
+        (2, 1, 2, 3),
+        (1, 0, 1, 3),
+        (usize::MAX, usize::MAX, 3, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let page = parse_json(
+            "CLI symbol page",
+            &cli(&["--json", "--offset", &offset.to_string(), "--limit", &limit.to_string()]),
+        );
+        let mcp = parse_json(
+            "MCP symbol page",
+            &session.call_tool(id as u64 + 1, "cad_query", json!({
+                "file": file, "layout": "Model", "like_bbox": [5,5,15,15],
+                "offset": offset, "limit": limit
+            })),
+        );
+        for result in [&page, &mcp] {
+            assert_eq!(result["matches"], json!(&full["matches"].as_array().unwrap()[start..end]));
+            assert_eq!(result["total_matches"], 3);
+            assert_eq!(result["offset"], start);
+            assert_eq!(result["returned"], end - start);
+            assert_eq!(result["truncated"], end < 3);
+            assert_eq!(result.get("next_offset"), Some(&json!((end < 3).then_some(end))));
+        }
+    }
+    let text = cli(&["--offset", "1", "--limit", "1"]);
+    assert!(text.contains("# 2 center=(50.00, 10.00)"), "{text}");
+    let legacy = parse_json("legacy match-symbol", &cli_stdout(
+        &["match-symbol", file, "--layout", "Model", "--sample-bbox", "5,5,15,15", "--json"],
+        tmp.path(),
+    ));
+    assert_eq!(legacy["matches"], full["matches"]);
+    assert!(legacy.get("offset").is_none() && legacy.get("next_offset").is_none());
+    let legacy_mcp = session.call_tool(6, "cad_match_symbol", json!({
+        "file": file, "layout": "Model", "sample_bbox": [5,5,15,15]
+    }));
+    assert_eq!(parse_json("legacy cad_match_symbol", &legacy_mcp), legacy);
+    assert!(session.finish().is_empty());
 }

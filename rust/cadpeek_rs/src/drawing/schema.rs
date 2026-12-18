@@ -19,8 +19,23 @@ pub(super) struct Drawing {
     #[serde(default)]
     pub(super) dimension_styles: Vec<Style>,
     #[serde(default)]
+    pub(super) text_styles: Vec<TextStyleSpec>,
+    pub(super) font_file: Option<String>,
+    #[serde(alias = "big_font_file")]
+    pub(super) bigfont_file: Option<String>,
+    #[serde(default)]
     pub(super) layouts: Vec<Sheet>,
     pub(super) dimension_height: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TextStyleSpec {
+    pub(super) name: String,
+    pub(super) font_file: Option<String>,
+    #[serde(alias = "big_font_file")]
+    pub(super) bigfont_file: Option<String>,
+    pub(super) width_factor: Option<f64>,
 }
 
 #[derive(Deserialize)]

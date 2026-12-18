@@ -855,7 +855,7 @@ const RENDER_ARGS: &[ArgSpec] = &[
     flg("min_zoom", "--min-zoom", None, ArgType::Integer, false, Some("0"), &[], "Minimum zoom level (when tiles=true)"),
     flg("max_zoom", "--max-zoom", None, ArgType::Integer, false, Some("4"), &[], "Maximum zoom level (when tiles=true)"),
     flg("tile_size", "--tile-size", None, ArgType::Integer, false, Some("256"), &[], "Tile width/height in pixels (when tiles=true)"),
-    flg("format", "--format", None, ArgType::String, false, None, &["png", "jpg", "jpeg", "geojson"], "Raster output format png|jpg|jpeg (out extension is adjusted to match the encoded bytes; omitted = extension decides), or tile output format png|jpg|geojson when tiles=true (default png)"),
+    flg("format", "--format", None, ArgType::String, false, None, &["png", "jpg", "jpeg", "pdf", "geojson"], "Raster output format png|jpg|jpeg (out extension is adjusted to match the encoded bytes; omitted = extension decides), split_frames output format jpg|jpeg|pdf (default jpg; pdf also writes <out>/frames_all.pdf), or tile output format png|jpg|geojson when tiles=true (default png)"),
     flg("epsg", "--epsg", None, ArgType::Integer, false, None, &[], "Optional EPSG CRS override (e.g. 4490, 4326, 3857, 3301)"),
     flg("gcp", "--gcp", None, ArgType::StringArray, false, None, &[], "Optional >=2 Ground Control Points ['cad_x,cad_y,lon,lat', ...] for 4-param satellite overlay"),
     ARG_ALLOW_EXTERNAL_XREFS,
