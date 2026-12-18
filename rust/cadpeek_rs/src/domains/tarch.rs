@@ -417,6 +417,13 @@ fn decode_text_height(
 /// the reverse-engineered compressed point triple shape and is therefore marked as
 /// experimental until every class layout is mapped field-by-field.
 pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    decode_binary_tarch_entity_scaled(ent, 1.0)
+}
+
+pub fn decode_binary_tarch_entity_scaled(
+    ent: &EntityType,
+    dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
     let EntityType::Unknown(u) = ent else {
         return None;
     };
@@ -429,19 +436,61 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
         return None;
     }
     let points = binary_points(&payload, stream_start, kind);
-    let raw_elevation_point = if points.is_empty() && matches!(kind, TarchEntityKind::Elevation) {
-        crate::domains::tarch_binary::scan_raw_xy_positions_before(
+    let scan_raw_positions = |kind_matches: bool, even_if_triples: bool| {
+        if (!points.is_empty() && !even_if_triples) || !kind_matches {
+            return None;
+        }
+        Some(crate::domains::tarch_binary::scan_raw_xy_positions_before(
             raw,
             stream_start.unwrap_or(raw.len() as i64 * 8),
-        )
-        .first()
-        .copied()
-    } else {
-        None
+        ))
     };
-    let first = points
-        .first()
+    let raw_elevation_point: Option<crate::domains::tarch_binary::TchRawPoint> =
+        scan_raw_positions(matches!(kind, TarchEntityKind::Elevation), false)
+            .and_then(|v: Vec<crate::domains::tarch_binary::TchRawPoint>| v.first().copied());
+    // T20 multileader payloads come in two storage families. The compressed
+    // BitDouble-triple family (seen in the cemetery reference drawing) decodes
+    // through `binary_points` above. The raw-double family (seen in the
+    // firewater reference drawing) stores the anchor as adjacent uncompressed
+    // f64 pairs — x at bit N, y at bit N+64 — in two near-duplicate copies
+    // (arrow-tip and text-landing neighborhoods), the second copy immediately
+    // followed by the paper text height as a compressed BitDouble. Validated
+    // by bit-diffing same-text copies: all varying bits cluster in the two
+    // coordinate blocks, and the second copy's start+128 reads exactly 3.0.
+    // Prefer the last large-magnitude candidate whose trailing height is a
+    // plausible paper height; small-value scan artifacts in the string stream
+    // fail either the magnitude or the height gate.
+    let raw_ml_point: Option<crate::domains::tarch_binary::TchRawPoint> =
+        scan_raw_positions(u.dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER"), true).and_then(
+            |v: Vec<crate::domains::tarch_binary::TchRawPoint>| {
+                let mut large: Vec<_> = v
+                    .into_iter()
+                    .filter(|p| {
+                        p.x.abs().max(p.y.abs()) > 1.0e4
+                            && p.height_after
+                                .is_some_and(|h| (0.5..=20.0).contains(&h))
+                    })
+                    .collect();
+                if let Some(max_mag) = large
+                    .iter()
+                    .map(|p| p.x.abs().max(p.y.abs()))
+                    .reduce(f64::max)
+                {
+                    let floor = max_mag * 1.0e-3;
+                    large.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
+                }
+                large.last().copied()
+            },
+        );
+    // The raw-double pair is the position's native storage (validated by
+    // bit-diffing identical-text copies: every varying bit lives in the two
+    // coordinate blocks). Compressed-triple scan hits in these payloads are
+    // overlap misreads of that same storage or of format constants — the
+    // constant 8834/149024 fields decode into fake anchors — so the validated
+    // raw candidate wins whenever both exist.
+    let first = raw_ml_point
         .map(|p| [p.x, p.y])
+        .or_else(|| points.first().map(|p| [p.x, p.y]))
         .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
     let second = points.get(1).map(|p| [p.x, p.y]);
     let label = if u.dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") && payload.text_items.len() > 1 {
@@ -451,10 +500,28 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
     } else {
         choose_binary_label(kind, &payload.text_items).map(|s| normalize_tarch_label_text(&s))
     };
-    let height = points
-        .first()
-        .and_then(|p| decode_text_height(raw, &u.dxf_name, u.common.entity_mode, *p, stream_start))
-        .or_else(|| raw_elevation_point.and_then(|p| p.height_after));
+    let raw_ml_height = || {
+        // Raw-family multileader: the stored height is the paper height in
+        // millimetres (3.0 in every validated sample), so unlike the
+        // compressed-triple family — whose field is already in final drawing
+        // units — it must be scaled by the drawing annotation scale.
+        // The stored height is the paper height; the drawing's own $DIMSCALE
+        // converts it to final units. Validated on both reference drawings:
+        // firewater $DIMSCALE=80 (3.0 -> 240mm, matching the printed sheet) and
+        // the cemetery site plan $DIMSCALE=1 (3.0 -> 3.0 final units).
+        let paper = raw_ml_point.and_then(|p| p.height_after)?;
+        let scale = if u.common.entity_mode == Some(1) { 1.0 } else { dim_scale.max(1.0) };
+        let h = paper * scale;
+        (h.is_finite() && h > 0.0 && h < 1.0e7).then_some(h)
+    };
+    let height = if raw_ml_point.is_some() {
+        raw_ml_height()
+    } else {
+        points
+            .first()
+            .and_then(|p| decode_text_height(raw, &u.dxf_name, u.common.entity_mode, *p, stream_start))
+            .or_else(|| raw_elevation_point.and_then(|p| p.height_after))
+    };
     let mut polyline: Vec<[f64; 2]> = Vec::new();
     let (start, end, center) = match kind {
         TarchEntityKind::Pipe => {
@@ -608,6 +675,7 @@ pub fn decode_binary_tarch_entity(ent: &EntityType) -> Option<TarchDecodedEntity
 /// their core geometric & semantic records (especially when `PROXYGRAPHICS=0`).
 pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
     let unit_scale = mm_to_doc_scale(doc);
+    let dim_scale = doc.header.dim_scale;
     let mut entities: Vec<TarchDecodedEntity> = Vec::new();
     let mut total_tarch_entities = 0usize;
     let mut proxy_graphics_missing = 0usize;
@@ -647,7 +715,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                if let Some(dec) = decode_binary_tarch_entity(ent) {
+                if let Some(dec) = decode_binary_tarch_entity_scaled(ent, dim_scale) {
                     entities.push(dec);
                 }
             }
