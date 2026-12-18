@@ -6,7 +6,8 @@
 //!   <missing>，这些图纸不加载，输出不含主机绝对路径；相对路径给出的 .dst 同样应用其图号。
 //! - 目录遍历深度上限与坏文件计数写入根 degraded_reasons，degraded_hints 同下标对齐。
 //! - 项目图成员以 doc_id 为首键（未加载的图纸集条目为 null，根 doc_id 为 null）；inspect <dir> 与
-//!   audit <dir> 给出相同的图号与成员 doc_id。
+//!   audit <dir> 给出相同的图号与成员 doc_id，目录含 .dst 或调用方 --layout / --no-rotate 非默认时
+//!   两者的 project_graph.sheets 仍整体相等（catalog 行仍按调用方 layout）。
 //! 合成图纸为全 ASCII 的 R12 DXF（各含一条 LINE）与内容为垃圾字节的 DWG；.dst 由 acadrust 的
 //! SheetSetDatabase 在临时目录内生成。不使用 --context / --save-context；断言不依赖宿主路径，
 //! 失败消息中的 stderr 以 <tmp> 占位临时目录。
@@ -645,4 +646,64 @@ fn inspect_and_audit_directories_agree_on_drawing_numbers() {
         assert_eq!(catalog_ids.get(path), Some(id), "inspect member {path} doc_id != catalog entry doc_id");
     }
     assert_eq!(member_doc_ids("audit directory", &audited), inspect_ids, "audit and inspect member doc_ids agree");
+}
+
+#[test]
+fn inspect_directory_applies_sheet_set_like_audit() {
+    let tmp = hermetic_tempdir();
+    let proj = stage_sheet_set(tmp.path());
+    let out = tmp.path().join("cat");
+    let (_, inspected) = run_cli_json(
+        tmp.path(),
+        "inspect_dir_dst",
+        &["inspect", path_str(&proj), "--out", path_str(&out), "--json"],
+        None,
+    );
+    let (_, audited) = audit(tmp.path(), "audit_dir_dst", path_str(&proj), None);
+    assert_eq!(sheets(&inspected), sheets(&audited), "inspect and audit directory sheets agree");
+    let plan = sheet(&inspected, "plan.dxf");
+    assert_eq!(plan["drawing_no"], "A-101", "inspect directory applies the sheet set");
+    assert_eq!(plan["drawing_no_source"]["kind"], "sheet_set", "plan.dxf source kind");
+    assert_eq!(inspected["project_graph"]["failed_files"], 0, "no member or sheet set fails");
+    let graph = serde_json::to_string(&inspected["project_graph"]).expect("serialize project_graph");
+    assert!(!graph.contains(path_str(tmp.path())), "project_graph leaks the temporary directory");
+}
+
+#[test]
+fn inspect_directory_project_graph_ignores_caller_layout() {
+    let tmp = hermetic_tempdir();
+    let dir = stage_office(tmp.path());
+    let (_, audited) = audit(tmp.path(), "audit_office", path_str(&dir), None);
+    assert_eq!(sheets(&audited).len(), XREF_OFFICE.len(), "one audit sheet per drawing");
+    let out_layout = tmp.path().join("cat_layout");
+    let out_rotate = tmp.path().join("cat_rotate");
+    let runs: [(&str, &Path, &[&str]); 2] = [
+        ("inspect_layout", &out_layout, &["--layout", "ISO A3"]),
+        ("inspect_no_rotate", &out_rotate, &["--no-rotate"]),
+    ];
+    for (tag, out, extra) in runs {
+        let mut args = vec!["inspect", path_str(&dir), "--out", path_str(out), "--json"];
+        args.extend_from_slice(extra);
+        let (_, inspected) = run_cli_json(tmp.path(), tag, &args, None);
+        assert_eq!(sheets(&inspected), sheets(&audited), "{tag}: project sheets equal audit");
+        let office = sheet(&inspected, "new-office-layout-with-xref.dwg");
+        assert_eq!(office["drawing_no"], "OFFICE_001", "{tag}: office number");
+        assert_eq!(office["drawing_no_source"]["layout"], "ISO A3", "{tag}: office number source layout");
+    }
+
+    let catalog: Value = serde_json::from_str(
+        &std::fs::read_to_string(out_layout.join("catalog.json")).expect("read catalog.json"),
+    )
+    .expect("catalog.json is JSON");
+    let entries: BTreeMap<&str, &Value> = catalog["entries"]
+        .as_array()
+        .expect("catalog entries")
+        .iter()
+        .map(|e| (e["rel_path"].as_str().expect("rel_path string"), e))
+        .collect();
+    for name in ["Landscaping_REV1.dwg", "title-block.dwg"] {
+        assert_eq!(entries[name]["ok"], false, "catalog row {name} follows the caller layout");
+    }
+    let office = entries["new-office-layout-with-xref.dwg"];
+    assert_eq!(office["active_layout"], "ISO A3", "catalog row uses the caller layout");
 }

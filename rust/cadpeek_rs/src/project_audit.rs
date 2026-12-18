@@ -7,6 +7,8 @@
 //! from the sheet set's `Number`; `cad_sidecar` only performs pure reductions on those facts.
 //! Member paths are reported relative to the audited directory or the `.dst` folder; sheet-set
 //! references outside that folder are never loaded and report `<outside>` / `<missing>`.
+//! The `project_graph` of `inspect <dir>` reduces its members through the same
+//! [`reduce_loaded_member`] with the same [`PROJECT_LAYOUT`] / [`PROJECT_AUTO_ROTATE`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{self, AssertUnwindSafe};
@@ -31,6 +33,12 @@ const TITLE_BLOCK_ABSENT: &str = "title_block_absent";
 const TITLE_BLOCK_CONFLICT: &str = "title_block_conflict";
 const DIRECTORY_ERROR_PREFIX: &str = "Failed building ProjectGraph from directory: ";
 const DST_ERROR_PREFIX: &str = "Failed building ProjectGraph from .dst: ";
+
+/// Layout every project member is inspected with, whatever layout a directory inspect's
+/// catalog rows use.
+pub(crate) const PROJECT_LAYOUT: &str = "auto";
+/// Automatic rotation of every project member's inspect.
+pub(crate) const PROJECT_AUTO_ROTATE: bool = true;
 
 /// One title-block location of a project member: the member's relative path, the layout
 /// name, and the frame index (`None` for the layout-level title block).
@@ -200,7 +208,7 @@ fn sandboxed_member(resolved: &str, sandbox_root: &Path) -> Result<(String, Path
 /// layout's and model space's (an extra explicit `"Model"` inspect when the active layout is
 /// a paper layout), and each frame's matched title block when the active layout holds two or
 /// more frames. Layouts without a title block yield no candidate.
-pub(crate) fn member_title_candidates(
+fn member_title_candidates(
     rel_path: &str,
     file_str: &str,
     doc: &CadDocument,
@@ -313,7 +321,7 @@ pub(crate) fn resolve_sheet_meta(
 }
 
 /// Reduce one loaded member into a sidecar summary carrying its authoritative metadata.
-pub(crate) fn reduce_member(
+fn reduce_member(
     rel_path: &str,
     doc: &CadDocument,
     active_layout: &str,
@@ -323,6 +331,68 @@ pub(crate) fn reduce_member(
     crate::ensure_domain_hooks_registered();
     let meta = resolve_sheet_meta(active_layout, candidates, dst);
     SheetSummary::from_document_with_meta(rel_path, doc, &meta)
+}
+
+/// One member reduced into the project graph: its summary, its identity and, when requested,
+/// its consistency facts.
+pub(crate) struct ReducedMember {
+    pub summary: SheetSummary,
+    pub member: ProjectMember,
+    pub facts: Option<crate::domains::project_consistency::ProjectFacts>,
+}
+
+/// Inspect a loaded member with the project layout and rotation. It opens no request scope:
+/// call it inside the caller's `with_request_version` scope for this document so that one
+/// request derives the document identity only once.
+pub(crate) fn project_inspect(
+    file_str: &str,
+    doc: &CadDocument,
+    probe: crate::ProbeInfo,
+) -> Result<InspectOutput, String> {
+    crate::inspect_doc_rs(file_str, doc, probe, PROJECT_LAYOUT, PROJECT_AUTO_ROTATE)
+}
+
+/// The single member reduction of every project graph (`audit <dir>`, `audit <x.dst>`,
+/// `inspect <x.dst>` and `inspect <dir>`): enumerate the title blocks of a member inspected by
+/// [`project_inspect`] (with frames detected under the same layout), resolve its metadata
+/// against its sheet-set entry, and optionally collect its consistency facts.
+pub(crate) fn reduce_loaded_member(
+    rel: &str,
+    file_str: &str,
+    doc: &CadDocument,
+    inspect: &InspectOutput,
+    frames: Option<&FramesOutput>,
+    dst: Option<&DstSheet>,
+    collect_facts: bool,
+) -> Result<ReducedMember, String> {
+    let candidates = member_title_candidates(rel, file_str, doc, inspect, frames)?;
+    crate::cache_version::check_cancelled()?;
+    let summary = reduce_member(rel, doc, &inspect.active_layout, &candidates, dst);
+    let facts = collect_facts.then(|| {
+        crate::domains::project_consistency::collect_member_facts(rel, doc, inspect, &candidates)
+    });
+    let member = ProjectMember { rel_path: rel.to_owned(), doc_id: inspect.doc_id.clone() };
+    Ok(ReducedMember { summary, member, facts })
+}
+
+/// Read a `.dst` found at `rel` under a directory whose canonical path is `canon_root`; the
+/// error names the sheet set by `rel` and carries no prefix.
+pub(crate) fn read_directory_dst(canon_root: &Path, rel: &str, dst_path: &Path) -> Result<DstIndex, String> {
+    read_dst_index(dst_path, canon_root).map_err(|e| format!("failed to parse .dst sheet set {rel}: {e}"))
+}
+
+/// Sheet-set entries by member key; a later entry for the same key replaces an earlier one.
+pub(crate) fn dst_sheets_by_key(sheets: &[DstSheet]) -> BTreeMap<&str, &DstSheet> {
+    sheets.iter().map(|s| (s.file_key.as_str(), s)).collect()
+}
+
+/// Join member summaries with the sheet-set entries into one project graph.
+pub(crate) fn join_project_graph(summaries: Vec<SheetSummary>, dst_sheets: &[DstSheet]) -> ProjectGraph {
+    let dst_entries: Vec<SheetRecord> = dst_sheets
+        .iter()
+        .map(|s| SheetRecord::dst_entry(&s.number, &s.title, &s.file_key))
+        .collect();
+    ProjectGraph::from_summaries_with_dst(summaries, &dst_entries)
 }
 
 /// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
@@ -415,9 +485,8 @@ fn build_directory_project(
     let mut seen: HashSet<PathBuf> = members.iter().filter_map(|(_, p)| p.canonicalize().ok()).collect();
     for (rel, dst_path) in &dst_files {
         crate::cache_version::check_cancelled()?;
-        let index = read_dst_index(dst_path, &canon_root).map_err(|e| {
-            format!("{DIRECTORY_ERROR_PREFIX}failed to parse .dst sheet set {rel}: {e}")
-        })?;
+        let index = read_directory_dst(&canon_root, rel, dst_path)
+            .map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
         dst_sheets.extend(index.sheets);
         for (key, canonical) in index.members {
             if seen.insert(canonical.clone()) {
@@ -472,8 +541,7 @@ fn assemble_project(
     mut reasons: Vec<String>,
     collect_facts: bool,
 ) -> Result<ProjectAuditResult, String> {
-    let dst_by_key: BTreeMap<&str, &DstSheet> =
-        dst_sheets.iter().map(|s| (s.file_key.as_str(), s)).collect();
+    let dst_by_key = dst_sheets_by_key(dst_sheets);
     let mut summaries = Vec::new();
     let mut loaded = Vec::new();
     let mut failed = Vec::new();
@@ -482,11 +550,11 @@ fn assemble_project(
     for (rel, path) in members {
         crate::cache_version::check_cancelled()?;
         match read_member(rel, path, dst_by_key.get(rel.as_str()).copied(), collect_facts) {
-            Ok((summary, member, frame_failed, member_facts)) => {
-                summaries.push(summary);
-                loaded.push(member);
+            Ok((reduced, frame_failed)) => {
+                summaries.push(reduced.summary);
+                loaded.push(reduced.member);
                 frame_errors += usize::from(frame_failed);
-                if let (Some(all), Some(one)) = (facts.as_mut(), member_facts) {
+                if let (Some(all), Some(one)) = (facts.as_mut(), reduced.facts) {
                     all.extend(one);
                 }
             }
@@ -495,11 +563,7 @@ fn assemble_project(
     }
     crate::cache_version::check_cancelled()?;
 
-    let dst_entries: Vec<SheetRecord> = dst_sheets
-        .iter()
-        .map(|s| SheetRecord::dst_entry(&s.number, &s.title, &s.file_key))
-        .collect();
-    let mut graph = ProjectGraph::from_summaries_with_dst(summaries, &dst_entries);
+    let mut graph = join_project_graph(summaries, dst_sheets);
     if frame_errors > 0 {
         reasons.push(format!("frame_detection_failed({frame_errors})"));
     }
@@ -514,8 +578,7 @@ fn assemble_project(
     Ok(ProjectAuditResult { graph, members: loaded, members_total, members_checked: members.len(), facts })
 }
 
-type MemberRead =
-    (SheetSummary, ProjectMember, bool, Option<crate::domains::project_consistency::ProjectFacts>);
+type MemberRead = (ReducedMember, bool);
 
 /// Load, inspect and reduce one member; the member carries the identity derived inside the
 /// request scope, the boolean reports a frame-detection failure, and the facts are collected
@@ -536,21 +599,22 @@ fn read_member(
             return Err("InputChanged: drawing changed during request".into());
         }
         let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
-            crate::inspect_doc_rs(&file_str, &doc, probe, "auto", true)
+            project_inspect(&file_str, &doc, probe)
         })?;
-        let frames = batch_frames::detect_frames_from_loaded(&file_str, &doc, &inspect, "auto", true);
-        let candidates = member_title_candidates(rel, &file_str, &doc, &inspect, frames.as_ref().ok())?;
-        crate::cache_version::check_cancelled()?;
-        let summary = reduce_member(rel, &doc, &inspect.active_layout, &candidates, dst);
-        let facts = collect_facts.then(|| {
-            crate::domains::project_consistency::collect_member_facts(rel, &doc, &inspect, &candidates)
-        });
-        let member = ProjectMember { rel_path: rel.to_owned(), doc_id: inspect.doc_id.clone() };
+        let frames = batch_frames::detect_frames_from_loaded(
+            &file_str,
+            &doc,
+            &inspect,
+            PROJECT_LAYOUT,
+            PROJECT_AUTO_ROTATE,
+        );
+        let reduced =
+            reduce_loaded_member(rel, &file_str, &doc, &inspect, frames.as_ref().ok(), dst, collect_facts)?;
         let visible = inspect.visible_entities;
         drop(inspect);
         drop(doc);
         crate::maybe_trim_heap(visible);
-        Ok((summary, member, frames.is_err(), facts))
+        Ok((reduced, frames.is_err()))
     }));
     match res {
         Ok(result) => result.map_err(|e| e.replace(&file_str, rel)),

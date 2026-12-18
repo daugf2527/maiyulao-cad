@@ -3405,17 +3405,20 @@ pub(crate) struct DiscoveredCadFiles {
     pub(crate) files: Vec<(String, PathBuf)>,
     pub(crate) skipped_dirs: Vec<SkippedDirEntry>,
     pub(crate) total_found: usize,
-    /// `.dst` sheet sets (only collected by [`discover_project_files`]).
+    /// `.dst` sheet sets (collected by [`discover_project_files`] and a directory inspect).
     pub(crate) dst_files: Vec<(String, PathBuf)>,
     /// Whether the depth limit of [`discover_project_files`] skipped a subdirectory.
     pub(crate) depth_limited: bool,
 }
 
+/// With `collect_dst`, `.dst` sheet sets are also collected, sorted by relative path and never
+/// truncated by `max_files`.
 fn discover_cad_files(
     input_dir: &str,
     out_root: &Path,
     recursive: bool,
     max_files: Option<usize>,
+    collect_dst: bool,
 ) -> Result<DiscoveredCadFiles, String> {
     let root = Path::new(input_dir);
     if !root.exists() || !root.is_dir() {
@@ -3424,6 +3427,7 @@ fn discover_cad_files(
     let mut files = Vec::new();
     let mut skipped_dirs = Vec::new();
     let exclude = out_root.canonicalize().ok().filter(|p| root.canonicalize().as_ref().ok() != Some(p));
+    let mut walk = ProjectWalk { dst_files: collect_dst.then(Vec::new), ..ProjectWalk::default() };
     collect_cad_files_walk(
         root,
         root,
@@ -3431,7 +3435,7 @@ fn discover_cad_files(
         exclude.as_deref(),
         &mut files,
         &mut skipped_dirs,
-        &mut ProjectWalk::default(),
+        &mut walk,
     )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -3439,7 +3443,9 @@ fn discover_cad_files(
     if let Some(limit) = max_files {
         files.truncate(limit);
     }
-    Ok(DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files: Vec::new(), depth_limited: false })
+    let mut dst_files = walk.dst_files.unwrap_or_default();
+    dst_files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files, depth_limited: false })
 }
 
 /// Project discovery for `audit <dir>`: the same walk as [`discover_cad_files`] (hidden,
@@ -3648,13 +3654,24 @@ fn build_search_record(
 }
 
 /// The third item is `None` without a project graph; `Some(Err)` means the member could not be
-/// reduced into the graph while its catalog entry stays unchanged.
+/// reduced into the graph (including drawings that failed to load). A catalog row that fails
+/// only under the caller's layout or rotation still yields its reduced member.
 type CatalogRow = (
     CatalogEntry,
     CatalogSearchRecord,
-    Option<Result<(cad_sidecar::project_graph::SheetSummary, crate::project_audit::ProjectMember), String>>,
+    Option<Result<crate::project_audit::ReducedMember, String>>,
 );
 
+/// Catalog inspect of one drawing under the caller's layout: the inspect, its frame count and
+/// its frame-detection error.
+type CatalogInspect = (InspectOutput, Option<usize>, Option<String>);
+
+/// Inspect one drawing for its catalog row (caller's `layout_arg` / `auto_rotate`) and, with
+/// `with_graph`, reduce it into the project graph through the shared member reduction of
+/// `project_audit` (`reduce_loaded_member`) under the project layout and rotation. The
+/// catalog inspect is reused when the caller's arguments equal the project ones; otherwise
+/// the project inspect runs in the same request scope, so the document identity is derived
+/// once per request.
 fn process_single_catalog_file(
     idx: usize,
     rel_path: &str,
@@ -3662,7 +3679,9 @@ fn process_single_catalog_file(
     layout_arg: &str,
     auto_rotate: bool,
     with_graph: bool,
+    dst: Option<&crate::project_audit::DstSheet>,
 ) -> CatalogRow {
+    use crate::project_audit::{PROJECT_AUTO_ROTATE, PROJECT_LAYOUT};
     let file_str = path.to_string_lossy().into_owned();
     let file_name = path
         .file_name()
@@ -3671,8 +3690,11 @@ fn process_single_catalog_file(
     let size_kb = fs::metadata(path)
         .map(|m| ((m.len() as f64 / 1024.0) * 100.0).round() / 100.0)
         .unwrap_or(0.0);
+    let reuse_catalog =
+        layout_arg.eq_ignore_ascii_case(PROJECT_LAYOUT) && auto_rotate == PROJECT_AUTO_ROTATE;
 
-    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+    type Loaded = (Result<CatalogInspect, String>, Option<Result<crate::project_audit::ReducedMember, String>>);
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<Loaded, String> {
         crate::cache_version::check_cancelled()?;
         // Version reads around the uncached parse give each member its own request identity.
         let version = crate::cache_version::FileVersion::read(path, None)?;
@@ -3680,38 +3702,68 @@ fn process_single_catalog_file(
         if !version.unchanged(path) {
             return Err("InputChanged: drawing changed during request".into());
         }
-        let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
-            inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate)
-        })?;
-        let frames = detect_frames_from_loaded(&file_str, &doc, &inspect, layout_arg, auto_rotate);
-        let (frame_count, frame_error) = match &frames {
-            Ok(f) => (Some(f.frame_count), None),
-            Err(err) => (None, Some(err.clone())),
-        };
-        let vis = inspect.visible_entities;
+        let project_probe = with_graph.then(|| probe.clone());
+        let (catalog, project) = crate::doc_loader::with_request_version(&file_str, version, || {
+            let catalog = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate);
+            let project = project_probe
+                .filter(|_| !(reuse_catalog && catalog.is_ok()))
+                .map(|probe| crate::project_audit::project_inspect(&file_str, &doc, probe));
+            (catalog, project)
+        });
+        let catalog_frames = catalog
+            .as_ref()
+            .ok()
+            .map(|inspect| detect_frames_from_loaded(&file_str, &doc, inspect, layout_arg, auto_rotate));
         crate::cache_version::check_cancelled()?;
         // A failed reduction only keeps this member out of the project graph.
         let member = with_graph.then(|| {
-            crate::project_audit::member_title_candidates(rel_path, &file_str, &doc, &inspect, frames.as_ref().ok())
-                .map(|cands| {
-                    let summary =
-                        crate::project_audit::reduce_member(rel_path, &doc, &inspect.active_layout, &cands, None);
-                    let member = crate::project_audit::ProjectMember {
-                        rel_path: rel_path.to_owned(),
-                        doc_id: inspect.doc_id.clone(),
-                    };
-                    (summary, member)
-                })
+            let project_frames;
+            let (inspect, frames) = match &project {
+                Some(project) => {
+                    let inspect = project.as_ref().map_err(Clone::clone)?;
+                    project_frames = detect_frames_from_loaded(
+                        &file_str,
+                        &doc,
+                        inspect,
+                        PROJECT_LAYOUT,
+                        PROJECT_AUTO_ROTATE,
+                    );
+                    (inspect, project_frames.as_ref().ok())
+                }
+                None => {
+                    let inspect = catalog.as_ref().map_err(Clone::clone)?;
+                    (inspect, catalog_frames.as_ref().and_then(|f| f.as_ref().ok()))
+                }
+            };
+            crate::project_audit::reduce_loaded_member(rel_path, &file_str, &doc, inspect, frames, dst, false)
         });
-        drop(frames);
+        let vis = catalog.as_ref().map_or(0, |inspect| inspect.visible_entities);
+        let catalog = catalog.map(|inspect| {
+            let (frame_count, frame_error) = match &catalog_frames {
+                Some(Ok(f)) => (Some(f.frame_count), None),
+                Some(Err(err)) => (None, Some(err.clone())),
+                None => (None, None),
+            };
+            (inspect, frame_count, frame_error)
+        });
+        drop(catalog_frames);
+        drop(project);
         drop(doc);
         maybe_trim_heap(vis);
-        Ok((inspect, frame_count, frame_error, member))
+        Ok((catalog, member))
     }));
 
+    let (catalog, member) = match res {
+        Ok(Ok(loaded)) => loaded,
+        Ok(Err(err_msg)) => (Err(err_msg.clone()), with_graph.then(|| Err(err_msg))),
+        Err(_) => {
+            let err_msg = "Internal panic while parsing drawing".to_string();
+            (Err(err_msg.clone()), with_graph.then(|| Err(err_msg)))
+        }
+    };
     let elapsed_ms: Option<u64> = None;
-    match res {
-        Ok(Ok((inspect, frame_count, frame_error, member))) => {
+    match catalog {
+        Ok((inspect, frame_count, frame_error)) => {
             let mut table_titles: Vec<String> = Vec::new();
             for gt in &inspect.grid_tables {
                 if let Some(t) = &gt.table_title {
@@ -3768,7 +3820,7 @@ fn process_single_catalog_file(
             };
             (entry, search_rec, member)
         }
-        Ok(Err(err_msg)) => {
+        Err(err_msg) => {
             let entry = CatalogEntry {
                 index: idx + 1,
                 file: file_str.clone(),
@@ -3804,45 +3856,7 @@ fn process_single_catalog_file(
                 design_notes: Vec::new(),
                 texts: Vec::new(),
             };
-            (entry, rec, None)
-        }
-        Err(_) => {
-            let entry = CatalogEntry {
-                index: idx + 1,
-                file: file_str.clone(),
-                file_name,
-                rel_path: rel_path.to_string(),
-                size_kb,
-                version: None,
-                ok: false,
-                doc_id: None,
-                error: Some("Internal panic while parsing drawing".to_string()),
-                active_layout: String::new(),
-                visible_entities: 0,
-                text_count: 0,
-                table_count: 0,
-                frame_count: None,
-                frame_error: None,
-                design_note_count: 0,
-                title_block: None,
-                table_titles: Vec::new(),
-                design_notes_preview: Vec::new(),
-                needs_oda_fallback: false,
-                elapsed_ms,
-                keywords: Vec::new(),
-            };
-            let rec = CatalogSearchRecord {
-                file: file_str,
-                rel_path: rel_path.to_string(),
-                drawing_no: None,
-                drawing_title: None,
-                ok: false,
-                title_block_fields: Vec::new(),
-                tables: Vec::new(),
-                design_notes: Vec::new(),
-                texts: Vec::new(),
-            };
-            (entry, rec, None)
+            (entry, rec, member)
         }
     }
 }
@@ -3907,14 +3921,32 @@ fn catalog_impl(
     auto_rotate: bool, max_files: Option<usize>, with_graph: bool,
 ) -> Result<BatchCatalogOutcome, String> {
     crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
-    let DiscoveredCadFiles { files, skipped_dirs, total_found, .. } =
-        discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
+    let DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files, .. } =
+        discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files, with_graph)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
         .map_err(|e| format!("Failed creating output dir {out_dir}: {e}"))?;
 
     use crate::cache_version::{check_cancelled, wait_for_key};
     use tempfile::NamedTempFile;
+
+    // Sheet sets in the directory apply to the project graph only; one that cannot be parsed
+    // counts as a failed project file instead of failing the catalog.
+    let mut dst_sheets = Vec::new();
+    let mut dst_failed = 0usize;
+    if !dst_files.is_empty() {
+        let canon_root = Path::new(input_dir)
+            .canonicalize()
+            .map_err(|e| format!("Failed resolving input dir {input_dir}: {e}"))?;
+        for (rel, dst_path) in &dst_files {
+            check_cancelled()?;
+            match crate::project_audit::read_directory_dst(&canon_root, rel, dst_path) {
+                Ok(index) => dst_sheets.extend(index.sheets),
+                Err(_) => dst_failed += 1,
+            }
+        }
+    }
+    let dst_by_key = crate::project_audit::dst_sheets_by_key(&dst_sheets);
 
     check_cancelled()?;
     let search_tmp = NamedTempFile::new_in(out_root)
@@ -3940,7 +3972,8 @@ fn catalog_impl(
         }).unwrap_or(window.len());
         let process = |i: usize| {
             let (rel, path) = &window[i];
-            process_single_catalog_file(first + i, rel, path, layout_arg, auto_rotate, with_graph)
+            let dst = dst_by_key.get(rel.as_str()).copied();
+            process_single_catalog_file(first + i, rel, path, layout_arg, auto_rotate, with_graph, dst)
         };
         let rows: Vec<CatalogRow> = if count == 0 {
             // Keep the large-file permit outside the Rayon pool and release it before I/O.
@@ -3962,9 +3995,9 @@ fn catalog_impl(
                 .map_err(|e| format!("Failed writing newline to catalog_search.jsonl: {e}"))?;
             entries.push(entry);
             match member {
-                Some(Ok((sheet, member))) => {
-                    sheets.push(sheet);
-                    members.push(member);
+                Some(Ok(reduced)) => {
+                    sheets.push(reduced.summary);
+                    members.push(reduced.member);
                 }
                 Some(Err(_)) => graph_failed += 1,
                 None => {}
@@ -4049,8 +4082,8 @@ fn catalog_impl(
     drop(index_file);
     check_cancelled()?;
     let project_graph = with_graph.then(|| {
-        let graph = cad_sidecar::ProjectGraph::from_summaries(sheets);
-        crate::v7_bridge::directory_graph_summary(graph, &members, failed + graph_failed)
+        let graph = crate::project_audit::join_project_graph(sheets, &dst_sheets);
+        crate::v7_bridge::directory_graph_summary(graph, &members, graph_failed + dst_failed)
     });
 
     // Stage all output before publication. Serialize competing writers in this
