@@ -472,7 +472,11 @@ pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
         return total;
     }
     let mut closed;
-    let points = if ent.closed && ent.points.len() >= 3 && ent.points.first() != ent.points.last() {
+    // A closed two-vertex polyline has a return leg even though it encloses no area.
+    let points = if ent.closed
+        && (ent.points.len() >= 3 || matches!(ent.etype.as_str(), "LWPOLYLINE" | "POLYLINE"))
+        && ent.points.first() != ent.points.last()
+    {
         closed = ent.points.clone();
         closed.push(closed[0]);
         &closed
