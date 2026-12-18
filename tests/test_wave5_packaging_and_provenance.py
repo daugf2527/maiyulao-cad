@@ -289,7 +289,7 @@ def test_install_sh_rejects_tampered_binary_and_accepts_verified_archive(tmp_pat
     """Issue #36: install.sh must refuse tampered binaries on both builtin-pin and remote SHA256SUMS paths."""
     serve_dir = tmp_path / "mirror"
     serve_dir.mkdir()
-    install_dir = tmp_path / "bin"
+    install_dir = tmp_path / "local bin"
     curl_home = tmp_path / "home"
     curl_home.mkdir()
 
@@ -370,20 +370,22 @@ def test_install_sh_rejects_tampered_binary_and_accepts_verified_archive(tmp_pat
         assert "SHA256 mismatch" in bad_res.stderr
         assert not (install_dir / "maiyulao-cad").exists()
 
-        # 2. Unpinned version falls back to HTTPS SHA256SUMS.txt: wrong checksum rejected, authentic installed
-        custom_ver = "v99.0.0"
-        custom_asset = f"maiyulao-cad-{custom_ver}-{os_tag}-{arch_tag}.tar.gz"
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
-            script_bytes = b"#!/bin/sh\necho 'maiyulao-cad 99.0.0-test'\n"
-            ti = tarfile.TarInfo(name="maiyulao-cad")
-            ti.size = len(script_bytes)
-            ti.mode = 0o755
-            tf.addfile(ti, io.BytesIO(script_bytes))
-        archive_bytes = tar_buf.getvalue()
-        (serve_dir / custom_asset).write_bytes(archive_bytes)
+        def write_test_release(version: str) -> tuple[str, bytes]:
+            asset = f"maiyulao-cad-{version}-{os_tag}-{arch_tag}.tar.gz"
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+                script_bytes = f"#!/bin/sh\necho 'maiyulao-cad {version[1:]}-test'\n".encode()
+                ti = tarfile.TarInfo(name="maiyulao-cad")
+                ti.size = len(script_bytes)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(script_bytes))
+            archive_bytes = tar_buf.getvalue()
+            (serve_dir / asset).write_bytes(archive_bytes)
+            return asset, archive_bytes
 
-        # Wrong SHA256SUMS.txt -> rejected
+        # 2. Unpinned version falls back to HTTPS SHA256SUMS.txt: wrong checksum rejected.
+        custom_ver = "v99.0.0"
+        custom_asset, _ = write_test_release(custom_ver)
         (serve_dir / "SHA256SUMS.txt").write_text(
             f"{'0' * 64}  {custom_asset}\n",
             encoding="utf-8",
@@ -403,22 +405,32 @@ def test_install_sh_rejects_tampered_binary_and_accepts_verified_archive(tmp_pat
         assert "SHA256 mismatch" in mismatch_res.stderr
         assert not (install_dir / "maiyulao-cad").exists()
 
-        # Authentic SHA256SUMS.txt -> verified and installed
-        real_sha = hashlib.sha256(archive_bytes).hexdigest()
-        (serve_dir / "SHA256SUMS.txt").write_text(
-            f"{real_sha}  {custom_asset}\n",
-            encoding="utf-8",
-        )
-        ok_res = subprocess.run(
-            ["sh", str(REPO_ROOT / "install.sh")],
-            capture_output=True,
-            text=True,
-            env=custom_env,
-            check=False,
-        )
-        assert ok_res.returncode == 0, ok_res.stderr
-        assert (install_dir / "maiyulao-cad").is_file()
-        assert "maiyulao-cad 99.0.0-test" in ok_res.stdout
+        # Install to an absolute path, then replace that installation via a relative path.
+        for version, destination in ((custom_ver, str(install_dir)), ("v99.0.1", install_dir.name)):
+            asset, archive_bytes = write_test_release(version)
+            (serve_dir / "SHA256SUMS.txt").write_text(
+                f"{hashlib.sha256(archive_bytes).hexdigest()}  {asset}\n",
+                encoding="utf-8",
+            )
+            ok_res = subprocess.run(
+                ["sh", str(REPO_ROOT / "install.sh")],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                env={
+                    **custom_env,
+                    "MAIYULAO_CAD_VERSION": version,
+                    "MAIYULAO_CAD_INSTALL_DIR": destination,
+                },
+                check=False,
+            )
+            assert ok_res.returncode == 0, ok_res.stderr
+            expected_version = f"maiyulao-cad {version[1:]}-test"
+            assert expected_version in ok_res.stdout
+            alias = install_dir / "cadpeek-rs"
+            assert alias.is_file(), f"broken installed alias: {alias.readlink()}"
+            for executable in (install_dir / "maiyulao-cad", alias):
+                assert subprocess.check_output([executable, "--version"], text=True).strip() == expected_version
     finally:
         httpd.shutdown()
         httpd.server_close()

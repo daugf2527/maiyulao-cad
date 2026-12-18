@@ -23,31 +23,44 @@ fn check_process() -> Result<(), String> {
     }
 }
 
+fn python_pool() -> Result<&'static rayon::ThreadPool, String> {
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    // Serialize builders, not CAD work. A failed attempt leaves POOL empty for retry.
+    let _guard = INIT.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let threads = match std::env::var("CADPEEK_PYTHON_THREADS") {
+        Ok(raw) => raw.trim().parse::<usize>().ok()
+            .filter(|n| (1..=rayon::max_num_threads()).contains(n))
+            .ok_or_else(|| "Invalid CADPEEK_PYTHON_THREADS".to_owned())?,
+        Err(std::env::VarError::NotPresent) =>
+            std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4),
+        Err(_) => return Err("Invalid CADPEEK_PYTHON_THREADS".into()),
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 * 1024 * 1024)
+        .thread_name(|i| format!("cadpeek-py-{i}"))
+        .build()
+        .map_err(|e| format!("CAD Python pool initialization failed: {e}"))?;
+    crate::cad_trace!("runtime.python_pool", "threads" => pool.current_num_threads());
+    Ok(POOL.get_or_init(|| pool))
+}
+
 fn compute(
     py: Python<'_>,
     run: impl FnOnce() -> Result<String, String> + Send,
 ) -> Result<String, String> {
-    static POOL: std::sync::OnceLock<Result<rayon::ThreadPool, String>> = std::sync::OnceLock::new();
     py.allow_threads(move || {
         check_process()?;
-        let pool = POOL.get_or_init(|| {
-            let threads = match std::env::var("CADPEEK_PYTHON_THREADS") {
-                Ok(raw) => raw.trim().parse::<usize>().ok()
-                    .filter(|n| (1..=rayon::max_num_threads()).contains(n))
-                    .ok_or_else(|| "Invalid CADPEEK_PYTHON_THREADS".to_owned())?,
-                Err(std::env::VarError::NotPresent) =>
-                    std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 4),
-                Err(_) => return Err("Invalid CADPEEK_PYTHON_THREADS".into()),
-            };
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .stack_size(8 * 1024 * 1024)
-                .thread_name(|i| format!("cadpeek-py-{i}"))
-                .build()
-                .map_err(|e| format!("CAD Python pool initialization failed: {e}"))?;
-            crate::cad_trace!("runtime.python_pool", "threads" => pool.current_num_threads());
-            Ok(pool)
-        }).as_ref().map_err(Clone::clone)?;
+        let pool = python_pool()?;
         let context = crate::mcp_stdio::RequestContext::capture();
         pool.install(move || context.run(run))
     })
