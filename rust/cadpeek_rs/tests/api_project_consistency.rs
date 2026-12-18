@@ -6,7 +6,7 @@
 
 use _rust_core::domains::project_consistency::{
     check, check_with_thresholds, drawing_no_key, e1_sheet_field, e3_fraction, numbering_family,
-    BareText, CatalogThresholds, Evidence, ProjectConsistency, ProjectFacts, RefCandidate,
+    CatalogThresholds, Evidence, MemberMentions, ProjectConsistency, ProjectFacts, RefCandidate,
     SheetKey, SheetTitleFacts, TableFacts, UnparsedField,
 };
 use serde_json::{json, Value};
@@ -103,11 +103,7 @@ fn positive_facts() -> ProjectFacts {
             reference("a101.dxf", "2A3", Evidence::E2, &["7", "A-309"], "7 A-309"),
             reference("a101.dxf", "2A4", Evidence::E1, &["A-102"], "A-102"),
         ],
-        bare_texts: vec![
-            BareText { file: "a101.dxf".into(), text: " A-102 ".into() },
-            BareText { file: "a101.dxf".into(), text: "A-101".into() },
-            BareText { file: "a101.dxf".into(), text: "LEVEL 1".into() },
-        ],
+        mentions: vec![MemberMentions::from_texts("a101.dxf", [" A-102 ", "A-101", "LEVEL 1"])],
         unparsed_fields: Vec::new(),
     }
 }
@@ -340,10 +336,7 @@ fn dangling_refs_need_structural_evidence_and_family() {
             e3("a101.dxf", "4D3", "3/A-101"),
             e3("a102.dxf", "4D4", "6/A-301"),
         ],
-        bare_texts: vec![
-            BareText { file: "a102.dxf".into(), text: "A-999".into() },
-            BareText { file: "a102.dxf".into(), text: "A-101".into() },
-        ],
+        mentions: vec![MemberMentions::from_texts("a102.dxf", ["A-999", "A-101"])],
         unparsed_fields: vec![
             UnparsedField { file: "a103.dxf".into(), layout: "Layout1".into(), handle: opt("4D5") },
             UnparsedField { file: "a103.dxf".into(), layout: "Layout1".into(), handle: opt("4D6") },
@@ -370,6 +363,16 @@ fn dangling_refs_need_structural_evidence_and_family() {
             "field": null,
         })]
     );
+}
+
+#[test]
+fn mentions_count_counts_each_occurrence_held_by_another_file() {
+    let facts = ProjectFacts {
+        sheets: vec![numbered("a101.dxf", "A-101"), numbered("a102.dxf", "A-102")],
+        mentions: vec![MemberMentions::from_texts("a101.dxf", ["A-102", " A-102", "A-101", "A-999"])],
+        ..ProjectFacts::default()
+    };
+    assert_eq!(check(&facts).coverage.mentions_count, 2);
 }
 
 #[test]
@@ -487,7 +490,7 @@ fn output_is_independent_of_input_order() {
         sheets: vec![numbered("a101b.dxf", "A-101"), numbered("g001.dxf", "G-001")],
         tables: vec![table("a201.dxf", "6E0", &[&["A-101"], &["A-102"], &["A-101"], &["A-201"]])],
         references: vec![reference("a102.dxf", "6E1", Evidence::E2, &["A-401", "A-402"], "A-401 A-402")],
-        bare_texts: vec![BareText { file: "a102.dxf".into(), text: "A-201".into() }],
+        mentions: vec![MemberMentions::from_texts("a102.dxf", ["A-201"])],
         unparsed_fields: vec![UnparsedField { file: "a102.dxf".into(), layout: "Model".into(), handle: None }],
     });
     let forward = serde_json::to_string(&check(&facts)).unwrap();
@@ -499,7 +502,7 @@ fn output_is_independent_of_input_order() {
     for r in &mut reversed.references {
         r.values.reverse();
     }
-    reversed.bare_texts.reverse();
+    reversed.mentions.reverse();
     reversed.unparsed_fields.reverse();
     assert_eq!(serde_json::to_string(&check(&reversed)).unwrap(), forward);
     assert!(forward.contains("index_duplicate_row"));

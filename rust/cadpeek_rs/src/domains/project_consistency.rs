@@ -12,6 +12,8 @@
 //! - title-block `project` / `company` grouped by value, without any majority vote; revision,
 //!   date and scale are not inputs and are never compared across sheets.
 //!
+//! Evidence levels serialize as `E1` / `E2` / `E3`, one to one with [`Evidence`].
+//!
 //! Every result describes the provided inputs only (`scope = "provided_inputs"`). Output order
 //! is fully sorted, so the result is byte-identical for any input order.
 
@@ -82,11 +84,25 @@ pub struct RefCandidate {
     pub raw_text: String,
 }
 
-/// A text without structural evidence; only counted in `coverage.mentions_count`.
+/// Texts of one member without structural evidence, kept only as occurrence counts per
+/// drawing-number key for `coverage.mentions_count`; empty keys are not counted.
 #[derive(Clone, Debug)]
-pub struct BareText {
+pub struct MemberMentions {
     pub file: String,
-    pub text: String,
+    pub keys: BTreeMap<String, usize>,
+}
+
+impl MemberMentions {
+    pub fn from_texts<'a>(file: &str, texts: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut keys: BTreeMap<String, usize> = BTreeMap::new();
+        for text in texts {
+            let key = drawing_no_key(text.trim());
+            if !key.is_empty() {
+                *keys.entry(key).or_default() += 1;
+            }
+        }
+        Self { file: file.to_owned(), keys }
+    }
 }
 
 /// A sheet-set field whose cached value is empty, so the reference cannot be evaluated.
@@ -103,7 +119,7 @@ pub struct ProjectFacts {
     pub sheets: Vec<SheetTitleFacts>,
     pub tables: Vec<TableFacts>,
     pub references: Vec<RefCandidate>,
-    pub bare_texts: Vec<BareText>,
+    pub mentions: Vec<MemberMentions>,
     pub unparsed_fields: Vec<UnparsedField>,
 }
 
@@ -112,7 +128,7 @@ impl ProjectFacts {
         self.sheets.extend(other.sheets);
         self.tables.extend(other.tables);
         self.references.extend(other.references);
-        self.bare_texts.extend(other.bare_texts);
+        self.mentions.extend(other.mentions);
         self.unparsed_fields.extend(other.unparsed_fields);
     }
 }
@@ -256,11 +272,56 @@ fn bbox_contains([xmin, ymin, xmax, ymax]: [f64; 4], x: f64, y: f64) -> bool {
     x >= xmin && x <= xmax && y >= ymin && y <= ymax
 }
 
+/// Tables of one member, each attributed to its own layout (`space`, or the active layout when
+/// unset), plus the table areas whose texts are cell contents of the active layout. Tables of
+/// paper layouts merged into a model-space inspect never exclude model-space texts. A stitched
+/// table belongs to the layout of the table whose bbox equals its first part's bbox.
+fn member_tables(
+    rel_path: &str,
+    active_layout: &str,
+    native: &[crate::NativeTableItem],
+    grid: &[crate::GridTableItem],
+    stitched: &[crate::advanced_tables::StitchedTableItem],
+) -> (Vec<TableFacts>, Vec<[f64; 4]>) {
+    let parts: Vec<(&Option<String>, &Vec<Vec<String>>, [f64; 4], &str)> = native
+        .iter()
+        .map(|t| (&t.handle, &t.grid, t.bbox, t.space.as_deref().unwrap_or(active_layout)))
+        .chain(grid.iter().map(|t| (&t.handle, &t.grid, t.bbox, t.space.as_deref().unwrap_or(active_layout))))
+        .collect();
+    let table = |layout: &str, handle: &Option<String>, grid: &Vec<Vec<String>>| TableFacts {
+        file: rel_path.to_owned(),
+        layout: layout.to_owned(),
+        handle: handle.clone(),
+        grid: grid.clone(),
+    };
+    let mut tables = Vec::new();
+    let mut excluded = Vec::new();
+    for &(handle, cells, bbox, layout) in &parts {
+        tables.push(table(layout, handle, cells));
+        if layout == active_layout {
+            excluded.push(bbox);
+        }
+    }
+    for t in stitched {
+        let layout = t
+            .part_bboxes
+            .first()
+            .and_then(|first| parts.iter().find(|p| p.2 == *first))
+            .map_or(active_layout, |p| p.3);
+        tables.push(table(layout, &None, &t.grid));
+        if layout == active_layout {
+            excluded.extend(t.part_bboxes.iter().copied());
+        }
+    }
+    (tables, excluded)
+}
+
 /// Gather the facts of one loaded member from its public inspect output, its title-block
 /// candidates and the INSERT attributes of every layout (model space and paper layouts).
-/// Catalog tables, field codes and texts come from the active layout only. A member without
-/// any title-block candidate still yields one all-`None` sheet, so it stays visible in
-/// `sheets`, `coverage` and `not_evaluated`.
+/// Tables come from the active layout and, for a hybrid model-space inspect, the paper
+/// layouts merged into it, each attributed to its own layout; field codes and texts come from
+/// the active layout. A member without any title-block candidate still yields one all-`None`
+/// sheet, so it stays visible in `sheets`, `coverage` and `not_evaluated`.
 pub(crate) fn collect_member_facts(
     rel_path: &str,
     doc: &acadrust::CadDocument,
@@ -290,21 +351,19 @@ pub(crate) fn collect_member_facts(
         });
     }
 
-    let table = |handle: &Option<String>, grid: &Vec<Vec<String>>| TableFacts {
-        file: rel_path.to_owned(),
-        layout: layout.clone(),
-        handle: handle.clone(),
-        grid: grid.clone(),
-    };
-    facts.tables.extend(inspect.native_tables.iter().map(|t| table(&t.handle, &t.grid)));
-    facts.tables.extend(inspect.grid_tables.iter().map(|t| table(&t.handle, &t.grid)));
-    facts.tables.extend(inspect.stitched_tables.iter().map(|t| table(&None, &t.grid)));
+    let (tables, table_areas) = member_tables(
+        rel_path,
+        layout,
+        &inspect.native_tables,
+        &inspect.grid_tables,
+        &inspect.stitched_tables,
+    );
+    facts.tables = tables;
 
-    // Texts inside the title block or a table are cell contents, not references.
+    // Texts inside the title block or an active-layout table are cell contents, not references.
     let mut excluded: Vec<[f64; 4]> = inspect.title_block.iter().map(|tb| tb.text_bbox()).collect();
-    excluded.extend(inspect.native_tables.iter().map(|t| t.bbox));
-    excluded.extend(inspect.grid_tables.iter().map(|t| t.bbox));
-    excluded.extend(inspect.stitched_tables.iter().flat_map(|t| t.part_bboxes.iter().copied()));
+    excluded.extend(table_areas);
+    let mut plain_texts: Vec<&str> = Vec::new();
     for t in &inspect.texts {
         if excluded.iter().any(|b| bbox_contains(*b, t.x, t.y)) {
             continue;
@@ -318,8 +377,12 @@ pub(crate) fn collect_member_facts(
                 values: vec![token],
                 raw_text: t.text.clone(),
             }),
-            None => facts.bare_texts.push(BareText { file: rel_path.to_owned(), text: t.text.clone() }),
+            None => plain_texts.push(&t.text),
         }
+    }
+    let mentions = MemberMentions::from_texts(rel_path, plain_texts);
+    if !mentions.keys.is_empty() {
+        facts.mentions.push(mentions);
     }
 
     for f in &inspect.dynamic_fields {
@@ -583,7 +646,8 @@ pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> Proj
         for value in &r.values {
             references_total += 1;
             let key = drawing_no_key(value);
-            // Provided keys are resolved; a key held by the referencing file is a self-reference.
+            // Provided keys (including the referencing file's own number) resolve; only keys of a
+            // known numbering family that no provided sheet holds dangle.
             if idx.by_key.contains_key(&key) || !idx.in_family(&key) {
                 continue;
             }
@@ -613,15 +677,15 @@ pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> Proj
             field: None,
         });
     }
-    let mentions_count = facts
-        .bare_texts
+    let mentions_count: usize = facts
+        .mentions
         .iter()
-        .filter(|b| {
-            idx.by_key
-                .get(&drawing_no_key(b.text.trim()))
-                .is_some_and(|holders| holders.iter().any(|s| s.key.file != b.file))
+        .flat_map(|m| m.keys.iter().map(move |(key, n)| (m.file.as_str(), key, *n)))
+        .filter(|(file, key, _)| {
+            idx.by_key.get(*key).is_some_and(|holders| holders.iter().any(|s| s.key.file != *file))
         })
-        .count();
+        .map(|(_, _, n)| n)
+        .sum();
 
     // Title-block fields grouped by value.
     let mut field_groups: Vec<FieldGroup> = Vec::new();
@@ -687,5 +751,107 @@ pub fn check_with_thresholds(facts: &ProjectFacts, t: CatalogThresholds) -> Proj
         dangling_refs,
         field_groups,
         not_evaluated,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::advanced_tables::StitchedTableItem;
+    use crate::{GridTableItem, NativeTableItem};
+
+    fn native(bbox: [f64; 4], space: Option<&str>) -> NativeTableItem {
+        NativeTableItem {
+            source: "native",
+            layer: "0".into(),
+            table_title: None,
+            bbox,
+            row_count: 1,
+            col_count: 1,
+            cell_count: 1,
+            rows: Vec::new(),
+            grid: vec![vec!["A-101".into()]],
+            cells: Vec::new(),
+            handle: Some("1A".into()),
+            space: space.map(str::to_owned),
+        }
+    }
+
+    fn grid(bbox: [f64; 4], space: Option<&str>) -> GridTableItem {
+        GridTableItem {
+            source: "grid",
+            table_title: None,
+            bbox,
+            row_count: 1,
+            col_count: 1,
+            cell_count: 1,
+            rows: Vec::new(),
+            grid: vec![vec!["A-102".into()]],
+            cells: Vec::new(),
+            handle: None,
+            space: space.map(str::to_owned),
+            angle_deg: None,
+            table_style: None,
+        }
+    }
+
+    fn stitched(part_bboxes: Vec<[f64; 4]>) -> StitchedTableItem {
+        StitchedTableItem {
+            table_title: None,
+            part_count: part_bboxes.len(),
+            part_bboxes,
+            col_count: 1,
+            row_count: 1,
+            grid: vec![vec!["A-103".into()]],
+        }
+    }
+
+    const PAPER: [f64; 4] = [0.0, 0.0, 10.0, 10.0];
+    const PAPER_PART: [f64; 4] = [20.0, 0.0, 30.0, 10.0];
+    const MODEL: [f64; 4] = [100.0, 100.0, 110.0, 110.0];
+    const NAMED_MODEL: [f64; 4] = [200.0, 200.0, 210.0, 210.0];
+
+    #[test]
+    fn paper_table_keeps_its_layout_and_never_excludes_model_texts() {
+        let (tables, excluded) =
+            member_tables("a.dwg", "Model", &[native(PAPER, Some("Index"))], &[grid(MODEL, None)], &[]);
+        let layouts: Vec<&str> = tables.iter().map(|t| t.layout.as_str()).collect();
+        assert_eq!(layouts, ["Index", "Model"]);
+        assert_eq!(excluded, vec![MODEL]);
+    }
+
+    #[test]
+    fn unset_or_active_space_tables_belong_to_the_active_layout() {
+        let (tables, excluded) = member_tables(
+            "a.dwg",
+            "Model",
+            &[native(MODEL, None)],
+            &[grid(NAMED_MODEL, Some("Model"))],
+            &[],
+        );
+        assert!(tables.iter().all(|t| t.layout == "Model"));
+        assert_eq!(excluded, vec![MODEL, NAMED_MODEL]);
+    }
+
+    #[test]
+    fn stitched_table_follows_its_first_part() {
+        let (tables, excluded) = member_tables(
+            "a.dwg",
+            "Model",
+            &[native(PAPER, Some("Index"))],
+            &[grid(PAPER_PART, Some("Index")), grid(MODEL, None)],
+            &[stitched(vec![PAPER, PAPER_PART]), stitched(vec![MODEL])],
+        );
+        assert_eq!(tables[3].layout, "Index");
+        assert_eq!(tables[4].layout, "Model");
+        assert_eq!(excluded, vec![MODEL, MODEL]);
+    }
+
+    #[test]
+    fn mentions_count_occurrences_per_key() {
+        let m = MemberMentions::from_texts("a.dwg", [" A-102 ", "A-102", "LEVEL 1", ""]);
+        let expected: BTreeMap<String, usize> = [("A-102".to_owned(), 2), ("LEVEL1".to_owned(), 1)].into();
+        assert_eq!(m.keys, expected);
+        assert_eq!(m.file, "a.dwg");
     }
 }
