@@ -385,7 +385,13 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     // The upstream exploder signs diameters with U+2205 (EMPTY SET); the
     // AutoCAD diameter sign is U+00D8 (Ø, written as %%c). Rewrite the
     // auto-inserted prefix so readback round-trips the correct character.
-    if matches!(dim.as_ref(), Dimension::Diameter(_)) && base.text_override().is_none() {
+    // upstream only inserts the prefix when DIMPOST holds no `<>`, so the
+    // rewrite must share that gate or user template text containing ∅ would
+    // be corrupted
+    if matches!(dim.as_ref(), Dimension::Diameter(_))
+        && base.text_override().is_none()
+        && !style.dimpost.contains("<>")
+    {
         for part in &mut parts {
             if let EntityType::MText(t) = part {
                 // the exploded value carries the literal escape sequence
