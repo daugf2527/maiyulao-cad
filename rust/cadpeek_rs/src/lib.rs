@@ -20,7 +20,9 @@ pub use cad_kernel::curves;
 pub mod decode_ctx;
 pub mod doc_identity;
 pub mod agent_hints;
+pub mod dim_audit;
 pub mod domains;
+pub(crate) mod entity_geom;
 pub mod command_dispatch;
 pub mod error_classify;
 pub use cad_kernel::expander;
@@ -67,6 +69,9 @@ pub(crate) fn ensure_domain_hooks_registered() {
             crate::domains::tarch::classify_tarch_class,
         );
         crate::protocol::register_custom_outline(crate::domains::tarch::outline);
+        crate::protocol::register_custom_binary_decoder(
+            crate::domains::tarch::decode_binary_tarch_entity,
+        );
         crate::render::register_linetype_name_fallback(
             crate::domains::titleblock::cjk_linetype_fallback,
         );

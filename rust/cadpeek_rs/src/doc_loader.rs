@@ -271,7 +271,9 @@ pub(crate) fn max_expanded_entities() -> u64 {
 /// depth & cycle guard and the same `MAX_MINSERT_DIM` clamping applied by every expansion pipeline).
 /// Returns `(total_estimated_entities, non_pageable_model_expanded, clamped_minsert_count)`.
 pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, usize) {
-    const MAX_ESTIMATOR_STEPS: usize = 250_000;
+    // Hard step cap on unmemoized block-expansion traversals (guards cyclic multi-branch DAGs
+    // where local cycles prevent memoization, without penalizing flat top-level entity scans).
+    const MAX_ESTIMATOR_STEPS: usize = 2_000_000;
     const SATURATED_ESTIMATE: u64 = u64::MAX / 4;
     let layer_states = build_layer_states(doc);
 
@@ -284,9 +286,6 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         stack: &mut Vec<String>,
         steps: &mut usize,
     ) -> (u64, usize, Option<usize>) {
-        if *steps >= MAX_ESTIMATOR_STEPS {
-            return (SATURATED_ESTIMATE, 0, None);
-        }
         if e.common().invisible {
             return (0, 0, None);
         }
@@ -304,7 +303,6 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         {
             return (0, 0, None);
         }
-        *steps += 1;
         match e {
             other if cad_kernel::is_insert(other) => {
                 let ins = cad_kernel::as_insert(other).unwrap();
@@ -350,6 +348,7 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         if *steps >= MAX_ESTIMATOR_STEPS {
             return (SATURATED_ESTIMATE, 0, None);
         }
+        *steps += 1;
         let my_idx = stack.len();
         stack.push(key.clone());
         let mut total: u64 = 0;
@@ -357,6 +356,11 @@ pub(crate) fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64
         let mut min_cycle: Option<usize> = None;
         if let Some(br) = cad_kernel::resolve_block_record(doc, name) {
             for &h in &br.entity_handles {
+                if *steps >= MAX_ESTIMATOR_STEPS {
+                    total = total.saturating_add(SATURATED_ESTIMATE);
+                    break;
+                }
+                *steps += 1;
                 if let Some(be) = doc.get_entity(h) {
                     let (c, cl, cyc) =
                         entity_cost(doc, be, layer_states, depth + 1, memo, stack, steps);
@@ -1298,7 +1302,7 @@ pub(crate) fn estimate_doc_bytes_for_doc(file_size_bytes: u64, doc: &CadDocument
     let mut structural = doc
         .entities()
         .count()
-        .saturating_mul(std::mem::size_of::<EntityType>() + 448)
+        .saturating_mul(std::mem::size_of::<EntityType>() + 192)
         .saturating_add(doc.objects.len().saturating_mul(768))
         .saturating_add(doc.object_xdata.len().saturating_mul(160))
         .saturating_add(doc.block_records.len().saturating_mul(256))
@@ -1640,10 +1644,13 @@ fn load_versioned_doc_inner(
         let non_pageable_model_expanded = estimate_expanded_entities_with_clamped(&doc).1;
         if non_pageable_model_expanded > 0 {
             // Pre-flight admission for full Model materialization (`SceneEntity` + spatial R-trees)
-            // so non-pageable high-expansion drawings fail fast before allocating >1.5 GiB of rows.
+            // so non-pageable high-expansion drawings fail fast before allocating runaway rows.
+            // Calibrated to actual `estimate_scene_bytes` (~640 B/entity) plus headroom so a 1M
+            // flat drawing fits within the default 2048 MiB working-set budget alongside the cached
+            // `CadDocument`, while tight budgets (e.g. 36 MiB on medium DWGs) still reject early.
             let ws_bytes = usize::try_from(non_pageable_model_expanded)
                 .unwrap_or(usize::MAX)
-                .saturating_mul(1408);
+                .saturating_mul(768);
             let _ws_guard = crate::memory_budget::reserve("expanded scene workspace", ws_bytes)?;
         }
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path));
@@ -2057,5 +2064,22 @@ mod tests {
         assert_eq!(probe.invalid_entities, 0);
         assert_eq!(probe.degenerate_entities_dropped(), 3);
         assert_eq!(probe.degenerate_entity_samples().len(), 3);
+    }
+
+    #[test]
+    fn flat_entities_above_250k_do_not_trigger_block_estimator_step_cap() {
+        let mut doc = CadDocument::new();
+        for i in 0..260_000usize {
+            let x = (i % 1000) as f64 * 10.0;
+            let y = (i / 1000) as f64 * 10.0;
+            let line = acadrust::entities::Line::from_coords(x, y, 0.0, x + 3.0, y + 4.0, 0.0);
+            doc.add_entity(EntityType::Line(line))
+                .expect("add flat line");
+        }
+        let (total, non_pageable, clamped) = estimate_expanded_entities_with_clamped(&doc);
+        assert_eq!(total, 260_000);
+        assert_eq!(non_pageable, 260_000);
+        assert_eq!(clamped, 0);
+        assert_eq!(check_expansion_budget(&doc).unwrap(), 260_000);
     }
 }

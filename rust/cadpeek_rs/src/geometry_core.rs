@@ -2051,48 +2051,8 @@ pub(crate) fn entity_bbox_rotated_indexed_with_layers(
             return mtext_visual_corners_2d(m, &decode_ctx).and_then(|pts| box_of_pts(&pts));
         }
         EntityType::MultiLeader(ml) => {
-            use acadrust::entities::LeaderContentType;
-            let mut pts: Vec<(f64, f64)> = Vec::new();
-            let is_block = matches!(ml.content_type, LeaderContentType::Block);
-            let is_none = matches!(ml.content_type, LeaderContentType::None);
-            if !is_block && !is_none {
-                let text = decode_ctx.strip_mtext(&ml.context.text_string, "");
-                let has_text = ml.context.has_text_contents || !text.is_empty();
-                if has_text {
-                    let p = ml.context.text_location;
-                    pts.push((p.x, p.y));
-                    if let Some(bounds) = leader_text_box(ml, &text) {
-                        pts.extend_from_slice(&bounds);
-                    }
-                }
-            } else if is_block
-                && (ml.context.has_block_contents || ml.context.block_content_handle.is_some())
-            {
-                let p = ml.context.block_content_location;
-                pts.push((p.x, p.y));
-            }
-            for root in &ml.context.leader_roots {
-                let p = root.connection_point;
-                let has_lines = root.lines.iter().any(|l| !l.points.is_empty());
-                let dir_len = root.direction.x.hypot(root.direction.y);
-                let has_landing = root.landing_distance.is_finite()
-                    && root.landing_distance.abs() > 1e-6
-                    && dir_len.is_finite()
-                    && dir_len > 1e-9;
-                if has_lines || has_landing {
-                    pts.push((p.x, p.y));
-                }
-                if has_landing {
-                    pts.push((
-                        p.x + root.direction.x * root.landing_distance,
-                        p.y + root.direction.y * root.landing_distance,
-                    ));
-                }
-                for line in &root.lines {
-                    pts.extend(line.points.iter().map(|p| (p.x, p.y)));
-                }
-            }
-            return box_of_pts(&pts);
+            return crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
+                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]));
         }
         EntityType::Dimension(d) => {
             let pts = dimension_bbox_points_2d(doc, e, d);

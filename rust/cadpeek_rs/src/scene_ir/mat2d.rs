@@ -1,0 +1,597 @@
+//! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
+#![allow(clippy::all)]
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneMat2D {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub tx: f64,
+    pub ty: f64,
+}
+
+
+impl SceneMat2D {
+    pub(crate) fn projected(m: Mat4) -> Self {
+        let [a, b, c, d, tx, ty] = m.to_affine2d();
+        Self { a, b, c, d, tx, ty }
+    }
+
+    pub(crate) fn embedded(self) -> Mat4 {
+        Mat4::from_affine2d([self.a, self.b, self.c, self.d, self.tx, self.ty])
+    }
+    pub fn identity() -> Self {
+        Self {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: 0.0,
+            ty: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        (self.a - 1.0).abs() <= 1e-12
+            && self.b.abs() <= 1e-12
+            && self.c.abs() <= 1e-12
+            && (self.d - 1.0).abs() <= 1e-12
+            && self.tx.abs() <= 1e-12
+            && self.ty.abs() <= 1e-12
+    }
+
+    #[inline]
+    pub fn det(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+
+    #[inline]
+    pub fn is_mirrored(&self) -> bool {
+        self.det() < 0.0
+    }
+
+    #[inline]
+    pub fn rotation_rad(&self) -> f64 {
+        self.c.atan2(self.a)
+    }
+
+    #[inline]
+    pub fn scale_est(&self) -> f64 {
+        0.5 * (self.a.hypot(self.c) + self.b.hypot(self.d))
+    }
+
+    #[inline]
+    pub fn is_conformal(&self) -> bool {
+        ArcMetric::xy((self.a, self.c), (self.b, self.d)).circle.is_some()
+    }
+
+    #[inline]
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        (
+            self.a * x + self.b * y + self.tx,
+            self.c * x + self.d * y + self.ty,
+        )
+    }
+
+    pub fn mul(&self, other: &SceneMat2D) -> SceneMat2D {
+        SceneMat2D {
+            a: self.a * other.a + self.b * other.c,
+            b: self.a * other.b + self.b * other.d,
+            c: self.c * other.a + self.d * other.c,
+            d: self.c * other.b + self.d * other.d,
+            tx: self.a * other.tx + self.b * other.ty + self.tx,
+            ty: self.c * other.tx + self.d * other.ty + self.ty,
+        }
+    }
+
+    /// Build block-definition -> parent transform for an `Insert` via the canonical SE(3) `Mat4`
+    /// chain (Arbitrary Axis OCS, `base_pt` offset, and `MINSERT` `(row_idx, col_idx)` grid spacing).
+    pub fn from_insert(ins: &Insert, base_pt: (f64, f64), row_idx: u16, col_idx: u16) -> Self {
+        let m4 = crate::transform::Mat4::from_insert_cell(
+            ins,
+            acadrust::types::Vector3::new(base_pt.0, base_pt.1, 0.0),
+            row_idx,
+            col_idx,
+            None,
+        );
+        let a = m4.to_affine2d();
+        Self {
+            a: a[0],
+            b: a[1],
+            c: a[2],
+            d: a[3],
+            tx: a[4],
+            ty: a[5],
+        }
+    }
+
+    pub fn from_insert_with_xref(
+        ins: &Insert,
+        base_pt: acadrust::types::Vector3,
+        row_idx: u16,
+        col_idx: u16,
+        xref_insbase: Option<acadrust::types::Vector3>,
+    ) -> Self {
+        let m4 = crate::transform::Mat4::from_insert_cell(ins, base_pt, row_idx, col_idx, xref_insbase);
+        let a = m4.to_affine2d();
+        Self {
+            a: a[0],
+            b: a[1],
+            c: a[2],
+            d: a[3],
+            tx: a[4],
+            ty: a[5],
+        }
+    }
+}
+
+#[inline]
+pub fn ocs_xy(normal_z: f64, x: f64, y: f64) -> (f64, f64) {
+    crate::ocs_xy(normal_z, x, y)
+}
+
+/// Negate polyline bulge under reflection so arc curvature stays on the mirrored side.
+#[inline]
+pub fn effective_bulge(bulge: f64, mirrored: bool) -> f64 {
+    if mirrored {
+        -bulge
+    } else {
+        bulge
+    }
+}
+
+/// Compute exact world baseline text angle (radians) under full 3D entity OCS `ent_normal`
+/// (`cad_kernel::transform::ocs_to_wcs_2d`) and parent `SceneMat2D`.
+pub fn effective_text_rotation_wcs_rad(
+    mat: &SceneMat2D,
+    ent_normal: acadrust::types::Vector3,
+    local_rot: f64,
+) -> f64 {
+    let (ux, uy) =
+        cad_kernel::transform::ocs_to_wcs_2d(ent_normal, local_rot.cos(), local_rot.sin(), 0.0);
+    let wx = mat.a * ux + mat.b * uy;
+    let wy = mat.c * ux + mat.d * uy;
+    if wx.hypot(wy) < 1e-12 {
+        0.0
+    } else {
+        wy.atan2(wx)
+    }
+}
+
+/// Transitional Z-only wrapper delegating to [`effective_text_rotation_wcs_rad`].
+pub fn effective_text_rotation_rad(mat: &SceneMat2D, ent_normal_z: f64, local_rot: f64) -> f64 {
+    effective_text_rotation_wcs_rad(
+        mat,
+        acadrust::types::Vector3::new(0.0, 0.0, ent_normal_z),
+        local_rot,
+    )
+}
+
+/// Angular sampling for the scene, including the bulge interval iterator.
+#[inline]
+pub(crate) fn adaptive_arc_steps(sweep_abs: f64, _radius: f64) -> usize {
+    const DTHETA: f64 = std::f64::consts::PI / 32.0;
+    if !sweep_abs.is_finite() || sweep_abs <= 0.0 {
+        return 4;
+    }
+    // Angle conversion and subtracting two endpoints near a full turn can put
+    // identical arcs on opposite sides of ceil(). Stabilize only the count.
+    let steps = sweep_abs / DTHETA;
+    let nearest = steps.round();
+    let roundoff = 8.0 * f64::EPSILON * (2.0 * PI / DTHETA);
+    let count = if (steps - nearest).abs() <= roundoff { nearest } else { steps.ceil() };
+    (count as usize).clamp(4, 128)
+}
+
+/// Exact geometric segment of a closed bulge polyline in scene coordinates so polygonal Boolean
+/// overlays refine bulge arcs to the exact same `AREA_REL_ERROR` bound as native `CIRCLE`/`ELLIPSE`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PolyCurveSeg {
+    Line([f64; 2], [f64; 2]),
+    Arc(crate::transform::ProjectedArc),
+    Shallow(crate::transform::ProjectedArc, [[f64; 2]; 2]),
+}
+
+pub(crate) fn build_poly_curve_segments(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    mat: &SceneMat2D,
+) -> Option<Box<Vec<PolyCurveSeg>>> {
+    let n = raw_pts.len();
+    let seg_count = if closed { n } else { n.saturating_sub(1) };
+    if seg_count == 0 || !raw_pts.iter().take(seg_count).any(|&(_, b)| b != 0.) {
+        return None;
+    }
+    let mut segs = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let ((x0, y0), b0) = raw_pts[i];
+        let ((x1, y1), _) = raw_pts[(i + 1) % n];
+        if b0 == 0. {
+            let w0 = mat.apply(x0, y0);
+            let w1 = mat.apply(x1, y1);
+            if !closed || (w1.0 - w0.0).hypot(w1.1 - w0.1) > 1e-12 {
+                segs.push(PolyCurveSeg::Line([w0.0, w0.1], [w1.0, w1.1]));
+            }
+            continue;
+        }
+        let Some((cx, cy, r, start, sweep)) = bulge_parameters((x0, y0), (x1, y1), b0, mat) else {
+            if !closed {
+                // Even a duplicate vertex occupies one tessellation slot.
+                let a = mat.apply(x0, y0);
+                let b = mat.apply(x1, y1);
+                segs.push(PolyCurveSeg::Line([a.0, a.1], [b.0, b.1]));
+            }
+            continue;
+        };
+        let center = mat.apply(cx, cy);
+        let u = (mat.a * r, mat.c * r);
+        let v = (mat.b * r, mat.d * r);
+        let arc = crate::transform::ProjectedArc { center, u, v, start, sweep };
+        segs.push(if shallow::use_chord(sweep) {
+            PolyCurveSeg::Shallow(arc, [mat.apply(x0, y0).into(), mat.apply(x1, y1).into()])
+        } else {
+            PolyCurveSeg::Arc(arc)
+        });
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(Box::new(segs))
+    }
+}
+
+pub(crate) fn bulge_parameters(p0: (f64, f64), p1: (f64, f64), bulge: f64, mat: &SceneMat2D) -> Option<(f64, f64, f64, f64, f64)> {
+    let arc = crate::curves::placed_bulge_arc(p0.into(), p1.into(), bulge, [mat.a, mat.b, mat.c, mat.d])?;
+    Some((arc.center.x, arc.center.y, arc.radii.x, arc.start_angle, arc.sweep_angle))
+}
+
+pub(crate) fn append_bulge_arc_world(
+    pts: &mut Vec<[f64; 2]>, p0: (f64, f64), p1: (f64, f64),
+    arc: Option<(f64, f64, f64, f64, f64)>,
+) {
+    let Some((cx, cy, r, start, theta)) = arc else {
+        pts.push([p1.0, p1.1]);
+        return;
+    };
+    let steps = adaptive_arc_steps(theta.abs(), r);
+    if shallow::use_chord(theta) {
+        let local = crate::transform::ProjectedArc {
+            center: (cx, cy), u: (r, 0.), v: (0., r), start, sweep: theta,
+        };
+        let chord = shallow::ChordArc::new(local, [p0.into(), p1.into()]);
+        pts.extend((1..steps).map(|i| chord.sample(i as f64 / steps as f64)));
+        pts.push(p1.into());
+        return;
+    }
+    // Exact 2D rotation recurrence `(rx, ry) -> (rx*cd - ry*sd, rx*sd + ry*cd)`:
+    // replaces `steps` calls to `sin`/`cos` with 1 `sin_cos` + 4 muls per vertex!
+    let (sd, cd) = (theta / (steps as f64)).sin_cos();
+    let mut rx = p0.0 - cx;
+    let mut ry = p0.1 - cy;
+    for _ in 1..steps {
+        let nx = rx * cd - ry * sd;
+        let ny = rx * sd + ry * cd;
+        rx = nx;
+        ry = ny;
+        pts.push([cx + rx, cy + ry]);
+    }
+    pts.push([p1.0, p1.1]);
+}
+
+/// Exact Green's Theorem closed-form circular-segment length & signed area for a bulge edge:
+/// `Delta A = (c^2 / 8) * (theta / sin^2(theta/2) - 2 cot(theta/2))`
+/// with numerically stable Taylor expansion `(c^2 / 3) * b * (1 + b^2/5 - b^4/35)` for `|b| < 1e-3`.
+pub(crate) fn bulge_segment_length_and_area(p0: (f64, f64), p1: (f64, f64), bulge: f64) -> (f64, f64) {
+    let chord = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+    if chord == 0.0 {
+        return (0.0, 0.0);
+    }
+    let ab = bulge.abs();
+    if ab == 0. {
+        return (chord, 0.0);
+    }
+    if ab < 1e-3 {
+        let b2 = bulge * bulge;
+        let b4 = b2 * b2;
+        let arc_len = chord * (1.0 + (2.0 / 3.0) * b2 - (2.0 / 15.0) * b4);
+        let seg_area = (chord * chord / 3.0) * bulge * (1.0 + 0.2 * b2 - (1.0 / 35.0) * b4);
+        return (arc_len, seg_area);
+    }
+    let Some(arc) = crate::curves::bulge_arc(p0.into(), p1.into(), bulge) else {
+        return (chord, 0.0);
+    };
+    let theta = arc.sweep_angle;
+    let r = arc.radii.x;
+    let arc_len = r * theta.abs();
+    let seg_area = shallow::segment_area(r * r, theta);
+    (arc_len, seg_area)
+}
+
+pub(crate) fn poly_length_and_area(pts: &[((f64, f64), f64)], closed: bool) -> (f64, f64) {
+    let n = pts.len();
+    if n < 2 {
+        return (0.0, 0.0);
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut total_len = 0.0;
+    let mut bulge_area = 0.0;
+    for i in 0..segs {
+        let (p0, bulge) = pts[i];
+        let (p1, _) = pts[(i + 1) % n];
+        let (sl, sa) = bulge_segment_length_and_area(p0, p1, bulge);
+        total_len += sl;
+        if closed {
+            bulge_area += sa;
+        }
+    }
+    let area = if closed {
+        (signed_walk_area(pts.iter().map(|&(p, _)| p.into())) + bulge_area).abs()
+    } else {
+        0.0
+    };
+    (total_len, area)
+}
+
+/// Exact analytic bbox of a 2D polyline (including circular bulge arc extrema) under `mat`.
+pub(crate) fn exact_bulge_poly_bbox_world(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> Option<[f64; 4]> {
+    let n = raw_pts.len();
+    if n == 0 {
+        return None;
+    }
+    let ocs_mir = Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d();
+    let mut xmin = f64::INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut include_pt = |x: f64, y: f64| {
+        if x.is_finite() && y.is_finite() {
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+        }
+    };
+    for &((x, y), _) in raw_pts {
+        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, 0.0);
+        let (wx, wy) = mat.apply(ox, oy);
+        include_pt(wx, wy);
+    }
+    let segs = if closed && n >= 2 { n } else { n.saturating_sub(1) };
+    for i in 0..segs {
+        let ((x0, y0), b0) = raw_pts[i];
+        let eff_b = effective_bulge(b0, ocs_mir);
+        if eff_b == 0. {
+            continue;
+        }
+        let ((x1, y1), _) = raw_pts[(i + 1) % n];
+        let p0 = cad_kernel::transform::ocs_to_wcs_2d(normal, x0, y0, 0.0);
+        let p1 = cad_kernel::transform::ocs_to_wcs_2d(normal, x1, y1, 0.0);
+        let Some(arc) = crate::curves::bulge_arc(p0.into(), p1.into(), eff_b) else {
+            continue;
+        };
+        let r = arc.radii.x;
+        let cw = mat.apply(arc.center.x, arc.center.y);
+        let u = (mat.a * r, mat.c * r);
+        let v = (mat.b * r, mat.d * r);
+        let projected = crate::transform::ProjectedArc {
+            center: cw, u, v, start: arc.start_angle, sweep: arc.sweep_angle,
+        };
+        let ends = [mat.apply(p0.0, p0.1).into(), mat.apply(p1.0, p1.1).into()];
+        if let Some(ab) = shallow::bounds(projected, ends) {
+            include_pt(ab[0], ab[1]);
+            include_pt(ab[2], ab[3]);
+        }
+    }
+    if xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite() {
+        Some([xmin, ymin, xmax, ymax])
+    } else {
+        None
+    }
+}
+
+/// Use each connected group's own coordinate origin before evaluating fill.
+pub(crate) fn compute_hatch_area_by_style(
+    loops: &[Vec<[f64; 2]>],
+    style: acadrust::entities::HatchStyleType,
+) -> f64 {
+    let rings = loops.iter().filter(|l| l.len() >= 3)
+        .map(|l| std::borrow::Cow::Borrowed(l.as_slice())).collect();
+    overlay_components(rings, style).0
+}
+
+pub(crate) fn conic_geometry(arc: crate::transform::ProjectedArc, cache: &mut crate::curve_cache::CurveCache) -> Option<SceneEntity> {
+    let (x0, y0, x1, y1) = arc.bbox()?;
+    let bbox = [x0, y0, x1, y1];
+    let radius = arc.u.0.hypot(arc.u.1).max(arc.v.0.hypot(arc.v.1));
+    if !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let closed = arc.full();
+    let steps = adaptive_arc_steps(arc.sweep, radius);
+    let pts = cache.samples(arc, steps, !closed);
+    let (length, area, seg_curvatures) = cache.metrics(arc, steps, || {
+        let metric = ArcMetric::xy(arc.u, arc.v);
+        if closed {
+            (metric.length(arc.start, TAU), PI * arc.det().abs(), Vec::new())
+        } else {
+            let dt = arc.sweep / steps as f64;
+            let delta = shallow::segment_area(arc.det(), dt);
+            let segs: Vec<_> = (0..steps).map(|i| {
+                (delta, metric.length(arc.start + dt * i as f64, dt))
+            }).collect();
+            (segs.iter().map(|s| s.1).sum(), 0.0, segs)
+        }
+    });
+    Some(SceneEntity {
+        bbox, points: pts, length, area, closed, seg_curvatures,
+        projected_arc: Some(Box::new(arc)), ..Default::default()
+    })
+}
+
+pub(crate) fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
+    if ent.length == 0.0 {
+        return 0.0;
+    }
+    if bbox_contained_in(ent.bbox, nb, 0.0) || ent.points.len() < 2 {
+        return ent.length;
+    }
+    if let Some(arc) = &ent.projected_arc {
+        return arc.intervals_in_rect(nb).into_iter()
+            .map(|(start, sweep)| ArcMetric::xy(arc.u, arc.v).length(start, sweep))
+            .sum();
+    }
+    let contour = [[nb[0], nb[1]], [nb[2], nb[1]], [nb[2], nb[3]], [nb[0], nb[3]]];
+    if let Some(segs) = &ent.curve_segments {
+        let mut total = 0.0_f64;
+        for seg in segs.iter() {
+            match seg {
+                PolyCurveSeg::Shallow(arc, ends) => {
+                    total += shallow::ChordArc::new(*arc, *ends).length_in_rect(nb);
+                }
+                PolyCurveSeg::Arc(arc) => {
+                    for (start, sweep) in arc.intervals_in_rect(nb) {
+                        total += ArcMetric::xy(arc.u, arc.v).length(start, sweep);
+                    }
+                }
+                PolyCurveSeg::Line(p0, p1) => {
+                    let line = [*p0, *p1];
+                    for clipped in clip_open_polyline_by_contour(&line, &contour) {
+                        total += polyline_perimeter(&clipped, false);
+                    }
+                }
+            }
+        }
+        return total;
+    }
+    let mut closed;
+    let points = if ent.closed && ent.points.len() >= 3 && ent.points.first() != ent.points.last() {
+        closed = ent.points.clone();
+        closed.push(closed[0]);
+        &closed
+    } else {
+        &ent.points
+    };
+    clip_open_polyline_by_contour(points, &contour).iter()
+        .map(|c| polyline_perimeter(c, false)).sum()
+}
+
+
+pub(crate) fn tessellate_poly_world_with_curvatures(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (Vec<[f64; 2]>, f64, f64, Vec<(f64, f64)>) {
+    let n = raw_pts.len();
+    if n < 2 {
+        let pts = raw_pts
+            .iter()
+            .map(|&((x, y), _)| {
+                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(normal, x, y, 0.0);
+                let (wx, wy) = mat.apply(ox, oy);
+                [wx, wy]
+            })
+            .collect();
+        return (pts, 0.0, 0.0, Vec::new());
+    }
+    let ocs_mir = Mat4::from_ocs_arbitrary_axis(normal).is_mirrored_2d();
+    let segs = if closed { n } else { n - 1 };
+    let want_curv = !closed && raw_pts.iter().take(segs).any(|&(_, b)| b != 0.);
+    let mut seg_curvatures: Vec<(f64, f64)> = if want_curv {
+        Vec::with_capacity(n + 8)
+    } else {
+        Vec::new()
+    };
+    let mut ocs_pts = Vec::with_capacity(n + 8);
+    let p_first = cad_kernel::transform::ocs_to_wcs_2d(normal, raw_pts[0].0 .0, raw_pts[0].0 .1, 0.0);
+    ocs_pts.push([p_first.0, p_first.1]);
+    let det_mat = mat.det();
+    let metric = ArcMetric::xy((mat.a, mat.c), (mat.b, mat.d));
+    let conformal = metric.circle.is_some();
+    let mut affine_length = 0.;
+    for i in 0..segs {
+        let ((x0, y0), b0) = raw_pts[i];
+        let ((x1, y1), _) = raw_pts[(i + 1) % n];
+        let p0 = cad_kernel::transform::ocs_to_wcs_2d(normal, x0, y0, 0.0);
+        let p1 = cad_kernel::transform::ocs_to_wcs_2d(normal, x1, y1, 0.0);
+        let eff_b = effective_bulge(b0, ocs_mir);
+        let before = ocs_pts.len();
+        let arc = if eff_b != 0. {
+            bulge_parameters(p0, p1, eff_b, mat)
+        } else {
+            None
+        };
+        append_bulge_arc_world(&mut ocs_pts, p0, p1, arc);
+        let added = ocs_pts.len() - before;
+        if let Some((_, _, r, start, sweep)) = arc {
+            if want_curv {
+                let dt = sweep / added as f64;
+                let delta = shallow::segment_area(r * r * det_mat, dt);
+                for j in 0..added {
+                    let len = r * metric.length(start + j as f64 * dt, dt);
+                    seg_curvatures.push((delta, len));
+                    affine_length += len;
+                }
+            } else if !conformal {
+                affine_length += r * metric.length(start, sweep);
+            }
+        } else {
+            if !conformal {
+                let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+                affine_length += (mat.a * dx + mat.b * dy).hypot(mat.c * dx + mat.d * dy);
+            }
+            if want_curv {
+                seg_curvatures.resize(seg_curvatures.len() + added, (0., 0.));
+            }
+        }
+    }
+    // Remove duplicated closing endpoint if closed (points ring kept distinct)
+    if closed && ocs_pts.len() > 2 {
+        let first = ocs_pts[0];
+        let last = ocs_pts[ocs_pts.len() - 1];
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
+            ocs_pts.pop();
+        }
+    }
+    for p in &mut ocs_pts {
+        let (wx, wy) = mat.apply(p[0], p[1]);
+        *p = [wx, wy];
+    }
+
+    let (len, area) = if let Some(s_lin) = metric.circle {
+        let (l0, a0) = poly_length_and_area(raw_pts, closed);
+        (l0 * s_lin, a0 * s_lin * s_lin)
+    } else {
+        // Affine Jacobian Theorem (`V6-09a`): for ANY 2D affine map `M`, exact transformed
+        // enclosed area equals `|det(M)| * A_local` (preserving curved bulge segments to 1e-15).
+        crate::cad_trace!(
+            "affine.non_conformal",
+            "entity_type" => "POLYLINE",
+            "det" => det_mat,
+            "closed" => closed
+        );
+        let a = if closed { poly_length_and_area(raw_pts, true).1 * det_mat.abs() } else { 0.0 };
+        (affine_length, a)
+    };
+    (ocs_pts, len, area, seg_curvatures)
+}
+
+pub(crate) fn tessellate_poly_world(
+    raw_pts: &[((f64, f64), f64)],
+    closed: bool,
+    normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (Vec<[f64; 2]>, f64, f64) {
+    let (pts, len, area, _) = tessellate_poly_world_with_curvatures(raw_pts, closed, normal, mat);
+    (pts, len, area)
+}
+
+

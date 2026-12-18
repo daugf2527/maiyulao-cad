@@ -8,6 +8,7 @@ use acadrust::entities::ExtendedEntityData;
 use acadrust::EntityType;
 use regex::Regex;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 // ===========================================================================
@@ -22,6 +23,12 @@ pub enum TarchEntityKind {
     Opening,
     Column,
     Elevation,
+    Text,
+    Pipe,
+    PipeFitting,
+    Equipment,
+    Dimension,
+    Symbol,
     Other,
 }
 
@@ -42,6 +49,10 @@ pub struct TarchDecodedEntity {
     pub thickness: Option<f64>,
     pub rotation_deg: Option<f64>,
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text_items: Vec<String>,
 }
 
 impl TarchDecodedEntity {
@@ -84,6 +95,25 @@ static CUSTOM_CLASS_CLASSIFIER: std::sync::OnceLock<CustomClassClassifierFn> =
 
 pub fn register_custom_class_classifier(f: CustomClassClassifierFn) {
     let _ = CUSTOM_CLASS_CLASSIFIER.set(f);
+}
+
+/// Optional domain-registered decoder for bit-packed binary custom-object payloads.
+/// Kept behind a hook so this kernel module does not import vertical-domain code.
+pub type CustomBinaryDecoderFn = fn(&EntityType) -> Option<TarchDecodedEntity>;
+
+static CUSTOM_BINARY_DECODER: std::sync::OnceLock<CustomBinaryDecoderFn> =
+    std::sync::OnceLock::new();
+
+pub fn register_custom_binary_decoder(f: CustomBinaryDecoderFn) {
+    let _ = CUSTOM_BINARY_DECODER.set(f);
+}
+
+fn decode_custom_binary_via_hook(ent: &EntityType) -> Option<TarchDecodedEntity> {
+    if cad_kernel::domain_lexicons_disabled() {
+        return None;
+    }
+    crate::ensure_domain_hooks_registered();
+    CUSTOM_BINARY_DECODER.get().and_then(|f| f(ent))
 }
 
 #[inline]
@@ -149,7 +179,13 @@ pub fn decode_from_dxf_codes(
         TarchEntityKind::Opening | TarchEntityKind::Column | TarchEntityKind::Elevation => {
             (None, None, p0)
         }
-        TarchEntityKind::Other => (p0, p1, p0),
+        TarchEntityKind::Text
+        | TarchEntityKind::Pipe
+        | TarchEntityKind::PipeFitting
+        | TarchEntityKind::Equipment
+        | TarchEntityKind::Dimension
+        | TarchEntityKind::Symbol
+        | TarchEntityKind::Other => (p0, p1, p0),
     };
 
     Some(TarchDecodedEntity {
@@ -168,6 +204,8 @@ pub fn decode_from_dxf_codes(
         thickness,
         rotation_deg,
         label,
+        properties: BTreeMap::new(),
+        text_items: Vec::new(),
     })
 }
 
@@ -179,8 +217,20 @@ pub fn decode_single_tarch_dxf_entity(ent: &EntityType) -> Option<TarchDecodedEn
     match ent {
         EntityType::Unknown(u) => {
             let kind = classify_custom_class_via_hook(&u.dxf_name)?;
-            let codes = u.raw_dxf_codes.as_ref()?;
-            decode_from_dxf_codes(handle, u.dxf_name.clone(), kind, layer, false, codes, 1.0)
+            if let Some(codes) = u.raw_dxf_codes.as_ref() {
+                if let Some(dec) = decode_from_dxf_codes(
+                    handle.clone(),
+                    u.dxf_name.clone(),
+                    kind,
+                    layer.clone(),
+                    false,
+                    codes,
+                    1.0,
+                ) {
+                    return Some(dec);
+                }
+            }
+            decode_custom_binary_via_hook(ent)
         }
         EntityType::Extended(ext) => {
             let ExtendedEntityData::Proxy(p) = &ext.data else {

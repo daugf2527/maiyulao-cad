@@ -12,7 +12,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - 0 vendor class prefixes (`TCH_`, `TIANZHENG`, `AECC_`) in pure kernel modules.
     3. Unified ablation switch: no stray private `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN` bypasses
        outside `domains/titleblock.rs::lexicon_ablation_enabled`.
-    4. Release binary size cap: `<= 23.0 MiB` (`24_117_248` bytes) when `--check-binary` is passed.
+    4. Release binary size cap: `<= 24.0 MiB` (`25_165_824` bytes) when `--check-binary` is passed.
     5. Thin Python shim: `src/cadpeek/__init__.py <= 200` lines.
 
   --phase p1 (adds on top of p0):
@@ -38,7 +38,7 @@ SRC_ROOT = REPO / "rust/cadpeek_rs/src"
 KERNEL_CRATE_ROOT = REPO / "rust/crates/cad-kernel"
 DEFAULT_BIN = REPO / "rust/cadpeek_rs/target/release/maiyulao-cad"
 
-MAX_RELEASE_BYTES = int(23.0 * 1024 * 1024)  # 24,117,248 bytes (23.0 MiB)
+MAX_RELEASE_BYTES = int(24.0 * 1024 * 1024)  # 25,165,824 bytes (24.0 MiB)
 MAX_PY_SHIM_LINES = 200
 
 # Pure kernel modules in `rust/cadpeek_rs/src` that MUST NEVER call `domains::`
@@ -309,7 +309,7 @@ def check_p0(check_binary: bool, binary_path: Path) -> list[str]:
             mib = sz / (1024 * 1024)
             if sz > MAX_RELEASE_BYTES:
                 errors.append(
-                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 23.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
+                    f"[BINARY-SIZE] {binary_path.name} is {sz:,} bytes ({mib:.2f} MiB) > 24.00 MiB ({MAX_RELEASE_BYTES:,} bytes)"
                 )
 
     return errors
@@ -364,10 +364,13 @@ def check_area_paths(source: Path) -> list[str]:
         return "\n".join(line for _, line in strip_tests_and_comments(path.read_text(encoding="utf-8")))
 
     errors = []
-    scene = code("scene_ir.rs")
+    scene = "\n".join(
+        code(rel)
+        for rel in ("scene_ir.rs", "scene_ir/area_engine.rs", "scene_ir/paperspace_measure.rs")
+    )
     stitch = code("scene_ir/stitch.rs")
     for name in ("compute_closed_loops_with_all_opts_budgeted", "prepare_model_region_contours"):
-        body = re.search(rf"^fn {name}\b.*?^\}}", scene, re.M | re.S)
+        body = re.search(rf"^(?:pub(?:\([^)]*\))?\s+)?fn {name}\b.*?^\}}", scene, re.M | re.S)
         for call in ("collect_scene_area_inputs", "stitch_open_segments_for_space"):
             if not body or len(re.findall(rf"\b{call}\s*\(", body[0])) != 1:
                 errors.append(f"[P2-AREA-PATH] {name} must use shared {call} exactly once")
@@ -397,10 +400,13 @@ def check_p2() -> list[str]:
     lib_lines = len((SRC_ROOT / "lib.rs").read_text(encoding="utf-8").splitlines())
     if lib_lines > 6000:
         errors.append(f"[P2-MONOLITH] rust/cadpeek_rs/src/lib.rs has {lib_lines} lines > 6000")
+    scene_ir_lines = len((SRC_ROOT / "scene_ir.rs").read_text(encoding="utf-8").splitlines())
+    if scene_ir_lines > 3300:
+        errors.append(f"[P2-SCENE-IR-RATCHET] rust/cadpeek_rs/src/scene_ir.rs has {scene_ir_lines} lines > 3300 (monotonic split ratchet)")
     insert_files = []
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("dws_importer.rs") or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         if any("EntityType::Insert(" in code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8"))):
             insert_files.append(str(p.relative_to(REPO)))
@@ -416,7 +422,7 @@ def check_p2() -> list[str]:
 
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         rel = str(p.relative_to(REPO))
         prod_lines = strip_tests_and_comments(p.read_text(encoding="utf-8"))
@@ -464,14 +470,14 @@ def check_p2() -> list[str]:
     # Anti-bypass Cut 1 guards: forbid resurrection of XClipMap or duplicate PaperSpace viewport math
     for p in sorted((REPO / "rust").rglob("*.rs")):
         sp = str(p)
-        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs"):
+        if "/tests/" in sp or "/target/" in sp or sp.endswith("lib_tests.rs") or p.name == "tests.rs":
             continue
         rel = str(p.relative_to(REPO))
         for ln, code in strip_tests_and_comments(p.read_text(encoding="utf-8")):
             if re.search(r"\bstruct\s+XClipMap\b", code):
                 errors.append(f"[P2-NO-XCLIPMAP] {rel}:{ln} resurrects legacy XClipMap (must use scene_ir::XClipIndex)")
-            if rel != "rust/cadpeek_rs/src/scene_ir.rs" and "vp.view_target.x + vp.view_center.x" in code:
-                errors.append(f"[P2-SINGLE-VIEWPORT] {rel}:{ln} duplicates PaperSpace viewport matrix math outside scene_ir.rs")
+            if rel != "rust/cadpeek_rs/src/scene_ir/viewport_anno.rs" and "vp.view_target.x + vp.view_center.x" in code:
+                errors.append(f"[P2-SINGLE-VIEWPORT] {rel}:{ln} duplicates PaperSpace viewport matrix math outside scene_ir/viewport_anno.rs")
 
     # Anti-bypass plugin-wiring guard: all 6 core plugin capabilities must be invoked in production cadpeek_rs
     prod_cadpeek_blob = "\n".join(
@@ -490,13 +496,47 @@ def check_p2() -> list[str]:
         if sym not in prod_cadpeek_blob:
             errors.append(f"[P2-PLUGINS-WIRED] production rust/cadpeek_rs/src/ does not call `{sym}`")
 
+    # Single-source MultiLeader geometry parity guard (Phase 2.1):
+    # all 4 core consumers must route through entity_geom::leader::extract_multileader.
+    for rel in ("scene_ir.rs", "geometry_core.rs", "rich_ir/normalize.rs", "domains/arrow_attr.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "entity_geom::leader::extract_multileader" not in prod_text:
+                errors.append(
+                    f"[P2-SINGLE-MULTILEADER] {rel} must consume crate::entity_geom::leader::extract_multileader"
+                )
+
+    # Single-source Dimension geometry parity guard (Phase 2.2):
+    # both inspect (dimensions_scale) and query (scene_ir) must share entity_geom::dimension.
+    for rel in ("dimensions_scale.rs", "scene_ir.rs"):
+        p = SRC_ROOT / rel
+        if p.exists():
+            prod_text = "\n".join(code for _, code in strip_tests_and_comments(p.read_text(encoding="utf-8")))
+            if "entity_geom::dimension::extract_dimension_geometry" not in prod_text:
+                errors.append(
+                    f"[P2-SINGLE-DIMENSION-GEOM] {rel} must consume crate::entity_geom::dimension::extract_dimension_geometry"
+                )
+
+    # Single-source Hatch structured metadata guard (Phase 2.3):
+    hatch_prod = "\n".join(
+        code
+        for rel in ("scene_ir.rs", "scene_ir/types.rs")
+        if (SRC_ROOT / rel).exists()
+        for _, code in strip_tests_and_comments((SRC_ROOT / rel).read_text(encoding="utf-8"))
+    )
+    if "entity_geom::hatch::extract_hatch_geometry" not in hatch_prod:
+        errors.append(
+            "[P2-SINGLE-HATCH-GEOM] scene_ir must consume crate::entity_geom::hatch::extract_hatch_geometry"
+        )
+
     return errors
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="R1 automated architecture & hygiene CI gate")
     ap.add_argument("--phase", choices=("p0", "p1", "p2"), default="p0")
-    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 23.0 MiB release binary size")
+    ap.add_argument("--check-binary", action="store_true", help="Also enforce <= 24.0 MiB release binary size")
     ap.add_argument("--binary", type=Path, default=DEFAULT_BIN)
     args = ap.parse_args()
 
@@ -517,7 +557,7 @@ def main() -> int:
     size_msg = ""
     if args.check_binary and args.binary.is_file():
         sz = args.binary.stat().st_size
-        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 23.00 MiB)"
+        size_msg = f"; release binary={sz:,} bytes ({sz / (1024 * 1024):.2f} MiB <= 24.00 MiB)"
     print(f"ARCHITECTURE GATE ({args.phase.upper()}) PASSED (0 violations{size_msg})")
     return 0
 

@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""maiyulao-cad channel version watchdog.
+
+Probes public, unauthenticated endpoints for each distribution channel and
+compares the listed version against the latest GitHub release.
+Reports only channels that are stale (behind latest) or missing.
+Exit code 0 = all aligned, 1 = stale/missing found, 2 = probe errors only.
+
+Usage: python3 channel_version_watch.py [--json]
+No third-party dependencies.
+"""
+import json
+import re
+import sys
+import urllib.request
+import urllib.error
+
+REPO = "daugf2527/maiyulao-cad"
+UA = {"User-Agent": "maiyulao-cad-channel-watchdog/1.0"}
+
+
+def fetch(url, timeout=20):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read().decode("utf-8", "replace")
+
+
+def fetch_json(url):
+    _, body = fetch(url)
+    return json.loads(body)
+
+
+def norm(v):
+    return v.lstrip("v").strip() if v else None
+
+
+def ver_tuple(v):
+    parts = []
+    for p in re.split(r"[.\-+]", norm(v) or ""):
+        parts.append(int(p) if p.isdigit() else 0)
+    return tuple(parts)
+
+
+def latest_github():
+    d = fetch_json(f"https://api.github.com/repos/{REPO}/releases/latest")
+    return norm(d["tag_name"])
+
+
+def probe_npm():
+    try:
+        d = fetch_json("https://registry.npmjs.org/maiyulao-cad/latest")
+        return norm(d.get("version"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None  # not published yet
+        raise
+
+
+def probe_pypi():
+    d = fetch_json("https://pypi.org/pypi/maiyulao-cad/json")
+    return norm(d["info"]["version"])
+
+
+def probe_crates():
+    try:
+        d = fetch_json("https://crates.io/api/v1/crates/maiyulao-cad")
+        return norm(d["crate"]["max_stable_version"] or d["crate"]["max_version"])
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def probe_scoop():
+    try:
+        d = fetch_json(
+            "https://raw.githubusercontent.com/ScoopInstaller/Extras/master/bucket/maiyulao-cad.json"
+        )
+        return norm(d.get("version"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None  # PR not merged yet
+        raise
+
+
+def probe_homebrew():
+    _, body = fetch(
+        "https://raw.githubusercontent.com/daugf2527/homebrew-tap/main/Formula/maiyulao-cad.rb"
+    )
+    m = re.search(r'version\s+"([^"]+)"', body) or re.search(
+        r"releases/download/v([0-9][^/\"']*)", body
+    )
+    return norm(m.group(1)) if m else "?"
+
+
+def probe_mcp_registry():
+    d = fetch_json(
+        "https://registry.modelcontextprotocol.io/v0/servers?search=maiyulao&limit=20"
+    )
+    best = None
+    for item in d.get("servers", []):
+        srv = item.get("server", item)
+        meta = item.get("_meta", {}).get(
+            "io.modelcontextprotocol.registry/official", {}
+        )
+        if "maiyulao" in (srv.get("name", "") + srv.get("title", "")).lower():
+            if meta.get("isLatest"):
+                return norm(srv.get("version"))
+            best = best or norm(srv.get("version"))
+    return best
+
+
+def probe_winget():
+    # Directory listing via GitHub contents API; 404 = not merged yet.
+    try:
+        d = fetch_json(
+            "https://api.github.com/repos/microsoft/winget-pkgs/contents/"
+            "manifests/d/daugf2527/MaiyulaoCAD"
+        )
+        versions = [x["name"] for x in d if x["type"] == "dir"]
+        return max(versions, key=ver_tuple) if versions else None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def probe_page_version(url):
+    """Best-effort: first x.y.z near the product name on a directory page."""
+    _, body = fetch(url)
+    # Only trust structured version fields; bare x.y.z on a page is usually
+    # a JS bundle version (false positive seen on LobeHub).
+    m = re.search(r'"version"\s*:\s*"v?(\d+\.\d+\.\d+)"', body) or re.search(
+        r"[Vv]ersion[:\s]+v?(\d+\.\d+\.\d+)", body
+    )
+    return norm(m.group(1)) if m else "?"
+
+
+CHANNELS = [
+    ("npm", probe_npm, "建账号→NPM_TOKEN→开 ENABLE_NPM_PUBLISH"),
+    ("PyPI", probe_pypi, "确认 ENABLE_PYPI_PUBLISH=true"),
+    ("crates.io", probe_crates, "依赖治理后开 ENABLE_CRATES_PUBLISH（大工程）"),
+    ("Scoop Extras", probe_scoop, "等 PR #19838 合并，之后 Excavator 自动"),
+    ("winget", probe_winget, "等 PR #508056 合并，之后 winget-releaser 自动"),
+    ("Homebrew tap", probe_homebrew, "tap 定时同步 workflow（PR-B）"),
+    ("MCP Registry", probe_mcp_registry, "release 后自动发布（PR-A），勿手动跑旧 server.json"),
+    ("LobeHub", lambda: probe_page_version("https://lobehub.com/mcp/daugf2527-maiyulao-cad"), "站内 refresh/重新提交"),
+    ("mcprush", lambda: probe_page_version("https://mcprush.com/daugf2527/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp"), "站内 rescan"),
+]
+
+
+def main():
+    as_json = "--json" in sys.argv
+    latest = latest_github()
+    rows, stale = [], []
+    for name, probe, fix in CHANNELS:
+        try:
+            v = probe()
+            if v is None:
+                status = "missing"
+            elif v == "?":
+                status = "unknown"
+            elif ver_tuple(v) >= ver_tuple(latest):
+                status = "ok"
+            else:
+                status = "stale"
+        except Exception as e:  # probe failure != stale
+            v, status = f"ERR {type(e).__name__}", "error"
+        rows.append({"channel": name, "version": v, "latest": latest,
+                     "status": status, "fix": fix})
+        if status in ("stale", "missing"):
+            stale.append(rows[-1])
+    if as_json:
+        print(json.dumps({"latest": latest, "channels": rows},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(f"GitHub latest: v{latest}")
+        for r in rows:
+            mark = {"ok": "✅", "stale": "⚠️ 过期", "missing": "❌ 未上架",
+                    "unknown": "❓ 未探到", "error": "🔌 探针失败"}[r["status"]]
+            print(f"{mark} {r['channel']}: {r['version']} (latest {latest})"
+                  + (f" — {r['fix']}" if r["status"] in ("stale", "missing") else ""))
+    return 1 if stale else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

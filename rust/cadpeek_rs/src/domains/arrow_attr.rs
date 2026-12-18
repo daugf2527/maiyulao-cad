@@ -875,20 +875,26 @@ pub fn extract_arrow_attributions_from_doc(
                 }
             }
             EntityType::MultiLeader(ml) => {
-                let txt = decode_ctx.strip_mtext(&ml.context.text_string, "").trim().to_string();
-                let txy = xf(ml.context.text_location.x, ml.context.text_location.y);
-                let mut tips = Vec::new();
-                for root in &ml.context.leader_roots {
-                    for line in &root.lines {
-                        if let Some(first) = line.points.first() {
-                            tips.push(xf(first.x, first.y));
-                        }
+                if let Some(ex) = crate::entity_geom::leader::extract_multileader(
+                    ml,
+                    &decode_ctx,
+                    1.0,
+                    |x, y| {
+                        let p = xf(x, y);
+                        (p[0], p[1])
+                    },
+                ) {
+                    let txt = ex.text.trim().to_string();
+                    let txy = ex.geom.content_at.unwrap_or_else(|| {
+                        ex.points.last().copied().unwrap_or([0.0, 0.0])
+                    });
+                    let mut tips: Vec<[f64; 2]> =
+                        ex.geom.arrowheads.iter().map(|a| a.tip).collect();
+                    if tips.is_empty() {
+                        tips.push(ex.points.first().copied().unwrap_or(txy));
                     }
+                    native_mleaders.push((handle, txt, txy, tips));
                 }
-                if tips.is_empty() {
-                    tips.push(txy);
-                }
-                native_mleaders.push((handle, txt, txy, tips));
             }
             EntityType::Dimension(_) => {
                 dim_handles.insert(handle);

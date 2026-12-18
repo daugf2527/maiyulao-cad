@@ -1,8 +1,8 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.daugf2527/maiyulao-cad",
-  "title": "Maiyulao CAD · Draw, Edit & Measure DWG/DXF",
-  "description": "Draw, edit and inspect DWG/DXF files. Measure areas, count blocks, audit and export vector PDFs.",
+  "title": "Maiyulao CAD — DWG/DXF Quantity Takeoff, Audit & Edit (No AutoCAD)",
+  "description": "DWG/DXF quantity takeoff, fake dimension audit & edit. AutoCAD alternative for viewing/takeoff.",
   "repository": {
     "url": "https://github.com/daugf2527/maiyulao-cad",
     "source": "github"
@@ -16,6 +16,16 @@
       "transport": {
         "type": "stdio"
       }
+    }
+  ],
+  "websiteUrl": "https://github.com/daugf2527/maiyulao-cad",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/assets/logo-400.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "400x400"
+      ]
     }
   ]
 }

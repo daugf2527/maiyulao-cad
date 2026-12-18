@@ -1,0 +1,708 @@
+//! Bit-level reader for native Tianzheng (`TCH_*`) binary object payloads.
+//!
+//! Tianzheng stores many values in a bit-packed three-stream DWG record. This module
+//! implements the small, deterministic subset needed to recover the object's string
+//! stream, property records, ciphertext numbers, and bit-double coordinate triples.
+
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone)]
+pub struct TchStringEntry {
+    pub start_bit: i64,
+    pub end_bit: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TchStringStream {
+    pub start_bit: i64,
+    pub end_bit: i64,
+    pub entries: Vec<TchStringEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TchPointTriple {
+    pub start_bit: i64,
+    pub end_bit: i64,
+    pub values: [f64; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TchPoint {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub start_bit: i64,
+    pub end_bit: i64,
+    pub order: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TchBinaryPayload {
+    pub stream: Option<TchStringStream>,
+    pub properties: BTreeMap<String, Option<String>>,
+    pub text_items: Vec<String>,
+    pub point_triples: Vec<TchPointTriple>,
+}
+
+#[inline]
+fn peek_bits(data: &[u8], pos: i64, count: usize) -> Option<u64> {
+    if pos < 0 || count > 64 || pos + count as i64 > data.len() as i64 * 8 {
+        return None;
+    }
+    if count == 0 {
+        return Some(0);
+    }
+    let byte_pos = (pos >> 3) as usize;
+    let shift = (pos & 7) as usize;
+    let nbytes = (shift + count).div_ceil(8);
+    let mut acc: u128 = 0;
+    for idx in 0..nbytes {
+        acc = (acc << 8) | data.get(byte_pos + idx).copied().unwrap_or(0) as u128;
+    }
+    let right = nbytes * 8 - shift - count;
+    let mask = if count == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << count) - 1
+    };
+    Some(((acc >> right) & mask) as u64)
+}
+
+#[derive(Debug, Clone)]
+pub struct TchBitReader<'a> {
+    data: &'a [u8],
+    pub position: i64,
+}
+
+impl<'a> TchBitReader<'a> {
+    pub fn new(data: &'a [u8], position: i64) -> Self {
+        Self { data, position }
+    }
+
+    pub fn length_bits(&self) -> i64 {
+        self.data.len() as i64 * 8
+    }
+
+    pub fn read_bits(&mut self, count: usize) -> Option<u64> {
+        let value = peek_bits(self.data, self.position, count)?;
+        self.position += count as i64;
+        Some(value)
+    }
+
+    pub fn read_bit(&mut self) -> Option<bool> {
+        Some(self.read_bits(1)? != 0)
+    }
+
+    /// DWG `BitShort`: two selector bits, then zero/one/two bytes or the sentinel 256.
+    pub fn read_bit_short(&mut self) -> Option<i64> {
+        match self.read_bits(2)? {
+            0 => Some(self.read_u16_le()? as i64),
+            1 => Some(self.read_bits(8)? as i64),
+            2 => Some(0),
+            _ => Some(256),
+        }
+    }
+
+    /// Read two byte-sized bit fields as a little-endian unsigned short.
+    pub fn read_u16_le(&mut self) -> Option<u16> {
+        let lo = self.read_bits(8)? as u16;
+        let hi = self.read_bits(8)? as u16;
+        Some(lo | (hi << 8))
+    }
+
+    /// Read eight byte-sized bit fields as an IEEE-754 little-endian double.
+    pub fn read_raw_double(&mut self) -> Option<f64> {
+        let mut bytes = [0u8; 8];
+        for byte in &mut bytes {
+            *byte = self.read_bits(8)? as u8;
+        }
+        Some(f64::from_le_bytes(bytes))
+    }
+
+    /// DWG `BitDouble`: selector 0 means a full double follows, 1 means 1.0,
+    /// and the remaining selectors mean 0.0.
+    pub fn read_bit_double(&mut self) -> Option<f64> {
+        match self.read_bits(2)? {
+            0 => self.read_raw_double(),
+            1 => Some(1.0),
+            _ => Some(0.0),
+        }
+    }
+
+    /// Read a DWG variable-width UTF-16LE string as used in Tianzheng streams.
+    pub fn read_utf16_string(&mut self) -> Option<String> {
+        let len = self.read_bit_short()?;
+        if len <= 0 || len > 4096 {
+            return Some(String::new());
+        }
+        let mut units = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let lo = self.read_bits(8)? as u16;
+            let hi = self.read_bits(8)? as u16;
+            units.push(lo | (hi << 8));
+        }
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+fn fills_stream(data: &[u8], start: i64, end: i64) -> bool {
+    let mut reader = TchBitReader::new(data, start);
+    while reader.position < end {
+        let Some(len) = reader.read_bit_short() else {
+            return false;
+        };
+        if !(0..=2048).contains(&len) {
+            return false;
+        }
+        let next = reader.position + len * 16;
+        if next > end {
+            return false;
+        }
+        reader = TchBitReader::new(data, next);
+    }
+    reader.position == end
+}
+
+/// Find the start and end of the object's string stream. The end is located by
+/// searching backwards from the handle section (or record end for a detached payload)
+/// for the stream-present flag and modular stream size, then verifying that the
+/// strings fill the candidate span exactly.
+pub fn find_string_stream(data: &[u8], handle_offset: i64) -> Option<(i64, i64)> {
+    let bits = data.len() as i64 * 8;
+    if handle_offset <= 0 {
+        return None;
+    }
+    let mut endbit = handle_offset.min(bits - 1);
+    while endbit > handle_offset - 4096 && endbit > 32 {
+        let mut probe = TchBitReader::new(data, endbit);
+        if probe.read_bit() == Some(true) {
+            let mut size_at = endbit - 16;
+            if size_at >= 0 {
+                let Some(raw_size) = TchBitReader::new(data, size_at).read_u16_le() else {
+                    endbit -= 1;
+                    continue;
+                };
+                let mut size = raw_size as i64;
+                if size & 0x8000 != 0 {
+                    let hi = size_at - 16;
+                    if hi < 0 {
+                        endbit -= 1;
+                        continue;
+                    }
+                    let Some(hi_size) = TchBitReader::new(data, hi).read_u16_le() else {
+                        endbit -= 1;
+                        continue;
+                    };
+                    size = (size & 0x7fff) | ((hi_size as i64) << 15);
+                    size_at = hi;
+                }
+                let start = size_at - size;
+                if start >= 0 && start < size_at && fills_stream(data, start, size_at) {
+                    return Some((start, size_at));
+                }
+            }
+        }
+        endbit -= 1;
+    }
+    None
+}
+
+pub fn read_string_stream(data: &[u8]) -> Option<TchStringStream> {
+    let (start, end) = find_string_stream(data, data.len() as i64 * 8)?;
+    let mut entries = Vec::new();
+    let mut reader = TchBitReader::new(data, start);
+    while reader.position < end {
+        let entry_start = reader.position;
+        let text = reader.read_utf16_string()?;
+        entries.push(TchStringEntry {
+            start_bit: entry_start,
+            end_bit: reader.position,
+            text,
+        });
+    }
+    Some(TchStringStream {
+        start_bit: start,
+        end_bit: end,
+        entries,
+    })
+}
+
+pub fn is_ciphertext(value: &str) -> bool {
+    value.len() >= 2 && value.len() % 2 == 0 && value.chars().all(|c| (c as u32) & 0xff >= 0xc0)
+}
+
+/// Decode Tianzheng's pair-encoded decimal text. The two sentinel characters at
+/// decoded indices 0 and 2 are discarded, matching `TgDataEncrypt::TDReadDouble`.
+pub fn decode_cipher(value: &str, xor: u8) -> Option<String> {
+    if !is_ciphertext(value) {
+        return None;
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut decoded = String::new();
+    for pair in chars.chunks_exact(2) {
+        let a = ((pair[0] as u32) & 0xff) as i64 - 0xdf;
+        let b = ((pair[1] as u32) & 0xff) as i64 - 0xdf;
+        if !(0..=25).contains(&a) || !(0..=25).contains(&b) {
+            return None;
+        }
+        let v = ((a * 26 + b) as u8) ^ xor;
+        decoded.push(v as char);
+    }
+    let out: Vec<char> = decoded.chars().collect();
+    if out.len() < 4 {
+        return out.get(1).map(|c| c.to_string());
+    }
+    let mut result = String::new();
+    result.push(out[1]);
+    result.extend(out.iter().skip(3));
+    Some(result)
+}
+
+pub fn decode_cipher_number(value: &str, xor: u8) -> Option<f64> {
+    decode_cipher(value, xor)?.parse::<f64>().ok()
+}
+
+fn is_typed_field_descriptor(value: &str) -> bool {
+    if !value.starts_with("T20") || value.len() < 5 {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 3usize;
+    if bytes.get(i) == Some(&b'V') {
+        i += 1;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    matches!(bytes.get(i), Some(b'b' | b'd' | b's' | b'u')) && i + 1 < bytes.len()
+}
+
+fn is_property_name(value: &str) -> bool {
+    if is_typed_field_descriptor(value) {
+        return true;
+    }
+    if value.len() < 3 {
+        return false;
+    }
+    let mut has_letter = false;
+    let mut has_digit = false;
+    let mut has_underscore = false;
+    for c in value.chars() {
+        if c.is_ascii_lowercase() {
+            return false;
+        } else if c.is_ascii_uppercase() {
+            has_letter = true;
+        } else if c.is_ascii_digit() {
+            has_digit = true;
+        } else if c == '_' {
+            has_underscore = true;
+        } else {
+            return false;
+        }
+    }
+    has_letter && (!has_digit || has_underscore)
+}
+
+fn is_guid(value: &str) -> bool {
+    value.len() == 38 && value.starts_with('{') && value.ends_with('}')
+}
+
+fn text_charset_core(value: &str) -> Option<usize> {
+    let mut core = 0usize;
+    for c in value.chars() {
+        let o = c as u32;
+        let allowed = (0x20..=0x7e).contains(&o)
+            || matches!(c, '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+            || (0x4e00..=0x9fff).contains(&o)
+            || (0x3000..=0x303f).contains(&o)
+            || (0xff00..=0xffef).contains(&o)
+            || matches!(
+                o,
+                0x2011
+                    | 0x2013
+                    | 0x2014
+                    | 0x2018
+                    | 0x2019
+                    | 0x201c
+                    | 0x201d
+                    | 0x2026
+                    | 0xb0
+                    | 0xd7
+                    | 0xb1
+            );
+        if !allowed {
+            return None;
+        }
+        if c.is_alphanumeric() {
+            core += 1;
+        }
+    }
+    Some(core)
+}
+
+pub fn is_text_content(value: &str) -> bool {
+    if value.len() < 2 || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
+        return false;
+    }
+    if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") || is_property_name(value) {
+        return false;
+    }
+    text_charset_core(value).is_some_and(|core| core >= 2)
+}
+
+/// Text after the sparse property map is in the object's payload tail rather than
+/// the key/value section. In that position uppercase words and one-character labels
+/// are valid annotation text, even though the same shape before the map would be a
+/// property name.
+fn is_payload_tail_text(value: &str) -> bool {
+    if value.is_empty() || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
+        return false;
+    }
+    if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") {
+        return false;
+    }
+    text_charset_core(value).is_some_and(|core| core >= 1)
+}
+
+/// Parse sparse Tianzheng property records from decoded stream entries. Numeric
+/// descriptor values live outside the string stream, so those keys are retained with
+/// `None` rather than being paired incorrectly with the next record name.
+pub fn parse_properties(entries: &[TchStringEntry]) -> BTreeMap<String, Option<String>> {
+    let mut out = BTreeMap::new();
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let entry = entries[idx].text.trim();
+        idx += 1;
+        if entry.is_empty() || entry.starts_with("TDBXDATAMAP") || is_guid(entry) {
+            continue;
+        }
+        if !is_property_name(entry) {
+            continue;
+        }
+        let mut value = None;
+        if idx < entries.len() {
+            let next = entries[idx].text.trim();
+            if !next.is_empty()
+                && !next.starts_with("TDBXDATAMAP")
+                && !is_guid(next)
+                && !is_property_name(next)
+                && !is_ciphertext(next)
+            {
+                value = Some(next.to_string());
+                idx += 1;
+            }
+        }
+        out.insert(entry.to_string(), value);
+    }
+    out
+}
+
+pub fn text_items(entries: &[TchStringEntry]) -> Vec<String> {
+    // In measured T8/T20 streams the property map is terminated by
+    // `TDBXDATAMAP_BLOCK_END_`; readable annotation payloads come after it. Keeping
+    // property values out of this list is as important as keeping short/uppercase
+    // payload text in it. Streams without that terminator fall back to the stricter
+    // lexical filter for compatibility with older payloads.
+    if let Some(start) = entries
+        .iter()
+        .rposition(|e| e.text.trim().starts_with("TDBXDATAMAP_BLOCK_END"))
+        .map(|idx| idx + 1)
+    {
+        entries[start..]
+            .iter()
+            .map(|e| e.text.trim())
+            .filter(|s| is_payload_tail_text(s))
+            .map(str::to_string)
+            .collect()
+    } else {
+        entries
+            .iter()
+            .map(|e| e.text.trim())
+            .filter(|s| is_text_content(s))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn plausible_horizontal(v: f64) -> bool {
+    v.is_finite() && v.abs() > 1.0 && v.abs() < 1.0e8
+}
+
+/// Scan every bit position for three consecutive `BitDouble` values. Tianzheng
+/// writes positions as compressed bit doubles rather than fixed-width doubles, so
+/// byte-aligned float scanning cannot find them. The caller decides the ordering
+/// (`xyz` or `yzx`) using class-specific knowledge and drawing-bounds evidence.
+pub fn scan_point_triples(data: &[u8]) -> Vec<TchPointTriple> {
+    scan_point_triples_before(data, data.len() as i64 * 8)
+}
+
+pub fn scan_point_triples_before(data: &[u8], limit_bits: i64) -> Vec<TchPointTriple> {
+    let mut out = Vec::new();
+    let bits = limit_bits.min(data.len() as i64 * 8);
+    for start in 0..bits.saturating_sub(8) {
+        let mut reader = TchBitReader::new(data, start);
+        let Some(a) = reader.read_bit_double() else {
+            continue;
+        };
+        if !plausible_horizontal(a) {
+            continue;
+        }
+        let Some(b) = reader.read_bit_double() else {
+            continue;
+        };
+        let Some(c) = reader.read_bit_double() else {
+            continue;
+        };
+        let plausible = [a, b, c].iter().all(|v| v.is_finite() && v.abs() < 1.0e8);
+        let horizontal_count = [a, b, c]
+            .iter()
+            .filter(|v| plausible_horizontal(**v))
+            .count();
+        let exact_zero_count = [a, b, c].iter().filter(|v| **v == 0.0).count();
+        // A stored plan position carries an exactly-zero Z encoded as a two-bit
+        // compressed BitDouble. Requiring that shape removes the much larger
+        // family of accidental triples produced by scanning strings one bit off.
+        if plausible && horizontal_count >= 2 && exact_zero_count > 0 {
+            out.push(TchPointTriple {
+                start_bit: start,
+                end_bit: reader.position,
+                values: [a, b, c],
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TchRawPoint {
+    pub x: f64,
+    pub y: f64,
+    pub start_bit: i64,
+    pub height_after: Option<f64>,
+}
+
+/// Scan for adjacent raw X/Y doubles. Some TArch classes (notably elevation
+/// markers in T20/T8 payloads) write a planar position as two full doubles rather
+/// than as compressed BitDouble triples. Requiring both adjacent values to be
+/// plausible horizontal coordinates is a strong shape check: misaligned windows
+/// almost always produce astronomical or denormal values.
+pub fn scan_raw_xy_positions_before(data: &[u8], limit_bits: i64) -> Vec<TchRawPoint> {
+    let mut out: Vec<TchRawPoint> = Vec::new();
+    let bits = limit_bits.min(data.len() as i64 * 8);
+    for start in 0..bits.saturating_sub(128) {
+        let Some(x) = TchBitReader::new(data, start).read_raw_double() else {
+            continue;
+        };
+        if !plausible_horizontal(x) {
+            continue;
+        }
+        let Some(y) = TchBitReader::new(data, start + 64).read_raw_double() else {
+            continue;
+        };
+        if !plausible_horizontal(y) {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|p| (p.x - x).abs() <= 1e-7 && (p.y - y).abs() <= 1e-7)
+        {
+            continue;
+        }
+        let height_after = TchBitReader::new(data, start + 128)
+            .read_bit_double()
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 10000.0);
+        out.push(TchRawPoint {
+            x,
+            y,
+            start_bit: start,
+            height_after,
+        });
+    }
+    out
+}
+
+/// Interpret triples in the two layouts observed in Tianzheng classes and retain
+/// only positions inside a padded drawing extent. `xyz` is `(x, y, z)`; `yzx` is
+/// `(y, z, x)`, the ordering documented for several ObjectARX filer point writes.
+pub fn points_from_triples(
+    triples: &[TchPointTriple],
+    bounds: Option<(f64, f64, f64, f64)>,
+    pad_ratio: f64,
+) -> Vec<TchPoint> {
+    let mut out = Vec::new();
+    for triple in triples {
+        let [a, b, c] = triple.values;
+        for (x, y, z, order) in [(a, b, c, "xyz"), (c, a, b, "yzx")] {
+            if !plausible_horizontal(x)
+                || !plausible_horizontal(y)
+                || !z.is_finite()
+                || z.abs() > 1.0e5
+            {
+                continue;
+            }
+            if let Some((xmin, ymin, xmax, ymax)) = bounds {
+                let pad = (xmax - xmin).max(ymax - ymin).max(1.0) * pad_ratio;
+                if x < xmin - pad || x > xmax + pad || y < ymin - pad || y > ymax + pad {
+                    continue;
+                }
+            }
+            let duplicate = out.iter().any(|p: &TchPoint| {
+                (p.x - x).abs() <= 1e-7 && (p.y - y).abs() <= 1e-7 && (p.z - z).abs() <= 1e-7
+            });
+            if !duplicate {
+                out.push(TchPoint {
+                    x,
+                    y,
+                    z,
+                    start_bit: triple.start_bit,
+                    end_bit: triple.end_bit,
+                    order,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Decode the stable, geometry-independent part of a raw Tianzheng object payload.
+pub fn decode_binary_payload(data: &[u8]) -> TchBinaryPayload {
+    let stream = read_string_stream(data);
+    let properties = stream
+        .as_ref()
+        .map(|s| parse_properties(&s.entries))
+        .unwrap_or_default();
+    let text_items = stream
+        .as_ref()
+        .map(|s| text_items(&s.entries))
+        .unwrap_or_default();
+    let scan_end = stream
+        .as_ref()
+        .map(|s| s.start_bit)
+        .unwrap_or(data.len() as i64 * 8);
+    let point_triples = scan_point_triples_before(data, scan_end);
+    TchBinaryPayload {
+        stream,
+        properties,
+        text_items,
+        point_triples,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bitreader_msb_order_and_bitshort() {
+        let data = [0b1010_0110u8, 0b0100_0000u8];
+        let mut r = TchBitReader::new(&data, 0);
+        assert_eq!(r.read_bits(3), Some(0b101));
+        assert_eq!(r.read_bits(5), Some(0b00110));
+        // Selector `01` means the next eight bits are the short value.
+        let data = [0b0100_0001u8, 0b1100_0000u8];
+        let mut r = TchBitReader::new(&data, 0);
+        assert_eq!(r.read_bit_short(), Some(7));
+
+        // Selector `00` is a little-endian short. Bit-stream bytes are still
+        // consumed MSB-first, so 0x2C followed by 0x01 decodes as 300.
+        let mut bits = Vec::new();
+        let mut push_bit = |bit: bool| bits.push(bit);
+        push_bit(false);
+        push_bit(false);
+        for byte in [0x2cu8, 0x01u8] {
+            for shift in (0..8).rev() {
+                push_bit((byte >> shift) & 1 != 0);
+            }
+        }
+        let mut data = vec![0u8; bits.len().div_ceil(8)];
+        for (idx, bit) in bits.into_iter().enumerate() {
+            if bit {
+                data[idx / 8] |= 0x80 >> (idx % 8);
+            }
+        }
+        let mut r = TchBitReader::new(&data, 0);
+        assert_eq!(r.read_bit_short(), Some(300));
+    }
+
+    #[test]
+    fn test_cipher_shape_and_decode_guard() {
+        assert!(!is_ciphertext("DN25"));
+        assert!(decode_cipher("DN25", 0x0a).is_none());
+    }
+
+    #[test]
+    fn test_property_name_shapes() {
+        assert!(is_property_name("PIPE_SYSTEM_NAME"));
+        assert!(is_property_name("T20V9_dRealDist2DimLine"));
+        assert!(!is_property_name("DN25"));
+        assert!(!is_property_name("消防"));
+    }
+
+    #[test]
+    fn test_payload_tail_text_keeps_short_uppercase_and_drops_properties() {
+        let entry = |text: &str| TchStringEntry {
+            start_bit: 0,
+            end_bit: 0,
+            text: text.to_string(),
+        };
+        let entries = vec![
+            entry("PIPE_SYSTEM_NAME"),
+            entry("消防"),
+            entry("TDBXDATAMAP_BLOCK_END_"),
+            entry("{209943AA-4212-4AFA-BB0C-AB88470D5E81}"),
+            entry("EXIT"),
+            entry("X"),
+        ];
+        assert_eq!(text_items(&entries), vec!["EXIT".to_string(), "X".to_string()]);
+        assert!(!text_items(&entries).iter().any(|s| s == "消防"));
+    }
+
+    #[test]
+    fn test_raw_xy_position_shape() {
+        struct W {
+            bytes: Vec<u8>,
+            bit: usize,
+        }
+        impl W {
+            fn bit(&mut self, value: bool) {
+                if self.bit % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                if value {
+                    let idx = self.bytes.len() - 1;
+                    self.bytes[idx] |= 1 << (7 - (self.bit % 8));
+                }
+                self.bit += 1;
+            }
+            fn raw_double(&mut self, value: f64) {
+                for byte in value.to_le_bytes() {
+                    for shift in (0..8).rev() {
+                        self.bit((byte >> shift) & 1 != 0);
+                    }
+                }
+            }
+        }
+        let mut w = W {
+            bytes: Vec::new(),
+            bit: 0,
+        };
+        for _ in 0..5 {
+            w.bit(false);
+        }
+        w.raw_double(460820.8650184506);
+        w.raw_double(3329033.0599951497);
+        w.bit(false);
+        w.bit(false);
+        w.raw_double(3.0);
+        let found = scan_raw_xy_positions_before(&w.bytes, w.bit as i64);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].start_bit, 5);
+        assert_eq!(found[0].height_after, Some(3.0));
+    }
+}

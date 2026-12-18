@@ -1,0 +1,305 @@
+//! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
+#![allow(clippy::all)]
+use super::*;
+
+pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    for st in doc.text_styles.iter() {
+        let font = if !st.font_file.trim().is_empty() {
+            st.font_file.trim().to_string()
+        } else if !st.big_font_file.trim().is_empty() {
+            st.big_font_file.trim().to_string()
+        } else {
+            st.true_type_font.trim().to_string()
+        };
+        map.insert(st.name.to_ascii_lowercase(), font);
+    }
+    map
+}
+
+pub(super) fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, style_name: &str) -> &'a str {
+    style_fonts
+        .get(&style_name.to_ascii_lowercase())
+        .map(|s| s.as_str())
+        .unwrap_or("")
+}
+
+pub(crate) fn viewport_model_to_paper_mat(vp: &Viewport) -> SceneMat2D {
+    SceneMat2D::projected(viewport_placement(vp))
+}
+
+/// Compose DCS once, before projecting block-local geometry to paper.
+pub(crate) fn viewport_placement(vp: &Viewport) -> Mat4 {
+    let scale = if vp.view_height.abs() > 1e-9 {
+        vp.height / vp.view_height
+    } else {
+        1.0
+    };
+    let camera = crate::rich_ir::explode_bridge::OrthoCamera3D::from_viewport(vp);
+    let [ux, uy, uz] = camera.right;
+    let [vx, vy, vz] = camera.up;
+    let dcs = Mat4([
+        ux, uy, uz, 0.,
+        vx, vy, vz, 0.,
+        0., 0., 1., 0.,
+        0., 0., 0., 1.,
+    ]);
+    let target = vp.view_target;
+    Mat4::translation(vp.center.x - scale * vp.view_center.x, vp.center.y - scale * vp.view_center.y, 0.)
+        .mul(&Mat4::scale(scale, scale, 1.))
+        .mul(&Mat4::rotation_z(-vp.twist_angle))
+        .mul(&dcs)
+        .mul(&Mat4::translation(-target.x, -target.y, -target.z))
+}
+
+pub(crate) fn is_renderable_ps_viewport(vp: &Viewport) -> bool {
+    vp.id >= 2
+        && vp.is_on()
+        && !vp.status.is_off
+        && !vp.off_screen
+        && vp.dxf_status.map_or(true, |s| s > 0)
+        && vp.width.is_finite()
+        && vp.height.is_finite()
+        && vp.view_height.is_finite()
+        && vp.width > 1e-6
+        && vp.height > 1e-6
+        && vp.view_height > 1e-6
+}
+
+/// Single canonical PaperSpace non-rectangular `VPCLIP` polygon extractor (delegating to
+/// `rich_ir::raster_vpclip::extract_viewport_clip_polygon` so `render`, `pdf`, `inspect`,
+/// `query`, `measure`, `loops`, `audit`, and `diff` share 100% identical clipping).
+#[inline]
+pub(crate) fn extract_vp_clip_polygon_paper(doc: &CadDocument, vp: &Viewport) -> Option<Vec<[f64; 2]>> {
+    crate::rich_ir::raster_vpclip::extract_viewport_clip_polygon(doc, vp)
+}
+
+pub(super) fn bbox_passes_vp_clip(bb: [f64; 4], vp_box: [f64; 4], clip: Option<&ActiveClip>) -> bool {
+    boxes_intersect(bb, vp_box) && clip.is_none_or(|c| c.passes_box(bb))
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveClip {
+    pub(super) ring: Arc<geo::LineString<f64>>,
+    pub(super) inverted: bool,
+}
+
+impl ActiveClip {
+    pub(crate) fn new(poly: Vec<[f64; 2]>, inverted: bool) -> Self {
+        Self::from_slice(&poly, inverted)
+    }
+
+    pub(super) fn from_slice(poly: &[[f64; 2]], inverted: bool) -> Self {
+        let mut ring: geo::LineString = poly.iter().copied().collect();
+        ring.close();
+        Self { ring: Arc::new(ring), inverted }
+    }
+
+    pub(crate) fn passes(&self, x: f64, y: f64) -> bool {
+        use geo::coordinate_position::{coord_pos_relative_to_ring, CoordPos};
+        let inside = self.ring.0.len() >= 4
+            && coord_pos_relative_to_ring(geo::Coord { x, y }, &self.ring) != CoordPos::Outside;
+        inside != self.inverted
+    }
+
+    pub(super) fn boundary_meets_box(&self, bbox: [f64; 4]) -> bool {
+        use geo::Intersects;
+        let rect = geo::Rect::new([bbox[0], bbox[1]], [bbox[2], bbox[3]]);
+        self.ring.lines().any(|line| rect.intersects(&line))
+    }
+
+    pub(crate) fn passes_box(&self, bbox: [f64; 4]) -> bool {
+        self.boundary_meets_box(bbox) || self.passes(bbox[0], bbox[1])
+    }
+
+    pub(super) fn contains_box(&self, bbox: [f64; 4]) -> bool {
+        // A box disjoint from the ring has a constant inside/outside classification.
+        !self.boundary_meets_box(bbox) && self.passes(bbox[0], bbox[1])
+    }
+
+    /// Filter `bbox` against this clip (returning `None` if disjoint / completely excluded by an
+    /// inverted clip) and clamp to the clip's finite AABB when non-inverted.
+    pub(crate) fn clamp_box(&self, bbox: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+        let arr = [bbox.0, bbox.1, bbox.2, bbox.3];
+        if !arr.iter().all(|v| v.is_finite()) || bbox.0 > bbox.2 || bbox.1 > bbox.3 || !self.passes_box(arr) {
+            return None;
+        }
+        if self.inverted {
+            return Some(bbox);
+        }
+        let mut cx0 = f64::INFINITY;
+        let mut cy0 = f64::INFINITY;
+        let mut cx1 = f64::NEG_INFINITY;
+        let mut cy1 = f64::NEG_INFINITY;
+        for c in &self.ring.0 {
+            if c.x.is_finite() && c.y.is_finite() {
+                cx0 = cx0.min(c.x);
+                cy0 = cy0.min(c.y);
+                cx1 = cx1.max(c.x);
+                cy1 = cy1.max(c.y);
+            }
+        }
+        let ix0 = bbox.0.max(cx0);
+        let iy0 = bbox.1.max(cy0);
+        let ix1 = bbox.2.min(cx1);
+        let iy1 = bbox.3.min(cy1);
+        (ix0 <= ix1 && iy0 <= iy1 && ix0.is_finite() && iy0.is_finite() && ix1.is_finite() && iy1.is_finite())
+            .then_some((ix0, iy0, ix1, iy1))
+    }
+
+    /// Exact 2D segment clipping across a chain of `ActiveClip`s (handling polygonal, rotated,
+    /// and inverted `XCLIP`s) returning the tight AABB of surviving sub-segments.
+    pub(crate) fn clip_segments_bbox(
+        clips: &[Self],
+        p0: (f64, f64),
+        p1: (f64, f64),
+    ) -> Option<(f64, f64, f64, f64)> {
+        if !p0.0.is_finite() || !p0.1.is_finite() || !p1.0.is_finite() || !p1.1.is_finite() {
+            return None;
+        }
+        if (p1.0 - p0.0).hypot(p1.1 - p0.1) <= 1e-12 {
+            return clips.iter().all(|c| c.passes(p0.0, p0.1)).then_some((p0.0, p0.1, p0.0, p0.1));
+        }
+        let mut segs: Vec<Vec<[f64; 2]>> = vec![vec![[p0.0, p0.1], [p1.0, p1.1]]];
+        for clip in clips {
+            if clip.ring.0.len() < 4 {
+                if !clip.inverted {
+                    return None;
+                }
+                continue;
+            }
+            let raw_ring: Vec<[f64; 2]> = clip.ring.0[..clip.ring.0.len() - 1]
+                .iter()
+                .map(|c| [c.x, c.y])
+                .collect();
+            let ccw = ccw_ring(&raw_ring);
+            let masks = [ccw.as_ref()];
+            let rule = ClipRule {
+                invert: clip.inverted,
+                boundary_included: true,
+            };
+            let mut next_segs = Vec::new();
+            for chain in segs {
+                let clipped = chain.clip_by_as::<i64>(&masks, FillRule::NonZero, rule);
+                for sub in clipped {
+                    if sub.len() >= 2 {
+                        next_segs.push(sub);
+                    }
+                }
+            }
+            if next_segs.is_empty() {
+                return None;
+            }
+            segs = next_segs;
+        }
+        let mut xmin = f64::INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        let mut any = false;
+        for chain in segs {
+            for [x, y] in chain {
+                if x.is_finite() && y.is_finite() {
+                    xmin = xmin.min(x);
+                    ymin = ymin.min(y);
+                    xmax = xmax.max(x);
+                    ymax = ymax.max(y);
+                    any = true;
+                }
+            }
+        }
+        (any && xmin <= xmax && ymin <= ymax).then_some((xmin, ymin, xmax, ymax))
+    }
+}
+
+/// Single shared annotative-scale visibility & full 2D affine placement-override evaluator
+/// consumed by `scene_ir`, `rich_ir`, and `inspect_engine`.
+///
+/// Returns `None` when the entity is annotative and hidden at `active_scale_name`; otherwise
+/// returns `Some(SceneMat2D)` encoding the full per-scale override transform (`override_location`,
+/// `override_rotation`, and `override_scale_factor`) around the entity's base anchor point.
+#[inline]
+pub fn evaluate_entity_annotative_mat2d(
+    doc: &CadDocument,
+    e: &EntityType,
+    active_scale_name: &str,
+) -> Option<SceneMat2D> {
+    let c: &EntityCommon = e.common();
+    if c.xdictionary_handle.is_none() {
+        return Some(SceneMat2D::identity());
+    }
+    let anno = cad_enablers::evaluate_annotative_visibility_and_transform(doc, c, active_scale_name);
+    if !anno.is_annotative {
+        return Some(SceneMat2D::identity());
+    }
+    if !anno.visible {
+        return None;
+    }
+    let base_info: Option<((f64, f64), f64, (f64, f64))> = match e {
+        EntityType::Text(t) => Some(((t.insertion_point.x, t.insertion_point.y), t.rotation, (1.0, 1.0))),
+        EntityType::MText(m) => Some(((m.insertion_point.x, m.insertion_point.y), m.rotation, (1.0, 1.0))),
+        other if cad_kernel::is_insert(other) => {
+            let ins = cad_kernel::as_insert(other).unwrap();
+            Some((
+                (ins.insert_point.x, ins.insert_point.y),
+                ins.rotation,
+                (ins.x_scale(), ins.y_scale()),
+            ))
+        }
+        _ => None,
+    };
+    let Some(((bx, by), base_rot, (base_sx, base_sy))) = base_info else {
+        return Some(SceneMat2D::identity());
+    };
+    let (tx_target, ty_target) = anno
+        .override_location
+        .filter(|loc| loc[0].is_finite() && loc[1].is_finite())
+        .map(|loc| (loc[0], loc[1]))
+        .unwrap_or((bx, by));
+    let d_rot = anno
+        .override_rotation
+        .filter(|r| r.is_finite())
+        .map(|r| r - base_rot)
+        .unwrap_or(0.0);
+    let (rsx, rsy) = anno
+        .override_scale_factor
+        .filter(|sf| sf[0].is_finite() && sf[1].is_finite() && sf[0].abs() > 1e-9 && sf[1].abs() > 1e-9)
+        .map(|sf| {
+            let sx = if base_sx.abs() > 1e-9 { sf[0] / base_sx } else { sf[0] };
+            let sy = if base_sy.abs() > 1e-9 { sf[1] / base_sy } else { sf[1] };
+            (sx, sy)
+        })
+        .unwrap_or((1.0, 1.0));
+    let has_shift = (tx_target - bx).abs() > 1e-9 || (ty_target - by).abs() > 1e-9;
+    let has_rot = d_rot.abs() > 1e-9;
+    let has_scale = (rsx - 1.0).abs() > 1e-9 || (rsy - 1.0).abs() > 1e-9;
+    if !has_shift && !has_rot && !has_scale {
+        return Some(SceneMat2D::identity());
+    }
+    let cr = d_rot.cos();
+    let sr = d_rot.sin();
+    // M = T(target) * R(d_rot) * S(rsx, rsy) * T(-base)
+    let a = cr * rsx;
+    let b = -sr * rsy;
+    let c_m = sr * rsx;
+    let d = cr * rsy;
+    Some(SceneMat2D {
+        a,
+        b,
+        c: c_m,
+        d,
+        tx: tx_target - (a * bx + b * by),
+        ty: ty_target - (c_m * bx + d * by),
+    })
+}
+
+/// Backward-compatible wrapper returning only the `(dx, dy)` translation component.
+#[inline]
+pub fn evaluate_entity_annotative_shift(
+    doc: &CadDocument,
+    e: &EntityType,
+    active_scale_name: &str,
+) -> Option<(f64, f64)> {
+    evaluate_entity_annotative_mat2d(doc, e, active_scale_name).map(|m| (m.tx, m.ty))
+}
+

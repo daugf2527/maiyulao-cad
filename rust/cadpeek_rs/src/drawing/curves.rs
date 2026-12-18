@@ -35,12 +35,27 @@ pub(super) fn spline(degree: i32, points: Vec<Point>) -> Result<EntityType, Stri
     )))
 }
 
+fn normalize_hatch_ring(raw: Vec<Point>) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(raw.len());
+    for pt in raw {
+        if out.last().copied() != Some(pt) {
+            out.push(pt);
+        }
+    }
+    while out.len() >= 2 && out.first() == out.last() {
+        out.pop();
+    }
+    out
+}
+
 pub(super) fn hatch(points: Vec<Point>, holes: Vec<Vec<Point>>) -> Result<EntityType, String> {
+    let points = normalize_hatch_ring(points);
+    let holes: Vec<Vec<Point>> = holes.into_iter().map(normalize_hatch_ring).collect();
     if holes.len() > 256
         || points.len() + holes.iter().map(Vec::len).sum::<usize>() > 4096
         || std::iter::once(&points)
             .chain(&holes)
-            .any(|r| r.len() < 3 || r.first() == r.last() || r.windows(2).any(|v| v[0] == v[1]))
+            .any(|r| r.len() < 3)
     {
         return Err("invalid hatch ring or too many vertices".into());
     }

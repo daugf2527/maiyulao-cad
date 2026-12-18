@@ -26,9 +26,21 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 - MCP: `resources/read` without a string `params.uri` now returns -32602 (Invalid params) instead of -32002. -32002 (Resource not found) is kept for a URI that matches no template, a target the template does not read and a missing file.
 - When `inspect` prunes a result to fit `budget_tokens`, the remaining keys now keep their original order; 11.3.1 could move the last key into the place of a pruned one.
 
-## [11.4.1] - 2026-12-17
+## [11.4.1] - 2026-12-18
 
-- Report unit conflicts in lengths-only measurement, report source widths for 2D polylines, and correct line-frame title-block labels, narrow MTEXT dates, and table-header row pairing.
+### Features & Engineering QA
+
+- **Native Tianzheng binary annotation decoding (`#106`)**: Decode bit-packed `TCH_TEXT` / `TCH_MTEXT` payloads, sparse property tables, compressed coordinate triples, superscript notation (`m^U2^U` → `m²`), and elevation markers directly via the `protocol` domain hook across `inspect`, `query`, and `render` without requiring ObjectARX or T3 conversion.
+- **Scale-adaptive dimension anchor & chain closure audit (`#53`)**: Add `dim_anchor_anomalies` (`anchor_snap_drift`, `anchor_orphaned`) and `dim_chain_anomalies` (`chain_gap`, `chain_overlap`) to `audit` (CLI & MCP parity with `max_anomalies` truncation and axis-grid enrichment).
+- **Truthful MCP tool annotations (`#112`)**: Emit MCP 2025-03-26 `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) for all 21 tools from the single `CommandSpec::to_mcp_tool_json` projection point.
+- **Structured `MULTILEADER` / `DIMENSION` / `HATCH` geometry (`#62`, `#63`, `#65`)**: Consolidate entity geometry extraction into `entity_geom/{leader,dimension,hatch}.rs`, eliminating phantom `[0,0]` bbox origins, exposing typed `*D` block graphics, and exporting classified `HATCH` boundary loops with consecutive duplicate ring-vertex normalization.
+- **Multi-sheet framing, fonts & split rendering (`#59`, `#67`, `#68`)**: Split tiled multi-sheet frame containers, support directory `-o` with `--format jpg|pdf` in `render --split-frames`, and expose configurable `font_file` / `bigfont_file` / `text_styles` in `annotate --create` alongside Linux user font directory scanning.
+
+### Bug Fixes, Scale & Release Infrastructure
+
+- **1M-entity flat drawing admission fix**: Charge the block-expansion estimator step budget (`MAX_ESTIMATOR_STEPS`) only inside unmemoized `block_cost` traversals so flat drawings with ≥250k top-level entities no longer saturate to `u64::MAX` and fail with bogus `ExpansionBudgetExceeded`.
+- **Measurement, query & title-block accuracy (`#72`, `#77`)**: Report unit conflicts in lengths-only measurement, preserve source widths for 2D polylines, honor `--offset` for ranked symbol matches, normalize MCP enum values, and improve line-frame title-block labels, narrow MTEXT dates, and table-header pairing.
+- **Architecture & release channels (`#78`, `#93`–`#98`, `#113`–`#115`)**: Split `scene_ir.rs` into cohesive submodules (`types`, `cache`, `viewport_anno`, `wipeout`, `query_engine`, `planar_cycles`, `area_engine`, `paperspace_measure`, `xclip`, `layer_table`, `mat2d`, `units_fonts`), add native `linux/amd64` + `linux/arm64` GHCR multi-arch Docker publishing, and automate Tier-B installer sync-back and MCP Registry publishing.
 
 ## [11.4.0] - 2026-12-17
 

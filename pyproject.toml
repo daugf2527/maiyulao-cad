@@ -5,14 +5,14 @@ build-backend = "maturin"
 [project]
 name = "maiyulao-cad"
 version = "11.4.1"
-description = "卖鱼佬看图王 (Maiyulao CAD) — Draw and edit DWG/DXF, Pure-Rust Scene-IR CAD (.dwg/.dxf) viewer, vector PDF/SVG exporter, closed-loop & engineering audit CLI/SDK/MCP."
+description = "Maiyulao CAD (卖鱼佬看图王) — DWG/DXF viewer, editor & quantity takeoff (BOM) MCP server: fake dimension audit, vector PDF/SVG export, pure Rust, no AutoCAD or ODA."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
     {name = "Maiyulao CAD Contributors"},
 ]
-keywords = ["cad", "dwg", "dxf", "pdf", "engineering", "ai-agent", "mcp", "rust"]
+keywords = ["dwg", "dxf", "cad", "dwg-viewer", "dxf-viewer", "cad-viewer", "dwg-editor", "autocad", "mcp", "model-context-protocol", "quantity-takeoff", "bom", "takeoff", "dimension-audit", "dwg-to-pdf", "claude-code", "cursor", "ai-agent"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
@@ -27,6 +27,7 @@ classifiers = [
     "Programming Language :: Rust",
     "Topic :: Multimedia :: Graphics :: Viewers",
     "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Visualization",
 ]
 dependencies = []
 

@@ -492,11 +492,17 @@ fn tools_list_with_output_schema_only_adds_output_schema() {
                 .as_object()
                 .unwrap_or_else(|| panic!("{profile:?} {name}: tool is an object"));
             let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            let mut base_keys: Vec<&str> = base
+                .as_object()
+                .unwrap_or_else(|| panic!("{profile:?} {name}: plain tool is an object"))
+                .keys()
+                .map(String::as_str)
+                .collect();
             if core.contains(name) {
+                base_keys.push("outputSchema");
                 assert_eq!(
-                    keys,
-                    ["name", "description", "inputSchema", "outputSchema"],
-                    "{profile:?} {name}: outputSchema follows inputSchema"
+                    keys, base_keys,
+                    "{profile:?} {name}: outputSchema is appended after the plain keys"
                 );
                 assert_eq!(
                     obj.get("outputSchema"),
@@ -505,8 +511,7 @@ fn tools_list_with_output_schema_only_adds_output_schema() {
                 );
             } else {
                 assert_eq!(
-                    keys,
-                    ["name", "description", "inputSchema"],
+                    keys, base_keys,
                     "{profile:?} {name}: non-core tools carry no outputSchema"
                 );
             }

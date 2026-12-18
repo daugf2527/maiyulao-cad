@@ -627,3 +627,123 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish --allow-dirty
+
+  # --- Channel auto-sync (2026-12-18) -------------------------------------
+  # Problem: publish-github-release / publish-npm run --sync-release-sha256
+  # inside the runner, but the Tier-B result (Formula, install.sh/.ps1,
+  # npm postinstall hashes, server.json mcpb link) was never committed back,
+  # so main kept pointing at the previous release and every downstream
+  # channel (Homebrew tap, MCP Registry, ...) went stale. The three jobs
+  # below close that loop: sync-back -> MCP Registry -> winget.
+
+  sync-back:
+    name: Sync Tier-B installers back to main
+    needs: [publish-github-release]
+    if: ${{ !inputs.python_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Sync Tier-B files from the published release checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release download "$TAG" -p SHA256SUMS.txt --clobber
+          python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "${TAG#v}"
+          rm -f SHA256SUMS.txt
+      - name: Commit and push if Tier-B changed (warn, never fail the release)
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if git diff --quiet; then
+            echo "Tier-B already matches $TAG; nothing to sync back."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/maiyulao-cad.rb install.sh install.ps1 npm/scripts/postinstall.js server.json
+          git commit -m "chore: sync Tier-B installers to $TAG [skip ci]"
+          # main may have moved since checkout; rebase once, then push.
+          # A failed push must not fail the release: warn and leave it to a human.
+          if ! git pull --rebase origin main; then
+            echo "::warning::sync-back rebase onto main failed; Tier-B sync for $TAG needs a manual commit."
+            exit 0
+          fi
+          if ! git push origin HEAD:main; then
+            echo "::warning::sync-back push to main failed (branch protection?); Tier-B sync for $TAG needs a manual commit."
+            exit 0
+          fi
+          echo "Tier-B installers synced to $TAG on main."
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry (after sync-back)
+    needs: [publish-github-release, sync-back]
+    if: ${{ !inputs.python_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Check out main (not the tag) so server.json includes the sync-back
+      # commit: top-level version and the mcpb package link must agree.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Gate on server.json version matching the release tag
+        id: gate
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SERVER_VERSION="$(jq -r .version server.json)"
+          if [ "$SERVER_VERSION" != "${TAG#v}" ]; then
+            echo "::notice::server.json version $SERVER_VERSION != release $TAG; skipping MCP Registry publish (main has moved past this release)."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install and verify mcp-publisher (SHA-256 pinned)
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        run: |
+          ARCHIVE="/tmp/mcp-publisher_linux_amd64.tar.gz"
+          EXPECTED_SHA256="6755b59d59dd0504b130b5d77bbbd7f21ba00f403d6cad035d478b64548a5bad"
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/download/v1.8.24/mcp-publisher_linux_amd64.tar.gz \
+            -o "$ARCHIVE"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$ARCHIVE" | sha256sum -c -
+          sudo tar -xzf "$ARCHIVE" -C /usr/local/bin mcp-publisher
+          rm -f "$ARCHIVE"
+          mcp-publisher --version
+      - name: Validate server.json
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        run: mcp-publisher validate
+      - name: Login via GitHub OIDC and publish
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        run: |
+          mcp-publisher login github-oidc
+          mcp-publisher publish
+
+  publish-winget:
+    name: Submit winget update PR
+    needs: [publish-github-release]
+    # Disabled by default: enable only after the first winget-pkgs PR
+    # (microsoft/winget-pkgs#508056) is merged. Requires a PAT secret
+    # WINGET_TOKEN with public_repo scope on the maintainer account (the
+    # winget-pkgs fork lives there), then set repo variable
+    # ENABLE_WINGET_RELEASE=true. Each release then auto-opens the update PR.
+    if: ${{ vars.ENABLE_WINGET_RELEASE == 'true' && !inputs.python_only }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: daugf2527.MaiyulaoCAD
+          installers-regex: 'maiyulao-cad-v.*-windows-x86_64\.zip$'
+          release-tag: ${{ inputs.tag || github.ref_name }}
+          token: ${{ secrets.WINGET_TOKEN }}

@@ -15,7 +15,7 @@ COPY rust/cadpeek_rs /src/rust/cadpeek_rs
 COPY rust/crates /src/rust/crates
 
 WORKDIR /src/rust/cadpeek_rs
-RUN cargo build --release --no-default-features --features cli --bin maiyulao-cad \
+RUN cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad \
     && strip target/release/maiyulao-cad
 
 FROM debian:bookworm-slim AS runtime
