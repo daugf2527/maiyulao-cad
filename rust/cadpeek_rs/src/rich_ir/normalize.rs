@@ -1908,11 +1908,11 @@ impl<'a> RichBuildCtx<'a> {
                 emitted = true;
                 first_emitted = true;
             }
-            // T20 multileader callouts also carry their leader polyline in the
-            // payload (contiguous raw y,x vertex run, drawing-local coordinates).
-            // Draw it under the text so the annotation reads as a leadered label
-            // rather than floating text.
-            if dec.dxf_class.eq_ignore_ascii_case("TCH_MULTILEADER") && dec.points.len() >= 2 {
+            // Text-like custom entities can also carry a connector polyline in
+            // their decoded point sequence (callout leaders). Draw it under the
+            // text so the annotation reads as a leadered label rather than
+            // floating text.
+            if dec.points.len() >= 2 {
                 let pts: Vec<[f64; 2]> = dec
                     .points
                     .iter()

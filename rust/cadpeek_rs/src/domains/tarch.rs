@@ -364,27 +364,6 @@ fn decode_text_height(
     stream_start: Option<i64>,
 ) -> Option<f64> {
     let up = class_name.to_ascii_uppercase();
-    if up == "TCH_MULTILEADER" {
-        // T20 multileader field layout validated on 21/21 samples of a real T20 v9
-        // drawing: the paper text height sits exactly 278 bits before the insertion
-        // point triple (consistently 3.0 in the reference drawing). The value is the
-        // final height in drawing units — model-site annotations in the reference
-        // drawing measure the same order of magnitude (2.0-3.0 units) — so unlike
-        // TCH_TEXT no annotation-scale multiplication applies.
-        let bit = point.start_bit - 278;
-        if bit < 0 {
-            return None;
-        }
-        let paper_height = read_bit_double_at(raw, bit)?;
-        // The height is in final drawing units, so its magnitude scales with the
-        // drawing's print scale: a 3mm paper label in a 1:1000 millimetre drawing
-        // is 3000 units. The generous range still rejects bit-misaligned garbage
-        // (typically denormal or astronomical) without dropping real annotations.
-        if !paper_height.is_finite() || !(0.05..=10000.0).contains(&paper_height) {
-            return None;
-        }
-        return Some(paper_height);
-    }
     if !(up == "TCH_TEXT" || up == "TCH_MTEXT") {
         return None;
     }
@@ -496,42 +475,6 @@ pub fn decode_binary_tarch_fields(
                     let floor = max_mag * 1.0e-3;
                     large.retain(|p| p.x.abs().max(p.y.abs()) >= floor);
                 }
-                // Axis-swap artifact rejection: a bit-shifted overlap window can
-                // re-read the position's ordinates in swapped (y,x) order. Such a
-                // candidate is identified because swapping its ordinates back
-                // reproduces a compressed-triple read of the true position; a
-                // genuine position never matches its own swap (x != y in practice).
-                large.retain(|p| {
-                    !points.iter().any(|c| {
-                        c.x != 0.0
-                            && c.y != 0.0
-                            && (c.x - p.y).abs() < 1.0
-                            && (c.y - p.x).abs() < 1.0
-                            && (p.x - p.y).abs() > 1.0
-                    })
-                });
-                // Cross-validate against the compressed-triple overlap reads:
-                // both scans read the same native storage, so the true position
-                // agrees within sub-millimetre tolerance (validated: 0.2mm on
-                // every agreeing sample). Axis-swapped overlap artifacts (a
-                // shifted bit window re-reading the ordinates in swapped order)
-                // never agree with any compressed read, while the correct
-                // candidate does — prefer the last corroborated candidate.
-                // Where the compressed scan only hits format constants (the
-                // 48236554/8834 fake anchors) no candidate is corroborated and
-                // the last large candidate still wins.
-                let corroborated: Vec<_> = large
-                    .iter()
-                    .filter(|p| {
-                        points.iter().any(|c| {
-                            (c.x - p.x).abs() < 1.0 && (c.y - p.y).abs() < 1.0
-                        })
-                    })
-                    .copied()
-                    .collect();
-                if let Some(p) = corroborated.last() {
-                    return Some((*p, true));
-                }
                 large.last().map(|p| (*p, false))
             },
         );
@@ -543,20 +486,8 @@ pub fn decode_binary_tarch_fields(
     // overlap misreads of that same storage or of format constants — the
     // constant 8834/149024 fields decode into fake anchors — so the validated
     // raw candidate wins whenever both exist.
-    // A compressed triple with an exactly-zero ordinate is a format-constant
-    // misread (the firewater 48236554/0.0 fake anchor), never a real position;
-    // genuine positions in these site drawings have both ordinates non-zero.
-    let valid_comp = points
-        .iter()
-        .find(|c| c.x != 0.0 && c.y != 0.0)
-        .map(|p| [p.x, p.y]);
-    // When the raw candidate lacks compressed corroboration it may be an
-    // axis-swapped overlap artifact (observed: a (y,x) window elected over the
-    // correct (x,y) position). A valid compressed read independent of the raw
-    // scan is the safer position in that case; raw-first otherwise.
     let first = raw_ml_point
         .map(|p| [p.x, p.y])
-        .or(valid_comp)
         .or_else(|| points.first().map(|p| [p.x, p.y]))
         .or_else(|| raw_elevation_point.map(|p| [p.x, p.y]));
     let second = points.get(1).map(|p| [p.x, p.y]);
@@ -1144,15 +1075,29 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
         raw: &cad_plugin_api::CustomEntityRawView,
     ) -> cad_plugin_api::EnablerOutput {
         use cad_plugin_api::{CanonicalPrimitiveDto, EnablerOutput};
-        if raw.raw_bytes.is_empty() {
-            return EnablerOutput {
-                warnings: vec!["tarch entity carries no binary payload".to_string()],
-                ..Default::default()
-            };
-        }
-        let Some(decoded) =
-            decode_binary_tarch_fields(&raw.dxf_name, &raw.raw_bytes, None, 1.0)
-        else {
+        let dim_scale = raw.dim_scale.unwrap_or(1.0);
+        let decoded = if !raw.dxf_codes.is_empty() {
+            classify_tarch_class(&raw.dxf_name).and_then(|kind| {
+                crate::protocol::decode_from_dxf_codes(
+                    format!("{:X}", raw.handle),
+                    raw.dxf_name.clone(),
+                    kind,
+                    raw.layer.clone(),
+                    false,
+                    &raw.dxf_codes,
+                    1.0,
+                )
+            })
+        } else {
+            None
+        };
+        let decoded = decoded.or_else(|| {
+            if raw.raw_bytes.is_empty() {
+                return None;
+            }
+            decode_binary_tarch_fields(&raw.dxf_name, &raw.raw_bytes, raw.entity_mode, dim_scale)
+        });
+        let Some(mut decoded) = decoded else {
             return EnablerOutput {
                 warnings: vec![
                     "tarch payload has no readable string stream or properties".to_string()
@@ -1160,6 +1105,12 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
                 ..Default::default()
             };
         };
+        if decoded.handle.is_empty() {
+            decoded.handle = format!("{:X}", raw.handle);
+        }
+        if decoded.layer.is_empty() {
+            decoded.layer = raw.layer.clone();
+        }
         let mut primitives = Vec::new();
         let layer = if raw.layer.is_empty() {
             None
@@ -1231,6 +1182,11 @@ impl cad_plugin_api::CustomObjectEnabler for TarchEnabler {
                 "text_items".to_string(),
                 serde_json::json!(decoded.text_items),
             );
+        }
+        // The full rich decode rides along so kernel consumers hydrating from
+        // this output receive every field without a second dispatch path.
+        if let Ok(v) = serde_json::to_value(&decoded) {
+            semantic_props.insert("tarch_rich".to_string(), v);
         }
         let mut warnings = Vec::new();
         if decoded.experimental_heuristic {

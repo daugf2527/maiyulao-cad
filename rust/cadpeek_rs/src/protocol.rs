@@ -7,7 +7,7 @@
 use acadrust::entities::ExtendedEntityData;
 use acadrust::EntityType;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 // 1. Custom Proxy DXF Group-Code Geometry Decoder (TCH_* / TDb*)
 // ===========================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TarchEntityKind {
     Axis,
@@ -32,13 +32,14 @@ pub enum TarchEntityKind {
     Other,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TarchDecodedEntity {
     pub handle: String,
     pub dxf_class: String,
     pub kind: TarchEntityKind,
     pub layer: String,
     pub has_proxy_graphics: bool,
+    #[serde(skip)]
     pub decoded_from: &'static str,
     pub experimental_heuristic: bool,
     pub start: Option<[f64; 2]>,
@@ -103,43 +104,30 @@ pub(crate) fn register_custom_outline(f: OutlineFn) {
     let _ = CUSTOM_OUTLINE.set(f);
 }
 
-/// Optional domain-registered hook classifying proprietary custom entity class names into
-/// generic parametric geometry kinds without hardcoding vendor prefixes inside `protocol.rs`.
-pub type CustomClassClassifierFn = fn(&str) -> Option<TarchEntityKind>;
-
-static CUSTOM_CLASS_CLASSIFIER: std::sync::OnceLock<CustomClassClassifierFn> =
+/// The custom-object enabler registry through which every production decode
+/// dispatches. Kernel modules treat it as an opaque plugin-api facade; the
+/// concrete enabler set is registered once by the domain layer, so there is a
+/// single dispatch path and no parallel hook wiring.
+static ENABLER_REGISTRY: std::sync::OnceLock<cad_plugin_api::EnablerRegistry> =
     std::sync::OnceLock::new();
 
-pub fn register_custom_class_classifier(f: CustomClassClassifierFn) {
-    let _ = CUSTOM_CLASS_CLASSIFIER.set(f);
+pub fn register_enabler_registry(reg: cad_plugin_api::EnablerRegistry) {
+    let _ = ENABLER_REGISTRY.set(reg);
 }
 
-/// Optional domain-registered decoder for bit-packed binary custom-object payloads.
-/// Kept behind a hook so this kernel module does not import vertical-domain code.
-pub type CustomBinaryDecoderFn = fn(&EntityType, f64) -> Option<TarchDecodedEntity>;
-
-static CUSTOM_BINARY_DECODER: std::sync::OnceLock<CustomBinaryDecoderFn> =
-    std::sync::OnceLock::new();
-
-pub fn register_custom_binary_decoder(f: CustomBinaryDecoderFn) {
-    let _ = CUSTOM_BINARY_DECODER.set(f);
-}
-
-fn decode_custom_binary_via_hook(ent: &EntityType, dim_scale: f64) -> Option<TarchDecodedEntity> {
+fn enabler_registry() -> Option<&'static cad_plugin_api::EnablerRegistry> {
     if cad_kernel::domain_lexicons_disabled() {
         return None;
     }
     crate::ensure_domain_hooks_registered();
-    CUSTOM_BINARY_DECODER.get().and_then(|f| f(ent, dim_scale))
+    ENABLER_REGISTRY.get()
 }
 
-#[inline]
-pub fn classify_custom_class_via_hook(name: &str) -> Option<TarchEntityKind> {
-    if cad_kernel::domain_lexicons_disabled() {
-        return None;
-    }
-    crate::ensure_domain_hooks_registered();
-    CUSTOM_CLASS_CLASSIFIER.get().and_then(|f| f(name))
+/// Hydrate the rich kernel decode record an enabler embeds in its output under
+/// the `tarch_rich` semantic key.
+fn hydrate_rich_decode(out: &cad_plugin_api::EnablerOutput) -> Option<TarchDecodedEntity> {
+    let v = out.semantic_props.get("tarch_rich")?;
+    serde_json::from_value(v.clone()).ok()
 }
 
 fn parse_f64_code(codes: &[(i32, String)], target: i32) -> Option<f64> {
@@ -241,47 +229,52 @@ pub fn decode_single_tarch_dxf_entity_scaled(
     ent: &EntityType,
     dim_scale: f64,
 ) -> Option<TarchDecodedEntity> {
+    let reg = enabler_registry()?;
     let handle = format!("{:X}", ent.common().handle.value());
     let layer = ent.common().layer.clone();
-    match ent {
+    let (dxf_name, view) = match ent {
         EntityType::Unknown(u) => {
-            let kind = classify_custom_class_via_hook(&u.dxf_name)?;
-            if let Some(codes) = u.raw_dxf_codes.as_ref() {
-                if let Some(dec) = decode_from_dxf_codes(
-                    handle.clone(),
-                    u.dxf_name.clone(),
-                    kind,
-                    layer.clone(),
-                    false,
-                    codes,
-                    1.0,
-                ) {
-                    return Some(dec);
-                }
-            }
-            decode_custom_binary_via_hook(ent, dim_scale)
+            let view = cad_plugin_api::CustomEntityRawView {
+                handle: ent.common().handle.value(),
+                dxf_name: u.dxf_name.clone(),
+                cpp_class_name: String::new(),
+                layer,
+                raw_bytes: u.raw_dwg_data.clone().unwrap_or_default(),
+                dxf_codes: u.raw_dxf_codes.clone().unwrap_or_default(),
+                dim_scale: Some(dim_scale),
+                entity_mode: u.common.entity_mode,
+                ..Default::default()
+            };
+            (u.dxf_name.clone(), view)
         }
         EntityType::Extended(ext) => {
             let ExtendedEntityData::Proxy(p) = &ext.data else {
                 return None;
             };
-            let kind = classify_custom_class_via_hook(&p.dxf_subclass)?;
             let has_gfx = !p.graphics.records.is_empty() && p.graphics.bit_count > 0;
             if has_gfx || p.dxf_data.is_empty() {
                 return None;
             }
-            decode_from_dxf_codes(
-                handle,
-                p.dxf_subclass.clone(),
-                kind,
+            let view = cad_plugin_api::CustomEntityRawView {
+                handle: ent.common().handle.value(),
+                dxf_name: p.dxf_subclass.clone(),
+                cpp_class_name: String::new(),
                 layer,
-                false,
-                &p.dxf_data,
-                1.0,
-            )
+                dxf_codes: p.dxf_data.clone(),
+                dim_scale: Some(dim_scale),
+                entity_mode: ext.common.entity_mode,
+                ..Default::default()
+            };
+            (p.dxf_subclass.clone(), view)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let enabler = reg.lookup(&dxf_name, "")?;
+    let out = enabler.decode_entity(&view);
+    let mut dec = hydrate_rich_decode(&out)?;
+    dec.handle = handle;
+    dec.decoded_from = "enabler_registry";
+    Some(dec)
 }
 
 // ===========================================================================
