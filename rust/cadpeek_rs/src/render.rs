@@ -47,6 +47,16 @@ pub struct MissingGlyphsReport {
     pub unique_chars: usize,
     pub samples: Vec<String>,
     pub font_used: Option<String>,
+    /// Human-actionable remediation hint (install/pass a covering font).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
+    "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
+
+pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
+    format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
 }
 
 pub(crate) fn merge_missing_glyphs(
@@ -77,6 +87,7 @@ pub(crate) fn merge_missing_glyphs(
         unique_chars,
         samples,
         font_used,
+        remediation: Some(MISSING_GLYPHS_REMEDIATION.to_string()),
     })
 }
 
@@ -84,11 +95,22 @@ pub(crate) fn scan_ir_missing_glyphs(
     ir: &RichSceneIR,
     font: Option<&Font>,
     font_source: Option<&str>,
+    shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
 ) -> Option<MissingGlyphsReport> {
     let mut total_missing = 0usize;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(d) = prim {
+            // Text whose SHX font pair resolves in the registry renders as vector
+            // strokes independent of TTF coverage; counting it as missing would be
+            // a false positive.
+            if let Some(reg) = shx_reg {
+                let shx_backed = (!d.primary_font.is_empty() && reg.get(&d.primary_font).is_some())
+                    || (!d.big_font.is_empty() && reg.get(&d.big_font).is_some());
+                if shx_backed {
+                    continue;
+                }
+            }
             let text = &d.text;
             for ch in text.chars() {
                 if ch.is_whitespace() || ch.is_control() {
@@ -115,6 +137,7 @@ pub(crate) fn scan_ir_missing_glyphs(
         unique_chars,
         samples,
         font_used: font_source.map(String::from),
+        remediation: Some(MISSING_GLYPHS_REMEDIATION.to_string()),
     })
 }
 
@@ -3445,13 +3468,14 @@ pub(crate) fn render_file_with_labels_opts(
         &doc, path, &prepared, &opts, font_pair.as_ref().map(|(f, _)| f.as_ref()),
     );
     ir.check_text_layout()?;
-    let missing_glyphs = scan_ir_missing_glyphs(
-        &ir,
-        font_pair.as_ref().map(|(f, _)| f.as_ref()),
-        font_pair.as_ref().map(|(_, s)| s.as_str()),
-    );
     let font = font_pair.map(|(f, _)| f);
     let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let missing_glyphs = scan_ir_missing_glyphs(
+        &ir,
+        font.as_ref().map(|f| f.as_ref()),
+        font_source.as_deref(),
+        Some(shx_reg.as_ref()),
+    );
     let mut glyph_cache = HashMap::with_capacity(256);
     let mut emitter = RasterEmitter::new(
         &ir,
@@ -3552,6 +3576,9 @@ pub(crate) fn render_file_with_labels_opts(
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(missing_glyphs_degraded_reason(mg));
+    }
     let degraded = !degraded_reasons.is_empty();
     let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene_with_overwrite(
         path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg, allow_labels_overwrite,
