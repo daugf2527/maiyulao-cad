@@ -35,6 +35,7 @@ pub mod health_annotate;
 pub mod lazy_font;
 pub mod mcp_stdio;
 pub mod pdf_export;
+pub mod project_audit;
 pub mod protocol;
 mod presentation;
 pub mod render;

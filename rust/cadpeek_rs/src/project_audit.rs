@@ -1,0 +1,556 @@
+//! Project-level orchestration for `audit <dir>`, `audit <x.dst>` and `inspect <x.dst>`.
+//!
+//! Every member drawing goes through the same authoritative chain as single-file `inspect`
+//! (`FileVersion::read` -> `load_cad_doc` -> `unchanged` -> `with_request_version(inspect_doc_rs)`).
+//! Its drawing number comes only from title blocks enumerated per [`SheetKey`] (the active
+//! layout, model space, every paper layout, and each frame of a multi-frame active layout) or
+//! from the sheet set's `Number`; `cad_sidecar` only performs pure reductions on those facts.
+//! Member paths are reported relative to the audited directory or the `.dst` folder; sheet-set
+//! references outside that folder are never loaded and report `<outside>` / `<missing>`.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+use acadrust::CadDocument;
+use cad_sidecar::project_graph::FailedSheetFile;
+use cad_sidecar::{DrawingNoSource, ProjectGraph, SheetMeta, SheetRecord, SheetSummary};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::batch_frames::{self, FramesOutput};
+use crate::doc_identity::{normalize_closure_key, MISSING_KEY, OUTSIDE_KEY};
+use crate::{InspectOutput, TitleBlockInfo};
+
+/// Hard cap on `.dwg`/`.dxf`/`.dst` files discovered under an audited directory.
+pub(crate) const MAX_PROJECT_FILES: usize = 2_000;
+/// Directory levels below the audited root that are still walked.
+pub(crate) const MAX_PROJECT_DIR_DEPTH: usize = 32;
+
+const TITLE_BLOCK_ABSENT: &str = "title_block_absent";
+const TITLE_BLOCK_CONFLICT: &str = "title_block_conflict";
+const DIRECTORY_ERROR_PREFIX: &str = "Failed building ProjectGraph from directory: ";
+const DST_ERROR_PREFIX: &str = "Failed building ProjectGraph from .dst: ";
+
+/// One title-block location of a project member: the member's relative path, the layout
+/// name, and the frame index (`None` for the layout-level title block).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct SheetKey {
+    pub file: String,
+    pub layout: String,
+    pub frame_index: Option<usize>,
+}
+
+/// Trimmed title-block fields read at one [`SheetKey`]; empty strings are `None`.
+#[derive(Clone, Debug)]
+pub struct SheetTitleCandidate {
+    pub key: SheetKey,
+    pub drawing_no: Option<String>,
+    pub drawing_title: Option<String>,
+    pub scale: Option<String>,
+    pub project: Option<String>,
+    pub company: Option<String>,
+}
+
+impl SheetTitleCandidate {
+    fn from_title_block(key: SheetKey, tb: &TitleBlockInfo) -> Self {
+        Self {
+            key,
+            drawing_no: non_empty(&tb.drawing_no),
+            drawing_title: non_empty(&tb.drawing_title),
+            scale: non_empty(&tb.scale),
+            project: non_empty(&tb.project),
+            company: non_empty(&tb.company),
+        }
+    }
+}
+
+fn non_empty(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// A `.dst` sheet entry with a non-empty number or title; `file_key` is the sandbox-relative
+/// member path, [`OUTSIDE_KEY`] or [`MISSING_KEY`].
+#[derive(Clone, Debug)]
+pub(crate) struct DstSheet {
+    pub number: String,
+    pub title: String,
+    pub file_key: String,
+}
+
+/// Sheet entries of one `.dst` plus the loadable members inside the sandbox, as
+/// `(relative key, canonical path)` in sheet-set order.
+pub(crate) struct DstIndex {
+    pub sheets: Vec<DstSheet>,
+    pub members: Vec<(String, PathBuf)>,
+}
+
+/// Read a `.dst` and confine every referenced drawing to `sandbox_root` (a canonical path).
+/// References that are unresolved or do not exist map to [`MISSING_KEY`]; symbolic links and
+/// files outside the sandbox map to [`OUTSIDE_KEY`]. Neither is ever loaded.
+///
+/// The database is read through an absolute path: relative layout references are joined to
+/// the `.dst` folder, and a relative folder would lose leading `..` components there.
+pub(crate) fn read_dst_index(dst_path: &Path, sandbox_root: &Path) -> Result<DstIndex, String> {
+    let dst_abs = std::path::absolute(dst_path).map_err(|e| e.to_string())?;
+    let db = cad_standards::read_dst_database(&dst_abs).map_err(|e| e.to_string())?;
+    let mut index = DstIndex { sheets: Vec::new(), members: Vec::new() };
+    for sheet in db.sheets() {
+        let number = sheet.prop("Number").unwrap_or("").trim().to_owned();
+        let title = sheet.prop("Title").unwrap_or("").trim().to_owned();
+        let resolved = sheet.named("Layout").map(|r| db.resolve_file(r)).unwrap_or_default();
+        let file_key = match sandboxed_member(&resolved, sandbox_root) {
+            Ok((key, canonical)) => {
+                index.members.push((key.clone(), canonical));
+                key
+            }
+            Err(key) => key.to_owned(),
+        };
+        if !number.is_empty() || !title.is_empty() {
+            index.sheets.push(DstSheet { number, title, file_key });
+        }
+    }
+    Ok(index)
+}
+
+fn sandboxed_member(resolved: &str, sandbox_root: &Path) -> Result<(String, PathBuf), &'static str> {
+    if resolved.is_empty() {
+        return Err(MISSING_KEY);
+    }
+    let path = Path::new(resolved);
+    let canonical = path.canonicalize().map_err(|_| MISSING_KEY)?;
+    let is_link = std::fs::symlink_metadata(path).map_or(true, |m| m.file_type().is_symlink());
+    if is_link || !canonical.starts_with(sandbox_root) {
+        return Err(OUTSIDE_KEY);
+    }
+    if !canonical.is_file() {
+        return Err(MISSING_KEY);
+    }
+    let key = normalize_closure_key(&sandbox_root.to_string_lossy(), &canonical.to_string_lossy());
+    Ok((key, canonical))
+}
+
+/// Enumerate the title blocks of one loaded member: the active layout's, every paper
+/// layout's and model space's (an extra explicit `"Model"` inspect when the active layout is
+/// a paper layout), and each frame's matched title block when the active layout holds two or
+/// more frames. Layouts without a title block yield no candidate.
+pub(crate) fn member_title_candidates(
+    rel_path: &str,
+    file_str: &str,
+    doc: &CadDocument,
+    inspect: &InspectOutput,
+    frames: Option<&FramesOutput>,
+) -> Result<Vec<SheetTitleCandidate>, String> {
+    let mut out = Vec::new();
+    let mut push = |layout: &str, frame_index: Option<usize>, tb: Option<&TitleBlockInfo>| {
+        if let Some(tb) = tb {
+            let key = SheetKey { file: rel_path.to_owned(), layout: layout.to_owned(), frame_index };
+            out.push(SheetTitleCandidate::from_title_block(key, tb));
+        }
+    };
+    push(&inspect.active_layout, None, inspect.title_block.as_ref());
+    if inspect.raw_layout.eq_ignore_ascii_case("Model") {
+        for paper in &inspect.paper_layouts_summary {
+            push(&paper.name, None, paper.title_block.as_ref());
+        }
+    } else {
+        crate::cache_version::check_cancelled()?;
+        let model = crate::inspect_doc_rs(file_str, doc, inspect.probe.clone(), "Model", true)?;
+        push(&model.active_layout, None, model.title_block.as_ref());
+        for paper in model.paper_layouts_summary.iter().filter(|p| p.name != inspect.active_layout) {
+            push(&paper.name, None, paper.title_block.as_ref());
+        }
+    }
+    if let Some(frames) = frames.filter(|f| f.frames.len() >= 2) {
+        for (i, frame) in frames.frames.iter().enumerate() {
+            push(&frames.active_layout, Some(i), frame.matched_title_block.as_ref());
+        }
+    }
+    Ok(out)
+}
+
+enum DrawingNoPick<'a> {
+    Absent,
+    Unique(&'a SheetTitleCandidate),
+    Conflict,
+}
+
+/// `group` is sorted by key, so the first candidate carrying the unique value is the source.
+fn pick_drawing_no<'a>(group: &[&'a SheetTitleCandidate]) -> DrawingNoPick<'a> {
+    let distinct: BTreeSet<&str> = group.iter().filter_map(|c| c.drawing_no.as_deref()).collect();
+    match distinct.len() {
+        0 => DrawingNoPick::Absent,
+        1 => group
+            .iter()
+            .find(|c| c.drawing_no.is_some())
+            .map_or(DrawingNoPick::Absent, |c| DrawingNoPick::Unique(c)),
+        _ => DrawingNoPick::Conflict,
+    }
+}
+
+/// Resolve the authoritative sheet metadata of one member. The active layout's group (its
+/// layout-level title block and frames) decides first: one distinct drawing number is taken,
+/// several give `None` + `title_block_conflict`, none defers to the other layouts under the
+/// same rule; nothing at all gives `None` + `title_block_absent`. A non-empty `.dst` number
+/// (and title) overrides the title blocks.
+pub(crate) fn resolve_sheet_meta(
+    active_layout: &str,
+    candidates: &[SheetTitleCandidate],
+    dst: Option<&DstSheet>,
+) -> SheetMeta {
+    let mut sorted: Vec<&SheetTitleCandidate> = candidates.iter().collect();
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    let (primary, others): (Vec<_>, Vec<_>) =
+        sorted.into_iter().partition(|c| c.key.layout == active_layout);
+    let pick = match pick_drawing_no(&primary) {
+        DrawingNoPick::Absent => pick_drawing_no(&others),
+        decided => decided,
+    };
+    let (selected, drawing_no_reason) = match pick {
+        DrawingNoPick::Unique(c) => (Some(c), None),
+        DrawingNoPick::Conflict => (None, Some(TITLE_BLOCK_CONFLICT.to_owned())),
+        DrawingNoPick::Absent => (None, Some(TITLE_BLOCK_ABSENT.to_owned())),
+    };
+    let first_value = |field: fn(&SheetTitleCandidate) -> &Option<String>| {
+        selected
+            .and_then(|c| field(c).clone())
+            .or_else(|| primary.iter().chain(&others).find_map(|c| field(c).clone()))
+    };
+    let mut drawing_title = first_value(|c| &c.drawing_title);
+    let scale = first_value(|c| &c.scale);
+    let mut drawing_no = selected.and_then(|c| c.drawing_no.clone());
+    let mut drawing_no_source = selected.map(|c| DrawingNoSource {
+        kind: "title_block".to_owned(),
+        layout: Some(c.key.layout.clone()),
+        frame_index: c.key.frame_index,
+    });
+    let mut drawing_no_reason = drawing_no_reason;
+    if let Some(dst) = dst {
+        if !dst.number.is_empty() {
+            drawing_no = Some(dst.number.clone());
+            drawing_no_source =
+                Some(DrawingNoSource { kind: "sheet_set".to_owned(), layout: None, frame_index: None });
+            drawing_no_reason = None;
+        }
+        if !dst.title.is_empty() {
+            drawing_title = Some(dst.title.clone());
+        }
+    }
+    SheetMeta {
+        drawing_no,
+        drawing_no_reason,
+        drawing_no_source,
+        drawing_title,
+        scale,
+        ..SheetMeta::default()
+    }
+}
+
+/// Reduce one loaded member into a sidecar summary carrying its authoritative metadata.
+pub(crate) fn reduce_member(
+    rel_path: &str,
+    doc: &CadDocument,
+    active_layout: &str,
+    candidates: &[SheetTitleCandidate],
+    dst: Option<&DstSheet>,
+) -> SheetSummary {
+    crate::ensure_domain_hooks_registered();
+    let meta = resolve_sheet_meta(active_layout, candidates, dst);
+    SheetSummary::from_document_with_meta(rel_path, doc, &meta)
+}
+
+/// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
+pub(crate) fn audit_project_value(path: &Path) -> Result<Value, String> {
+    crate::ensure_domain_hooks_registered();
+    let graph = if path.is_dir() {
+        build_directory_project(path)?
+    } else if crate::v7_bridge::is_dst_path(path) {
+        build_sheet_set_project(path)?
+    } else {
+        return Err(format!(
+            "InvalidArgs: '{}' is neither a directory nor a .dst sheet set",
+            path.display()
+        ));
+    };
+    Ok(audit_root_value(graph))
+}
+
+/// The `project_graph` of `inspect <x.dst>`; identical to the one `audit <x.dst>` reports.
+pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectGraph, String> {
+    crate::ensure_domain_hooks_registered();
+    build_sheet_set_project(path)
+}
+
+fn audit_root_value(graph: ProjectGraph) -> Value {
+    json!({
+        "ok": true,
+        "mode": "project_graph",
+        "sheets_count": graph.sheets.len(),
+        "failed_files_count": graph.failed_files.len(),
+        "contradictions_count": graph.cross_sheet_contradictions.len(),
+        "dangling_callouts_count": graph.dangling_callout_refs.len(),
+        "degraded": graph.degraded,
+        "degraded_reasons": graph.degraded_reasons,
+        "project_graph": graph,
+    })
+}
+
+/// Keep cancellation errors verbatim so they stay classifiable; prefix everything else.
+fn prefixed(prefix: &str, err: String) -> String {
+    if err.starts_with("Cancelled:") {
+        err
+    } else {
+        format!("{prefix}{err}")
+    }
+}
+
+/// Sort by relative path and keep at most `cap` entries; returns whether any were dropped.
+fn cap_project_files(files: &mut Vec<(String, PathBuf)>, cap: usize) -> bool {
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let over = files.len() > cap;
+    files.truncate(cap);
+    over
+}
+
+fn build_directory_project(root: &Path) -> Result<ProjectGraph, String> {
+    let canon_root = root.canonicalize().map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
+    let found = batch_frames::discover_project_files(&root.to_string_lossy(), true, MAX_PROJECT_DIR_DEPTH)
+        .map_err(|e| prefixed(DIRECTORY_ERROR_PREFIX, e))?;
+    let mut listed = found.files;
+    listed.extend(found.dst_files);
+    let files_limited = cap_project_files(&mut listed, MAX_PROJECT_FILES);
+    let (dst_files, mut members): (Vec<_>, Vec<_>) =
+        listed.into_iter().partition(|(_, path)| crate::v7_bridge::is_dst_path(path));
+
+    let mut dst_sheets = Vec::new();
+    let mut seen: HashSet<PathBuf> = members.iter().filter_map(|(_, p)| p.canonicalize().ok()).collect();
+    for (rel, dst_path) in &dst_files {
+        crate::cache_version::check_cancelled()?;
+        let index = read_dst_index(dst_path, &canon_root).map_err(|e| {
+            format!("{DIRECTORY_ERROR_PREFIX}failed to parse .dst sheet set {rel}: {e}")
+        })?;
+        dst_sheets.extend(index.sheets);
+        for (key, canonical) in index.members {
+            if seen.insert(canonical.clone()) {
+                members.push((key, canonical));
+            }
+        }
+    }
+
+    let mut reasons = Vec::new();
+    if !found.skipped_dirs.is_empty() {
+        reasons.push(format!("skipped_unreadable_dirs({})", found.skipped_dirs.len()));
+    }
+    if files_limited {
+        reasons.push(format!("project_graph_limit_reached(files={MAX_PROJECT_FILES})"));
+    }
+    if found.depth_limited {
+        reasons.push(format!("project_graph_limit_reached(depth={MAX_PROJECT_DIR_DEPTH})"));
+    }
+    assemble_project(&members, &dst_sheets, reasons)
+}
+
+fn build_sheet_set_project(dst_path: &Path) -> Result<ProjectGraph, String> {
+    let parent = dst_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let sandbox = parent.canonicalize().map_err(|e| format!("{DST_ERROR_PREFIX}{e}"))?;
+    let index = read_dst_index(dst_path, &sandbox).map_err(|e| {
+        let name = dst_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        format!("{DST_ERROR_PREFIX}failed to parse .dst sheet set {name}: {e}")
+    })?;
+    let mut seen = HashSet::new();
+    let members: Vec<(String, PathBuf)> =
+        index.members.into_iter().filter(|(_, canonical)| seen.insert(canonical.clone())).collect();
+    assemble_project(&members, &index.sheets, Vec::new())
+}
+
+/// Read members one at a time (each document is dropped before the next is opened), then
+/// join the summaries with the sheet-set entries and append the degraded reasons in order:
+/// discovery reasons, `frame_detection_failed(N)`, `project_graph_failed_files(N)`.
+fn assemble_project(
+    members: &[(String, PathBuf)],
+    dst_sheets: &[DstSheet],
+    mut reasons: Vec<String>,
+) -> Result<ProjectGraph, String> {
+    let dst_by_key: BTreeMap<&str, &DstSheet> =
+        dst_sheets.iter().map(|s| (s.file_key.as_str(), s)).collect();
+    let mut summaries = Vec::new();
+    let mut failed = Vec::new();
+    let mut frame_errors = 0usize;
+    for (rel, path) in members {
+        crate::cache_version::check_cancelled()?;
+        match read_member(rel, path, dst_by_key.get(rel.as_str()).copied()) {
+            Ok((summary, frame_failed)) => {
+                summaries.push(summary);
+                frame_errors += usize::from(frame_failed);
+            }
+            Err(error) => failed.push(FailedSheetFile { file_path: rel.clone(), error }),
+        }
+    }
+    crate::cache_version::check_cancelled()?;
+
+    let dst_entries: Vec<SheetRecord> = dst_sheets
+        .iter()
+        .map(|s| SheetRecord::dst_entry(&s.number, &s.title, &s.file_key))
+        .collect();
+    let mut graph = ProjectGraph::from_summaries_with_dst(summaries, &dst_entries);
+    if frame_errors > 0 {
+        reasons.push(format!("frame_detection_failed({frame_errors})"));
+    }
+    if !failed.is_empty() {
+        reasons.push(format!("project_graph_failed_files({})", failed.len()));
+    }
+    if !reasons.is_empty() {
+        graph.degraded = true;
+        graph.degraded_reasons.extend(reasons);
+    }
+    graph.failed_files = failed;
+    Ok(graph)
+}
+
+/// Load, inspect and reduce one member; the boolean reports a frame-detection failure.
+/// Errors never contain the member's host path (it is replaced by `rel`).
+fn read_member(rel: &str, path: &Path, dst: Option<&DstSheet>) -> Result<(SheetSummary, bool), String> {
+    let file_str = path.to_string_lossy().into_owned();
+    let res = panic::catch_unwind(AssertUnwindSafe(|| -> Result<(SheetSummary, bool), String> {
+        crate::cache_version::check_cancelled()?;
+        let version = crate::cache_version::FileVersion::read(path, None)?;
+        let (doc, probe) = crate::load_cad_doc(path)?;
+        if !version.unchanged(path) {
+            return Err("InputChanged: drawing changed during request".into());
+        }
+        let inspect = crate::doc_loader::with_request_version(&file_str, version, || {
+            crate::inspect_doc_rs(&file_str, &doc, probe, "auto", true)
+        })?;
+        let frames = batch_frames::detect_frames_from_loaded(&file_str, &doc, &inspect, "auto", true);
+        let candidates = member_title_candidates(rel, &file_str, &doc, &inspect, frames.as_ref().ok())?;
+        crate::cache_version::check_cancelled()?;
+        let summary = reduce_member(rel, &doc, &inspect.active_layout, &candidates, dst);
+        let visible = inspect.visible_entities;
+        drop(inspect);
+        drop(doc);
+        crate::maybe_trim_heap(visible);
+        Ok((summary, frames.is_err()))
+    }));
+    match res {
+        Ok(result) => result.map_err(|e| e.replace(&file_str, rel)),
+        Err(_) => Err("Internal panic while parsing drawing".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(layout: &str, frame_index: Option<usize>, no: Option<&str>, title: Option<&str>) -> SheetTitleCandidate {
+        SheetTitleCandidate {
+            key: SheetKey { file: "a.dwg".into(), layout: layout.into(), frame_index },
+            drawing_no: no.map(str::to_owned),
+            drawing_title: title.map(str::to_owned),
+            scale: None,
+            project: None,
+            company: None,
+        }
+    }
+
+    fn source(meta: &SheetMeta) -> Option<(String, Option<String>, Option<usize>)> {
+        meta.drawing_no_source.as_ref().map(|s| (s.kind.clone(), s.layout.clone(), s.frame_index))
+    }
+
+    #[test]
+    fn unique_value_in_active_layout_is_taken_with_its_source() {
+        let cands = [
+            cand("Model", Some(1), Some("A-01"), None),
+            cand("Model", None, Some("A-01"), Some("Plan")),
+            cand("Sheet", None, Some("B-02"), None),
+        ];
+        let meta = resolve_sheet_meta("Model", &cands, None);
+        assert_eq!(meta.drawing_no.as_deref(), Some("A-01"));
+        assert_eq!(meta.drawing_no_reason, None);
+        assert_eq!(source(&meta), Some(("title_block".into(), Some("Model".into()), None)));
+        assert_eq!(meta.drawing_title.as_deref(), Some("Plan"));
+    }
+
+    #[test]
+    fn distinct_values_in_active_layout_conflict() {
+        let cands = [
+            cand("Model", Some(0), Some("A-01"), None),
+            cand("Model", Some(1), Some("A-02"), None),
+            cand("Sheet", None, Some("B-02"), None),
+        ];
+        let meta = resolve_sheet_meta("Model", &cands, None);
+        assert_eq!(meta.drawing_no, None);
+        assert_eq!(meta.drawing_no_reason.as_deref(), Some(TITLE_BLOCK_CONFLICT));
+        assert_eq!(meta.drawing_no_source, None);
+    }
+
+    #[test]
+    fn no_value_anywhere_is_absent() {
+        let cands = [cand("Model", None, None, Some("Plan"))];
+        let meta = resolve_sheet_meta("Model", &cands, None);
+        assert_eq!(meta.drawing_no, None);
+        assert_eq!(meta.drawing_no_reason.as_deref(), Some(TITLE_BLOCK_ABSENT));
+        assert_eq!(meta.drawing_title.as_deref(), Some("Plan"));
+        let meta = resolve_sheet_meta("Model", &[], None);
+        assert_eq!(meta.drawing_no_reason.as_deref(), Some(TITLE_BLOCK_ABSENT));
+        assert_eq!(meta.drawing_title, None);
+    }
+
+    #[test]
+    fn empty_active_layout_falls_back_to_other_layouts() {
+        let cands = [
+            cand("Model", None, None, None),
+            cand("ISO A3", None, Some("OFFICE_001"), Some("Office Layout")),
+        ];
+        let meta = resolve_sheet_meta("Model", &cands, None);
+        assert_eq!(meta.drawing_no.as_deref(), Some("OFFICE_001"));
+        assert_eq!(source(&meta), Some(("title_block".into(), Some("ISO A3".into()), None)));
+        assert_eq!(meta.drawing_title.as_deref(), Some("Office Layout"));
+
+        let conflicting = [cand("P1", None, Some("X-1"), None), cand("P2", None, Some("X-2"), None)];
+        let meta = resolve_sheet_meta("Model", &conflicting, None);
+        assert_eq!(meta.drawing_no_reason.as_deref(), Some(TITLE_BLOCK_CONFLICT));
+    }
+
+    #[test]
+    fn sheet_set_number_and_title_override_title_blocks() {
+        let cands = [
+            cand("Model", Some(0), Some("A-01"), None),
+            cand("Model", Some(1), Some("A-02"), Some("Plan")),
+        ];
+        let dst = DstSheet { number: "S-9".into(), title: "Set Title".into(), file_key: "a.dwg".into() };
+        let meta = resolve_sheet_meta("Model", &cands, Some(&dst));
+        assert_eq!(meta.drawing_no.as_deref(), Some("S-9"));
+        assert_eq!(meta.drawing_no_reason, None);
+        assert_eq!(source(&meta), Some(("sheet_set".into(), None, None)));
+        assert_eq!(meta.drawing_title.as_deref(), Some("Set Title"));
+
+        let untitled = DstSheet { number: String::new(), title: "Only Title".into(), file_key: "a.dwg".into() };
+        let meta = resolve_sheet_meta("Model", &[cand("Model", None, Some("A-01"), None)], Some(&untitled));
+        assert_eq!(meta.drawing_no.as_deref(), Some("A-01"));
+        assert_eq!(source(&meta), Some(("title_block".into(), Some("Model".into()), None)));
+        assert_eq!(meta.drawing_title.as_deref(), Some("Only Title"));
+    }
+
+    #[test]
+    fn cap_project_files_sorts_then_truncates() {
+        let mut files: Vec<(String, PathBuf)> =
+            ["c.dxf", "a.dxf", "b.dst"].iter().map(|n| (n.to_string(), PathBuf::from(n))).collect();
+        assert!(cap_project_files(&mut files, 2));
+        assert_eq!(files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["a.dxf", "b.dst"]);
+        assert!(!cap_project_files(&mut files, 2));
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn sheet_key_serializes_null_frame_index() {
+        let key = SheetKey { file: "a.dwg".into(), layout: "Model".into(), frame_index: None };
+        assert_eq!(
+            serde_json::to_value(&key).expect("serialize"),
+            json!({"file": "a.dwg", "layout": "Model", "frame_index": null})
+        );
+    }
+}

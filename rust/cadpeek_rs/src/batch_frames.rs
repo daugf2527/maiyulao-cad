@@ -3288,6 +3288,18 @@ fn should_skip_dir_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case("__pycache__")
 }
 
+/// Project-walk extensions: an optional directory depth limit and `.dst` collection. The
+/// default leaves the catalog and directory-search walks unchanged.
+#[derive(Default)]
+struct ProjectWalk {
+    /// Subdirectories whose own depth (1 directly under the root) reaches this are skipped.
+    max_depth: Option<usize>,
+    /// `Some` collects `.dst` sheet sets as `(rel, path)` pairs.
+    dst_files: Option<Vec<(String, PathBuf)>>,
+    /// Set when `max_depth` skipped at least one subdirectory.
+    depth_limited: bool,
+}
+
 fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
@@ -3295,6 +3307,7 @@ fn collect_cad_files_walk(
     exclude: Option<&Path>,
     out: &mut Vec<(String, PathBuf)>,
     skipped_dirs: &mut Vec<SkippedDirEntry>,
+    walk: &mut ProjectWalk,
 ) -> Result<(), String> {
     let entries = match fs::read_dir(cur) {
         Ok(rd) => rd,
@@ -3354,25 +3367,33 @@ fn collect_cad_files_walk(
                 if exclude.is_some_and(|dir| path.canonicalize().as_deref().ok() == Some(dir)) {
                     continue;
                 }
-                collect_cad_files_walk(root, &path, recursive, exclude, out, skipped_dirs)?;
+                let depth = path.strip_prefix(root).map_or(0, |rel| rel.components().count());
+                if walk.max_depth.is_some_and(|max| depth >= max) {
+                    walk.depth_limited = true;
+                    continue;
+                }
+                collect_cad_files_walk(root, &path, recursive, exclude, out, skipped_dirs, walk)?;
             }
             continue;
         }
         if !ft.is_file() || name_str.starts_with('.') {
             continue;
         }
-        let is_cad = path
-            .extension()
-            .and_then(|e| e.to_str())
+        let ext = path.extension().and_then(|e| e.to_str());
+        let is_cad = ext
             .map(|ext| ext.eq_ignore_ascii_case("dwg") || ext.eq_ignore_ascii_case("dxf"))
             .unwrap_or(false);
-        if is_cad {
+        let is_dst = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dst"));
+        if is_cad || (is_dst && walk.dst_files.is_some()) {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((rel, path));
+            match walk.dst_files.as_mut() {
+                Some(dst_files) if is_dst => dst_files.push((rel, path)),
+                _ => out.push((rel, path)),
+            }
         }
     }
     Ok(())
@@ -3380,10 +3401,14 @@ fn collect_cad_files_walk(
 
 /// Sorted (and possibly `max_files`-truncated) discovery result; `total_found` is the
 /// count before truncation so callers can report how many drawings were skipped.
-struct DiscoveredCadFiles {
-    files: Vec<(String, PathBuf)>,
-    skipped_dirs: Vec<SkippedDirEntry>,
-    total_found: usize,
+pub(crate) struct DiscoveredCadFiles {
+    pub(crate) files: Vec<(String, PathBuf)>,
+    pub(crate) skipped_dirs: Vec<SkippedDirEntry>,
+    pub(crate) total_found: usize,
+    /// `.dst` sheet sets (only collected by [`discover_project_files`]).
+    pub(crate) dst_files: Vec<(String, PathBuf)>,
+    /// Whether the depth limit of [`discover_project_files`] skipped a subdirectory.
+    pub(crate) depth_limited: bool,
 }
 
 fn discover_cad_files(
@@ -3399,14 +3424,56 @@ fn discover_cad_files(
     let mut files = Vec::new();
     let mut skipped_dirs = Vec::new();
     let exclude = out_root.canonicalize().ok().filter(|p| root.canonicalize().as_ref().ok() != Some(p));
-    collect_cad_files_walk(root, root, recursive, exclude.as_deref(), &mut files, &mut skipped_dirs)?;
+    collect_cad_files_walk(
+        root,
+        root,
+        recursive,
+        exclude.as_deref(),
+        &mut files,
+        &mut skipped_dirs,
+        &mut ProjectWalk::default(),
+    )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
     let total_found = files.len();
     if let Some(limit) = max_files {
         files.truncate(limit);
     }
-    Ok(DiscoveredCadFiles { files, skipped_dirs, total_found })
+    Ok(DiscoveredCadFiles { files, skipped_dirs, total_found, dst_files: Vec::new(), depth_limited: false })
+}
+
+/// Project discovery for `audit <dir>`: the same walk as [`discover_cad_files`] (hidden,
+/// `node_modules`, `target`, `__pycache__` and symlinked directories skipped) plus `.dst`
+/// sheet sets, without descending into subdirectories whose depth reaches `max_depth`.
+/// Both lists are sorted by relative path and never truncated here.
+pub(crate) fn discover_project_files(
+    input_dir: &str,
+    recursive: bool,
+    max_depth: usize,
+) -> Result<DiscoveredCadFiles, String> {
+    let root = Path::new(input_dir);
+    if !root.is_dir() {
+        return Err(format!("Input directory does not exist: {input_dir}"));
+    }
+    let mut files = Vec::new();
+    let mut skipped_dirs = Vec::new();
+    let mut walk = ProjectWalk {
+        max_depth: Some(max_depth),
+        dst_files: Some(Vec::new()),
+        depth_limited: false,
+    };
+    collect_cad_files_walk(root, root, recursive, None, &mut files, &mut skipped_dirs, &mut walk)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut dst_files = walk.dst_files.unwrap_or_default();
+    dst_files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DiscoveredCadFiles {
+        total_found: files.len(),
+        files,
+        skipped_dirs,
+        dst_files,
+        depth_limited: walk.depth_limited,
+    })
 }
 
 mod csv_export;
@@ -3821,7 +3888,7 @@ fn catalog_impl(
     auto_rotate: bool, max_files: Option<usize>, with_graph: bool,
 ) -> Result<BatchCatalogOutcome, String> {
     crate::rule_telemetry::record_hit("batch_frames.batch_catalog");
-    let DiscoveredCadFiles { files, skipped_dirs, total_found } =
+    let DiscoveredCadFiles { files, skipped_dirs, total_found, .. } =
         discover_cad_files(input_dir, Path::new(out_dir), recursive, max_files)?;
     let out_root = Path::new(out_dir);
     fs::create_dir_all(out_root)
@@ -4704,7 +4771,15 @@ pub fn search_dir_or_catalog_paged_rs(
     }
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut skipped_dirs: Vec<SkippedDirEntry> = Vec::new();
-    collect_cad_files_walk(root, root, true, None, &mut files, &mut skipped_dirs)?;
+    collect_cad_files_walk(
+        root,
+        root,
+        true,
+        None,
+        &mut files,
+        &mut skipped_dirs,
+        &mut ProjectWalk::default(),
+    )?;
     skipped_dirs.sort_by(|a, b| a.path.cmp(&b.path));
     if files.is_empty() {
         let mut degradation = cad_kernel::DegradationMeta::default();

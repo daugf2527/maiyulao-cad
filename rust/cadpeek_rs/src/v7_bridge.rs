@@ -1925,8 +1925,7 @@ pub fn stage_or_run_accore_plugin(
 pub fn inspect_dst_path(path: &Path) -> Result<Value, String> {
     let tree =
         read_dst_file(path).map_err(|e| format!("Failed reading .dst sheet set: {e}"))?;
-    let graph = ProjectGraph::from_dst(path)
-        .map_err(|e| format!("Failed building ProjectGraph from .dst: {e}"))?;
+    let graph = crate::project_audit::dst_project_graph(path)?;
     Ok(json!({
         "ok": true,
         "format": "dst",
@@ -2370,30 +2369,7 @@ pub fn is_dst_path(path: &Path) -> bool {
 
 /// Run multi-sheet `ProjectGraph` audit on a directory or `.dst` Sheet Set file.
 pub fn audit_project_graph_path(path: &Path) -> Result<Value, String> {
-    let graph = if path.is_dir() {
-        ProjectGraph::from_directory(path)
-            .map_err(|e| format!("Failed building ProjectGraph from directory: {e}"))?
-    } else if is_dst_path(path) {
-        ProjectGraph::from_dst(path)
-            .map_err(|e| format!("Failed building ProjectGraph from .dst: {e}"))?
-    } else {
-        return Err(format!(
-            "InvalidArgs: '{}' is neither a directory nor a .dst sheet set",
-            path.display()
-        ));
-    };
-
-    Ok(json!({
-        "ok": true,
-        "mode": "project_graph",
-        "sheets_count": graph.sheets.len(),
-        "failed_files_count": graph.failed_files.len(),
-        "contradictions_count": graph.cross_sheet_contradictions.len(),
-        "dangling_callouts_count": graph.dangling_callout_refs.len(),
-        "degraded": graph.degraded,
-        "degraded_reasons": graph.degraded_reasons,
-        "project_graph": graph,
-    }))
+    crate::project_audit::audit_project_value(path)
 }
 
 /// Extract available AEC/area metrics from an `audit` JSON object for declarative
