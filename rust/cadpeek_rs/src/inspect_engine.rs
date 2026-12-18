@@ -3166,9 +3166,14 @@ pub fn format_inspect_obj_value(
             if !wanted.is_empty() {
                 let keep_degraded =
                     wanted.contains("degraded_reasons") || wanted.contains("degraded_hints");
+                // entity_count_basis is constant-size bookkeeping for every
+                // count-ish statistic (visible_entities/entity_types/layers_counts);
+                // like the *_total keys it must survive projection or the counts
+                // lose their counting-universe documentation
                 obj.retain(|k, _| {
                     k == "ok"
                         || k == "doc_id"
+                        || k == "entity_count_basis"
                         || k.ends_with("_truncated")
                         || k.ends_with("_total")
                         || wanted.contains(k.as_str())
