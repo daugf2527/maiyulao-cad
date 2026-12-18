@@ -1686,9 +1686,12 @@ fn tool_cad_query_inner(
         let include_points = opt_bool(args, "include_points", false);
         let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
         if Path::new(file).is_dir() {
-            if block_name.is_some() || !layers.is_empty() || !types.is_empty() {
+            let spatial = ["bbox", "norm"]
+                .iter()
+                .any(|key| args.get(*key).is_some_and(|v| !v.is_null()));
+            if spatial || block_name.is_some() || !layers.is_empty() || !types.is_empty() {
                 return Err(
-                    "InvalidArgs: directory catalog text search does not accept `block`, `layer`, or `type`"
+                    "InvalidArgs: directory catalog text search does not accept `block`, `bbox`, `norm`, `layer`, or `type`"
                         .to_string(),
                 );
             }

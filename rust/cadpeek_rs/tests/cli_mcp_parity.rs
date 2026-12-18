@@ -457,6 +457,54 @@ fn measure_lengths_distinguishes_display_units_from_physical_units() {
     }
 }
 
+/// 目录检索没有单图坐标系。显式空间过滤必须报错，不能悄悄返回未过滤结果。
+#[test]
+fn catalog_text_search_rejects_spatial_filters() {
+    let tmp = hermetic_tempdir();
+    let drawing = tmp.path().join("target.dxf");
+    let text = "0\nTEXT\n8\n0\n10\n10.0\n20\n10.0\n40\n2.0\n1\nTARGET\n";
+    std::fs::write(&drawing, format!("{DXF_HEAD}{text}{DXF_TAIL}")).unwrap();
+    let dir = path_str(tmp.path());
+    let mut session = McpSession::spawn(None);
+    session.initialize(json!(0));
+    let mut args = json!({"file": dir, "text": "TARGET", "bbox": null, "norm": null});
+    let all = session.call_tool(1, "cad_query", args.clone());
+    assert_eq!(parse_json("unfiltered catalog", &all)["total_hits"], 1);
+
+    for (id, key, value, filter) in [
+        (2, "bbox", "500,500,550,550", json!([500, 500, 550, 550])),
+        (3, "norm", "0.95,0.95,1,1", json!("0.95,0.95,1,1")),
+    ] {
+        let cli = hermetic_cmd()
+            .args(["query", dir, "--text", "TARGET", "--json"])
+            .arg(format!("--{key}"))
+            .arg(value)
+            .output()
+            .unwrap();
+        assert!(!cli.status.success());
+        let cli_error: Value = serde_json::from_slice(&cli.stdout).unwrap();
+        assert_eq!(cli_error["error_code"], "INVALID_ARGS");
+
+        args[key] = filter;
+        let reply = session.call(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "cad_query", "arguments": args}
+        }));
+        let result = &reply["result"];
+        assert_eq!(result["isError"], true, "ignored {key}: {result}");
+        let error = parse_json("catalog error", result["content"][0]["text"].as_str().unwrap());
+        assert_eq!(error["error_code"], cli_error["error_code"]);
+        assert!(error["message"].as_str().unwrap().contains(key));
+        args[key] = Value::Null;
+    }
+
+    args["file"] = json!(path_str(&drawing));
+    args["bbox"] = json!([500, 500, 550, 550]);
+    let single = session.call_tool(4, "cad_query", args);
+    assert_eq!(parse_json("single drawing", &single)["total"], 0);
+    assert!(session.finish().is_empty());
+}
+
 /// 水平线性尺寸（70=0、50=0°）：尺寸界线原点 (0, y)、(len, y)，测量值 = len；
 /// text 为 Some 时以组码 1 覆写尺寸文字（不含 "<>"，即显式覆写）
 fn linear_dim(y: f64, len: f64, text: Option<&str>) -> String {
