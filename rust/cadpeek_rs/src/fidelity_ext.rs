@@ -334,19 +334,21 @@ fn absolute_path_within_root(abs_normalized: &str, root: &Path) -> bool {
 
     fn normalized_components(p: &Path) -> Option<Vec<std::ffi::OsString>> {
         let mut stack: Vec<std::ffi::OsString> = Vec::new();
+        let mut prefix_len = 0usize;
         for comp in p.components() {
             match comp {
-                Component::Prefix(pre) => stack.push(pre.as_os_str().to_os_string()),
+                Component::Prefix(pre) => {
+                    stack.push(pre.as_os_str().to_os_string());
+                    prefix_len = 1;
+                }
                 Component::RootDir => {}
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    // `..` may only consume a Normal segment; hitting the bottom
-                    // (or a bare UNC prefix) means the path escapes any fixed root.
-                    if stack.pop().is_none() {
-                        return None;
-                    }
-                    if stack.is_empty() {
-                        return None;
+                    // `..` at the filesystem root (or a bare UNC share) is a no-op,
+                    // not an escape: `/a/../../x` resolves to `/x` and may
+                    // legitimately re-enter the sandbox.
+                    if stack.len() > prefix_len {
+                        stack.pop();
                     }
                 }
                 Component::Normal(seg) => stack.push(seg.to_os_string()),
@@ -1904,6 +1906,20 @@ mod tests {
         let inside = cwd.join("some_xref.dxf");
         assert!(super::absolute_path_within_root(&inside.to_string_lossy(), &rel_root));
         assert!(!super::absolute_path_within_root("/definitely/elsewhere/x.dxf", &rel_root));
+    }
+
+    #[test]
+    fn test_absolute_path_within_root_dotdot_at_root_is_noop() {
+        // POSIX: `/..` == `/`, so `/x/../../tmp/xref_test/x.dxf` resolves to
+        // `/tmp/xref_test/x.dxf` and must compare by its normalized form.
+        use std::path::PathBuf;
+        let root = PathBuf::from("/tmp/xref_test");
+        assert!(super::absolute_path_within_root(
+            "/tmp/xref_test/../../tmp/xref_test/x.dxf",
+            &root
+        ));
+        // genuinely escaping paths still miscompare
+        assert!(!super::absolute_path_within_root("/tmp/xref_test/../other/x.dxf", &root));
     }
 
     #[test]
