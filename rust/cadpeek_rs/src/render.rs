@@ -581,6 +581,12 @@ impl FontSource {
         }
     }
 
+    fn parseable(&self) -> bool {
+        self.read()
+            .and_then(|bytes| Font::from_bytes(bytes, 0))
+            .is_some()
+    }
+
     fn covers_cjk(&self) -> bool {
         self.read()
             .and_then(|bytes| Font::from_bytes(bytes, 0))
@@ -664,7 +670,9 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
             });
         }
     }
-    if let Some(source) = fc_match_fallback {
+    // An unparseable fc-match answer (e.g. Type 1 `.pfb`, which the font engine
+    // cannot load) must not shadow the working hardcoded Latin fallbacks below.
+    if let Some(source) = fc_match_fallback.filter(|s| s.parseable()) {
         return Some(source);
     }
     for cand in [
