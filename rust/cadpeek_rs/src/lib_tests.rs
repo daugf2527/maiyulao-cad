@@ -362,6 +362,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         dxf_has_geodata_marker: false,
     };
     let out = InspectOutput {
+        entity_count_basis: String::new(),
         ok: true,
         doc_id: None,
         probe,

@@ -2938,6 +2938,7 @@ fn inspect_with_rows(
         layout_selection_reason,
         ucs_deg,
         visible_entities,
+        entity_count_basis: "raw_modelspace_unexpanded".to_string(),
         bbox,
         sheet_bbox,
         extents_bbox,

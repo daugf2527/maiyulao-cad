@@ -2521,6 +2521,12 @@ pub struct InspectOutput {
     pub layout_selection_reason: String,
     pub ucs_deg: f64,
     pub visible_entities: usize,
+    /// Counting universe for `visible_entities`/`entity_types`/`layers_counts`:
+    /// raw modelspace enumeration where each INSERT is one row, vs query/render/
+    /// measure which count block-expanded world entities. Documented so agents
+    /// can reconcile the two bases instead of treating the mismatch as data loss.
+    #[serde(default)]
+    pub entity_count_basis: String,
     pub bbox: Option<BBoxDict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_bbox: Option<BBoxDict>,
