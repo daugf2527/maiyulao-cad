@@ -382,6 +382,25 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
         Dimension::Diameter(d) => Some((d.definition_point, d.angle_vertex, d.leader_length)),
         _ => None,
     };
+    // The upstream exploder signs diameters with U+2205 (EMPTY SET); the
+    // AutoCAD diameter sign is U+00D8 (Ø, written as %%c). Rewrite the
+    // auto-inserted prefix so readback round-trips the correct character.
+    // upstream only inserts the prefix when DIMPOST holds no `<>`, so the
+    // rewrite must share that gate or user template text containing ∅ would
+    // be corrupted
+    if matches!(dim.as_ref(), Dimension::Diameter(_))
+        && base.text_override().is_none()
+        && !style.dimpost.contains("<>")
+    {
+        for part in &mut parts {
+            if let EntityType::MText(t) = part {
+                // the exploded value carries the literal escape sequence
+                // `\U+2205` (ASCII), and with no user override the only one
+                // present is the upstream-inserted diameter prefix
+                t.value = t.value.replacen("\\U+2205", "\\U+00D8", 1);
+            }
+        }
+    }
     if let Some((a, b, extra)) = radial {
         parts.push(head(b, a));
         if matches!(dim.as_ref(), Dimension::Diameter(_)) {
@@ -625,9 +644,15 @@ mod tests {
             })
             .collect();
         assert_eq!(dia_texts.len(), 1);
+        // the diameter sign must be the AutoCAD diameter glyph U+00D8 (Ø),
+        // in whichever MTEXT encoding it surfaces — never U+2205 (empty set)
+        assert!(
+            !dia_texts[0].contains('\u{2205}') && !dia_texts[0].contains("\\U+2205"),
+            "diameter must not be signed with U+2205: {:?}",
+            dia_texts[0]
+        );
         let dia_sym_count = dia_texts[0].matches('\u{00d8}').count()
-            + dia_texts[0].matches('\u{2205}').count()
-            + dia_texts[0].matches("\\U+2205").count()
+            + dia_texts[0].matches("\\U+00D8").count()
             + dia_texts[0].matches("%%c").count()
             + dia_texts[0].matches("%%C").count();
         assert_eq!(
