@@ -2522,7 +2522,7 @@ pub struct InspectOutput {
     pub ucs_deg: f64,
     pub visible_entities: usize,
     /// Counting universe for `visible_entities`/`entity_types`/`layers_counts`:
-    /// raw modelspace enumeration where each INSERT is one row, vs query/render/
+    /// raw enumeration of the active layout (modelspace or paperspace) where each INSERT is one row, vs query/render/
     /// measure which count block-expanded world entities. Documented so agents
     /// can reconcile the two bases instead of treating the mismatch as data loss.
     #[serde(default)]
