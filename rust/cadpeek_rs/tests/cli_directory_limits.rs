@@ -1,11 +1,13 @@
 #![cfg(feature = "cli")]
-//! inspect <dir> 的文件数限额与递归开关 —— CLI / MCP 黑盒测试
+//! inspect <dir> 与 audit <dir> 的文件数限额与递归开关 —— CLI / MCP 黑盒测试
 //! 合成目录（R12 DXF，全部 ASCII，各含一条 LINE）：drawings/a.dxf、b.dxf、c.dxf 与 drawings/sub/d.dxf。
 //! - `--max-files N`（MCP `max_files`）截断时，结果根对象的 degraded_reasons 恰含一条
 //!   "max_files_truncated(limit=N,total=M)"（M 为截断前发现的图纸数），同下标的 degraded_hints
 //!   reason_code 为 max_files_truncated、suggested_call 为 null；catalog.json 记录相同原因。
 //! - 未截断（N ≥ 总数或不带限额）时不出现该原因。
 //! - `--no-recursive`（MCP `recursive: false`）只扫描顶层目录。
+//! - audit <dir> 使用同名同默认的参数，根对象紧跟 sheets_count 报告 members_total（限额前应检查的
+//!   图纸数）与 members_checked（实际读取的图纸数），截断原因与提示的约定同上。
 //! 不使用 --context / --save-context；原因串不含路径，断言不依赖宿主路径；失败消息中的 stderr 以 <tmp>
 //! 占位临时目录。
 use serde_json::{json, Value};
@@ -145,6 +147,25 @@ fn inspect_dir(tmp: &Path, dir: &Path, tag: &str, extra: &[&str]) -> Value {
     run_cli_json(tmp, tag, &args)
 }
 
+/// `audit <dir> --json` 加额外参数
+fn audit_dir(tmp: &Path, dir: &Path, tag: &str, extra: &[&str]) -> Value {
+    let mut args = vec!["audit", path_str(dir), "--json"];
+    args.extend_from_slice(extra);
+    run_cli_json(tmp, tag, &args)
+}
+
+/// audit 结果 project_graph.sheets 的 file_path（排序后）
+fn audit_sheet_paths(v: &Value) -> Vec<String> {
+    let mut paths: Vec<String> = v["project_graph"]["sheets"]
+        .as_array()
+        .expect("project_graph.sheets array")
+        .iter()
+        .map(|s| s["file_path"].as_str().expect("file_path string").to_owned())
+        .collect();
+    paths.sort();
+    paths
+}
+
 /// 根对象 degraded_reasons（缺省视为空）
 fn reasons(v: &Value) -> Vec<&str> {
     v["degraded_reasons"]
@@ -237,6 +258,51 @@ fn inspect_directory_no_recursive_skips_subdirectories() {
     assert_truncated("flat_max2", &v, "max_files_truncated(limit=2,total=3)");
     let rel_paths = catalog_rel_paths(&catalog_json(tmp.path(), "flat_max2"));
     assert!(rel_paths.iter().all(|p| !p.starts_with("sub/")), "flat_max2: subdirectory entries leaked");
+}
+
+#[test]
+fn audit_directory_max_files_reports_truncation() {
+    let tmp = hermetic_tempdir();
+    let dir = stage_drawings(tmp.path());
+    let v = audit_dir(tmp.path(), &dir, "audit_max2", &["--max-files", "2"]);
+    assert_eq!(v["members_total"], 4, "drawings found before the limit");
+    assert_eq!(v["members_checked"], 2, "drawings actually read");
+    assert_eq!(v["sheets_count"], 2, "sheets reduced from the checked drawings");
+    assert_truncated("audit_max2", &v, "max_files_truncated(limit=2,total=4)");
+    assert_eq!(audit_sheet_paths(&v), vec!["a.dxf", "b.dxf"], "sorted discovery keeps the first drawings");
+}
+
+#[test]
+fn audit_directory_no_recursive_skips_subdirectories() {
+    let tmp = hermetic_tempdir();
+    let dir = stage_drawings(tmp.path());
+    let v = audit_dir(tmp.path(), &dir, "audit_flat", &["--no-recursive"]);
+    assert_eq!(v["members_total"], 3, "top-level drawing count");
+    assert_eq!(v["members_checked"], 3, "top-level drawings read");
+    assert!(truncation_reasons(&v).is_empty(), "audit_flat: unexpected truncation reason");
+    let paths = audit_sheet_paths(&v);
+    assert_eq!(paths, vec!["a.dxf", "b.dxf", "c.dxf"], "audit_flat: sheets");
+    assert!(paths.iter().all(|p| !p.starts_with("sub/")), "audit_flat: subdirectory sheets leaked");
+}
+
+#[test]
+fn audit_directory_reports_member_counts() {
+    let tmp = hermetic_tempdir();
+    let dir = stage_drawings(tmp.path());
+    for (tag, extra) in [("audit_unlimited", &[][..]), ("audit_max4", &["--max-files", "4"][..])] {
+        let v = audit_dir(tmp.path(), &dir, tag, extra);
+        assert_eq!(v["members_total"], 4, "{tag}: drawings found");
+        assert_eq!(v["members_checked"], 4, "{tag}: drawings read");
+        assert_eq!(v["sheets_count"], 4, "{tag}: sheets");
+        assert!(truncation_reasons(&v).is_empty(), "{tag}: unexpected truncation reason");
+        let keys: Vec<&str> = v.as_object().expect("root object").keys().map(String::as_str).collect();
+        let at = keys.iter().position(|k| *k == "sheets_count").expect("sheets_count key");
+        assert_eq!(
+            keys.get(at + 1..at + 3),
+            Some(&["members_total", "members_checked"][..]),
+            "{tag}: member counts follow sheets_count"
+        );
+    }
 }
 
 /// `maiyulao-cad mcp --profile core` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc，
@@ -427,5 +493,23 @@ fn inspect_directory_truncation_matches_between_cli_and_mcp() {
     assert_truncated("mcp_max2", &truncated, "max_files_truncated(limit=2,total=4)");
     assert_eq!(reasons(&truncated), reasons(&cli), "CLI and MCP degraded_reasons");
     assert_eq!(flat["total_files"], 3, "MCP recursive=false: top-level file count");
+    assert!(truncation_reasons(&flat).is_empty(), "MCP recursive=false: unexpected truncation reason");
+}
+
+#[test]
+fn audit_limits_match_between_cli_and_mcp() {
+    let tmp = hermetic_tempdir();
+    let dir = stage_drawings(tmp.path());
+    let cli = audit_dir(tmp.path(), &dir, "audit_cli_max2", &["--max-files", "2"]);
+
+    let mut mcp = McpSession::spawn(tmp.path());
+    mcp.initialize();
+    let truncated = mcp.call_tool(1, "cad_audit", json!({"file": path_str(&dir), "max_files": 2}));
+    let flat = mcp.call_tool(2, "cad_audit", json!({"file": path_str(&dir), "recursive": false}));
+    mcp.finish();
+
+    assert_truncated("audit_mcp_max2", &truncated, "max_files_truncated(limit=2,total=4)");
+    assert_eq!(truncated, cli, "CLI and MCP audit results with the same limit");
+    assert_eq!(flat["members_total"], 3, "MCP recursive=false: top-level drawing count");
     assert!(truncation_reasons(&flat).is_empty(), "MCP recursive=false: unexpected truncation reason");
 }

@@ -2833,7 +2833,11 @@ fn tool_cad_audit(args: &Value) -> Result<Value, String> {
     let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
 
     if Path::new(file).is_dir() || v7_bridge::is_dst_path(Path::new(file)) {
-        let mut val = v7_bridge::audit_project_graph_path(Path::new(file))?;
+        let opts = crate::project_audit::ProjectAuditOptions {
+            recursive: opt_bool(args, "recursive", true),
+            max_files: args.get("max_files").and_then(|v| v.as_u64()).map(|n| n as usize),
+        };
+        let mut val = v7_bridge::audit_project_graph_path(Path::new(file), &opts)?;
         if let Some(ctx_v) = v7_bridge::build_context_applied_json(source_file.as_deref(), &pack) {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("context_applied".into(), ctx_v);

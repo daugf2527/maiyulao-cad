@@ -2374,8 +2374,11 @@ pub fn is_dst_path(path: &Path) -> bool {
 }
 
 /// Run multi-sheet `ProjectGraph` audit on a directory or `.dst` Sheet Set file.
-pub fn audit_project_graph_path(path: &Path) -> Result<Value, String> {
-    crate::project_audit::audit_project_value(path)
+pub fn audit_project_graph_path(
+    path: &Path,
+    opts: &crate::project_audit::ProjectAuditOptions,
+) -> Result<Value, String> {
+    crate::project_audit::audit_project_value(path, opts)
 }
 
 /// Extract available AEC/area metrics from an `audit` JSON object for declarative

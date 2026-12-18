@@ -14,6 +14,7 @@ mod measure_cache;
 
 use _rust_core::cli_schema as schema;
 use _rust_core::doc_identity::attach_agent_fields;
+use _rust_core::project_audit::ProjectAuditOptions;
 use _rust_core::domains::{
     attach_axis_locations_to_json, attach_axis_locations_with_grid,
     enrich_audit_json_with_domain_filtered_returning_grid,
@@ -1092,6 +1093,15 @@ AI AGENT NOTES:
         /// Optional endpoint snapping tolerance in CAD world units to close small drafting gaps
         #[arg(long)]
         gap_tol: Option<f64>,
+        /// Recursively scan subdirectories in directory mode (default: true; ignored for .dst sheet sets)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+        recursive: bool,
+        /// Disable recursive subdirectory scanning in directory mode
+        #[arg(long)]
+        no_recursive: bool,
+        /// Optional max number of drawings to check in directory or .dst mode
+        #[arg(long)]
+        max_files: Option<usize>,
         /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
         #[arg(long)]
         context: Option<String>,
@@ -4554,6 +4564,9 @@ fn run() -> Result<(), String> {
             accore_plugin,
             with_axes,
             gap_tol,
+            recursive,
+            no_recursive,
+            max_files,
             context,
             save_context,
             json,
@@ -4566,7 +4579,8 @@ fn run() -> Result<(), String> {
                 v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
             if Path::new(&file).is_dir() || v7_bridge::is_dst_path(Path::new(&file)) {
-                let mut val = v7_bridge::audit_project_graph_path(Path::new(&file))?;
+                let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
+                let mut val = v7_bridge::audit_project_graph_path(Path::new(&file), &opts)?;
                 if let Some(ctx_v) =
                     v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
                 {

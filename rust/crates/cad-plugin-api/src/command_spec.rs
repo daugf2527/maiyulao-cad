@@ -908,6 +908,9 @@ const AUDIT_ARGS: &[ArgSpec] = &[
     flg("gap_tol", "--gap-tol", None, ArgType::Number, false, None, &[], "Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps"),
     flg("line_faces", "--line-faces", None, ArgType::Boolean, false, Some("false"), &[], "Single-layout LINE face summary before gap repair, hole deduction and area filters. CLI requires JSON."),
     mcp_prop("max_anomalies", ArgType::Integer, false, Some("150"), &[], "Max dim_anomalies items to include in response", None),
+    flg("recursive", "--recursive", None, ArgType::Boolean, false, Some("true"), &[], "Recursively scan subdirectories when file is a directory (ignored for .dst sheet sets)"),
+    flg_cli_only("no_recursive", "--no-recursive", None, ArgType::Boolean, false, Some("false"), &[], "Disable recursive subdirectory scanning when file is a directory"),
+    flg("max_files", "--max-files", None, ArgType::Integer, false, None, &[], "Optional max drawings to check when file is a directory or .dst sheet set"),
     ARG_ALLOW_EXTERNAL_XREFS,
     ARG_CONTEXT,
     ARG_SAVE_CONTEXT,
@@ -2026,7 +2029,7 @@ fn typed_output_properties(tool: &str) -> Map<String, Value> {
             put(json!({ "type": "string" }), &["domain", "active_layout", "mode"]);
             put(
                 json!({ "type": "integer" }),
-                &["total_dims", "dim_anomalies_total", "sheets_count"],
+                &["total_dims", "dim_anomalies_total", "sheets_count", "members_total", "members_checked"],
             );
             put(
                 json!({ "type": "array" }),

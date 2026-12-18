@@ -84,6 +84,24 @@ pub(crate) struct ProjectMember {
 pub(crate) struct ProjectAuditResult {
     pub graph: ProjectGraph,
     pub members: Vec<ProjectMember>,
+    /// Member drawings to check before `max_files` (`.dst` files themselves are not counted).
+    pub members_total: usize,
+    /// Member drawings actually read, whether they loaded or failed.
+    pub members_checked: usize,
+}
+
+/// Size limits of a project audit, named and defaulted like `inspect <dir>`.
+/// `recursive` applies to directories only; `max_files` caps member drawings in both modes.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectAuditOptions {
+    pub recursive: bool,
+    pub max_files: Option<usize>,
+}
+
+impl Default for ProjectAuditOptions {
+    fn default() -> Self {
+        Self { recursive: true, max_files: None }
+    }
 }
 
 /// Serialize `graph.sheets` with each member's `doc_id` as its first key: the identity of the
@@ -306,12 +324,12 @@ pub(crate) fn reduce_member(
 }
 
 /// `audit <dir>` / `audit <x.dst>` root object (keys and order are part of the contract).
-pub(crate) fn audit_project_value(path: &Path) -> Result<Value, String> {
+pub(crate) fn audit_project_value(path: &Path, opts: &ProjectAuditOptions) -> Result<Value, String> {
     crate::ensure_domain_hooks_registered();
     let result = if path.is_dir() {
-        build_directory_project(path)?
+        build_directory_project(path, opts)?
     } else if crate::v7_bridge::is_dst_path(path) {
-        build_sheet_set_project(path)?
+        build_sheet_set_project(path, opts)?
     } else {
         return Err(format!(
             "InvalidArgs: '{}' is neither a directory nor a .dst sheet set",
@@ -324,7 +342,7 @@ pub(crate) fn audit_project_value(path: &Path) -> Result<Value, String> {
 /// The `project_graph` of `inspect <x.dst>`; identical to the one `audit <x.dst>` reports.
 pub(crate) fn dst_project_graph(path: &Path) -> Result<ProjectAuditResult, String> {
     crate::ensure_domain_hooks_registered();
-    build_sheet_set_project(path)
+    build_sheet_set_project(path, &ProjectAuditOptions::default())
 }
 
 fn audit_root_value(result: &ProjectAuditResult) -> Value {
@@ -333,6 +351,8 @@ fn audit_root_value(result: &ProjectAuditResult) -> Value {
         "ok": true,
         "mode": "project_graph",
         "sheets_count": graph.sheets.len(),
+        "members_total": result.members_total,
+        "members_checked": result.members_checked,
         "failed_files_count": graph.failed_files.len(),
         "contradictions_count": graph.cross_sheet_contradictions.len(),
         "dangling_callouts_count": graph.dangling_callout_refs.len(),
@@ -359,9 +379,18 @@ fn cap_project_files(files: &mut Vec<(String, PathBuf)>, cap: usize) -> bool {
     over
 }
 
-fn build_directory_project(root: &Path) -> Result<ProjectAuditResult, String> {
+/// Keep the first `max_files` members; the reason records the limit and the count before it.
+fn cap_members(members: &mut Vec<(String, PathBuf)>, max_files: Option<usize>) -> Option<String> {
+    let total = members.len();
+    let limit = max_files.filter(|&n| total > n)?;
+    members.truncate(limit);
+    Some(format!("max_files_truncated(limit={limit},total={total})"))
+}
+
+fn build_directory_project(root: &Path, opts: &ProjectAuditOptions) -> Result<ProjectAuditResult, String> {
     let canon_root = root.canonicalize().map_err(|e| format!("{DIRECTORY_ERROR_PREFIX}{e}"))?;
-    let found = batch_frames::discover_project_files(&root.to_string_lossy(), true, MAX_PROJECT_DIR_DEPTH)
+    let found =
+        batch_frames::discover_project_files(&root.to_string_lossy(), opts.recursive, MAX_PROJECT_DIR_DEPTH)
         .map_err(|e| prefixed(DIRECTORY_ERROR_PREFIX, e))?;
     let mut listed = found.files;
     listed.extend(found.dst_files);
@@ -394,10 +423,12 @@ fn build_directory_project(root: &Path) -> Result<ProjectAuditResult, String> {
     if found.depth_limited {
         reasons.push(format!("project_graph_limit_reached(depth={MAX_PROJECT_DIR_DEPTH})"));
     }
-    assemble_project(&members, &dst_sheets, reasons)
+    let members_total = members.len();
+    reasons.extend(cap_members(&mut members, opts.max_files));
+    assemble_project(&members, members_total, &dst_sheets, reasons)
 }
 
-fn build_sheet_set_project(dst_path: &Path) -> Result<ProjectAuditResult, String> {
+fn build_sheet_set_project(dst_path: &Path, opts: &ProjectAuditOptions) -> Result<ProjectAuditResult, String> {
     let parent = dst_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let sandbox = parent.canonicalize().map_err(|e| format!("{DST_ERROR_PREFIX}{e}"))?;
     let index = read_dst_index(dst_path, &sandbox).map_err(|e| {
@@ -405,16 +436,19 @@ fn build_sheet_set_project(dst_path: &Path) -> Result<ProjectAuditResult, String
         format!("{DST_ERROR_PREFIX}failed to parse .dst sheet set {name}: {e}")
     })?;
     let mut seen = HashSet::new();
-    let members: Vec<(String, PathBuf)> =
+    let mut members: Vec<(String, PathBuf)> =
         index.members.into_iter().filter(|(_, canonical)| seen.insert(canonical.clone())).collect();
-    assemble_project(&members, &index.sheets, Vec::new())
+    let members_total = members.len();
+    let reasons = cap_members(&mut members, opts.max_files).into_iter().collect();
+    assemble_project(&members, members_total, &index.sheets, reasons)
 }
 
 /// Read members one at a time (each document is dropped before the next is opened), then
 /// join the summaries with the sheet-set entries and append the degraded reasons in order:
-/// discovery reasons, `frame_detection_failed(N)`, `project_graph_failed_files(N)`.
+/// discovery and limit reasons, `frame_detection_failed(N)`, `project_graph_failed_files(N)`.
 fn assemble_project(
     members: &[(String, PathBuf)],
+    members_total: usize,
     dst_sheets: &[DstSheet],
     mut reasons: Vec<String>,
 ) -> Result<ProjectAuditResult, String> {
@@ -453,7 +487,7 @@ fn assemble_project(
         graph.degraded_reasons.extend(reasons);
     }
     graph.failed_files = failed;
-    Ok(ProjectAuditResult { graph, members: loaded })
+    Ok(ProjectAuditResult { graph, members: loaded, members_total, members_checked: members.len() })
 }
 
 type MemberRead = (SheetSummary, ProjectMember, bool);
