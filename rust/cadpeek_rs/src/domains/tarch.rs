@@ -838,7 +838,8 @@ mod tests {
                 self.bits(value as u64, 8);
             } else {
                 self.bits(0b00, 2);
-                self.bits(value as u64, 16);
+                self.bits((value & 0xff) as u64, 8);
+                self.bits((value >> 8) as u64, 8);
             }
         }
 
