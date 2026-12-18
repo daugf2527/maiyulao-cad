@@ -568,6 +568,48 @@ pub fn scan_raw_xy_positions_before(data: &[u8], limit_bits: i64) -> Vec<TchRawP
     out
 }
 
+/// Scan for a contiguous run of raw y,x double pairs spaced exactly 128 bits
+/// apart, the storage shape of a Tianzheng point list (validated against the
+/// cemetery reference drawing: a multileader's leader path decodes as such a
+/// run whose vertices land exactly on the viewer-rendered leader geometry, in
+/// the drawing's local coordinates). Returns the longest run of at least two
+/// points; overlap-misread windows essentially never keep the stride-128
+/// contiguity for more than one pair.
+pub fn scan_contiguous_xy_run_before(data: &[u8], limit_bits: i64) -> Vec<[f64; 2]> {
+    let bits = limit_bits.min(data.len() as i64 * 8);
+    let mut best: Vec<[f64; 2]> = Vec::new();
+    let mut start = 0i64;
+    while start + 128 <= bits {
+        let read_pair = |bit: i64| -> Option<(f64, f64)> {
+            let y = TchBitReader::new(data, bit).read_raw_double()?;
+            let x = TchBitReader::new(data, bit + 64).read_raw_double()?;
+            (plausible_horizontal(x) && plausible_horizontal(y)).then_some((x, y))
+        };
+        let Some((x0, y0)) = read_pair(start) else {
+            start += 1;
+            continue;
+        };
+        let mut run: Vec<[f64; 2]> = vec![[x0, y0]];
+        let mut bit = start + 128;
+        while bit + 128 <= bits {
+            match read_pair(bit) {
+                Some((x, y)) => {
+                    run.push([x, y]);
+                    bit += 128;
+                }
+                None => break,
+            }
+        }
+        if run.len() >= 2 && run.len() > best.len() {
+            best = run.clone();
+        }
+        // Skip past this run: nested windows inside it can only produce shorter
+        // runs, and scanning every bit of a long run is quadratic noise.
+        start = bit.max(start + 1);
+    }
+    best
+}
+
 /// Interpret triples in the two layouts observed in Tianzheng classes and retain
 /// only positions inside a padded drawing extent. `xyz` is `(x, y, z)`; `yzx` is
 /// `(y, z, x)`, the ordering documented for several ObjectARX filer point writes.

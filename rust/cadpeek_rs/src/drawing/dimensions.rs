@@ -284,11 +284,19 @@ fn linear_rotated(
     height: f64,
 ) -> Result<Dimension, String> {
     let (a, b) = (point(from), point(to));
-    let theta = rotation_deg.rem_euclid(360.0).to_radians();
+    let degrees = rotation_deg.rem_euclid(360.0);
+    // Floating-point remainder can round a tiny negative input to 360.0.
+    let theta = if degrees > 0.0 && degrees < 360.0 {
+        degrees.to_radians()
+    } else {
+        0.0
+    };
     let u = Vector3::new(theta.cos(), theta.sin(), 0.0);
     let n = Vector3::new(-theta.sin(), theta.cos(), 0.0);
-    let proj = (b - a).dot(&u);
-    if !proj.is_finite() || proj.abs() <= super::path::EPS {
+    let delta = b - a;
+    let span = delta.x.hypot(delta.y);
+    let proj = delta.dot(&u);
+    if !span.is_finite() || !proj.is_finite() || proj.abs() <= 8.0 * f64::EPSILON * span {
         return Err("rotated linear dimension needs a nonzero projection along rotation_deg".into());
     }
     let a_n = a.dot(&n);
@@ -352,13 +360,6 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
         let u = (d.first_point - v).normalize();
         let w = (d.second_point - v).normalize();
         let angle = |a: Vector3| a.y.atan2(a.x).rem_euclid(std::f64::consts::TAU);
-        for p in &mut parts {
-            if let EntityType::MText(t) = p {
-                if matches!(base.text_override(), None | Some("<>")) {
-                    t.value.push('\u{b0}');
-                }
-            }
-        }
         parts.push(EntityType::Arc(Arc::from_center_radius_angles(
             v,
             radius,
@@ -377,23 +378,11 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
         }
     }
     let radial = match dim.as_ref() {
-        Dimension::Radius(d) => Some((d.angle_vertex, d.definition_point, d.leader_length, "R")),
-        Dimension::Diameter(d) => Some((
-            d.definition_point,
-            d.angle_vertex,
-            d.leader_length,
-            "\u{00d8}",
-        )),
+        Dimension::Radius(d) => Some((d.angle_vertex, d.definition_point, d.leader_length)),
+        Dimension::Diameter(d) => Some((d.definition_point, d.angle_vertex, d.leader_length)),
         _ => None,
     };
-    if let Some((a, b, extra, prefix)) = radial {
-        if base.text_override().is_none() {
-            for part in &mut parts {
-                if let EntityType::MText(t) = part {
-                    t.value = t.value.replacen("\\A1;", &format!("\\A1;{prefix}"), 1);
-                }
-            }
-        }
+    if let Some((a, b, extra)) = radial {
         parts.push(head(b, a));
         if matches!(dim.as_ref(), Dimension::Diameter(_)) {
             parts.push(head(a, b))
@@ -596,4 +585,80 @@ pub(super) fn update(
     next.common_mut().raw_record = None;
     *doc.get_entity_mut(h).ok_or("lost dimension")? = next;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimension_graphics_does_not_duplicate_upstream_symbols() {
+        let mut doc = CadDocument::new();
+
+        let rad = EntityType::Dimension(Box::new(Dimension::Radius(DimensionRadius::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(50.0, 0.0, 0.0),
+        ))));
+        let rad_texts: Vec<String> = graphics(&mut doc, &rad)
+            .into_iter()
+            .filter_map(|e| match e {
+                EntityType::MText(t) => Some(t.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rad_texts.len(), 1);
+        assert!(
+            rad_texts[0].contains('R') && !rad_texts[0].contains("RR"),
+            "unexpected radius MText: {:?}",
+            rad_texts[0]
+        );
+
+        let dia = EntityType::Dimension(Box::new(Dimension::Diameter(DimensionDiameter::new(
+            Vector3::new(-50.0, 0.0, 0.0),
+            Vector3::new(50.0, 0.0, 0.0),
+        ))));
+        let dia_texts: Vec<String> = graphics(&mut doc, &dia)
+            .into_iter()
+            .filter_map(|e| match e {
+                EntityType::MText(t) => Some(t.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dia_texts.len(), 1);
+        let dia_sym_count = dia_texts[0].matches('\u{00d8}').count()
+            + dia_texts[0].matches('\u{2205}').count()
+            + dia_texts[0].matches("\\U+2205").count()
+            + dia_texts[0].matches("%%c").count()
+            + dia_texts[0].matches("%%C").count();
+        assert_eq!(
+            dia_sym_count, 1,
+            "expected single diameter symbol in MText: {:?}",
+            dia_texts[0]
+        );
+
+        let mut ang_dim = DimensionAngular3Pt::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(100.0, 0.0, 0.0),
+            Vector3::new(0.0, 100.0, 0.0),
+        );
+        ang_dim.definition_point = Vector3::new(40.0, 40.0, 0.0);
+        let ang = EntityType::Dimension(Box::new(Dimension::Angular3Pt(ang_dim)));
+        let ang_texts: Vec<String> = graphics(&mut doc, &ang)
+            .into_iter()
+            .filter_map(|e| match e {
+                EntityType::MText(t) => Some(t.value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ang_texts.len(), 1);
+        let deg_sym_count = ang_texts[0].matches('\u{00b0}').count()
+            + ang_texts[0].matches("\\U+00B0").count()
+            + ang_texts[0].matches("%%d").count()
+            + ang_texts[0].matches("%%D").count();
+        assert_eq!(
+            deg_sym_count, 1,
+            "expected single degree symbol in MText: {:?}",
+            ang_texts[0]
+        );
+    }
 }

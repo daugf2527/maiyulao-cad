@@ -16,7 +16,7 @@ default-members = ["."]
 geo = { path = "../crates/geo-compat" }
 
 [workspace.dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "26fd980ae07da51ed6032bfbb777b04b4358e8e7" }
+acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "0406cd75a39848dc2103e307049cd75e29f04b55" }
 tempfile = "3"
 walkdir = "3.1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }

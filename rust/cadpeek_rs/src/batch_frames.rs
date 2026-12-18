@@ -149,6 +149,10 @@ pub struct SplitFramesOutcome {
     pub frames_truncated: bool,
     pub frames_json_path: String,
     pub combined_pdf_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdf_degraded_reasons: Vec<String>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -167,6 +171,10 @@ pub struct UnifiedFramesOutcome {
     pub out_dir: Option<String>,
     pub frames_json_path: Option<String>,
     pub combined_pdf_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdf_degraded_reasons: Vec<String>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -2881,9 +2889,11 @@ fn split_frames_export_impl(
         });
     }
 
+    let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
+    let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let combined_pdf_path = if export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
-        if export_pdf_frames(
+        match export_pdf_frames(
             path_str,
             &all_pdf_str,
             layout_arg,
@@ -2892,12 +2902,13 @@ fn split_frames_export_impl(
             &pdf_frame_args,
             font_path,
             ctb_path,
-        )
-        .is_ok()
-        {
-            Some(all_pdf_str)
-        } else {
-            None
+        ) {
+            Ok(outcome) => {
+                pdf_missing_glyphs = outcome.missing_glyphs.clone();
+                pdf_degraded_reasons = outcome.degraded_reasons.clone();
+                Some(all_pdf_str)
+            }
+            Err(_) => None,
         }
     } else {
         None
@@ -2915,6 +2926,8 @@ fn split_frames_export_impl(
         frames_truncated: detected.frames_truncated,
         frames_json_path: frames_json_str.clone(),
         combined_pdf_path,
+        pdf_missing_glyphs,
+        pdf_degraded_reasons,
         items,
     };
 
@@ -2961,6 +2974,8 @@ pub fn export_frames_unified_rs(
             default_combined_required,
         )?;
         let mut combined_pdf_path = split.combined_pdf_path.clone();
+        let mut pdf_missing_glyphs = split.pdf_missing_glyphs.clone();
+        let mut pdf_degraded_reasons = split.pdf_degraded_reasons.clone();
         if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
             let pdf_args: Vec<(String, (f64, f64, f64, f64))> = split
                 .items
@@ -2975,8 +2990,8 @@ pub fn export_frames_unified_rs(
                     (label, (x0, y0, x1, y1))
                 })
                 .collect();
-            if !pdf_args.is_empty()
-                && export_pdf_frames(
+            if !pdf_args.is_empty() {
+                if let Ok(outcome) = export_pdf_frames(
                     path_str,
                     custom_pdf,
                     layout_arg,
@@ -2985,10 +3000,13 @@ pub fn export_frames_unified_rs(
                     &pdf_args,
                     font_path,
                     ctb_path,
-                )
-                .is_ok()
-            {
-                combined_pdf_path = Some(custom_pdf.to_string());
+                ) {
+                    combined_pdf_path = Some(custom_pdf.to_string());
+                    // The reported PDF path is now the custom file: diagnostics must
+                    // come from this export, not the default frames_all.pdf one.
+                    pdf_missing_glyphs = outcome.missing_glyphs.clone();
+                    pdf_degraded_reasons = outcome.degraded_reasons.clone();
+                }
             }
         }
         let frames: Vec<FrameInfo> = split.items.iter().map(|it| it.frame.clone()).collect();
@@ -3004,11 +3022,15 @@ pub fn export_frames_unified_rs(
             out_dir: Some(split.out_dir),
             frames_json_path: Some(split.frames_json_path),
             combined_pdf_path,
+            pdf_missing_glyphs,
+            pdf_degraded_reasons,
             items: split.items,
         });
     }
 
     let detected = detect_frames_rs(path_str, layout_arg, auto_rotate)?;
+    let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
+    let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let combined_pdf_path = if let Some(custom_pdf) = export_pdf_path.filter(|s| !s.trim().is_empty()) {
         let pdf_args: Vec<(String, (f64, f64, f64, f64))> = detected
             .frames
@@ -3025,8 +3047,8 @@ pub fn export_frames_unified_rs(
                 (label, (x0 - px, y0 - py, x1 + px, y1 + py))
             })
             .collect();
-        if !pdf_args.is_empty()
-            && export_pdf_frames(
+        if !pdf_args.is_empty() {
+            match export_pdf_frames(
                 path_str,
                 custom_pdf,
                 layout_arg,
@@ -3035,10 +3057,14 @@ pub fn export_frames_unified_rs(
                 &pdf_args,
                 font_path,
                 ctb_path,
-            )
-            .is_ok()
-        {
-            Some(custom_pdf.to_string())
+            ) {
+                Ok(outcome) => {
+                    pdf_missing_glyphs = outcome.missing_glyphs.clone();
+                    pdf_degraded_reasons = outcome.degraded_reasons.clone();
+                    Some(custom_pdf.to_string())
+                }
+                Err(_) => None,
+            }
         } else {
             None
         }
@@ -3058,6 +3084,8 @@ pub fn export_frames_unified_rs(
         out_dir: None,
         frames_json_path: None,
         combined_pdf_path,
+        pdf_missing_glyphs,
+        pdf_degraded_reasons,
         items: Vec::new(),
     })
 }

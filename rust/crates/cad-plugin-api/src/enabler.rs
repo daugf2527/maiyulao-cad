@@ -125,6 +125,18 @@ pub struct CustomEntityRawView {
     pub xdata: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
     pub raw_bytes: Vec<u8>,
+    /// Raw DXF group codes when the host format carries them (DXF-saved custom
+    /// objects or proxy entity data); empty for binary-only payloads.
+    #[serde(default)]
+    pub dxf_codes: Vec<(i32, String)>,
+    /// The host document's `$DIMSCALE`; annotation payloads store some fields in
+    /// paper units that only convert with the drawing's own scale.
+    #[serde(default)]
+    pub dim_scale: Option<f64>,
+    /// The entity's space ownership mode (0/2 model or block, 1 paper) as recorded
+    /// by the host object; paper entities annotate at scale 1.
+    #[serde(default)]
+    pub entity_mode: Option<u8>,
 }
 
 /// Deterministic decoded output returned by a [`CustomObjectEnabler`].

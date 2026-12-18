@@ -461,8 +461,9 @@ Set `units` to `mm`, `cm`, `m`, `in` or `ft`. Points use Model XY coordinates in
 | ellipse | center, major_axis, ratio | Semi-major vector from center, minor/major ratio in (0, 1] |
 | spline | degree, control_points | Clamped spline of degree 1–10, degree + 1 to 4096 control points |
 | hatch | points | Solid polygon, optional holes as an array of interior rings. Omit repeated closing vertices. Up to 4096 vertices and 256 holes |
+| wipeout | points | Polygonal clipping mask enclosing non-zero area (3–4096 vertices), optional `show_frame` boolean (and document-level `wipeout_frame`) |
 | mtext | at, value, height, width | Plain text with JSON newline escapes, optional rotation_deg |
-| dimension | from, to, axis, offset | For x, dimension line y = from.y + offset. For y, line x = from.x + offset |
+| dimension | from, to, axis or rotation_deg, offset or dim_line_point | For x, dimension line y = from.y + offset. For y, line x = from.x + offset. For rotated linear dimensions, pass `rotation_deg` with `offset` or `dim_line_point`, plus optional `text_middle_point` and `ext_line_rotation_deg` |
 | dimension (angular) | mode:"angular", vertex, from, to, offset | Smaller sector between two non-collinear rays. Offset is the positive arc radius. Inspect reports degrees; raw actual measurement is radians |
 | dimension (baseline) | baseline_from, to, offset | Reuse the first witness, axis and default style of an earlier linear dimension by zero-based index. Not a persistent link |
 | leader | points | 2–4096 vertices starting at the tip. Optional dimension `style` and `arrow` boolean. Use a separate text entity for a note |
