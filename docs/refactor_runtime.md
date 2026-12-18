@@ -32,7 +32,7 @@ MCP 定向测试现为 22 项，全部通过。将工作派发到 Rayon 前调�
 
 ### R11 Python
 
-26 个 PyO3 计算入口复用一个独立的 Rayon 池，计算和等待前用 `allow_threads` 释放 GIL。默认 2 至 4 线程，栈 8 MiB。在首次调用前设置 `CADPEEK_PYTHON_THREADS` 指定正整数，配置或建池错误会直接返回。线程池和初始化结果在当前进程内复用。清理缓存直接在调用线程释放 GIL 后执行。已使用扩展的进程若再 fork，子进程使用继承状态时会报错，请使用 Python 的 spawn 启动方式。图纸目录批次的工作池仍独立设置。
+26 个 PyO3 计算入口复用一个独立的 Rayon 池，计算和等待前用 `allow_threads` 释放 GIL。默认 2 至 4 线程，栈 8 MiB。在首次调用前设置 `CADPEEK_PYTHON_THREADS` 指定不超过 Rayon 线程数上限的正整数。配置或建池失败时直接返回错误，下次计算会重试，无需重启进程。建池成功后，当前进程复用同一个线程池，不再读取线程数配置。清理缓存直接在调用线程释放 GIL 后执行。已使用扩展的进程若再 fork，子进程使用继承状态时会报错，请使用 Python 的 spawn 启动方式。图纸目录批次的工作池仍独立设置。
 
 构建 `1772e167cff1-dd9b1fb01be03874` 的 `tests/test_python_runtime.py` 5 项通过。分别设置 1、2、4 个池线程，宿主 `RAYON_NUM_THREADS=8`，每组由 6 个 Python 线程交错发起 24 个查询和 6 次清缓存。各次实体序列相同，跟踪日志中每个进程只有一次建池记录，实际线程数符合设置。另测无效配置和 fork 后清缓存报错。此次离线构建的 maturin 元数据查询缺少 r-efi 5.3.0，使用 `cargo +1.98.0 build --locked --offline --lib` 产生的调试动态库，在独立临时 Python 包内加载并检查 build_id，未覆盖已安装的扩展。
 
