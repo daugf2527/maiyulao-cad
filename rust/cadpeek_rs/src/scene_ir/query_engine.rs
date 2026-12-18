@@ -217,9 +217,9 @@ pub(crate) fn entity_page<'a, Row>(
             e.contributors.as_ref().and_then(|v| v.first())
                 .map_or(&e.handle_hex, |p| &p.handle_hex)
         }
+        // Full ties (e.g. one block inserted twice at one point) keep scene order, i.e. the draw-order
+        // traversal that inspect.texts keeps with its stable sort, so `--offset` pages match inspect.
         crate::protocol::anchor_order((ax, ay, sort_handle(ea)), (bx, by, sort_handle(eb)))
-            .then_with(|| ea.insert_handle_path.cmp(&eb.insert_handle_path))
-            .then_with(|| ea.sub_id.cmp(&eb.sub_id))
             .then_with(|| ia.cmp(&ib))
     };
 

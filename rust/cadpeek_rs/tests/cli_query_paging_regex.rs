@@ -105,7 +105,8 @@ const PAGE_LIMIT: usize = 5;
 
 /// 全序前 18 行的 (handle_hex, insert_handle_path) 期望：y=252 一行按 x 升序；(130,252) 处 tie 按 handle
 /// 1A0 < 3E0 < … < 3E5（文件中按 3E5..3E0 逆序写入，排除“按文件顺序”偶然正确）；(150,252) 处 tie 按 handle
-/// 1A0 < 1B0，再按 insert_handle_path 2D1 < 2D2（文件中 2D2 先写）
+/// 1A0 < 1B0，同一 handle 的完全平局保持场景（绘制）遍历次序 2D2、2D1（文件中 2D2 先写），与 inspect.texts
+/// 的次序一致
 const HEAD_KEYS: [(&str, &str); 18] = [
     ("1A0", "2C0[19,0]"),
     ("1A0", "2C0[19,1]"),
@@ -119,8 +120,8 @@ const HEAD_KEYS: [(&str, &str); 18] = [
     ("3E5", ""),
     ("1A0", "2C0[19,4]"),
     ("1A0", "2C0[19,5]"),
-    ("1B0", "2D1"),
     ("1B0", "2D2"),
+    ("1B0", "2D1"),
     ("1A0", "2C0[19,6]"),
     ("1A0", "2C0[19,7]"),
     ("1A0", "2C0[19,8]"),
@@ -196,7 +197,7 @@ fn query_cursor_pages_concat_equal_full_order_partial_sort() {
         .iter()
         .map(|(h, p)| (h.as_str(), p.as_str()))
         .collect();
-    assert_eq!(head, HEAD_KEYS, "full: head order (y desc, x asc, handle_hex, insert_handle_path)");
+    assert_eq!(head, HEAD_KEYS, "full: head order (y desc, x asc, handle_hex, scene order)");
     // TEXT 默认对齐时 bbox 左下角即插入点（排序锚点）；两侧同源序列化值，直接比较、无需容差
     for (i, pair) in rows.windows(2).enumerate() {
         let (x0, y0) = bbox_min_xy(&pair[0]);
